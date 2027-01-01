@@ -27,26 +27,27 @@ pub struct SwapBox[T] {
 }
 
 impl[T] SwapBox[T] {
-    pub fn new(initial: T) -> SwapBox[T] {
-        let island = MutIsland[T].create_with_budget(ByteSize.b(builtin.lossy_to[u64](SWAP_ROOT_BUDGET + builtin.size_of[T]())), initial)
-        return SwapBox[T].from_frozen(island.freeze())
-    }
-
-    @doc(hidden)
-    pub fn create(initial: T) -> SwapBox[T] { return SwapBox[T].new(initial) }
-
     pub fn from_frozen(move initial: FrozenIsland[T]) -> SwapBox[T] {
         // Active epoch, followed by two slots of (island handle, reader count).
-        let words = __alloc_state(40)
-        assert_msg(words != 0, "could not allocate SwapBox")
         let FrozenIsland { handle: handle } = move initial
+        let words = __alloc_state(40)
+        let mut installed = false
+        defer {
+            if !installed {
+                unsafe { keel_island_release_frozen(handle) }
+                if words != 0 { __free_state(words) }
+            }
+        }
+        assert_msg(words != 0, "could not allocate SwapBox")
+        let writers = CoMutex.create()
         unsafe {
             ptr_store[*mut void](words + 8, 0, handle)
             keel_atomic_i64_store(builtin.lossy_to[usize](words), 0, SWAP_SEQ_CST)
             keel_atomic_i64_store(builtin.lossy_to[usize](words + 16), 0, SWAP_SEQ_CST)
             keel_atomic_i64_store(builtin.lossy_to[usize](words + 32), 0, SWAP_SEQ_CST)
         }
-        return SwapBox[T] { words: words, writers: CoMutex.create() }
+        installed = true
+        return SwapBox[T] { words: words, writers: writers }
     }
 
     @no_suspend
@@ -78,31 +79,12 @@ impl[T] SwapBox[T] {
         unsafe { keel_atomic_i64_fetch_add(builtin.lossy_to[usize](slot + 8), -1, SWAP_SEQ_CST) }
     }
 
-    pub fn load(self) -> T {
-        let slot = self.pin()
-        defer self.unpin(slot)
-        let handle = unsafe { ptr_load[*mut void](slot, 0) }
-        // The reader pin keeps the cell's reference alive. Destructuring
-        // ends this temporary view without releasing that reference.
-        let island = FrozenIsland[T] { handle: handle }
-        let root = island.root()
-        let FrozenIsland { handle: _ } = move island
-        return root
-    }
-
     // Owning read. Release the returned island when finished with it.
     pub fn load_frozen(self) -> FrozenIsland[T] {
         let slot = self.pin()
         defer self.unpin(slot)
         let island = unsafe { ptr_load[*mut void](slot, 0) }
         return FrozenIsland[T] { handle: unsafe { keel_island_retain_frozen(island) } }
-    }
-
-    pub fn swap(self, next: T) -> T {
-        let island = MutIsland[T].create_with_budget(ByteSize.b(builtin.lossy_to[u64](SWAP_ROOT_BUDGET + builtin.size_of[T]())), next)
-        let previous = self.swap_frozen(island.freeze())
-        defer previous.drop()
-        return previous.root()
     }
 
     // Publish immediately, then wait for readers of the retired epoch
@@ -137,5 +119,36 @@ impl[T] SwapBox[T] {
         unsafe { keel_island_release_frozen(island) }
         __free_state(self.words)
         self.writers.destroy()
+    }
+}
+
+/// By-value creation, loads, and swaps require `T: Copy` because they read
+/// snapshots out of the underlying frozen island via `root()`.
+impl[T: Copy] SwapBox[T] {
+    pub fn new(initial: T) -> SwapBox[T] {
+        let island = MutIsland[T].create_with_budget(ByteSize.b(builtin.lossy_to[u64](SWAP_ROOT_BUDGET + builtin.size_of[T]())), initial)
+        return SwapBox[T].from_frozen(island.freeze())
+    }
+
+    @doc(hidden)
+    pub fn create(initial: T) -> SwapBox[T] { return SwapBox[T].new(initial) }
+
+    pub fn load(self) -> T {
+        let slot = self.pin()
+        defer self.unpin(slot)
+        let handle = unsafe { ptr_load[*mut void](slot, 0) }
+        // The reader pin keeps the cell's reference alive. Destructuring
+        // ends this temporary view without releasing that reference.
+        let island = FrozenIsland[T] { handle: handle }
+        let root = island.root()
+        let FrozenIsland { handle: _ } = move island
+        return root
+    }
+
+    pub fn swap(self, next: T) -> T {
+        let island = MutIsland[T].create_with_budget(ByteSize.b(builtin.lossy_to[u64](SWAP_ROOT_BUDGET + builtin.size_of[T]())), next)
+        let previous = self.swap_frozen(island.freeze())
+        defer previous.drop()
+        return previous.root()
     }
 }

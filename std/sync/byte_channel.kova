@@ -3,6 +3,7 @@
 
 package std.sync
 
+import std.sync.queue_core
 import std.time.{Deadline}
 import std.bytes.bytesize.{ByteSize}
 import std.internal.rt.{keel_resource_next_incarnation, keel_task_ambient_cancel}
@@ -122,9 +123,10 @@ fn byte_reserve(owner: usize, _mode: usize, request: usize, _third: usize, waite
     let address = builtin.lossy_to[i64](owner)
     let claim = builtin.lossy_to[i64](request)
     let mut state = byte_state_load(address)
-    if state.closed { return BYTE_WAIT_CLOSED }
     let mut node = byte_node_load(claim)
-    if node.bytes > state.limit_bytes - state.used_bytes - state.reserved_bytes ||
+    let held = queue_core.reserve(state.closed, state.limit_bytes - state.used_bytes, state.reserved_bytes, node.bytes)
+    if state.closed { return BYTE_WAIT_CLOSED }
+    if held < 0 ||
         unsafe { keel_sync_resource_preceded(owner, waiter, BYTE_RESERVE_MODES) } {
         node.held = true
         byte_node_store(claim, node)
@@ -135,7 +137,7 @@ fn byte_reserve(owner: usize, _mode: usize, request: usize, _third: usize, waite
     node.next = state.reservations
     state.next_reservation_seq += 1
     state.reservations = claim
-    state.reserved_bytes += node.bytes
+    state.reserved_bytes = held
     state.live_reservations += 1
     byte_node_store(claim, node)
     byte_state_store(address, state)
@@ -143,13 +145,14 @@ fn byte_reserve(owner: usize, _mode: usize, request: usize, _third: usize, waite
 }
 
 // Called under the resource gate. Unlinks the head node and releases its byte charge.
-fn byte_pop_head(mut state: ByteQuotaState) -> (ByteQuotaState, i64) {
+fn byte_pop_head(initial: ByteQuotaState) -> (ByteQuotaState, i64) {
+    let mut state = initial
     let address = state.head
     if address == 0 { return (state, 0) }
     let node = byte_node_load(address)
     state.head = node.next
     if state.head == 0 { state.tail = 0 }
-    state.used_bytes -= node.bytes
+    state.used_bytes = queue_core.release(state.used_bytes, node.bytes)
     return (state, address)
 }
 
@@ -167,7 +170,8 @@ fn byte_claim_node(owner: usize, _mode: usize, result_slot: usize, _third: usize
 }
 
 // Called under the resource gate. Accounting uses the channel's recorded charge.
-fn byte_unlink_reservation(mut state: ByteQuotaState, sequence: u64) -> (ByteQuotaState, i64) {
+fn byte_unlink_reservation(initial: ByteQuotaState, sequence: u64) -> (ByteQuotaState, i64) {
+    let mut state = initial
     let mut previous: i64 = 0
     let mut address = state.reservations
     while address != 0 {
@@ -180,7 +184,7 @@ fn byte_unlink_reservation(mut state: ByteQuotaState, sequence: u64) -> (ByteQuo
                 prior.next = node.next
                 byte_node_store(previous, prior)
             }
-            state.reserved_bytes -= node.bytes
+            state.reserved_bytes = queue_core.release(state.reserved_bytes, node.bytes)
             state.live_reservations -= 1
             return (state, address)
         }
@@ -232,10 +236,10 @@ impl[T] ByteBoundedChannel[T] {
         byte_state_store(address, ByteQuotaState {
             incarnation: incarnation, limit_bytes: limit, used_bytes: 0, reserved_bytes: 0, high_water_bytes: 0,
             closed: false, next_reservation_seq: 1, live_reservations: 0,
-            reservations: 0, head: 0, tail: 0,
+            reservations: 0, head: 0, tail: 0
         })
         return ByteBoundedChannel[T] {
-            byte_limit: limit, state: address, incarnation: incarnation,
+            byte_limit: limit, state: address, incarnation: incarnation
         }
     }
 
@@ -245,7 +249,7 @@ impl[T] ByteBoundedChannel[T] {
         unsafe { keel_sync_resource_unlock(gate) }
         return ByteChanSnapshot {
             byte_limit: state.limit_bytes, used_bytes: state.used_bytes, reserved_bytes: state.reserved_bytes,
-            high_water_bytes: state.high_water_bytes, live_reservations: state.live_reservations, closed: state.closed,
+            high_water_bytes: state.high_water_bytes, live_reservations: state.live_reservations, closed: state.closed
         }
     }
 
@@ -315,7 +319,7 @@ impl[T] ByteBoundedChannel[T] {
         unsafe { keel_sync_resource_unlock(gate) }
         return Ok(ByteReservation {
             bytes: bytes, owner: self.state, owner_incarnation: self.incarnation, issued_seq: node.sequence,
-            hold_reason: if node.held { HOLD_REASON_BYTE_QUOTA_FULL } else { 0 },
+            hold_reason: if node.held { HOLD_REASON_BYTE_QUOTA_FULL } else { 0 }
         })
     }
 

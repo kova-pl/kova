@@ -1,0 +1,273 @@
+//! Focused regression tests for 0.5.2 Audit Lane 2 (F-S4, F-S7, A1, A2, A3):
+//! - F-S4: canonical semantic policy fingerprint & full stat identity formatting
+//! - F-S7: DagExecOptions active reachability filter ignores unreachable erroring packages
+//! - A1: 500-package chain warm green-check runs in O(P+E) (well under 30s)
+//! - A2: owner-qualified body IDs distinguish same-named impl methods in the same file
+//!       and O(B) diff handles 5,000 bodies accurately and fast
+//! - A3: lazy Option[TypedHir] on green path (no eager TypedHir.new placeholder)
+package audit_query_cache_tests
+
+import stage1.kova_query_model.{
+    BodyHashEntry, BodyHashMap, QueryFileStat,
+    QUERY_STAT_MODE_REGULAR,
+    query_stat_has_trusted_identity,
+    query_stat_same_identity,
+    query_stat_format_identity,
+    query_semantic_policy_fingerprint,
+    query_scan_qualified_body_hashes,
+    query_body_hash_changed_count,
+}
+import stage1.kova_query_graph.{QueryDb}
+import stage1.kova_query_dag.{
+    PkgSourceSpec, DagExecOptions, build_package_dag, execute_dag_incremental,
+}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+import std.text.{contains}
+
+extern "C" fn keel_monotonic_now_ns() -> i64
+
+@test("F-S4: semantic policy fingerprint includes aspect mode, openness, cleanup, and share")
+fn test_fs4_policy_fingerprint() {
+    let base = query_semantic_policy_fingerprint("", "", false, "0")
+    let aspect = query_semantic_policy_fingerprint("strict", "", false, "0")
+    let open = query_semantic_policy_fingerprint("", "1", false, "0")
+    let cleanup = query_semantic_policy_fingerprint("", "", true, "0")
+    let share = query_semantic_policy_fingerprint("", "", false, "1")
+    assert_msg(base != aspect, "KOVA_ASPECT_MODE must change policy fingerprint")
+    assert_msg(base != open, "KOVA_REQUIRE_TYPE_OPENNESS must change policy fingerprint")
+    assert_msg(base != cleanup, "KOVA_CLEANUP_VERIFY must change policy fingerprint")
+    assert_msg(base != share, "share_generics must change policy fingerprint")
+    assert_msg(contains(aspect, "aspect=strict"), "aspect mode should be encoded canonically")
+
+    let st_a = QueryFileStat {
+        exists: true, size: 100, mtime_ns: 1000,
+        device: 1, inode: 42, ctime_ns: 2000,
+        mode: QUERY_STAT_MODE_REGULAR | 0o644, has_identity: true,
+    }
+    let st_b = QueryFileStat {
+        exists: true, size: 100, mtime_ns: 1000,
+        device: 1, inode: 42, ctime_ns: 2001,
+        mode: QUERY_STAT_MODE_REGULAR | 0o644, has_identity: true,
+    }
+    let st_c = QueryFileStat {
+        exists: true, size: 100, mtime_ns: 1000,
+        device: 1, inode: 43, ctime_ns: 2000,
+        mode: QUERY_STAT_MODE_REGULAR | 0o644, has_identity: true,
+    }
+    assert_msg(query_stat_has_trusted_identity(st_a), "regular file stat should have trusted identity")
+    assert_msg(query_stat_same_identity(st_a, st_a), "identical stat should match")
+    assert_msg(!query_stat_same_identity(st_a, st_b), "ctime change with same size/mtime must invalidate")
+    assert_msg(!query_stat_same_identity(st_a, st_c), "inode change with same size/mtime must invalidate")
+    assert_msg(query_stat_format_identity(st_a) != query_stat_format_identity(st_b), "formatted identity must include ctime")
+    assert_msg(query_stat_format_identity(st_a) != query_stat_format_identity(st_c), "formatted identity must include inode")
+}
+
+@test("F-S7: active reachability filter skips unreachable erroneous packages")
+fn test_fs7_active_reachability_filter() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let specs = DomainVec[PkgSourceSpec].new()
+    specs.push(PkgSourceSpec.single_file("pkg.good", "src/good.kova",
+        "package pkg.good\npub fn ok_val() -> i64 { return 7 }\n"))
+    specs.push(PkgSourceSpec.single_file("pkg.bad", "src/bad.kova",
+        "package pkg.bad\npub fn broken() -> i64 { return \"not_an_int\" }\n"))
+    let plan = build_package_dag(db, specs) catch {
+        assert_msg(false, "build_package_dag failed")
+        return
+    }
+    defer plan.destroy()
+
+    let good_pid = db.pkg_by_name.get("pkg.good") ?? 0
+    let mut opts = DagExecOptions.parallel(1)
+    opts.emit_artifacts = false
+    opts.has_active_filter = true
+    opts.active_roots.push(good_pid)
+
+    let rep = execute_dag_incremental(db, opts) catch {
+        assert_msg(false, "execute_dag_incremental failed")
+        return
+    }
+    defer rep.destroy()
+    assert_eq(rep.total_pkgs, 1)
+    assert_eq(rep.total_errors, 0)
+    assert_eq(rep.diagnostics.len(), 0)
+}
+
+@test("A1: 500-package dependency chain warm green check scales near-linearly")
+fn test_a1_500_pkg_chain_warm_green() {
+    let db = QueryDb.new()
+    defer db.destroy()
+    let count: i64 = 500
+    let mut i: i64 = 0
+    let mut prev_pid: u32 = 0
+    while i < count {
+        let pname = "chain.p" + fmt_i64(i)
+        let fpath = "chain/p" + fmt_i64(i) + ".kova"
+        let src = if i == 0 {
+            "package " + pname + "\npub fn f" + fmt_i64(i) + "() -> i64 { return 1 }\n"
+        } else {
+            "package " + pname + "\nimport chain.p" + fmt_i64(i - 1) + "\npub fn f" + fmt_i64(i) + "() -> i64 { return f" + fmt_i64(i - 1) + "() + 1 }\n"
+        }
+        let fid = db.register_file(fpath, src, 1000, builtin.lossy_to[i64](str_len(src)))
+        let fids = DomainVec[u32].new()
+        fids.push(fid)
+        let deps = DomainVec[u32].new()
+        if i > 0 { deps.push(prev_pid) }
+        prev_pid = db.register_package(pname, fids, deps)
+        i += 1
+    }
+    db.rebuild_reverse_deps()
+
+    let mut cold_opts = DagExecOptions.parallel(1)
+    cold_opts.emit_artifacts = false
+    let cold = execute_dag_incremental(db, cold_opts) catch {
+        assert_msg(false, "cold 500-pkg chain failed")
+        return
+    }
+    defer cold.destroy()
+    assert_eq(cold.total_pkgs, count)
+    assert_eq(cold.total_errors, 0)
+
+    let t0 = unsafe { keel_monotonic_now_ns() }
+    let mut warm_opts = DagExecOptions.parallel(1)
+    warm_opts.emit_artifacts = false
+    let warm = execute_dag_incremental(db, warm_opts) catch {
+        assert_msg(false, "warm 500-pkg chain failed")
+        return
+    }
+    let elapsed_ms = (unsafe { keel_monotonic_now_ns() } - t0) / 1000000
+    defer warm.destroy()
+    assert_eq(warm.total_pkgs, count)
+    assert_eq(warm.green_skipped_pkgs, count)
+    assert_eq(warm.recomputed_pkgs, 0)
+    assert_msg(elapsed_ms < 5000, "warm 500-pkg green check too slow: " + fmt_i64(elapsed_ms) + " ms")
+}
+
+@test("A1-P0: deactivate A -> edit transitive C (B exports unchanged) -> reactivate A must recompute A")
+fn test_a1_p0_false_green_after_inactive_revision() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let src_c_v1 = "package p.c\npub fn c_val() -> i64 { return 1 }\n"
+    let src_c_v2 = "package p.c\npub fn c_val() -> i64 { return 1 }\npub fn c_extra() -> i64 { return 2 }\n"
+    let src_b = "package p.b\nimport p.c\npub fn b_val() -> i64 { return c_val() + 1 }\n"
+    let src_a = "package p.a\nimport p.b\npub fn a_val() -> i64 { return b_val() + 1 }\n"
+
+    let fid_c = db.register_file("p/c.kova", src_c_v1, 1000, builtin.lossy_to[i64](str_len(src_c_v1)))
+    let fid_b = db.register_file("p/b.kova", src_b, 1000, builtin.lossy_to[i64](str_len(src_b)))
+    let fid_a = db.register_file("p/a.kova", src_a, 1000, builtin.lossy_to[i64](str_len(src_a)))
+
+    let fc = DomainVec[u32].new(); fc.push(fid_c)
+    let fb = DomainVec[u32].new(); fb.push(fid_b)
+    let fa = DomainVec[u32].new(); fa.push(fid_a)
+
+    let dc = DomainVec[u32].new()
+    let pid_c = db.register_package("p.c", fc, dc)
+    let d_b = DomainVec[u32].new(); d_b.push(pid_c)
+    let pid_b = db.register_package("p.b", fb, d_b)
+    let d_a = DomainVec[u32].new(); d_a.push(pid_b)
+    let pid_a = db.register_package("p.a", fa, d_a)
+    db.rebuild_reverse_deps()
+
+    // Rev 1: check all 3 packages.
+    let mut opts1 = DagExecOptions.parallel(1)
+    opts1.emit_artifacts = false
+    let rep1 = execute_dag_incremental(db, opts1) catch {
+        assert_msg(false, "rev1 failed")
+        return
+    }
+    defer rep1.destroy()
+    assert_eq(rep1.total_pkgs, 3)
+    assert_eq(rep1.recomputed_pkgs, 3)
+    assert_eq(rep1.total_errors, 0)
+
+    // Rev 2: exclude A, edit C so C's exports digest changes while B's exports stay unchanged.
+    let _ = db.register_file("p/c.kova", src_c_v2, 2000, builtin.lossy_to[i64](str_len(src_c_v2)))
+    let mut opts2 = DagExecOptions.parallel(1)
+    opts2.emit_artifacts = false
+    opts2.has_active_filter = true
+    opts2.active_roots.push(pid_b)
+    let rep2 = execute_dag_incremental(db, opts2) catch {
+        assert_msg(false, "rev2 failed")
+        return
+    }
+    defer rep2.destroy()
+    assert_eq(rep2.total_pkgs, 2)
+    assert_eq(rep2.recomputed_pkgs, 2)
+    assert_eq(rep2.total_errors, 0)
+
+    // Rev 3: reactivate A — B is green, but A's stored transitive C digest is stale!
+    let mut opts3 = DagExecOptions.parallel(1)
+    opts3.emit_artifacts = false
+    opts3.has_active_filter = true
+    opts3.active_roots.push(pid_a)
+    let rep3 = execute_dag_incremental(db, opts3) catch {
+        assert_msg(false, "rev3 failed")
+        return
+    }
+    defer rep3.destroy()
+    assert_eq(rep3.total_pkgs, 3)
+    assert_eq(rep3.total_errors, 0)
+    let mut a_was_green = true
+    let mut ri: i64 = 0
+    while ri < rep3.pkgs.len() {
+        let pr = rep3.pkgs.index_get(ri)
+        if pr.pkg_id == pid_a { a_was_green = pr.was_green }
+        ri += 1
+    }
+    assert_msg(!a_was_green, "A must NOT falsely go green after transitive C changed while A was inactive")
+}
+
+@test("A2: owner-qualified body IDs distinguish same-named impl methods and O(B) diff handles 5000 bodies")
+fn test_a2_owner_qualified_and_linear_diff() {
+    let src_v1 = "struct Foo { x: i64 }\n" +
+        "struct Bar { y: i64 }\n" +
+        "impl Foo {\n    pub fn render(self) -> i64 { return self.x + 1 }\n}\n" +
+        "impl Bar {\n    pub fn render(self) -> i64 { return self.y + 1 }\n}\n" +
+        "pub fn free_fn() -> i64 { return 9 }\n"
+    let src_v2 = "struct Foo { x: i64 }\n" +
+        "struct Bar { y: i64 }\n" +
+        "impl Foo {\n    pub fn render(self) -> i64 { return self.x + 1 }\n}\n" +
+        "impl Bar {\n    pub fn render(self) -> i64 { return self.y + 2 }\n}\n" +
+        "pub fn free_fn() -> i64 { return 9 }\n"
+
+    let b1 = query_scan_qualified_body_hashes(src_v1, "demo.kova")
+    let b2 = query_scan_qualified_body_hashes(src_v2, "demo.kova")
+    assert_eq(b1.items.len(), 3)
+    assert_eq(b2.items.len(), 3)
+    assert_msg(b1.items.index_get(0).fn_name != b1.items.index_get(1).fn_name,
+        "impl Foo.render and impl Bar.render must not collide")
+    assert_eq(query_body_hash_changed_count(b1, b1), 0)
+    assert_eq(query_body_hash_changed_count(b1, b2), 1)
+    assert_eq(b1.items.index_get(2).fn_name, "demo.kova::free_fn")
+
+    // Legacy duplicate unqualified names must also not collide.
+    let legacy_a = BodyHashMap.empty()
+    let legacy_b = BodyHashMap.empty()
+    legacy_a.items.push(BodyHashEntry { fn_name: "dup.kova::drop", decl_index: 0, digest: 11 })
+    legacy_a.items.push(BodyHashEntry { fn_name: "dup.kova::drop", decl_index: 1, digest: 22 })
+    legacy_b.items.push(BodyHashEntry { fn_name: "dup.kova::drop", decl_index: 0, digest: 11 })
+    legacy_b.items.push(BodyHashEntry { fn_name: "dup.kova::drop", decl_index: 1, digest: 33 })
+    assert_eq(query_body_hash_changed_count(legacy_a, legacy_b), 1)
+
+    // Scale check: 5,000 bodies (identical short-circuit + single-edit hash diff).
+    let n: i64 = 5000
+    let big_a = BodyHashMap.empty()
+    let big_b = BodyHashMap.empty()
+    let mut i: i64 = 0
+    while i < n {
+        let name = "big.kova::fn_" + fmt_i64(i)
+        let dg = builtin.bitcast[u64](i + 1)
+        big_a.items.push(BodyHashEntry { fn_name: name, decl_index: builtin.truncate[u32](i), digest: dg })
+        let dg2 = if i == 4321 { dg + 99 } else { dg }
+        big_b.items.push(BodyHashEntry { fn_name: name, decl_index: builtin.truncate[u32](i), digest: dg2 })
+        i += 1
+    }
+    let t0 = unsafe { keel_monotonic_now_ns() }
+    assert_eq(query_body_hash_changed_count(big_a, big_a), 0)
+    assert_eq(query_body_hash_changed_count(big_a, big_b), 1)
+    let elapsed_ms = (unsafe { keel_monotonic_now_ns() } - t0) / 1000000
+    assert_msg(elapsed_ms < 2000, "5000-body diff too slow: " + fmt_i64(elapsed_ms) + " ms")
+}

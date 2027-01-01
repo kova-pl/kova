@@ -15,7 +15,12 @@ const MAX_ALIGNMENT: i64 = 4611686018427387904
 fn expect_error(result: Result[i64, AllocErr], expected: AllocErr) -> void {
     match result {
         Ok(_) => assert(false),
-        Err(error) => assert(error == expected),
+        Err(error) => assert(match expected {
+            AllocErr.OutOfMemory => match error { AllocErr.OutOfMemory => true, _ => false },
+            AllocErr.BudgetExceeded => match error { AllocErr.BudgetExceeded => true, _ => false },
+            AllocErr.InvalidLayout => match error { AllocErr.InvalidLayout => true, _ => false },
+            _ => false,
+        }),
     }
 }
 
@@ -339,7 +344,7 @@ fn test_caller_can_fall_back_to_systemallocator_after_fixed_buffer_exhaustion() 
             0
         },
         Err(error) => {
-            assert(error == AllocErr.OutOfMemory)
+            assert(match error { AllocErr.OutOfMemory => true, _ => false })
             fallback.alloc(layout) catch 0
         },
     }
@@ -373,6 +378,28 @@ fn alloc_and_release[A: Allocator](mut allocator: A, layout: Layout) -> Result[i
 @test("Allocator trait dispatch preserves zero offsets and budget errors")
 fn test_allocator_trait_dispatch_preserves_zero_offsets_and_budget_errors() {
     let layout = Layout.of(8, 8)
-    assert_eq(alloc_and_release(FixedBufferAllocator.create(), layout) catch -1, 0)
-    expect_error(alloc_and_release(DeniedAllocator {}, layout), AllocErr.BudgetExceeded)
+    let mut fixed = FixedBufferAllocator.create()
+    let mut denied = DeniedAllocator {}
+    assert_eq(alloc_and_release(mut fixed, layout) catch -1, 0)
+    expect_error(alloc_and_release(mut denied, layout), AllocErr.BudgetExceeded)
+}
+
+@test("SystemAllocator null free ignores invalid layout and over-aligned alloc/free stays balanced")
+fn test_systemallocator_null_free_and_overaligned_balance() {
+    let mut system = SystemAllocator.create()
+    let valid = Layout.of(64, 64)
+    let ptr = system.alloc(valid) catch 0
+    assert(ptr != 0)
+    assert_eq(ptr % 64, 0)
+    let live_before = system.live_bytes()
+    assert(live_before >= 64)
+
+    // Freeing null with invalid layouts must remain a safe no-op.
+    system.free(0, Layout.of(64, 0))
+    system.free(0, Layout.of(64, -8))
+    system.free(0, Layout.of(-1, 64))
+    assert_eq(system.live_bytes(), live_before)
+
+    system.free(ptr, valid)
+    assert_eq(system.live_bytes(), 0)
 }

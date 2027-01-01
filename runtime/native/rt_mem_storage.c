@@ -34,6 +34,7 @@ KEEL_WASM_ABI void keel_mem_spin_pause(void) {
 #if defined(_WIN32)
 #include <malloc.h>
 #endif
+#include "rt_lightlock.h"
 void* keel_mem_aligned_alloc(size_t alignment, size_t size) {
 #if defined(_WIN32)
     return _aligned_malloc(size, alignment);
@@ -49,6 +50,10 @@ void keel_mem_aligned_free(void* ptr) {
     free(ptr);
 #endif
 }
+
+/* keel_mem_sys_pal_{name,alloc,realloc,free} live in rt_mem_alloc_system.c
+ * (default inside libkova_rt.a) or rt_mem_alloc_mimalloc.c
+ * (libkova_rt_alloc_mimalloc.a) so all platforms select one PAL atomically. */
 
 /* The registered value belongs to the exiting host thread or Windows fiber. */
 static void drain_arena_cache(void);
@@ -205,26 +210,23 @@ _Static_assert(sizeof(keel_island_t) == 88 &&
                "native island census ABI");
 #endif
 
-#if defined(_WIN32)
-static keel_os_mutex_t chunk_gate;
-static INIT_ONCE chunk_once = INIT_ONCE_STATIC_INIT;
+static keel_lightlock_t chunk_gate = KEEL_LIGHTLOCK_INIT;
 
-static BOOL CALLBACK chunk_gate_init(PINIT_ONCE once, PVOID arg, PVOID* context) {
-    (void)once; (void)arg; (void)context;
-    return keel_os_mutex_init(&chunk_gate);
-}
+void keel_mem_lock_chunks(void) { keel_lightlock_lock(&chunk_gate); }
 
-void keel_mem_lock_chunks(void) {
-    if (!InitOnceExecuteOnce(&chunk_once, chunk_gate_init, NULL, NULL)) abort();
-    keel_os_mutex_lock(&chunk_gate);
-}
+void keel_mem_unlock_chunks(void) { keel_lightlock_unlock(&chunk_gate); }
+
+/* Cold-seed bootstrap override hook: non-seed binaries (self-hosted kova,
+ * obsd, and all user programs) always enforce the exact requested budget.
+ * Only bootstrap/seed_rt_core_compat.c provides a strong override. */
+#if defined(_MSC_VER)
+int64_t kova_seed_bootstrap_arena_budget_override_default(int64_t budget) { return budget; }
+#pragma comment(linker, "/ALTERNATENAME:kova_seed_bootstrap_arena_budget_override=kova_seed_bootstrap_arena_budget_override_default")
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) int64_t kova_seed_bootstrap_arena_budget_override(int64_t budget) { return budget; }
 #else
-static keel_os_mutex_t chunk_gate = KEEL_OS_MUTEX_INITIALIZER;
-
-void keel_mem_lock_chunks(void) { keel_os_mutex_lock(&chunk_gate); }
+int64_t kova_seed_bootstrap_arena_budget_override(int64_t budget) { return budget; }
 #endif
-
-void keel_mem_unlock_chunks(void) { keel_os_mutex_unlock(&chunk_gate); }
 
 #if defined(KOVA_RT_COMPILE_ASAN)
 bool keel_mem_asan_active(void) { return true; }

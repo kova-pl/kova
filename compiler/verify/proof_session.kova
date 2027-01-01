@@ -1,0 +1,611 @@
+//! Proof service shared by native verification and incremental consumers.
+package stage1.verify.proof_session
+
+import stage1.verify_cache.{read_proved, publish_proved}
+import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_LOOP_INVARIANT, HIR_EFLAG_SUBSLICE, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
+import stage1.kova_hir_pool.{hir_fmt_u32, hir_i64, hir_u32, HIR_NONE}
+import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import stage1.verify.termination.{HIR_CONTRACT_DECREASES, HIR_CONTRACT_LOOP_DECREASES}
+import stage1.verify.semantic_hir.{proof_expression}
+import stage1.verify.hir_to_smt.{FnVerifyBundle, VerifyVcGoal, FnParamSpec, UsedAxiomRecord,
+    DebugGuardRecord, TrustedPremiseRecord, BuiltinAssumeRecord, hir_build_fn_vcs_with_target,
+    hir_fn_fingerprint}
+import stage1.verify.smt_emit.{SmtParamInfo, smt_type_from_hir_bits, smt_target_ptr_bits}
+import stage1.verify.semantic_closure.{semantic_field}
+import stage1.verify.z3_pool.{Z3Pool, z3_pool_config, z3_pool_open, z3_pool_matches,
+    z3_pool_run, z3_pool_close, z3_smt2_classify}
+import stage1.verify.z3_runner.{CounterexampleBinding, Z3RunResult, VcDeadline, z3_run_with_deadline,
+    VERIFY_STATUS_PROVED, VERIFY_STATUS_FAILED, VERIFY_STATUS_TIMEOUT, VERIFY_STATUS_UNKNOWN,
+    VERIFY_STATUS_SOLVER_ERROR}
+import stage1.verify.proof_api
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_i64}
+import std.crypto.{blake3_hex}
+import std.text.{byte_slice, find_byte_offset, parse_i64}
+
+// Bump whenever SMT encoding semantics change so stale cached proofs are invalidated.
+pub const PROOF_ENCODING_VERSION: String = "smt.v2"
+
+fn fn_cache_key(key: FunctionKey) -> String {
+    return "fn:" + PROOF_ENCODING_VERSION + ":" + key.format()
+}
+
+fn canonical_pco_op(goal_name: String) -> String {
+    if goal_name == "overflow_add" { return "add" }
+    if goal_name == "overflow_sub" { return "sub" }
+    if goal_name == "overflow_mul" { return "mul" }
+    if goal_name == "overflow_neg" { return "neg" }
+    if goal_name == "div_by_zero" { return "div" }
+    if goal_name == "rem_by_zero" { return "rem" }
+    if goal_name == "index_bounds" || goal_name == "index_bounds_store" { return "index" }
+    return ""
+}
+
+fn op_token_matches(goal_name: String, tok: i64) -> bool {
+    if goal_name == "overflow_add" { return tok == 43 }
+    if goal_name == "overflow_sub" || goal_name == "overflow_neg" { return tok == 45 }
+    if goal_name == "overflow_mul" { return tok == 42 }
+    if goal_name == "div_by_zero" { return tok == 47 }
+    if goal_name == "rem_by_zero" { return tok == 37 }
+    return false
+}
+
+fn session_ptr_bits(hir: TypedHir, session: ProofSession) -> i64 {
+    if hir.module.target_ptr_size == 4 { return 32 }
+    if hir.module.target_ptr_size == 8 { return 64 }
+    return smt_target_ptr_bits(session.target)
+}
+
+pub fn check_published(table: VerifiedFactTable, outcome: ProofOutcomeV1, site: SiteKey,
+                       target: String, fresh: bool, consistent: bool) -> EligibilityDecision {
+    if let Some(view) = table.lookup(site) {
+        return check_evidence(view[0], outcome, site, target, fresh, consistent)
+    }
+    return EligibilityDecision { eligible: false, reject_reason: "missing_fact" }
+}
+
+pub struct ProofSession {
+    pub root: String,
+    pub solver: String,
+    pub policy: String,
+    pub target: String,
+    pub timeout_ms: i64,
+    pub unroll: i64,
+    pub rlimit: i64,
+}
+
+// The VC projection omits the local body. Keep changes in inferred ownership,
+// parameter passing and loan relationships visible even for identical SMT.
+pub fn proof_frame(hir: TypedHir, f: HirFunc) -> String {
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(f"{f.effect_flags}/{f.effects_of_param_mask}/{f.cbpir_flags}/")
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        out.append(f"{p.is_mut}/{p.is_move}/{p.is_self}/{p.is_callback}/")
+    }
+    if hir_i64(f.body_id) < hir.bodies.len() {
+        let body = hir.bodies.index_get(hir_i64(f.body_id))
+        let start = hir_i64(body.local_start)
+        for i in 0..hir_i64(body.local_len) {
+            let local = hir.locals.index_get(start + i)
+            let owner = if local.loan_owner_local == HIR_NONE { -1 } else { hir_i64(local.loan_owner_local) - start }
+            out.append(semantic_field(hir.pool.canonical_type_key(local.type_id)))
+            out.append(f"{local.is_mut}/{local.is_param}/{local.is_unique}/{local.is_tls_ref}/{owner}/")
+        }
+    }
+    return blake3_hex(out.finish())
+}
+
+pub fn proof_annotations(f: HirFunc, contracts: DomainVec[HirContract],
+                         loop_owners: DomainMap[i64, u32]) -> (String, String) {
+    let mut contract = ""
+    let mut measure = ""
+    for c in contracts {
+        if c.kind == HIR_CONTRACT_DECREASES || c.kind == HIR_CONTRACT_LOOP_DECREASES {
+            // Typed measures are owned by the function, in lexicographic order.
+            if c.owner_id == f.def_id {
+                measure = measure + f"{c.kind}:" + semantic_field(proof_expression(c.source_text))
+            }
+            continue
+        }
+        let owner = if c.kind == HIR_CONTRACT_LOOP_INVARIANT {
+            loop_owners.get(hir_i64(c.owner_id)) ?? HIR_NONE
+        } else { c.owner_id }
+        if owner == f.def_id || c.kind == HIR_CONTRACT_INVARIANT {
+            contract = contract + f"{c.kind}:" + semantic_field(proof_expression(c.source_text))
+        }
+    }
+    return (blake3_hex(contract), blake3_hex(measure))
+}
+
+// The closure includes typed signatures, concrete instantiations, contracts,
+// measures, effect flags, bodies and their transitive inputs. Keep the local
+// body out of the solver key only when replaced by the entire canonical VC.
+pub fn proof_key(session: ProofSession, package_id: String, symbol: String, name: String,
+                 local: String, contract: String, measure: String, deps: String, frame: String) -> FunctionKey {
+    let input = ProofInputV1 { package_identity: package_id, function_id: symbol, function_name: name,
+        concrete_type_args: Vec[String].new(), body_digest: local, contract_digest: contract,
+        measure_digest: measure, dependency_digest: deps, frame_digest: frame,
+        target_id: session.target, target_config: session.policy }
+    return FunctionKey.new(input)
+}
+
+// The function record is a proved report template. Never persist borrowed HIR,
+// mutable state, model data or solver diagnostics. Token ranges are relative
+// so moving a declaration refreshes diagnostics without symbolic execution.
+fn encode_span(base: AstSpan, span: AstSpan) -> String {
+    if span.file_id != base.file_id || span.tok_start < base.tok_start ||
+        span.tok_end > base.tok_end || span.tok_start >= span.tok_end { return "" }
+    return semantic_field(fmt_i64(hir_i64(span.tok_start - base.tok_start))) +
+        semantic_field(fmt_i64(hir_i64(span.tok_end - base.tok_start)))
+}
+
+fn encode_axioms(mut out: Buf, items: DomainVec[UsedAxiomRecord]) {
+    out.append(semantic_field(fmt_i64(items.len())))
+    for item in items {
+        out.append(semantic_field(item.axiom_id) + semantic_field(item.symbol) +
+            semantic_field(item.family) + semantic_field(item.source_loc) + semantic_field(item.kernel_version))
+    }
+}
+
+pub fn save_function(session: ProofSession, proof: FunctionProof) {
+    if proof.restored || !proof.complete() { return }
+    let key = proof.key
+    let bundle = proof.bundle
+    if session.root == "" || bundle.unsupported_reason != "" || bundle.goals.len() == 0 ||
+        bundle.uses_builtin_assume || bundle.trusted_premises.len() != 0 ||
+        (bundle.proof_mode != "exact" && bundle.proof_mode != "inductive") { return }
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(semantic_field(bundle.proof_mode))
+    encode_axioms(mut out, bundle.used_axioms)
+    out.append(semantic_field(fmt_i64(bundle.debug_guards.len())))
+    for guard in bundle.debug_guards {
+        let loc = encode_span(bundle.span, guard.span)
+        if loc == "" || !guard.enforced_in_debug || guard.enforced_in_release ||
+            guard.fn_name != bundle.fn_name { return }
+        out.append(loc + semantic_field(guard.kind) + semantic_field(guard.expr))
+    }
+    out.append(semantic_field(fmt_i64(bundle.goals.len())))
+    for g in bundle.goals {
+        let loc = encode_span(bundle.span, g.span)
+        if loc == "" { return }
+        out.append(loc + semantic_field(g.goal_name) + semantic_field(g.kind) +
+            semantic_field(g.detail) + semantic_field(g.pco_fact_kind) + semantic_field(g.semantic_smt))
+        encode_axioms(mut out, g.used_axioms)
+    }
+    let _ = publish_proved(session.root, fn_cache_key(key), out.finish())
+}
+
+struct Reader { raw: String, pos: i64 }
+
+impl Reader {
+    fn field(mut self) -> Option[String] {
+        let stop = find_byte_offset(self.raw, ":", self.pos) ?? { return None }
+        if stop - self.pos > 8 { return None }
+        let n = parse_i64(byte_slice(self.raw, self.pos, stop)) ?? { return None }
+        if n < 0 || n > self.raw.len() - stop - 1 { return None }
+        self.pos = stop + 1 + n
+        return Some(byte_slice(self.raw, stop + 1, self.pos))
+    }
+
+    fn count(mut self) -> Option[i64] {
+        let value = self.field() ?? { return None }
+        let n = parse_i64(value) ?? { return None }
+        if n < 0 || n > 16777216 { return None }
+        return Some(n)
+    }
+
+    fn span(mut self, base: AstSpan, stream: SyntaxTokenStream) -> Option[AstSpan] {
+        let start = hir_i64(base.tok_start) + (self.count() ?? { return None })
+        let end = hir_i64(base.tok_start) + (self.count() ?? { return None })
+        if start >= end || end > hir_i64(base.tok_end) || end > stream.len() { return None }
+        if start == hir_i64(base.tok_start) && end == hir_i64(base.tok_end) { return Some(base) }
+        return Some(AstSpan { file_id: base.file_id, tok_start: hir_u32(start), tok_end: hir_u32(end),
+            line: hir_u32(stream.lines.index_get(start)), col: builtin.lossy_to[u16](stream.cols.index_get(start)) })
+    }
+
+    fn axioms(mut self, items: DomainVec[UsedAxiomRecord]) -> bool {
+        let count = self.count() ?? { return false }
+        for _ in 0..count {
+            let id = self.field() ?? { return false }
+            let sym = self.field() ?? { return false }
+            let family = self.field() ?? { return false }
+            let loc = self.field() ?? { return false }
+            let version = self.field() ?? { return false }
+            items.push(UsedAxiomRecord { axiom_id: id, symbol: sym, family: family, source_loc: loc, kernel_version: version })
+        }
+        return true
+    }
+
+    fn restore(mut self, bundle: FnVerifyBundle, stream: SyntaxTokenStream) -> bool {
+        if !self.axioms(bundle.used_axioms) { return false }
+        let guards = self.count() ?? { return false }
+        for _ in 0..guards {
+            let span = self.span(bundle.span, stream) ?? { return false }
+            let kind = self.field() ?? { return false }
+            let expr = self.field() ?? { return false }
+            bundle.debug_guards.push(DebugGuardRecord { fn_name: bundle.fn_name, kind: kind, expr: expr,
+                span: span, enforced_in_debug: true, enforced_in_release: false })
+        }
+        let count = self.count() ?? { return false }
+        for _ in 0..count {
+            let span = self.span(bundle.span, stream) ?? { return false }
+            let name = self.field() ?? { return false }
+            let kind = self.field() ?? { return false }
+            let detail = self.field() ?? { return false }
+            let fact = self.field() ?? { return false }
+            let smt = self.field() ?? { return false }
+            if smt == "" || kind == "unsupported" { return false }
+            let axioms = DomainVec[UsedAxiomRecord].new()
+            if !self.axioms(axioms) { return false }
+            bundle.goals.push(VerifyVcGoal { fn_name: bundle.fn_name, goal_name: name, kind: kind,
+                proof_mode: bundle.proof_mode, detail: detail, pco_fact_kind: fact, span: span,
+                expr_fingerprint: legacy_fingerprint(bundle.fn_hir_fingerprint, name, detail, span),
+                semantic_smt: smt, smt2: "", params: DomainVec[SmtParamInfo].new(), used_axioms: axioms })
+        }
+        return count > 0 && self.pos == self.raw.len()
+    }
+}
+
+// Compatibility only with hir_to_smt.hir_vc_expr_fingerprint. Never used
+// as a cache key or as the operation identity of a VerifiedFactV1.
+fn legacy_fingerprint(fp: String, name: String, detail: String, span: AstSpan) -> String {
+    let mut h: u64 = 0xcbf29ce484222325
+    for value in [fp, name, detail] {
+        h = (h ^ builtin.lossy_to[u64](value.len())).wrapping_mul(0x100000001b3)
+        for b in value.as_bytes() { h = (h ^ builtin.to[u64](b)).wrapping_mul(0x100000001b3) }
+    }
+    for n in [span.line, builtin.to[u32](span.col), span.tok_start] {
+        h = (h ^ builtin.to[u64](n)).wrapping_mul(0x100000001b3)
+    }
+    let mut out = ""
+    for _ in 0..16 {
+        let i = builtin.lossy_to[i64](h & 15)
+        out = byte_slice("0123456789abcdef", i, i + 1) + out
+        h = h >> 4
+    }
+    return out
+}
+
+pub fn verify_function(session: ProofSession, key: FunctionKey, hir: TypedHir, f: HirFunc,
+                       contracts: DomainVec[HirContract], file: String,
+                       streams: DomainVec[SyntaxTokenStream], allow_hit: bool) -> FunctionProof {
+    let ptr_bits = session_ptr_bits(hir, session)
+    let file_id = builtin.to[i64](f.span.file_id)
+    if allow_hit && file_id < streams.len() {
+        let mut reader = Reader { raw: read_proved(session.root, fn_cache_key(key)), pos: 0 }
+        let mode = reader.field() ?? ""
+        if mode == "exact" || mode == "inductive" {
+            let inputs = DomainVec[FnParamSpec].new()
+            for i in 0..hir_i64(f.param_len) {
+                let p = hir.params.index_get(hir_i64(f.param_start) + i)
+                let mut span = f.span
+                if hir_i64(p.local_id) < hir.locals.len() {
+                    let local = hir.locals.index_get(hir_i64(p.local_id))
+                    if local.span.line > 0 { span = local.span }
+                }
+                inputs.push(FnParamSpec { name: hir.pool.sym_text(p.name_sym), file: file,
+                    kova_type: smt_type_from_hir_bits(hir, p.type_id, ptr_bits).type_name,
+                    line: hir_i64(span.line), col: builtin.to[i64](span.col) })
+            }
+            let bundle = FnVerifyBundle { fn_name: hir.pool.sym_text(f.name_sym), span: f.span,
+                ret_type_name: smt_type_from_hir_bits(hir, f.ret_type, ptr_bits).type_name, proof_mode: mode,
+                fn_hir_fingerprint: hir_fn_fingerprint(hir, contracts, f.def_id), unsupported_reason: "",
+                uses_builtin_assume: false, inputs: inputs, goals: DomainVec[VerifyVcGoal].new(),
+                used_axioms: DomainVec[UsedAxiomRecord].new(), debug_guards: DomainVec[DebugGuardRecord].new(),
+                builtin_assumes: DomainVec[BuiltinAssumeRecord].new(), trusted_premises: DomainVec[TrustedPremiseRecord].new() }
+            if reader.restore(bundle, streams.index_get(file_id)) { return FunctionProof.new(key, bundle, true) }
+            bundle.destroy()
+        }
+    }
+    return FunctionProof.new(key, hir_build_fn_vcs_with_target(hir, contracts, f.def_id, file, session.unroll, session.rlimit, ptr_bits), false)
+}
+
+/// Open one invocation-scoped solver pool bound to this `ProofSession`.
+pub fn open_session_pool(session: ProofSession, solver_version: String,
+                         configured_jobs: i64) -> Z3Pool {
+    let cfg = z3_pool_config(session.solver, solver_version, session.policy,
+        configured_jobs, session.timeout_ms)
+    return z3_pool_open(cfg)
+}
+
+pub fn close_session_pool(pool: Z3Pool) -> void {
+    z3_pool_close(pool)
+}
+
+pub fn solve_vc_pooled(pool: Z3Pool, session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
+                       definitions: String, shrink: bool, restored: bool, reusable: bool) -> (Z3RunResult, bool) {
+    // Reject solver/policy partition mismatches before cache lookup or execution
+    // so an `unsat` from solver A can never be published under solver B's key.
+    if !z3_pool_matches(pool, session.solver, session.policy) {
+        return (Z3RunResult {
+            status: VERIFY_STATUS_SOLVER_ERROR,
+            raw_verdict: "solver_error",
+            raw_output: "",
+            error_msg: "solver pool partition mismatch with proof session",
+            elapsed_ms: 0,
+            counterexample: DomainVec[CounterexampleBinding].new(),
+        }, false)
+    }
+    let premise = goal.kind == "premise_consistency"
+    let expected = if premise { "sat" } else { "unsat" }
+    let logical = SiteKey { function_key: vc_context, operation_id: blake3_hex(goal.semantic_smt),
+        operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
+        bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
+    let empty = Vec[String].new()
+    let key = "vc:" + VcKey.new(logical, goal.kind, goal.semantic_smt, empty, empty,
+        PROOF_ENCODING_VERSION, session.policy).format()
+    if restored || (reusable && !premise && read_proved(session.root, key) == expected) {
+        return (Z3RunResult { status: if premise { VERIFY_STATUS_FAILED } else { VERIFY_STATUS_PROVED },
+            raw_verdict: expected, raw_output: expected, error_msg: "", elapsed_ms: 0,
+            counterexample: DomainVec[CounterexampleBinding].new() }, !restored)
+    }
+    let result = z3_pool_run(pool, goal.smt2, !premise, goal.params, session.timeout_ms, definitions, shrink)
+    // SAT is only evidence of a consistent entry domain. Keep it inside
+    // complete function records, never as a standalone positive proof.
+    if reusable && !premise && result.raw_verdict == "unsat" && result.error_msg == "" &&
+        result.status == VERIFY_STATUS_PROVED {
+        let _ = publish_proved(session.root, key, expected)
+    }
+    return (result, false)
+}
+
+fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
+            definitions: String, shrink: bool, restored: bool, reusable: bool) -> (Z3RunResult, bool) {
+    let premise = goal.kind == "premise_consistency"
+    let expected = if premise { "sat" } else { "unsat" }
+    let logical = SiteKey { function_key: vc_context, operation_id: blake3_hex(goal.semantic_smt),
+        operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
+        bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
+    let empty = Vec[String].new()
+    let key = "vc:" + VcKey.new(logical, goal.kind, goal.semantic_smt, empty, empty,
+        PROOF_ENCODING_VERSION, session.policy).format()
+    if restored || (reusable && !premise && read_proved(session.root, key) == expected) {
+        return (Z3RunResult { status: if premise { VERIFY_STATUS_FAILED } else { VERIFY_STATUS_PROVED },
+            raw_verdict: expected, raw_output: expected, error_msg: "", elapsed_ms: 0,
+            counterexample: DomainVec[CounterexampleBinding].new() }, !restored)
+    }
+    let deadline = VcDeadline.new(session.timeout_ms)
+    let (mode, reason) = z3_smt2_classify(goal.smt2)
+    if mode == "reject" {
+        return (Z3RunResult {
+            status: VERIFY_STATUS_SOLVER_ERROR,
+            raw_verdict: "rejected",
+            raw_output: "",
+            error_msg: "rejected unsafe SMT script: " + reason,
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: DomainVec[CounterexampleBinding].new(),
+        }, false)
+    }
+    let result = z3_run_with_deadline(session.solver, goal.smt2, !premise, goal.params, deadline, definitions, shrink)
+    if reusable && !premise && result.raw_verdict == "unsat" && result.error_msg == "" &&
+        result.status == VERIFY_STATUS_PROVED {
+        let _ = publish_proved(session.root, key, expected)
+    }
+    return (result, false)
+}
+
+pub fn pco_function_key(pkg: String, link: String, fid: u32,
+                        source_digest: String, dependency_digest: String,
+                        target_id: String, target_config: String) -> FunctionKey {
+    return FunctionKey.new(ProofInputV1 {
+        package_identity: pkg,
+        function_id: fmt_i64(builtin.to[i64](fid)),
+        function_name: link,
+        concrete_type_args: Vec[String].new(),
+        body_digest: source_digest,
+        contract_digest: source_digest,
+        measure_digest: source_digest,
+        dependency_digest: dependency_digest,
+        frame_digest: source_digest,
+        target_id: target_id,
+        target_config: target_config,
+    })
+}
+
+// An operation is identified within its module/function using canonical HIR
+// expression ID, operator name, operand HIR IDs, canonical type keys, and body
+// control-flow context matching `stage1.pir.cbpir_emit.pco_site` bit-for-bit.
+// Spans only join a goal to its producer. Ambiguous or synthetic operations
+// carry no rewrite authority.
+fn operation_site_for_context(hir: TypedHir, f: HirFunc, key: FunctionKey, ctx_digest: String,
+                              goal: VerifyVcGoal, ptr_bits: i64) -> Option[SiteKey] {
+    let kind = if goal.pco_fact_kind == "proved_no_overflow" { FactKind.NoOverflow }
+        else if goal.pco_fact_kind == "proved_in_bounds" { FactKind.InBounds }
+        else if goal.pco_fact_kind == "proved_nonzero_div" { FactKind.NonZeroDiv }
+        else { return None }
+    let op_name = canonical_pco_op(goal.goal_name)
+    if op_name == "" { return None }
+    let mut position: i64 = -1
+    let mut selected: Option[SiteKey] = None
+    for e in hir.exprs {
+        position += 1
+        if e.span.file_id != f.span.file_id || e.span.tok_start < f.span.tok_start ||
+            e.span.tok_end > f.span.tok_end { continue }
+        if e.span.file_id != goal.span.file_id || e.span.tok_start != goal.span.tok_start ||
+            e.span.tok_end != goal.span.tok_end { continue }
+        let mut tid = e.type_id
+        let mut base_tid = e.type_id
+        let mut lhs: u32 = HIR_NONE
+        let mut rhs: u32 = HIR_NONE
+        if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) == 0 &&
+            kind == FactKind.InBounds && hir_i64(e.data0) < hir.exprs.len() &&
+            hir_i64(e.data1) < hir.exprs.len() {
+            lhs = e.data0
+            rhs = e.data1
+            base_tid = hir.exprs.index_get(hir_i64(lhs)).type_id
+            tid = hir.exprs.index_get(hir_i64(rhs)).type_id
+        } else if e.kind == HIR_EXPR_BINARY && kind != FactKind.InBounds &&
+            op_token_matches(goal.goal_name, hir_i64(e.data0)) &&
+            hir_i64(e.data1) < hir.exprs.len() {
+            lhs = e.data1
+            rhs = e.data2
+            base_tid = hir.exprs.index_get(hir_i64(lhs)).type_id
+        } else if e.kind == HIR_EXPR_UNARY && goal.goal_name == "overflow_neg" &&
+            op_token_matches(goal.goal_name, hir_i64(e.data0)) &&
+            hir_i64(e.data1) < hir.exprs.len() {
+            lhs = e.data1
+            rhs = HIR_NONE
+            base_tid = hir.exprs.index_get(hir_i64(lhs)).type_id
+        } else { continue }
+        if selected.is_some() { return None }
+        let ty = smt_type_from_hir_bits(hir, tid, ptr_bits)
+        let eid = hir_u32(position)
+        let op_id = "expr:" + hir_fmt_u32(eid)
+        let operands = hir_fmt_u32(lhs) + "/" + hir_fmt_u32(rhs)
+        let type_id = hir.pool.canonical_type_key(base_tid) + "/" + hir.pool.canonical_type_key(tid)
+        let cf_ctx = "body:" + hir_fmt_u32(f.body_id) + "/" + ctx_digest
+        selected = Some(SiteKey { function_key: key, operation_id: op_id,
+            operation_kind: op_name, fact_kind: Some(kind), operand_identity: operands,
+            type_identity: type_id, bit_width: ty.bits, signedness: ty.signed,
+            control_flow_context: cf_ctx })
+    }
+    return selected
+}
+
+fn operation_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal, ptr_bits: i64) -> Option[SiteKey] {
+    return operation_site_for_context(hir, f, key, key.format(), goal, ptr_bits)
+}
+
+// Produces a `SiteKey` bit-for-bit identical to `stage1.pir.cbpir_emit.pco_site`.
+pub fn pco_operation_site(hir: TypedHir, f: HirFunc, goal: VerifyVcGoal,
+                          source_digest: String, dependency_digest: String,
+                          target_id: String, target_config: String,
+                          ptr_bits: i64) -> Option[SiteKey] {
+    if f.is_imported || f.is_generic || f.body_id == HIR_NONE || f.link_sym == HIR_NONE { return None }
+    let link = hir.pool.sym_text(f.link_sym)
+    if link == "" { return None }
+    let fn_key = pco_function_key(hir.module.pkg_name, link, f.def_id,
+        source_digest, dependency_digest, target_id, target_config)
+    return operation_site_for_context(hir, f, fn_key, source_digest, goal, ptr_bits)
+}
+
+pub struct FunctionProof {
+    key: FunctionKey,
+    pub bundle: FnVerifyBundle,
+    restored: bool,
+    eligible: bool,
+    outcomes: DomainVec[ProofOutcomeV1],
+}
+
+impl FunctionProof {
+    fn new(key: FunctionKey, bundle: FnVerifyBundle, restored: bool) -> FunctionProof {
+        return FunctionProof { key: key, bundle: bundle, restored: restored, eligible: true,
+            outcomes: DomainVec[ProofOutcomeV1].new() }
+    }
+
+    pub fn is_restored(self) -> bool { return self.restored }
+
+    pub fn complete(self) -> bool {
+        return self.eligible && self.bundle.unsupported_reason == "" && self.outcomes.len() > 0 &&
+            self.outcomes.len() == self.bundle.goals.len()
+    }
+
+    pub fn destroy(self) {
+        self.bundle.destroy()
+    }
+}
+
+fn canonical_evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey,
+                           session: ProofSession, goal: VerifyVcGoal,
+                           ptr_bits: i64) -> Option[SiteKey] {
+    if let Some(site) = pco_operation_site(
+        hir, f, goal, key.format(), key.dependency_digest(),
+        session.target, session.policy, ptr_bits,
+    ) {
+        return Some(site)
+    }
+    return operation_site(hir, f, key, goal, ptr_bits)
+}
+
+fn evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey, session: ProofSession, goal: VerifyVcGoal, ptr_bits: i64) -> SiteKey {
+    if let Some(site) = canonical_evidence_site(hir, f, key, session, goal, ptr_bits) { return site }
+    return SiteKey { function_key: key, operation_id: blake3_hex(goal.semantic_smt),
+        operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
+        bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
+}
+
+// Consume the next obligation exactly once using an invocation-scoped pool.
+pub fn verify_vc_pooled(pool: Z3Pool, session: ProofSession, vc_context: FunctionKey,
+                        mut proof: FunctionProof, hir: TypedHir, f: HirFunc,
+                        definitions: String, shrink: bool) -> (Z3RunResult, ProofOutcomeV1, bool) {
+    let goal = proof.bundle.goals.index_get(proof.outcomes.len())
+    let mode_a = !proof.bundle.uses_builtin_assume && proof.bundle.trusted_premises.len() == 0
+    let kind = if goal.proof_mode == "exact" { ProofKind.Exact }
+        else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded }
+    let (result, hit) = solve_vc_pooled(pool, session, vc_context, goal, definitions, shrink, proof.restored,
+        mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
+    let premise = goal.kind == "premise_consistency"
+    let verdict = if result.status == VERIFY_STATUS_PROVED {
+            if premise { Verdict.Counterexample } else { Verdict.Proved }
+        } else if result.status == VERIFY_STATUS_FAILED {
+            if premise { Verdict.Proved } else { Verdict.Counterexample }
+        } else if result.status == VERIFY_STATUS_TIMEOUT { Verdict.Timeout }
+        else if result.status == VERIFY_STATUS_UNKNOWN { Verdict.Unknown } else { Verdict.Error }
+    let ptr_bits = session_ptr_bits(hir, session)
+    let site = evidence_site(hir, f, proof.key, session, goal, ptr_bits)
+    let empty = Vec[String].new()
+    let outcome = ProofOutcomeV1 {
+        vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy),
+        verdict: verdict, proof_kind: kind, coverage: Coverage.Complete,
+        trust_mode: if mode_a { TrustMode.ModeA } else { TrustMode.TrustedPremise },
+        solver_id: session.solver, elapsed_ms: result.elapsed_ms, witness_summary: result.error_msg,
+        dep_digest: proof.key.dependency_digest() }
+    proof.eligible = proof.eligible && mode_a && kind != ProofKind.Bounded && verdict == Verdict.Proved
+    proof.outcomes.push(outcome)
+    return (result, outcome, hit)
+}
+
+// Consume the next obligation exactly once, in bundle order. The cache can
+// share a logical UNSAT result, but evidence always binds to this typed site.
+pub fn verify_vc(session: ProofSession, vc_context: FunctionKey, mut proof: FunctionProof,
+                 hir: TypedHir, f: HirFunc, definitions: String, shrink: bool) -> (Z3RunResult, ProofOutcomeV1, bool) {
+    let goal = proof.bundle.goals.index_get(proof.outcomes.len())
+    let mode_a = !proof.bundle.uses_builtin_assume && proof.bundle.trusted_premises.len() == 0
+    let kind = if goal.proof_mode == "exact" { ProofKind.Exact }
+        else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded }
+    let (result, hit) = solve_vc(session, vc_context, goal, definitions, shrink, proof.restored,
+        mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
+    let premise = goal.kind == "premise_consistency"
+    let verdict = if result.status == VERIFY_STATUS_PROVED {
+            if premise { Verdict.Counterexample } else { Verdict.Proved }
+        } else if result.status == VERIFY_STATUS_FAILED {
+            if premise { Verdict.Proved } else { Verdict.Counterexample }
+        } else if result.status == VERIFY_STATUS_TIMEOUT { Verdict.Timeout }
+        else if result.status == VERIFY_STATUS_UNKNOWN { Verdict.Unknown } else { Verdict.Error }
+    let ptr_bits = session_ptr_bits(hir, session)
+    let site = evidence_site(hir, f, proof.key, session, goal, ptr_bits)
+    let empty = Vec[String].new()
+    let outcome = ProofOutcomeV1 {
+        vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy),
+        verdict: verdict, proof_kind: kind, coverage: Coverage.Complete,
+        trust_mode: if mode_a { TrustMode.ModeA } else { TrustMode.TrustedPremise },
+        solver_id: session.solver, elapsed_ms: result.elapsed_ms, witness_summary: result.error_msg,
+        dep_digest: proof.key.dependency_digest() }
+    proof.eligible = proof.eligible && mode_a && kind != ProofKind.Bounded && verdict == Verdict.Proved
+    proof.outcomes.push(outcome)
+    return (result, outcome, hit)
+}
+
+// Completeness includes every entry consistency check in the bundle.
+// Independently reconstruct the site and VC before admitting solver evidence.
+pub fn publish_facts(mut table: VerifiedFactTable, proof: FunctionProof, session: ProofSession,
+                     hir: TypedHir, f: HirFunc, index: i64, revoked: bool) -> Option[VerifiedFactV1] {
+    if !proof.complete() { return None }
+    let goal = proof.bundle.goals.index_get(index)
+    let outcome = proof.outcomes.index_get(index)
+    let site = canonical_evidence_site(hir, f, proof.key, session, goal, session_ptr_bits(hir, session)) ?? { return None }
+    let descriptor = VcDescriptorV1.new(goal.goal_name, site, goal.kind, goal.semantic_smt,
+        Vec[String].new(), Vec[String].new(), PROOF_ENCODING_VERSION, session.policy, session.timeout_ms)
+    let fact = VerifiedFactV1.from_vc(descriptor, true) ?? { return None }
+    if !check_evidence(fact, outcome, site, session.target, true, true).eligible { return None }
+    if !table.insert(fact) { return None }
+    if revoked { let _ = table.revoke(site) }
+    if !check_published(table, outcome, site, session.target, true, true).eligible { return None }
+    if let Some(view) = table.lookup(site) { return Some(view[0]) }
+    return None
+}

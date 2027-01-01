@@ -6,18 +6,28 @@ import session_config.{CompileSessionConfig, compile_session_config_from_env, co
 import build_dag
 import build_cas
 import pir_abi_image
+import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
+import stage1.pir.abi_table.{abi_target, abi_windows}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.llvm_abi.{lil_check_abi}
 import stage1.pir.cbpir_cgu.{CbpirBackendShard, cbpir_coro_mode_enables_stackless}
 import std.mem.{ArenaMgr}
 import std.alloc.{SystemAllocator, Layout}
 import std.bytes.{BytesErr}
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.text.{contains, copy_string, parse_i64}
 import std.internal.rt.{keel_buf_free}
 import compile_baseline.r1_llvm_cgu_lifecycle.{r1_with_llvm_cgu}
 import std.task.native.{native_workers, WorkerScope, work_next, work_cancel}
-import direct_backend.{direct_emit_cgu_bytes, direct_resolve_mode, direct_resolve_target, direct_supported_target}
+import direct_backend.{
+    direct_aarch64_debug_enabled, direct_build_shared_debug_lines, direct_emit_cgu_bytes_shared,
+    direct_is_macos_arm64, direct_resolve_mode, direct_resolve_target, direct_supported_target,
+}
+import stage1.direct_aarch64.arm64_lower.{SharedDebugLineTableOwner}
 import stage1.direct_common.direct_types.{DirectMode}
+import llvm_cgu_analysis.{CguAnalysisOwner, CguAnalysisV1, build_cgu_analysis}
 
 const LIL_PIR_FLAG_ENTRY: u32 = 1
 const LIL_PIR_FLAG_LINE_TABLES: u32 = 2
@@ -110,13 +120,16 @@ extern "C" fn kova_llvm_bridge_cgu_get_target_info(cgu: *mut void, out: *mut Lil
 extern "C" fn kova_llvm_bridge_cgu_load_ir(cgu: *mut void, ir: *mut u8, count: usize, error: *mut u8) -> i32
 extern "C" fn kova_llvm_bridge_cgu_lower_pir(cgu: *mut void, pir_blob: *const u8, pir_size: usize,
                                              options: *const LilBridgePirOptions, error: *mut u8) -> i32
+extern "C" fn kova_llvm_bridge_cgu_lower_pir_analyzed(cgu: *mut void, pir_blob: *const u8, pir_size: usize,
+                                                      options: *const LilBridgePirOptions,
+                                                      analysis: *const CguAnalysisV1, error: *mut u8) -> i32
 extern "C" fn kova_llvm_bridge_cgu_optimize_sanitized(cgu: *mut void, opt: u32, sanitizer: u32, error: *mut u8) -> i32
 extern "C" fn kova_llvm_bridge_cgu_emit_ir(cgu: *mut void, output: *mut u8, error: *mut u8) -> i32
 extern "C" fn kova_llvm_bridge_cgu_emit_object(cgu: *mut void, output: *mut u8, dwo: *mut u8, error: *mut u8) -> i32
 extern "C" fn kova_llvm_bridge_cgu_destroy(cgu: *mut void)
 
 fn lil_bytes(capacity: i64) -> Result[DomainBytes, String] {
-    let mut storage = DomainBytes.try_with_capacity(capacity) catch { return Err("cannot allocate LLVM bridge argument storage") }
+    let mut storage = DomainBytes.owned_with_capacity(capacity) catch { return Err("cannot allocate LLVM bridge argument storage") }
     return Ok(storage)
 }
 
@@ -303,10 +316,32 @@ fn lil_pir_flags(lowering: LilLowerOptions, shared: bool, legacy_spawn: bool, de
     return flags
 }
 
+fn lil_check_link_abi(base: i64, size: i64, lowering: LilLowerOptions, shared: bool, sharded: bool) -> Result[void, String] {
+    let table = DomainMap[String, String].create()
+    defer table.drop()
+    let cur = CbpirCursor.open_raw(base, size) catch e { return Err(e.message()) }
+    lil_check_abi(cur, abi_target(lowering.target.triple))?
+    return abi_consistency_gate(table, base, size, AbiOptions {
+        target: lowering.target.triple + "/" + lowering.target.data_layout,
+        optimized: lowering.optimized, shared: shared, sharded: sharded,
+        export_only: lowering.export_only, package_object: lowering.package_object
+    })
+}
+
 pub fn lil_cgu_lower_pir_raw(cgu: LilCgu, blob_addr: i64, blob_len: i64,
                          lowering: LilLowerOptions, options: LilBackendOptions,
                          shared: bool, legacy_spawn: bool, defines_vtables: bool,
                          shard_fns: Option[DomainVec[u32]]) -> Result[bool, String] {
+    lil_check_link_abi(blob_addr, blob_len, lowering, shared, shard_fns.is_some())?
+    let analysis = build_cgu_analysis(blob_addr, blob_len)?
+    defer analysis.drop()
+    return lil_lower_checked_pir(cgu, blob_addr, blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, analysis.ptr_addr())
+}
+
+fn lil_lower_checked_pir(cgu: LilCgu, blob_addr: i64, blob_len: i64,
+                         lowering: LilLowerOptions, options: LilBackendOptions,
+                         shared: bool, legacy_spawn: bool, defines_vtables: bool,
+                         shard_fns: Option[DomainVec[u32]], analysis_addr: i64) -> Result[bool, String] {
     let opt_level = builtin.lossy_to[u32](options.opt_level)
     let mut flags = lil_pir_flags(lowering, shared, legacy_spawn, defines_vtables)
     if options.obs_mode == "off" { flags = flags | KOVA_OBS_PIR_FLAG_OFF }
@@ -344,13 +379,24 @@ pub fn lil_cgu_lower_pir_raw(cgu: LilCgu, blob_addr: i64, blob_len: i64,
     let opts_addr = lil_bytes_addr(opts_buf)
     let status = unsafe {
         ptr_store[LilBridgePirOptions](opts_addr, 0, pir_opts)
-        kova_llvm_bridge_cgu_lower_pir(
-            cgu.handle,
-            ptr.from_addr[*const u8](builtin.lossy_to[usize](blob_addr)),
-            builtin.lossy_to[usize](blob_len),
-            ptr.from_addr[*const LilBridgePirOptions](builtin.lossy_to[usize](opts_addr)),
-            cgu.error.as_mut_ptr(),
-        )
+        if analysis_addr != 0 {
+            kova_llvm_bridge_cgu_lower_pir_analyzed(
+                cgu.handle,
+                ptr.from_addr[*const u8](builtin.lossy_to[usize](blob_addr)),
+                builtin.lossy_to[usize](blob_len),
+                ptr.from_addr[*const LilBridgePirOptions](builtin.lossy_to[usize](opts_addr)),
+                ptr.from_addr[*const CguAnalysisV1](builtin.lossy_to[usize](analysis_addr)),
+                cgu.error.as_mut_ptr(),
+            )
+        } else {
+            kova_llvm_bridge_cgu_lower_pir(
+                cgu.handle,
+                ptr.from_addr[*const u8](builtin.lossy_to[usize](blob_addr)),
+                builtin.lossy_to[usize](blob_len),
+                ptr.from_addr[*const LilBridgePirOptions](builtin.lossy_to[usize](opts_addr)),
+                cgu.error.as_mut_ptr(),
+            )
+        }
     }
     lil_bridge_check(status, cgu.error, "lower CBPIR to LLVM IR")?
     let sess = compile_session_config_resolve(options.session)
@@ -369,14 +415,16 @@ pub fn lil_lower_options(options: LilBackendOptions, target: LilTarget, entry: b
         export_only: options.export_only, freestanding_archive: options.freestanding_archive,
         bench_profile: lil_bench_profile(options),
         size_level: options.opt_level,
+        strip_diagnostics: options.strip_diagnostics,
         // Mach-O sidecars read function lines from the object debug map
         // before strip, independently of optional dSYM generation.
-        line_tables: options.split_dwarf_name != "" ||
-                     (target.kind == 1 && options.sanitizer != 0) ||
-                     (target.kind == 1 && options.obs_mode != "off" && options.opt_level >= 2 &&
-                      contains(target.triple, "-apple-")) ||
-                     (target.kind == 1 && (options.opt_level == 0 || options.release_symbols)) ||
-                     (target.kind != 1 && options.wasm_debug),
+        line_tables: !options.strip_diagnostics &&
+                     (options.split_dwarf_name != "" ||
+                      (target.kind == 1 && options.sanitizer != 0) ||
+                      (target.kind == 1 && options.obs_mode != "off" && options.opt_level >= 2 &&
+                       contains(target.triple, "-apple-")) ||
+                      (target.kind == 1 && (options.opt_level == 0 || options.release_symbols)) ||
+                      (target.kind != 1 && options.wasm_debug)),
         split_dwarf_name: options.split_dwarf_name }
 }
 
@@ -390,8 +438,9 @@ fn lil_emit_loaded_object(cgu: LilCgu, options: LilBackendOptions,
 
 fn lil_try_direct(backend: LilBackend, input_id: String, blob_addr: i64, blob_len: i64,
                   triple: String, lowering: LilLowerOptions, options: LilBackendOptions,
-                  shared: bool, legacy_spawn: bool,
-                  shard_fns: Option[DomainVec[u32]], object: String) -> Result[bool, String] {
+                  shared: bool, legacy_spawn: bool, defines_vtables: bool,
+                  shard_fns: Option[DomainVec[u32]], object: String,
+                  debug_lines_addr: i64) -> Result[bool, String] {
     let sess = compile_session_config_resolve(options.session)
     let mode = direct_resolve_mode(options.direct_backend, sess.debug_backend)
     if mode == DirectMode.Off { return Ok(false) }
@@ -411,8 +460,8 @@ fn lil_try_direct(backend: LilBackend, input_id: String, blob_addr: i64, blob_le
     let cgu_trace = sess.cgu_timings
     let direct_trace = sess.direct_trace
     let t0 = lil_now()
-    let obj = direct_emit_cgu_bytes(blob_addr, blob_len, triple, lowering.entry, lowering.export_only,
-        shard_fns) catch err {
+    let obj = direct_emit_cgu_bytes_shared(blob_addr, blob_len, triple, lowering.entry, lowering.export_only,
+        shard_fns, debug_lines_addr, defines_vtables) catch err {
         if mode == DirectMode.DirectStrict || !err.is_fallback() {
             return Err(err.message_for(err_prefix))
         }
@@ -439,13 +488,13 @@ fn lil_emit_pir_object_llvm(backend: LilBackend, cgu: LilCgu, blob_addr: i64, bl
                             lowering: LilLowerOptions, options: LilBackendOptions,
                             shared: bool, legacy_spawn: bool, defines_vtables: bool,
                             shard_fns: Option[DomainVec[u32]], object: String,
-                            storage: DomainVec[DomainBytes]) -> Result[void, String] {
+                            storage: DomainVec[DomainBytes], analysis_addr: i64) -> Result[void, String] {
     let sess = compile_session_config_resolve(options.session)
     let cgu_trace = sess.cgu_timings
     let t0 = if cgu_trace { lil_now() } else { 0 }
     let lower_start = lil_now()
-    let need_opt = lil_cgu_lower_pir_raw(cgu, blob_addr, blob_len, lowering, options,
-        shared, legacy_spawn, defines_vtables, shard_fns)?
+    let need_opt = lil_lower_checked_pir(cgu, blob_addr, blob_len, lowering, options,
+        shared, legacy_spawn, defines_vtables, shard_fns, analysis_addr)?
     lil_tick(backend, 1, lower_start)
     let t1 = if cgu_trace { lil_now() } else { 0 }
     let cg_start = lil_now()
@@ -467,12 +516,15 @@ pub fn lil_emit_pir_object(backend: LilBackend, cgu: LilCgu, blob_addr: i64, blo
                        shared: bool, legacy_spawn: bool, defines_vtables: bool,
                        shard_fns: Option[DomainVec[u32]], object: String,
                        storage: DomainVec[DomainBytes]) -> Result[void, String] {
+    lil_check_link_abi(blob_addr, blob_len, lowering, shared, shard_fns.is_some())?
     if lil_try_direct(backend, cgu.input_id, blob_addr, blob_len, cgu.target.triple,
-        lowering, options, shared, legacy_spawn, shard_fns, object)? {
+        lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, object, 0)? {
         return Ok(void)
     }
+    let analysis = build_cgu_analysis(blob_addr, blob_len)?
+    defer analysis.drop()
     return lil_emit_pir_object_llvm(backend, cgu, blob_addr, blob_len, lowering, options,
-        shared, legacy_spawn, defines_vtables, shard_fns, object, storage)
+        shared, legacy_spawn, defines_vtables, shard_fns, object, storage, analysis.ptr_addr())
 }
 
 pub fn lil_configured_cgus_for(sess: CompileSessionConfig) -> Result[i64, String] {
@@ -510,7 +562,7 @@ pub fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, t
 pub fn lil_can_shard_release(options: LilBackendOptions, kind: u32, target: LilTarget) -> bool {
     return options.release_cgus && kind == 1 && (options.opt_level == 2 || options.opt_level == 3) &&
         !options.self_link && !options.release_symbols && !options.require_materialization &&
-        options.keep_object == "" && options.split_dwarf_name == "" && !contains(target.triple, "-windows-")
+        options.keep_object == "" && options.split_dwarf_name == "" && !abi_windows(abi_target(target.triple))
 }
 
 struct LilShardWork {
@@ -545,15 +597,16 @@ fn lil_claim_shard(work: LilShardWork, cache: LilCacheConfig, ops: Option[LilCac
 }
 
 fn lil_compile_shard(backend: LilBackend, blob_addr: i64, blob_len: i64, work: LilShardWork,
-                     kind: u32, target: LilTarget, legacy_spawn: bool) -> Result[void, String] {
+                     kind: u32, target: LilTarget, legacy_spawn: bool, analysis_addr: i64,
+                     debug_lines_addr: i64) -> Result[void, String] {
     let shard = work.shard
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let input_id = i64_text(shard.index) + "/" + i64_text(shard.count)
     let lowering = lil_lower_options(work.options, target, shard.defines_vtables && (kind == 1 || kind == 3))
     if lil_try_direct(backend, input_id, blob_addr, blob_len, target.triple,
-        lowering, work.options, kind == 2, legacy_spawn && shard.lower_coroutines,
-        Some(shard.fn_ids), work.object)? {
+        lowering, work.options, kind == 2, legacy_spawn && shard.lower_coroutines, shard.defines_vtables,
+        Some(shard.fn_ids), work.object, debug_lines_addr)? {
         return Ok(void)
     }
     return r1_with_llvm_cgu(
@@ -564,7 +617,7 @@ fn lil_compile_shard(backend: LilBackend, blob_addr: i64, blob_len: i64, work: L
             cgu.input_id = input_id
             return lil_emit_pir_object_llvm(backend, cgu, blob_addr, blob_len, lowering, work.options,
                 kind == 2, legacy_spawn && shard.lower_coroutines, shard.defines_vtables,
-                Some(shard.fn_ids), work.object, storage)
+                Some(shard.fn_ids), work.object, storage, analysis_addr)
         })
 }
 
@@ -654,11 +707,14 @@ fn lil_precheck_lookups(shards: DomainVec[CbpirBackendShard], cache_root: String
 }
 
 // One caller-owned row per worker. All workers share the single immutable
-// CBPIR blob pointer (blob_addr, blob_len) read-only with zero cloning.
+// CBPIR blob pointer (blob_addr, blob_len), CguAnalysisV1 pointer (analysis_addr),
+// and SharedDebugLineTable pointer (debug_lines_addr) read-only with zero cloning.
 struct LilShardJob {
     missed: DomainVec[LilShardWork],
     blob_addr: i64,
     blob_len: i64,
+    analysis_addr: i64,
+    debug_lines_addr: i64,
     kind: u32,
     target: LilTarget,
     legacy_spawn: bool,
@@ -687,7 +743,7 @@ fn lil_run_shards(arg: *mut void) {
         let status = with (mem: arena) {
             let backend = lil_backend_create(LilRoots {}, LilHooks { release_sidecar: None })
             defer lil_backend_destroy(backend)
-            let compiled = lil_compile_shard(backend, job.blob_addr, job.blob_len, work, job.kind, job.target, job.legacy_spawn)
+            let compiled = lil_compile_shard(backend, job.blob_addr, job.blob_len, work, job.kind, job.target, job.legacy_spawn, job.analysis_addr, job.debug_lines_addr)
             job.lower_us += lil_backend_last_timing_us(backend, 1)
             job.codegen_us += lil_backend_last_timing_us(backend, 2)
             compiled
@@ -707,7 +763,7 @@ fn lil_run_shards(arg: *mut void) {
 
 fn lil_compile_misses(mut backend: LilBackend, blob_addr: i64, blob_len: i64,
                       missed: DomainVec[LilShardWork], jobs: i64, kind: u32, target: LilTarget,
-                      legacy_spawn: bool) -> Result[void, String] {
+                      legacy_spawn: bool, analysis_addr: i64, debug_lines_addr: i64) -> Result[void, String] {
     let count = missed.len()
     if count == 0 { return Ok(void) }
     let workers = if count < jobs { count } else { jobs }
@@ -721,6 +777,7 @@ fn lil_compile_misses(mut backend: LilBackend, blob_addr: i64, blob_len: i64,
         let job = LilShardJob {
             failed_ticket: -1, error: None,
             missed: missed, blob_addr: blob_addr, blob_len: blob_len,
+            analysis_addr: analysis_addr, debug_lines_addr: debug_lines_addr,
             kind: kind, target: target, legacy_spawn: legacy_spawn,
         }
         for i in 0..workers { unsafe { ptr_store[LilShardJob](rows + i * stride, 0, job) } }
@@ -729,7 +786,7 @@ fn lil_compile_misses(mut backend: LilBackend, blob_addr: i64, blob_len: i64,
         dispatched = unsafe { run(count, workers, rows, entry) }
     }
     if !dispatched {
-        for work in missed { lil_compile_shard(backend, blob_addr, blob_len, work, kind, target, legacy_spawn)? }
+        for work in missed { lil_compile_shard(backend, blob_addr, blob_len, work, kind, target, legacy_spawn, analysis_addr, debug_lines_addr)? }
         return Ok(void)
     }
     let mut completed = 0
@@ -905,9 +962,10 @@ fn lil_publish_misses(missed: DomainVec[LilShardWork], jobs: i64, cache_root: St
 fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i64,
                            vtable_count: i64, shards: DomainVec[CbpirBackendShard], jobs: i64,
                            options: LilBackendOptions, kind: u32, target: LilTarget,
-                           legacy_spawn: bool, scratch: String, cache: LilCacheConfig,
+                           legacy_spawn: bool, cache: LilCacheConfig,
                            ops: Option[LilCacheServices], dwarf: bool,
-                           objects: DomainVec[String], keys: DomainVec[String]) -> Result[String, String] {
+                           objects: DomainVec[String], keys: DomainVec[String],
+                           scratch_out: DomainVec[String], cleanup_paths: DomainVec[String]) -> Result[String, String] {
     let all_work = DomainVec[LilShardWork].new()
     defer all_work.drop()
     defer {
@@ -925,9 +983,15 @@ fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i6
     } else { false }
     let vt_per_entry = if options.opt_level == 0 { 4 } else { 1 }
     let vtable_weight = vtable_count * vt_per_entry
+    let mut scratch = ""
+    if ops.is_none() {
+        scratch = lil_object_scratch("keel-cgu-", options)
+        if scratch == "" { return Err("cannot create CGU scratch directory") }
+        scratch_out.push(scratch)
+    }
     for i in 0..shards.len() {
         let shard = shards.index_get(i)
-        let object = host_path_join(scratch, "module-" + i64_text(shard.index) + ".o")
+        let object = if scratch != "" { host_path_join(scratch, "module-" + i64_text(shard.index) + ".o") } else { "" }
         let weight = shard.weight + (if shard.defines_vtables { vtable_weight } else { 0 })
         let work = LilShardWork { shard: shard, options: options, object: object, work_index: i, weight: weight }
         if prechecked && prechecked_paths.index_get(i) != "" {
@@ -944,13 +1008,49 @@ fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i6
     for work in all_work {
         if work.cached == "" { missed.push(work) }
     }
+    if missed.len() > 0 {
+        if scratch == "" {
+            scratch = lil_object_scratch("keel-cgu-", options)
+            if scratch == "" { return Err("cannot create CGU scratch directory") }
+            scratch_out.push(scratch)
+        }
+        for mi in 0..missed.len() {
+            let mut mw = missed.index_get(mi)
+            if mw.object == "" {
+                mw.object = host_path_join(scratch, "module-" + i64_text(mw.shard.index) + ".o")
+                if dwarf && ops.is_some() { mw.options.split_dwarf_output = mw.object + ".dwo" }
+                let _ = missed.set(mi, mw)
+                let _ = all_work.set(mw.work_index, mw)
+            }
+            cleanup_paths.push(mw.object)
+        }
+    }
     if missed.len() > 1 {
         missed.sort_by(|a: LilShardWork, b: LilShardWork| {
             if a.weight == b.weight { return a.shard.index < b.shard.index }
             return a.weight > b.weight
         })
     }
-    lil_compile_misses(backend, blob_addr, blob_len, missed, jobs, kind, target, legacy_spawn)?
+    let mut analysis: Option[CguAnalysisOwner] = None
+    if missed.len() > 0 {
+        analysis = Some(build_cgu_analysis(blob_addr, blob_len)?)
+    }
+    defer {
+        if let Some(an) = analysis { an.drop() }
+    }
+    let analysis_addr: i64 = if let Some(an) = analysis { an.ptr_addr() } else { 0 }
+    let mut debug_lines: Option[SharedDebugLineTableOwner] = None
+    if missed.len() > 0 && kind != 2 && options.opt_level == 0 &&
+       options.sanitizer == 0 && !options.sanitize_mem &&
+       direct_resolve_mode(options.direct_backend, sess.debug_backend) != DirectMode.Off &&
+       direct_is_macos_arm64(target.triple) && direct_aarch64_debug_enabled() {
+        debug_lines = Some(direct_build_shared_debug_lines(blob_addr, blob_len, "cgu.kova")?)
+    }
+    defer {
+        if let Some(dl) = debug_lines { dl.drop() }
+    }
+    let debug_lines_addr: i64 = if let Some(dl) = debug_lines { dl.ptr_addr() } else { 0 }
+    lil_compile_misses(backend, blob_addr, blob_len, missed, jobs, kind, target, legacy_spawn, analysis_addr, debug_lines_addr)?
     let t2 = if cgu_trace { lil_now() } else { 0 }
     let published_out = DomainVec[String].with_capacity(all_work.len())
     defer published_out.drop()
@@ -985,20 +1085,25 @@ pub fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: 
                    legacy_spawn: bool, storage: DomainVec[DomainBytes],
                    services: Option[LilCacheServices], cache: LilCacheConfig, manifest: String,
                    dwarf: bool) -> LilBackendResult {
-    let scratch = lil_object_scratch("keel-cgu-", options)
-    if scratch == "" { return lil_backend_status(3, "cannot create CGU scratch directory") }
+    // Each shard selects bodies from this same table, including cached shards.
+    lil_check_link_abi(blob_addr, blob_len, lil_lower_options(options, cgu.target, false), kind == 2, true) catch message {
+        return lil_backend_status(3, message)
+    }
     let objects = DomainVec[String].new()
     let keys = DomainVec[String].new()
+    let scratch_out = DomainVec[String].new()
+    let cleanup_paths = DomainVec[String].new()
     defer objects.drop()
     defer keys.drop()
+    defer scratch_out.drop()
+    defer cleanup_paths.drop()
     let mut retain = false
     defer {
-        if !retain {
-            for shard in shards {
-                let object = host_path_join(scratch, "module-" + i64_text(shard.index) + ".o")
+        if !retain && scratch_out.len() > 0 {
+            for object in cleanup_paths {
                 unsafe { keel_remove_file(object); keel_remove_file(object + ".dwo") }
             }
-            unsafe { keel_remove_dir(scratch) }
+            unsafe { keel_remove_dir(scratch_out.index_get(0)) }
         }
     }
     backend.timings.index_set(4, shards.len())
@@ -1006,7 +1111,7 @@ pub fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: 
     let sess = compile_session_config_resolve(options.session)
     let jobs = lil_shard_jobs(sess)
     let first_miss = lil_link_shards_dynamic(backend, blob_addr, blob_len, vtable_count, shards, jobs,
-        options, kind, cgu.target, legacy_spawn, scratch, cache, ops, dwarf, objects, keys) catch message {
+        options, kind, cgu.target, legacy_spawn, cache, ops, dwarf, objects, keys, scratch_out, cleanup_paths) catch message {
         return lil_backend_status(3, "CBPIR CGU codegen error: " + message)
     }
     if ops.is_some() && build_cas_trace_enabled() {

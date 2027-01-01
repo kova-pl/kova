@@ -270,3 +270,75 @@ fn lifecycle() {
     explicit.shutdown()
     let automatic = ParPool.new(3)
 }
+
+fn deep_overflow_trap(depth: i64, phase: *mut AtomicUsize, right_ran: *mut AtomicBool, trap_left: bool) {
+    if depth > 0 {
+        par.fork(|| {
+            deep_overflow_trap(depth - 1, phase, right_ran, trap_left)
+        }, || {})
+        return
+    }
+    par.fork(|| {
+        if trap_left {
+            unsafe { (*phase).store(2, .Release) }
+            let _ = fail_branch()
+        }
+    }, || {
+        unsafe { (*right_ran).store(true, .Release) }
+        if !trap_left {
+            unsafe { (*phase).store(2, .Release) }
+            let _ = fail_branch()
+        }
+    })
+}
+
+@test("trap at fork depth > 256 isolates overflow fallback and waits for outer stolen work")
+fn overflow_depth_trap() {
+    ParExecutor.thread_pool(2).with[void](|| {
+        // Case 1: left branch traps at overflow depth (> 256); right branch at overflow
+        // depth must still run and outer depth-0 stolen job must complete before unwind.
+        let mut phase_l = AtomicUsize.new(0)
+        let mut right_ran_l = AtomicBool.new(false)
+        let p_phase_l = unsafe { builtin.stack_addr(phase_l) }
+        let p_right_l = unsafe { builtin.stack_addr(right_ran_l) }
+        let res_l = isolate[void](|| {
+            let _ = par.join[i64, i64](|| {
+                while unsafe { (*p_phase_l).load(.Acquire) } == 0 {}
+                deep_overflow_trap(270, p_phase_l, p_right_l, true)
+                0
+            }, || {
+                unsafe { (*p_phase_l).store(1, .Release) }
+                while unsafe { (*p_phase_l).load(.Acquire) } != 2 {}
+                let value = compute(7)
+                unsafe { (*p_phase_l).store(3, .Release) }
+                builtin.bitcast[i64](value)
+            })
+        })
+        assert_msg(res_l.is_err(), "overflow left trap lost")
+        assert_msg(right_ran_l.load(.Acquire), "overflow right branch skipped")
+        assert_msg(phase_l.load(.Acquire) == 3, "outer stolen work unfinished on overflow left trap")
+
+        // Case 2: right branch traps at overflow depth (> 256).
+        let mut phase_r = AtomicUsize.new(0)
+        let mut right_ran_r = AtomicBool.new(false)
+        let p_phase_r = unsafe { builtin.stack_addr(phase_r) }
+        let p_right_r = unsafe { builtin.stack_addr(right_ran_r) }
+        let res_r = isolate[void](|| {
+            let _ = par.join[i64, i64](|| {
+                while unsafe { (*p_phase_r).load(.Acquire) } == 0 {}
+                deep_overflow_trap(270, p_phase_r, p_right_r, false)
+                0
+            }, || {
+                unsafe { (*p_phase_r).store(1, .Release) }
+                while unsafe { (*p_phase_r).load(.Acquire) } != 2 {}
+                let value = compute(7)
+                unsafe { (*p_phase_r).store(3, .Release) }
+                builtin.bitcast[i64](value)
+            })
+        })
+        assert_msg(res_r.is_err(), "overflow right trap lost")
+        assert_msg(right_ran_r.load(.Acquire), "overflow right branch did not run")
+        assert_msg(phase_r.load(.Acquire) == 3, "outer stolen work unfinished on overflow right trap")
+        assert(sample() == 17)
+    })
+}

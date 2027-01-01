@@ -108,10 +108,17 @@ def _flat(text: str) -> str:
 def _normalize(text: str) -> str:
     """Collapse whitespace and strip checkout-local absolute paths for portability."""
     flat = _flat(text)
-    for prefix, label in ((str(ROOT), "<repo>"), (str(HERE), "<fixtures>")):
-        flat = flat.replace(prefix + "/", "").replace(prefix, "")
-        flat = flat.replace(prefix + "\\", "").replace(prefix, "")
+    for root in (ROOT, HERE):
+        native = str(root)
+        for prefix in {native, root.as_posix(), native.replace("/", "\\"), native.replace("\\", "/")}:
+            flags = re.IGNORECASE if len(prefix) >= 2 and prefix[1] == ":" else 0
+            flat = re.sub(re.escape(prefix) + r"[/\\]?", "", flat, flags=flags)
     return flat
+
+
+def _diagnostic_site(text: str) -> str:
+    """Keep only the stable diagnostic header from the human renderer's caret output."""
+    return text.splitlines()[0] if text else ""
 
 
 class BoundedBudgetTest(unittest.TestCase):
@@ -143,7 +150,7 @@ class BoundedBudgetTest(unittest.TestCase):
             env=_env(budget),
             capture_output=True,
             text=True,
-            encoding="utf8",
+            encoding="utf-8",
             errors="replace",
             timeout=timeout,
         )
@@ -154,7 +161,7 @@ class BoundedBudgetTest(unittest.TestCase):
         if output.exists():
             output.unlink()
         proc = self.run_kova("check", str(path), f"--emit-analysis={output}", budget=budget)
-        document = json.loads(output.read_text(encoding="utf8")) if output.exists() else None
+        document = json.loads(output.read_text(encoding="utf-8")) if output.exists() else None
         return proc, document
 
     def build(self, path: Path, *, budget: int | None = None,
@@ -173,7 +180,7 @@ class BoundedBudgetTest(unittest.TestCase):
 
     def write_scratch(self, name: str, source: str) -> Path:
         path = self.temp / name
-        path.write_text(source, encoding="utf8", newline="\n")
+        path.write_text(source, encoding="utf-8", newline="\n")
         return path
 
     def scratch_build(self, name: str, source: str, *,
@@ -276,12 +283,12 @@ class BoundedBudgetTest(unittest.TestCase):
             self.assertIsNone(document, "exhaustion must not publish a partial analysis document")
             text = proc.stdout + proc.stderr
             self.assertIn("E0202", text)
+            self.assertRegex(text, r"overflow\.kova:21:8: error\[E0202\]:")
             self.assertIn("specialization limit (3) exceeded", text)
             self.assertIn("while instantiating `lt`", text)
-            self.assertIn("kov1990.budget.overflow", text)
             self.assertNotIn("E0721", text)
             self.assertNotIn("keel_env_get", text)
-            runs.append(_normalize(text))
+            runs.append(_normalize(_diagnostic_site(text)))
         self.assertEqual(runs[0], runs[1], "budget diagnostic must be deterministic")
         self.facts["budgets"]["overflow_diagnostic"] = runs[0]
 
@@ -310,7 +317,9 @@ class BoundedBudgetTest(unittest.TestCase):
         self.assertTrue(self.succeeds(STD_BASELINE, 6, "std-6"))
         proc, _ = self.build(STD_BASELINE, budget=5, label="std-msg")
         text = proc.stdout + proc.stderr
-        self.assertIn("std.math", text)
+        source = (ROOT / "std/math/math.kova").read_text(encoding="utf-8").splitlines()
+        line, = [i for i, code in enumerate(source, 1) if "builtin.bitcast[i128](decode_be[16](bytes))" in code]
+        self.assertRegex(text, rf"std/math/math\.kova:{line}:34: error\[E0202\]:")
         self.assertIn("specialization limit (5) exceeded", text)
         self.assertRegex(text, "instantiating `(encode|decode)_be`")
         self.facts["budgets"]["std_baseline_specs"] = STD_BASELINE_SPECS
@@ -373,14 +382,16 @@ class BoundedBudgetTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIsNotNone(document)
         self.assertEqual(len([s for s in document["symbols"] if s.get("synthetic")]), 2)
-        # The host API is reachable and compiled into the specialization's KIR body when called.
+        # Count declarations owned by the fixture, excluding imports such as std.cmp.memcmp.
+        externs = [s["link_name"] for s in document["symbols"]
+                   if s.get("is_extern") and s["package"] == "kov1990.counterfactuals.host_import"]
+        self.assertEqual(externs, ["keel_env_get"])
         self.assertNotIn("keel_env_get", "".join(
             json.dumps(s.get("kir_body")) for s in document["symbols"] if s.get("synthetic")))
-        self.assertGreaterEqual(len([s for s in document["symbols"] if s.get("is_extern")]), 1)
         self.facts["counterfactuals"]["host_import"] = {
             "specializations": 2,
             "host_symbol_in_bodies": 0,
-            "extern_symbols": len([s for s in document["symbols"] if s.get("is_extern")]),
+            "extern_symbols": len(externs),
         }
 
     def test_16_direct_host_read_is_build_rejected(self) -> None:
@@ -396,13 +407,14 @@ class BoundedBudgetTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         assert document is not None
         self.assertEqual([Path(source["path"]).name for source in document["sources"]],
-                         ["generic.kova"])
+                         ["generic.kova", "cmp.kova", "relations.kova"])
         self.assertEqual([source["package"] for source in document["sources"]],
-                         ["kov1990.families.generic"])
+                         ["kov1990.families.generic", "std.cmp", "std.cmp"])
         self.assertEqual(document["target_triple"], document["target_triple"])
         self.facts["traceability"] = {
             "fixture_package": "kov1990.families.generic",
             "fixture_source": FAMILIES["generic"].relative_to(ROOT).as_posix(),
+            "fixture_dependencies": ["std/cmp/cmp.kova (PartialOrd bound)", "std/cmp/relations.kova"],
             "budget_input": "KOVA_MONO_MAX_SPECS",
             "budget_source": "compiler/kova_hir_mono.kova:2497",
             "diagnostic_site": "compiler/kova_hir_mono.kova:2663-2665 (E0202)",
@@ -437,12 +449,14 @@ class BoundedBudgetTest(unittest.TestCase):
     def test_19_reference_matches(self) -> None:
         actual = json.dumps(self.facts, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         if self.record:
-            REFERENCE_PATH.write_text(actual, encoding="utf8", newline="\n")
+            REFERENCE_PATH.write_text(actual, encoding="utf-8", newline="\n")
             return
-        self.assertEqual(REFERENCE_PATH.read_text(encoding="utf8"), actual,
+        self.assertEqual(REFERENCE_PATH.read_text(encoding="utf-8"), actual,
                          "reference drift; rerun with --record to accept a reviewed change")
 
 
 if __name__ == "__main__":
     _consume_compiler_arg()
+    if RECORD_FLAG in sys.argv:
+        sys.argv.remove(RECORD_FLAG)
     unittest.main()

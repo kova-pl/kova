@@ -1,0 +1,184 @@
+// verify_cmd: python3 -B tests/verify/sys_verify_tlc/test_sys_verify.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
+//! Deterministic SV04 output. All identifiers have a namespace prefix.
+//! A separate negated invariant per cover goal asks TLC for a witness.
+package kova_verify
+
+import std.collections.{Vec}
+import std.fs.{OsFs, path_join, path_basename, path_dirname}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import json_ast.{JsonArena, j_kind, j_at, j_len, j_get, j_str, j_bool, J_STR, J_BOOL}
+import sys_model.{SystemModel, Rule, Location, field, quote}
+
+pub struct Cover {
+    pub operator: String,
+    pub filename: String,
+    pub config: String,
+}
+
+pub struct Artifacts {
+    pub module: String,
+    pub config: String,
+    pub mapping: String,
+    pub manifest: String,
+    pub covers: Vec[Cover],
+}
+
+fn literal(a: JsonArena, node: i64) -> String {
+    if j_kind(a, node) == J_BOOL { return if j_bool(a, node) { "TRUE" } else { "FALSE" } }
+    if j_kind(a, node) == J_STR { return quote(j_str(a, node)) }
+    return j_str(a, node)
+}
+
+fn domain(a: JsonArena, node: i64) -> String {
+    if j_kind(a, node) == J_STR { return "BOOLEAN" }
+    let mut result = "{"
+    for i in 0..j_len(a, node) {
+        if i != 0 { result = result + ", " }
+        result = result + literal(a, j_at(a, node, i))
+    }
+    return result + "}"
+}
+
+fn predicate(a: JsonArena, node: i64) -> String {
+    if j_kind(a, node) == J_BOOL { return literal(a, node) }
+    let mut result = "("
+    for i in 0..j_len(a, node) {
+        if i > 0 { result = result + " /\\ " }
+        let key = field(a, node, i)
+        let v = j_at(a, node, i)
+        if key == "not" {
+            result = result + "~" + predicate(a, v)
+        } else if key == "any" || key == "all" {
+            result = result + "("
+            for k in 0..j_len(a, v) {
+                if k > 0 { result = result + (if key == "any" { " \\/ " } else { " /\\ " }) }
+                result = result + predicate(a, j_at(a, v, k))
+            }
+            result = result + ")"
+        } else {
+            result = result + "v_" + key + " = " + literal(a, v)
+        }
+    }
+    return result + ")"
+}
+
+pub fn operator_name(rule: Rule) -> String {
+    if rule.kind == "actions" { return "A_" + rule.name }
+    if rule.kind == "invariants" { return "I_" + rule.name }
+    if rule.kind == "liveness" { return "L_" + rule.name }
+    return "C_" + rule.name
+}
+
+pub fn span_json(span: Location) -> String {
+    return "{\"file\":" + quote(span.file) + ",\"line\":" + fmt_i64(span.line) + ",\"col\":" + fmt_i64(span.col) + "}"
+}
+
+fn action_body(m: SystemModel, rule: Rule) -> String {
+    let mut body = "\n    /\\ " + predicate(m.doc, rule.predicate)
+    for i in 0..j_len(m.doc, m.variables) {
+        let key = field(m.doc, m.variables, i)
+        let value = j_get(m.doc, rule.updates, key)
+        if value < 0 {
+            body = body + "\n    /\\ UNCHANGED v_" + key
+        } else {
+            body = body + "\n    /\\ v_" + key + "' = " + literal(m.doc, value)
+        }
+    }
+    return body
+}
+
+pub fn render(m: SystemModel) -> Artifacts {
+    let mut names = ""
+    let mut types = ""
+    for i in 0..j_len(m.doc, m.variables) {
+        let key = "v_" + field(m.doc, m.variables, i)
+        if i > 0 { names = names + ", " }
+        names = names + key
+        types = types + "\n    /\\ " + key + " \\in " + domain(m.doc, j_at(m.doc, m.variables, i))
+    }
+    let mut tla = "---- MODULE System ----\nEXTENDS Naturals\nVARIABLES " + names + "\nvars == <<" + names + ">>\n"
+    tla = tla + "TypeOK ==" + types + "\nInit == TypeOK /\\ " + predicate(m.doc, m.init) + "\n"
+    let mut cfg = "SPECIFICATION Spec\nCHECK_DEADLOCK " + (if m.deadlock { "TRUE" } else { "FALSE" }) + "\nINVARIANT TypeOK\n"
+    let mut next = "Next =="
+    let mut spec = "Spec == Init /\\ [][Next]_vars"
+    let mut map = "{\"schema\":\"kova.sourcemap.v1\",\"operators\":{"
+    let mut covers = Vec[Cover].new()
+    let mut cover_hashes = ""
+    for i in 0..m.rules.len() {
+        let rule = m.rules.as_slice()[i..i + 1]
+        let op = operator_name(rule[0])
+        if i > 0 { map = map + "," }
+        map = map + quote(op) + ":" + span_json(rule[0].source)
+        tla = tla + op + " =="
+        if rule[0].kind == "actions" {
+            tla = tla + action_body(m, rule[0]) + "\n"
+            next = next + "\n    \\/ " + op
+            if rule[0].fair { spec = spec + "\n        /\\ WF_vars(" + op + ")" }
+        } else {
+            let expr = predicate(m.doc, rule[0].predicate)
+            if rule[0].kind == "invariants" {
+                tla = tla + " " + expr + "\n"
+                cfg = cfg + "INVARIANT " + op + "\n"
+            } else if rule[0].kind == "liveness" {
+                tla = tla + " []<>" + expr + "\n"
+                cfg = cfg + "PROPERTY " + op + "\n"
+            } else {
+                tla = tla + " ~" + expr + "\n"
+                // Keep case-sensitive TLA+ names out of filesystem paths.
+                let filename = "C_" + fmt_i64(covers.len()) + ".cfg"
+                let config = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT " + op + "\n"
+                cover_hashes = cover_hashes + "," + quote(filename) + ":" + quote(sha256_hex(config))
+                covers.push(Cover { operator: op, filename: filename, config: config })
+            }
+        }
+    }
+    tla = tla + next + "\n" + spec + "\n====\n"
+    map = map + "}}\n"
+    let manifest = "{\"schema\":\"kova.tla.manifest.v1\",\"model\":" + quote(m.name) +
+        ",\"input_sha256\":" + quote(m.input_sha256) + ",\"analysis_sha256\":" + quote(m.analysis_sha256) +
+        ",\"sha256\":{\"System.tla\":" + quote(sha256_hex(tla)) + ",\"System.cfg\":" + quote(sha256_hex(cfg)) +
+        ",\"sourcemap.json\":" + quote(sha256_hex(map)) + cover_hashes + "}}\n"
+    return Artifacts { module: tla, config: cfg, mapping: map, manifest: manifest, covers: move covers }
+}
+
+pub fn ensure_dir(dir: String) -> Result[void, String] {
+    if dir == "" { return Err("empty output path") }
+    if let Ok(existing) = OsFs.open(dir) {
+        existing.destroy()
+        return Ok(void)
+    }
+    let mut parent = path_dirname(dir)
+    let mut relative = path_basename(dir)
+    while true {
+        if let Ok(fs) = OsFs.open(parent) {
+            defer fs.destroy()
+            fs.mkdir_all(relative) catch { return Err("cannot create " + dir) }
+            return Ok(void)
+        }
+        let ancestor = path_dirname(parent)
+        if ancestor == parent { return Err("cannot open parent of " + dir) }
+        relative = path_join(path_basename(parent), relative)
+        parent = ancestor
+    }
+    return Err("cannot create output directory")
+}
+
+pub fn save(dir: String, name: String, content: String) -> Result[void, String] {
+    let fs = OsFs.open(dir) catch { return Err("cannot open " + dir) }
+    defer fs.destroy()
+    fs.write_atomic(name, content) catch { return Err("cannot write " + name) }
+    return Ok(void)
+}
+
+pub fn emit(dir: String, files: Artifacts) -> Result[void, String] {
+    ensure_dir(dir)?
+    save(dir, "System.tla", files.module)?
+    save(dir, "System.cfg", files.config)?
+    save(dir, "sourcemap.json", files.mapping)?
+    let covers = files.covers.as_slice()
+    for i in 0..covers.len() {
+        save(dir, covers[i].filename, covers[i].config)?
+    }
+    return save(dir, "manifest.json", files.manifest)
+}

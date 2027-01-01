@@ -26,6 +26,115 @@ struct JsonMember {
     raw: String,
 }
 
+@internal
+pub struct JsonFieldSlot {
+    pub text: String,
+    pub number: i64,
+}
+
+@internal
+pub enum JsonFieldKind {
+    Raw,
+    Text,
+    Flag,
+    Signed64,
+    Unsigned64,
+}
+
+fn json_struct_field_count[T]() -> i64 {
+    let mut n: i64 = 0
+    comptime for _f in meta.fields[T]() {
+        n += 1
+    }
+    return n
+}
+
+fn json_decode_struct_single_pass[T](cursor: JsonCursor) -> Result[T, JsonDecodeErr] {
+    cursor.expect_object_start()?
+    let mut seen: u64 = 0
+    let mut slots: [64]JsonFieldSlot = [JsonFieldSlot { text: "", number: 0 }; 64]
+    while true {
+        let Some(key) = cursor.next_object_key()? else { break }
+        let mut index: i64 = -1
+        let mut kind = JsonFieldKind.Raw
+        let mut fi: i64 = 0
+        comptime for f in meta.fields[T]() {
+            comptime if !f.attr_bool("json", "skip") && !f.attr_bool("json", "skip_deserializing") {
+                let single_alias = f.attr_str("json", "alias") ?? ""
+                if key == f.wire_name || (single_alias != "" && key == single_alias) || (f.aliases_json != "" && alias_matches(f.aliases_json, key)) {
+                    if index != -1 { return Err(JsonDecodeErr.TypeMismatch) }
+                    index = fi
+                    comptime if !f.custom_decoder {
+                        comptime if f.is_string { kind = JsonFieldKind.Text }
+                        else comptime if f.is_bool { kind = JsonFieldKind.Flag }
+                        else comptime if f.type_name == "i64" { kind = JsonFieldKind.Signed64 }
+                        else comptime if f.type_name == "u64" { kind = JsonFieldKind.Unsigned64 }
+                    }
+                }
+            }
+            fi += 1
+        }
+        if index < 0 { return Err(JsonDecodeErr.TypeMismatch) }
+        let bit = builtin.bitcast[u64](1) << builtin.bitcast[u64](index)
+        if (seen & bit) != 0 { return Err(JsonDecodeErr.InvalidSyntax) }
+        seen = seen | bit
+        let mut slot = JsonFieldSlot { text: "", number: 0 }
+        match kind {
+            JsonFieldKind.Text => {
+                slot.text = cursor.read_string()?
+            },
+            JsonFieldKind.Flag => {
+                slot.number = if cursor.read_bool()? { 1 } else { 0 }
+            },
+            JsonFieldKind.Signed64 => {
+                slot.number = cursor.read_i64()?
+            },
+            JsonFieldKind.Unsigned64 => {
+                slot.number = builtin.bitcast[i64](cursor.read_u64()?)
+            },
+            JsonFieldKind.Raw => {
+                slot.text = cursor.read_raw_value()?
+            },
+        }
+        slots[index] = slot
+    }
+    let mut out = meta.builder[T]()
+    let mut fi: i64 = 0
+    comptime for f in meta.fields[T]() {
+        let bit = builtin.bitcast[u64](1) << builtin.bitcast[u64](fi)
+        if (seen & bit) != 0 {
+            comptime if f.custom_decoder {
+                let dec = f.decode(slots[fi].text) catch { return Err(JsonDecodeErr.TypeMismatch) }
+                out.set(f, move dec)
+            } else comptime if f.is_string {
+                out.set(f, slots[fi].text)
+            } else comptime if f.is_bool {
+                out.set(f, slots[fi].number != 0)
+            } else comptime if f.type_name == "i64" {
+                out.set(f, slots[fi].number)
+            } else comptime if f.type_name == "u64" {
+                out.set(f, builtin.bitcast[u64](slots[fi].number))
+            } else {
+                let fcur = JsonCursor.create(slots[fi].text)
+                let dec = json_decode_child[f.Type](fcur)?
+                out.set(f, move dec)
+            }
+        } else {
+            comptime if f.has_default {
+                out.set(f, f.default_value)
+            } else comptime if f.is_optional {
+                out.set(f, None)
+            } else comptime if f.attr_bool("json", "default") {
+                out.set(f, derive_default[f.Type]())
+            } else {
+                return Err(JsonDecodeErr.MissingField)
+            }
+        }
+        fi += 1
+    }
+    return Ok(out.finish())
+}
+
 fn json_read_object_members(cursor: JsonCursor) -> Result[Vec[JsonMember], JsonDecodeErr] {
     cursor.expect_object_start()?
     let mut members = Vec[JsonMember].new()
@@ -51,7 +160,7 @@ fn json_write_elem[T](val: T, mut builder: JsonBuilder) -> void {
             builder.begin_array()
             let mut i: i64 = 0
             while i < val.len() {
-                json_write_elem[k.Element](val.index_get(i), mut builder)
+                json_write_elem[k.Element](val.as_slice()[i], mut builder)
                 i += 1
             }
             builder.end_array()
@@ -93,7 +202,7 @@ fn json_write_field[T](val: T, key: String, mut builder: JsonBuilder) -> void {
             builder.begin_field_array(key)
             let mut i: i64 = 0
             while i < val.len() {
-                json_write_elem[k.Element](val.index_get(i), mut builder)
+                json_write_elem[k.Element](val.as_slice()[i], mut builder)
                 i += 1
             }
             builder.end_array()
@@ -196,6 +305,23 @@ pub fn derive_json_to_string[T](val: T) -> String {
     return builder.finish()
 }
 
+fn json_member_matches[T](key: String) -> i64 {
+    let mut matches: i64 = 0
+    comptime for f in meta.fields[T]() {
+        comptime if !f.attr_bool("json", "skip") && !f.attr_bool("json", "skip_deserializing") {
+            comptime if f.flatten && !f.sensitive {
+                matches += json_member_matches[f.Type](key)
+            } else {
+                let alias = f.attr_str("json", "alias") ?? ""
+                if key == f.wire_name || (alias != "" && key == alias) || alias_matches(f.aliases_json, key) {
+                    matches += 1
+                }
+            }
+        }
+    }
+    return matches
+}
+
 fn json_decode_struct_from_members[T](members: []JsonMember) -> Result[T, JsonDecodeErr] {
     let mut out = meta.builder[T]()
     comptime for f in meta.fields[T]() {
@@ -208,10 +334,9 @@ fn json_decode_struct_from_members[T](members: []JsonMember) -> Result[T, JsonDe
                 let single_alias = f.attr_str("json", "alias") ?? ""
                 let mut i: i64 = 0
                 while i < members.len() {
-                    let item = members[i]
-                    if item.key == f.wire_name || (single_alias != "" && item.key == single_alias) || alias_matches(f.aliases_json, item.key) {
+                    if members[i].key == f.wire_name || (single_alias != "" && members[i].key == single_alias) || alias_matches(f.aliases_json, members[i].key) {
                         if !found.is_none() { return Err(JsonDecodeErr.InvalidSyntax) }
-                        found = Some(item.raw)
+                        found = Some(members[i].raw)
                     }
                     i += 1
                 }
@@ -301,8 +426,16 @@ pub fn derive_json_decode[T](cursor: JsonCursor) -> Result[T, JsonDecodeErr] {
             let value = meta.construct_struct[T](|f| json_decode_child[f.Type](cursor)?)
             return Ok(move value)
         } else comptime if meta.kind[T]() == TypeKind.Struct {
+            comptime if !meta.has_flattened_field[T]() {
+                if json_struct_field_count[T]() <= 64 {
+                    return json_decode_struct_single_pass[T](cursor)
+                }
+            }
             let members = json_read_object_members(cursor)?
             defer members.drop()
+            for i in 0..members.len() {
+                if json_member_matches[T](members[i].key) != 1 { return Err(JsonDecodeErr.TypeMismatch) }
+            }
             return json_decode_struct_from_members[T](members.as_slice())
         } else comptime if meta.is_unit_only_enum[T]() {
             let mut tag = ""

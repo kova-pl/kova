@@ -1,0 +1,748 @@
+//! Intrusive dynamic JoinSet[T] with O(1) completion, refcounted OwnedCancel
+//! generations (zero per-set TaskScope, zero deferred reapers), non-blocking
+//! Drop, and cooperative shielded shutdown.
+
+package std.task
+
+import rt.atomic.{atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64, atomic_fetch_sub_u64,
+                  atomic_fetch_or_u64}
+import std.collections.{Vec}
+import std.internal.rt.{keel_task_ambient_cancel}
+import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_unlock, keel_sync_resource_publish}
+import std.mem.{__alloc_state, __free_state}
+import std.time.{Deadline}
+
+/// Non-blocking poll result from `JoinSet.try_join_next`.
+pub enum JoinSetPoll[T] {
+    Empty,
+    Pending,
+    Ready(Result[T, JoinErr]),
+}
+
+// Refcounted cancel generation (protects OwnedCancel across concurrent spawn,
+// cancel_all/abort_all snapshots, and active children — freed cleanly on the
+// last thread to drop its reference with zero blocking or TLS fallback):
+//   offset 0:  next: i64     (intrusive link in ctrl.retired_head)
+//   offset 8:  oc: i64       (OwnedCancel pointer, immutable until destroyed)
+//   offset 16: refs: u64     (atomic: 1 list/cur ref + 1 per spawn/cancel/child)
+//   offset 24: canceled: u64 (atomic sticky flag)
+const JSG_NEXT_OFF: i64 = 0
+const JSG_OC_OFF: i64 = 8
+const JSG_REFS_OFF: i64 = 16
+const JSG_CANCELED_OFF: i64 = 24
+const JSG_SIZE: i64 = 32
+
+@no_suspend
+fn jsg_new(parent_cancel: i64) -> i64 {
+    let gen = __alloc_state(JSG_SIZE)
+    assert_msg(gen != 0, "cannot allocate JoinSet cancel generation")
+    let oc = oc_new(0)
+    if parent_cancel != 0 {
+        oc_attach_parent(oc, parent_cancel)
+    }
+    unsafe {
+        ptr_store[i64](gen + JSG_NEXT_OFF, 0, 0)
+        ptr_store[i64](gen + JSG_OC_OFF, 0, oc)
+    }
+    atomic_store_u64(builtin.lossy_to[usize](gen + JSG_REFS_OFF), 1, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](gen + JSG_CANCELED_OFF), 0, .Relaxed)
+    return gen
+}
+
+@no_suspend
+fn jsg_retain(gen: i64) -> void {
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](gen + JSG_REFS_OFF), 1)
+}
+
+@no_suspend
+fn jsg_cancel(gen: i64) -> void {
+    atomic_store_u64(builtin.lossy_to[usize](gen + JSG_CANCELED_OFF), 1, .Release)
+    let oc = unsafe { ptr_load[i64](gen + JSG_OC_OFF, 0) }
+    if oc != 0 {
+        oc_trigger(oc)
+    }
+}
+
+@no_suspend
+fn jsg_release(gen: i64) -> void {
+    if atomic_fetch_sub_u64(builtin.lossy_to[usize](gen + JSG_REFS_OFF), 1) == 1 {
+        let oc = unsafe { ptr_load[i64](gen + JSG_OC_OFF, 0) }
+        if oc != 0 {
+            oc_destroy(oc)
+        }
+        __free_state(gen)
+    }
+}
+
+// JoinSetCtrl layout (single allocation; offset 0 is keel_completion_t whose
+// striped resource lock protects active/completed lists, counters, and flags):
+//   offset 0:   comp: keel_completion_t (32 bytes, 0..32)
+//   offset 32:  refs: u64 (atomic: 1 for JoinSet + 1 per live child node)
+//   offset 40:  active_head: i64
+//   offset 48:  active_tail: i64
+//   offset 56:  done_head: i64
+//   offset 64:  done_tail: i64
+//   offset 72:  active_count: i64
+//   offset 80:  done_count: i64
+//   offset 88:  flags: u64 (JS_CLOSING = 1, JS_ABANDONED = 2)
+//   offset 96:  mgr_handle: i64
+//   offset 104: cur_gen: i64 (refcounted cancel generation; rotated on cancel_all/abort_all)
+//   offset 112: reserved: i64
+const JS_REFS_OFF: i64 = 32
+const JS_ACTIVE_HEAD_OFF: i64 = 40
+const JS_ACTIVE_TAIL_OFF: i64 = 48
+const JS_DONE_HEAD_OFF: i64 = 56
+const JS_DONE_TAIL_OFF: i64 = 64
+const JS_ACTIVE_COUNT_OFF: i64 = 72
+const JS_DONE_COUNT_OFF: i64 = 80
+const JS_FLAGS_OFF: i64 = 88
+const JS_MGR_OFF: i64 = 96
+const JS_CUR_GEN_OFF: i64 = 104
+const JS_CTRL_SIZE: i64 = 112
+
+const JS_CLOSING: u64 = 1
+const JS_ABANDONED: u64 = 2
+
+// Intrusive per-child node layout (ZERO per-child Channel / JoinHandle):
+//   offset 0:  prev: i64
+//   offset 8:  next: i64
+//   offset 16: ctrl: i64
+//   offset 24: state: u64 (atomic: JSN_ACTIVE=0, JSN_VALUE=1, JSN_CANCELED=2, JSN_TRAPPED=3, JSN_CANCEL_REQ=8)
+//   offset 32: payload: T (aligned up for align_of[T]() > 8)
+const JSN_PREV_OFF: i64 = 0
+const JSN_NEXT_OFF: i64 = 8
+const JSN_CTRL_OFF: i64 = 16
+const JSN_STATE_OFF: i64 = 24
+const JSN_HEADER_SIZE: i64 = 32
+
+const JSN_PHASE_MASK: u64 = 7
+const JSN_ACTIVE: u64 = 0
+const JSN_VALUE: u64 = 1
+const JSN_CANCELED: u64 = 2
+const JSN_TRAPPED: u64 = 3
+const JSN_CANCEL_REQ: u64 = 8
+
+@repr(.c)
+struct JoinSetCleanup {
+    previous: i64,
+    callback: i64,
+    context_address: i64,
+    kind: u32,
+    armed: u32,
+    node: i64,
+    gen: i64,
+    prev_cancel: i64,
+}
+
+@no_suspend
+@no_alloc
+fn jsn_payload_addr[T](node: i64) -> i64 {
+    let align = builtin.align_of[T]()
+    if align <= 8 {
+        return node + JSN_HEADER_SIZE
+    }
+    return (node + JSN_HEADER_SIZE + align - 1) & -align
+}
+
+@no_suspend
+fn jsn_new[T](ctrl: i64) -> i64 {
+    let align = builtin.align_of[T]()
+    let pad = if align <= 8 { 0 } else { align }
+    let size = if builtin.size_of[T]() == 0 { 0 } else { builtin.size_of[T]() }
+    let node = __alloc_state(JSN_HEADER_SIZE + size + pad)
+    assert_msg(node != 0, "cannot allocate JoinSet node")
+    unsafe {
+        ptr_store[i64](node + JSN_PREV_OFF, 0, 0)
+        ptr_store[i64](node + JSN_NEXT_OFF, 0, 0)
+        ptr_store[i64](node + JSN_CTRL_OFF, 0, ctrl)
+    }
+    atomic_store_u64(builtin.lossy_to[usize](node + JSN_STATE_OFF), JSN_ACTIVE, .Relaxed)
+    return node
+}
+
+@no_suspend
+fn js_ctrl_new(mgr_handle: i64) -> i64 {
+    let ctrl = __alloc_state(JS_CTRL_SIZE)
+    assert_msg(ctrl != 0, "cannot allocate JoinSet control block")
+    unsafe {
+        keel_completion_init(ctrl)
+        atomic_store_u64(builtin.lossy_to[usize](ctrl + JS_REFS_OFF), 1, .Relaxed)
+        ptr_store[i64](ctrl + JS_ACTIVE_HEAD_OFF, 0, 0)
+        ptr_store[i64](ctrl + JS_ACTIVE_TAIL_OFF, 0, 0)
+        ptr_store[i64](ctrl + JS_DONE_HEAD_OFF, 0, 0)
+        ptr_store[i64](ctrl + JS_DONE_TAIL_OFF, 0, 0)
+        ptr_store[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0, 0)
+        ptr_store[i64](ctrl + JS_DONE_COUNT_OFF, 0, 0)
+        ptr_store[u64](ctrl + JS_FLAGS_OFF, 0, 0)
+        ptr_store[i64](ctrl + JS_MGR_OFF, 0, mgr_handle)
+        ptr_store[i64](ctrl + JS_CUR_GEN_OFF, 0, 0)
+    }
+    return ctrl
+}
+
+@no_suspend
+fn js_ctrl_retain(ctrl: i64) -> void {
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](ctrl + JS_REFS_OFF), 1)
+}
+
+@no_suspend
+fn js_ctrl_release(ctrl: i64) -> void {
+    if atomic_fetch_sub_u64(builtin.lossy_to[usize](ctrl + JS_REFS_OFF), 1) == 1 {
+        let cur_gen = unsafe { ptr_load[i64](ctrl + JS_CUR_GEN_OFF, 0) }
+        if cur_gen != 0 {
+            jsg_release(cur_gen)
+        }
+        __free_state(ctrl)
+    }
+}
+
+@no_suspend
+fn js_list_push_tail_locked(head_addr: i64, tail_addr: i64, node: i64) -> void {
+    let tail = unsafe { ptr_load[i64](tail_addr, 0) }
+    unsafe {
+        ptr_store[i64](node + JSN_PREV_OFF, 0, tail)
+        ptr_store[i64](node + JSN_NEXT_OFF, 0, 0)
+        if tail != 0 {
+            ptr_store[i64](tail + JSN_NEXT_OFF, 0, node)
+        } else {
+            ptr_store[i64](head_addr, 0, node)
+        }
+        ptr_store[i64](tail_addr, 0, node)
+    }
+}
+
+@no_suspend
+fn js_list_unlink_locked(head_addr: i64, tail_addr: i64, node: i64) -> void {
+    let prev = unsafe { ptr_load[i64](node + JSN_PREV_OFF, 0) }
+    let next = unsafe { ptr_load[i64](node + JSN_NEXT_OFF, 0) }
+    unsafe {
+        if prev != 0 {
+            ptr_store[i64](prev + JSN_NEXT_OFF, 0, next)
+        } else {
+            ptr_store[i64](head_addr, 0, next)
+        }
+        if next != 0 {
+            ptr_store[i64](next + JSN_PREV_OFF, 0, prev)
+        } else {
+            ptr_store[i64](tail_addr, 0, prev)
+        }
+        ptr_store[i64](node + JSN_PREV_OFF, 0, 0)
+        ptr_store[i64](node + JSN_NEXT_OFF, 0, 0)
+    }
+}
+
+@no_suspend
+fn js_list_pop_head_locked(head_addr: i64, tail_addr: i64) -> i64 {
+    let head = unsafe { ptr_load[i64](head_addr, 0) }
+    if head == 0 { return 0 }
+    js_list_unlink_locked(head_addr, tail_addr, head)
+    return head
+}
+
+@no_suspend
+fn js_node_extract[T](node: i64) -> Result[T, JoinErr] {
+    let phase = atomic_load_u64(builtin.lossy_to[usize](node + JSN_STATE_OFF), .Acquire) & JSN_PHASE_MASK
+    let res: Result[T, JoinErr] = if phase == JSN_VALUE {
+        Ok(unsafe { ptr_load[T](jsn_payload_addr[T](node), 0) })
+    } else if phase == JSN_TRAPPED {
+        Err(JoinErr.Trapped)
+    } else {
+        Err(JoinErr.Canceled)
+    }
+    __free_state(node)
+    return move res
+}
+
+@no_suspend
+fn js_node_discard[T](node: i64) -> void {
+    let res = js_node_extract[T](node)
+    drop(move res)
+}
+
+@no_suspend
+fn js_complete_node(ctrl: i64, node: i64, phase: u64) -> bool {
+    let _ = atomic_fetch_or_u64(builtin.lossy_to[usize](node + JSN_STATE_OFF), phase)
+    let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+    js_list_unlink_locked(ctrl + JS_ACTIVE_HEAD_OFF, ctrl + JS_ACTIVE_TAIL_OFF, node)
+    let active = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) } - 1
+    unsafe { ptr_store[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0, active) }
+    let flags = unsafe { ptr_load[u64](ctrl + JS_FLAGS_OFF, 0) }
+    let abandoned = (flags & JS_ABANDONED) != 0
+    if !abandoned {
+        js_list_push_tail_locked(ctrl + JS_DONE_HEAD_OFF, ctrl + JS_DONE_TAIL_OFF, node)
+        let done = unsafe { ptr_load[i64](ctrl + JS_DONE_COUNT_OFF, 0) } + 1
+        unsafe { ptr_store[i64](ctrl + JS_DONE_COUNT_OFF, 0, done) }
+    }
+    let should_wake = (!abandoned) || active == 0
+    if should_wake {
+        unsafe { ptr_store[bool](ctrl, 0, true) }
+        unsafe { keel_sync_resource_publish(source, builtin.lossy_to[usize](ctrl), builtin.lossy_to[usize](ctrl + 8)) }
+    } else {
+        unsafe { keel_sync_resource_unlock(source) }
+    }
+    return abandoned
+}
+
+fn js_cleanup_on_unwind(address: i64, _reason: i32) -> void {
+    let guard = unsafe { ptr_load[JoinSetCleanup](address, 0) }
+    __free_state(address)
+    oc_restore_frame(guard.prev_cancel)
+    if guard.node != 0 {
+        let ctrl = unsafe { ptr_load[i64](guard.node + JSN_CTRL_OFF, 0) }
+        let abandoned = js_complete_node(ctrl, guard.node, JSN_TRAPPED)
+        if abandoned {
+            __free_state(guard.node)
+        }
+        if guard.gen != 0 {
+            jsg_release(guard.gen)
+        }
+        js_ctrl_release(ctrl)
+    }
+}
+
+fn js_push_trap_guard(node: i64, gen: i64, prev_cancel: i64) -> i64 {
+    let guard = __alloc_state(builtin.size_of[JoinSetCleanup]())
+    if guard == 0 { return 0 }
+    unsafe {
+        ptr_store[JoinSetCleanup](guard, 0, JoinSetCleanup {
+            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0,
+            node: node, gen: gen, prev_cancel: prev_cancel
+        })
+    }
+    let entry: extern "C" fn(i64, i32) -> void = |ctx_addr: i64, reason: i32| {
+        js_cleanup_on_unwind(ctx_addr, reason)
+    }
+    unsafe {
+        ptr_store[extern "C" fn(i64, i32) -> void](guard, 0, entry)
+        let code = ptr_load[i64](guard, 0)
+        keel_cleanup_push(guard, 0, code, guard)
+    }
+    return guard
+}
+
+fn js_pop_trap_guard(guard: i64) -> void {
+    if guard == 0 { return }
+    unsafe { keel_cleanup_pop(guard) }
+    __free_state(guard)
+}
+
+fn js_run_member[T: Send](ctrl: i64, gen: i64, node: i64, move body: send once fn() -> T) -> void {
+    let oc = unsafe { ptr_load[i64](gen + JSG_OC_OFF, 0) }
+    let cancel_req = (atomic_load_u64(builtin.lossy_to[usize](node + JSN_STATE_OFF), .Acquire) & JSN_CANCEL_REQ) != 0
+        || atomic_load_u64(builtin.lossy_to[usize](gen + JSG_CANCELED_OFF), .Acquire) != 0
+    if cancel_req || is_cancelled() {
+        if js_complete_node(ctrl, node, JSN_CANCELED) {
+            __free_state(node)
+        }
+        jsg_release(gen)
+        js_ctrl_release(ctrl)
+        return
+    }
+    let prev_cancel = oc_install_frame_only(oc)
+    if (atomic_load_u64(builtin.lossy_to[usize](node + JSN_STATE_OFF), .Acquire) & JSN_CANCEL_REQ) != 0
+        || atomic_load_u64(builtin.lossy_to[usize](gen + JSG_CANCELED_OFF), .Acquire) != 0
+        || is_cancelled() {
+        oc_restore_frame(prev_cancel)
+        if js_complete_node(ctrl, node, JSN_CANCELED) {
+            __free_state(node)
+        }
+        jsg_release(gen)
+        js_ctrl_release(ctrl)
+        return
+    }
+    let guard = js_push_trap_guard(node, gen, prev_cancel)
+    let value = body()
+    js_pop_trap_guard(guard)
+    oc_restore_frame(prev_cancel)
+    let post_cancel = (atomic_load_u64(builtin.lossy_to[usize](node + JSN_STATE_OFF), .Acquire) & JSN_CANCEL_REQ) != 0
+        || atomic_load_u64(builtin.lossy_to[usize](gen + JSG_CANCELED_OFF), .Acquire) != 0
+        || unsafe { keel_cancel_is_canceled(ptr.from_addr[*mut void](builtin.lossy_to[usize](oc))) }
+    if post_cancel {
+        drop(move value)
+        if js_complete_node(ctrl, node, JSN_CANCELED) {
+            __free_state(node)
+        }
+    } else {
+        if builtin.size_of[T]() > 0 {
+            unsafe { ptr_store[T](jsn_payload_addr[T](node), 0, move value) }
+        } else {
+            drop(move value)
+        }
+        if js_complete_node(ctrl, node, JSN_VALUE) {
+            js_node_discard[T](node)
+        }
+    }
+    jsg_release(gen)
+    js_ctrl_release(ctrl)
+}
+
+@no_suspend
+fn js_drain_completed_locked(ctrl: i64) -> i64 {
+    let head = unsafe { ptr_load[i64](ctrl + JS_DONE_HEAD_OFF, 0) }
+    unsafe {
+        ptr_store[i64](ctrl + JS_DONE_HEAD_OFF, 0, 0)
+        ptr_store[i64](ctrl + JS_DONE_TAIL_OFF, 0, 0)
+        ptr_store[i64](ctrl + JS_DONE_COUNT_OFF, 0, 0)
+    }
+    return head
+}
+
+fn js_discard_list[T](mut head: i64) -> void {
+    while head != 0 {
+        let next = unsafe { ptr_load[i64](head + JSN_NEXT_OFF, 0) }
+        js_node_discard[T](head)
+        head = next
+    }
+}
+
+// Retains the active cancel generation under lock, optionally rotates it out
+// so subsequent spawns get a fresh uncanceled generation, unlocks, and cancels
+// strictly outside the lock (G5). No raw unprotected pointer ever escapes!
+@no_suspend
+fn js_cancel_all_members(ctrl: i64, close_admission: bool, mark_abandoned: bool) -> void {
+    let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+    let mut flags = unsafe { ptr_load[u64](ctrl + JS_FLAGS_OFF, 0) }
+    if close_admission { flags = flags | JS_CLOSING }
+    if mark_abandoned { flags = flags | JS_ABANDONED }
+    unsafe { ptr_store[u64](ctrl + JS_FLAGS_OFF, 0, flags) }
+
+    let mut cur = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_HEAD_OFF, 0) }
+    while cur != 0 {
+        let _ = atomic_fetch_or_u64(builtin.lossy_to[usize](cur + JSN_STATE_OFF), JSN_CANCEL_REQ)
+        cur = unsafe { ptr_load[i64](cur + JSN_NEXT_OFF, 0) }
+    }
+
+    let cur_gen = unsafe { ptr_load[i64](ctrl + JS_CUR_GEN_OFF, 0) }
+    if cur_gen != 0 {
+        if !close_admission {
+            // Rotate cur_gen out; active children already hold refs and will
+            // release and destroy cur_gen + its OwnedCancel when they exit.
+            unsafe { ptr_store[i64](ctrl + JS_CUR_GEN_OFF, 0, 0) }
+        } else {
+            jsg_retain(cur_gen)
+        }
+    }
+    unsafe { keel_sync_resource_unlock(source) }
+
+    if cur_gen != 0 {
+        jsg_cancel(cur_gen)
+        jsg_release(cur_gen)
+    }
+}
+
+// Explicit synchronous cancel-and-drain (`JoinSet.shutdown`).
+fn js_shutdown_ctrl[T](ctrl: i64) -> void {
+    js_cancel_all_members(ctrl, true, true)
+    let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+    let completed = js_drain_completed_locked(ctrl)
+    unsafe { keel_sync_resource_unlock(source) }
+    js_discard_list[T](completed)
+
+    while true {
+        let s = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+        let active = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) }
+        if active == 0 {
+            unsafe { keel_sync_resource_unlock(s) }
+            break
+        }
+        unsafe { ptr_store[bool](ctrl, 0, false) }
+        unsafe { keel_sync_resource_unlock(s) }
+        let mut prev_depth: u32 = 0
+        let prev_deadline = unsafe {
+            kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
+        }
+        let st = unsafe { keel_completion_wait(ctrl, ptr.from_addr[*mut void](0), 0) }
+        unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
+        if st != 1 {
+            unsafe { keel_coro_yield() }
+        }
+    }
+    js_ctrl_release(ctrl)
+}
+
+// Completely non-blocking destructor path (`JoinSet.drop`): closes admission,
+// cancels active members via OwnedCancel, discards unread results immediately,
+// and releases ctrl ref. The last exiting child frees its gen and ctrl on
+// whichever thread it runs — zero blocking, zero reaper, zero TLS fallback!
+@no_suspend
+fn js_drop_ctrl[T](ctrl: i64) -> void {
+    js_cancel_all_members(ctrl, true, true)
+    let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+    let completed = js_drain_completed_locked(ctrl)
+    unsafe { keel_sync_resource_unlock(source) }
+    js_discard_list[T](completed)
+    js_ctrl_release(ctrl)
+}
+
+/// Dynamic, single-consumer task set backed by intrusive active and completed
+/// lists with zero per-child channel allocation and refcounted OwnedCancel
+/// generations.
+@unique
+pub struct JoinSet[T] {
+    ctrl: i64,
+}
+
+impl[T: Send] JoinSet[T] {
+    pub fn new(mgr: TaskMgr) -> JoinSet[T] {
+        return JoinSet[T] { ctrl: js_ctrl_new(mgr.handle) }
+    }
+
+    fn spawn_inner(self, move body: send once fn() -> T) -> Result[void, SpawnErr] {
+        let ctrl = self.ctrl
+        let mgr_handle = unsafe { ptr_load[i64](ctrl + JS_MGR_OFF, 0) }
+        if is_cancelled() { return Err(SpawnErr.Canceled) }
+
+        let node = jsn_new[T](ctrl)
+        let mut gen: i64 = 0
+        while gen == 0 {
+            let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+            let flags = unsafe { ptr_load[u64](ctrl + JS_FLAGS_OFF, 0) }
+            if (flags & JS_CLOSING) != 0 {
+                unsafe { keel_sync_resource_unlock(source) }
+                __free_state(node)
+                return Err(SpawnErr.ShuttingDown)
+            }
+            let existing = unsafe { ptr_load[i64](ctrl + JS_CUR_GEN_OFF, 0) }
+            if existing != 0 {
+                gen = existing
+                jsg_retain(gen)
+                js_list_push_tail_locked(ctrl + JS_ACTIVE_HEAD_OFF, ctrl + JS_ACTIVE_TAIL_OFF, node)
+                let act = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) } + 1
+                unsafe { ptr_store[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0, act) }
+                js_ctrl_retain(ctrl)
+                unsafe { keel_sync_resource_unlock(source) }
+                break
+            }
+            unsafe { keel_sync_resource_unlock(source) }
+
+            // Attach parent cancel strictly outside keel_sync_resource_lock (G5).
+            let ambient = unsafe { builtin.lossy_to[i64](builtin.addr(keel_task_ambient_cancel())) }
+            let fresh_gen = jsg_new(ambient)
+            let s2 = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+            let flags2 = unsafe { ptr_load[u64](ctrl + JS_FLAGS_OFF, 0) }
+            if (flags2 & JS_CLOSING) != 0 {
+                unsafe { keel_sync_resource_unlock(s2) }
+                jsg_release(fresh_gen)
+                __free_state(node)
+                return Err(SpawnErr.ShuttingDown)
+            }
+            let cur2 = unsafe { ptr_load[i64](ctrl + JS_CUR_GEN_OFF, 0) }
+            if cur2 == 0 {
+                unsafe { ptr_store[i64](ctrl + JS_CUR_GEN_OFF, 0, fresh_gen) }
+                gen = fresh_gen
+                jsg_retain(gen)
+                js_list_push_tail_locked(ctrl + JS_ACTIVE_HEAD_OFF, ctrl + JS_ACTIVE_TAIL_OFF, node)
+                let act = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) } + 1
+                unsafe { ptr_store[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0, act) }
+                js_ctrl_retain(ctrl)
+                unsafe { keel_sync_resource_unlock(s2) }
+                break
+            }
+            unsafe { keel_sync_resource_unlock(s2) }
+            jsg_release(fresh_gen)
+        }
+
+        let job: send once fn() -> void = move || {
+            js_run_member[T](ctrl, gen, node, move body)
+        }
+        let res = spawn_owned_always(mgr_handle, false, 0, move job)
+        match res {
+            Ok(_) => { return Ok(void) },
+            Err(err) => {
+                let s_fail = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+                js_list_unlink_locked(ctrl + JS_ACTIVE_HEAD_OFF, ctrl + JS_ACTIVE_TAIL_OFF, node)
+                let act2 = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) } - 1
+                unsafe { ptr_store[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0, act2) }
+                unsafe { keel_sync_resource_unlock(s_fail) }
+                __free_state(node)
+                jsg_release(gen)
+                js_ctrl_release(ctrl)
+                return Err(err)
+            },
+        }
+    }
+
+    pub fn spawn(self, move body: send once fn() -> T) -> Result[void, SpawnErr] {
+        return self.spawn_inner(move body)
+    }
+
+    @no_suspend
+    pub fn try_spawn(self, move body: send once fn() -> T) -> Result[void, SpawnErr] {
+        return self.spawn_inner(move body)
+    }
+
+    /// Waits for the next completed task outcome in completion order.
+    /// Returns `Ok(None)` when the set contains no unconsumed members.
+    pub fn join_next(self) -> Result[Option[Result[T, JoinErr]], WaitErr] {
+        return self.join_next_until(Deadline.none())
+    }
+
+    /// Waits up to `limit` for the next completed task outcome without
+    /// removing or canceling pending members on timeout or interruption.
+    pub fn join_next_until(self, limit: Deadline) -> Result[Option[Result[T, JoinErr]], WaitErr] {
+        let ctrl = self.ctrl
+        while true {
+            let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+            let node = js_list_pop_head_locked(ctrl + JS_DONE_HEAD_OFF, ctrl + JS_DONE_TAIL_OFF)
+            if node != 0 {
+                let done = unsafe { ptr_load[i64](ctrl + JS_DONE_COUNT_OFF, 0) } - 1
+                unsafe { ptr_store[i64](ctrl + JS_DONE_COUNT_OFF, 0, done) }
+                if done == 0 {
+                    unsafe { ptr_store[bool](ctrl, 0, false) }
+                }
+                unsafe { keel_sync_resource_unlock(source) }
+                return Ok(Some(js_node_extract[T](node)))
+            }
+            let active = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) }
+            if active == 0 {
+                unsafe { ptr_store[bool](ctrl, 0, false) }
+                unsafe { keel_sync_resource_unlock(source) }
+                return Ok(None)
+            }
+            unsafe { ptr_store[bool](ctrl, 0, false) }
+            unsafe { keel_sync_resource_unlock(source) }
+
+            match tr_check_interrupted(limit) {
+                Some(err) => { return Err(err) },
+                None => {},
+            }
+            let status = unsafe {
+                keel_completion_wait(ctrl, keel_task_ambient_cancel(), limit.as_ns())
+            }
+            if status != 1 {
+                let s2 = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+                let late = js_list_pop_head_locked(ctrl + JS_DONE_HEAD_OFF, ctrl + JS_DONE_TAIL_OFF)
+                if late != 0 {
+                    let done = unsafe { ptr_load[i64](ctrl + JS_DONE_COUNT_OFF, 0) } - 1
+                    unsafe { ptr_store[i64](ctrl + JS_DONE_COUNT_OFF, 0, done) }
+                    unsafe { keel_sync_resource_unlock(s2) }
+                    return Ok(Some(js_node_extract[T](late)))
+                }
+                let act2 = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) }
+                unsafe { keel_sync_resource_unlock(s2) }
+                if act2 == 0 { return Ok(None) }
+                return Err(tr_wait_status_err(status))
+            }
+        }
+        return Ok(None)
+    }
+
+    @no_suspend
+    pub fn try_join_next(self) -> JoinSetPoll[T] {
+        let ctrl = self.ctrl
+        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+        let node = js_list_pop_head_locked(ctrl + JS_DONE_HEAD_OFF, ctrl + JS_DONE_TAIL_OFF)
+        if node != 0 {
+            let done = unsafe { ptr_load[i64](ctrl + JS_DONE_COUNT_OFF, 0) } - 1
+            unsafe { ptr_store[i64](ctrl + JS_DONE_COUNT_OFF, 0, done) }
+            if done == 0 {
+                unsafe { ptr_store[bool](ctrl, 0, false) }
+            }
+            unsafe { keel_sync_resource_unlock(source) }
+            return JoinSetPoll.Ready(js_node_extract[T](node))
+        }
+        let active = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) }
+        unsafe { keel_sync_resource_unlock(source) }
+        if active == 0 { return JoinSetPoll.Empty }
+        return JoinSetPoll.Pending
+    }
+
+    /// Closes admission and collects every remaining outcome. If the caller is
+    /// canceled while draining, remaining children are canceled and drained
+    /// under an unconditional cancellation shield so stackless workers park
+    /// instead of spinning.
+    pub fn join_all(move self) -> Vec[Result[T, JoinErr]] {
+        let JoinSet { ctrl: ctrl } = move self
+        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+        let flags = unsafe { ptr_load[u64](ctrl + JS_FLAGS_OFF, 0) } | JS_CLOSING
+        unsafe { ptr_store[u64](ctrl + JS_FLAGS_OFF, 0, flags) }
+        unsafe { keel_sync_resource_unlock(source) }
+
+        let mut out = Vec[Result[T, JoinErr]].new()
+        let mut canceling = false
+        while true {
+            let s = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+            let node = js_list_pop_head_locked(ctrl + JS_DONE_HEAD_OFF, ctrl + JS_DONE_TAIL_OFF)
+            if node != 0 {
+                let done = unsafe { ptr_load[i64](ctrl + JS_DONE_COUNT_OFF, 0) } - 1
+                unsafe { ptr_store[i64](ctrl + JS_DONE_COUNT_OFF, 0, done) }
+                unsafe { keel_sync_resource_unlock(s) }
+                out.push(js_node_extract[T](node))
+                continue
+            }
+            let active = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) }
+            if active == 0 {
+                unsafe { keel_sync_resource_unlock(s) }
+                break
+            }
+            unsafe { ptr_store[bool](ctrl, 0, false) }
+            unsafe { keel_sync_resource_unlock(s) }
+            if !canceling {
+                let st = unsafe { keel_completion_wait(ctrl, keel_task_ambient_cancel(), 0) }
+                if st == 2 || st == 3 {
+                    canceling = true
+                    js_cancel_all_members(ctrl, true, false)
+                } else if st != 1 {
+                    unsafe { keel_coro_yield() }
+                }
+            } else {
+                let mut prev_depth: u32 = 0
+                let prev_deadline = unsafe {
+                    kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
+                }
+                let st = unsafe { keel_completion_wait(ctrl, ptr.from_addr[*mut void](0), 0) }
+                unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
+                if st != 1 {
+                    unsafe { keel_coro_yield() }
+                }
+            }
+        }
+        js_ctrl_release(ctrl)
+        return move out
+    }
+
+    /// Requests cancellation of all currently active members while leaving the
+    /// set open for subsequent `spawn` calls.
+    @no_suspend
+    pub fn cancel_all(self) -> void {
+        js_cancel_all_members(self.ctrl, false, false)
+    }
+
+    /// Alias for `cancel_all()`.
+    @no_suspend
+    pub fn abort_all(self) -> void {
+        js_cancel_all_members(self.ctrl, false, false)
+    }
+
+    /// Closes admission, cancels active members, waits cooperatively for
+    /// complete drainage, and discards any remaining results.
+    pub fn shutdown(move self) -> void {
+        let JoinSet { ctrl: ctrl } = move self
+        js_shutdown_ctrl[T](ctrl)
+    }
+
+    /// Number of active plus completed-but-unconsumed members.
+    @no_suspend
+    pub fn len(self) -> usize {
+        let ctrl = self.ctrl
+        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+        let active = unsafe { ptr_load[i64](ctrl + JS_ACTIVE_COUNT_OFF, 0) }
+        let done = unsafe { ptr_load[i64](ctrl + JS_DONE_COUNT_OFF, 0) }
+        unsafe { keel_sync_resource_unlock(source) }
+        return builtin.lossy_to[usize](active + done)
+    }
+
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.len() == 0
+    }
+}
+
+impl[T] Drop for JoinSet[T] {
+    @no_suspend
+    fn drop(move self) -> void {
+        let ctrl = self.ctrl
+        if ctrl == 0 { return }
+        js_drop_ctrl[T](ctrl)
+    }
+}

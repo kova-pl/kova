@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "kova/runtime/rt_coro.h"
+#include "kova/runtime/rt_stackless.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define SEED_WEAK __attribute__((weak))
@@ -242,6 +244,32 @@ int64_t keel_vthread_offload_cpu(int64_t manager, int64_t (*entry)(int64_t),
     return -1;
 }
 
+/* The bootstrap compiler has no scheduler. Reject admission without
+ * consuming the caller's frame or invoking its initializer. */
+#ifndef _WIN32
+SEED_WEAK
+#endif
+int32_t keel_vthread_spawn_stackless_frame(int64_t manager, keel_sl_init_fn_t init_fn,
+    void* arg, void* out) {
+    (void)manager;
+    (void)init_fn;
+    (void)arg;
+    (void)out;
+    return KEEL_SPAWN_SHUTTING_DOWN;
+}
+
+#ifndef _WIN32
+SEED_WEAK
+#endif
+int32_t keel_vscope_spawn_stackless(int64_t scope, keel_sl_init_fn_t init_fn,
+    void* arg, void* out) {
+    (void)scope;
+    (void)init_fn;
+    (void)arg;
+    (void)out;
+    return KEEL_SPAWN_SHUTTING_DOWN;
+}
+
 SEED_WEAK int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry,
     int64_t arg);
 int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry,
@@ -283,4 +311,140 @@ int64_t keel_vthread_spawn_prepare_notified(int64_t manager, int64_t size,
     (void)done;
     (void)ctx;
     return -1;
+}
+
+/* Streaming filesystem stubs for KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1 links before
+ * libkova_rt_core exists. Real implementations live in runtime/fs/c_abi_exports.kova. */
+SEED_WEAK int64_t keel_fs_stream_open(int64_t fs, const char* path,
+    int64_t path_len, int64_t mode);
+int64_t keel_fs_stream_open(int64_t fs, const char* path,
+    int64_t path_len, int64_t mode) {
+    (void)fs;
+    (void)path;
+    (void)path_len;
+    (void)mode;
+    return -1;
+}
+
+SEED_WEAK void keel_fs_stream_drop(int64_t file);
+void keel_fs_stream_drop(int64_t file) {
+    (void)file;
+}
+
+SEED_WEAK int64_t keel_fs_stream_metadata(int64_t file);
+int64_t keel_fs_stream_metadata(int64_t file) {
+    (void)file;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_readdir(int64_t file, int64_t limit);
+int64_t keel_fs_stream_readdir(int64_t file, int64_t limit) {
+    (void)file;
+    (void)limit;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_dir_count(int64_t snapshot);
+int64_t keel_fs_stream_dir_count(int64_t snapshot) {
+    (void)snapshot;
+    return 0;
+}
+
+SEED_WEAK const char* keel_fs_stream_dir_name(int64_t snapshot, int64_t index);
+const char* keel_fs_stream_dir_name(int64_t snapshot, int64_t index) {
+    (void)snapshot;
+    (void)index;
+    return "";
+}
+
+SEED_WEAK int64_t keel_fs_stream_dir_kind(int64_t snapshot, int64_t index);
+int64_t keel_fs_stream_dir_kind(int64_t snapshot, int64_t index) {
+    (void)snapshot;
+    (void)index;
+    return 0;
+}
+
+SEED_WEAK void keel_fs_stream_dir_destroy(int64_t snapshot);
+void keel_fs_stream_dir_destroy(int64_t snapshot) {
+    (void)snapshot;
+}
+
+SEED_WEAK int64_t keel_fs_stream_read(int64_t file, int64_t offset,
+    int64_t len, int64_t bytes);
+int64_t keel_fs_stream_read(int64_t file, int64_t offset,
+    int64_t len, int64_t bytes) {
+    (void)file;
+    (void)offset;
+    (void)len;
+    (void)bytes;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_write(int64_t file, int64_t offset,
+    int64_t bytes);
+int64_t keel_fs_stream_write(int64_t file, int64_t offset, int64_t bytes) {
+    (void)file;
+    (void)offset;
+    (void)bytes;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_sync(int64_t file, bool data_only);
+int64_t keel_fs_stream_sync(int64_t file, bool data_only) {
+    (void)file;
+    (void)data_only;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_close(int64_t file);
+int64_t keel_fs_stream_close(int64_t file) {
+    (void)file;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_write_cleanup(int64_t file, int64_t bytes);
+int64_t keel_fs_stream_write_cleanup(int64_t file, int64_t bytes) {
+    (void)file;
+    (void)bytes;
+    return -1;
+}
+
+SEED_WEAK keel_coro_frame_hdr_t* keel_sl_signal_wait_current_init(
+    keel_task_ctx_t* ctx, int64_t watcher, int64_t deadline_ns, int64_t* out);
+keel_coro_frame_hdr_t* keel_sl_signal_wait_current_init(
+    keel_task_ctx_t* ctx, int64_t watcher, int64_t deadline_ns, int64_t* out) {
+    (void)ctx;
+    (void)watcher;
+    (void)deadline_ns;
+    if (out) { *out = -1; }
+    return NULL;
+}
+
+SEED_WEAK bool kova_vscope_close(uintptr_t scope);
+bool kova_vscope_close(uintptr_t scope) {
+    (void)scope;
+    return false;
+}
+
+SEED_WEAK bool kova_vthread_can_wait_bounded(int64_t handle);
+bool kova_vthread_can_wait_bounded(int64_t handle) {
+    (void)handle;
+    return false;
+}
+
+SEED_WEAK void keel_arena_set_label(uintptr_t arena, const char* label);
+void keel_arena_set_label(uintptr_t arena, const char* label) {
+    (void)arena;
+    (void)label;
+}
+
+SEED_WEAK bool kova_mem_arena_census(const void* mgr, void* out_report,
+    void* out_sites, size_t sites_cap);
+bool kova_mem_arena_census(const void* mgr, void* out_report,
+    void* out_sites, size_t sites_cap) {
+    (void)mgr;
+    (void)out_report;
+    (void)out_sites;
+    (void)sites_cap;
+    return false;
 }

@@ -1243,7 +1243,8 @@ fn main() {
     let arr: [2]i64 = [1, 2]
     let outer_s = arr[0..2]
     let mut dst: Option[[]i64] = None
-    call_mut(mut || { dst = Some(outer_s) })
+    let mut callback = mut || { dst = Some(outer_s) }
+    call_mut(mut callback)
     if let Some(s) = dst { assert_eq(s[0], 1) }
 }
 """,
@@ -1258,7 +1259,8 @@ fn main() {
     backing.push(7)
     let outer_s = backing.as_slice()
     let mut out = Vec[[]i64].new()
-    call_mut(mut || { out.push(outer_s) })
+    let mut callback = mut || { out.push(outer_s) }
+    call_mut(mut callback)
     assert_eq(out.index_get(0)[0], 7)
 }
 """,
@@ -1269,7 +1271,8 @@ fn main() {
 fn call_mut(mut cb: mut fn() -> void) { cb() }
 fn stash_outer(outer_s: []i64) -> i64 {
     let mut dst: Option[[]i64] = None
-    call_mut(mut || { dst = Some(outer_s) })
+    let mut callback = mut || { dst = Some(outer_s) }
+    call_mut(mut callback)
     return if let Some(s) = dst { s[0] } else { 0 }
 }
 fn main() {
@@ -1339,7 +1342,6 @@ fn main() {
         BUCKET_HEADER
         + """
 struct TaggedSlot { pub ms: []mut []i64, pub tag: i64 }
-fn put_tagged(w: TaggedSlot, s: []i64) { w.ms[0] = s }
 fn main() {
     let mut v = Vec[Bucket].new()
     v.push(make_bucket(1))
@@ -1347,8 +1349,9 @@ fn main() {
     let dummy: [1]i64 = [0]
     let _ = v.view_at(0, |elem| {
         let mut local_slots: [1][]i64 = [dummy[0..1]]
-        put_tagged(TaggedSlot { ms: local_slots.as_mut_slice(), tag: outer_tag }, elem.items.as_slice())
-        return local_slots[0][0] + outer_tag
+        let mut w = TaggedSlot { ms: local_slots.as_mut_slice(), tag: outer_tag }
+        w.ms[0] = elem.items.as_slice()
+        return w.ms[0][0] + w.tag
     })
 }
 """,
@@ -1393,12 +1396,13 @@ fn main() {
     let outer_arr: [2]i64 = [10, 20]
     let outer_s = outer_arr[0..2]
     let mut escaped: Option[Vec[[]i64]] = None
-    run_mut(mut || {
+    let mut callback = mut || {
         let mut r = Vec[[]i64].new()
         r.push(outer_s)
         let r2 = move r
         escaped = Some(move r2)
-    })
+    }
+    run_mut(mut callback)
     if let Some(vs) = escaped {
         assert_eq(vs.index_get(0)[1], 20)
     }

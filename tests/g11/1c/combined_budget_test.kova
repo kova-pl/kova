@@ -1,0 +1,150 @@
+package tests.g11.combined
+import std.task.debt_ticket.{DebtLedger, UnitV1}
+import std.task.combined_budget.{CombinedBudget}
+import std.task.progress_types.{UNIT_REQUESTS, UNIT_BYTES}
+import std.task.{TaskMgr}
+import std.sync.{Channel}
+import std.mem.{ArenaMgr, ByteSize}
+import std.time.{Deadline}
+
+fn ledger(id: u64, unit: u16) -> DebtLedger {
+    return DebtLedger.new(id, UnitV1 { code: unit }, 10, 10, 0, 10)
+}
+
+@test("second and third dimension rejection cannot charge earlier dimensions")
+fn transaction() {
+    let a = ledger(1, UNIT_BYTES)
+    let b = ledger(2, UNIT_REQUESTS)
+    let c = ledger(3, UNIT_BYTES)
+    defer a.destroy()
+    defer b.destroy()
+    defer c.destroy()
+    let mut plan = CombinedBudget.new()
+    assert(plan.try_reserve().is_none())
+    assert(plan.add(c, 9))
+    assert(plan.add(b, 2))
+    assert(plan.add(a, 4))
+    assert(!plan.add(a, 1))
+    assert(b.set_target(1, 0, 1))
+    assert(plan.try_reserve().is_none())
+    assert_eq(a.snapshot().outstanding, 0)
+    assert(b.set_target(1, 1, 10))
+    assert(c.set_target(1, 0, 8))
+    assert(plan.try_reserve().is_none())
+    assert_eq(a.snapshot().outstanding, 0)
+    assert_eq(b.snapshot().outstanding, 0)
+    assert(c.set_target(1, 1, 10))
+    let Some(mut lease) = plan.try_reserve() else { assert(false); return }
+    assert_eq(a.snapshot().outstanding, 4)
+    assert_eq(b.snapshot().outstanding, 2)
+    assert_eq(c.snapshot().outstanding, 9)
+    assert(lease.settle(2))
+    assert(!lease.settle(2))
+    assert_eq(lease.remaining(), 2)
+    assert_eq(b.snapshot().outstanding, 0)
+    assert(c.rotate())
+    lease.release()
+    assert_eq(a.snapshot().outstanding, 0)
+    assert_eq(c.snapshot().retired_outstanding, 0)
+}
+
+@test("opposite order plans contend on the same authorities without leaking")
+fn parallel() {
+    let a = ledger(1, UNIT_BYTES)
+    let b = ledger(2, UNIT_REQUESTS)
+    defer a.destroy()
+    defer b.destroy()
+    let tasks = TaskMgr.isolated(4, 8)
+    defer tasks.destroy()
+    let ready = Channel[i64].create(4)
+    let start = Channel[i64].create(4)
+    defer ready.destroy()
+    defer start.destroy()
+    for i in 0..4 {
+        assert(tasks.spawn(move || {
+            let mut plan = CombinedBudget.new()
+            if i % 2 == 0 {
+                assert(plan.add(a, 2))
+                assert(plan.add(b, 1))
+            } else {
+                assert(plan.add(b, 1))
+                assert(plan.add(a, 2))
+            }
+            ready.send(1) catch { assert(false) }
+            assert_eq(start.recv() catch { 0 }, 1)
+            // Bound temporary closure storage for the full stress loop.
+            let arena = ArenaMgr.new(ByteSize.b(1048576))
+            defer arena.destroy()
+            with (mem: arena) {
+                for j in 0..200 {
+                    let Some(lease) = plan.try_reserve() else { assert(false); return }
+                    assert(a.snapshot().outstanding <= 8)
+                    assert(b.snapshot().outstanding <= 4)
+                    assert_eq(lease.remaining(), 2)
+                }
+            }
+        }).is_ok())
+    }
+    for i in 0..4 { assert_eq(ready.recv() catch { 0 }, 1) }
+    for i in 0..4 { start.send(1) catch { assert(false) } }
+    assert(tasks.join(Deadline.none()))
+    assert_eq(a.snapshot().outstanding, 0)
+    assert_eq(b.snapshot().outstanding, 0)
+}
+
+@test("a failing transaction cannot temporarily consume an earlier authority")
+fn observer() {
+    let a = ledger(1, UNIT_BYTES)
+    let b = ledger(2, UNIT_REQUESTS)
+    defer a.destroy()
+    defer b.destroy()
+    assert(b.set_target(1, 0, 0))
+    let tasks = TaskMgr.isolated(2, 4)
+    defer tasks.destroy()
+    let ready = Channel[i64].create(1)
+    defer ready.destroy()
+    assert(tasks.spawn(move || {
+        let mut plan = CombinedBudget.new()
+        assert(plan.add(a, 10))
+        assert(plan.add(b, 1))
+        ready.send(1) catch { assert(false) }
+        for i in 0..100 { assert(plan.try_reserve().is_none()) }
+    }).is_ok())
+    assert_eq(ready.recv() catch { 0 }, 1)
+    for i in 0..100 {
+        let Some(mut ticket) = a.try_reserve(10) else { assert(false); return }
+        assert_eq(ticket.unique_ticket_id(), builtin.lossy_to[u64](i + 1))
+        assert(a.settle(mut ticket))
+    }
+    assert(tasks.join(Deadline.none()))
+}
+
+fn leave_early(plan: CombinedBudget) {
+    let Some(mut lease) = plan.try_reserve() else { assert(false); return }
+    assert(lease.settle(1))
+}
+
+fn abandon_full(plan: CombinedBudget, b: DebtLedger) {
+    let Some(lease) = plan.try_reserve() else { assert(false); return }
+    assert_eq(lease.remaining(), 2)
+    assert(b.rotate())
+}
+
+@test("implicit full and partial lease drops restore current and retired dimensions")
+fn early_return() {
+    let a = ledger(1, UNIT_BYTES)
+    let b = ledger(2, UNIT_REQUESTS)
+    defer a.destroy()
+    defer b.destroy()
+    let mut plan = CombinedBudget.new()
+    assert(plan.add(a, 10))
+    assert(plan.add(b, 10))
+    abandon_full(plan, b)
+    leave_early(plan)
+    assert_eq(b.snapshot().retired_outstanding, 0)
+    let Some(lease) = plan.try_reserve() else { assert(false); return }
+    assert_eq(lease.remaining(), 2)
+    lease.release()
+    assert_eq(a.snapshot().outstanding, 0)
+    assert_eq(b.snapshot().outstanding, 0)
+}

@@ -11,7 +11,7 @@
 package stage1.opt.coff_x86_64_writer
 
 import stage1.opt.elf64_direct_writer.{
-    ELF_ALLOC, ELF_FUNC, ELF_OBJECT, ELF_WRITE, ElfError, ElfExtraSection,
+    ELF_ALLOC, ELF_EXEC, ELF_FUNC, ELF_OBJECT, ELF_WRITE, ElfError, ElfExtraSection,
     ElfRelocation, ElfSymbol, R_X86_64_32, R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
     binary_buffer, binary_cstring, binary_le, binary_name_valid,
     binary_patch_le, binary_zeroes,
@@ -29,6 +29,7 @@ pub const IMAGE_REL_AMD64_REL32: u16 = 0x0004
 
 pub const IMAGE_SCN_CNT_CODE: u64 = 0x00000020
 pub const IMAGE_SCN_CNT_INITIALIZED_DATA: u64 = 0x00000040
+pub const IMAGE_SCN_LNK_COMDAT: u64 = 0x00001000
 pub const IMAGE_SCN_LNK_NRELOC_OVFL: u64 = 0x01000000
 pub const IMAGE_SCN_ALIGN_4BYTES: u64 = 0x00300000
 pub const IMAGE_SCN_ALIGN_8BYTES: u64 = 0x00400000
@@ -36,6 +37,19 @@ pub const IMAGE_SCN_ALIGN_16BYTES: u64 = 0x00500000
 pub const IMAGE_SCN_MEM_EXECUTE: u64 = 0x20000000
 pub const IMAGE_SCN_MEM_READ: u64 = 0x40000000
 pub const IMAGE_SCN_MEM_WRITE: u64 = 0x80000000
+
+pub const IMAGE_COMDAT_SELECT_NODUPLICATES: u8 = 1
+pub const IMAGE_COMDAT_SELECT_ANY: u8 = 2
+pub const IMAGE_COMDAT_SELECT_SAME_SIZE: u8 = 3
+pub const IMAGE_COMDAT_SELECT_EXACT_MATCH: u8 = 4
+pub const IMAGE_COMDAT_SELECT_ASSOCIATIVE: u8 = 5
+pub const IMAGE_COMDAT_SELECT_LARGEST: u8 = 6
+
+pub const IMAGE_SYM_CLASS_WEAK_EXTERNAL: u64 = 105
+
+pub const IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY: u32 = 1
+pub const IMAGE_WEAK_EXTERN_SEARCH_LIBRARY: u32 = 2
+pub const IMAGE_WEAK_EXTERN_SEARCH_ALIAS: u32 = 3
 
 pub const COFF_U32_MAX: i64 = 4294967295
 pub const COFF_MAX_SECTIONS: i64 = 65279
@@ -73,6 +87,28 @@ pub struct CoffSymbolDef {
     pub is_local: bool,
 }
 
+pub struct CoffComdatSpec {
+    pub selection: u8,
+    pub assoc_section: String,
+    pub checksum: u32,
+}
+
+pub struct CoffExtraSection {
+    pub name: String,
+    pub flags: u64,
+    pub alignment: i64,
+    pub data: DomainBytes,
+    pub relocations: DomainVec[ElfRelocation],
+    pub comdat: Option[CoffComdatSpec],
+}
+
+pub struct CoffWeakExternal {
+    pub name: String,
+    pub default_target: String,
+    pub characteristics: u32,
+    pub is_func: bool,
+}
+
 pub struct CoffSectionLayoutInput {
     pub raw_size: i64,
     pub reloc_count: i64,
@@ -108,6 +144,9 @@ struct CoffSection {
     relocs: DomainVec[CoffRelocEntry],
     raw_offset: i64,
     reloc_offset: i64,
+    comdat_selection: u8,
+    comdat_checksum: u32,
+    comdat_assoc_section: String,
 }
 
 pub fn coff_checked_u32(value: i64) -> Result[u64, ElfError] {
@@ -233,11 +272,15 @@ fn coff_align_flag(alignment: i64) -> u64 {
     return 0x00100000 // IMAGE_SCN_ALIGN_1BYTES
 }
 
-fn coff_append_string(strtab: DomainBytes, name: String) -> Result[u64, ElfError] {
+fn coff_append_string(strtab: DomainBytes, strtab_cache: DomainMap[String, u64], name: String) -> Result[u64, ElfError] {
+    if let Some(existing) = strtab_cache.get(name) {
+        return Ok(existing)
+    }
     if name.len() < 0 || name.len() >= COFF_U32_MAX { return Err(ElfError.TooLarge) }
     if strtab.len() < 0 || strtab.len() > COFF_U32_MAX - name.len() - 1 { return Err(ElfError.TooLarge) }
     let offset = coff_checked_u32(strtab.len())?
     binary_cstring(strtab, name)?
+    let _ins = strtab_cache.insert(name, offset)
     return Ok(offset)
 }
 
@@ -272,7 +315,14 @@ fn coff_u64_decimal(v: u64) -> String {
     return out
 }
 
-fn coff_write_name_field(out: DomainBytes, at: i64, name: String, strtab: DomainBytes, for_section: bool) -> Result[void, ElfError] {
+fn coff_write_name_field(
+    out: DomainBytes,
+    at: i64,
+    name: String,
+    strtab: DomainBytes,
+    strtab_cache: DomainMap[String, u64],
+    for_section: bool,
+) -> Result[void, ElfError] {
     if name.len() <= 8 {
         let mut i = 0
         while i < name.len() {
@@ -282,7 +332,7 @@ fn coff_write_name_field(out: DomainBytes, at: i64, name: String, strtab: Domain
         }
         return Ok(void)
     }
-    let off = coff_append_string(strtab, name)?
+    let off = coff_append_string(strtab, strtab_cache, name)?
     if for_section {
         // Section header long names use "/<decimal>" (max 7 digits).
         let text = "/" + coff_u64_decimal(off)
@@ -303,6 +353,7 @@ fn coff_write_name_field(out: DomainBytes, at: i64, name: String, strtab: Domain
 fn coff_append_symbol(
     symtab: DomainBytes,
     strtab: DomainBytes,
+    strtab_cache: DomainMap[String, u64],
     name: String,
     value: u64,
     section_number: u64,
@@ -315,7 +366,7 @@ fn coff_append_symbol(
     let value_u32 = coff_checked_u32_u64(value)?
     let at = symtab.len()
     binary_zeroes(symtab, COFF_SYMBOL_SIZE)?
-    coff_write_name_field(symtab, at, name, strtab, false)?
+    coff_write_name_field(symtab, at, name, strtab, strtab_cache, false)?
     binary_patch_le(symtab, at + 8, value_u32, 4)
     binary_patch_le(symtab, at + 12, section_number, 2)
     binary_patch_le(symtab, at + 14, sym_type, 2)
@@ -324,7 +375,14 @@ fn coff_append_symbol(
     return Ok(idx)
 }
 
-fn coff_append_section_aux(symtab: DomainBytes, sec_len: i64, reloc_count: i64) -> Result[void, ElfError] {
+fn coff_append_section_aux(
+    symtab: DomainBytes,
+    sec_len: i64,
+    reloc_count: i64,
+    checksum: u32,
+    assoc_sec_num: u64,
+    selection: u8,
+) -> Result[void, ElfError] {
     let sec_len_u32 = coff_checked_u32(sec_len)?
     let _reloc_count_u32 = coff_checked_u32(reloc_count)?
     let at = symtab.len()
@@ -336,7 +394,56 @@ fn coff_append_section_aux(symtab: DomainBytes, sec_len: i64, reloc_count: i64) 
         builtin.lossy_to[u64](reloc_count)
     }
     binary_patch_le(symtab, at + 4, clamped_relocs, 2)
+    // offset 6..8: NumberOfLinenumbers = 0
+    binary_patch_le(symtab, at + 8, builtin.to[u64](checksum), 4)
+    binary_patch_le(symtab, at + 12, assoc_sec_num, 2)
+    binary_patch_le(symtab, at + 14, builtin.to[u64](selection), 1)
     return Ok(void)
+}
+
+fn coff_append_weak_external_aux(
+    symtab: DomainBytes,
+    tag_index: u64,
+    characteristics: u32,
+) -> Result[void, ElfError] {
+    let tag_u32 = coff_checked_u32_u64(tag_index)?
+    let at = symtab.len()
+    binary_zeroes(symtab, COFF_SYMBOL_SIZE)?
+    binary_patch_le(symtab, at, tag_u32, 4)
+    binary_patch_le(symtab, at + 4, builtin.to[u64](characteristics), 4)
+    return Ok(void)
+}
+
+fn coff_comdat_selection_valid(sel: u8) -> bool {
+    return sel >= IMAGE_COMDAT_SELECT_NODUPLICATES && sel <= IMAGE_COMDAT_SELECT_LARGEST
+}
+
+fn coff_weak_characteristics_valid(chars: u32) -> bool {
+    return chars == IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY ||
+        chars == IMAGE_WEAK_EXTERN_SEARCH_LIBRARY ||
+        chars == IMAGE_WEAK_EXTERN_SEARCH_ALIAS
+}
+
+fn coff_sort_unwind_records(src: DomainVec[CoffUnwindRecord], out: DomainVec[CoffUnwindRecord]) {
+    out.clear()
+    let mut i = 0
+    while i < src.len() {
+        let rec = src.index_get(i)
+        out.push(rec)
+        let mut j = out.len() - 1
+        while j > 0 {
+            let prev = out.index_get(j - 1)
+            let curr = out.index_get(j)
+            let swap = curr.begin_offset < prev.begin_offset ||
+                (curr.begin_offset == prev.begin_offset && curr.end_offset < prev.end_offset)
+            if !swap { break }
+            let mut m_out = out
+            m_out.index_set(j - 1, curr)
+            m_out.index_set(j, prev)
+            j -= 1
+        }
+        i += 1
+    }
 }
 
 fn coff_addr32nb_addend_valid(addend: i64) -> bool {
@@ -485,21 +592,56 @@ pub fn build_coff_x86_64_relocatable_ex(
     xdata_bytes: DomainBytes,
     unwind_records: DomainVec[CoffUnwindRecord],
 ) -> Result[DomainBytes, ElfError] {
+    let extras_ex = DomainVec[CoffExtraSection].new()
+    defer extras_ex.drop()
+    let mut i = 0
+    while i < extras.len() {
+        let extra = extras.index_get(i)
+        extras_ex.push(CoffExtraSection {
+            name: extra.name,
+            flags: extra.flags,
+            alignment: extra.alignment,
+            data: extra.data,
+            relocations: extra.relocations,
+            comdat: None,
+        })
+        i += 1
+    }
+    let weak_externals = DomainVec[CoffWeakExternal].new()
+    defer weak_externals.drop()
+    return build_coff_x86_64_relocatable_full(
+        text, definitions, externals, weak_externals, text_relocations, extras_ex, xdata_bytes, unwind_records,
+    )
+}
+
+pub fn build_coff_x86_64_relocatable_full(
+    text: DomainBytes,
+    definitions: DomainVec[CoffSymbolDef],
+    externals: DomainVec[String],
+    weak_externals: DomainVec[CoffWeakExternal],
+    text_relocations: DomainVec[ElfRelocation],
+    extras: DomainVec[CoffExtraSection],
+    xdata_bytes: DomainBytes,
+    unwind_records: DomainVec[CoffUnwindRecord],
+) -> Result[DomainBytes, ElfError] {
     let out = binary_buffer(COFF_HEADER_SIZE)?
-    encode_coff_ex(out, text, definitions, externals, text_relocations, extras, xdata_bytes, unwind_records) catch error {
+    encode_coff_full(
+        out, text, definitions, externals, weak_externals, text_relocations, extras, xdata_bytes, unwind_records,
+    ) catch error {
         out.drop()
         return Err(error)
     }
     return Ok(out)
 }
 
-fn encode_coff_ex(
+fn encode_coff_full(
     out: DomainBytes,
     text: DomainBytes,
     definitions: DomainVec[CoffSymbolDef],
     externals: DomainVec[String],
+    weak_externals: DomainVec[CoffWeakExternal],
     text_relocations: DomainVec[ElfRelocation],
-    extras: DomainVec[ElfExtraSection],
+    extras: DomainVec[CoffExtraSection],
     xdata_bytes: DomainBytes,
     unwind_records: DomainVec[CoffUnwindRecord],
 ) -> Result[void, ElfError] {
@@ -517,25 +659,44 @@ fn encode_coff_ex(
     let sec_by_name = DomainMap[String, i64].new()
     defer sec_by_name.drop()
 
-    // Section 1: .text
-    let text_copy = coff_copy_buffer(text)?
-    let text_relocs = DomainVec[CoffRelocEntry].new()
-    coff_translate_relocs(text_relocations, text_copy.len(), text_relocs) catch error {
-        text_copy.drop()
-        text_relocs.drop()
-        return Err(error)
+    // Determine whether a base `.text` section is needed (always kept for non-empty
+    // code, relocs, unwind records, or any symbol targeting `.text`).
+    let mut need_base_text = text.len() > 0 || text_relocations.len() > 0 || unwind_records.len() > 0 || extras.len() == 0
+    if !need_base_text {
+        let mut di = 0
+        while di < definitions.len() {
+            if definitions.index_get(di).section == ".text" {
+                need_base_text = true
+                break
+            }
+            di += 1
+        }
     }
-    let _st = sec_by_name.insert(".text", 1)
-    sections.push(CoffSection {
-        name: ".text",
-        characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_ALIGN_16BYTES | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
-        data: text_copy,
-        relocs: text_relocs,
-        raw_offset: 0,
-        reloc_offset: 0,
-    })
 
-    // Additional sections (e.g., .rodata -> .rdata, .data)
+    // Section 1: .text (when needed)
+    if need_base_text {
+        let text_copy = coff_copy_buffer(text)?
+        let text_relocs = DomainVec[CoffRelocEntry].new()
+        coff_translate_relocs(text_relocations, text_copy.len(), text_relocs) catch error {
+            text_copy.drop()
+            text_relocs.drop()
+            return Err(error)
+        }
+        let _st = sec_by_name.insert(".text", sections.len() + 1)
+        sections.push(CoffSection {
+            name: ".text",
+            characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_ALIGN_16BYTES | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+            data: text_copy,
+            relocs: text_relocs,
+            raw_offset: 0,
+            reloc_offset: 0,
+            comdat_selection: 0,
+            comdat_checksum: 0,
+            comdat_assoc_section: "",
+        })
+    }
+
+    // Additional sections (e.g., .rodata -> .rdata, .data, or COMDAT .text$fn/.xdata$fn/.pdata$fn)
     let mut i = 0
     while i < extras.len() {
         let extra = extras.index_get(i)
@@ -552,9 +713,35 @@ fn encode_coff_ex(
             sec_relocs.drop()
             return Err(error)
         }
-        let mut chars: u64 = IMAGE_SCN_CNT_INITIALIZED_DATA | coff_align_flag(extra.alignment) | IMAGE_SCN_MEM_READ
-        if (extra.flags & ELF_WRITE) != 0 {
-            chars = chars | IMAGE_SCN_MEM_WRITE
+        let mut chars: u64 = if (extra.flags & ELF_EXEC) != 0 {
+            IMAGE_SCN_CNT_CODE | coff_align_flag(extra.alignment) | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
+        } else {
+            let mut dc: u64 = IMAGE_SCN_CNT_INITIALIZED_DATA | coff_align_flag(extra.alignment) | IMAGE_SCN_MEM_READ
+            if (extra.flags & ELF_WRITE) != 0 {
+                dc = dc | IMAGE_SCN_MEM_WRITE
+            }
+            dc
+        }
+        let mut comdat_sel: u8 = 0
+        let mut comdat_ck: u32 = 0
+        let mut comdat_assoc = ""
+        if let Some(spec) = extra.comdat {
+            if !coff_comdat_selection_valid(spec.selection) {
+                sec_copy.drop()
+                sec_relocs.drop()
+                return Err(ElfError.InvalidSection)
+            }
+            chars = chars | IMAGE_SCN_LNK_COMDAT
+            comdat_sel = spec.selection
+            comdat_ck = spec.checksum
+            if spec.selection == IMAGE_COMDAT_SELECT_ASSOCIATIVE {
+                comdat_assoc = coff_map_section_name(spec.assoc_section)
+                if comdat_assoc == "" {
+                    sec_copy.drop()
+                    sec_relocs.drop()
+                    return Err(ElfError.InvalidSection)
+                }
+            }
         }
         let sec_num = sections.len() + 1
         let _ins = sec_by_name.insert(mapped, sec_num)
@@ -565,17 +752,24 @@ fn encode_coff_ex(
             relocs: sec_relocs,
             raw_offset: 0,
             reloc_offset: 0,
+            comdat_selection: comdat_sel,
+            comdat_checksum: comdat_ck,
+            comdat_assoc_section: comdat_assoc,
         })
         i += 1
     }
 
-    // Optional Windows x64 SEH unwind sections (.xdata + .pdata)
+    // Optional Windows x64 SEH unwind sections (.xdata + .pdata sorted by BeginAddress)
     if unwind_records.len() > 0 {
         if xdata_bytes.len() == 0 { return Err(ElfError.InvalidSection) }
         if unwind_records.len() > COFF_U32_MAX / 12 { return Err(ElfError.TooLarge) }
         if sec_by_name.contains(".xdata") || sec_by_name.contains(".pdata") {
             return Err(ElfError.DuplicateSection)
         }
+        let sorted_unwinds = DomainVec[CoffUnwindRecord].new()
+        defer sorted_unwinds.drop()
+        coff_sort_unwind_records(unwind_records, sorted_unwinds)
+
         let xdata_buf = coff_copy_buffer(xdata_bytes)?
         let xdata_relocs = DomainVec[CoffRelocEntry].new()
         let xdata_num = sections.len() + 1
@@ -587,19 +781,29 @@ fn encode_coff_ex(
             relocs: xdata_relocs,
             raw_offset: 0,
             reloc_offset: 0,
+            comdat_selection: 0,
+            comdat_checksum: 0,
+            comdat_assoc_section: "",
         })
 
-        let pdata_buf = binary_buffer(unwind_records.len() * 12)?
+        let pdata_buf = binary_buffer(sorted_unwinds.len() * 12)?
         let pdata_relocs = DomainVec[CoffRelocEntry].new()
+        let mut prev_end: i64 = -1
         let mut ui = 0
-        while ui < unwind_records.len() {
-            let ufn = unwind_records.index_get(ui)
+        while ui < sorted_unwinds.len() {
+            let ufn = sorted_unwinds.index_get(ui)
             if ufn.begin_offset < 0 || ufn.end_offset <= ufn.begin_offset || ufn.end_offset > text.len() ||
                 ufn.xdata_offset < 0 || ufn.xdata_offset >= xdata_bytes.len() || (ufn.xdata_offset & 3) != 0 {
                 pdata_buf.drop()
                 pdata_relocs.drop()
                 return Err(ElfError.InvalidSymbol)
             }
+            if prev_end >= 0 && ufn.begin_offset < prev_end {
+                pdata_buf.drop()
+                pdata_relocs.drop()
+                return Err(ElfError.InvalidSymbol)
+            }
+            prev_end = ufn.end_offset
             if !coff_addr32nb_addend_valid(ufn.begin_offset) ||
                 !coff_addr32nb_addend_valid(ufn.end_offset) ||
                 !coff_addr32nb_addend_valid(ufn.xdata_offset) {
@@ -645,10 +849,33 @@ fn encode_coff_ex(
             relocs: pdata_relocs,
             raw_offset: 0,
             reloc_offset: 0,
+            comdat_selection: 0,
+            comdat_checksum: 0,
+            comdat_assoc_section: "",
         })
     }
 
     if sections.len() > COFF_MAX_SECTIONS { return Err(ElfError.TooLarge) }
+
+    // Validate associative COMDAT targets (must exist, be non-self COMDAT, and not associative).
+    i = 0
+    while i < sections.len() {
+        let sec = sections.index_get(i)
+        if sec.comdat_selection == IMAGE_COMDAT_SELECT_ASSOCIATIVE {
+            let Some(target_sec_num) = sec_by_name.get(sec.comdat_assoc_section) else {
+                return Err(ElfError.InvalidSection)
+            }
+            if target_sec_num == i + 1 || target_sec_num < 1 || target_sec_num > sections.len() {
+                return Err(ElfError.InvalidSection)
+            }
+            let target_sec = sections.index_get(target_sec_num - 1)
+            if (target_sec.characteristics & IMAGE_SCN_LNK_COMDAT) == 0 ||
+                target_sec.comdat_selection == IMAGE_COMDAT_SELECT_ASSOCIATIVE {
+                return Err(ElfError.InvalidSection)
+            }
+        }
+        i += 1
+    }
 
     // Apply inline COFF addends (including zero addends) to our copied section
     // buffers before serialization so stale placeholder bytes are always overwritten.
@@ -664,33 +891,151 @@ fn encode_coff_ex(
         i += 1
     }
 
-    // Build COFF symbol table + string table.
+    // Build COFF symbol table + deduplicated string table.
     let symtab = binary_buffer(256)?
     defer symtab.drop()
     let strtab = binary_buffer(128)?
     defer strtab.drop()
+    let strtab_cache = DomainMap[String, u64].new()
+    defer strtab_cache.drop()
     // First 4 bytes of COFF string table hold its total byte size (patched at end).
     binary_zeroes(strtab, 4)?
     let sym_indices = DomainMap[String, u64].new()
     defer sym_indices.drop()
+    let weak_names = DomainMap[String, u64].new()
+    defer weak_names.drop()
 
-    // 1. Static section symbols (+ 1 aux section definition entry each).
+    // Pre-validate weak external entries and record names so externals list cannot shadow them.
     i = 0
-    while i < sections.len() {
-        let sec = sections.index_get(i)
-        let sec_num = builtin.lossy_to[u64](i + 1)
-        let sym_idx = coff_append_symbol(symtab, strtab, sec.name, 0, sec_num, 0, IMAGE_SYM_CLASS_STATIC, 1)?
-        coff_append_section_aux(symtab, sec.data.len(), sec.relocs.len())?
-        let _ins = sym_indices.insert(sec.name, sym_idx)
+    while i < weak_externals.len() {
+        let w = weak_externals.index_get(i)
+        if !binary_name_valid(w.name) || !binary_name_valid(w.default_target) {
+            return Err(ElfError.InvalidName)
+        }
+        if !coff_weak_characteristics_valid(w.characteristics) || w.name == w.default_target {
+            return Err(ElfError.InvalidSymbol)
+        }
+        if weak_names.contains(w.name) {
+            return Err(ElfError.DuplicateSymbol)
+        }
+        let _wn = weak_names.insert(w.name, 1)
         i += 1
     }
 
-    // 2. Defined external symbols (functions & objects).
+    // Reserve header + section table space and pre-write section names so any
+    // long section names (> 8 bytes) are interned once in strtab before emitting strtab.
+    binary_zeroes(out, COFF_HEADER_SIZE + sections.len() * COFF_SECTION_HEADER_SIZE)?
+    i = 0
+    while i < sections.len() {
+        let sec = sections.index_get(i)
+        let hdr = COFF_HEADER_SIZE + i * COFF_SECTION_HEADER_SIZE
+        coff_write_name_field(out, hdr, sec.name, strtab, strtab_cache, true)?
+        i += 1
+    }
+
+    // 1. Validate non-associative COMDAT sections have a leader symbol (offset == 0).
+    let def_emitted = DomainVec[bool].new()
+    defer def_emitted.drop()
     i = 0
     while i < definitions.len() {
         let def = definitions.index_get(i)
         if !binary_name_valid(def.name) { return Err(ElfError.InvalidName) }
-        if sym_indices.contains(def.name) { return Err(ElfError.DuplicateSymbol) }
+        def_emitted.push(false)
+        i += 1
+    }
+    let sec_leader_def = DomainVec[i64].new()
+    defer sec_leader_def.drop()
+    i = 0
+    while i < sections.len() {
+        let sec = sections.index_get(i)
+        let mut leader_idx: i64 = -1
+        let is_nonassoc_comdat = (sec.characteristics & IMAGE_SCN_LNK_COMDAT) != 0 &&
+            sec.comdat_selection != IMAGE_COMDAT_SELECT_ASSOCIATIVE
+        if is_nonassoc_comdat {
+            let mut di = 0
+            while di < definitions.len() {
+                let def = definitions.index_get(di)
+                let mapped_sec = coff_map_section_name(def.section)
+                if mapped_sec == sec.name && def.offset == 0 {
+                    leader_idx = di
+                    break
+                }
+                di += 1
+            }
+            if leader_idx < 0 {
+                return Err(ElfError.InvalidSymbol)
+            }
+        }
+        sec_leader_def.push(leader_idx)
+        i += 1
+    }
+
+    // 2. Static section symbols (+ 1 aux section definition entry each).
+    //    For non-associative COMDAT sections, emit the leader symbol immediately
+    //    after the section symbol + aux record per PE/COFF spec Section 5.5.6.
+    i = 0
+    while i < sections.len() {
+        let sec = sections.index_get(i)
+        let sec_num = builtin.lossy_to[u64](i + 1)
+        let mut assoc_num: u64 = 0
+        if sec.comdat_selection == IMAGE_COMDAT_SELECT_ASSOCIATIVE {
+            let Some(tn) = sec_by_name.get(sec.comdat_assoc_section) else {
+                return Err(ElfError.InvalidSection)
+            }
+            assoc_num = builtin.lossy_to[u64](tn)
+        }
+        let sym_idx = coff_append_symbol(symtab, strtab, strtab_cache, sec.name, 0, sec_num, 0, IMAGE_SYM_CLASS_STATIC, 1)?
+        coff_append_section_aux(
+            symtab,
+            sec.data.len(),
+            sec.relocs.len(),
+            sec.comdat_checksum,
+            assoc_num,
+            sec.comdat_selection,
+        )?
+        let _ins = sym_indices.insert(sec.name, sym_idx)
+
+        let leader_idx = sec_leader_def.index_get(i)
+        if leader_idx >= 0 {
+            let def = definitions.index_get(leader_idx)
+            if sym_indices.contains(def.name) || weak_names.contains(def.name) {
+                return Err(ElfError.DuplicateSymbol)
+            }
+            if def.kind > ELF_FUNC || def.offset < 0 || def.size < 0 ||
+                def.offset > sec.data.len() || def.size > sec.data.len() - def.offset {
+                return Err(ElfError.InvalidSymbol)
+            }
+            let stype = if def.kind == ELF_FUNC { IMAGE_SYM_DTYPE_FUNCTION } else { 0 }
+            let sclass = if def.is_local { IMAGE_SYM_CLASS_STATIC } else { IMAGE_SYM_CLASS_EXTERNAL }
+            let lsym_idx = coff_append_symbol(
+                symtab,
+                strtab,
+                strtab_cache,
+                def.name,
+                0,
+                sec_num,
+                stype,
+                sclass,
+                0,
+            )?
+            let _lins = sym_indices.insert(def.name, lsym_idx)
+            let mut m_em = def_emitted
+            m_em.index_set(leader_idx, true)
+        }
+        i += 1
+    }
+
+    // 3. Remaining defined symbols (functions, aliases, & objects).
+    i = 0
+    while i < definitions.len() {
+        if def_emitted.index_get(i) {
+            i += 1
+            continue
+        }
+        let def = definitions.index_get(i)
+        if sym_indices.contains(def.name) || weak_names.contains(def.name) {
+            return Err(ElfError.DuplicateSymbol)
+        }
         let mapped_sec = coff_map_section_name(def.section)
         let Some(sec_num) = sec_by_name.get(mapped_sec) else { return Err(ElfError.InvalidSection) }
         let sec = sections.index_get(sec_num - 1)
@@ -704,6 +1049,7 @@ fn encode_coff_ex(
         let sym_idx = coff_append_symbol(
             symtab,
             strtab,
+            strtab_cache,
             def.name,
             def_offset_u32,
             builtin.lossy_to[u64](sec_num),
@@ -720,10 +1066,11 @@ fn encode_coff_ex(
     while i < externals.len() {
         let ext_name = externals.index_get(i)
         if !binary_name_valid(ext_name) { return Err(ElfError.InvalidName) }
-        if !sym_indices.contains(ext_name) {
+        if !sym_indices.contains(ext_name) && !weak_names.contains(ext_name) {
             let sym_idx = coff_append_symbol(
                 symtab,
                 strtab,
+                strtab_cache,
                 ext_name,
                 0,
                 0,
@@ -736,14 +1083,27 @@ fn encode_coff_ex(
         i += 1
     }
 
-    // Reserve header + section table space and pre-write section names so any
-    // long section names (> 8 bytes) are interned in strtab before emitting strtab.
-    binary_zeroes(out, COFF_HEADER_SIZE + sections.len() * COFF_SECTION_HEADER_SIZE)?
+    // 4. Weak external symbols (+ 1 aux weak external record each referencing TagIndex).
     i = 0
-    while i < sections.len() {
-        let sec = sections.index_get(i)
-        let hdr = COFF_HEADER_SIZE + i * COFF_SECTION_HEADER_SIZE
-        coff_write_name_field(out, hdr, sec.name, strtab, true)?
+    while i < weak_externals.len() {
+        let w = weak_externals.index_get(i)
+        let Some(target_idx) = sym_indices.get(w.default_target) else {
+            return Err(ElfError.UnknownTarget)
+        }
+        let stype = if w.is_func { IMAGE_SYM_DTYPE_FUNCTION } else { 0 }
+        let sym_idx = coff_append_symbol(
+            symtab,
+            strtab,
+            strtab_cache,
+            w.name,
+            0,
+            0,
+            stype,
+            IMAGE_SYM_CLASS_WEAK_EXTERNAL,
+            1,
+        )?
+        coff_append_weak_external_aux(symtab, target_idx, w.characteristics)?
+        let _ins = sym_indices.insert(w.name, sym_idx)
         i += 1
     }
 

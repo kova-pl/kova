@@ -1,0 +1,100 @@
+package stage1_conformance_host_project_build_manifest
+
+import stage1.host_platform.{HpsEnvironment, host_os, hps_start}
+import stage1.host_project_build_manifest.{hpb_is_link, hpb_remove_scratch}
+import stage1.storage.vec.{DomainVec}
+import std.fs.{OsFs}
+import std.process.{env_get}
+
+fn test_temp_root() -> String {
+    if host_os() == "windows" {
+        let temp = env_get("TEMP") ?? { "" }
+        if temp != "" { return temp }
+        let tmp = env_get("TMP") ?? { "" }
+        if tmp != "" { return tmp }
+        return "."
+    }
+    let tmpdir = env_get("TMPDIR") ?? { "" }
+    if tmpdir != "" { return tmpdir }
+    return "/tmp"
+}
+
+fn run_sh_with_arg(script: String, arg: String) -> bool {
+    let args = DomainVec[String].new()
+    defer args.drop()
+    args.push("-c")
+    args.push(script)
+    args.push("_")
+    args.push(arg)
+    let env = DomainVec[HpsEnvironment].new()
+    defer env.drop()
+    return hps_start("/bin/sh", ".", args, env, false, true) == 0
+}
+
+@test("hpb_is_link checks only leaf symlink and hpb_remove_scratch cleans safely")
+fn hpb_is_link_and_remove_scratch_under_symlink_ancestor() {
+    assert(!hpb_is_link(""))
+    assert(!hpb_is_link("/"))
+    assert(!hpb_is_link("C:"))
+    assert(!hpb_is_link("C:/"))
+
+    let tmp_root = test_temp_root()
+    let Ok(root_fs) = OsFs.open(tmp_root) else { assert_msg(false, "open temp root"); return }
+    defer root_fs.destroy()
+    let Ok(leaf) = root_fs.temp_dir() else { assert_msg(false, "create temp dir"); return }
+    defer { let _ = root_fs.remove_all(leaf) }
+
+    let base = tmp_root + "/" + leaf
+    let Ok(base_fs) = OsFs.open(base) else { assert_msg(false, "open test dir"); return }
+    defer base_fs.destroy()
+
+    // Cross-platform regular scratch tree cleanup.
+    assert(match base_fs.mkdir_all("regular_dir/nested") { .Ok(_) => true, .Err(_) => false })
+    assert(match base_fs.write_all("regular_dir/nested/file.txt", "hello") { .Ok(_) => true, .Err(_) => false })
+    assert(!hpb_is_link(base + "/regular_dir"))
+    assert(!hpb_is_link(base + "/regular_dir/nested/file.txt"))
+    hpb_remove_scratch(base + "/regular_dir")
+    assert(!base_fs.exists("regular_dir"))
+
+    if host_os() == "windows" {
+        return
+    }
+
+    assert(run_sh_with_arg(
+        "mkdir -p \"$1/real_root/sub_dir\" \"$1/external_dir\" \"$1/scratch_with_link\" && " +
+        "printf 'hello' > \"$1/real_root/sub_dir/file.txt\" && " +
+        "printf 'special' > \"$1/real_root/sub_dir/a:b*c\" && " +
+        "printf 'keep' > \"$1/external_dir/keep.txt\" && " +
+        "ln -s \"$1/real_root\" \"$1/sym_root\" && " +
+        "ln -s \"$1/real_root/sub_dir\" \"$1/real_root/leaf_dir_link\" && " +
+        "ln -s \"$1/real_root/sub_dir/file.txt\" \"$1/real_root/leaf_file_link\" && " +
+        "ln -s \"$1/external_dir\" \"$1/scratch_with_link/dir_link\"",
+        base,
+    ))
+
+    // Regular entries reached via symlinked ancestor must NOT be flagged as symlinks.
+    assert(!hpb_is_link(base + "/sym_root/sub_dir"))
+    assert(!hpb_is_link(base + "/sym_root/sub_dir/"))
+    assert(!hpb_is_link(base + "/sym_root/sub_dir/file.txt"))
+
+    // Actual leaf symlinks (with or without trailing slash) MUST be flagged as symlinks.
+    assert(hpb_is_link(base + "/sym_root"))
+    assert(hpb_is_link(base + "/sym_root/"))
+    assert(hpb_is_link(base + "/real_root/leaf_dir_link"))
+    assert(hpb_is_link(base + "/real_root/leaf_dir_link/"))
+    assert(hpb_is_link(base + "/real_root/leaf_file_link"))
+
+    // Removing a scratch tree containing a directory symlink unlinks the symlink without touching its target.
+    hpb_remove_scratch(base + "/scratch_with_link")
+    assert(!base_fs.exists("scratch_with_link"))
+    assert(base_fs.exists("external_dir/keep.txt"))
+
+    // Removing a leaf directory symlink with trailing slash removes only the symlink.
+    hpb_remove_scratch(base + "/real_root/leaf_dir_link/")
+    assert(!run_sh_with_arg("test -L \"$1/real_root/leaf_dir_link\"", base))
+    assert(base_fs.exists("real_root/sub_dir/file.txt"))
+
+    // Scratch cleanup through symlinked ancestor removes nested dirs and special filenames completely.
+    hpb_remove_scratch(base + "/sym_root/sub_dir")
+    assert(!base_fs.exists("real_root/sub_dir"))
+}

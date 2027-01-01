@@ -135,8 +135,12 @@ class LLVMAttrsEffects(unittest.TestCase):
                         self.check_unoptimized(result.stdout)
                     elif sys.platform != "win32":  # Native DPS is disabled on Windows.
                         triple, _, _ = self.function(result.stdout, "triple")
-                        self.assertIn("sret(", triple)
-                        self.check_slot(triple, 24, True)
+                        if "weak_odr" in triple:
+                            # Package ABI keeps small aggregates direct across shards.
+                            self.assertIn("%struct.Triple @kova_fn_attrs__triple(i64 ", triple)
+                        else:
+                            self.assertIn("sret(", triple)
+                            self.check_slot(triple, 24, True)
                     exe = src.with_name(f"attrs{level}.exe")
                     subprocess.run([KOVA, "build", *args, "-o", exe], cwd=ROOT,
                                    check=True, encoding="utf-8", timeout=240)

@@ -6,7 +6,7 @@ import rt.sync.supervisor
 import rt.sync.wait_core.{exclusive_lease_try_or_check_reentrant}
 import rt.sync.task_groups
 import rt.sync.task_scope.{scope_init, scope_spawn}
-import rt.sync.cancel_owner.{kova_cancel_init, kova_cancel_owner_retain, kova_cancel_owner_release}
+import rt.sync.cancel_owner.{inherit_task_cancel, kova_cancel_init, kova_cancel_owner_retain, kova_cancel_owner_release}
 import rt.sync.cancel_registry.{kova_cancel_is_canceled, kova_cancel_subscribe,
                                 kova_cancel_unsubscribe, kova_cancel_trigger}
 import rt.sync.legacy_wait_queue.{KovaLegacyWaitQueue, kova_wait_queue_empty, kova_wait_queue_push, kova_wait_queue_remove}
@@ -537,7 +537,7 @@ fn channel_try_recv(ch: *mut void, out: *mut i64) -> bool {
     unsafe { kova_sched_consume_op() }
     let address = builtin.addr(ch)
     let ring = mpmc_ring(address)
-    if ring.capacity == 0 || mpmc_permits_active(address) {
+    if ring.capacity == 0 || ring.capacity == 1 || mpmc_permits_active(address) {
         return unsafe { try_channel(builtin.addr(ch), 0, builtin.addr(out), false) } == READY
     }
     if !mpmc_pop(address, builtin.addr(out)) {
@@ -729,6 +729,12 @@ fn kova_cancel_init_shielded_abi(state: *mut void, deadline: i64) {
     kova_cancel_init(builtin.addr(state), 0, deadline, true)
 }
 
+@export("kova_task_inherit_cancel")
+fn inherit_task_cancel_abi(state: *const void) -> *mut void {
+    let child = inherit_task_cancel(builtin.addr(state))
+    return unsafe { ptr.from_addr[*mut void](child) }
+}
+
 @export("keel_cancel_owner_retain")
 fn kova_cancel_owner_retain_abi(state: *const void) -> *mut void {
     return unsafe { ptr.from_addr[*mut void](kova_cancel_owner_retain(builtin.addr(state))) }
@@ -743,12 +749,13 @@ fn kova_cancel_owner_release_abi(owner: *mut void) {
 fn kova_cancel_is_canceled_abi(state: *const void) -> bool { return kova_cancel_is_canceled(builtin.addr(state)) }
 
 @export("keel_cancel_subscribe")
-fn kova_cancel_subscribe_abi(state: *mut void, notify: *const void, arg: *mut void) -> *mut void {
-    return unsafe { ptr.from_addr[*mut void](kova_cancel_subscribe(builtin.addr(state), builtin.addr(notify), builtin.addr(arg))) }
+fn kova_cancel_subscribe_abi(state: usize, notify: extern "C" fn(usize), arg: usize) -> usize {
+    let callback = unsafe { *builtin.ptr_cast[*const usize](builtin.stack_addr(notify)) }
+    return kova_cancel_subscribe(state, callback, arg)
 }
 
 @export("keel_cancel_unsubscribe")
-fn kova_cancel_unsubscribe_abi(sub: *mut void) { kova_cancel_unsubscribe(builtin.addr(sub)) }
+fn kova_cancel_unsubscribe_abi(sub: usize) { kova_cancel_unsubscribe(sub) }
 
 @export("keel_cancel_trigger")
 fn kova_cancel_trigger_abi(state: *mut void) { kova_cancel_trigger(builtin.addr(state), 0) }

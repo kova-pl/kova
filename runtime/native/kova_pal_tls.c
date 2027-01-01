@@ -118,6 +118,13 @@ static void tls_arm(void) {
 #endif
 }
 #endif
+bool keel_tls_tearing_down(void) {
+#ifndef _WIN32
+    if (tls_key_drained()) return true;
+#endif
+    return table.budget != 0 || table.drained;
+}
+
 void keel_tls_register(void *cell, void (*destroy)(void *)) {
 #ifndef _WIN32
     if (tls_key_drained()) return;

@@ -1,0 +1,275 @@
+// Read-only projection of checked calls. Strings live in the requesting arena.
+// Never expose imported synthetic p0... names or ABI lowering decisions.
+package kova_stage1
+
+import driver_lsp_query
+import driver_lsp_query_nav.{lsp_format_hir_type}
+import kova_hir_model
+import kova_hir_pool
+import kova_hir_borrow.{call_arg_should_consume}
+import kova_hir_check_closures.{hir_type_contains_borrowed_slice}
+import host_platform.{hps_real}
+import kova_query_scan.{scan_load_package_graph_into_db, scan_normalize_path}
+import kova_query_graph
+import kova_query_model
+import kova_syntax_arena
+import stage1.storage.vec.{DomainVec}
+import std.text.{byte_len, byte_slice, ends_with}
+import std.fmt.{fmt_i64}
+
+pub struct CallSlot {
+    call: i64, start: i64, end: i64, slot: i64,
+    callee: String, origin: String, name: String, ty: String, mode: String,
+    snapshot: String, writeback: String, usable: String, witness: String,
+}
+
+// Import headers erase parameter names. Recover them only from an unambiguous
+// provider declaration with the same linkage identity and parameter count.
+fn call_provider(db: QueryDb, pid: u32, link: String, count: u32) -> Option[(u32, u32)] {
+    let mut found: Option[(u32, u32)] = None
+    for dep in db.pkgs.index_get(hir_i64(pid)).dep_pkg_ids {
+        let entry = db.pkg_hirs.index_get(hir_i64(dep))
+        if !entry.has_hir { continue }
+        for f in entry.hir.funcs {
+            if !f.is_imported && f.param_len == count && entry.hir.pool.sym_text(f.link_sym) == link {
+                if found.is_some() { return None }
+                found = Some((dep, f.def_id))
+            }
+        }
+    }
+    return found
+}
+
+fn call_origin(db: QueryDb, span: AstSpan) -> String {
+    if hir_is_synthetic_span(span) || builtin.to[i64](span.file_id) >= db.files.len() { return "unknown" }
+    return db.files.index_get(builtin.to[i64](span.file_id)).path + ":" + fmt_i64(hir_i64(span.line))
+}
+
+// Mirror borrow_check_call_slot for implicit String transfers. Only the
+// innermost closure's capture list is active for this particular use.
+fn implicit_string_usable(hir: TypedHir, arg: HirExpr) -> String {
+    if hir_i64(arg.data0) >= hir.locals.len() { return "unknown" }
+    let local = hir.locals.index_get(hir_i64(arg.data0))
+    if local.type_id != HIR_TID_STRING || local.span.file_id != arg.span.file_id { return "unknown" }
+    let mut active = HIR_NONE
+    for ci in hir.closures {
+        if ci.span.file_id != arg.span.file_id || ci.span.tok_start > arg.span.tok_start ||
+           ci.span.tok_end < arg.span.tok_end { continue }
+        if active != HIR_NONE {
+            let prev = hir.closures.index_get(hir_i64(active)).span
+            if prev.tok_start >= ci.span.tok_start && prev.tok_end <= ci.span.tok_end { continue }
+            if ci.span.tok_start < prev.tok_start || ci.span.tok_end > prev.tok_end { return "unknown" }
+        }
+        if hir_i64(ci.closure_id) >= hir.closures.len() { return "unknown" }
+        active = ci.closure_id
+    }
+    if active == HIR_NONE { return "no" }
+    let ci = hir.closures.index_get(hir_i64(active))
+    let start = hir_i64(ci.capture_start)
+    let end = start + hir_i64(ci.capture_len)
+    if end > hir.captures.len() { return "unknown" }
+    for i in start..end {
+        if hir.captures.index_get(i).local_id == arg.data0 { return "yes" }
+    }
+    if local.span.tok_start < ci.span.tok_start || local.span.tok_end > ci.span.tok_end { return "unknown" }
+    return "no"
+}
+
+// CLI query and lint must resolve the same siblings and imports. The caller
+// owns the database for the lifetime of the projected slots.
+pub fn load_call_slots(db: QueryDb, path: String, exe: String,
+                       read_file: fn(String) -> Result[String, String],
+                       slots: DomainVec[CallSlot]) -> Result[u32, String] {
+    let pid = scan_load_package_graph_into_db(db, path, exe, read_file)?
+    let _ok = db.query_pkg_hir(pid)
+    let Some(fid) = db.file_by_path.get(scan_normalize_path(hps_real(path))) else { return Err("missing call source") }
+    let ft = db.files.index_get(builtin.to[i64](fid))
+    let stream = lex_syntax_source(ft.content, ft.path, builtin.truncate[u16](builtin.to[i64](fid)))
+    defer stream.destroy()
+    query_call_slots(db, pid, fid, stream, slots)
+    return Ok(fid)
+}
+
+pub fn query_call_slots(db: QueryDb, pid: u32, fid: u32, stream: SyntaxTokenStream,
+                        slots: DomainVec[CallSlot]) {
+    let entry = db.pkg_hirs.index_get(hir_i64(pid))
+    if !entry.has_hir { return }
+    let hir = entry.hir
+    let size = byte_len(db.files.index_get(hir_i64(fid)).content)
+    for e in hir.exprs {
+        let indirect = e.kind == HIR_EXPR_INDIRECT_CALL
+        if !indirect && e.kind != HIR_EXPR_CALL && e.kind != HIR_EXPR_METHOD_CALL { continue }
+        if builtin.to[u32](e.span.file_id) != fid || hir_is_synthetic_span(e.span) ||
+           (e.flags & HIR_EFLAG_BUILTIN) != 0 || e.data2 == 0 ||
+           hir_i64(e.data1) + hir_i64(e.data2) > hir.extra_u32.len() { continue }
+        let (call, width) = lspq_span_bytes(stream, e.span, size)
+        let mut decl = hir
+        let mut origin = "unknown"
+        let mut callee = "unknown"
+        let mut first: i64 = 0
+        let mut skip: i64 = 0
+        let mut callable = HIR_NONE
+        if indirect {
+            if hir_i64(e.data0) >= hir.exprs.len() { continue }
+            callable = hir.exprs.index_get(hir_i64(e.data0)).type_id
+            if !hir.pool.is_callable(callable) { continue }
+        } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+            if hir_i64(e.data3) >= hir.trait_methods.len() { continue }
+            let tm = hir.trait_methods.index_get(hir_i64(e.data3))
+            let binding = hir.trait_binding(e.data3, HIR_NONE)
+            first = hir_i64(binding.remaining_start)
+            skip = if tm.has_self { 1 } else { 0 }
+            if hir_i64(e.data2) != hir_i64(binding.remaining_len) + skip { continue }
+            callee = hir.pool.sym_text(tm.name_sym)
+            if hir_i64(tm.trait_id) < hir.traits.len() && !hir.traits.index_get(hir_i64(tm.trait_id)).is_imported {
+                origin = call_origin(db, tm.span)
+            }
+        } else {
+            if hir_i64(e.data0) >= hir.funcs.len() { continue }
+            let f = hir.funcs.index_get(hir_i64(e.data0))
+            let mut target = e.data0
+            callee = hir.pool.sym_text(f.name_sym)
+            if f.is_imported {
+                if let Some((dep, id)) = call_provider(db, pid, hir.pool.sym_text(f.link_sym), f.param_len) {
+                    decl = db.pkg_hirs.index_get(hir_i64(dep)).hir
+                    target = id
+                    origin = call_origin(db, decl.funcs.index_get(hir_i64(id)).span)
+                }
+            } else { origin = call_origin(db, f.span) }
+            let binding = decl.callable_binding(target, HirBoundFields {
+                receiver: HIR_NONE, capture_start: 0, capture_len: 0
+            })
+            skip = hir_i64(f.param_len) - hir_i64(binding.remaining_len)
+            first = hir_i64(binding.remaining_start)
+            if f.param_len != e.data2 { continue }
+        }
+        // A lifetime diagnostic can cover an entire function. Do not
+        // attribute that conflict to an individual argument without evidence.
+        let mut conflict = ""
+        for d in hir.diags.items {
+            if d.code == "E0712" && d.span.file_id == e.span.file_id &&
+               d.span.tok_start <= e.span.tok_start && d.span.tok_end >= e.span.tok_end {
+                let scope = if d.span.tok_start == e.span.tok_start && d.span.tok_end == e.span.tok_end {
+                    "call"
+                } else { "enclosing scope" }
+                conflict = "E0712 in " + scope + " at " + call_origin(db, d.span) + ": " + d.msg
+            }
+        }
+        for i in skip..hir_i64(e.data2) {
+            let id = hir.extra_u32.index_get(hir_i64(e.data1) + i)
+            if hir_i64(id) >= hir.exprs.len() { continue }
+            let arg = hir.exprs.index_get(hir_i64(id))
+            if arg.span.file_id != e.span.file_id || hir_is_synthetic_span(arg.span) { continue }
+            let (place, len) = lspq_span_bytes(stream, arg.span, size)
+            if len == 0 || place <= call || place + len > call + width { continue }
+            let mut start = place
+            let prev = hir_i64(arg.span.tok_start) - 1
+            if prev >= 0 && prev < stream.len() && (stream.texts.index_get(prev) == "mut" || stream.texts.index_get(prev) == "move") {
+                start = stream.offsets.index_get(prev)
+            }
+            let slot = i - skip
+            let mut name = "unknown"
+            let mut mode = "value"
+            let mut tid = HIR_NONE
+            if indirect {
+                let row = hir.pool.type_row(callable)
+                if i >= hir_i64(row.extra_len) { continue }
+                tid = hir.pool.extra_at(row.extra_start + hir_u32(i))
+                let p = hir.pool.type_row(tid)
+                if p.kind == HIR_TY_REF && p.tag_bits == HIR_REF_SCOPED_MUT {
+                    mode = "mut"
+                    tid = p.first
+                } else if hir.closure_slot_moves(callable, i) { mode = "move" }
+            } else {
+                let p = decl.params.index_get(first + slot)
+                let label = decl.pool.sym_text(p.name_sym)
+                if origin != "unknown" && label != "" && label != "_" { name = label }
+                tid = p.type_id
+                if p.is_move { mode = "move" }
+                else if p.is_mut { mode = "mut" }
+            }
+            let ty = lsp_format_hir_type(decl.pool, tid, decl.module.pkg_name)
+            let writes = mode == "mut" && (arg.flags & HIR_EFLAG_MUT_ARG) != 0
+            let consumes = call_arg_should_consume(hir, e, i, id)
+            let copy = hir.pool.copy_evidence(arg.type_id)
+            let usable = if arg.kind != HIR_EXPR_LOCAL { "unknown" }
+                else if !consumes || copy == HIR_COPY_PROVEN_COPY { "yes" }
+                else if arg.type_id == HIR_TID_STRING && (arg.flags & HIR_EFLAG_MOVE) == 0 {
+                    implicit_string_usable(hir, arg)
+                }
+                else if copy == HIR_COPY_PROVEN_NON_COPY || arg.type_id == HIR_TID_STRING { "no" }
+                else { "unknown" }
+            let site = fmt_i64(place) + ".." + fmt_i64(place + len)
+            let view = hir_type_contains_borrowed_slice(hir, arg.type_id, 0)
+            slots.push(CallSlot {
+                call: call, start: start, end: place + len, slot: slot,
+                callee: callee, origin: origin, name: name, ty: ty, mode: mode,
+                snapshot: if writes { "none" } else { "argument evaluation " + site },
+                writeback: if writes { "caller place " + site } else { "none" },
+                usable: if conflict != "" { "unknown" } else { usable },
+                witness: if conflict != "" && (view || writes || consumes) { conflict }
+                    else if view { "view " + site + " depends on backing storage until mutation or move" }
+                    else if usable == "no" { "transfer at " + site + " may invalidate dependent views" }
+                    else if writes { "mutation at " + site + " may invalidate dependent views" }
+                    else { "unknown" }
+            })
+        }
+    }
+}
+
+pub fn call_slot_text(s: CallSlot) -> String {
+    return s.callee + " #" + fmt_i64(s.slot) + " [" + fmt_i64(s.start) + "," + fmt_i64(s.end) +
+        ") " + s.name + " " + s.mode + " " + s.ty + " @ " + s.origin +
+        " snapshot=" + s.snapshot + " writeback=" + s.writeback + " usable_after=" + s.usable +
+        " view_witness=" + s.witness + call_copy_advice(s)
+}
+
+pub fn call_copy_advice(s: CallSlot) -> String {
+    if s.usable != "no" { return "" }
+    return " If a special copy is required, use an explicit named function."
+}
+
+// Language facts above are independent of these deliberately conservative hints.
+fn call_dimension(label: String) -> String {
+    for suffix in ["_ms", "_ns", "_us", "_sec", "_s", "_bytes", "_kb", "_px", "_mm"] {
+        if ends_with(label, suffix) { return suffix }
+    }
+    if label == "width" || label == "height" || label == "bytes" { return label }
+    return ""
+}
+
+fn call_pair_risk(a: CallSlot, b: CallSlot, source: String) -> String {
+    if a.call != b.call || a.slot + 1 != b.slot || a.ty != b.ty ||
+       a.name == "unknown" || b.name == "unknown" { return "" }
+    if a.ty == "bool" { return "consecutive boolean flags" }
+    if a.mode != "value" || b.mode != "value" { return "" }
+    if byte_len(a.name) < 2 || byte_len(b.name) < 2 { return "" }
+    let left = byte_slice(source, a.start, a.end)
+    let right = byte_slice(source, b.start, b.end)
+    if left == b.name && right == a.name { return "possible swapped roles" }
+    let x = call_dimension(a.name)
+    let y = call_dimension(b.name)
+    if x != "" && y != "" && x != y { return "different units or dimensions" }
+    if byte_slice(a.name, 0, 2) == byte_slice(b.name, 0, 2) { return "similar parameter names" }
+    if left != a.name || right != b.name { return "same type with distinct roles" }
+    return ""
+}
+
+pub fn call_risk(slots: DomainVec[CallSlot], i: i64, source: String) -> String {
+    let s = slots.index_get(i)
+    if s.name == "unknown" { return "" }
+    let unit = call_dimension(s.name)
+    let actual = call_dimension(byte_slice(source, s.start, s.end))
+    if unit != "" && actual != "" && unit != actual { return "possible unit or dimension mismatch" }
+    if i > 0 {
+        let risk = call_pair_risk(slots.index_get(i - 1), s, source)
+        if risk != "" { return risk }
+    }
+    if i + 1 < slots.len() { return call_pair_risk(s, slots.index_get(i + 1), source) }
+    return ""
+}
+
+pub fn call_advice(risk: String) -> String {
+    if risk == "" { return "" }
+    return " heuristic: " + risk + ". Verify argument order and units."
+}

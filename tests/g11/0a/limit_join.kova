@@ -1,0 +1,57 @@
+package tests.g11.limit_join
+
+import std.sync.{Channel}
+import std.task.{LimitMgr, TaskManager, TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline}
+
+fn nested_join(bounded: bool) {
+    let mgr = TaskMgr.local(2)
+    defer mgr.destroy()
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let events = Channel[i64].new(1)
+    defer events.destroy()
+    assert(mgr.spawn(move || {
+        let children = TaskScope.new(mgr, Deadline.none())
+        let lim = LimitMgr.from_scope(move children, 1)
+        assert(lim.spawn(move || {
+            let value = gate.recv() catch { -1 }
+            assert(events.send(value).is_ok())
+        }).is_ok())
+        if bounded {
+            assert(!lim.join_all(Deadline.at_ns(monotonic_now_ns() + 100_000_000)))
+        }
+        assert(gate.send(42).is_ok())
+        assert(lim.join_all(Deadline.none()))
+        assert_eq(lim.active_count(), 0)
+        assert_eq(events.recv() catch { -1 }, 42)
+        lim.destroy()
+    }).is_ok())
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 3_000_000_000)))
+    assert_eq(mgr.completed(), 2)
+}
+
+@test("bounded recursive join returns before the parent releases its child")
+fn bounded_join() {
+    nested_join(true)
+}
+
+@test("unbounded local join suspends the parent until its child exits")
+fn cooperative_join() {
+    nested_join(false)
+}
+
+@test("unresolved local permit fails join until its owner refunds it")
+fn unresolved_permit() {
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let lim = LimitMgr.from_scope(move children, 1)
+    let permit = lim.try_spawn_permit[i64]() catch { assert(false); return }
+    assert(!lim.join_all(Deadline.none()))
+    assert_eq(lim.active_count(), 1)
+    permit.drop()
+    assert(lim.join_all(Deadline.none()))
+    assert_eq(lim.active_count(), 0)
+    lim.destroy()
+}

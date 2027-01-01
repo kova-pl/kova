@@ -1,4 +1,4 @@
-// verify_cmd: cmake --build build/local-dev --target libkova_llvm_bridge.dylib && python3 -B scripts/check_cpp_loc_guard.py && git diff --check
+// verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-perf3 --target kova -j 2 && KOVA_BIN=build-perf3/kova python3 -B tests/verify/perf3_llvm_opt/test_perf3.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_stage1_boundaries.py
 #include "llvm_bridge.h"
 #include "pir_lower_internal.h"
 #include <hotpatch_reloc_core.h>
@@ -127,6 +127,7 @@ LLD_HAS_DRIVER(elf)
 struct kova_llvm_bridge_cgu {
     enum class State { Created, Loaded, Optimized, Finished };
     State state = State::Created;
+    bool thin_lto = false;
     std::string triple;
     std::string data_layout;
     std::string split_dwarf_name;
@@ -326,17 +327,16 @@ void initialize_targets() {
         llvm::InitializeNativeTarget();
         llvm::InitializeNativeTargetAsmPrinter();
         llvm::InitializeNativeTargetAsmParser();
-#if defined(LLVM_BUILD_LLVM_DYLIB) && !defined(_WIN32)
-#if defined(__aarch64__)
-        constexpr std::string_view other_arch = "X86";
-#else
-        constexpr std::string_view other_arch = "AArch64";
-#endif
-#define LLVM_TARGET(Name) if constexpr (std::string_view(#Name) == other_arch) { \
+#define KOVA_ARCH_STR_(x) #x
+#define KOVA_ARCH_STR(x) KOVA_ARCH_STR_(x)
+        constexpr std::string_view native_arch = KOVA_ARCH_STR(LLVM_NATIVE_ARCH);
+#define LLVM_TARGET(Name) if constexpr (std::string_view(#Name) != native_arch && \
+            (std::string_view(#Name) == "AArch64" || std::string_view(#Name) == "X86")) { \
             LLVMInitialize##Name##TargetInfo(); LLVMInitialize##Name##Target(); \
             LLVMInitialize##Name##TargetMC(); LLVMInitialize##Name##AsmPrinter(); }
 #include <llvm/Config/Targets.def>
-#endif
+#undef KOVA_ARCH_STR_
+#undef KOVA_ARCH_STR
 #ifdef KOVA_LLVM_BRIDGE_HAS_WASM
         LLVMInitializeWebAssemblyTargetInfo();
         LLVMInitializeWebAssemblyTarget();
@@ -1285,7 +1285,9 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
     }
     llvm::PassBuilder builder(cgu.machine.get());
     llvm::ModulePassManager pipeline;
-    pipeline.addPass(level == llvm::OptimizationLevel::O0
+    cgu.thin_lto &= (opt >= 2) && !sanitizer;
+    pipeline.addPass(cgu.thin_lto ? builder.buildThinLTOPreLinkDefaultPipeline(level)
+        : level == llvm::OptimizationLevel::O0
         ? builder.buildO0DefaultPipeline(level)
         : builder.buildPerModuleDefaultPipeline(level));
     if (level != llvm::OptimizationLevel::O0 && sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_NONE &&
@@ -1324,6 +1326,16 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
         std::make_unique<VectorizationRemarkHandler>(cgu.llvm_error), /*RespectFilters=*/true);
     run_with_const_promotion();
     cgu.context.setDiagnosticHandler(std::move(prior));
+}
+
+void write_thin_lto(kova_llvm_bridge_cgu& cgu, llvm::Module& module, llvm::raw_ostream& out) {
+    llvm::PassBuilder builder(cgu.machine.get());
+    llvm::ModulePassManager pipeline;
+    pipeline.addPass(llvm::CanonicalizeAliasesPass());
+    pipeline.addPass(llvm::NameAnonGlobalPass());
+    pipeline.addPass(llvm::AssignGUIDPass());
+    pipeline.addPass(llvm::ThinLTOBitcodeWriterPass(out, /*ThinLinkOS=*/nullptr));
+    run_pipeline(module, builder, pipeline);
 }
 
 template <typename Write>
@@ -1557,8 +1569,9 @@ Status kova_llvm_bridge_cgu_load_ir(kova_llvm_bridge_cgu* cgu, const char* ir, s
     });
 }
 
-Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
-                                      const kova_llvm_bridge_pir_options* options, Error* error) {
+Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
+                      const kova_llvm_bridge_pir_options* options,
+                      const CguAnalysisV1* analysis, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu)
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CGU");
@@ -1575,8 +1588,12 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         const char* parse_err = nullptr;
         if (!kova::cbpir::CbpirView::parse(pir_blob, pir_size, view, &parse_err))
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, parse_err ? parse_err : "invalid CBPIR v1 blob");
+        std::string lower_err;
+        if (analysis && !kova::pir::validate_cgu_analysis(view, pir_blob, pir_size, analysis, lower_err))
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, lower_err);
 
         kova::pir::PirLowerConfig cfg;
+        cfg.analysis = analysis;
         cfg.opt_level = options->opt_level;
         cfg.flags = options->flags;
         cfg.sanitizer = options->sanitizer;
@@ -1593,6 +1610,18 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         cfg.data_layout = cgu->data_layout;
         cfg.split_dwarf_name = cgu->split_dwarf_name;
         cfg.module_name = nonempty(options->module_name) ? options->module_name : "<pir>";
+        // LLD recognizes ThinLTO summaries in ordinary .o inputs. Only opt
+        // native release shards in, never debug, split DWARF or sanitizer CGUs.
+        const char* thin = std::getenv("KOVA_THINLTO");
+        if (thin && std::strcmp(thin, "1") == 0 && options->shard_fn_count && !cfg.is_wasm &&
+            (cfg.opt_level >= 2) && !options->sanitizer &&
+            !(cfg.flags & KOVA_LLVM_BRIDGE_PIR_FLAG_SANITIZE_MEM) && cfg.split_dwarf_name.empty()) {
+            // The frontend object key does not encode this bridge-only option.
+            const char* uncached = std::getenv("KOVA_NO_CACHE");
+            if (!uncached || std::strcmp(uncached, "1") != 0)
+                return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "KOVA_THINLTO=1 requires KOVA_NO_CACHE=1");
+            cgu->thin_lto = true;
+        }
         if (options->shard_fn_count > 0) {
             cfg.has_shard = true;
             cfg.shard_fns.reserve(options->shard_fn_count);
@@ -1604,7 +1633,6 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         module->setTargetTriple(triple);
         module->setDataLayout(dl);
 
-        std::string lower_err;
         const auto lower_status = run_with_worker_stack([&] {
             if (!kova::pir::lower_cbpir_to_module(view, cfg, cgu->context, *module, lower_err))
                 return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR,
@@ -1629,6 +1657,15 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         cgu->state = State::Loaded;
         return KOVA_LLVM_BRIDGE_OK;
     });
+}
+Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
+                                      const kova_llvm_bridge_pir_options* options, Error* error) {
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, nullptr, error);
+}
+Status kova_llvm_bridge_cgu_lower_pir_analyzed(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob,
+                                               size_t pir_size, const kova_llvm_bridge_pir_options* options,
+                                               const CguAnalysisV1* analysis, Error* error) {
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, analysis, error);
 }
 
 Status kova_llvm_bridge_cgu_load_portable_bitcode(kova_llvm_bridge_cgu* cgu, const char* path, Error* error) {
@@ -1782,13 +1819,7 @@ Status kova_llvm_bridge_cgu_emit_bitcode(kova_llvm_bridge_cgu* cgu, const char* 
             // LTO preparation can rewrite symbols and metadata. Preserve the
             // loaded module for subsequent IR and object emission.
             const auto clone = llvm::CloneModule(module);
-            llvm::PassBuilder builder(cgu->machine.get());
-            llvm::ModulePassManager pipeline;
-            pipeline.addPass(llvm::CanonicalizeAliasesPass());
-            pipeline.addPass(llvm::NameAnonGlobalPass());
-            pipeline.addPass(llvm::AssignGUIDPass());
-            pipeline.addPass(llvm::ThinLTOBitcodeWriterPass(out, /*ThinLinkOS=*/nullptr));
-            run_pipeline(*clone, builder, pipeline);
+            write_thin_lto(*cgu, *clone, out);
         }, error);
     });
 }
@@ -1816,6 +1847,12 @@ Status kova_llvm_bridge_cgu_emit_object(kova_llvm_bridge_cgu* cgu, const char* o
             pipeline.addPass(llvm::GlobalDCEPass());
             run_pipeline(*cgu->module, builder, pipeline);
         }
+        if (cgu->thin_lto)
+            return run_with_worker_stack([&] {
+                return write_output_file(output_path, [&](llvm::raw_ostream& out) {
+                    write_thin_lto(*cgu, *cgu->module, out);
+                }, error);
+            });
         return emit_in_worker(*cgu, output_path, split_dwarf_output_path, error);
     });
 }

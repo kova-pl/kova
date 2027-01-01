@@ -17,11 +17,9 @@ import std.text.{ends_with}
 
 // Existing C ABI (rt_keel_abi.h / rt_fs.c). read_dir is a newline-delimited,
 // sorted snapshot in the current memory scope; no ownership shim is needed.
-extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_read_dir(fs: i64, path: String) -> String
-extern "C" fn keel_fs_os_destroy(fs: i64)
 
 pub struct DriverSources { files: DomainVec[String], project_root: String, }
 pub struct DriverModule { path: String, package_name: String, imports: DomainVec[String], }
@@ -93,8 +91,32 @@ pub fn driver_find_project_root(start: String) -> String {
     return ""
 }
 
+fn driver_is_ascii_alpha(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn driver_split_recursive_target_for_os(input: String, windows: bool) -> (String, bool) {
+    if input == "..." || input == "./..." || (windows && input == ".\\...") {
+        return (".", true)
+    }
+    if ends_with(input, "/...") || (windows && ends_with(input, "\\...")) {
+        let base = str_slice(input, 0, str_len(input) - 4)
+        if base == "" { return ("/", true) }
+        if windows && str_len(base) == 2 && driver_is_ascii_alpha(str_at(base, 0)) && str_at(base, 1) == 58 {
+            return (base + "/", true)
+        }
+        return (base, true)
+    }
+    return (input, false)
+}
+
+fn driver_split_recursive_target(input: String) -> (String, bool) {
+    return driver_split_recursive_target_for_os(input, host_os() == "windows")
+}
+
 pub fn driver_check_is_collection(input: String) -> bool {
-    if input == "..." || ends_with(input, "/...") { return true }
+    let (_, recursive) = driver_split_recursive_target(input)
+    if recursive { return true }
     let absolute = hps_real(input)
     if absolute == "" || (unsafe { keel_file_exists(host_path_join(absolute, ".")) }) == 0 { return false }
     return !driver_project_directory(absolute)
@@ -103,21 +125,20 @@ pub fn driver_check_is_collection(input: String) -> bool {
 fn driver_add_source_input(input: String, files: DomainVec[String]) -> Result[void, String] {
     if input == "" { return Err("empty target path") }
     if standard_input_path(input) { driver_unique_push(files, "<stdin>"); return Ok(void) }
-    let mut base = input; let mut recursive = false
-    if input == "..." || input == "./..." { base = "."; recursive = true }
-    else if ends_with(input, "/...") { base = str_slice(input, 0, str_len(input) - 4); recursive = true
-        if base == "" { base = "." }
-    }
+    let (base, recursive) = driver_split_recursive_target(input)
     let full = hps_real(base)
     if full != "" {
         let parent = host_path_dirname(full)
         // read_dir requires a named child, not the capability root (".").
         if parent == full { return Err("cannot enumerate filesystem root with the current directory ABI") }
-        let fs = unsafe { keel_fs_os_open(parent) }
-        if fs != 0 {
-            defer { unsafe { keel_fs_os_destroy(fs) } }
+        if let Some(fs_guard) = HostFile.open(parent) {
+            let fs = fs_guard.raw_handle()
             let name = host_path_basename(full)
             if unsafe { keel_fs_os_is_dir(fs, name) } != 0 {
+                if !recursive {
+                    let entry = hpb_explicit_entry(full)?
+                    if entry != "" { driver_unique_push(files, entry); return Ok(void) }
+                }
                 driver_walk_sources(fs, parent, name, files); return Ok(void)
             }
         }
@@ -152,9 +173,8 @@ pub fn driver_discover_sources(inputs: DomainVec[String]) -> Result[DriverSource
 }
 
 fn driver_walk_project_sources(root: String, files: DomainVec[String]) -> Result[void, String] {
-    let fs = unsafe { keel_fs_os_open(root) }
-    if fs == 0 { return Err("cannot open project root: " + root) }
-    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let Some(fs_guard) = HostFile.open(root) else { return Err("cannot open project root: " + root) }
+    let fs = fs_guard.raw_handle()
     for directory in ["src", "tests", "examples"] {
         if unsafe { keel_fs_os_is_dir(fs, directory) } != 0 { driver_walk_sources(fs, root, directory, files) }
     }
@@ -378,6 +398,13 @@ fn driver_check_read_diagnostic(cursor: JsonCursor, target: String) -> Result[Dr
 }
 // Lint fix payloads are frontend-owned JSON. Preserve all fields while resolving
 // locations, and retain only the entry target's lints, as check_target does.
+fn driver_std_warning(file: String) -> bool {
+    if host_env_get("KOVA_LINT_STD") == "1" { return false }
+    if str_starts_with(file, "<sysroot>:") { return true }
+    let root = host_std_root()
+    return root != "" && str_starts_with(hps_real(file), root + "/")
+}
+
 fn driver_check_read_lint(cursor: JsonCursor, target: String) -> Result[String, JsonDecodeErr] {
     cursor.expect_object_start()?; let mut json = JsonBuilder.create(); defer json.close()
     json.begin_object(); let mut file = target; let mut has_file = false
@@ -389,7 +416,7 @@ fn driver_check_read_lint(cursor: JsonCursor, target: String) -> Result[String, 
         } else { json.field_raw(field, cursor.read_raw_value()?) }
     }
     if !has_file { json.field_str("file", target) }; json.end_object()
-    return Ok(if file == target { json.finish() } else { "" })
+    return Ok(if file == target && !driver_std_warning(file) { json.finish() } else { "" })
 }
 fn driver_check_read_snapshot(snapshot: String, outcome: DriverCheckOutcome) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(snapshot); cursor.expect_object_start()?
@@ -398,7 +425,12 @@ fn driver_check_read_snapshot(snapshot: String, outcome: DriverCheckOutcome) -> 
         if field == "diagnostics" {
             if found { return Err(JsonDecodeErr.InvalidSyntax) }; found = true
             cursor.expect_array_start()?
-            while cursor.next_array_elem()? { outcome.diagnostics.push(driver_check_read_diagnostic(cursor, outcome.target)?) }
+            while cursor.next_array_elem()? {
+                let item = driver_check_read_diagnostic(cursor, outcome.target)?
+                if item.severity != "warning" || !driver_std_warning(item.file) {
+                    outcome.diagnostics.push(item)
+                }
+            }
         } else if field == "lints" {
             if found_lints { return Err(JsonDecodeErr.InvalidSyntax) }; found_lints = true
             cursor.expect_array_start()?
@@ -575,10 +607,11 @@ fn driver_watch_directories(plan: DriverCommandPlan, project: String, roots: Dom
         return
     }
     for input in plan.inputs {
-        if input == "." || input == "..." || input == "./..." {
+        let (base, recursive) = driver_split_recursive_target(input)
+        if input == "." || (recursive && base == ".") {
             driver_unique_push(roots, root)
-        } else if ends_with(input, "/...") {
-            driver_unique_push(roots, str_slice(input, 0, str_len(input) - 4))
+        } else if recursive {
+            driver_unique_push(roots, base)
         } else {
             let absolute = hps_real(input)
             driver_unique_push(roots, if canonical_file(absolute) == "" { absolute } else { host_path_dirname(absolute) })

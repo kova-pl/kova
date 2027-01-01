@@ -148,6 +148,9 @@ pub const AST_EXPR_GHOST: u16 = 158
 
 pub const AST_FLAG_NONE: u16 = 0
 pub const AST_FLAG_PUB: u16 = 1
+// Variant declarations use this bit to distinguish an explicit discriminant
+// expression from an empty payload, including when the expression node is 0.
+pub const AST_FLAG_VARIANT_DISCRIMINANT: u16 = 1
 pub const AST_FLAG_MUT: u16 = 2
 pub const AST_FLAG_MOVE: u16 = 4
 pub const AST_FLAG_EXTERN: u16 = 8
@@ -158,6 +161,8 @@ pub const AST_FLAG_CONST: u16 = 128
 pub const AST_FLAG_OPTIONAL: u16 = 256
 pub const AST_FLAG_INCLUSIVE: u16 = 512
 pub const AST_FLAG_ERRDEFER: u16 = 1024
+// AST_EXPR_CALL only. Set by with lowering, never by the parser.
+pub const AST_FLAG_WITH_SLOT: u16 = 32768
 pub const AST_FLAG_BENCH: u16 = 2048
 // Scoped exclusively to `AST_STMT_LET` (never collides with `AST_FN_DECL` bench flag).
 pub const AST_FLAG_GHOST: u16 = 2048
@@ -207,6 +212,12 @@ pub struct AstNode {
 }
 
 pub struct AstArena {
+    pub published_summary: String = "",
+    pub source_name: String = "",
+    pub resolved_package: String = "",
+    pub resolved_imports: String = "",
+    pub verified_source: bool,
+    pub source_path: String = "",
     pub reflection_tokens: Option[SyntaxTokenStream],
     pub nodes: DomainVec[AstNode],
     pub extra: DomainVec[u32],
@@ -219,6 +230,9 @@ pub struct AstArena {
 impl AstArena {
     pub fn new(file_id: u16) -> AstArena {
         return AstArena {
+            resolved_imports: "", resolved_package: "", source_name: "",
+            verified_source: false,
+            source_path: "",
             reflection_tokens: None,
             nodes: DomainVec[AstNode].with_capacity(64),
             extra: DomainVec[u32].with_capacity(64),
@@ -226,15 +240,12 @@ impl AstArena {
             strings: DomainVec[String].with_capacity(32),
             root: AST_NONE,
             file_id: file_id,
+            published_summary: "",
         }
     }
 
     pub fn destroy(self) -> void {
         if let Some(tokens) = self.reflection_tokens { tokens.destroy() }
-        self.nodes.destroy()
-        self.extra.destroy()
-        self.diagnostics.destroy()
-        self.strings.destroy()
     }
 
     pub fn node_count(self) -> i64 {
@@ -273,7 +284,7 @@ impl AstArena {
             data0: d0,
             data1: d1,
             data2: d2,
-            data3: d3,
+            data3: d3
         })
         return id
     }
@@ -308,6 +319,7 @@ impl AstArena {
             span: span,
             msg: msg,
             byte_offset: -1,
+            byte_length: 0,
         })
     }
 
@@ -318,7 +330,7 @@ impl AstArena {
             span: span,
             msg: msg,
             byte_offset: byte_offset,
-            byte_length: byte_length,
+            byte_length: byte_length
         })
     }
 
@@ -347,6 +359,7 @@ pub fn ast_span(tok_start: i64, tok_end: i64, file_id: u16) -> AstSpan {
         tok_start: syn_to_u32(s),
         tok_end: syn_to_u32(e),
         file_id: file_id,
+        col: 0, line: 0,
     }
 }
 
@@ -373,18 +386,11 @@ impl SyntaxTokenStream {
             offsets: DomainVec[i64].with_capacity(64),
             lengths: DomainVec[i64].with_capacity(64),
             lex_diagnostics: DomainVec[AstDiagnostic].new(),
-            file: file,
+            file: file
         }
     }
 
     pub fn destroy(self) -> void {
-        self.kinds.destroy()
-        self.texts.destroy()
-        self.lines.destroy()
-        self.cols.destroy()
-        self.offsets.destroy()
-        self.lengths.destroy()
-        self.lex_diagnostics.destroy()
     }
 
     pub fn len(self) -> i64 {
@@ -420,11 +426,11 @@ impl SyntaxTokenStream {
                 tok_end: pos,
                 file_id: file_id,
                 col: diag_col,
-                line: diag_line,
+                line: diag_line
             },
             msg: msg,
             byte_offset: byte_offset,
-            byte_length: byte_length,
+            byte_length: byte_length
         })
     }
 }
@@ -585,6 +591,10 @@ pub fn syn_valid_string_escape(src: String, end: i64, offset: i64, escape: i64) 
     return syn_char_escape(escape) >= 0 || (escape == 120 && offset + 3 < end && syn_escape_hex(syn_scan_at(src, end, offset + 2)) && syn_escape_hex(syn_scan_at(src, end, offset + 3)))
 }
 
+fn syn_report_invalid_escape(stream: SyntaxTokenStream, file_id: u16, line: i64, col: i64, offset: i64) {
+    stream.add_error_at(file_id, "E0002", "invalid string escape at " + i64_text(line) + ":" + i64_text(col), line, col, offset, 2)
+}
+
 pub fn syn_check_string_escapes(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, end: i64, line: i64, col: i64) {
     let mut offset = start + 1
     while offset < end {
@@ -592,7 +602,7 @@ pub fn syn_check_string_escapes(stream: SyntaxTokenStream, file_id: u16, src: St
             let escape = syn_scan_at(src, end, offset + 1)
             if !syn_valid_string_escape(src, end, offset, escape) {
                 let pos = syn_pos_after(src, len, start, offset, line, col)
-                stream.add_error_at(file_id, "E0002", "invalid string escape at " + i64_text(pos.line) + ":" + i64_text(pos.col), pos.line, pos.col, offset, 2)
+                syn_report_invalid_escape(stream, file_id, pos.line, pos.col, offset)
                 return
             }
             offset += 1
@@ -776,7 +786,6 @@ fn syn_lex_template_hole_step(
     template_depth: i64,
 ) -> SynLexStep {
     let delimiters = DomainVec[i64].with_capacity(8)
-    defer delimiters.destroy()
     let mut depth: i64 = 0
     let first = stream.len()
     let errors_before = stream.lex_diagnostics.len()
@@ -809,7 +818,7 @@ fn syn_lex_template_hole_step(
                     end: i + 1,
                     line: cur_line,
                     col: end_col + 1,
-                    scan_work: scan_work,
+                    scan_work: scan_work
                 }
             }
             cur_col += i - boundary
@@ -831,7 +840,7 @@ fn syn_lex_template_hole_step(
                     end: i + 1,
                     line: cur_line,
                     col: cur_col + 1,
-                    scan_work: scan_work,
+                    scan_work: scan_work
                 }
             }
             depth -= 1
@@ -851,7 +860,7 @@ fn syn_lex_template_hole_step(
         end: i,
         line: cur_line,
         col: cur_col,
-        scan_work: scan_work,
+        scan_work: scan_work
     }
 }
 
@@ -881,7 +890,7 @@ fn syn_lex_template_step(
             end: skip,
             line: line,
             col: col + skipped,
-            scan_work: skipped,
+            scan_work: skipped
         }
     }
     let tpl_start = quote - str_len(tag)
@@ -904,11 +913,11 @@ fn syn_lex_template_step(
                 end: i + 1,
                 line: cur_line,
                 col: cur_col + 1,
-                scan_work: scan_work,
+                scan_work: scan_work
             }
         } else if byte == BYTE_BACKSLASH && next >= 0 && !syn_is_newline(next) {
             if !syn_valid_string_escape(src, len, i, next) {
-                stream.add_error_at(file_id, "E0002", "invalid string escape at " + i64_text(cur_line) + ":" + i64_text(cur_col), cur_line, cur_col, i, 2)
+                syn_report_invalid_escape(stream, file_id, cur_line, cur_col, i)
             }
             buf_push_byte(part, byte)
             buf_push_byte(part, next)
@@ -946,7 +955,7 @@ fn syn_lex_template_step(
                     end: i,
                     line: cur_line,
                     col: cur_col + skipped,
-                    scan_work: scan_work + skipped,
+                    scan_work: scan_work + skipped
                 }
             }
             part = buf_new()
@@ -968,7 +977,7 @@ fn syn_lex_template_step(
         end: i,
         line: cur_line,
         col: cur_col,
-        scan_work: scan_work,
+        scan_work: scan_work
     }
 }
 
@@ -1174,7 +1183,7 @@ impl SyntaxParser {
             file_id: file_id,
             state: state,
             block_hook: None,
-            expr_hook: None,
+            expr_hook: None
         }
     }
 
@@ -1197,12 +1206,11 @@ impl SyntaxParser {
             file_id: file_id,
             state: state,
             block_hook: None,
-            expr_hook: None,
+            expr_hook: None
         }
     }
 
     pub fn destroy_state(self) -> void {
-        self.state.destroy()
     }
 
     pub fn pos(self) -> i64 {

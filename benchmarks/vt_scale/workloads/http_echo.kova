@@ -1,0 +1,54 @@
+import std.fmt.{fmt_i64}
+import std.http.server.{HttpServer}
+import std.http.types.{HttpResponse, HttpStatus}
+import std.sync.{Channel}
+import std.task.{TaskMgr}
+import std.text.{parse_i64}
+import std.time.{Deadline}
+
+extern "C" fn fflush(stream: i64) -> i32
+extern "C" fn getenv(name: String) -> String
+
+fn main() -> i64 {
+    let workers = parse_i64(unsafe { getenv("VT_WORKERS") }) ?? 0
+    let connections = parse_i64(unsafe { getenv("VT_N") }) ?? 0
+    let requests = parse_i64(unsafe { getenv("VT_REQUESTS") }) ?? 0
+    if workers <= 0 || connections <= 0 || requests <= 0 { return 1 }
+    let mut server = HttpServer.bind_loopback() catch { return 2 }
+    defer server.close()
+    // Release measured traffic only once every client has a warm connection.
+    let ready = Channel[i64].new(connections)
+    defer ready.destroy()
+    let gate = Channel[i64].new(0)
+    defer gate.destroy()
+    let mgr = TaskMgr.isolated(workers, 0)
+    defer mgr.destroy()
+    println("ready " + fmt_i64(builtin.to[i64](server.port())))
+    unsafe { fflush(0) }
+    let total = requests + 1
+    for _ in 0..connections {
+        let conn = server.accept_conn() catch { return 3 }
+        assert(mgr.spawn(move || {
+            for turn in 0..total {
+                let readable = conn.wait_readable() catch { break }
+                if !readable { break }
+                let next = conn.next_request() catch { break }
+                let Some(req) = next else { break }
+                if req.method != "POST" || req.path != "/echo" || req.body.len() != 32 { break }
+                let body = req.body_text() catch { break }
+                let mut response = HttpResponse.text(HttpStatus.ok(), body)
+                conn.respond(mut response, true) catch { break }
+                if turn == 0 {
+                    assert(ready.send(1).is_ok())
+                    assert(gate.recv().is_err())
+                }
+            }
+            conn.close()
+        }).is_ok())
+    }
+    for _ in 0..connections { assert(ready.recv().is_ok()) }
+    gate.close()
+    assert(mgr.join(Deadline.none()))
+    assert_eq(mgr.completed(), connections)
+    return 0
+}

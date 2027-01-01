@@ -19,22 +19,32 @@ pub struct PatCoverageConfig {
     pub max_depth: i64,
     pub max_matrix_rows: i64,
     pub max_slice_split: i64,
+    pub template_pkg: Option[String],
     pub open_foreign_enums: bool,
 }
 
 pub fn pat_coverage_default_config() -> PatCoverageConfig {
+    return pat_coverage_for_package(None)
+}
+
+pub fn pat_coverage_for_package(template: Option[String]) -> PatCoverageConfig {
     return PatCoverageConfig {
+        template_pkg: template,
         max_steps: 8192,
         max_depth: 32,
         max_matrix_rows: 512,
         max_slice_split: 24,
-        open_foreign_enums: false,
+        open_foreign_enums: false
     }
 }
 
 pub fn hir_enum_has_open_remainder(hir: TypedHir, def_id: DefId, cfg: PatCoverageConfig) -> bool {
     if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return false }
     let td = hir.types.index_get(hir_i64(def_id))
+    if (td.sema_flags & HIR_TSEMA_EVOLUTION_MASK) != 0 {
+        return hir_foreign_open_type(hir, td, cfg.template_pkg)
+    }
+    // Only unclassified synthetic domains use the coverage test hooks.
     if (td.sema_flags & HIR_TSEMA_OPEN_REMAINDER) != 0 { return true }
     if cfg.open_foreign_enums && td.is_imported { return true }
     return false
@@ -284,7 +294,6 @@ fn pat_struct_field_types(hir: TypedHir, ty: TypeId) -> DomainVec[u32] {
         out.push(fty)
         i += 1
     }
-    targs.destroy()
     return out
 }
 
@@ -305,7 +314,6 @@ fn pat_enum_variant_payload_types(hir: TypedHir, ty: TypeId, variant_idx: i64) -
         out.push(pty)
         i += 1
     }
-    targs.destroy()
     return out
 }
 
@@ -394,10 +402,6 @@ impl PatArena {
     }
 
     fn destroy(self) -> void {
-        self.nodes.destroy()
-        self.subs.destroy()
-        self.lits.destroy()
-        self.steps_box.destroy()
     }
 
     fn tick_step(self) -> i64 {
@@ -542,7 +546,6 @@ fn pat_lower_hir_overrides(hir: TypedHir, pa: PatArena, pat_id: PatId, expected_
             i += 1
         }
         let res = pa.alloc_or(eff_ty, alts)
-        alts.destroy()
         return res
     }
 
@@ -607,7 +610,6 @@ fn pat_lower_hir_overrides(hir: TypedHir, pa: PatArena, pat_id: PatId, expected_
             i += 1
         }
         let res = pa.alloc_ctor(CTOR_TUPLE, arity, 0, eff_ty, items)
-        items.destroy()
         return res
     }
 
@@ -643,8 +645,6 @@ fn pat_lower_hir_overrides(hir: TypedHir, pa: PatArena, pat_id: PatId, expected_
             pi += 1
         }
         let res = pa.alloc_ctor(CTOR_STRUCT, fcnt, hir_i64(erow.def_id), eff_ty, slots)
-        slots.destroy()
-        ftys.destroy()
         return res
     }
 
@@ -664,7 +664,6 @@ fn pat_lower_hir_overrides(hir: TypedHir, pa: PatArena, pat_id: PatId, expected_
                 }
                 items.push(sub_n)
                 let res = pa.alloc_ctor(CTOR_OPT, 1, 0, eff_ty, items)
-                items.destroy()
                 return res
             }
             return pa.alloc_wild(eff_ty)
@@ -681,7 +680,6 @@ fn pat_lower_hir_overrides(hir: TypedHir, pa: PatArena, pat_id: PatId, expected_
                 }
                 items.push(sub_n)
                 let res = pa.alloc_ctor(CTOR_RES, if is_ok { 1 } else { 0 }, 0, eff_ty, items)
-                items.destroy()
                 return res
             }
             return pa.alloc_wild(eff_ty)
@@ -702,8 +700,6 @@ fn pat_lower_hir_overrides(hir: TypedHir, pa: PatArena, pat_id: PatId, expected_
                 i += 1
             }
             let res = pa.alloc_ctor(CTOR_ENUM, vidx, hir_i64(erow.def_id), eff_ty, items)
-            items.destroy()
-            ptys.destroy()
             return res
         }
         if erow.kind == HIR_TY_ERRUNION {
@@ -727,8 +723,6 @@ fn pat_lower_hir_overrides(hir: TypedHir, pa: PatArena, pat_id: PatId, expected_
                             i += 1
                         }
                         let res = pa.alloc_ctor(CTOR_ERRUNION_VAR, vidx, mi, eff_ty, items)
-                        items.destroy()
-                        ptys.destroy()
                         return res
                     }
                 }
@@ -749,82 +743,43 @@ fn pat_lower_hir_overrides(hir: TypedHir, pa: PatArena, pat_id: PatId, expected_
         } else {
             total
         }
-        let suffix_start = if has_rest && rest_named { prefix_len + 1 } else { prefix_len }
-        let suffix_len = if has_rest && suffix_start <= total { total - suffix_start } else { 0 }
 
-        if erow.kind == HIR_TY_ARRAY {
-            let arr_len = hir_i64(erow.second)
-            if arr_len > pa.cfg.max_slice_split * 4 {
-                let mut all_w = true
-                let mut wi: i64 = 0
-                while wi < total {
-                    if has_rest && rest_named && wi == prefix_len { wi += 1; continue }
-                    let sp = hir.pats.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(p.data0) + wi)))
-                    if sp.kind != HIR_PAT_WILDCARD && sp.kind != HIR_PAT_BIND { all_w = false; break }
-                    wi += 1
+        let array = erow.kind == HIR_TY_ARRAY
+        let mut prefix_width: i64 = 0
+        let mut suffix_width: i64 = 0
+        let mut all_wild = true
+        for i in 0..total {
+            if has_rest && rest_named && i == prefix_len { continue }
+            let child = hir.pats.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(p.data0) + i)))
+            if child.kind != HIR_PAT_WILDCARD && child.kind != HIR_PAT_BIND { all_wild = false }
+            if i < prefix_len { prefix_width += hir_slice_child_width(child) }
+            else { suffix_width += hir_slice_child_width(child) }
+        }
+        let required = prefix_width + suffix_width
+        let size = if array { hir_i64(erow.second) } else { required }
+        if (array && all_wild) || (has_rest && required == 0) { return pa.alloc_wild(eff_ty) }
+        let items = DomainVec[i64].new()
+        // Retain the constructor's real length even over budget. Specialization
+        // checks the same limits before accessing any expanded columns.
+        let limit = if array { pa.cfg.max_slice_split * 4 } else { pa.cfg.max_slice_split }
+        if size <= limit {
+            for i in 0..total + 1 {
+                if i == prefix_len && array {
+                    for j in 0..(size - required) { items.push(pa.alloc_wild(elem_ty)) }
                 }
-                if all_w { return pa.alloc_wild(eff_ty) }
+                if i == total || (has_rest && rest_named && i == prefix_len) { continue }
+                let pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+                let child = hir.pats.index_get(hir_i64(pid))
+                if child.kind == HIR_PAT_BIND {
+                    for j in 0..hir_slice_child_width(child) { items.push(pa.alloc_wild(elem_ty)) }
+                } else {
+                    items.push(pat_lower_hir_overrides(hir, pa, pid, elem_ty, ov_pids, ov_alts, depth + 1))
+                }
             }
-            let items = DomainVec[i64].with_capacity(arr_len)
-            let mut i: i64 = 0
-            while i < prefix_len && i < arr_len {
-                let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
-                items.push(pat_lower_hir_overrides(hir, pa, sub_pid, elem_ty, ov_pids, ov_alts, depth + 1))
-                i += 1
-            }
-            let mid = arr_len - prefix_len - suffix_len
-            let mut m: i64 = 0
-            while m < mid {
-                items.push(pa.alloc_wild(elem_ty))
-                m += 1
-            }
-            let mut si: i64 = 0
-            while si < suffix_len && items.len() < arr_len {
-                let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + suffix_start + si)
-                items.push(pat_lower_hir_overrides(hir, pa, sub_pid, elem_ty, ov_pids, ov_alts, depth + 1))
-                si += 1
-            }
-            while items.len() < arr_len {
-                items.push(pa.alloc_wild(elem_ty))
-            }
-            let res = pa.alloc_ctor(CTOR_ARRAY, arr_len, 0, eff_ty, items)
-            items.destroy()
-            return res
         }
-
-        if !has_rest {
-            let items = DomainVec[i64].with_capacity(prefix_len)
-            let mut i: i64 = 0
-            while i < prefix_len {
-                let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
-                items.push(pat_lower_hir_overrides(hir, pa, sub_pid, elem_ty, ov_pids, ov_alts, depth + 1))
-                i += 1
-            }
-            let res = pa.alloc_ctor(CTOR_SLICE_EXACT, prefix_len, 0, eff_ty, items)
-            items.destroy()
-            return res
-        }
-
-        // `[..]` or `[..rest]` matches every slice of any length >= 0!
-        if prefix_len == 0 && suffix_len == 0 {
-            return pa.alloc_wild(eff_ty)
-        }
-        let items = DomainVec[i64].with_capacity(prefix_len + suffix_len)
-        let mut i: i64 = 0
-        while i < prefix_len {
-            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
-            items.push(pat_lower_hir_overrides(hir, pa, sub_pid, elem_ty, ov_pids, ov_alts, depth + 1))
-            i += 1
-        }
-        let mut si: i64 = 0
-        while si < suffix_len {
-            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + suffix_start + si)
-            items.push(pat_lower_hir_overrides(hir, pa, sub_pid, elem_ty, ov_pids, ov_alts, depth + 1))
-            si += 1
-        }
-        let res = pa.alloc_ctor(CTOR_SLICE_REST, prefix_len, suffix_len, eff_ty, items)
-        items.destroy()
-        return res
+        if array { return pa.alloc_ctor(CTOR_ARRAY, size, 0, eff_ty, items) }
+        if !has_rest { return pa.alloc_ctor(CTOR_SLICE_EXACT, size, 0, eff_ty, items) }
+        return pa.alloc_ctor(CTOR_SLICE_REST, prefix_width, suffix_width, eff_ty, items)
     }
 
     return pa.alloc_wild(eff_ty)
@@ -834,8 +789,6 @@ fn pat_lower_hir(hir: TypedHir, pa: PatArena, pat_id: PatId, expected_ty: TypeId
     let empty_p = DomainVec[u32].with_capacity(0)
     let empty_a = DomainVec[i64].with_capacity(0)
     let res = pat_lower_hir_overrides(hir, pa, pat_id, expected_ty, empty_p, empty_a, 0)
-    empty_p.destroy()
-    empty_a.destroy()
     return res
 }
 
@@ -859,8 +812,6 @@ impl PatMatrix {
     }
 
     fn destroy(self) -> void {
-        self.cells.destroy()
-        self.zero_rows.destroy()
     }
 
     fn row_count(self) -> i64 {
@@ -930,8 +881,6 @@ fn useful_budget() -> UsefulResult {
 }
 
 fn useful_destroy(r: UsefulResult) -> void {
-    r.witnesses.destroy()
-    r.witness_pats.destroy()
 }
 
 fn pat_expand_col0_or(pa: PatArena, mat: PatMatrix) -> (bool, PatMatrix) {
@@ -944,9 +893,7 @@ fn pat_expand_col0_or(pa: PatArena, mat: PatMatrix) -> (bool, PatMatrix) {
         let hn = pa.nodes.index_get(head)
         if hn.kind != NPAT_OR {
             if out.row_count() >= pa.cfg.max_matrix_rows {
-                stack.destroy()
-                out.destroy()
-                return (false, PatMatrix.new(mat.cols, 0))
+                            return (false, PatMatrix.new(mat.cols, 0))
             }
             let mut c: i64 = 0
             while c < mat.cols {
@@ -967,9 +914,7 @@ fn pat_expand_col0_or(pa: PatArena, mat: PatMatrix) -> (bool, PatMatrix) {
                     }
                 } else {
                     if out.row_count() >= pa.cfg.max_matrix_rows {
-                        stack.destroy()
-                        out.destroy()
-                        return (false, PatMatrix.new(mat.cols, 0))
+                                            return (false, PatMatrix.new(mat.cols, 0))
                     }
                     out.cells.push(cur_id)
                     let mut c: i64 = 1
@@ -982,7 +927,6 @@ fn pat_expand_col0_or(pa: PatArena, mat: PatMatrix) -> (bool, PatMatrix) {
         }
         r += 1
     }
-    stack.destroy()
     return (true, out)
 }
 
@@ -1202,7 +1146,7 @@ fn pat_specialize_matrix(pa: PatArena, mat: PatMatrix, cs: CtorSpec, arity: i64,
                 }
             }
         }
-        subs.destroy()
+        subs.drop()
         r += 1
     }
     return out
@@ -1387,7 +1331,6 @@ fn pat_build_ctor_npat(pa: PatArena, ty: TypeId, cs: CtorSpec, sub_pats: DomainV
             let mut k: i64 = 0
             while k < cs.extra { pads.push(pa.alloc_wild(ety)); k += 1 }
             let res = pa.alloc_ctor(CTOR_SLICE_REST, cs.extra, 0, ty, pads)
-            pads.destroy()
             return res
         }
         return pa.alloc_ctor(CTOR_SLICE_REST, pmax, smax, ty, sub_pats)
@@ -1407,8 +1350,6 @@ fn pat_wrap_witness(hir: TypedHir, pa: PatArena, ty: TypeId, cs: CtorSpec, arity
     }
     let head_str = pat_format_ctor_witness(hir, pa, ty, cs, sub_wits)
     let head_npat = pat_build_ctor_npat(pa, ty, cs, sub_npats)
-    sub_wits.destroy()
-    sub_npats.destroy()
 
     let out_wits = DomainVec[String].with_capacity(sub_res.witnesses.len() - arity + 1)
     let out_npats = DomainVec[i64].with_capacity(sub_res.witness_pats.len() - arity + 1)
@@ -1453,7 +1394,6 @@ fn pat_concrete_default_witness(hir: TypedHir, pa: PatArena, ty: TypeId) -> (Str
         let items = DomainVec[i64].with_capacity(1)
         items.push(pa.alloc_wild(r.first))
         let np = pa.alloc_ctor(CTOR_RES, 1, 0, u, items)
-        items.destroy()
         return ("Ok(_)", np)
     }
     if r.kind == HIR_TY_ENUM && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
@@ -1471,9 +1411,6 @@ fn pat_concrete_default_witness(hir: TypedHir, pa: PatArena, ty: TypeId) -> (Str
             }
             let s = pat_format_ctor_witness(hir, pa, u, cs, sw)
             let np = pat_build_ctor_npat(pa, u, cs, sn)
-            sw.destroy()
-            sn.destroy()
-            ftys.destroy()
             return (s, np)
         }
     }
@@ -1655,12 +1592,13 @@ fn pat_slice_partition_params(pa: PatArena, mat: PatMatrix, q0_id: i64) -> (i64,
 fn pat_useful_by_ctor(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: DomainVec[u32],
                       query: DomainVec[i64], cs: CtorSpec, depth: i64) -> UsefulResult {
     let ty0 = pat_unwrap_expected_ty(hir, row_types.index_get(0))
+    if (cs.ck == CTOR_ARRAY && cs.tag > pa.cfg.max_slice_split * 4) ||
+        (cs.ck == CTOR_SLICE_EXACT && cs.tag > pa.cfg.max_slice_split) { return useful_budget() }
     let arity = pat_ctor_arity(hir, ty0, cs)
     let field_tys = pat_ctor_field_types(hir, ty0, cs)
     let (q_ok, q_subs) = pat_node_matches_ctor(pa, query.index_get(0), cs, arity, field_tys)
     if !q_ok {
-        q_subs.destroy()
-        field_tys.destroy()
+        q_subs.drop()
         return useful_no()
     }
     let spec_mat = pat_specialize_matrix(pa, mat, cs, arity, field_tys)
@@ -1678,13 +1616,10 @@ fn pat_useful_by_ctor(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: Do
         next_query.push(query.index_get(c))
         c += 1
     }
-    q_subs.destroy()
-    field_tys.destroy()
+    q_subs.drop()
 
     let sub_res = pat_useful(hir, pa, spec_mat, next_types, next_query, depth + 1)
     spec_mat.destroy()
-    next_types.destroy()
-    next_query.destroy()
     return pat_wrap_witness(hir, pa, ty0, cs, arity, sub_res)
 }
 
@@ -1795,7 +1730,6 @@ fn pat_useful(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: DomainVec[
             let mut c: i64 = 1
             while c < n { q_alt.push(query.index_get(c)); c += 1 }
             let res = pat_useful(hir, pa, mat, row_types, q_alt, depth + 1)
-            q_alt.destroy()
             if res.status != USEFUL_NO { return res }
             useful_destroy(res)
             ai += 1
@@ -1915,8 +1849,6 @@ fn pat_useful(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: DomainVec[
         }
         let sub_res = pat_useful(hir, pa, tail_mat, tail_types, tail_query, depth)
         tail_mat.destroy()
-        tail_types.destroy()
-        tail_query.destroy()
         let is_empty = exp_rcnt == 0
         exp_mat.destroy()
         if sub_res.status != USEFUL_YES { return sub_res }
@@ -1965,14 +1897,14 @@ fn pat_useful(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: DomainVec[
                 let cs = ctors.index_get(i)
                 let res = pat_useful_by_ctor(hir, pa, exp_mat, row_types, query, cs, depth)
                 if res.status != USEFUL_NO {
-                    ctors.destroy()
+                    ctors.drop()
                     exp_mat.destroy()
                     return res
                 }
                 useful_destroy(res)
                 i += 1
             }
-            ctors.destroy()
+            ctors.drop()
             exp_mat.destroy()
             return useful_no()
         }
@@ -1988,10 +1920,8 @@ fn pat_useful(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: DomainVec[
         }
         let sub_res = pat_useful(hir, pa, def_mat, tail_types, tail_query, depth + 1)
         def_mat.destroy()
-        tail_types.destroy()
-        tail_query.destroy()
         let miss_cs = ctors.index_get(missing_idx)
-        ctors.destroy()
+        ctors.drop()
         exp_mat.destroy()
         if sub_res.status != USEFUL_YES { return sub_res }
         let miss_arity = pat_ctor_arity(hir, ty0, miss_cs)
@@ -2006,12 +1936,9 @@ fn pat_useful(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: DomainVec[
         }
         let head_str = pat_format_ctor_witness(hir, pa, ty0, miss_cs, miss_wits)
         let head_np = pat_build_ctor_npat(pa, ty0, miss_cs, miss_npats)
-        miss_wits.destroy()
-        miss_npats.destroy()
-        miss_ftys.destroy()
         return pat_prepend_witness(head_str, head_np, sub_res)
     }
-    ctors.destroy()
+    ctors.drop()
 
     // Small 8-bit integer domain (`u8` / `i8` — exact 256 values)
     if r0.kind == HIR_TY_U8 || r0.kind == HIR_TY_I8 {
@@ -2028,7 +1955,6 @@ fn pat_useful(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: DomainVec[
             r += 1
         }
         let distinct = seen.len()
-        seen.destroy()
         if distinct >= 256 {
             let mut v = min_v
             while v <= max_v {
@@ -2064,8 +1990,6 @@ fn pat_useful(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: DomainVec[
     }
     let sub_res = pat_useful(hir, pa, def_mat, tail_types, tail_query, depth + 1)
     def_mat.destroy()
-    tail_types.destroy()
-    tail_query.destroy()
     if sub_res.status != USEFUL_YES {
         exp_mat.destroy()
         return sub_res
@@ -2087,8 +2011,6 @@ fn pat_useful(hir: TypedHir, pa: PatArena, mat: PatMatrix, row_types: DomainVec[
     let empty_sn = DomainVec[i64].with_capacity(0)
     let head_str = pat_format_ctor_witness(hir, pa, ty0, miss_cs, empty_sw)
     let head_np = pat_build_ctor_npat(pa, ty0, miss_cs, empty_sn)
-    empty_sw.destroy()
-    empty_sn.destroy()
     return pat_prepend_witness(head_str, head_np, sub_res)
 }
 
@@ -2144,20 +2066,16 @@ fn pat_is_trivially_irrefutable(hir: TypedHir, pat_id: PatId, expected_ty: TypeI
         let rest_named = (p.flags & HIR_PAT_SLICE_REST_NAMED) != 0
         let pref = builtin.to[i64](p.flags & HIR_PAT_SLICE_PREFIX_MASK)
         let stored_len = hir_i64(p.data1)
-        let elem_cnt = if has_rest && rest_named { stored_len - 1 } else { stored_len }
-        if has_rest && pref == 0 && elem_cnt == 0 {
-            return true
+        let mut width: i64 = 0
+        for i in 0..stored_len {
+            if has_rest && rest_named && i == pref { continue }
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+            if erow.kind != HIR_TY_ARRAY ||
+                !pat_is_trivially_irrefutable(hir, sub_pid, erow.first, cfg, depth + 1) { return false }
+            width += hir_slice_child_width(hir.pats.index_get(hir_i64(sub_pid)))
         }
-        if erow.kind == HIR_TY_ARRAY && !has_rest && elem_cnt == hir_i64(erow.second) {
-            let mut i: i64 = 0
-            while i < elem_cnt {
-                let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
-                if !pat_is_trivially_irrefutable(hir, sub_pid, erow.first, cfg, depth + 1) { return false }
-                i += 1
-            }
-            return true
-        }
-        return false
+        if erow.kind != HIR_TY_ARRAY { return has_rest && width == 0 }
+        return if has_rest { width <= hir_i64(erow.second) } else { width == hir_i64(erow.second) }
     }
     if p.kind == HIR_PAT_VARIANT {
         if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
@@ -2208,8 +2126,6 @@ pub fn hir_pat_check_irrefutable_with_config(hir: TypedHir, pat_id: PatId, expec
         PatIrrefutableResult { is_irrefutable: false, budget_exhausted: false, missing_witness: w }
     }
     useful_destroy(res)
-    row_types.destroy()
-    query.destroy()
     mat.destroy()
     pa.destroy()
     return out
@@ -2237,7 +2153,6 @@ fn pat_check_nested_or_alts(hir: TypedHir, pa: PatArena, base_mat: PatMatrix,
             let query = DomainVec[i64].with_capacity(1)
             query.push(q_id)
             let res = pat_useful(hir, pa, work_mat, row_types, query, 0)
-            query.destroy()
             if res.status == USEFUL_NO {
                 let alt_span = hir.pats.index_get(hir_i64(alt_pid)).span
                 hir.diags.warn("W0105", alt_span,
@@ -2258,9 +2173,7 @@ fn pat_check_nested_or_alts(hir: TypedHir, pa: PatArena, base_mat: PatMatrix,
             let _ = ov_alts.pop()
             j += 1
         }
-        row_types.destroy()
-        work_mat.destroy()
-        return
+            return
     }
     if p.kind == HIR_PAT_VARIANT {
         let cnt = builtin.to[i64](p.flags)
@@ -2357,14 +2270,20 @@ pub fn hir_check_match_expr_coverage_with_config(hir: TypedHir, expr_id: ExprId,
         let query = DomainVec[i64].with_capacity(1)
         query.push(np)
         let res = pat_useful(hir, pa, mat, row_types, query, 0)
-        query.destroy()
         if res.status == USEFUL_NO {
             let pspan = if pat_id != HIR_NONE && hir_i64(pat_id) < hir.pats.len() {
                 hir.pats.index_get(hir_i64(pat_id)).span
             } else { e.span }
+            // Explicitly closed enums allow a final unconditional fallback even
+            // after all named variants. A previous catch-all still shadows it.
+            let subject = hir.pool.type_row(sty)
+            let closed_fallback = i + 1 == a_len && guard_e == HIR_NONE &&
+                subject.kind == HIR_TY_ENUM && subject.def_id != HIR_NONE &&
+                (hir.types.index_get(hir_i64(subject.def_id)).sema_flags & HIR_TSEMA_CLOSED) != 0 &&
+                pat_npat_is_uncond_wild(pa, np, 0)
             if pat_matrix_has_catchall(pa, mat) {
                 hir.diags.warn("W0105", pspan, "unreachable match arm after catch-all pattern")
-            } else {
+            } else if !closed_fallback {
                 hir.diags.warn("W0105", pspan, "unreachable match arm: pattern is already covered by earlier arm(s)")
             }
             useful_destroy(res)
@@ -2374,8 +2293,6 @@ pub fn hir_check_match_expr_coverage_with_config(hir: TypedHir, expr_id: ExprId,
             let ov_p = DomainVec[u32].with_capacity(4)
             let ov_a = DomainVec[i64].with_capacity(4)
             pat_check_nested_or_alts(hir, pa, mat, sty, pat_id, pat_id, ov_p, ov_a, 0)
-            ov_p.destroy()
-            ov_a.destroy()
             // Guards do NOT contribute to guaranteed coverage!
             if guard_e == HIR_NONE {
                 mat.push_single(np)
@@ -2412,7 +2329,6 @@ pub fn hir_check_match_expr_coverage_with_config(hir: TypedHir, expr_id: ExprId,
             let q = DomainVec[i64].with_capacity(1)
             q.push(pa.alloc_wild(sty))
             let res = pat_useful(hir, pa, check_mat, row_types, q, 0)
-            q.destroy()
             if res.status == USEFUL_NO {
                 useful_destroy(res)
                 break
@@ -2462,20 +2378,22 @@ pub fn hir_check_match_expr_coverage_with_config(hir: TypedHir, expr_id: ExprId,
         hir.diags.error("E0846", e.span, msg)
     }
 
-    witnesses.destroy()
-    check_mat.destroy()
-    row_types.destroy()
     mat.destroy()
     pa.destroy()
 }
 
 pub fn hir_check_all_match_coverage(hir: TypedHir) -> void {
-    let cfg = pat_coverage_default_config()
+    hir_check_match_range(hir, 0, None)
+}
+
+pub fn hir_check_match_range(hir: TypedHir, first: i64, pkg: Option[String]) -> void {
     let n = hir.exprs.len()
-    let mut i: i64 = 0
+    let mut i = first
     while i < n {
         if hir.exprs.index_get(i).kind == HIR_EXPR_MATCH {
-            hir_check_match_expr_coverage_with_config(hir, hir_u32(i), cfg)
+            let mut owner = pkg
+            if owner.is_none() { owner = hir.attributes.get("#match_owner." + hir_fmt_u32(hir_u32(i))) }
+            hir_check_match_expr_coverage_with_config(hir, hir_u32(i), pat_coverage_for_package(owner))
         }
         i += 1
     }

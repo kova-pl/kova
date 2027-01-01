@@ -40,11 +40,12 @@ function(kova_bootstrap_probe_keys compiler source_root result)
             --emit-llvm -o "${_probe_ll}"
         WORKING_DIRECTORY "${source_root}"
         RESULT_VARIABLE build_status OUTPUT_VARIABLE build_out ERROR_VARIABLE build_err
-        TIMEOUT 60)
+        TIMEOUT 20)
     file(REMOVE "${_probe_ll}")
     if(build_status STREQUAL "0")
         set(${result} TRUE PARENT_SCOPE)
-    elseif(build_status STREQUAL "1" OR build_err MATCHES "bridge status 4|unresolved_call|PHI node|\\[E[0-9]+\\]")
+    elseif(build_status STREQUAL "1" OR build_status MATCHES "timeout"
+           OR build_err MATCHES "bridge status 4|unresolved_call|PHI node|\\[E[0-9]+\\]")
         set(${result} FALSE PARENT_SCOPE)
     else()
         message(FATAL_ERROR "Could not probe bootstrap key IR lowering with ${compiler} (status ${build_status}): ${build_err}")

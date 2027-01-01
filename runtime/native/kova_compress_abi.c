@@ -2,6 +2,14 @@
 #include <stdbool.h>
 
 #if defined(__wasm__)
+#include "kova_pal_tls.h"
+
+/* Wasm has no native context cache, but shared call sites reference the TLS API. */
+bool keel_tls_tearing_down(void) { return false; }
+void keel_tls_register(void* cell, void (*destroy)(void*)) {
+    (void)cell;
+    (void)destroy;
+}
 
 /* Freestanding / WebAssembly stub: zero native library bloat, forces pure-Kova fallback. */
 uint32_t kova_compress_caps(void) { return 0u; }

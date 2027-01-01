@@ -128,7 +128,8 @@ fn park_resource(op: usize, deadline: u64, interruptible: bool, kind: u16, resou
     if observed { unsafe { keel_sched_obs_end_resource_wait() } }
     unsafe { kova_wait_op_lock(op) }
     if parking && !notified {
-        let terminal = if unsafe { keel_task_exec_canceled(task) } { CANCELED } else { TIMED_OUT }
+        let canceled = unsafe { keel_task_exec_canceled(task) }
+        let terminal = claim_decision(if canceled { WAIT_CANCELED } else { WAIT_TIMED_OUT })
         unsafe { keel_wait_core_settle(op + CORE, 0, get[u64](op + TOKEN), 0, terminal) }
     }
     let outcome = wait_outcome(op)
@@ -141,12 +142,22 @@ fn wait_park(op: usize, deadline: u64) -> i32 {
     return park_resource(op, deadline, true, 0, 0)
 }
 
+@pure @no_alloc @no_suspend
+@ensures(r => (r == 0) == (outcome == 0))
+@ensures(r => (r == 5) == (outcome == 2))
+@ensures(r => (r == 4) == (outcome == 3))
+@ensures(r => (r == 3) == (outcome != 0 && outcome != 2 && outcome != 3))
+pub fn claim_decision(outcome: i32) -> i32 {
+    if outcome == WAIT_PENDING { return 0 }
+    if outcome == WAIT_CANCELED { return CANCELED }
+    if outcome == WAIT_TIMED_OUT { return TIMED_OUT }
+    return COMPLETED
+}
+
 @export("keel_wait_op_claim_locked")
 fn claim_locked(op: usize, outcome: i32, arm: usize, result: usize) -> Wake {
-    if outcome == WAIT_PENDING { return Wake { target: 0, ops: 0 } }
-    let terminal = if outcome == WAIT_CANCELED { CANCELED }
-        else if outcome == WAIT_TIMED_OUT { TIMED_OUT }
-        else { COMPLETED }
+    let terminal = claim_decision(outcome)
+    if terminal == 0 { return Wake { target: 0, ops: 0 } }
     if unsafe { keel_wait_core_settle(op + CORE, 0, get[u64](op + TOKEN), 0, terminal) } == 0 {
         return Wake { target: 0, ops: 0 }
     }
@@ -171,7 +182,7 @@ fn wait_arm_stackless(op: usize, ctx: usize) -> bool {
 fn wait_finish_stackless(op: usize, timed_out: bool, canceled: bool) -> i32 {
     unsafe { kova_wait_op_lock(op) }
     if canceled || timed_out {
-        let terminal = if canceled { CANCELED } else { TIMED_OUT }
+        let terminal = claim_decision(if canceled { WAIT_CANCELED } else { WAIT_TIMED_OUT })
         let _settled = unsafe { keel_wait_core_settle(op + CORE, 0, get[u64](op + TOKEN), 0, terminal) }
     }
     let outcome = wait_outcome(op)

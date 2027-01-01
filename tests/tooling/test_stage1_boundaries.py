@@ -30,6 +30,7 @@ REQUIRED_FACADES = {
     "diagnostics/incident_bundle",
     "diagnostics/incident_trigger_model",
     "direct_aarch64/arm64_lower",
+    "direct_x86_64/x64_lower",
     "driver_doc",
     "driver_fmt_lint",
     "driver_inspect",
@@ -281,6 +282,18 @@ class Stage1BoundaryTests(unittest.TestCase):
         self.assertEqual(report["package_layer_violations"], [])
         self.assertEqual(report["banned_legacy_files"], [])
         self.assertEqual(set(report["facades"]), REQUIRED_FACADES)
+
+    def test_hir_submodules_cannot_import_pir(self):
+        violations = runpy.run_path(str(SCRIPT))["package_layer_violations"]
+        graph = {
+            "kova_hir_borrow": {"hir/cfg_place_state"},
+            "pir/cleanup_obligations": {"hir/cfg_place_state"},
+            "hir/cfg_place_state": {"pir/cbpir_format"},
+        }
+        self.assertEqual(violations(graph), [{
+            "source": "hir/cfg_place_state", "source_package": "kova_hir",
+            "target": "pir/cbpir_format", "target_package": "kova_pir",
+        }])
 
     def test_ci_prebuilt_suites_runs_boundary_linter_and_tests(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(

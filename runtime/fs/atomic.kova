@@ -3,14 +3,14 @@ package rt.fs.atomic
 import rt.fs.beneath.{
     CREATE, EXCLUSIVE, READ, UNSUPPORTED, WRITE, close_fd, keel_pal_fs_errno, keel_pal_fs_mkdir,
     keel_pal_fs_rename, keel_pal_fs_sync, keel_pal_fs_unlink, path_beneath, posix_errno, posix_status,
-    regular, same_entry,
+    Info, info, regular, same_entry,
 }
-import rt.fs.file.{transfer, valid_range}
+import rt.fs.file.{open_read, read_fd, transfer, valid_range}
 import rt.fs.root.{acquire_handle, release_handle, root_of}
 import rt.fs.beneath.{Root}
 import rt.fs.views.{
     BUSY, CLOSED, DENIED, FS_WRITE, INVALID, LIMIT, MISSING, OK, OTHER, PathView, READ_ONLY,
-    c_path, free, keel_cap_require, load, malloc, store, strcmp,
+    FS_READ, c_path, free, memcmp, strlen, keel_cap_require, load, malloc, memcpy, store, strcmp,
 }
 import rt.fs.walk.{Walk, confined, kind, walk, walk_close}
 
@@ -108,8 +108,13 @@ pub struct Temporary {
 }
 
 pub fn temp_name(name: usize, digits: usize) -> bool {
+    return make_name(name, digits, false)
+}
+
+fn make_name(name: usize, digits: usize, recovery: bool) -> bool {
     if !unsafe { keel_pal_fs_entropy(name + 6, digits / 2) } { return false }
-    let prefix: [6]u8 = [46, 107, 101, 101, 108, 45]
+    // .kfix- marks retained versions, .keel- marks disposable temporaries.
+    let prefix: [6]u8 = if recovery { [46, 107, 102, 105, 120, 45] } else { [46, 107, 101, 101, 108, 45] }
     for i in 0..6 { store[u8](name + builtin.lossy_to[usize](i), prefix[i]) }
     let mut index = digits / 2
     while index > 0 {
@@ -141,11 +146,15 @@ pub fn temp_dir(fs: usize, out: usize, capacity: usize) -> i32 {
 
 
 pub fn temporary(at: Walk, avoid: usize) -> Result[Temporary, i32] {
+    return create_temporary(at, avoid, false)
+}
+
+fn create_temporary(at: Walk, avoid: usize, recovery: bool) -> Result[Temporary, i32] {
     let name = unsafe { malloc(TEMP_FILE_BYTES) }
     if name == 0 { return Err(OTHER) }
     let mut status = BUSY
     for _ in 0..TEMP_ATTEMPTS {
-        if !temp_name(name, 32) {
+        if !make_name(name, 32, recovery) {
             status = OTHER
             break
         }
@@ -231,6 +240,183 @@ pub fn write_atomic(fs: usize, readonly: bool, path: PathView, data: usize, size
         return status
     }
     return sync_parent_dir_fd(target.parent)
+}
+
+@no_suspend
+extern "C" fn keel_pal_fs_exchange_held(parent: i64, held: i64, stage: usize, target: usize) -> i32
+
+// Windows consumes the exclusive handle and updates temp.name to the
+// retained backup. A reverse replacement must still target the live path.
+@cfg(target_os: "windows")
+fn published_info(at: Walk, _temp: Temporary) -> Info { return info(at.parent, at.leaf) }
+@cfg(target_family: "unix")
+fn published_info(_at: Walk, temp: Temporary) -> Info { return info(temp.fd, 0) }
+
+@cfg(target_os: "windows")
+fn restore_displaced(at: Walk, temp: Temporary) -> i32 {
+    return unsafe { keel_pal_fs_exchange_held(at.parent, -1, temp.name, at.leaf) }
+}
+@cfg(target_family: "unix")
+fn restore_displaced(at: Walk, temp: Temporary) -> i32 {
+    return unsafe { keel_pal_fs_exchange_held(at.parent, temp.fd, at.leaf, temp.name) }
+}
+
+@cfg(target_os: "windows")
+fn release_published(temp: Temporary) { unsafe { free(temp.name) } }
+@cfg(target_family: "unix")
+fn release_published(temp: Temporary) { release_temp(temp) }
+
+// An exchange can change ctime. If the first post-exchange stat fails,
+// rollback must still check the staged identity, mode, mtime and bytes.
+struct CheckedSnapshot {
+    state: Info,
+    pending_stat: bool,
+    backup_name: usize,
+}
+
+pub fn snapshot(fs: usize, path: PathView) -> usize {
+    let fd = open_read(fs, path)
+    if fd < 0 { return 0 }
+    defer close_fd(fd)
+    let state = info(fd, 0)
+    if state.kind != 1 { return 0 }
+    // Reserve the recovery name inline so a failed exchange needs no allocation.
+    let size = builtin.lossy_to[usize](builtin.size_of[CheckedSnapshot]())
+    let address = unsafe { malloc(size + TEMP_FILE_BYTES) }
+    if address != 0 {
+        store[CheckedSnapshot](address, CheckedSnapshot { state: state, pending_stat: false, backup_name: 0 })
+    }
+    return address
+}
+
+// Exchange itself can advance ctime. Identity, mode, size, mtime and the
+// complete bytes must survive the swap. Also check ctime across the read.
+fn version(a: Info, b: Info) -> bool {
+    return a.kind == 1 && b.kind == 1 && a.device == b.device && a.inode == b.inode &&
+        a.size == b.size && a.modified == b.modified && a.mode == b.mode
+}
+
+fn entry_status(at: Walk, name: usize, expected: Info, text: usize, exchanged: bool) -> i32 {
+    let fd = regular(at.root, at.parent, at.relative, at.leaf, name, READ)
+    if fd < 0 { return if fd == -builtin.to[i64](MISSING) { BUSY } else { OTHER } }
+    defer close_fd(fd)
+    let first = info(fd, 0)
+    if first.kind < 0 { return OTHER }
+    if !version(first, expected) || (!exchanged && first.changed != expected.changed) { return BUSY }
+    let size = unsafe { strlen(text) }
+    if builtin.to[u64](size) != expected.size { return BUSY }
+    let buffer = unsafe { malloc(16384) }
+    if buffer == 0 { return OTHER }
+    defer { unsafe { free(buffer) } }
+    let mut pos: usize = 0
+    while pos < size {
+        let chunk = if size - pos < 16384 { size - pos } else { 16384 }
+        let n = read_fd(fd, builtin.lossy_to[i64](pos), buffer, chunk)
+        if n <= 0 { return OTHER }
+        if unsafe { memcmp(buffer, text + pos, builtin.lossy_to[usize](n)) } != 0 { return BUSY }
+        pos += builtin.lossy_to[usize](n)
+    }
+    let last = info(at.parent, name)
+    if last.kind < 0 { return if last.kind == -MISSING { BUSY } else { OTHER } }
+    return if version(first, last) && first.changed == last.changed { OK } else { BUSY }
+}
+
+@cfg(target_os: "windows")
+@no_suspend
+extern "C" fn keel_pal_fs_restore_missing(parent: i64, backup: usize, target: usize, device: u64, inode: u64) -> i32
+
+@cfg(target_family: "unix")
+fn keel_pal_fs_restore_missing(_parent: i64, _backup: usize, _target: usize, _device: u64, _inode: u64) -> i32 {
+    return UNSUPPORTED
+}
+
+pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize, after: usize) -> i32 {
+    if address == 0 || before == 0 || after == 0 { return INVALID }
+    if !unsafe { keel_cap_require(FS_READ) } { return DENIED }
+    let at = walk(fs, path, false, false) catch error { return error }
+    defer walk_close(at)
+    let saved = load[CheckedSnapshot](address)
+    let expected = saved.state
+    if saved.backup_name != 0 {
+        // Guarded rollback reverses the arguments, so after is the original.
+        if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+        if kind(at) != -MISSING { return BUSY }
+        let verified = entry_status(at, saved.backup_name, expected, after, true)
+        if verified != OK { return verified }
+        let restored = unsafe {
+            keel_pal_fs_restore_missing(at.parent, saved.backup_name, at.leaf, expected.device, expected.inode)
+        }
+        if restored != OK { return restored }
+        store[CheckedSnapshot](address, CheckedSnapshot { state: expected, pending_stat: true, backup_name: 0 })
+        return sync_parent_dir_fd(at.parent)
+    }
+    let mut status = entry_status(at, at.leaf, expected, before, saved.pending_stat)
+    if status != OK { return status }
+    if unsafe { strcmp(before, after) } == 0 { return OK }
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    let temp = create_temporary(at, at.leaf, true) catch error { return error }
+    status = transfer(temp.fd, 0, after, unsafe { strlen(after) }, true, 0)
+    // Restore access permissions after writing and before syncing the inode.
+    // Never propagate set-id bits to replacement content.
+    if status == OK {
+        status = unsafe { keel_pal_fs_chmod(temp.fd, builtin.lossy_to[i32](expected.mode & 0x1ff)) }
+    }
+    if status == OK { status = unsafe { keel_pal_fs_sync(temp.fd, 0) } }
+    let staged = info(temp.fd, 0)
+    if status == OK { status = entry_status(at, at.leaf, expected, before, saved.pending_stat) }
+    if status == OK { status = entry_status(at, temp.name, staged, after, false) }
+    if status == OK { status = verify_temp(at, temp) }
+    if status == OK { status = unsafe { keel_pal_fs_exchange_held(at.parent, temp.fd, temp.name, at.leaf) } }
+    if status > OK {
+        if load[u8](temp.name) == 0 {
+            release_published(temp)
+            return status
+        }
+        let _ = discard(at, temp)
+        release_temp(temp)
+        return status
+    }
+    defer release_published(temp)
+
+    if status < OK {
+        // ReplaceFileW displaced the original and immediate restoration failed.
+        let name = address + builtin.lossy_to[usize](builtin.size_of[CheckedSnapshot]())
+        unsafe { let _ = memcpy(name, temp.name, TEMP_FILE_BYTES) }
+        store[CheckedSnapshot](address, CheckedSnapshot { state: expected, pending_stat: true, backup_name: name })
+        return status
+    }
+
+    // Record the published identity before any fallible operation.
+    store[CheckedSnapshot](address, CheckedSnapshot { state: staged, pending_stat: true, backup_name: 0 })
+    let live = published_info(at, temp)
+    if live.kind < 0 { return -OTHER }
+    if !version(staged, live) { return -BUSY }
+    store[CheckedSnapshot](address, CheckedSnapshot { state: live, pending_stat: false, backup_name: 0 })
+    status = entry_status(at, at.leaf, live, after, false)
+    if status != OK { return -status }
+
+    status = entry_status(at, temp.name, expected, before, true)
+    if status == OK {
+        let displaced = info(at.parent, temp.name)
+        if displaced.kind < 0 { return -OTHER }
+        if !version(expected, displaced) { status = BUSY }
+    }
+    if status != OK {
+        // Only a confirmed mismatch merits swapping a racing save back.
+        // An I/O failure leaves the published snapshot for guarded rollback.
+        if status != BUSY { return -status }
+        status = entry_status(at, at.leaf, live, after, false)
+        if status != OK { return -status }
+        status = restore_displaced(at, temp)
+        if status < OK { return status }
+        if status != OK { return -status }
+        status = entry_status(at, temp.name, live, after, true)
+        if status != OK { return -status }
+        return BUSY
+    }
+    // An editor may still hold a writable descriptor after our last check.
+    // Keep the displaced inode linked on both publication and rollback.
+    return -sync_parent_dir_fd(at.parent)
 }
 
 pub fn rename(id: i64, from: usize, to: usize) -> i32 {

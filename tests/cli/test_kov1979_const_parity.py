@@ -92,7 +92,11 @@ class ConstParity(unittest.TestCase):
                 result = self.kova("check", opt)
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 1, output)
-                self.assertIn("[E0202] const assertion failed: invalid percentage in required const context", output)
+                self.assertIn("[E0202]", output)
+                self.assertIn(
+                    "const assertion failed: invalid percentage in required const context",
+                    output,
+                )
                 self.assertNotIn("budget exhausted", output)
 
     def test_evaluation_budget_diagnostic_is_distinct_from_invalid_input(self):
@@ -111,7 +115,8 @@ class ConstParity(unittest.TestCase):
                     result = self.kova("check", opt)
                     output = result.stdout + result.stderr
                     self.assertEqual(result.returncode, 1, output)
-                    self.assertIn("[E0202] const evaluation exceeded " + limit, output)
+                    self.assertIn("[E0202]", output)
+                    self.assertIn("const evaluation exceeded " + limit, output)
                     self.assertIn("compile-time evaluation budget exhausted", output)
                     self.assertNotIn("invalid percentage in required const context", output)
 

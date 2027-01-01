@@ -4,15 +4,16 @@
 #include "kova/runtime/rt_host_os.h"
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_types.h"
+#include "rt_lightlock.h"
 #include "rt_mem_handle.h"
 
 #if !defined(KEEL_WASM_MINIMAL)
 #include "kova/runtime/rt_test.h"
+#include "rt_stackless_internal.h"
 #endif
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
 #include "kova/runtime/rt_perf_counters.h"
 #include "rt_mem_internal.h"
-#include "rt_stackless_internal.h"
 bool keel_debug_crash_output_requested(void);
 void keel_debug_wait_crash_packet(void);
 void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
@@ -114,8 +115,9 @@ static KEEL_THREAD_LOCAL keel_cleanup_node_t* g_tls_cleanup_top;
 static KEEL_THREAD_LOCAL keel_isolation_state_t g_tls_isolation;
 static KEEL_THREAD_LOCAL keel_cleanup_node_t* g_tls_ffi_cleanup_floor;
 
+/* Cleanup, evidence and isolation follow a task across carriers in compact builds too. */
 static keel_cleanup_node_t** cleanup_slot(void) {
-#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+#if !defined(KEEL_WASM_MINIMAL)
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
     if (sl_ctx) return &sl_ctx->cleanup_top;
 #endif
@@ -127,8 +129,15 @@ keel_cleanup_node_t* keel_cleanup_top(void) { return *cleanup_slot(); }
 
 void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind, keel_cleanup_fn_t fn, void* ctx) {
     keel_cleanup_node_t** slot = cleanup_slot();
-    *node = (keel_cleanup_node_t){*slot, fn, ctx, kind, 1};
+    keel_cleanup_node_t* prev = *slot;
+    *node = (keel_cleanup_node_t){prev, fn, ctx, kind, 1};
     *slot = node;
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx && sl_ctx->active_frame) {
+        keel_task_ctx_record_frame_cleanup(sl_ctx, prev);
+    }
+#endif
 }
 
 void keel_cleanup_register_owned(keel_cleanup_node_t* node, keel_cleanup_fn_t fn, void* owner) {
@@ -156,6 +165,8 @@ typedef struct keel_isolation_frame {
     void* handler_ctx;
     keel_trap_info_t* trap_out;
     keel_trap_unwind_fn unwind;
+    keel_cleanup_node_t* cleanup_floor;
+    bool has_cleanup_mark;
     uintptr_t detached_nodes[KEEL_ISOLATION_DETACHED_CAPACITY];
     size_t detached_count;
     keel_detached_cleanup_block_t* detached_overflow;
@@ -229,7 +240,7 @@ void keel_cleanup_remove(keel_cleanup_node_t* node) {
 }
 
 static keel_scope_stacks_t* current_scopes(void) {
-#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+#if !defined(KEEL_WASM_MINIMAL)
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
     if (sl_ctx) return keel_task_ctx_scopes(sl_ctx);
 #endif
@@ -237,10 +248,23 @@ static keel_scope_stacks_t* current_scopes(void) {
     return exec ? keel_carrier_scopes(exec) : &g_tls_scopes;
 }
 
-static keel_isolation_state_t* current_isolation_state(void) {
-#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+static const keel_isolation_state_t* current_isolation_state_ro(void) {
+    static const keel_isolation_state_t g_empty_isolation = {0};
+#if !defined(KEEL_WASM_MINIMAL)
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
-    if (sl_ctx) return &sl_ctx->isolation;
+    if (sl_ctx) {
+        const keel_isolation_state_t* iso = keel_task_ctx_isolation_ro(sl_ctx);
+        return iso ? iso : &g_empty_isolation;
+    }
+#endif
+    keel_exec_rec_t* exec = keel_carrier_bound();
+    return exec ? keel_carrier_isolation(exec) : &g_tls_isolation;
+}
+
+static keel_isolation_state_t* current_isolation_state(void) {
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) return keel_task_ctx_isolation(sl_ctx);
 #endif
     keel_exec_rec_t* exec = keel_carrier_bound();
     return exec ? keel_carrier_isolation(exec) : &g_tls_isolation;
@@ -266,7 +290,7 @@ void keel_cleanup_pop(keel_cleanup_node_t* node) {
         node->armed = 0;
         return;
     }
-    keel_isolation_frame_t* frame = current_isolation_state()->isolation_top;
+    keel_isolation_frame_t* frame = current_isolation_state_ro()->isolation_top;
     if (node && frame && frame->trapped) {
         const uintptr_t address = (uintptr_t)node;
         bool found = forget_detached_cleanup(frame->detached_nodes, &frame->detached_count, address);
@@ -284,7 +308,7 @@ void keel_cleanup_pop(keel_cleanup_node_t* node) {
     keel_rt_fatal_trap("cleanup pop out of order");
 }
 
-const char* keel_rt_last_trap_message(void) { return current_isolation_state()->last_trap; }
+const char* keel_rt_last_trap_message(void) { return current_isolation_state_ro()->last_trap; }
 
 static void remember_trap_message(keel_isolation_state_t* state, const char* msg) {
     const char* text = msg ? msg : "unknown trap";
@@ -299,8 +323,8 @@ void keel_trap_info_clear(keel_isolation_state_t* state) {
     state->last_trap[0] = '\0';
 }
 
-bool keel_trap_policy_active(void) { return current_isolation_state()->in_trap_handler; }
-bool keel_trap_unwinding(void) { const keel_isolation_state_t* s = current_isolation_state(); return s->unwinding_trap || (s->isolation_top && s->isolation_top->trapped); }
+bool keel_trap_policy_active(void) { return current_isolation_state_ro()->in_trap_handler; }
+bool keel_trap_unwinding(void) { const keel_isolation_state_t* s = current_isolation_state_ro(); return s->unwinding_trap || (s->isolation_top && s->isolation_top->trapped); }
 
 #if defined(_WIN32)
 #if defined(_MSC_VER)
@@ -309,9 +333,26 @@ __declspec(noinline)
 __attribute__((noinline))
 #endif
 #endif
+static keel_cleanup_node_t* enclosing_cleanup_floor(keel_isolation_frame_t* prev,
+                                                    keel_cleanup_node_t* extra_floor) {
+    keel_cleanup_node_t* iso_floor = NULL;
+    for (keel_isolation_frame_t* p = prev; p; p = p->prev) {
+        keel_cleanup_node_t* candidate = p->has_cleanup_mark ? &p->cleanup_mark : p->cleanup_floor;
+        if (!candidate) continue;
+        iso_floor = candidate;
+        break;
+    }
+    if (!iso_floor && !extra_floor) return NULL;
+    for (keel_cleanup_node_t* n = *cleanup_slot(); n; n = n->prev) {
+        if (n == iso_floor || n == extra_floor) return n;
+    }
+    return NULL;
+}
+
 static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn legacy,
                          keel_trap_decide_fn decide, void* ctx, int64_t* volatile result_out,
-                         keel_trap_info_t* trap_out, keel_trap_unwind_fn unwind) {
+                         keel_trap_info_t* trap_out, keel_trap_unwind_fn unwind,
+                         bool push_cleanup_mark, keel_cleanup_node_t* cleanup_floor) {
     if (result_out) *result_out = 0;
     if (trap_out) *trap_out = (keel_trap_info_t){0};
     if (!fn) return true;
@@ -326,6 +367,10 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
     frame.handler_ctx = ctx;
     frame.trap_out = trap_out;
     frame.unwind = unwind;
+    frame.cleanup_floor = push_cleanup_mark
+        ? NULL
+        : enclosing_cleanup_floor(frame.prev, cleanup_floor);
+    frame.has_cleanup_mark = push_cleanup_mark;
     frame.detached_count = 0;
     frame.detached_overflow = NULL;
     frame.trapped = false;
@@ -339,11 +384,15 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
         if (keel_trap_save_regs(&frame.regs)) return false;
 #endif
     }
-    keel_cleanup_push(&frame.cleanup_mark, KEEL_CLEANUP_KIND_DEFER, NULL, NULL);
+    if (push_cleanup_mark) {
+        keel_cleanup_push(&frame.cleanup_mark, KEEL_CLEANUP_KIND_DEFER, NULL, NULL);
+    }
     state->isolation_top = &frame;
     int64_t result = fn(arg);
     state->isolation_top = frame.prev;
-    keel_cleanup_remove(&frame.cleanup_mark);
+    if (push_cleanup_mark) {
+        keel_cleanup_remove(&frame.cleanup_mark);
+    }
     if (frame.trapped) {
         free_detached_cleanup_blocks(&frame);
         return false;
@@ -355,12 +404,23 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
 bool keel_rt_isolate_call(keel_isolated_fn fn, void* arg,
                           keel_trap_decide_fn decide, void* decide_ctx,
                           int64_t* result_out, keel_trap_info_t* trap_out) {
-    return isolate_call(fn, arg, NULL, decide, decide_ctx, result_out, trap_out, NULL);
+    return isolate_call(fn, arg, NULL, decide, decide_ctx, result_out, trap_out, NULL, true, NULL);
+}
+
+/* Poll-safe isolation for stackless trampoline steps: does NOT inject a
+ * temporary cleanup marker above surviving suspended guards, preserving LIFO
+ * cleanup-pop order across polls while unwinding to `cleanup_floor` on trap. */
+bool keel_rt_isolate_poll_step(keel_isolated_fn fn, void* arg,
+                               keel_trap_decide_fn decide, void* decide_ctx,
+                               int64_t* result_out, keel_trap_info_t* trap_out,
+                               keel_cleanup_node_t* cleanup_floor) {
+    return isolate_call(fn, arg, NULL, decide, decide_ctx, result_out, trap_out, NULL,
+                        false, cleanup_floor);
 }
 
 bool keel_rt_isolate_call_unwind(keel_isolated_fn fn, void* arg, keel_trap_unwind_fn unwind) {
     if (!unwind) keel_rt_fatal_trap("missing trap unwind callback");
-    return isolate_call(fn, arg, NULL, NULL, NULL, NULL, NULL, unwind);
+    return isolate_call(fn, arg, NULL, NULL, NULL, NULL, NULL, unwind, true, NULL);
 }
 
 int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
@@ -368,28 +428,31 @@ int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
                              int64_t* volatile trapped_out) {
     if (trapped_out) *trapped_out = 0;
     int64_t result;
-    bool ok = isolate_call(fn, arg, on_trap, NULL, handler_ctx, &result, NULL, NULL);
+    bool ok = isolate_call(fn, arg, on_trap, NULL, handler_ctx, &result, NULL, NULL, true, NULL);
     if (!ok && trapped_out) *trapped_out = 1;
     return result;
 }
 
 void kova_rt_ffi_trap_enter(void* guard) {
     kova_ffi_trap_guard_t* g = (kova_ffi_trap_guard_t*)guard;
-    keel_isolation_state_t* state = current_isolation_state();
+    const keel_isolation_state_t* state_ro = current_isolation_state_ro();
     keel_scope_stacks_t* scopes = current_scopes();
-    g->saved_isolation_top = state->isolation_top;
+    g->saved_isolation_top = state_ro->isolation_top;
     g->saved_err_top = scopes->err_top;
     g->saved_cleanup_floor = g_tls_ffi_cleanup_floor;
-    state->isolation_top = NULL;
+    if (state_ro->isolation_top != NULL) {
+        current_isolation_state()->isolation_top = NULL;
+    }
     scopes->err_top = NULL;
     g_tls_ffi_cleanup_floor = *cleanup_slot();
 }
 
 void kova_rt_ffi_trap_exit(void* guard) {
     const kova_ffi_trap_guard_t* g = (const kova_ffi_trap_guard_t*)guard;
-    keel_isolation_state_t* state = current_isolation_state();
     keel_scope_stacks_t* scopes = current_scopes();
-    state->isolation_top = (keel_isolation_frame_t*)g->saved_isolation_top;
+    if (g->saved_isolation_top != NULL || current_isolation_state_ro()->isolation_top != NULL) {
+        current_isolation_state()->isolation_top = (keel_isolation_frame_t*)g->saved_isolation_top;
+    }
     scopes->err_top = (keel_evidence_frame_t*)g->saved_err_top;
     g_tls_ffi_cleanup_floor = (keel_cleanup_node_t*)g->saved_cleanup_floor;
 }
@@ -415,6 +478,8 @@ static void capture_trap_summary(keel_fatal_trap_summary_t* out, keel_trap_kind_
 }
 #endif
 
+static const char budget_trap_prefix[] = "MemManager budget exceeded";
+
 static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_trap_info_t* info,
                                  uint64_t domain_id, uint64_t task_id,
                                  const keel_fatal_trap_summary_t* summary) {
@@ -428,6 +493,14 @@ static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_
         keel_trap_write(prefix, sizeof(prefix) - 1);
         keel_trap_write(packet->message, strlen(packet->message));
         keel_trap_write("\n", 1);
+        if (info && !strncmp(text, budget_trap_prefix, sizeof(budget_trap_prefix) - 1)) {
+            for (uint32_t i = 0; i < info->pc_count && i < sizeof(info->pcs) / sizeof(info->pcs[0]); ++i) {
+                char frame[64];
+                snprintf(frame, sizeof(frame), "  #%u pc=0x%llx\n", (unsigned)i,
+                         (unsigned long long)info->pcs[i]);
+                keel_trap_write(frame, strlen(frame));
+            }
+        }
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
         if (keel_debug_crash_output_requested()) {
             keel_fatal_trap_summary_t current;
@@ -514,7 +587,7 @@ static _Noreturn void raise_trap_info(keel_trap_info_t info) {
         if (keel_debug_crash_output_requested())
             capture_trap_summary(&summary, info.kind, info.holding_shared_lock);
 #endif
-        fatal_trap(trap_kind_name(info.kind), info.message, NULL, default_domain_id(), 0, &summary);
+        fatal_trap(trap_kind_name(info.kind), info.message, &info, default_domain_id(), 0, &summary);
     }
 
     const keel_context_frame_t* context = keel_current_frame();
@@ -533,9 +606,12 @@ static _Noreturn void raise_trap_info(keel_trap_info_t info) {
     info.message = state->last_trap;
 
     keel_cleanup_node_t* ffi_floor = recover ? NULL : active_ffi_cleanup_floor();
+    keel_cleanup_node_t* unwind_floor = recover
+        ? (target->has_cleanup_mark ? &target->cleanup_mark : target->cleanup_floor)
+        : ffi_floor;
     state->unwinding_trap = true;
     const bool tracked = cleanup_unwind_to(
-        recover ? &target->cleanup_mark : ffi_floor, KEEL_CLEANUP_TRAP,
+        unwind_floor, KEEL_CLEANUP_TRAP,
         recover && target->unwind ? target : NULL);
     if (!tracked) {
         /* Language destructors need exact identities. Finish runtime rollback before exiting. */
@@ -556,7 +632,9 @@ static _Noreturn void raise_trap_info(keel_trap_info_t info) {
             keel_rt_fatal_trap("trap unwind callback returned");
         }
         state->isolation_top = target->prev;
-        keel_cleanup_pop(&target->cleanup_mark);
+        if (target->has_cleanup_mark) {
+            keel_cleanup_pop(&target->cleanup_mark);
+        }
 #if defined(_WIN32)
         target->recovering = true;
 #endif
@@ -1033,10 +1111,10 @@ typedef struct scope_cache {
 } scope_cache_t;
 
 static struct {
-    keel_os_mutex_t lock;
+    keel_lightlock_t lock;
     scope_idle_t* head[POOL_CLASSES];
 } pool_shards[POOL_SHARDS];
-static keel_os_mutex_t pool_registry_lock;
+static keel_lightlock_t pool_registry_lock;
 static scope_cache_t* pool_caches;
 static _Atomic int64_t g_pool_idle_bytes, pool_tls_bytes, pool_global[POOL_CLASSES];
 static _Atomic int64_t pool_hits, pool_misses, pool_frees;
@@ -1061,10 +1139,10 @@ static bool pool_reserve(_Atomic int64_t* total, int64_t bytes, int64_t cap) {
 static bool pool_publish_global(scope_idle_t* block, unsigned cls) {
     if (!pool_reserve(&pool_global[cls], block->bytes, pool_global_limits[cls])) return false;
     unsigned i = pool_preferred();
-    keel_os_mutex_lock(&pool_shards[i].lock);
+    keel_lightlock_lock(&pool_shards[i].lock);
     block->next = pool_shards[i].head[cls];
     pool_shards[i].head[cls] = block;
-    keel_os_mutex_unlock(&pool_shards[i].lock);
+    keel_lightlock_unlock(&pool_shards[i].lock);
     return true;
 }
 
@@ -1101,20 +1179,28 @@ static void pool_detach(scope_cache_t* cache, bool migrate, scope_idle_t** retir
 
 static void pool_exit_cache(scope_cache_t* cache) {
     scope_idle_t* retired = NULL;
-    keel_os_mutex_lock(&pool_registry_lock);
+    keel_lightlock_lock(&pool_registry_lock);
     scope_cache_t** link = &pool_caches;
     while (*link != cache) link = &(*link)->next;
     *link = cache->next;
     pool_detach(cache, true, &retired);
-    keel_os_mutex_unlock(&pool_registry_lock);
+    keel_lightlock_unlock(&pool_registry_lock);
     free(cache);
     pool_dispose_list(retired);
 }
 
-static void pool_init_locks(void) {
-    if (!keel_os_mutex_init(&pool_registry_lock)) { fflush(NULL); abort(); }
-    for (unsigned i = 0; i < POOL_SHARDS; ++i)
-        if (!keel_os_mutex_init(&pool_shards[i].lock)) { fflush(NULL); abort(); }
+static bool pool_locks_ok;
+
+static bool pool_init_locks(void) {
+    if (!keel_lightlock_init(&pool_registry_lock)) return false;
+    for (unsigned i = 0; i < POOL_SHARDS; ++i) {
+        if (!keel_lightlock_init(&pool_shards[i].lock)) {
+            while (i > 0) keel_lightlock_destroy(&pool_shards[--i].lock);
+            keel_lightlock_destroy(&pool_registry_lock);
+            return false;
+        }
+    }
+    return true;
 }
 
 #if !defined(__APPLE__)
@@ -1157,12 +1243,15 @@ PIMAGE_TLS_CALLBACK const keel_pool_thread_detach_cb __attribute__((section(".CR
 #endif
 static BOOL CALLBACK pool_init(PINIT_ONCE once, PVOID arg, PVOID* ctx) {
     (void)once; (void)arg; (void)ctx;
-    pool_init_locks();
+    pool_locks_ok = pool_init_locks();
+    if (!pool_locks_ok) return TRUE;
     pool_key = FlsAlloc(pool_exit);
     (void)atexit(pool_drain_at_exit);
     return TRUE;
 }
-static void pool_ready(void) { InitOnceExecuteOnce(&pool_once, pool_init, NULL, NULL); }
+static bool pool_ready(void) {
+    return InitOnceExecuteOnce(&pool_once, pool_init, NULL, NULL) && pool_locks_ok;
+}
 static scope_cache_t* pool_current(void) { return pool_key == FLS_OUT_OF_INDEXES ? NULL : FlsGetValue(pool_key); }
 static bool pool_attach(scope_cache_t* c) { return pool_key != FLS_OUT_OF_INDEXES && FlsSetValue(pool_key, c); }
 #else
@@ -1203,11 +1292,15 @@ static void pool_exit(void* arg) {
     pool_exit_cache(arg);
 }
 static void pool_init(void) {
-    pool_init_locks();
+    pool_locks_ok = pool_init_locks();
+    if (!pool_locks_ok) return;
     pool_has_key = pthread_key_create(&pool_key, pool_exit) == 0;
     (void)atexit(pool_drain_at_exit);
 }
-static void pool_ready(void) { pthread_once(&pool_once, pool_init); }
+static bool pool_ready(void) {
+    pthread_once(&pool_once, pool_init);
+    return pool_locks_ok;
+}
 static scope_cache_t* pool_current(void) {
     if (!pool_has_key) return NULL;
     void* raw = pthread_getspecific(pool_key);
@@ -1233,16 +1326,19 @@ static scope_cache_t* pool_local(void) {
         free(cache);
         return NULL;
     }
-    keel_os_mutex_lock(&pool_registry_lock);
+    keel_lightlock_lock(&pool_registry_lock);
     cache->next = pool_caches;
     pool_caches = cache;
-    keel_os_mutex_unlock(&pool_registry_lock);
+    keel_lightlock_unlock(&pool_registry_lock);
     return cache;
 }
 
 int64_t keel_scope_pool_acquire(int64_t cls) {
     if ((uint64_t)cls >= POOL_CLASSES) return 0;
-    pool_ready();
+    if (!pool_ready()) {
+        atomic_fetch_add(&pool_misses, 1);
+        return 0;
+    }
     scope_idle_t* block = NULL;
     scope_cache_t* cache = pool_current();
     if (cache && cls < 2) {
@@ -1253,10 +1349,10 @@ int64_t keel_scope_pool_acquire(int64_t cls) {
         unsigned start = pool_preferred();
         for (unsigned n = 0; !block && n < POOL_SHARDS; ++n) {
             unsigned i = (start + n) % POOL_SHARDS;
-            keel_os_mutex_lock(&pool_shards[i].lock);
+            keel_lightlock_lock(&pool_shards[i].lock);
             block = pool_shards[i].head[cls];
             if (block) pool_shards[i].head[cls] = block->next;
-            keel_os_mutex_unlock(&pool_shards[i].lock);
+            keel_lightlock_unlock(&pool_shards[i].lock);
         }
         if (block) atomic_fetch_sub(&pool_global[cls], block->bytes);
     }
@@ -1278,12 +1374,11 @@ int64_t keel_scope_pool_acquire(int64_t cls) {
 /* Prefer evicting shared blocks. Serialize eviction with cache destruction
  * so a TLS block cannot migrate to a shard we have already scanned. */
 static void pool_trim_to(int64_t target) {
-    if (atomic_load(&g_pool_idle_bytes) <= target) return;
-    pool_ready();
+    if (atomic_load(&g_pool_idle_bytes) <= target || !pool_ready()) return;
     scope_idle_t* retired = NULL;
-    keel_os_mutex_lock(&pool_registry_lock);
+    keel_lightlock_lock(&pool_registry_lock);
     for (unsigned i = 0; i < POOL_SHARDS && atomic_load(&g_pool_idle_bytes) > target; ++i) {
-        keel_os_mutex_lock(&pool_shards[i].lock);
+        keel_lightlock_lock(&pool_shards[i].lock);
         for (unsigned cls = 0; cls < POOL_CLASSES; ++cls) {
             scope_idle_t** head = &pool_shards[i].head[cls];
             while (*head && atomic_load(&g_pool_idle_bytes) > target) {
@@ -1295,18 +1390,22 @@ static void pool_trim_to(int64_t target) {
                 retired = block;
             }
         }
-        keel_os_mutex_unlock(&pool_shards[i].lock);
+        keel_lightlock_unlock(&pool_shards[i].lock);
     }
     for (scope_cache_t* cache = pool_caches; cache && atomic_load(&g_pool_idle_bytes) > target; cache = cache->next)
         pool_detach(cache, false, &retired);
-    keel_os_mutex_unlock(&pool_registry_lock);
+    keel_lightlock_unlock(&pool_registry_lock);
     pool_dispose_list(retired);
 }
 
 void keel_scope_pool_release(int64_t cls, int64_t addr, int64_t root, keel_pool_dispose_fn dispose) {
     if ((uint64_t)cls >= POOL_CLASSES || !addr || !dispose) { fflush(NULL); abort(); }
-    pool_ready();
     int64_t bytes = pool_sizes[cls];
+    if (!pool_ready()) {
+        atomic_fetch_add(&pool_frees, 1);
+        dispose(root, addr, bytes);
+        return;
+    }
     scope_idle_t* block = (scope_idle_t*)(uintptr_t)addr;
     *block = (scope_idle_t){NULL, root, dispose, bytes};
 #if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
@@ -1352,10 +1451,11 @@ int64_t keel_scope_pool_stat(int64_t field) {
 
 static void destroy_runtime_roots(keel_domain_t* domain, keel_shutdown_phase_t phase, void* ctx) {
     (void)domain; (void)phase; (void)ctx;
-    pool_ready();
-    keel_chunk_pool_drain_all();
-    scope_cache_t* cache = pool_current();
-    if (cache && pool_attach(NULL)) pool_exit_cache(cache);
+    if (pool_ready()) {
+        keel_chunk_pool_drain_all();
+        scope_cache_t* cache = pool_current();
+        if (cache && pool_attach(NULL)) pool_exit_cache(cache);
+    }
     keel_chunk_mgr_dispose(atomic_exchange_explicit(&g_virtual_root_arena, NULL, memory_order_acq_rel));
     if (init_arena_key()) {
         keel_chunk_mgr_t* arena = get_thread_arena();
@@ -1451,6 +1551,17 @@ void keel_mem_pop(void) {
     if (scopes->mem_top == &binding->frame) evidence_pop(&binding->frame, &binding->cleanup);
 }
 
+static void trap_mem_budget(int64_t requested, int64_t used, const keel_chunk_mgr_t* chunk) {
+    char message[320], budget[32] = "unknown";
+    if (chunk) snprintf(budget, sizeof(budget), "%lld", (long long)chunk->budget_bytes);
+    snprintf(message, sizeof(message),
+             "%s manager=%s requested_bytes=%lld used_bytes=%lld budget_bytes=%s task=%p%s%s",
+             budget_trap_prefix, chunk ? "chunk" : "custom", (long long)requested,
+             (long long)used, budget, (void*)keel_carrier_bound(),
+             g_keel_current_test_name[0] ? " test=" : "", g_keel_current_test_name);
+    keel_trap(message);
+}
+
 void* keel_arena_alloc(void* mgr, int64_t size) {
     void* target = mgr ? mgr : keel_mem_current();
     if (size <= 0) size = 8;
@@ -1460,15 +1571,16 @@ void* keel_arena_alloc(void* mgr, int64_t size) {
         void* ptr = custom_mem_alloc(custom, size);
         if (!ptr) {
             int64_t used = custom->used_fn ? custom->used_fn(custom->state) : 0;
-            keel_trap(used ? "MemManager budget exceeded" : "allocation from destroyed MemManager");
+            trap_mem_budget(size, used, NULL);
         }
         return ptr;
     }
     keel_chunk_mgr_t* m = (keel_chunk_mgr_t*)target;
     keel_managed_ref_t ref = keel_chunk_mgr_alloc(m, (size_t)size);
     if (!ref.ptr) {
-        keel_trap(keel_chunk_mgr_stats(m).used_bytes ? "MemManager budget exceeded"
-                                                    : "allocation from destroyed MemManager");
+        const int64_t used = keel_chunk_mgr_stats(m).used_bytes;
+        if (!used) keel_trap("allocation from destroyed MemManager");
+        trap_mem_budget(size, used, m);
     }
     return ref.ptr;
 }
@@ -1631,7 +1743,7 @@ int64_t keel_write_file(const char* path, const char* content) {
     if (!f) return -1;
     size_t len = strlen(content);
     size_t w = fwrite(content, 1, len, f);
-    fclose(f);
+    if (fclose(f) != 0) return -1;
     return w == len ? 0 : -1;
 }
 

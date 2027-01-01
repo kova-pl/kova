@@ -1,0 +1,103 @@
+package reassign
+
+import std.ffi.{out_i64}
+
+@unique
+struct Tracked { id: i64, drops: *mut i64 }
+
+impl Drop for Tracked {
+    fn drop(move self) {
+        unsafe { *self.drops = *self.drops * 10 + self.id }
+    }
+}
+
+fn reassign(raw: *mut Tracked, drops: *mut i64) {
+    let mut source = [Tracked { id: 1, drops: drops }]
+    unsafe {
+        let mut p = source.as_mut_slice().as_mut_ptr()
+        let saved = p
+        p = raw
+        // A raw store does not own the old contents at the destination.
+        *p = Tracked { id: 2, drops: drops }
+        assert(*drops == 0)
+        // The copy still designates the initialized slice element.
+        *saved = Tracked { id: 3, drops: drops }
+        assert(*drops == 1)
+    }
+}
+
+fn redirect(mut p: *mut Tracked, raw: *mut Tracked) {
+    p = raw
+}
+
+fn reassign_by_call(raw: *mut Tracked, drops: *mut i64) {
+    let mut source = [Tracked { id: 1, drops: drops }]
+    unsafe {
+        let mut p = source.as_mut_slice().as_mut_ptr()
+        let mut other = p
+        redirect(mut p, raw)
+        // Snapshot the unaffected pointer before the indirect store.
+        let saved = other
+        *p = Tracked { id: 2, drops: drops }
+        assert_msg(*drops == 0, "redirected store dropped raw contents")
+        *saved = Tracked { id: 3, drops: drops }
+        assert_msg(*drops == 1, "unrelated pointer lost slice cleanup")
+    }
+}
+
+fn exercise(by_call: bool) {
+    let mut log = out_i64()
+    let drops = log.as_mut_ptr()
+    let mut storage = [Tracked { id: 9, drops: drops }]
+    unsafe {
+        let raw = storage.as_mut_slice().as_mut_ptr()
+        if by_call { reassign_by_call(raw, drops) }
+        else { reassign(raw, drops) }
+    }
+    assert(storage[0].id == 2)
+    assert(log.get() == 13)
+}
+
+fn branch_redirect(cond: bool) {
+    let mut log = out_i64()
+    let drops = log.as_mut_ptr()
+    let mut source = [Tracked { id: 1, drops: drops }]
+    let mut storage = [Tracked { id: 9, drops: drops }]
+    unsafe {
+        let mut p = source.as_mut_slice().as_mut_ptr()
+        let raw = storage.as_mut_slice().as_mut_ptr()
+        if cond {
+            redirect(mut p, raw)
+        } else {
+            *p = Tracked { id: 2, drops: drops }
+        }
+        // Observe replacement before the arrays are dropped at scope exit.
+        if cond {
+            *p = Tracked { id: 3, drops: drops }
+            assert_msg(*drops == 0, "redirected path dropped an element")
+        } else {
+            assert_msg(*drops == 1, "else store skipped the original element drop")
+        }
+    }
+}
+
+fn empty[T]() -> []Option[T] {
+    return []
+}
+
+fn apply_pair(f: @no_suspend fn(i64, i64) -> i64) -> i64 {
+    return f(4, 2)
+}
+
+fn main() -> i64 {
+    assert(empty[String]().len() == 0)
+    assert(apply_pair(|a, b| { return a * 10 + b }) == 42)
+    let mut view: []mut u8 = [0; 16]
+    view[15] = 42
+    assert(view.len() == 16 && view[0] == 0 && view[15] == 42)
+    exercise(false)
+    exercise(true)
+    branch_redirect(false)
+    branch_redirect(true)
+    return 0
+}

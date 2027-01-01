@@ -19,6 +19,7 @@ int64_t keel_net_recv_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abo
 #include "kova_pal_tls.h"
 #include "kova/runtime/rt_internal.h"
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -577,5 +578,518 @@ int64_t kova_pal_http_sendv(int64_t fd, const char* head, int32_t head_size,
     struct msghdr message = {.msg_iov = parts, .msg_iovlen = 2};
     return transfer_result(sendmsg((keel_socket_t)fd, &message, KEEL_SEND_FLAGS));
 #endif
+}
+
+/* ---- KOV-2179: Thin C99 PAL helpers for pure Kova async DNS resolver ---- */
+
+#define KOVA_AI_SYNTHETIC_MAGIC 0x4B4F5641
+
+typedef struct {
+    struct addrinfo ai;
+    struct sockaddr_storage ss;
+} kova_pal_dns_addr_node_t;
+
+bool kova_pal_dns_is_windows(void) {
+#if defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
+
+static bool fill_dns_sockaddr(int32_t family, const uint8_t* addr, uint16_t port,
+                              struct sockaddr_storage* ss, keel_socklen_t* out_len) {
+    if (!addr || !ss || !out_len) return false;
+    memset(ss, 0, sizeof(*ss));
+    if (family == 4) {
+        struct sockaddr_in* v4 = (struct sockaddr_in*)ss;
+        v4->sin_family = AF_INET;
+        v4->sin_port = htons(port);
+        memcpy(&v4->sin_addr, addr, 4);
+        *out_len = (keel_socklen_t)sizeof(*v4);
+        return true;
+    }
+    if (family == 6) {
+        struct sockaddr_in6* v6 = (struct sockaddr_in6*)ss;
+        v6->sin6_family = AF_INET6;
+        v6->sin6_port = htons(port);
+        memcpy(&v6->sin6_addr, addr, 16);
+        *out_len = (keel_socklen_t)sizeof(*v6);
+        return true;
+    }
+    return false;
+}
+
+int64_t kova_pal_dns_socket(int32_t family, bool tcp) {
+    int af = (family == 4) ? AF_INET : (family == 6) ? AF_INET6 : 0;
+    if (af == 0) return -1;
+    keel_socket_t fd = socket_create_nonblocking(af, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+    if (fd == KEEL_INVALID_SOCKET) return -1;
+    if (!socket_disable_sigpipe(fd) || (tcp && !socket_set_option(fd, IPPROTO_TCP, TCP_NODELAY))) {
+        socket_close_native(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t kova_pal_dns_sendto(int64_t fd, int32_t family, const uint8_t* addr, uint16_t port,
+                            const uint8_t* data, int32_t len) {
+    if (fd < 0 || !data || len <= 0) return -1;
+    struct sockaddr_storage ss;
+    keel_socklen_t slen = 0;
+    if (!fill_dns_sockaddr(family, addr, port, &ss, &slen)) return -1;
+    return transfer_result(sendto((keel_socket_t)fd, (const char*)data, len,
+                                  KEEL_SEND_FLAGS, (const struct sockaddr*)&ss, slen));
+}
+
+/* Returns >= 0 packet length, -2 would_block, -3 interrupted, -4 source mismatch, -1 error. */
+int64_t kova_pal_dns_recvfrom(int64_t fd, int32_t family, const uint8_t* expect_addr,
+                              uint16_t expect_port, uint8_t* out, int32_t max_len) {
+    if (fd < 0 || !expect_addr || !out || max_len <= 0) return -1;
+    struct sockaddr_storage src;
+    memset(&src, 0, sizeof(src));
+    keel_socklen_t srclen = (keel_socklen_t)sizeof(src);
+    int64_t count = recvfrom((keel_socket_t)fd, (char*)out, max_len,
+                             KOVA_RECV_FLAGS, (struct sockaddr*)&src, &srclen);
+    if (count < 0) return transfer_result(count);
+    if (family == 4) {
+        if (src.ss_family != AF_INET || srclen < (keel_socklen_t)sizeof(struct sockaddr_in)) {
+            return -4;
+        }
+        const struct sockaddr_in* v4 = (const struct sockaddr_in*)&src;
+        if (ntohs(v4->sin_port) != expect_port || memcmp(&v4->sin_addr, expect_addr, 4) != 0) {
+            return -4;
+        }
+        return count;
+    }
+    if (family == 6) {
+        if (src.ss_family != AF_INET6 || srclen < (keel_socklen_t)sizeof(struct sockaddr_in6)) {
+            return -4;
+        }
+        const struct sockaddr_in6* v6 = (const struct sockaddr_in6*)&src;
+        if (ntohs(v6->sin6_port) != expect_port || memcmp(&v6->sin6_addr, expect_addr, 16) != 0) {
+            return -4;
+        }
+        return count;
+    }
+    return -1;
+}
+
+int32_t kova_pal_dns_connect(int64_t fd, int32_t family, const uint8_t* addr, uint16_t port) {
+    if (fd < 0) return -1;
+    struct sockaddr_storage ss;
+    keel_socklen_t slen = 0;
+    if (!fill_dns_sockaddr(family, addr, port, &ss, &slen)) return -1;
+    if (connect((keel_socket_t)fd, (const struct sockaddr*)&ss, slen) == 0) return 0;
+    int err = socket_error();
+    if (socket_connecting(err) || socket_would_block(err)) return KOVA_SOCKET_PENDING;
+    return socket_interrupted(err) ? KOVA_SOCKET_INTERRUPTED : KOVA_SOCKET_FAILED;
+}
+
+bool kova_pal_dns_connected(int64_t fd) {
+    if (fd < 0) return false;
+    int err = 0;
+    keel_socklen_t len = (keel_socklen_t)sizeof(err);
+    return getsockopt((keel_socket_t)fd, SOL_SOCKET, SO_ERROR, (char*)&err, &len) == 0 && err == 0;
+}
+
+int64_t kova_pal_dns_send(int64_t fd, const uint8_t* data, int32_t len) {
+    if (fd < 0 || !data || len <= 0) return -1;
+    return transfer_result(send((keel_socket_t)fd, (const char*)data, len, KEEL_SEND_FLAGS));
+}
+
+int64_t kova_pal_dns_recv(int64_t fd, uint8_t* out, int32_t max_len) {
+    if (fd < 0 || !out || max_len <= 0) return -1;
+    return transfer_result(recv((keel_socket_t)fd, (char*)out, max_len, KOVA_RECV_FLAGS));
+}
+
+void kova_pal_dns_close(int64_t fd) {
+    if (fd < 0) return;
+    keel_reactor_t* reactor = keel_default_reactor();
+    if (reactor) {
+        (void)keel_reactor_close_fd(reactor, (intptr_t)fd);
+    } else {
+        socket_close_native((keel_socket_t)fd);
+    }
+}
+
+struct addrinfo* kova_pal_net_addr_make(int32_t family, const uint8_t* bytes,
+                                        uint16_t port, bool udp) {
+    kova_pal_dns_addr_node_t* node = (kova_pal_dns_addr_node_t*)calloc(1, sizeof(*node));
+    if (!node) return NULL;
+    keel_socklen_t slen = 0;
+    if (!fill_dns_sockaddr(family, bytes, port, &node->ss, &slen)) {
+        free(node);
+        return NULL;
+    }
+    node->ai.ai_flags = KOVA_AI_SYNTHETIC_MAGIC;
+    node->ai.ai_family = (family == 4) ? AF_INET : AF_INET6;
+    node->ai.ai_socktype = udp ? SOCK_DGRAM : SOCK_STREAM;
+    node->ai.ai_protocol = udp ? IPPROTO_UDP : IPPROTO_TCP;
+    node->ai.ai_addrlen = (keel_socklen_t)slen;
+    node->ai.ai_addr = (struct sockaddr*)&node->ss;
+    node->ai.ai_canonname = NULL;
+    node->ai.ai_next = NULL;
+    return &node->ai;
+}
+
+void kova_pal_net_addr_link(struct addrinfo* tail, struct addrinfo* next) {
+    if (tail) tail->ai_next = next;
+}
+
+void kova_pal_net_addr_free(struct addrinfo* list) {
+    if (!list) return;
+    if (list->ai_flags == KOVA_AI_SYNTHETIC_MAGIC) {
+        struct addrinfo* cur = list;
+        while (cur) {
+            struct addrinfo* next = cur->ai_next;
+            free(cur);
+            cur = next;
+        }
+        return;
+    }
+    freeaddrinfo(list);
+}
+
+bool kova_pal_dns_format_ip(int32_t family, const uint8_t* bytes, char* out, int32_t cap) {
+    if (!bytes || !out || cap <= 0) return false;
+#if defined(_WIN32)
+    int af = (family == 4) ? AF_INET : (family == 6) ? AF_INET6 : 0;
+    if (af == 0) return false;
+    return InetNtopA(af, bytes, out, (size_t)cap) != NULL;
+#else
+    int af = (family == 4) ? AF_INET : (family == 6) ? AF_INET6 : 0;
+    if (af == 0) return false;
+    return inet_ntop(af, bytes, out, (socklen_t)cap) != NULL;
+#endif
+}
+
+#define KOVA_DNS_CFG_CACHE_SLOTS 3
+#define KOVA_DNS_CFG_TTL_NS UINT64_C(5000000000)
+#define KOVA_DNS_CFG_WORKERS 2
+#define KOVA_DNS_CFG_QUEUE_CAP 16
+
+typedef struct kova_pal_dns_read_job {
+    struct kova_pal_dns_read_job* next;
+    keel_completion_t done;
+    _Atomic uint32_t refs;
+    bool update_cache;
+    bool is_refresh;
+    int slot_idx;
+    char path[256];
+    uint8_t* buf;
+    size_t cap;
+    int64_t got;
+} kova_pal_dns_read_job_t;
+
+typedef struct {
+    char path[64];
+    uint8_t* data;
+    size_t len;
+    uint64_t expires_ns;
+    bool initialized;
+    bool valid;
+    bool refresh_in_flight;
+    kova_pal_dns_read_job_t* inflight_job;
+} kova_pal_dns_cfg_entry_t;
+
+typedef struct {
+    keel_os_mutex_t gate;
+    keel_os_cond_t work_ready;
+    kova_pal_dns_cfg_entry_t slots[KOVA_DNS_CFG_CACHE_SLOTS];
+    kova_pal_dns_read_job_t* queue_head;
+    kova_pal_dns_read_job_t* queue_tail;
+    size_t queue_len;
+    size_t started_workers;
+} kova_pal_dns_cfg_cache_t;
+
+static int64_t dns_clamp_deadline_i64(uint64_t deadline_ns) {
+    return deadline_ns > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)deadline_ns;
+}
+
+static void dns_read_job_release(kova_pal_dns_read_job_t* job) {
+    if (atomic_fetch_sub_explicit(&job->refs, 1, memory_order_acq_rel) == 1) {
+        free(job->buf);
+        free(job);
+    }
+}
+
+static kova_pal_dns_cfg_cache_t* kova_pal_dns_cfg_cache(void) {
+    static _Atomic uintptr_t cell;
+    uintptr_t state = atomic_load_explicit(&cell, memory_order_acquire);
+    uintptr_t expected = 0;
+    if (state == 0 && atomic_compare_exchange_strong_explicit(
+            &cell, &expected, (uintptr_t)KOVA_DNS_POOL_INITIALIZING,
+            memory_order_acq_rel, memory_order_acquire)) {
+        kova_pal_dns_cfg_cache_t* cache =
+            (kova_pal_dns_cfg_cache_t*)calloc(1, sizeof(*cache));
+        if (cache) {
+            if (keel_os_mutex_init(&cache->gate)) {
+                if (keel_os_cond_init(&cache->work_ready)) {
+                    atomic_store_explicit(&cell, (uintptr_t)cache, memory_order_release);
+                    return cache;
+                }
+                keel_os_mutex_destroy(&cache->gate);
+            }
+            free(cache);
+        }
+        atomic_store_explicit(&cell, (uintptr_t)KOVA_DNS_POOL_FAILED, memory_order_release);
+        return NULL;
+    }
+    while (state <= (uintptr_t)KOVA_DNS_POOL_INITIALIZING) {
+        keel_wait_spin_yield();
+        state = atomic_load_explicit(&cell, memory_order_acquire);
+    }
+    return state == (uintptr_t)KOVA_DNS_POOL_FAILED ? NULL : (kova_pal_dns_cfg_cache_t*)state;
+}
+
+static bool dns_is_cacheable_cfg_path(const char* path) {
+    return strcmp(path, "/etc/resolv.conf") == 0 ||
+           strcmp(path, "/etc/hosts") == 0 ||
+           strcmp(path, "/etc/nsswitch.conf") == 0;
+}
+
+static int64_t dns_read_file_uncached(const char* path, uint8_t* out, size_t max_bytes) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t total = 0;
+    size_t limit = max_bytes - 1;
+    while (total < limit) {
+        size_t got = fread(out + total, 1, limit - total, f);
+        total += got;
+        if (got == 0) break;
+    }
+    fclose(f);
+    out[total] = 0;
+    return (int64_t)total;
+}
+
+static void dns_cfg_worker_entry(void* raw) {
+    kova_pal_dns_cfg_cache_t* cache = (kova_pal_dns_cfg_cache_t*)raw;
+    for (;;) {
+        keel_os_mutex_lock(&cache->gate);
+        while (!cache->queue_head) {
+            (void)keel_os_cond_wait(&cache->work_ready, &cache->gate, 0);
+        }
+        kova_pal_dns_read_job_t* job = cache->queue_head;
+        cache->queue_head = job->next;
+        if (!cache->queue_head) cache->queue_tail = NULL;
+        job->next = NULL;
+        cache->queue_len--;
+        keel_os_mutex_unlock(&cache->gate);
+
+        int64_t got = dns_read_file_uncached(job->path, job->buf, job->cap);
+        job->got = got;
+
+        uint8_t* copy = NULL;
+        bool copy_ok = true;
+        if (job->update_cache && got >= 0) {
+            copy = (uint8_t*)malloc((size_t)got + 1);
+            if (copy) {
+                if (got > 0) memcpy(copy, job->buf, (size_t)got);
+                copy[got] = 0;
+            } else {
+                copy_ok = false;
+            }
+        }
+        uint64_t expires = kova_pal_dns_add_sat(keel_monotonic_now_ns(), KOVA_DNS_CFG_TTL_NS);
+
+        keel_os_mutex_lock(&cache->gate);
+        if (job->slot_idx >= 0 && job->slot_idx < KOVA_DNS_CFG_CACHE_SLOTS) {
+            kova_pal_dns_cfg_entry_t* e = &cache->slots[job->slot_idx];
+            if (job->update_cache && copy_ok) {
+                free(e->data);
+                size_t plen = strlen(job->path);
+                if (plen < sizeof(e->path)) memcpy(e->path, job->path, plen + 1);
+                if (got >= 0) {
+                    e->data = copy;
+                    e->len = (size_t)got;
+                    e->valid = true;
+                    copy = NULL;
+                } else {
+                    e->data = NULL;
+                    e->len = 0;
+                    e->valid = false;
+                }
+                e->expires_ns = expires;
+                e->initialized = true;
+            }
+            if (e->inflight_job == job) {
+                e->inflight_job = NULL;
+            }
+            if (job->is_refresh) {
+                e->refresh_in_flight = false;
+            }
+        }
+        keel_os_mutex_unlock(&cache->gate);
+        free(copy);
+
+        keel_completion_complete(&job->done);
+        dns_read_job_release(job);
+    }
+}
+
+static bool dns_cfg_enqueue_locked(kova_pal_dns_cfg_cache_t* cache, kova_pal_dns_read_job_t* job) {
+    if (cache->queue_len >= KOVA_DNS_CFG_QUEUE_CAP) return false;
+    if (cache->started_workers < KOVA_DNS_CFG_WORKERS) {
+        keel_os_thread_t th;
+        cache->started_workers++;
+        if (keel_os_thread_start(&th, dns_cfg_worker_entry, cache)) {
+            keel_os_thread_detach(th);
+        } else {
+            cache->started_workers--;
+            if (cache->started_workers == 0) return false;
+        }
+    }
+    job->next = NULL;
+    if (cache->queue_tail) {
+        cache->queue_tail->next = job;
+    } else {
+        cache->queue_head = job;
+    }
+    cache->queue_tail = job;
+    cache->queue_len++;
+    keel_os_cond_signal(&cache->work_ready);
+    return true;
+}
+
+static kova_pal_dns_read_job_t* dns_read_job_alloc(const char* path, size_t max_bytes,
+                                                   uint32_t refs, bool update_cache,
+                                                   bool is_refresh, int slot_idx) {
+    size_t plen = strlen(path);
+    if (plen >= sizeof(((kova_pal_dns_read_job_t*)0)->path)) return NULL;
+    kova_pal_dns_read_job_t* job = (kova_pal_dns_read_job_t*)calloc(1, sizeof(*job));
+    if (!job) return NULL;
+    job->buf = (uint8_t*)calloc(1, max_bytes);
+    if (!job->buf) {
+        free(job);
+        return NULL;
+    }
+    keel_completion_init(&job->done);
+    atomic_init(&job->refs, refs);
+    job->update_cache = update_cache;
+    job->is_refresh = is_refresh;
+    job->slot_idx = slot_idx;
+    job->cap = max_bytes;
+    job->got = -1;
+    memcpy(job->path, path, plen + 1);
+    return job;
+}
+
+/* Returns >= 0 bytes read, -1 file missing/error, -2 canceled, deadline expired, or pool busy.
+ * Fresh cache hits return immediately with 0 syscalls.
+ * Stale cache hits return the existing snapshot immediately and coalesce a single
+ * bounded off-worker refresh. Cold misses coalesce per slot on the bounded worker pool. */
+int64_t kova_pal_dns_read_file_async(const char* path, uint8_t* out, size_t max_bytes,
+                                     uint64_t deadline_ns, keel_cancel_state_t* cancel) {
+    if (!path || !out || max_bytes < 2) return -1;
+    if ((cancel && keel_cancel_is_canceled(cancel)) ||
+        (deadline_ns != 0 && keel_monotonic_now_ns() >= deadline_ns)) {
+        return -2;
+    }
+
+    kova_pal_dns_cfg_cache_t* cache = kova_pal_dns_cfg_cache();
+    if (!cache) return -2;
+
+    const char* no_cache = getenv("KOVA_DNS_NO_CACHE");
+    bool use_cache = dns_is_cacheable_cfg_path(path) &&
+                     !(no_cache && no_cache[0] == '1' && no_cache[1] == '\0');
+    kova_pal_dns_read_job_t* wait_job = NULL;
+
+    keel_os_mutex_lock(&cache->gate);
+    int slot_idx = -1;
+    if (use_cache) {
+        for (int i = 0; i < KOVA_DNS_CFG_CACHE_SLOTS; ++i) {
+            if (cache->slots[i].path[0] && strcmp(cache->slots[i].path, path) == 0) {
+                slot_idx = i;
+                break;
+            }
+            if (slot_idx < 0 && !cache->slots[i].path[0]) {
+                slot_idx = i;
+            }
+        }
+        if (slot_idx >= 0) {
+            kova_pal_dns_cfg_entry_t* e = &cache->slots[slot_idx];
+            if (!e->path[0]) {
+                size_t plen = strlen(path);
+                if (plen < sizeof(e->path)) memcpy(e->path, path, plen + 1);
+            }
+            if (e->initialized && strcmp(e->path, path) == 0) {
+                uint64_t now = keel_monotonic_now_ns();
+                int64_t ret = -1;
+                if (e->valid) {
+                    size_t copy_len = e->len < (max_bytes - 1) ? e->len : (max_bytes - 1);
+                    if (copy_len > 0 && e->data) memcpy(out, e->data, copy_len);
+                    out[copy_len] = 0;
+                    ret = (int64_t)copy_len;
+                }
+                if (now >= e->expires_ns && !e->refresh_in_flight) {
+                    kova_pal_dns_read_job_t* rjob =
+                        dns_read_job_alloc(path, 65536, 1, true, true, slot_idx);
+                    if (rjob) {
+                        if (dns_cfg_enqueue_locked(cache, rjob)) {
+                            e->refresh_in_flight = true;
+                        } else {
+                            free(rjob->buf);
+                            free(rjob);
+                        }
+                    }
+                }
+                keel_os_mutex_unlock(&cache->gate);
+                return ret;
+            }
+            /* Coalesce concurrent cold reads for the same cache slot. */
+            if (e->inflight_job) {
+                wait_job = e->inflight_job;
+                atomic_fetch_add_explicit(&wait_job->refs, 1, memory_order_relaxed);
+            } else {
+                kova_pal_dns_read_job_t* job =
+                    dns_read_job_alloc(path, 65536, 2, true, false, slot_idx);
+                if (!job || !dns_cfg_enqueue_locked(cache, job)) {
+                    if (job) {
+                        free(job->buf);
+                        free(job);
+                    }
+                    keel_os_mutex_unlock(&cache->gate);
+                    return -2;
+                }
+                e->inflight_job = job;
+                wait_job = job;
+            }
+        }
+    }
+    if (!wait_job) {
+        kova_pal_dns_read_job_t* job =
+            dns_read_job_alloc(path, max_bytes, 2, false, false, -1);
+        if (!job || !dns_cfg_enqueue_locked(cache, job)) {
+            if (job) {
+                free(job->buf);
+                free(job);
+            }
+            keel_os_mutex_unlock(&cache->gate);
+            return -2;
+        }
+        wait_job = job;
+    }
+    keel_os_mutex_unlock(&cache->gate);
+
+    int64_t wait_dl = dns_clamp_deadline_i64(deadline_ns);
+    keel_wait_status_t ws = keel_completion_wait(&wait_job->done, cancel, wait_dl);
+    int64_t result = -2;
+    if ((int32_t)ws == 1) {
+        result = wait_job->got;
+        if (result >= 0) {
+            size_t copy_len = (size_t)result < (max_bytes - 1) ? (size_t)result : (max_bytes - 1);
+            if (copy_len > 0) memcpy(out, wait_job->buf, copy_len);
+            out[copy_len] = 0;
+            result = (int64_t)copy_len;
+        }
+    }
+    dns_read_job_release(wait_job);
+    return result;
+}
+
+int64_t kova_pal_dns_read_file(const char* path, uint8_t* out, size_t max_bytes) {
+    return kova_pal_dns_read_file_async(path, out, max_bytes, 0, NULL);
 }
 #endif

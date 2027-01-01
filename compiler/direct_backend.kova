@@ -4,13 +4,17 @@
 
 package kova_stage1
 
-import stage1.direct_aarch64.arm64_lower.{DebugLineCache, direct_aarch64_lower_raw, direct_aarch64_lower_raw_with_cache}
+import stage1.direct_aarch64.arm64_lower.{
+    DebugLineCache, SharedDebugLineTableOwner, build_shared_debug_line_table_from_cbpir,
+    debug_lines_enabled, direct_aarch64_lower_raw, direct_aarch64_lower_raw_shared,
+    direct_aarch64_lower_raw_with_cache,
+}
 import stage1.direct_common.direct_types.{
     DIRECT_TRIPLE_LINUX_AARCH64, DIRECT_TRIPLE_LINUX_X86_64, DIRECT_TRIPLE_MACOS_ARM64,
     DIRECT_TRIPLE_WINDOWS_X86_64, DirectAbi, DirectArch, DirectError, DirectLowerOptions,
     DirectMode, DirectOs, DirectTarget, str_starts_with_ascii,
 }
-import stage1.direct_x86_64.x64_lower.{direct_x86_64_lower_raw}
+import stage1.direct_x86_64.x64_lower.{direct_x86_64_lower_raw, direct_x86_64_lower_shard}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 
@@ -65,13 +69,19 @@ pub fn direct_supported_target(target: String) -> bool {
 }
 
 pub fn direct_resolve_mode(cli_backend: String, env_backend: String) -> DirectMode {
-    if cli_backend == "direct-strict" || env_backend == "direct-strict" {
+    let effective = if cli_backend != "" { cli_backend } else { env_backend }
+    if effective == "direct-strict" {
         return DirectMode.DirectStrict
     }
-    if cli_backend == "direct" || env_backend == "direct" {
+    if effective == "direct" {
         return DirectMode.DirectFallback
     }
     return DirectMode.Off
+}
+
+pub fn direct_target_supports_inline_dwarf(target: String) -> bool {
+    let dt = direct_resolve_target(target) catch { return false }
+    return dt.supports_dwarf()
 }
 
 pub fn direct_host_default_triple(os: String, arch: String) -> String {
@@ -94,13 +104,22 @@ pub fn direct_target_abi(target: DirectTarget) -> DirectAbi { return target.abi(
 pub fn direct_emit_cgu_bytes(blob_addr: i64, blob_len: i64, target_triple: String,
                              emit_entry: bool, export_only: bool,
                              shard_fns: Option[DomainVec[u32]]) -> Result[DomainBytes, DirectError] {
-    return direct_emit_cgu_bytes_with_cache(blob_addr, blob_len, target_triple, emit_entry, export_only, shard_fns, None)
+    return direct_emit_cgu_bytes_shared(blob_addr, blob_len, target_triple, emit_entry, export_only, shard_fns, 0, true)
+}
+
+pub fn direct_aarch64_debug_enabled() -> bool {
+    return debug_lines_enabled()
+}
+
+pub fn direct_build_shared_debug_lines(blob_addr: i64, blob_len: i64,
+                                       source_name: String) -> Result[SharedDebugLineTableOwner, String] {
+    return build_shared_debug_line_table_from_cbpir(blob_addr, blob_len, source_name)
 }
 
 pub fn direct_emit_cgu_bytes_with_cache(blob_addr: i64, blob_len: i64, target_triple: String,
                                         emit_entry: bool, export_only: bool,
                                         shard_fns: Option[DomainVec[u32]],
-                                        debug_cache: Option[DebugLineCache]) -> Result[DomainBytes, DirectError] {
+                                        mut debug_cache: DebugLineCache, defines_vtables: bool) -> Result[DomainBytes, DirectError] {
     let dt = direct_resolve_target(target_triple) catch {
         return Err(DirectError.Fallback("unsupported direct target " + target_triple))
     }
@@ -113,7 +132,32 @@ pub fn direct_emit_cgu_bytes_with_cache(blob_addr: i64, blob_len: i64, target_tr
     }
     return match dt.arch() {
         DirectArch.Aarch64 => direct_aarch64_lower_raw_with_cache(blob_addr, blob_len, opts, debug_cache),
-        DirectArch.X86_64 => direct_x86_64_lower_raw(blob_addr, blob_len, opts),
+        DirectArch.X86_64 => direct_x86_64_lower_shard(blob_addr, blob_len, opts, defines_vtables),
+    }
+}
+
+pub fn direct_emit_cgu_bytes_shared(blob_addr: i64, blob_len: i64, target_triple: String,
+                                    emit_entry: bool, export_only: bool,
+                                    shard_fns: Option[DomainVec[u32]],
+                                    debug_lines_addr: i64,
+                                    defines_vtables: bool) -> Result[DomainBytes, DirectError] {
+    let dt = direct_resolve_target(target_triple) catch {
+        return Err(DirectError.Fallback("unsupported direct target " + target_triple))
+    }
+    let opts = DirectLowerOptions {
+        target: dt,
+        source_name: "cgu.kova",
+        emit_entry: emit_entry,
+        export_only: export_only,
+        shard_fns: shard_fns,
+    }
+    return match dt.arch() {
+        DirectArch.Aarch64 => if debug_lines_addr != 0 {
+            direct_aarch64_lower_raw_shared(blob_addr, blob_len, opts, debug_lines_addr)
+        } else {
+            direct_aarch64_lower_raw(blob_addr, blob_len, opts)
+        },
+        DirectArch.X86_64 => direct_x86_64_lower_shard(blob_addr, blob_len, opts, defines_vtables),
     }
 }
 

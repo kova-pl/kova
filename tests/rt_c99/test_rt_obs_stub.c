@@ -1381,7 +1381,7 @@ typedef struct {
     keel_comutex_t mutex;
     keel_mpmc_chan_t *channel;
     keel_completion_t started, delivered, resumed, finish;
-    bool cancel_park, switched;
+    bool cancel_park, parking;
 } resource_wait_t;
 
 static int64_t wait_edge_deadline(void) {
@@ -1390,7 +1390,7 @@ static int64_t wait_edge_deadline(void) {
 
 static void resource_switch(void *ctx, keel_switch_stage_t stage) {
     resource_wait_t *test = ctx;
-    if (stage == KEEL_SWITCH_AFTER_RETURN) test->switched = true;
+    if (stage == KEEL_SWITCH_BEFORE_PARK) test->parking = true;
     if (stage == KEEL_SWITCH_BEFORE_PARK && !test->cancel_park)
         keel_completion_signal(&test->started);
 }
@@ -1421,7 +1421,7 @@ static void resource_wait_task(void *ctx) {
         keel_comutex_unlock(&test->mutex);
     }
     keel_carrier_set_switch_observer(NULL, NULL);
-    CHECK(test->switched == !test->cancel_park);
+    CHECK(test->parking == !test->cancel_park);
     keel_completion_signal(&test->resumed);
     CHECK(keel_completion_wait(&test->finish, NULL, 0) == KEEL_WAIT_OK);
 }
@@ -1561,16 +1561,12 @@ typedef struct {
     keel_comutex_t mutex;
     keel_mpmc_chan_t *channel;
     keel_completion_t started, delivered, resumed, finish;
-    bool cancel_park, switched;
+    bool cancel_park, parking;
 } f2_wait_chain_t;
 
 static void f2_switch_observer(void *ctx, keel_switch_stage_t stage) {
     f2_wait_chain_t *test = ctx;
-    if (stage == KEEL_SWITCH_AFTER_RETURN) {
-        test->switched = true;
-        /* Bind OBS sink on the scheduler worker thread right before ready_task_parked commits. */
-        kova_obs_install((uintptr_t)&g_wait_chain_sink_ptr, 0);
-    }
+    if (stage == KEEL_SWITCH_BEFORE_PARK) test->parking = true;
     if (stage == KEEL_SWITCH_BEFORE_PARK && !test->cancel_park)
         keel_completion_signal(&test->started);
 }
@@ -1604,7 +1600,7 @@ static void f2_waiter_task(void *ctx) {
     keel_carrier_set_switch_observer(NULL, NULL);
     kova_obs_install(0, 0);
     wait_chain_capture_stop();
-    CHECK(test->switched == !test->cancel_park);
+    CHECK(test->parking == !test->cancel_park);
     keel_completion_signal(&test->resumed);
     CHECK(keel_completion_wait(&test->finish, NULL, 0) == KEEL_WAIT_OK);
 }

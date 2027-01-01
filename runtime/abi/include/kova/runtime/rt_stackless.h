@@ -87,6 +87,18 @@ typedef void* (*keel_sl_entry_fn_t)(void* arg);
 typedef void (*keel_sl_resume_fn_t)(void* handle);
 typedef void (*keel_sl_destroy_fn_t)(void* handle);
 
+/* Monotonic process counters, independent of scheduler lifetime. */
+typedef struct keel_execution_stats {
+    uint64_t stackless_tasks_started;
+    uint64_t native_os_thread_tasks_started;
+    uint64_t stackless_steals;
+    uint64_t ready_fastpath_hits;
+    uint64_t budget_yields;
+    uint64_t carrier_stalls; /* Poll or synchronous callback exceeded 5 ms. */
+} keel_execution_stats_t;
+
+keel_execution_stats_t keel_execution_stats(void);
+
 typedef struct keel_sl_stats {
     int64_t spawned;
     int64_t completed;
@@ -175,10 +187,15 @@ void keel_sl_park_clear(keel_task_ctx_t* ctx);
 
 /* Non-blocking stackless primitives ($sl_init calling convention).
  * Fast-path completions write *out and return NULL with zero frame allocation. */
+keel_coro_frame_hdr_t* keel_sl_chan_send_init(keel_task_ctx_t*, int64_t channel, int64_t value, int64_t* out);
+keel_coro_frame_hdr_t* keel_sl_chan_recv_init(keel_task_ctx_t*, int64_t channel, int64_t slot, int64_t* out);
+keel_coro_frame_hdr_t* keel_sl_sync_mutex_lock_init(keel_task_ctx_t*, int64_t mutex, int64_t* out);
 keel_coro_frame_hdr_t* keel_sl_yield_init(keel_task_ctx_t* ctx, void* out);
 keel_coro_frame_hdr_t* keel_sl_sleep_init(keel_task_ctx_t* ctx, int64_t ns, int32_t* out);
 keel_coro_frame_hdr_t* keel_sl_reactor_sleep_init(keel_task_ctx_t* ctx, void* reactor, uint64_t ns,
                                                   void* cancel, int32_t* out);
+keel_coro_frame_hdr_t* keel_sl_signal_wait_current_init(keel_task_ctx_t* ctx, int64_t watcher,
+                                                        int64_t deadline_ns, int64_t* out);
 keel_coro_frame_hdr_t* keel_sl_reactor_wait_fd_init(keel_task_ctx_t* ctx, void* reactor, int64_t fd,
                                                     uint32_t events, void* cancel, uint64_t deadline_ns,
                                                     int32_t* out);
@@ -237,6 +254,12 @@ keel_coro_frame_hdr_t* keel_sl_upgradable_rwlock_upgrade_wait_init(keel_task_ctx
                                                                    void* cancel, int64_t deadline, int32_t* out);
 keel_coro_frame_hdr_t* keel_sl_completion_wait_init(keel_task_ctx_t* ctx, void* completion, void* cancel,
                                                     int64_t deadline, int32_t* out);
+keel_coro_frame_hdr_t* keel_sl_sync_wait_resource_init(keel_task_ctx_t* ctx, uintptr_t owner,
+                                                       uintptr_t callback, uintptr_t first,
+                                                       uintptr_t second, uintptr_t third,
+                                                       void* cancel, int64_t deadline,
+                                                       bool fast, bool lock_wait, bool pin_data,
+                                                       int32_t* out);
 keel_coro_frame_hdr_t* keel_sl_shutdown_wait_init(keel_task_ctx_t* ctx, void* shutdown, void* cancel,
                                                   int64_t deadline, int32_t* out);
 keel_coro_frame_hdr_t* keel_sl_oneshot_i64_recv_wait_init(keel_task_ctx_t* ctx, void* ch, int64_t* value_out,
@@ -281,7 +304,28 @@ int32_t keel_reactor_wait_fd_async(void* reactor, int64_t fd, uint32_t events, v
                                    void** out_handle);
 bool keel_reactor_wait_fd_poll(void* handle, int32_t* out_status);
 void keel_reactor_wait_fd_release(void* handle);
+
+/* Unbounded cancellation-only stackless sleep initializer (KOV-2183A). */
+keel_coro_frame_hdr_t* keel_sl_sleep_forever_init(keel_task_ctx_t* ctx, int32_t* out);
+
+/* Per-scope intrusive trap-flag registration for structured timeout isolation (KOV-2183A).
+ * `node_addr` must point to a zero-initialized 24-byte prefix { trapped, scope_handle, next }
+ * that stays live until keel_task_timeout_trap_unregister returns. */
+bool keel_task_timeout_trap_register(int64_t scope_handle, int64_t node_addr);
+void keel_task_timeout_trap_unregister(int64_t scope_handle);
 #endif
+
+/* Status code for targets without host timer support (outside KEEL_IO_* 0..15). */
+#define KEEL_SLEEP_UNSUPPORTED 16
+
+/* Non-trapping capability probe for host timer / monotonic clock support.
+ * Returns true on native OS targets and weak false on bare WASM. */
+bool keel_task_sleep_supported(void);
+
+/* Synchronous task sleep entry points (additive KOV-2183A ABI).
+ * Lowered in stackless contexts via keel_sl_sleep_init / keel_sl_sleep_forever_init. */
+int32_t keel_task_sleep_ns(int64_t ns);
+int32_t keel_task_sleep_forever(void);
 
 /* Switched-resume stepping helpers. step returns non-zero while the coroutine
  * is still suspended; destroy runs the coroutine cleanup/free path. */

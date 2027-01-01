@@ -1,0 +1,82 @@
+// Read-only report over the entry package. No optimizer or runtime trace is
+// available here. In particular a CBPIR COPY need not survive optimization.
+package kova_stage1
+
+import kova_hir_pool
+import kova_hir_perf_lint.{CopyCost, hir_collect_copy_costs}
+import kova_query_graph.{QueryDb}
+import runtime_abi.{i64_text, buf_new, buf_free, buf_push_str, buf_as_str}
+import std.text.{copy_string}
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonBuilder}
+
+pub fn driver_copy_cost_report(db: QueryDb, entry: u32, path: String, mode: String,
+                               threshold: i64, width: i64) -> Result[String, String] {
+    let he = db.pkg_hirs.index_get(hir_i64(entry))
+    if !he.has_hir { return Err("copy costs require typed HIR") }
+    let mut target = db.state.index_get(0).config.target
+    // Apply a layout override only after semantic analysis and borrow checking.
+    if width != 0 {
+        target.ptr_size = hir_u32(width / 8)
+        target.ptr_align = target.ptr_size
+    }
+    let rows = DomainVec[CopyCost].new()
+    defer rows.drop()
+    hir_collect_copy_costs(he.hir, target, rows)
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "kova.copy-costs/1")
+    json.field_i64("pointer_width", hir_i64(target.ptr_size) * 8)
+    json.field_i64("threshold_bytes", threshold)
+    json.begin_field_array(if mode == "lint" { "perf_lints" } else { "sites" })
+    let text = buf_new()
+    defer buf_free(text)
+    for row in rows {
+        let large = row.logical_bytes >= threshold
+        let warn = large && !row.suppressed
+        if mode == "lint" && !warn { continue }
+        let fid = builtin.to[i64](row.span.file_id)
+        let file = if fid < db.files.len() { db.files.index_get(fid).path } else { path }
+        let line = hir_i64(row.span.line)
+        let col = builtin.to[i64](row.span.col)
+        let count = if row.repetition == "single" { "1" } else { "unknown" }
+        let message = row.site + (if row.subject == "" { "" } else { " " + row.subject }) + " copies " + i64_text(row.logical_bytes) +
+            " bytes by value (logical), repetition=" + row.repetition + " count=" + count +
+            " backend_materialization=" + row.backend + " passing=" + row.passing +
+            " optimized_copy=unknown observed_traffic=unmeasured"
+        if mode == "text" {
+            buf_push_str(text, file + ":" + i64_text(line) + ":" + i64_text(col) + " " +
+                (if warn { "W1207 " } else { "" }) + message + "\n")
+            continue
+        }
+        json.begin_object()
+        json.field_str("file", file)
+        json.field_i64("line", line)
+        json.field_i64("col", col)
+        json.field_i64("tok_start", hir_i64(row.span.tok_start))
+        json.field_i64("tok_end", hir_i64(row.span.tok_end))
+        if warn {
+            json.field_str("code", "W1207")
+            json.field_str("severity", "warning")
+            json.field_str("message", message)
+        }
+        json.field_str("site", row.site)
+        json.field_str("subject", row.subject)
+        json.field_i64("logical_bytes", row.logical_bytes)
+        json.field_bool("large", large)
+        json.field_bool("suppressed", row.suppressed)
+        json.field_str("repetition", row.repetition)
+        json.field_str("count", count)
+        json.field_str("backend_materialization", row.backend)
+        json.field_str("passing", row.passing)
+        json.field_str("optimized_copy", "unknown")
+        json.field_str("observed_traffic", "unmeasured")
+        json.field_null("observed_bytes")
+        json.end_object()
+    }
+    json.end_array()
+    json.end_object()
+    if mode == "text" { return Ok(copy_string(buf_as_str(text))) }
+    return Ok(json.finish())
+}

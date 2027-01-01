@@ -159,4 +159,4 @@ class OutboundTest(unittest.TestCase):
         self.assertIn("let queue_cap = if self.max_batch_size > 0 && self.max_batch_size < self.bounds.max_queue_spans", otlp)
 
         # Manifest entrypoint matches the actual consumed std API.
-        self.assertIn("std.collections.Vec.iter_get", manifest)
+        self.assertIn("std.iter.generic.iter", manifest)

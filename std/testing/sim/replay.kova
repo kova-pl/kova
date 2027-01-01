@@ -14,7 +14,6 @@ package std.testing.sim.replay
 import std.collections.{Vec}
 import std.contracts.sim_caps.{active_clock, active_obs, active_rng}
 import std.fmt.{Buf, fmt_bool, fmt_i64, fmt_u64}
-import std.text.{byte_slice}
 import std.os.{host_arch, host_os}
 import std.rand.{next_u64}
 import std.testing.sim.{DecisionLogView}
@@ -105,6 +104,16 @@ pub struct ReplayInput {
     pub detail: String,
 }
 
+fn replay_input_at(inputs: []ReplayInput, index: i64) -> ReplayInput {
+    return ReplayInput {
+        seq: inputs[index].seq,
+        kind: inputs[index].kind,
+        subject: inputs[index].subject,
+        value: inputs[index].value,
+        detail: inputs[index].detail,
+    }
+}
+
 /// Snapshot of a single schedule decision captured from a `DecisionLogView`.
 pub struct ScheduleStepRecord {
     pub kind: u32,
@@ -171,9 +180,8 @@ fn json_hex_nibble(n: u8) -> String {
     return "f"
 }
 
-fn json_quote(s: String) -> String {
+fn append_json_quoted(mut out: Buf, s: String) -> void {
     let bytes = s.as_bytes()
-    let mut out = Buf.with_capacity(bytes.len().checked_add(2) ?? bytes.len())
     out.push_str("\"")
     let mut seg: i64 = 0
     let mut i: i64 = 0
@@ -181,7 +189,7 @@ fn json_quote(s: String) -> String {
         let b = bytes[i]
         if b == 34 || b == 92 || b < 32 {
             if i > seg {
-                out.push_str(byte_slice(s, seg, i))
+                out.push_str_range(s, seg, i)
             }
             if b == 34 {
                 out.push_str("\\\"")
@@ -203,10 +211,9 @@ fn json_quote(s: String) -> String {
         i += 1
     }
     if bytes.len() > seg {
-        out.push_str(byte_slice(s, seg, bytes.len()))
+        out.push_str_range(s, seg, bytes.len())
     }
     out.push_str("\"")
-    return out.into_string()
 }
 
 fn decision_kind_name(kind: u32) -> String {
@@ -308,7 +315,7 @@ pub fn shrink_input_sequence(
     let mut best = Vec[ReplayInput].with_capacity(original_len)
     let mut idx: i64 = 0
     while idx < original_len {
-        best.push(inputs[idx])
+        best.push(replay_input_at(inputs, idx))
         idx += 1
     }
 
@@ -337,7 +344,7 @@ pub fn shrink_input_sequence(
                 let mut i: i64 = 0
                 while i < n {
                     if i < start || i - start >= width {
-                        cand.push(best_slice[i])
+                        cand.push(replay_input_at(best_slice, i))
                     }
                     i += 1
                 }
@@ -385,18 +392,9 @@ pub fn shrink_input_sequence(
                     let best_slice = best.as_slice()
                     let mut i: i64 = 0
                     while i < best_slice.len() {
-                        let item = best_slice[i]
-                        if i == pos {
-                            cand.push(ReplayInput {
-                                seq: item.seq,
-                                kind: item.kind,
-                                subject: item.subject,
-                                value: probe,
-                                detail: item.detail,
-                            })
-                        } else {
-                            cand.push(item)
-                        }
+                        let mut item = replay_input_at(best_slice, i)
+                        if i == pos { item.value = probe }
+                        cand.push(item)
                         i += 1
                     }
                     candidates_tested += 1
@@ -428,18 +426,9 @@ pub fn shrink_input_sequence(
                     let best_slice = best.as_slice()
                     let mut i: i64 = 0
                     while i < best_slice.len() {
-                        let item = best_slice[i]
-                        if i == pos {
-                            cand.push(ReplayInput {
-                                seq: item.seq,
-                                kind: item.kind,
-                                subject: item.subject,
-                                value: probe,
-                                detail: item.detail,
-                            })
-                        } else {
-                            cand.push(item)
-                        }
+                        let mut item = replay_input_at(best_slice, i)
+                        if i == pos { item.value = probe }
+                        cand.push(item)
                         i += 1
                     }
                     candidates_tested += 1
@@ -868,17 +857,17 @@ impl ReplayEnvelope {
     pub fn to_json(self) -> String {
         let mut out = Buf.with_capacity(512)
         out.push_str("{\"schema\":")
-        out.push_str(json_quote(REPLAY_ENVELOPE_SCHEMA))
+        append_json_quoted(mut out, REPLAY_ENVELOPE_SCHEMA)
         out.push_str(",\"seed\":")
         out.push_str(fmt_u64(self.seed_val))
         out.push_str(",\"platform\":{\"os\":")
-        out.push_str(json_quote(self.target_os_val))
+        append_json_quoted(mut out, self.target_os_val)
         out.push_str(",\"arch\":")
-        out.push_str(json_quote(self.target_arch_val))
+        append_json_quoted(mut out, self.target_arch_val)
         out.push_str(",\"target\":")
-        out.push_str(json_quote(self.target_platform_val))
+        append_json_quoted(mut out, self.target_platform_val)
         out.push_str("},\"replay_fidelity\":")
-        out.push_str(json_quote(replay_fidelity_name(self.fidelity())))
+        append_json_quoted(mut out, replay_fidelity_name(self.fidelity()))
         out.push_str(",\"full_production_replay_guaranteed\":false")
         out.push_str(",\"capabilities\":{\"clock_managed\":")
         out.push_str(fmt_bool(self.clock_managed_val))
@@ -897,7 +886,7 @@ impl ReplayEnvelope {
             out.push_str(",\"virtual_ns\":")
             out.push_str(fmt_i64(e.virtual_ns))
             out.push_str(",\"tag\":")
-            out.push_str(json_quote(e.tag))
+            append_json_quoted(mut out, e.tag)
             out.push_str("}")
             i += 1
         }
@@ -908,7 +897,7 @@ impl ReplayEnvelope {
         out.push_str(",\"sim_world_hash\":")
         out.push_str(fmt_u64(self.sim_world_hash_val))
         out.push_str(",\"replay_token\":")
-        out.push_str(json_quote(self.replay_token_val))
+        append_json_quoted(mut out, self.replay_token_val)
         out.push_str(",\"decisions\":[")
         let sch_slice = self.schedule_steps.as_slice()
         i = 0
@@ -916,7 +905,7 @@ impl ReplayEnvelope {
             if i > 0 { out.push_str(",") }
             let d = sch_slice[i]
             out.push_str("{\"kind\":")
-            out.push_str(json_quote(decision_kind_name(d.kind)))
+            append_json_quoted(mut out, decision_kind_name(d.kind))
             out.push_str(",\"subject\":")
             out.push_str(fmt_u64(d.subject))
             out.push_str(",\"value\":")
@@ -935,13 +924,13 @@ impl ReplayEnvelope {
             out.push_str("{\"seq\":")
             out.push_str(fmt_i64(inp.seq))
             out.push_str(",\"kind\":")
-            out.push_str(json_quote(inp.kind))
+            append_json_quoted(mut out, inp.kind)
             out.push_str(",\"subject\":")
             out.push_str(fmt_u64(inp.subject))
             out.push_str(",\"value\":")
             out.push_str(fmt_i64(inp.value))
             out.push_str(",\"detail\":")
-            out.push_str(json_quote(inp.detail))
+            append_json_quoted(mut out, inp.detail)
             out.push_str("}")
             i += 1
         }
@@ -951,13 +940,13 @@ impl ReplayEnvelope {
         } else {
             let p = self.predicate_val
             out.push_str("{\"kind\":")
-            out.push_str(json_quote(predicate_kind_name(p.kind)))
+            append_json_quoted(mut out, predicate_kind_name(p.kind))
             out.push_str(",\"invariant_id\":")
             out.push_str(fmt_u64(p.invariant_id))
             out.push_str(",\"fail_site\":")
             out.push_str(fmt_u64(p.fail_site))
             out.push_str(",\"label\":")
-            out.push_str(json_quote(p.label))
+            append_json_quoted(mut out, p.label)
             out.push_str(",\"fingerprint\":")
             out.push_str(fmt_u64(p.fingerprint))
             out.push_str(",\"pre_shrink_verified\":")
@@ -987,13 +976,13 @@ impl ReplayEnvelope {
             if i > 0 { out.push_str(",") }
             let u = ui_slice[i]
             out.push_str("{\"kind\":")
-            out.push_str(json_quote(uncontrolled_kind_name(u.kind)))
+            append_json_quoted(mut out, uncontrolled_kind_name(u.kind))
             out.push_str(",\"symbol\":")
-            out.push_str(json_quote(u.symbol))
+            append_json_quoted(mut out, u.symbol)
             out.push_str(",\"source_site\":")
-            out.push_str(json_quote(u.source_site))
+            append_json_quoted(mut out, u.source_site)
             out.push_str(",\"detail\":")
-            out.push_str(json_quote(u.detail))
+            append_json_quoted(mut out, u.detail)
             out.push_str(",\"at_virtual_ns\":")
             out.push_str(fmt_i64(u.at_virtual_ns))
             out.push_str("}")
@@ -1006,7 +995,7 @@ impl ReplayEnvelope {
         i = 0
         while i < lim_slice.len() {
             if i > 0 { out.push_str(",") }
-            out.push_str(json_quote(lim_slice[i]))
+            append_json_quoted(mut out, lim_slice[i])
             i += 1
         }
         out.push_str("]}")

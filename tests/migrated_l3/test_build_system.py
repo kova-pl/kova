@@ -354,7 +354,7 @@ class GitFetchTests(Case):
               newline="\n")
         self.git("-C", str(work), "add", ".")
         self.git("-C", str(work), "-c", "commit.gpgsign=false", "commit", "-qm", "first")
-        self.git("-C", str(work), "tag", "v1")
+        self.git("-C", str(work), "-c", "tag.gpgsign=false", "tag", "v1")
         self.git("-C", str(work), "push", "-q", str(self.remote), "main", "--tags")
         self.git("--git-dir", str(self.remote), "symbolic-ref", "HEAD", "refs/heads/main")
         self.worktree = work

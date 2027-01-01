@@ -106,7 +106,11 @@ fn fix_section(unit: ObjUnit, relocs: DomainVec[ObjRelocEntry], image: DomainByt
                 patched = (word & 0x9f00001f) | ((imm & 3) << 29) | ((imm >> 2) << 5)
             },
             ObjRelocKind.Arm64PageOff12 => {
-                let scale: u32 = if (word & 0x3b000000) == 0x39000000 { word >> 30 } else { 0 }
+                // Unsigned-offset LDR/STR: GP & SIMD B/H/S/D scale by size (bits [31:30]);
+                // 128-bit SIMD Qt (size=00, V=1 bit 26, opc[1]=1 bit 23) scales by 16 (shift 4).
+                let scale: u32 = if (word & 0x3b000000) == 0x39000000 {
+                    if (word & 0x04800000) == 0x04800000 && (word >> 30) == 0 { 4 } else { word >> 30 }
+                } else { 0 }
                 let low = builtin.lossy_to[u32](target) & 4095
                 if ((low >> scale) << scale) != low { return Err(DirectError.Encode("unaligned page offset")) }
                 patched = (word & 0xffc003ff) | ((low >> scale) << 10)
@@ -124,7 +128,7 @@ pub fn relocate_slab(unit: ObjUnit, page: i64, base: i64,
     if base <= 0 || base % page != 0 || base > 0x7fffffffffffffff - l.size {
         return Err(DirectError.Encode("invalid reservation base"))
     }
-    let out = DomainBytes.try_with_capacity(l.size) catch { return Err(DirectError.Encode("oom slab")) }
+    let out = DomainBytes.owned_with_capacity(l.size) catch { return Err(DirectError.Encode("oom slab")) }
     append_section(out, unit.text, l.ro) catch e { out.drop(); return Err(e) }
     append_section(out, unit.rodata, l.data) catch e { out.drop(); return Err(e) }
     append_section(out, unit.data, l.size) catch e { out.drop(); return Err(e) }

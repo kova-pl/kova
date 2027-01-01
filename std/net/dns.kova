@@ -1,0 +1,424 @@
+//! Async DNS mode, custom resolver configuration, SRV lookup, and
+//! /etc/hosts, /etc/resolv.conf, /etc/nsswitch.conf parsers (KOV-2179).
+
+package std.net
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.scan.{byte_slice, find_byte_offset}
+
+extern "C" fn kova_dns_mode() -> i32
+extern "C" fn kova_dns_resolve_with_server(
+    host: String,
+    server_ip: String,
+    server_port: i64,
+    timeout_ms: i64,
+    attempts: i64,
+) -> String
+extern "C" fn kova_dns_resolve_srv(name: String) -> String
+extern "C" fn kova_dns_resolve_srv_with_server(
+    name: String,
+    server_ip: String,
+    server_port: i64,
+    timeout_ms: i64,
+    attempts: i64,
+) -> String
+
+pub enum DnsMode {
+    Auto,
+    Kova,
+    System,
+}
+
+pub fn dns_mode() -> DnsMode {
+    let raw = unsafe { kova_dns_mode() }
+    return match raw {
+        1 => DnsMode.Kova,
+        2 => DnsMode.System,
+        _ => DnsMode.Auto,
+    }
+}
+
+pub struct DnsResolverConfig {
+    pub nameserver: String,
+    pub port: u16,
+    pub timeout_ms: i64,
+    pub attempts: i64,
+}
+
+impl DnsResolverConfig {
+    pub fn new(nameserver: String, port: u16) -> DnsResolverConfig {
+        return DnsResolverConfig {
+            nameserver: nameserver,
+            port: port,
+            timeout_ms: 2000,
+            attempts: 2,
+        }
+    }
+}
+
+pub fn dns_resolve_all_with_config(host: String, config: DnsResolverConfig) -> Result[String, NetErr] {
+    if host == "" || config.nameserver == "" || config.port == 0 {
+        return Err(NetErr.BadDns)
+    }
+    let addresses = unsafe {
+        kova_dns_resolve_with_server(
+            host,
+            config.nameserver,
+            builtin.to[i64](config.port),
+            config.timeout_ms,
+            config.attempts,
+        )
+    }
+    if addresses == "" { return Err(net_interruption() ?? NetErr.BadDns) }
+    return Ok(addresses)
+}
+
+pub fn dns_resolve_with_config(host: String, config: DnsResolverConfig) -> Result[String, NetErr] {
+    let addresses = dns_resolve_all_with_config(host, config)?
+    let separator = find_byte_offset(addresses, "\n", 0) ?? -1
+    if separator < 0 { return Ok(addresses) }
+    return Ok(byte_slice(addresses, 0, separator))
+}
+
+struct ByteSpan {
+    start: i64,
+    end: i64,
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn is_space_byte(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 13
+}
+
+@no_alloc
+@no_suspend
+fn parse_decimal_bytes(bytes: []u8, start: i64, end: i64) -> Option[i64] {
+    if end <= start { return None }
+    let mut val: i64 = 0
+    let mut i = start
+    while i < end {
+        let b = bytes[i]
+        if b < 48 || b > 57 { return None }
+        let digit = builtin.to[i64](b - 48)
+        if val > (9223372036854775807 - digit) / 10 { return None }
+        val = val * 10 + digit
+        i += 1
+    }
+    return Some(val)
+}
+
+@no_alloc
+@no_suspend
+fn eq_ascii_lower(bytes: []u8, start: i64, end: i64, lower: String) -> bool {
+    let target = lower.as_bytes()
+    let len = target.len()
+    if end - start != len { return false }
+    let mut i: i64 = 0
+    while i < len {
+        let b = bytes[start + i]
+        let folded = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if folded != target[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+@no_alloc
+@no_suspend
+fn starts_with_ascii_lower(bytes: []u8, start: i64, end: i64, prefix_lower: String) -> bool {
+    let target = prefix_lower.as_bytes()
+    let len = target.len()
+    if end - start < len { return false }
+    let mut i: i64 = 0
+    while i < len {
+        let b = bytes[start + i]
+        let folded = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if folded != target[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn ascii_lower_span(text: String, bytes: []u8, start: i64, end: i64) -> String {
+    if end <= start { return "" }
+    let mut first_upper: i64 = -1
+    let mut i = start
+    while i < end {
+        let b = bytes[i]
+        if b >= 65 && b <= 90 {
+            first_upper = i
+            break
+        }
+        i += 1
+    }
+    if first_upper < 0 {
+        if start == 0 && end == bytes.len() { return text }
+        return byte_slice(text, start, end)
+    }
+    let mut out = Bytes.from_slice(bytes[start..end])
+    defer out.drop()
+    let dst = out.as_mut_slice()
+    let rel_end = end - start
+    let mut j = first_upper - start
+    while j < rel_end {
+        let b = dst[j]
+        if b >= 65 && b <= 90 {
+            dst[j] = b + 32
+        }
+        j += 1
+    }
+    return out.to_str() catch { byte_slice(text, start, end) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn trim_trailing_dot_end(bytes: []u8, start: i64, end: i64) -> i64 {
+    if end > start && bytes[end - 1] == 46 {
+        return end - 1
+    }
+    return end
+}
+
+@no_alloc
+@no_suspend
+fn next_ws_token(bytes: []u8, pos: i64, end: i64) -> ByteSpan {
+    let mut i = pos
+    while i < end && is_space_byte(bytes[i]) { i += 1 }
+    let start = i
+    while i < end && !is_space_byte(bytes[i]) { i += 1 }
+    return ByteSpan { start: start, end: i }
+}
+
+@no_alloc
+@no_suspend
+fn strip_comment_end(bytes: []u8, start: i64, end: i64, also_semi: bool) -> i64 {
+    let mut i = start
+    while i < end {
+        let b = bytes[i]
+        if b == 35 || (also_semi && b == 59) {
+            return i
+        }
+        i += 1
+    }
+    return end
+}
+
+fn parse_srv_lines(name: String, raw: String) -> Result[Vec[DnsSrvRecord], NetErr] {
+    if raw == "" { return Err(net_interruption() ?? NetErr.BadDns) }
+    let mut records = Vec[DnsSrvRecord].new()
+    let bytes = raw.as_bytes()
+    let total = bytes.len()
+    let mut pos: i64 = 0
+    while pos <= total {
+        let nl = find_byte_offset(raw, "\n", pos) ?? total
+        let t0 = next_ws_token(bytes, pos, nl)
+        let t1 = next_ws_token(bytes, t0.end, nl)
+        let t2 = next_ws_token(bytes, t1.end, nl)
+        let t3 = next_ws_token(bytes, t2.end, nl)
+        let t4 = next_ws_token(bytes, t3.end, nl)
+        if t3.end > t3.start && t4.start == t4.end {
+            let prio = parse_decimal_bytes(bytes, t0.start, t0.end) ?? -1
+            let weight = parse_decimal_bytes(bytes, t1.start, t1.end) ?? -1
+            let port = parse_decimal_bytes(bytes, t2.start, t2.end) ?? -1
+            if prio >= 0 && prio <= 65535 && weight >= 0 && weight <= 65535 && port >= 0 && port <= 65535 {
+                records.push(DnsSrvRecord {
+                    name: name,
+                    ttl: 0,
+                    priority: prio,
+                    weight: weight,
+                    port: builtin.truncate[u16](port),
+                    target: byte_slice(raw, t3.start, t3.end),
+                })
+            }
+        }
+        if nl == total { break }
+        pos = nl + 1
+    }
+    if records.len() == 0 { return Err(NetErr.BadDns) }
+    return Ok(move records)
+}
+
+pub fn dns_resolve_srv(name: String) -> Result[Vec[DnsSrvRecord], NetErr] {
+    if name == "" { return Err(NetErr.BadDns) }
+    let raw = unsafe { kova_dns_resolve_srv(name) }
+    return parse_srv_lines(name, raw)
+}
+
+pub fn lookup_srv(name: String) -> Result[Vec[DnsSrvRecord], NetErr] {
+    return dns_resolve_srv(name)
+}
+
+pub fn dns_resolve_srv_with_config(
+    name: String,
+    config: DnsResolverConfig,
+) -> Result[Vec[DnsSrvRecord], NetErr] {
+    if name == "" || config.nameserver == "" || config.port == 0 {
+        return Err(NetErr.BadDns)
+    }
+    let raw = unsafe {
+        kova_dns_resolve_srv_with_server(
+            name,
+            config.nameserver,
+            builtin.to[i64](config.port),
+            config.timeout_ms,
+            config.attempts,
+        )
+    }
+    return parse_srv_lines(name, raw)
+}
+
+pub struct DnsHostsEntry {
+    pub address: String,
+    pub hostname: String,
+}
+
+pub fn dns_parse_hosts(text: String) -> Vec[DnsHostsEntry] {
+    let mut entries = Vec[DnsHostsEntry].new()
+    let bytes = text.as_bytes()
+    let total = bytes.len()
+    let mut pos: i64 = 0
+    while pos <= total {
+        let nl = find_byte_offset(text, "\n", pos) ?? total
+        let line_end = strip_comment_end(bytes, pos, nl, false)
+        let ip_tok = next_ws_token(bytes, pos, line_end)
+        let mut tok = next_ws_token(bytes, ip_tok.end, line_end)
+        if tok.end > tok.start {
+            let ip = byte_slice(text, ip_tok.start, ip_tok.end)
+            while tok.end > tok.start {
+                let h_end = trim_trailing_dot_end(bytes, tok.start, tok.end)
+                if h_end > tok.start {
+                    let host = ascii_lower_span(text, bytes, tok.start, h_end)
+                    if host != "" {
+                        entries.push(DnsHostsEntry { address: ip, hostname: host })
+                    }
+                }
+                tok = next_ws_token(bytes, tok.end, line_end)
+            }
+        }
+        if nl == total { break }
+        pos = nl + 1
+    }
+    return move entries
+}
+
+pub fn dns_lookup_hosts(entries: Vec[DnsHostsEntry], host: String) -> Vec[String] {
+    let hb = host.as_bytes()
+    let target = ascii_lower_span(host, hb, 0, trim_trailing_dot_end(hb, 0, hb.len()))
+    let mut out = Vec[String].new()
+    let mut i: i64 = 0
+    while i < entries.len() {
+        if entries[i].hostname == target {
+            out.push(entries[i].address)
+        }
+        i += 1
+    }
+    return move out
+}
+
+pub struct DnsResolvConfig {
+    pub nameservers: Vec[String],
+    pub search_domains: Vec[String],
+    pub ndots: i64,
+    pub timeout_secs: i64,
+    pub attempts: i64,
+}
+
+pub fn dns_parse_resolv_conf(text: String) -> DnsResolvConfig {
+    let mut nameservers = Vec[String].new()
+    let mut search_domains = Vec[String].new()
+    let mut ndots: i64 = 1
+    let mut timeout_secs: i64 = 5
+    let mut attempts: i64 = 2
+    let bytes = text.as_bytes()
+    let total = bytes.len()
+    let mut pos: i64 = 0
+    while pos <= total {
+        let nl = find_byte_offset(text, "\n", pos) ?? total
+        let line_end = strip_comment_end(bytes, pos, nl, true)
+        let kw = next_ws_token(bytes, pos, line_end)
+        let first = next_ws_token(bytes, kw.end, line_end)
+        if first.end > first.start {
+            if eq_ascii_lower(bytes, kw.start, kw.end, "nameserver") {
+                nameservers.push(byte_slice(text, first.start, first.end))
+            } else if eq_ascii_lower(bytes, kw.start, kw.end, "search") {
+                let mut next = Vec[String].new()
+                let mut tok = first
+                while tok.end > tok.start {
+                    let d_end = trim_trailing_dot_end(bytes, tok.start, tok.end)
+                    if d_end > tok.start {
+                        let dom = byte_slice(text, tok.start, d_end)
+                        if dom != "" { next.push(dom) }
+                    }
+                    tok = next_ws_token(bytes, tok.end, line_end)
+                }
+                if next.len() > 0 { search_domains = move next }
+            } else if eq_ascii_lower(bytes, kw.start, kw.end, "domain") {
+                let d_end = trim_trailing_dot_end(bytes, first.start, first.end)
+                if d_end > first.start {
+                    let dom = byte_slice(text, first.start, d_end)
+                    if dom != "" {
+                        let mut next = Vec[String].new()
+                        next.push(dom)
+                        search_domains = move next
+                    }
+                }
+            } else if eq_ascii_lower(bytes, kw.start, kw.end, "options") {
+                let mut tok = first
+                while tok.end > tok.start {
+                    let opt_len = tok.end - tok.start
+                    if opt_len > 6 && starts_with_ascii_lower(bytes, tok.start, tok.end, "ndots:") {
+                        if let Some(v) = parse_decimal_bytes(bytes, tok.start + 6, tok.end) {
+                            if v >= 0 && v <= 15 { ndots = v }
+                        }
+                    } else if opt_len > 8 && starts_with_ascii_lower(bytes, tok.start, tok.end, "timeout:") {
+                        if let Some(v) = parse_decimal_bytes(bytes, tok.start + 8, tok.end) {
+                            if v >= 1 && v <= 30 { timeout_secs = v }
+                        }
+                    } else if opt_len > 9 && starts_with_ascii_lower(bytes, tok.start, tok.end, "attempts:") {
+                        if let Some(v) = parse_decimal_bytes(bytes, tok.start + 9, tok.end) {
+                            if v >= 1 && v <= 5 { attempts = v }
+                        }
+                    }
+                    tok = next_ws_token(bytes, tok.end, line_end)
+                }
+            }
+        }
+        if nl == total { break }
+        pos = nl + 1
+    }
+    return DnsResolvConfig {
+        nameservers: move nameservers,
+        search_domains: move search_domains,
+        ndots: ndots,
+        timeout_secs: timeout_secs,
+        attempts: attempts,
+    }
+}
+
+pub fn dns_nsswitch_allows_async(text: String) -> bool {
+    let bytes = text.as_bytes()
+    let total = bytes.len()
+    let mut pos: i64 = 0
+    while pos <= total {
+        let nl = find_byte_offset(text, "\n", pos) ?? total
+        let line_end = strip_comment_end(bytes, pos, nl, false)
+        let t0 = next_ws_token(bytes, pos, line_end)
+        if t0.end > t0.start && eq_ascii_lower(bytes, t0.start, t0.end, "hosts:") {
+            // Only exact `hosts: files dns` (no action brackets, no reversed order,
+            // no unimplemented NSS plugins) matches the async resolver's semantics.
+            let t1 = next_ws_token(bytes, t0.end, line_end)
+            let t2 = next_ws_token(bytes, t1.end, line_end)
+            let t3 = next_ws_token(bytes, t2.end, line_end)
+            if t2.start == t2.end || t3.end > t3.start { return false }
+            return eq_ascii_lower(bytes, t1.start, t1.end, "files") &&
+                eq_ascii_lower(bytes, t2.start, t2.end, "dns")
+        }
+        if nl == total { break }
+        pos = nl + 1
+    }
+    return true
+}

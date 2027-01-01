@@ -1,0 +1,203 @@
+//! Differential and regression tests for std.regex single-allocation workspace
+//! and is_match early exit (S11).
+
+package tests.std_units.regex
+
+import std.collections.{Vec}
+import std.regex.{Match, Regex}
+import std.text.{repeat}
+
+fn must_compile(pattern: String) -> Regex {
+    match Regex.compile(pattern) {
+        Ok(move rx) => { return move rx },
+        Err(_) => {
+            assert_msg(false, "failed to compile pattern: " + pattern)
+            while true {}
+        },
+    }
+}
+
+fn assert_is_match_agrees_with_find(rx: Regex, pattern: String, text: String) -> void {
+    let matched = rx.is_match(text)
+    let found = rx.find(text)
+    let has_found = match found {
+        Some(m) => {
+            assert_msg(m.start >= 0 && m.end >= m.start, "invalid bounds for " + pattern)
+            assert_msg(m.end <= text.as_bytes().len(), "end out of bounds for " + pattern)
+            true
+        },
+        None => false,
+    }
+    assert_msg(
+        matched == has_found,
+        f"is_match ({matched}) != find().is_some() ({has_found}) for pattern [{pattern}] on [{text}]",
+    )
+}
+
+@test("is_match agrees with find across anchors empty matches quantifiers alternation and unicode")
+fn test_differential_is_match_vs_find() -> void {
+    let patterns = [
+        "^$",
+        "^",
+        "$",
+        "^abc$",
+        "^abc|def$",
+        "a*",
+        "a+",
+        "a?",
+        "a{0}",
+        "a{0,2}",
+        "a{2,4}",
+        "a{3,}",
+        "()",
+        "(?:a|ab)+c",
+        "b|a.*c",
+        "a.*c|b",
+        "^\\d+\\.\\d+$",
+        "é[α-γ]💡",
+        "(?:猫|💡)+",
+        "[^0-9\\s]+",
+    ]
+    let inputs = [
+        "",
+        "a",
+        "aa",
+        "aaaa",
+        "abc",
+        "xabc",
+        "abcx",
+        "def",
+        "xdef",
+        "defx",
+        "axb" + repeat("x", 128),
+        "axb" + repeat("x", 128) + "c",
+        "123.45",
+        "123.45x",
+        "0éβ💡9",
+        "éδ💡",
+        "猫💡猫",
+        "   ",
+        "a\nb",
+        "a\nc",
+    ]
+    let mut pi = 0
+    while pi < patterns.len() {
+        let rx = must_compile(patterns[pi])
+        defer rx.drop()
+        let mut ii = 0
+        while ii < inputs.len() {
+            assert_is_match_agrees_with_find(rx, patterns[pi], inputs[ii])
+            ii += 1
+        }
+        pi += 1
+    }
+}
+
+@test("is_match early exit matches exact semantics on long trailing input")
+fn test_is_match_early_exit_and_find_bounds() -> void {
+    let rx = must_compile("b|a.*c")
+    defer rx.drop()
+
+    // Early match 'b' with trailing 8 KiB 'x' (no 'c'):
+    // find must still scan to end looking for 'c' and return (2, 3, "b");
+    // is_match can return true immediately on 'b'.
+    let trailing_miss = "axb" + repeat("x", 8192)
+    assert(rx.is_match(trailing_miss))
+    match rx.find(trailing_miss) {
+        Some(m) => {
+            assert_eq(m.start, 2)
+            assert_eq(m.end, 3)
+            assert_eq(m.text, "b")
+        },
+        None => assert_msg(false, "expected b match"),
+    }
+
+    // With trailing 'c', earlier start 0 ("axb...c") must still win for find().
+    let trailing_hit = trailing_miss + "c"
+    assert(rx.is_match(trailing_hit))
+    match rx.find(trailing_hit) {
+        Some(m) => {
+            assert_eq(m.start, 0)
+            assert_eq(m.end, trailing_hit.as_bytes().len())
+        },
+        None => assert_msg(false, "expected a.*c match"),
+    }
+
+    // Anchored failure at end must NOT early-exit falsely.
+    let anchored = must_compile("^b|a.*c$")
+    defer anchored.drop()
+    assert(!anchored.is_match("axb" + repeat("x", 1024)))
+    assert(anchored.is_match("axb" + repeat("x", 1024) + "c"))
+}
+
+@test("long negative searches and repeated reuse stay accurate")
+fn test_long_negative_search_and_reuse() -> void {
+    let rx = must_compile("(?:a|aa)+b$")
+    defer rx.drop()
+    let neg = repeat("a", 4096) + "!"
+    let pos = "!" + repeat("a", 4096) + "b"
+
+    let mut round = 0
+    while round < 5 {
+        assert(!rx.is_match(neg))
+        assert(rx.find(neg).is_none())
+        assert(rx.is_match(pos))
+        match rx.find(pos) {
+            Some(m) => {
+                assert_eq(m.start, 1)
+                assert_eq(m.end, 4098)
+            },
+            None => assert_msg(false, "expected positive match"),
+        }
+        round += 1
+    }
+}
+
+@test("compiled Regex stays reusable across interleaved find is_match find_all replace split")
+fn test_reusable_regex_all_apis() -> void {
+    let rx = must_compile("(?:foo|bar)\\d{1,3}")
+    defer rx.drop()
+    let text = "x foo1 y bar23 z foo456 w"
+
+    assert(rx.is_match(text))
+    assert(!rx.is_match("x baz9 y"))
+
+    let f0 = rx.find(text)
+    assert(f0.is_some())
+    match f0 {
+        Some(m) => {
+            assert_eq(m.start, 2)
+            assert_eq(m.end, 6)
+            assert_eq(m.text, "foo1")
+        },
+        None => assert(false),
+    }
+
+    let f1 = rx.find_at(text, 6)
+    match f1 {
+        Some(m) => {
+            assert_eq(m.start, 9)
+            assert_eq(m.end, 14)
+            assert_eq(m.text, "bar23")
+        },
+        None => assert(false),
+    }
+
+    let all = rx.find_all(text)
+    defer all.drop()
+    assert_eq(all.len(), 3)
+    assert_eq(all[0].text, "foo1")
+    assert_eq(all[1].text, "bar23")
+    assert_eq(all[2].text, "foo456")
+
+    assert_eq(rx.replace(text, "#"), "x # y bar23 z foo456 w")
+    assert_eq(rx.replace_all(text, "#"), "x # y # z # w")
+
+    let parts = rx.split(text)
+    defer parts.drop()
+    assert_eq(parts.len(), 4)
+    assert_eq(parts[0], "x ")
+    assert_eq(parts[1], " y ")
+    assert_eq(parts[2], " z ")
+    assert_eq(parts[3], " w")
+}

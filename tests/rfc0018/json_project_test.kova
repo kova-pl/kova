@@ -57,8 +57,8 @@ fn with_json_input(text: String, visit: fn([]u8) -> void) -> void {
         buffer[i] = text.as_bytes()[i]
         i += 1
     }
-    let [..bytes] = buffer[0..i]
-    visit(bytes)
+    let view: []u8 = buffer[0..i]
+    visit(view)
 }
 
 @test("owned scalar JSON projection skips nested values")
@@ -254,7 +254,7 @@ fn json_projection_errors() -> void {
         let expected = errors[i]
         with_json_input(cases[i], |bytes: []u8| -> void {
             match project_slice[ScalarQuota](bytes) {
-                Err(error) => assert(error == expected),
+                Err(error) => assert(json_project_err_matches(error, expected)),
                 Ok(_) => assert(false),
             }
         })
@@ -332,7 +332,7 @@ fn assert_f64_err(text: String, expected: JsonProjectErr) -> void {
     let after = unsafe { keel_rt_audit_alloc_total() }
     assert_eq(after, before)
     match result {
-        Err(error) => assert(error == expected),
+        Err(error) => assert(json_project_err_matches(error, expected)),
         Ok(_) => assert(false),
     }
 }
@@ -479,16 +479,21 @@ fn project_nested_surrogate(bytes: []u8, scratch: []mut u8) -> Result[bool, Json
     let Some(k0) = cursor.next_object_key_into_scratch(scratch)? else { return Ok(false) }
     if !slice_eq_str(k0, "skip") { return Ok(false) }
     cursor.skip_value()?
-    let Some(k1) = cursor.next_object_key_into_scratch(scratch)? else { return Ok(false) }
+    let mut c1 = JsonSliceCursor { input: bytes, state: cursor.state }
+    let Some(k1) = c1.next_object_key_into_scratch(scratch)? else { return Ok(false) }
     if !slice_eq_str(k1, "n") { return Ok(false) }
-    cursor.expect_object_start()?
-    let Some(nk) = cursor.next_object_key_into_scratch(scratch)? else { return Ok(false) }
+    c1.expect_object_start()?
+    let mut c2 = JsonSliceCursor { input: bytes, state: c1.state }
+    let Some(nk) = c2.next_object_key_into_scratch(scratch)? else { return Ok(false) }
     if !slice_eq_str(nk, "k😀") { return Ok(false) }
-    let nv = cursor.read_slice_into_scratch(scratch)?
+    let mut c3 = JsonSliceCursor { input: bytes, state: c2.state }
+    let nv = c3.read_slice_into_scratch(scratch)?
     if !slice_eq_str(nv, "v😀") { return Ok(false) }
-    if let Some(_) = cursor.next_object_key_into_scratch(scratch)? { return Ok(false) }
-    if let Some(_) = cursor.next_object_key_into_scratch(scratch)? { return Ok(false) }
-    cursor.expect_eof()?
+    let mut c4 = JsonSliceCursor { input: bytes, state: c3.state }
+    if let Some(_) = c4.next_object_key_into_scratch(scratch)? { return Ok(false) }
+    let mut c5 = JsonSliceCursor { input: bytes, state: c4.state }
+    if let Some(_) = c5.next_object_key_into_scratch(scratch)? { return Ok(false) }
+    c5.expect_eof()?
     return Ok(true)
 }
 
@@ -499,17 +504,17 @@ fn json_surrogate_validation_consistency() -> void {
         let scratch: []mut u8 = [0, 0, 0, 0, 0, 0, 0, 0]
         let before = unsafe { keel_rt_audit_alloc_total() }
         let mut dec = JsonSliceCursor { input: bytes }
-        let decoded = dec.read_slice_into_scratch(scratch)
+        let decoded = match dec.read_slice_into_scratch(scratch) {
+            Ok(slice) => slice_eq_str(slice, "😀"),
+            _ => false,
+        }
         let dec_eof = dec.expect_eof()
         let mut sk = JsonSliceCursor { input: bytes }
         let skipped = sk.skip_value()
         let sk_eof = sk.expect_eof()
         let after = unsafe { keel_rt_audit_alloc_total() }
         assert_eq(after, before)
-        match decoded {
-            Ok(slice) => assert(slice_eq_str(slice, "😀")),
-            Err(_) => assert(false),
-        }
+        assert(decoded)
         assert(dec_eof.is_ok())
         assert(skipped.is_ok())
         assert(sk_eof.is_ok())
@@ -532,15 +537,15 @@ fn json_surrogate_validation_consistency() -> void {
             let scratch: []mut u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             let before = unsafe { keel_rt_audit_alloc_total() }
             let mut dec = JsonSliceCursor { input: bytes }
-            let dec_res = dec.read_slice_into_scratch(scratch)
+            let dec_res = match dec.read_slice_into_scratch(scratch) {
+                Err(JsonProjectErr.InvalidEscape) => true,
+                _ => false,
+            }
             let mut sk = JsonSliceCursor { input: bytes }
             let sk_res = sk.skip_value()
             let after = unsafe { keel_rt_audit_alloc_total() }
             assert_eq(after, before)
-            match dec_res {
-                Err(JsonProjectErr.InvalidEscape) => {},
-                _ => assert(false),
-            }
+            assert(dec_res)
             match sk_res {
                 Err(JsonProjectErr.InvalidEscape) => {},
                 _ => assert(false),
@@ -831,9 +836,11 @@ fn json_raw_utf8_keys_nested_and_skipped() -> void {
     let mut n_scr = JsonSliceCursor { input: bad_nested[0..16] }
     assert(n_scr.expect_object_start().is_ok())
     assert(n_scr.next_object_key_into_scratch(scratch_buf[0..32]).is_ok())
-    assert(n_scr.expect_object_start().is_ok())
-    assert(n_scr.next_object_key_into_scratch(scratch_buf[0..32]).is_ok())
-    match n_scr.read_slice_into_scratch(scratch_buf[0..32]) {
+    let mut n_scr2 = JsonSliceCursor { input: bad_nested[0..16], state: n_scr.state }
+    assert(n_scr2.expect_object_start().is_ok())
+    assert(n_scr2.next_object_key_into_scratch(scratch_buf[0..32]).is_ok())
+    let mut n_scr3 = JsonSliceCursor { input: bad_nested[0..16], state: n_scr2.state }
+    match n_scr3.read_slice_into_scratch(scratch_buf[0..32]) {
         Err(JsonProjectErr.InvalidSyntax) => {},
         _ => assert(false),
     }
@@ -968,4 +975,21 @@ fn json_raw_utf8_valid_and_scratch_bounds() -> void {
         Err(_) => assert(false),
     }
     assert(c_mix_exact.expect_eof().is_ok())
+}
+
+fn json_project_err_matches(actual: JsonProjectErr, expected: JsonProjectErr) -> bool {
+    return match (actual, expected) {
+        (JsonProjectErr.UnexpectedEof, JsonProjectErr.UnexpectedEof) => true,
+        (JsonProjectErr.InvalidSyntax, JsonProjectErr.InvalidSyntax) => true,
+        (JsonProjectErr.InvalidEscape, JsonProjectErr.InvalidEscape) => true,
+        (JsonProjectErr.InvalidNumber, JsonProjectErr.InvalidNumber) => true,
+        (JsonProjectErr.TypeMismatch, JsonProjectErr.TypeMismatch) => true,
+        (JsonProjectErr.MissingField, JsonProjectErr.MissingField) => true,
+        (JsonProjectErr.TrailingGarbage, JsonProjectErr.TrailingGarbage) => true,
+        (JsonProjectErr.MaxDepthExceeded, JsonProjectErr.MaxDepthExceeded) => true,
+        (JsonProjectErr.EscapedStringRequiresScratch, JsonProjectErr.EscapedStringRequiresScratch) => true,
+        (JsonProjectErr.ValidationFailed, JsonProjectErr.ValidationFailed) => true,
+        (JsonProjectErr.DuplicateField, JsonProjectErr.DuplicateField) => true,
+        _ => false,
+    }
 }

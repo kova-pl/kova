@@ -4,8 +4,7 @@ package rt.sync.task_groups
 import rt.sync.obs.{kova_obs_enabled, kova_obs_owner, kova_obs_generation, kova_obs_cancel, kova_obs_drain}
 import rt.sync.blocking.{WAITER_OBSERVER, WaitApply, WaitRegister, NotifyCancel, empty_waiter, initialize_waiter,
                          register_waiter, wait_blocking, wait_resource, wait_arm_stackless,
-                         wait_limits, keel_task_is_canceled,
-                         keel_carrier_may_freeze, keel_coro_pin_freeze, keel_coro_unpin_freeze}
+                         wait_limits, keel_task_is_canceled}
 import rt.sync.cancel_layout.{kova_cancel_deadline}
 import rt.sync.cancel_owner.{kova_cancel_create_owned, kova_cancel_owner_release}
 import rt.sync.cancel_registry.{kova_cancel_attach, kova_cancel_detach, kova_cancel_is_canceled, kova_cancel_trigger}
@@ -62,7 +61,6 @@ const CHILD_SUBSCRIPTION: usize = 24
 const CANCEL_OWNER: usize = 152
 const SCOPE_GUARD_SCOPE: usize = 32
 const SCOPE_GUARD_STATUS: usize = 40
-const SCOPE_GUARD_PINNED: usize = 44
 const FRAME_DOMAIN: usize = 8
 const FRAME_MEMORY: usize = 16
 const FRAME_CANCEL: usize = 24
@@ -351,6 +349,7 @@ fn group_drained(waiter: usize) -> i32 {
     return if read[usize](group + GROUP_ACTIVE) == 0 { WAIT_READY } else { WAIT_PENDING }
 }
 
+@export("kova_vscope_close")
 fn group_close(group: usize) -> bool {
     source_lock(group)
     write[bool](group + GROUP_CLOSING, true)
@@ -517,16 +516,12 @@ fn guard_cleanup(guard: usize, reason: i32) {
     write[i32](guard + SCOPE_GUARD_STATUS, joined)
     group_destroy(scope)
     write[usize](guard + SCOPE_GUARD_SCOPE, 0)
-    if read[bool](guard + SCOPE_GUARD_PINNED) { unsafe { keel_coro_unpin_freeze() } }
 }
 
 fn guard_enter(guard: usize, scope: usize) -> bool {
     write[TaskScopeGuard](guard, TaskScopeGuard { cleanup: [0; 4], scope: scope, result: 0, pinned: false })
     if scope == 0 { return false }
     // An admitted child can borrow an address from the owner's stack.
-    let pin = unsafe { keel_carrier_may_freeze() }
-    write[bool](guard + SCOPE_GUARD_PINNED, pin)
-    if pin { unsafe { keel_coro_pin_freeze() } }
     let cleanup: GroupObserver = |arg: usize, reason: i32| { guard_cleanup(arg, reason) }
     unsafe { keel_cleanup_push(guard, CLEANUP_TASK_SCOPE, cleanup, guard) }
     return true

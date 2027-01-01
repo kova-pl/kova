@@ -1,7 +1,7 @@
 package rt.fs.cache
 
 import rt.fs.atomic.{Temporary, discard, keel_pal_fs_chmod, publish, release_temp, temporary, temporary_clone}
-import rt.fs.beneath.{CREATE, LOCK, READ, Root, TOUCH, UNSUPPORTED, WRITE, close_fd, info, keel_pal_fs_sync, posix_status}
+import rt.fs.beneath.{CREATE, LOCK, READ, Root, TOUCH, UNSUPPORTED, WRITE, close_fd, info, keel_pal_fs_sync, posix_status, same_entry}
 import rt.fs.file.{keel_pal_fs_transfer, open_at, open_read, transfer}
 import rt.fs.root.{acquire_handle, release_handle, root_of}
 import rt.fs.views.{
@@ -70,6 +70,7 @@ pub fn sync_parent(id: i64, path: usize) -> i32 {
 }
 
 pub fn discard_staged(stage: Walk, file: Temporary) {
+    if !same_entry(file.fd, stage.parent, file.name) { return }
     unsafe { let _ = keel_pal_fs_chmod(file.fd, 384) }
     let _ = discard(stage, file)
 }
@@ -105,7 +106,7 @@ pub fn publish_staged(stage: Walk, file: Temporary, target: Walk, data: usize, s
     for attempt in 0..10 {
         if attempt > 0 { unsafe { Sleep(10) } }
         status = publish(stage, file, target, true)
-        if status == OK { return OK }
+        if status == OK { return unsafe { keel_pal_fs_chmod(file.fd, 292) } }
         if same_blob(target, data, size) {
             discard_staged(stage, file)
             return OK
@@ -142,6 +143,25 @@ fn copy_file(source: i64, output: i64, size: u64) -> i32 {
     return OK
 }
 
+fn materialize_into(input: i64, size: u64, stage: Walk, target: Walk, mode: i64) -> i64 {
+    let mut cloned = true
+    let temp = temporary_clone(stage, input) catch status {
+        if status != UNSUPPORTED { return -1 }
+        cloned = false
+        temporary(stage, stage.leaf) catch { return -1 }
+    }
+    defer release_temp(temp)
+    let mut status = OK
+    if !cloned { status = copy_file(input, temp.fd, size) }
+    if status == OK { status = unsafe { keel_pal_fs_chmod(temp.fd, builtin.lossy_to[i32](mode)) } }
+    if status == OK { status = publish(stage, temp, target, true) }
+    if status != OK {
+        discard_staged(stage, temp)
+        return -1
+    }
+    return if cloned { 1 } else { 0 }
+}
+
 pub fn materialize(from: i64, source: usize, to: i64, path: usize, limit: i64, mode: i64) -> i64 {
     if source == 0 || path == 0 || limit < 0 || mode < 0 || mode > 511 ||
         !unsafe { keel_cap_require(FS_WRITE) } { return -1 }
@@ -158,22 +178,7 @@ pub fn materialize(from: i64, source: usize, to: i64, path: usize, limit: i64, m
     defer walk_close(target)
     let dest_kind = kind(target)
     if dest_kind != 1 && dest_kind != -MISSING { return -1 }
-    let mut cloned = true
-    let temp = temporary_clone(target, input) catch status {
-        if status != UNSUPPORTED { return -1 }
-        cloned = false
-        temporary(target, target.leaf) catch { return -1 }
-    }
-    defer release_temp(temp)
-    let mut status = OK
-    if !cloned { status = copy_file(input, temp.fd, details.size) }
-    if status == OK { status = unsafe { keel_pal_fs_chmod(temp.fd, builtin.lossy_to[i32](mode)) } }
-    if status == OK { status = publish(target, temp, target, true) }
-    if status != OK {
-        let _ = discard(target, temp)
-        return -1
-    }
-    return if cloned { 1 } else { 0 }
+    return materialize_into(input, details.size, target, target, mode)
 }
 
 @cfg(target_os: "macos")

@@ -19,9 +19,11 @@
 package goosedb.numeric
 
 import std.collections.{Vec}
+import std.fmt.{fmt_i64}
 import std.io.{stdout, write_all}
 import std.process.{env_get}
-import std.testing.{bench, black_box_i64}
+import std.task.{monotonic_now_ns}
+import std.testing.{black_box_i64}
 
 // Signed i64 magnitude comparison. `i64.MIN` and `i64.MAX` are loaded through
 // exact literals so the signed boundary pair cannot be confused with the u64
@@ -45,7 +47,7 @@ impl CompareKernel for u64 { fn cmp_gt(self, other: Self) -> bool { return self 
 enum Selection { All, None, Sparse }
 
 // xorshift: deterministic batch from the seed alone.
-fn next(mut state: i64) -> i64 {
+fn next(state: i64) -> i64 {
     let x = state ^ (state << 13)
     let y = x ^ (x >> 7)
     return y ^ (y << 17)
@@ -163,6 +165,72 @@ fn env_selection() -> Selection {
     }
 }
 
+fn measure_i64_i64(values: []i64, bound: i64, selection: Selection, nulls: String, expected: i64) -> i64 {
+    let count: i64 = 64
+    let mut warmup = 0
+    while warmup < 8 {
+        let _ = black_box_i64(compare_i64(values, bound, selection, nulls))
+        warmup += 1
+    }
+    let mut checksum: i64 = 0
+    let mut total: i64 = 0
+    let mut iteration = 0
+    while iteration < count {
+        let started = monotonic_now_ns()
+        checksum += black_box_i64(compare_i64(values, bound, selection, nulls))
+        let elapsed = monotonic_now_ns() - started
+        if elapsed <= 0 { return -1 }
+        total += elapsed
+        iteration += 1
+    }
+    if checksum != expected * count { return -1 }
+    return total
+}
+
+fn measure_u64_u64(values: []u64, bound: u64, selection: Selection, nulls: String, expected: i64) -> i64 {
+    let count: i64 = 64
+    let mut warmup = 0
+    while warmup < 8 {
+        let _ = black_box_i64(compare_u64(values, bound, selection, nulls))
+        warmup += 1
+    }
+    let mut checksum: i64 = 0
+    let mut total: i64 = 0
+    let mut iteration = 0
+    while iteration < count {
+        let started = monotonic_now_ns()
+        checksum += black_box_i64(compare_u64(values, bound, selection, nulls))
+        let elapsed = monotonic_now_ns() - started
+        if elapsed <= 0 { return -1 }
+        total += elapsed
+        iteration += 1
+    }
+    if checksum != expected * count { return -1 }
+    return total
+}
+
+fn measure_trait_i64(values: []i64, bound: i64, expected: i64) -> i64 {
+    let count: i64 = 64
+    let mut warmup = 0
+    while warmup < 8 {
+        let _ = black_box_i64(compare_trait_i64(values, bound))
+        warmup += 1
+    }
+    let mut checksum: i64 = 0
+    let mut total: i64 = 0
+    let mut iteration = 0
+    while iteration < count {
+        let started = monotonic_now_ns()
+        checksum += black_box_i64(compare_trait_i64(values, bound))
+        let elapsed = monotonic_now_ns() - started
+        if elapsed <= 0 { return -1 }
+        total += elapsed
+        iteration += 1
+    }
+    if checksum != expected * count { return -1 }
+    return total
+}
+
 fn main() -> i64 {
     let rows = env_i64("KOV_BENCH_BATCH_ROWS", 4096)
     let selection = env_selection()
@@ -175,21 +243,18 @@ fn main() -> i64 {
     let h_i64 = compare_i64(i64v.as_slice(), 0, selection, nulls)
     let h_u64 = compare_u64(u64v.as_slice(), 0, selection, nulls)
     let h_trait = compare_trait_i64(i64v.as_slice(), 0)
-
     // `kova bench` parses the `bench <name>: ... ns/op` line the std.testing
     // formatter emits, so each kernel prints its own named series.
-    let i64_series = bench("goosedb.compare.i64", 64, || {
-        let _ = black_box_i64(compare_i64(i64v.as_slice(), 0, selection, nulls))
-    })
-    print_line(i64_series.format())
-    let u64_series = bench("goosedb.compare.u64", 64, || {
-        let _ = black_box_i64(compare_u64(u64v.as_slice(), 0, selection, nulls))
-    })
-    print_line(u64_series.format())
-    let trait_series = bench("goosedb.compare.trait.i64", 64, || {
-        let _ = black_box_i64(compare_trait_i64(i64v.as_slice(), 0))
-    })
-    print_line(trait_series.format())
+    let i64_total = measure_i64_i64(i64v.as_slice(), 0, selection, nulls, h_i64)
+    let u64_total = measure_u64_u64(u64v.as_slice(), 0, selection, nulls, h_u64)
+    let trait_total = measure_trait_i64(i64v.as_slice(), 0, h_trait)
+    if i64_total <= 0 || u64_total <= 0 || trait_total <= 0 { return 1 }
+    print_line("bench goosedb.compare.i64: 64 iterations, " + fmt_i64(i64_total) +
+        " ns total, " + fmt_i64(i64_total / 64) + " ns/op")
+    print_line("bench goosedb.compare.u64: 64 iterations, " + fmt_i64(u64_total) +
+        " ns total, " + fmt_i64(u64_total / 64) + " ns/op")
+    print_line("bench goosedb.compare.trait.i64: 64 iterations, " + fmt_i64(trait_total) +
+        " ns total, " + fmt_i64(trait_total / 64) + " ns/op")
 
     // Canonical rows: consume the counters so they cannot be optimised away.
     print_i64(h_i64 + h_u64 + h_trait)

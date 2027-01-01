@@ -23,7 +23,7 @@ def _run_kova(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         env=env,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=60, encoding="utf-8",
     )
 
 
@@ -72,18 +72,18 @@ fn main() {
             out = res.stdout + res.stderr
             self.assertNotEqual(res.returncode, 0, out)
             for expected in [
-                "[E0201] unknown enum variant `NonExistentVariant` on enum `Color`",
-                "[E0201] unknown enum variant `Nope` on enum `Color`",
-                "[E0201] unknown enum variant `MissingInferred` on enum `Color`",
-                "[E0201] unknown enum variant `MissingInferredCall` on enum `Color`",
-                "[E0201] unknown enum variant `AlsoFake` on enum `Color`",
-                "[E0201] unknown enum variant `FakePayload` on enum `Color`",
-                "[E0202] enum variant `Blue` expects 1 argument(s), found 0",
-                "[E0202] enum variant `Red` expects 0 argument(s), found 1",
-                "[E0202] enum variant `Pair` expects 2 argument(s), found 1",
-                "[E0202] enum variant `Blue` expects 1 payload field(s), found 0",
-                "[E0202] enum variant `Red` expects 0 payload field(s), found 1",
-                "[E0202] enum variant `Pair` expects 2 payload field(s), found 1",
+                "error[E0201]: unknown enum variant `NonExistentVariant` on enum `Color`",
+                "error[E0201]: unknown enum variant `Nope` on enum `Color`",
+                "error[E0201]: unknown enum variant `MissingInferred` on enum `Color`",
+                "error[E0201]: unknown enum variant `MissingInferredCall` on enum `Color`",
+                "error[E0201]: unknown enum variant `AlsoFake` on enum `Color`",
+                "error[E0201]: unknown enum variant `FakePayload` on enum `Color`",
+                "error[E0202]: enum variant `Blue` expects 1 argument(s), found 0",
+                "error[E0202]: enum variant `Red` expects 0 argument(s), found 1",
+                "error[E0202]: enum variant `Pair` expects 2 argument(s), found 1",
+                "error[E0202]: enum variant `Blue` expects 1 payload field(s), found 0",
+                "error[E0202]: enum variant `Red` expects 0 payload field(s), found 1",
+                "error[E0202]: enum variant `Pair` expects 2 payload field(s), found 1",
             ]:
                 self.assertIn(expected, out)
 
@@ -97,7 +97,8 @@ fn main() {
             src = pkg / "src"
             src.mkdir()
             (src / "types.kova").write_text(
-                """pub enum RemoteStatus {
+                """package types
+pub enum RemoteStatus {
     Ok
     Pending(i64)
     Pair(i64, i64)
@@ -179,12 +180,12 @@ fn main() {
             out_bad = res_bad.stdout + res_bad.stderr
             self.assertNotEqual(res_bad.returncode, 0, out_bad)
             for expected in [
-                "[E0201] unknown enum variant `NonExistent` on enum `RemoteStatus`",
-                "[E0201] unknown enum variant `Nope` on enum `RemoteStatus`",
-                "[E0201] unknown enum variant `Ghost` on enum `RemoteStatus`",
-                "[E0201] unknown enum variant `GhostCall` on enum `RemoteStatus`",
-                "[E0201] unknown enum variant `UnknownUnit` on enum `RemoteStatus`",
-                "[E0201] unknown enum variant `UnknownPayload` on enum `RemoteStatus`",
+                "error[E0201]: unknown enum variant `NonExistent` on enum `RemoteStatus`",
+                "error[E0201]: unknown enum variant `Nope` on enum `RemoteStatus`",
+                "error[E0201]: unknown enum variant `Ghost` on enum `RemoteStatus`",
+                "error[E0201]: unknown enum variant `GhostCall` on enum `RemoteStatus`",
+                "error[E0201]: unknown enum variant `UnknownUnit` on enum `RemoteStatus`",
+                "error[E0201]: unknown enum variant `UnknownPayload` on enum `RemoteStatus`",
             ]:
                 self.assertIn(expected, out_bad)
 

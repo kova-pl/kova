@@ -343,8 +343,17 @@ impl Reader for SuspendingRefillReader {
     }
 }
 
+// Each helper drops its reader before the caller inspects the stats slice.
+// Replay prefixes with fresh counters to check intermediate refill counts.
 fn check_refill_capacity(requested_cap: i64, expected_dst_len: i64) -> void {
     let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_first_byte(stats, requested_cap, expected_dst_len)
+    assert_eq(stats[0], 1)
+    assert_eq(stats[1], 1)
+    assert_eq(stats[3], expected_dst_len)
+}
+
+fn read_first_byte(stats: []mut i64, requested_cap: i64, expected_dst_len: i64) -> void {
     let inner = PatternRecordingReader {
         remaining: expected_dst_len + 1,
         max_chunk: 0,
@@ -363,9 +372,6 @@ fn check_refill_capacity(requested_cap: i64, expected_dst_len: i64) -> void {
         Some(b) => assert_eq(b, 65),
         None => assert_msg(false, "expected byte, got EOF"),
     }
-    assert_eq(stats[0], 1)
-    assert_eq(stats[1], 1)
-    assert_eq(stats[3], expected_dst_len)
     assert_eq(unsafe { keel_rt_audit_alloc_total() }, alloc_before)
 }
 
@@ -382,6 +388,14 @@ fn test_refill_honors_configured_capacities() -> void {
 @test("BufReader refill handles short read on large capacity without exposing tail")
 fn test_refill_large_capacity_short_read() -> void {
     let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_large_capacity_short_read(stats)
+    assert_eq(stats[1], 2)
+    assert_eq(stats[2], 1)
+    assert_eq(stats[4], 65536)
+    assert_eq(stats[5], 65536)
+}
+
+fn read_large_capacity_short_read(stats: []mut i64) -> void {
     let inner = PatternRecordingReader {
         remaining: 8000,
         max_chunk: 5000,
@@ -406,15 +420,19 @@ fn test_refill_large_capacity_short_read() -> void {
     assert_eq(out.at(4999) ?? 0, builtin.lossy_to[u8](65 + (4999 & 31)))
     assert_eq(out.at(5000) ?? 0, builtin.lossy_to[u8](65 + (5000 & 31)))
     assert_eq(out.at(7999) ?? 0, builtin.lossy_to[u8](65 + (7999 & 31)))
-    assert_eq(stats[1], 2)
-    assert_eq(stats[2], 1)
-    assert_eq(stats[4], 65536)
-    assert_eq(stats[5], 65536)
 }
 
 @test("BufReader refill handles immediate EOF cleanly")
 fn test_refill_immediate_eof() -> void {
     let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_immediate_eof(stats)
+    assert_eq(stats[0], 2)
+    assert_eq(stats[1], 0)
+    assert_eq(stats[2], 2)
+    assert_eq(stats[3], 65536)
+}
+
+fn read_immediate_eof(stats: []mut i64) -> void {
     let inner = PatternRecordingReader {
         remaining: 0,
         max_chunk: 0,
@@ -433,15 +451,22 @@ fn test_refill_immediate_eof() -> void {
         Some(_) => assert_msg(false, "expected EOF"),
     }
     assert_none_bytes(reader.read_until(10, 65536))
-    assert_eq(stats[0], 2)
-    assert_eq(stats[1], 0)
-    assert_eq(stats[2], 2)
-    assert_eq(stats[3], 65536)
 }
 
 @test("BufReader refill error does not expose uninitialized or dirty buffer tail")
 fn test_refill_error_hides_dirty_tail() -> void {
     let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_error_hides_dirty_tail(stats, 1)
+    assert_eq(stats[0], 1)
+    assert_eq(stats[3], 65536)
+
+    let stats2: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_error_hides_dirty_tail(stats2, 2)
+    assert_eq(stats2[0], 2)
+    assert_eq(stats2[2], 1)
+}
+
+fn read_error_hides_dirty_tail(stats: []mut i64, steps: i64) -> void {
     let inner = DirtyErrorThenEofReader {
         failed_once: false,
         stats: stats,
@@ -454,8 +479,7 @@ fn test_refill_error_hides_dirty_tail() -> void {
         Ok(_) => assert_msg(false, "expected IoErr.Canceled, got Ok"),
         Err(_) => assert_msg(false, "expected IoErr.Canceled, got different IoErr"),
     }
-    assert_eq(stats[0], 1)
-    assert_eq(stats[3], 65536)
+    if steps == 1 { return }
 
     // Subsequent read must not see dirty bytes written before error.
     let next = reader.read_byte() catch {
@@ -466,13 +490,22 @@ fn test_refill_error_hides_dirty_tail() -> void {
         None => {},
         Some(_) => assert_msg(false, "error refill exposed dirty tail bytes"),
     }
-    assert_eq(stats[0], 2)
-    assert_eq(stats[2], 1)
 }
 
 @test("BufReader refill rejects count exceeding capacity with InvalidInput and preserves state")
 fn test_refill_overcount_invalid_input() -> void {
     let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_overcount_invalid_input(stats, 1)
+    assert_eq(stats[0], 1)
+    assert_eq(stats[3], 65536)
+
+    let stats2: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_overcount_invalid_input(stats2, 2)
+    assert_eq(stats2[1], 1)
+    assert_eq(stats2[2], 1)
+}
+
+fn read_overcount_invalid_input(stats: []mut i64, steps: i64) -> void {
     let inner = OverCountThenOkReader {
         bad_once: false,
         sent_ok: false,
@@ -486,8 +519,7 @@ fn test_refill_overcount_invalid_input() -> void {
         Ok(_) => assert_msg(false, "expected IoErr.InvalidInput, got Ok"),
         Err(_) => assert_msg(false, "expected IoErr.InvalidInput, got different IoErr"),
     }
-    assert_eq(stats[0], 1)
-    assert_eq(stats[3], 65536)
+    if steps == 1 { return }
 
     // Subsequent reads must see only the valid follow-up data, never dirty bytes.
     let b1 = reader.read_byte() catch { assert_msg(false, "follow-up read 1 failed"); return }
@@ -499,8 +531,6 @@ fn test_refill_overcount_invalid_input() -> void {
         None => {},
         Some(_) => assert_msg(false, "expected EOF after valid follow-up data"),
     }
-    assert_eq(stats[1], 1)
-    assert_eq(stats[2], 1)
 }
 
 @test("BufReader read_until delimiter crossing 4096 boundary keeps content and cursor exact")
@@ -516,8 +546,23 @@ fn test_refill_delimiter_across_4096_boundary() -> void {
     payload.append_str("tail\n") catch { assert_msg(false, "append tail failed") }
 
     let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_delimiter_across_4096_boundary(stats, payload.as_slice(), 1)
+    assert_eq(stats[0], 1)
+    assert_eq(stats[3], 65536)
+
+    let stats2: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_delimiter_across_4096_boundary(stats2, payload.as_slice(), 2)
+    assert_eq(stats2[0], 1)
+
+    let stats3: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_delimiter_across_4096_boundary(stats3, payload.as_slice(), 3)
+    assert_eq(stats3[0], 2)
+    assert_eq(stats3[2], 1)
+}
+
+fn read_delimiter_across_4096_boundary(stats: []mut i64, payload: []u8, steps: i64) -> void {
     let inner = RecordingSliceReader {
-        data: payload.as_slice(),
+        data: payload,
         cursor: 0,
         stats: stats,
     }
@@ -539,8 +584,7 @@ fn test_refill_delimiter_across_4096_boundary() -> void {
     assert_eq(first.at(4096) ?? 0, 97)
     assert_eq(first.at(4999) ?? 0, 97)
     assert_eq(first.at(5000) ?? 0, 10)
-    assert_eq(stats[0], 1)
-    assert_eq(stats[3], 65536)
+    if steps == 1 { return }
 
     // Tail is already buffered in the same 65536-byte refill.
     let second = reader.read_line(64) catch {
@@ -548,15 +592,13 @@ fn test_refill_delimiter_across_4096_boundary() -> void {
         return
     }
     assert_msg((second ?? "") == "tail", "unexpected tail after 4096-crossing delimiter")
-    assert_eq(stats[0], 1)
+    if steps == 2 { return }
 
     let eof = reader.read_byte() catch { assert_msg(false, "eof check failed"); return }
     match eof {
         None => {},
         Some(_) => assert_msg(false, "expected EOF after tail"),
     }
-    assert_eq(stats[0], 2)
-    assert_eq(stats[2], 1)
 }
 
 @test("BufReader BufferFull with large capacity preserves first uncopied byte beyond 4096")
@@ -572,8 +614,18 @@ fn test_refill_buffer_full_large_capacity() -> void {
     payload.append_str("end\n") catch { assert_msg(false, "append end failed") }
 
     let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_buffer_full_large_capacity(stats, payload.as_slice(), 1)
+    assert_eq(stats[0], 1)
+    assert_eq(stats[3], 8192)
+
+    let stats2: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_buffer_full_large_capacity(stats2, payload.as_slice(), 2)
+    assert_eq(stats2[0], 1)
+}
+
+fn read_buffer_full_large_capacity(stats: []mut i64, payload: []u8, steps: i64) -> void {
     let inner = RecordingSliceReader {
-        data: payload.as_slice(),
+        data: payload,
         cursor: 0,
         stats: stats,
     }
@@ -581,13 +633,11 @@ fn test_refill_buffer_full_large_capacity() -> void {
     defer reader.drop()
 
     assert_buffer_full_bytes(reader.read_until(10, 5000))
-    assert_eq(stats[0], 1)
-    assert_eq(stats[3], 8192)
+    if steps == 1 { return }
 
     let next_b = reader.read_byte() catch { assert_msg(false, "read_byte after BufferFull failed"); return }
     assert_eq(next_b ?? 0, 90)
     assert_some_str(reader.read_until(10, 16), "end\n")
-    assert_eq(stats[0], 1)
 }
 
 @test("BufReader 10 MiB consumption with 64 KiB buffer uses 160 effective refills plus EOF probe")
@@ -595,6 +645,16 @@ fn test_refill_10mib_64kib_regression() -> void {
     let total_bytes: i64 = 10485760 // 10 MiB
     let buf_cap: i64 = 65536        // 64 KiB
     let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    read_10mib_64kib_regression(stats, total_bytes, buf_cap)
+    // 10 MiB / 64 KiB == 160 effective refills, plus 1 separate EOF probe.
+    assert_eq(stats[1], 160)
+    assert_eq(stats[2], 1)
+    assert_eq(stats[0], 161)
+    assert_eq(stats[4], buf_cap)
+    assert_eq(stats[5], buf_cap)
+}
+
+fn read_10mib_64kib_regression(stats: []mut i64, total_bytes: i64, buf_cap: i64) -> void {
     let inner = PatternRecordingReader {
         remaining: total_bytes,
         max_chunk: 0,
@@ -619,16 +679,9 @@ fn test_refill_10mib_64kib_regression() -> void {
     assert_eq(out.at(4096) ?? 0, builtin.lossy_to[u8](65 + (4096 & 31)))
     assert_eq(out.at(65536) ?? 0, builtin.lossy_to[u8](65 + (65536 & 31)))
     assert_eq(out.at(total_bytes - 1) ?? 0, builtin.lossy_to[u8](65 + ((total_bytes - 1) & 31)))
-
-    // 10 MiB / 64 KiB == 160 effective refills, plus 1 separate EOF probe.
-    assert_eq(stats[1], 160)
-    assert_eq(stats[2], 1)
-    assert_eq(stats[0], 161)
-    assert_eq(stats[4], buf_cap)
-    assert_eq(stats[5], buf_cap)
 }
 
-@test("BufReader keeps buffer live across suspending refill and preserves empty-buffer direct read forwarding")
+@test("BufReader keeps buffer live across suspending refill, buffers small reads, and forwards large reads")
 fn test_refill_suspending_and_direct_forward() -> void {
     let inner = SuspendingRefillReader { done: false }
     let mut reader = BufReader[SuspendingRefillReader].new(inner, 8192)
@@ -640,28 +693,70 @@ fn test_refill_suspending_and_direct_forward() -> void {
     }
     assert_msg((line ?? "") == "hi!", "unexpected suspending refill line")
 
-    // Empty-buffer Reader.read forwards directly with caller dst length (not BufReader capacity).
+    // Small read (17 < 65536) on an empty buffer refills internal buffer first.
+    let small_stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let small_inner = PatternRecordingReader {
+        remaining: 100,
+        max_chunk: 0,
+        offset: 0,
+        stats: small_stats,
+    }
+    let mut small_reader = BufReader[PatternRecordingReader].new(small_inner, 65536)
+
+    let mut small_dst = Bytes.with_capacity(17)
+    defer small_dst.drop()
+    small_dst.set_len(17)
+    let n_small = small_reader.read(small_dst.as_mut_slice()) catch {
+        small_reader.drop()
+        assert_msg(false, "small buffered read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](n_small), 17)
+    small_reader.drop()
+    assert_eq(small_stats[0], 1)
+    assert_eq(small_stats[3], 65536)
+
+    // Large read (70000 >= 65536) on an empty buffer forwards directly with caller dst length.
     let direct_stats: []mut i64 = [0, 0, 0, 0, -1, 0]
     let direct_inner = PatternRecordingReader {
-        remaining: 100,
+        remaining: 80000,
         max_chunk: 0,
         offset: 0,
         stats: direct_stats,
     }
     let mut direct_reader = BufReader[PatternRecordingReader].new(direct_inner, 65536)
 
-    let mut dst_buf = Bytes.with_capacity(17)
-    defer dst_buf.drop()
-    dst_buf.set_len(17)
-    let n = direct_reader.read(dst_buf.as_mut_slice()) catch {
+    let mut large_dst = Bytes.with_capacity(70000)
+    defer large_dst.drop()
+    large_dst.set_len(70000)
+    let n_large = direct_reader.read(large_dst.as_mut_slice()) catch {
         direct_reader.drop()
         assert_msg(false, "direct forward read failed")
         return
     }
-    assert_eq(builtin.lossy_to[i64](n), 17)
+    assert_eq(builtin.lossy_to[i64](n_large), 70000)
     direct_reader.drop()
     assert_eq(direct_stats[0], 1)
-    assert_eq(direct_stats[3], 17)
+    assert_eq(direct_stats[3], 70000)
+
+    // Small read (2 < 8192) via suspending reader must compile cleanly (no E0912)
+    // and refill the internal buffer before copying into caller dst.
+    let mut susp_reader = BufReader[SuspendingRefillReader].new(SuspendingRefillReader { done: false }, 8192)
+    defer susp_reader.drop()
+    let tiny: []mut u8 = [0, 0]
+    let n_tiny = susp_reader.read(tiny) catch {
+        assert_msg(false, "suspending small read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](n_tiny), 2)
+    assert(tiny[0] == 104 && tiny[1] == 105) // "hi"
+    let rem_tiny: []mut u8 = [0, 0]
+    let n_rem = susp_reader.read(rem_tiny) catch {
+        assert_msg(false, "suspending buffered read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](n_rem), 2)
+    assert(rem_tiny[0] == 33 && rem_tiny[1] == 10) // "!\n"
 }
 
 fn assert_read_all_ok(move res: Result[Bytes, IoErr], expected: String) -> void {
@@ -798,17 +893,8 @@ fn test_read_all_overflow_preserves_first_unconsumed_byte() -> void {
     read_byte_eof(mut r4)
 }
 
-@test("BufReader read_all handles multi-chunk exact fit and overflow above 4096")
-fn test_read_all_multi_chunk_exact_and_overflow() -> void {
-    let mut exact_payload = Bytes.with_capacity(5000)
-    defer exact_payload.drop()
-    let mut i = 0
-    while i < 5000 {
-        exact_payload.push_byte(97) catch { assert_msg(false, "push failed") }
-        i += 1
-    }
-
-    let mut r_exact = BufReader[MemoryReader].new(MemoryReader.new(exact_payload.as_slice()), 1024)
+fn check_exact_payload(payload: []u8) -> void {
+    let mut r_exact = BufReader[MemoryReader].new(MemoryReader.new(payload), 1024)
     defer r_exact.drop()
     let out = r_exact.read_all(ByteSize.b(5000)) catch {
         assert_msg(false, "expected multi-chunk exact read_all to succeed")
@@ -819,6 +905,19 @@ fn test_read_all_multi_chunk_exact_and_overflow() -> void {
     assert_eq(out.at(0) ?? 0, 97)
     assert_eq(out.at(4999) ?? 0, 97)
     read_byte_eof(mut r_exact)
+}
+
+@test("BufReader read_all handles multi-chunk exact fit and overflow above 4096")
+fn test_read_all_multi_chunk_exact_and_overflow() -> void {
+    let mut exact_payload = Bytes.with_capacity(5000)
+    defer exact_payload.drop()
+    let mut i = 0
+    while i < 5000 {
+        exact_payload.push_byte(97) catch { assert_msg(false, "push failed") }
+        i += 1
+    }
+
+    check_exact_payload(exact_payload.as_slice())
 
     // Add 1 extra sentinel byte ('Z' = 90) so length is max + 1.
     exact_payload.push_byte(90) catch { assert_msg(false, "push sentinel failed") }

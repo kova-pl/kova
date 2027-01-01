@@ -1,0 +1,74 @@
+package tests.conformance
+
+import std.obs.progress.{ProgressProvider as ObservationSource}
+import std.bytes.bytesize.{ByteSize}
+import std.ffi.{out_i64}
+import std.mem.epoch_domain.{EpochDomain}
+import std.task.{AdmissionMgr, AdmissionMode, AdmissionPolicy, AdmissionSample, AdaptiveConfig}
+
+@unique
+struct Payload {
+    value: i64,
+    drops: *mut i64,
+}
+
+impl Drop for Payload {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn recover_with_progress(mut mgr: AdmissionMgr) {
+    let mut source = ObservationSource.new(2)
+    for n in 1..4 {
+        let tick = builtin.lossy_to[u64](n)
+        let key = mgr.authority()
+        let observation = source.observe_v1(key.generation, tick, tick, tick, 1, 1)
+        assert(mgr.apply_progress_snapshot(key.generation, key.revision, observation, tick, 10))
+    }
+}
+
+fn adaptive_config() -> AdaptiveConfig {
+    return AdaptiveConfig {
+        mode: AdmissionMode.Adaptive,
+        min_limit: 1,
+        max_limit: 8,
+        initial_limit: 4,
+        target_rtt_us: 1000,
+        backoff_num: 1,
+        backoff_den: 2,
+        sample_window: 2,
+    }
+}
+
+@test("KOV-2158 stackless pressure and epoch budget signoff")
+fn kov2158_pressure_and_budget() {
+    let mut drops = out_i64()
+    let drops_ptr = drops.as_mut_ptr()
+    let mut domain = EpochDomain[Payload].with_budget(
+        "reclaim", ByteSize.b(512), Payload { value: 0, drops: drops_ptr }
+    ) catch { assert(false); return }
+    let pinned = domain.read()
+    let _ = domain.publish(Payload { value: 1, drops: drops_ptr }) catch { assert(false); return }
+    let pressure = domain.pressure_snapshot()
+    assert(pressure.hard_limit > pressure.soft_limit)
+    assert_eq(pressure.pending_reclaim, 1)
+    drop(move pinned)
+    assert_eq(domain.try_reclaim_bounded(2).reclaimed, 1)
+    assert_eq(domain.pending_reclaim(), 0)
+}
+
+@test("KOV-2161 adaptive admission fallback and restore")
+fn kov2161_adaptive_sample_fallback_restore() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config())
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 100000, dropped: true, queue_depth: 0 }), 2)
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 2)
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 2)
+    recover_with_progress(mut mgr)
+    assert_eq(mgr.adaptive_state().current_limit, 3)
+    mgr.fallback_to_fixed()
+    assert(mgr.adaptive_state().in_fallback)
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 4)
+    mgr.restore_adaptive()
+    assert(!mgr.adaptive_state().in_fallback)
+}

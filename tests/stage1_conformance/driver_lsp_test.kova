@@ -1,5 +1,7 @@
 package driver_lsp_tests
 
+import std.internal.rt.{byte_slice_raw}
+
 import stage1.driver_lsp.{
     LSP_MAX_HEADER, LSP_PROTOCOL_ARENA_ROTATE_BYTES, LSP_QUERY_ARENA_ROTATE_BYTES,
     LspFrame, LspPosition, LspDocument, LspServer,
@@ -7,15 +9,17 @@ import stage1.driver_lsp.{
     LspLineIndex, lsp_line_index_build, lsp_line_index_destroy,
     lsp_line_index_position, lsp_line_index_range_json,
     lsp_path_for, lsp_server_new, lsp_server_destroy, lsp_server_ensure_engine,
-    lsp_exited, lsp_exit_status, lsp_dispatch, lsp_dispatch_default,
-    lsp_dispatch_messages_default, lsp_run, lsp_rotate_protocol_arena,
+    lsp_exited, lsp_exit_status, lsp_server_workspace, lsp_dispatch, lsp_dispatch_default,
+    lsp_dispatch_messages_default, lsp_run, lsp_rotate_protocol_arena, lsp_protocol_rotate_threshold,
+    lsp_decode_frame_bytes, lsp_consume_frame_bytes,
 }
 import stage1.driver_lsp_query.{LspQueryEngine}
 import stage1.driver_lsp_semantic.{lsp_semantic_query}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.mem.{ByteSize, ArenaMgr}
 import std.json.{JsonBuilder, json_get_raw, json_get_i64, json_get_string}
-import std.text.{byte_len, byte_slice, contains, copy_string, find_byte_offset}
+import std.text.{byte_at, byte_len, byte_slice, contains, copy_string, find_byte_offset}
 import std.testing.{TestDomain}
 
 fn test_raw(json: String, path: String) -> String {
@@ -162,7 +166,7 @@ fn test_transport() {
         let replies = DomainVec[String].new(); defer replies.drop()
         // Include every header/body split and multiple frames in the same read.
         for split in 1..byte_len(stream) {
-            chunks.push(byte_slice(stream, 0, split)); chunks.push(byte_slice(stream, split, byte_len(stream)))
+            chunks.push(byte_slice_raw(stream, 0, split)); chunks.push(byte_slice_raw(stream, split, byte_len(stream)))
             let status = lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
                 |wire: String| -> bool { replies.push(wire); return true }, test_query) catch error { assert_msg(false, error); return }
             assert_eq(status, 0); assert_eq(replies.len(), 2)
@@ -638,5 +642,105 @@ fn test_dispatch_messages_affected_paths_survive_query_arena_rotation() {
 
         let _shut = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")
         let _ex = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+    }
+}
+
+@test("10. Windows drive-root didOpen preserves trailing slash in server.workspace")
+fn test_windows_drive_root_workspace_fallback() {
+    let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
+    with (mem: arena) {
+        let mut s_drive = lsp_server_new(); defer lsp_server_destroy(s_drive)
+        let _i1 = lsp_dispatch_default(mut s_drive, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        let _o1 = lsp_dispatch_default(mut s_drive,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///C:/main.kova\",\"version\":1,\"languageId\":\"kova\",\"text\":\"package main\\npub fn main() -> i64 { return 0 }\\n\"}}}")
+        assert_eq(lsp_server_workspace(s_drive), "C:/")
+
+        let mut s_sub = lsp_server_new(); defer lsp_server_destroy(s_sub)
+        let _i2 = lsp_dispatch_default(mut s_sub, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        let _o2 = lsp_dispatch_default(mut s_sub,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///C:/sub/main.kova\",\"version\":1,\"languageId\":\"kova\",\"text\":\"package main\\npub fn main() -> i64 { return 0 }\\n\"}}}")
+        assert_eq(lsp_server_workspace(s_sub), "C:/sub")
+
+        let mut s_unix = lsp_server_new(); defer lsp_server_destroy(s_unix)
+        let _i3 = lsp_dispatch_default(mut s_unix, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        let _o3 = lsp_dispatch_default(mut s_unix,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///main.kova\",\"version\":1,\"languageId\":\"kova\",\"text\":\"package main\\npub fn main() -> i64 { return 0 }\\n\"}}}")
+        assert_eq(lsp_server_workspace(s_unix), "/")
+    }
+}
+
+@test("11. Protocol arena rotate threshold scales with live baseline and clamps below arena budget")
+fn test_protocol_rotate_threshold_adaptive() {
+    assert_eq(lsp_protocol_rotate_threshold(0), LSP_PROTOCOL_ARENA_ROTATE_BYTES)
+    assert_eq(lsp_protocol_rotate_threshold(1048576), LSP_PROTOCOL_ARENA_ROTATE_BYTES)
+    assert_eq(lsp_protocol_rotate_threshold(4194304), LSP_PROTOCOL_ARENA_ROTATE_BYTES)
+    assert_eq(lsp_protocol_rotate_threshold(10485760), 20971520)
+    // 600 MiB live baseline (< 1 GiB - 8 MiB) clamps to soft cap (1 GiB - 8 MiB = 1065353216)
+    assert_eq(lsp_protocol_rotate_threshold(629145600), 1065353216)
+    // Values >= soft cap clamp strictly below 1 GiB budget (1073741823)
+    assert_eq(lsp_protocol_rotate_threshold(1069547520), 1073741823)
+    assert_eq(lsp_protocol_rotate_threshold(9223372036854775807), 1073741823)
+}
+
+@test("12. Raw byte-buffered LSP framing handles split multi-byte UTF-8 and coalesced frames")
+fn test_raw_byte_lsp_framing_split_utf8_and_coalesced() {
+    let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
+    with (mem: arena) {
+        let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+        let pending = DomainBytes.owned_with_capacity(256) catch {
+            assert_msg(false, "alloc pending")
+            return
+        }
+        defer pending.drop()
+
+        // Frame 1 contains 3-byte UTF-8 character '中' (E4 B8 AD) split mid-codepoint.
+        let body1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"tag\":\"中\"}}"
+        let head1 = f"Content-Length: {byte_len(body1)}\r\n\r\n"
+        let split_at = (find_byte_offset(body1, "中", 0) ?? { 0 }) + 1 // right after 0xE4
+        pending.append_str(head1) catch { assert_msg(false, "append head1"); return }
+        for i in 0..split_at {
+            pending.push_byte(builtin.truncate[u8](byte_at(body1, i))) catch { assert_msg(false, "push partial"); return }
+        }
+        let partial = lsp_decode_frame_bytes(pending) catch {
+            assert_msg(false, "split UTF-8 must not error while incomplete")
+            return
+        }
+        assert_msg(partial.is_none(), "incomplete frame with split UTF-8 must return None")
+
+        for i in split_at..byte_len(body1) {
+            pending.push_byte(builtin.truncate[u8](byte_at(body1, i))) catch { assert_msg(false, "push rest"); return }
+        }
+        let decoded1_opt = lsp_decode_frame_bytes(pending) catch {
+            assert_msg(false, "reassembled UTF-8 frame must decode")
+            return
+        }
+        let Some(decoded1) = decoded1_opt else {
+            assert_msg(false, "expected complete frame 1")
+            return
+        }
+        assert_eq(decoded1.body, body1)
+        assert_eq(decoded1.consumed, byte_len(head1) + byte_len(body1))
+
+        let body2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}"
+        let frame2 = lsp_encode_frame(body2) catch { assert_msg(false, "encode frame2"); return }
+        let body3 = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}"
+        let frame3 = lsp_encode_frame(body3) catch { assert_msg(false, "encode frame3"); return }
+        pending.append_str(frame2) catch { assert_msg(false, "append frame2"); return }
+        pending.append_str(frame3) catch { assert_msg(false, "append frame3"); return }
+
+        let res = lsp_consume_frame_bytes(mut server, pending, |_s: String| {
+            return true
+        }, test_query)
+        assert_msg(res.is_ok(), "coalesced frames must decode cleanly")
+        assert_msg(lsp_exited(server), "coalesced shutdown+exit frames must exit server")
+        assert_eq(lsp_exit_status(server), 0)
+        assert_msg(pending.is_empty(), "pending buffer must be empty after consuming all frames")
+
+        // Invalid UTF-8 in a complete frame body must return Err without blocking.
+        pending.append_str("Content-Length: 2\r\n\r\n") catch { assert_msg(false, "append bad hdr"); return }
+        pending.push_byte(255) catch { assert_msg(false, "push 0xFF"); return }
+        pending.push_byte(254) catch { assert_msg(false, "push 0xFE"); return }
+        let bad = lsp_decode_frame_bytes(pending)
+        assert_msg(bad.is_err(), "invalid UTF-8 body must return Err")
     }
 }

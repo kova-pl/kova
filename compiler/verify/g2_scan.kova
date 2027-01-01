@@ -1,0 +1,192 @@
+//! Bounded-memory G2 source scan for verify. Keep the raw-source matching
+//! and ordering of kova_g2_obligations.g2_scan_source, including comments.
+//! byte_slice allocates, so never slice the remaining input at each byte.
+package stage1.verify.g2_scan
+
+import stage1.kova_g2_obligations.{G2Obligation}
+import stage1.storage.map.{DomainSet}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, copy_string, find_byte_offset, parse_i64, trim}
+
+fn is_ws(ch: i64) -> bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+fn is_ident(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+        (ch >= 48 && ch <= 57) || ch == 95 || ch == 46 || ch == 58
+}
+
+fn skip_ws(source: String, mut pos: i64) -> i64 {
+    while pos < byte_len(source) && is_ws(byte_at(source, pos)) {
+        pos += 1
+    }
+    return pos
+}
+
+fn read_subject(source: String, pos: i64) -> String {
+    let mut start = skip_ws(source, pos)
+    if start < byte_len(source) && byte_at(source, start) == 34 {
+        start += 1
+        let mut end = start
+        while end < byte_len(source) && byte_at(source, end) != 34 &&
+              byte_at(source, end) != 10 { end += 1 }
+        return copy_string(trim(byte_slice(source, start, end)))
+    }
+    let mut end = start
+    while end < byte_len(source) {
+        let ch = byte_at(source, end)
+        if !is_ident(ch) { break }
+        end += 1
+    }
+    if end <= start { return "<unknown>" }
+    return copy_string(trim(byte_slice(source, start, end)))
+}
+
+fn matches_at(source: String, pos: i64, name: String) -> bool {
+    if pos + byte_len(name) > byte_len(source) { return false }
+    for i in 0..byte_len(name) {
+        if byte_at(source, pos + i) != byte_at(name, i) { return false }
+    }
+    return true
+}
+
+fn lease_op(source: String, pos: i64) -> String {
+    let ch = byte_at(source, pos)
+    if ch == 64 && matches_at(source, pos, "@lease") { return "@lease" }
+    if ch != 108 { return "" }
+    if matches_at(source, pos, "lease_acquire") { return "lease_acquire" }
+    if matches_at(source, pos, "lease_release") { return "lease_release" }
+    if matches_at(source, pos, "lease_write") { return "lease_write" }
+    if matches_at(source, pos, "lease_read") { return "lease_read" }
+    return ""
+}
+
+fn scan_leases(source: String, dst: DomainVec[G2Obligation]) {
+    let released = DomainSet[String].create()
+    let writers = DomainSet[String].create()
+    let mut line: i64 = 1
+    let mut pos: i64 = 0
+    while pos < byte_len(source) {
+        let op = lease_op(source, pos)
+        if op == "" || (pos > 0 && is_ident(byte_at(source, pos - 1))) {
+            if byte_at(source, pos) == 10 { line += 1 }
+            pos += 1
+            continue
+        }
+        pos += byte_len(op)
+        let subject = read_subject(source, pos)
+        if op == "lease_acquire" {
+            dst.push(G2Obligation.new(op, subject, line, "proven", "lease acquired"))
+        } else if op == "lease_release" {
+            let _ = released.insert(subject)
+            dst.push(G2Obligation.new(op, subject, line, "proven", "lease released"))
+        } else if op == "@lease" {
+            dst.push(G2Obligation.new("lease_decl", subject, line, "unproven", "annotation-only lease declaration"))
+        } else if released.contains(subject) {
+            dst.push(G2Obligation.new(op, subject, line, "violated", "use after lease_release"))
+        } else if op == "lease_write" {
+            if writers.insert(subject) {
+                dst.push(G2Obligation.new(op, subject, line, "proven", "exclusive mutable lease"))
+            } else {
+                dst.push(G2Obligation.new(op, subject, line, "violated", "overlapping mutable leases"))
+            }
+        } else {
+            dst.push(G2Obligation.new(op, subject, line, "proven", "lease is live"))
+        }
+    }
+}
+
+fn digits_before(source: String, pos: i64) -> Option[i64] {
+    let mut end = pos
+    while end > 0 && is_ws(byte_at(source, end - 1)) { end -= 1 }
+    let mut start = end
+    while start > 0 {
+        let ch = byte_at(source, start - 1)
+        if ch < 48 || ch > 57 { break }
+        start -= 1
+    }
+    if start == end { return None }
+    return parse_i64(byte_slice(source, start, end))
+}
+
+fn digits_after(source: String, pos: i64) -> Option[i64] {
+    let start = skip_ws(source, pos)
+    let mut end = start
+    while end < byte_len(source) {
+        let ch = byte_at(source, end)
+        if ch < 48 || ch > 57 { break }
+        end += 1
+    }
+    if start == end { return None }
+    return parse_i64(byte_slice(source, start, end))
+}
+
+// Each marker pass advances its own line cursor, including across newlines
+// inside multiline expressions. Pass order is part of the receipt digest.
+pub fn verify_scan_g2(source: String, dst: DomainVec[G2Obligation]) {
+    scan_leases(source, dst)
+    scan_markers(source, "..", dst)
+    scan_markers(source, "range", dst)
+    scan_markers(source, "@range_bound", dst)
+}
+
+fn scan_markers(source: String, marker: String, dst: DomainVec[G2Obligation]) {
+    let mut from: i64 = 0
+    let mut line: i64 = 1
+    let mut cursor: i64 = 0
+    while from < byte_len(source) {
+        let Some(pos) = find_byte_offset(source, marker, from) else { break }
+        while cursor < pos {
+            if byte_at(source, cursor) == 10 { line += 1 }
+            cursor += 1
+        }
+        from = pos + byte_len(marker)
+        if marker == "@range_bound" {
+            dst.push(G2Obligation.new("range_bound", read_subject(source, from), line,
+                "unproven", "annotation-only range bound"))
+            continue
+        }
+        if marker == ".." {
+            if from < byte_len(source) && byte_at(source, from) == 46 { from += 1 }
+            if let Some(low) = digits_before(source, pos) {
+                if let Some(high) = digits_after(source, from) {
+                    let status = if low > high { "violated" } else { "proven" }
+                    let detail = if low > high { "range inversion: lo > hi" } else { "literal range bounds are ordered" }
+                    dst.push(G2Obligation.new("range", fmt_i64(low) + ".." + fmt_i64(high), line, status, detail))
+                    continue
+                }
+            }
+            dst.push(G2Obligation.new("range", "<dynamic>", line, "unproven", "dynamic range bounds"))
+            continue
+        }
+        let open = skip_ws(source, from)
+        if open >= byte_len(source) || byte_at(source, open) != 40 { continue }
+        let first = skip_ws(source, open + 1)
+        let mut comma = first
+        while comma < byte_len(source) && byte_at(source, comma) != 44 &&
+              byte_at(source, comma) != 41 { comma += 1 }
+        if comma >= byte_len(source) || byte_at(source, comma) != 44 { continue }
+        let second = skip_ws(source, comma + 1)
+        let mut close = second
+        while close < byte_len(source) && byte_at(source, close) != 41 { close += 1 }
+        if close >= byte_len(source) { continue }
+        let lo_text = trim(byte_slice(source, first, comma))
+        let hi_text = trim(byte_slice(source, second, close))
+        let lo = parse_i64(lo_text)
+        let hi = parse_i64(hi_text)
+        if let Some(low) = lo {
+            if let Some(high) = hi {
+                let status = if low > high { "violated" } else { "proven" }
+                let detail = if low > high { "range(lo, hi) inversion" } else { "range(lo, hi) is ordered" }
+                dst.push(G2Obligation.new("range_call",
+                    fmt_i64(low) + "," + fmt_i64(high), line, status, detail))
+                continue
+            }
+        }
+        dst.push(G2Obligation.new("range_call",
+            copy_string(lo_text) + "," + copy_string(hi_text), line,
+            "unproven", "dynamic range(lo, hi) bounds"))
+    }
+}

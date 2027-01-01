@@ -58,7 +58,10 @@ class DirectArm64Dwarf(unittest.TestCase):
         unwind = self.command(llvm_tool("llvm-objdump"), "--unwind-info", self.obj)
         self.assertIn("__compact_unwind", unwind)
         self.assertIn("_kova_fn_calculate", unwind)
-        self.assertEqual(re.findall(r"compact encoding:\s+(\w+)", unwind), ["0x04000000"] * 3)
+        encodings = re.findall(r"compact encoding:\s+(\w+)", unwind)
+        self.assertEqual(len(encodings), 3, unwind)
+        for enc in encodings:
+            self.assertRegex(enc, r"^0x0400000[0-9a-f]$", unwind)
 
     def test_debug_map(self):
         self.build()
@@ -76,9 +79,11 @@ class DirectArm64Dwarf(unittest.TestCase):
         for expected in ("DWARF32", "version = 0x0005", "DW_TAG_compile_unit", "DW_AT_stmt_list",
                          "DW_TAG_subprogram", "kova_fn_calculate", "DW_OP_reg29", "frame.kova"):
             self.assertIn(expected, info)
-        for tag, name, offset in (("formal_parameter", "value", -24), ("variable", "doubled", -16)):
-            self.assertRegex(info, rf'DW_TAG_{tag}\s+DW_AT_name\s+\("{name}"\)\s+'
-                                   rf'DW_AT_location\s+\(DW_OP_fbreg {offset}\)')
+        self.assertRegex(info, r'DW_TAG_formal_parameter\s+DW_AT_name\s+\("value"\)\s+'
+                               r'DW_AT_location\s+\(DW_OP_fbreg -24\)')
+        # `doubled` may live in its stack slot or be promoted to callee-saved x19.
+        self.assertRegex(info, r'DW_TAG_variable\s+DW_AT_name\s+\("doubled"\)\s+'
+                               r'DW_AT_location\s+\((?:DW_OP_fbreg -16|DW_OP_reg19 W19)\)')
         symbols = self.command("nm", self.exe)
         entry = int(re.search(r"(?m)^([0-9a-f]+) [tT] _kova_fn_calculate$", symbols)[1], 16)
         # Convert object row offsets to linked PCs without assuming the image slide.

@@ -32,13 +32,13 @@ class ClosureAuthorization(unittest.TestCase):
             root = Path(directory)
             if module:
                 (root / "snapshot").mkdir()
-                (root / "snapshot/snapshot.kova").write_text(module, encoding="utf8")
+                (root / "snapshot/snapshot.kova").write_text(module, encoding="utf-8")
             src = root / "main.kova"
-            src.write_text(source, encoding="utf8")
+            src.write_text(source, encoding="utf-8")
             return subprocess.run(
                 [COMPILER, *args, src], cwd=root, text=True, capture_output=True,
                 timeout=240, env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
-                                      KOVA_STD_DIR=str(ROOT / "std")))
+                                      KOVA_STD_DIR=str(ROOT / "std")), encoding="utf-8")
 
     def check(self, source, *flags):
         result = self.invoke(source, "check", "--format=json", *flags)
@@ -228,7 +228,7 @@ assert_eq(bump(), 2)
 assert_eq(bump(), 3)
 let last = Ticket {{ id: 9 }}
 let once = move mut || {{ last.id += 1; last.drop() }}
-once()""", TICKET), ["drop 10"])
+once()""", TICKET), ["drop 10", "drop 3", "drop 71"])
 
     def test_nested_permissions_and_storage(self):
         self.assert_reject(program(f"""{X}
@@ -393,7 +393,7 @@ replace()""", TICKET + """
 fn next_ticket(n: i64) -> Ticket {
     println(f"next {n}")
     return Ticket { id: n + 1 }
-}"""), ["next 71", "drop 71", "next 72", "drop 72"])
+}"""), ["next 71", "drop 71", "next 72", "drop 72", "drop 73"])
 
     def test_return_reaching_callback_definitions(self):
         def make(update):

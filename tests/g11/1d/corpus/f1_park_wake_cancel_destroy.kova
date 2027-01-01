@@ -1,0 +1,70 @@
+package main
+import std.fmt.{fmt_i64}
+import std.task.{TaskMgr, TaskScope, LimitMgr}
+import std.sync.{Channel}
+import std.time.{Deadline}
+import std.bytes.bytesize.{ByteSize}
+import std.sync.byte_channel.{ByteBoundedChannel}
+
+extern "C" fn keel_vthread_pressure_snapshot(manager: i64, out: usize)
+
+// TaskMgr is one manager word on this ABI. Snapshot word 3 is parked_depth.
+fn parked(mgr: TaskMgr) -> i64 {
+    let mut owner = mgr
+    let mut raw: [7]i64 = [0; 7]
+    unsafe {
+        let word = *ptr.from_addr[*const i64](builtin.addr(builtin.stack_addr(owner)))
+        keel_vthread_pressure_snapshot(word, builtin.addr(builtin.stack_addr(raw)))
+    }
+    return raw[3]
+}
+
+@unique
+struct Probe { events: ByteBoundedChannel[i64] }
+
+impl Drop for Probe {
+    fn drop(move self) {
+        assert(self.events.try_send(ByteSize.b(1), 1).is_ok())
+    }
+}
+
+fn replay(wake_first: bool) {
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let events = ByteBoundedChannel[i64].create(2)
+    defer events.destroy()
+    let probe = Probe { events: events }
+    let children = TaskScope.new(mgr, Deadline.none())
+    let stop = children.handle()
+    let owner = LimitMgr.from_scope(move children, 1)
+    assert_eq(parked(mgr), 0)
+    assert(owner.spawn(move || {
+        defer probe.drop()
+        let _ = gate.recv()
+    }).is_ok())
+    let _ = mgr.pump(1)
+    for i in 0..1000000 { if parked(mgr) != 0 { break } }
+    let linked = parked(mgr)
+    assert_eq(linked, 1)
+    if !wake_first { stop.cancel() }
+    assert(gate.send(1).is_ok())
+    stop.cancel()
+    // Destruction drives local cancellation while the frame is still live.
+    owner.destroy()
+    assert(mgr.join(Deadline.none()))
+    assert_eq(parked(mgr), 0)
+    assert_eq(mgr.active(), 0)
+    let dropped = events.try_recv() catch { -1 }
+    assert_eq(dropped, 1)
+    let order = if wake_first { "wake" } else { "cancel" }
+    println(order + " parked=" + fmt_i64(linked) + "," + fmt_i64(parked(mgr))
+        + " drops=" + fmt_i64(dropped) + " active=" + fmt_i64(mgr.active()))
+    assert(events.try_recv().is_err())
+}
+
+fn main() {
+    replay(true)
+    replay(false)
+}

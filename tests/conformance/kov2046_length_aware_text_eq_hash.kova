@@ -113,19 +113,21 @@ fn assert_btreemap_value(map: BTreeMap[String, i64], key: String, expected: i64)
     assert_eq(vals[0], expected)
 }
 
+// Snapshot the immutable descriptor without changing the representation under test.
+fn key_snapshot(key: String) -> String { return key }
+
 fn verify_cross_rep_equivalence(reps: []String, expected_len: i64) {
     let n = reps.len()
     assert(n >= 4)
     let seed1: u64 = 0x123456789abcdef0
     let seed2: u64 = 0xfedcba9876543210
 
-    let ref_s = reps[0]
-    let ref_hash_key = no_alloc_as_bytes_and_hash(ref_s)
-    let ref_fnv = fnv1a_64(ref_s.as_bytes())
-    let ref_xxh0 = xxh3_digest(ref_s, 0)
-    let ref_xxh1 = xxh3_digest(ref_s, seed1)
-    let ref_xxh2 = xxh3_digest(ref_s, seed2)
-    let ref_g = string_to_german(ref_s)
+    let ref_hash_key = no_alloc_as_bytes_and_hash(reps[0])
+    let ref_fnv = fnv1a_64(reps[0].as_bytes())
+    let ref_xxh0 = xxh3_digest(reps[0], 0)
+    let ref_xxh1 = xxh3_digest(reps[0], seed1)
+    let ref_xxh2 = xxh3_digest(reps[0], seed2)
+    let ref_g = string_to_german(reps[0])
     let ref_rt0 = unsafe { keel_str_hash(ref_g, 0) }
     let ref_rt1 = unsafe { keel_str_hash(ref_g, seed1) }
     let ref_rt2 = unsafe { keel_str_hash(ref_g, seed2) }
@@ -136,20 +138,19 @@ fn verify_cross_rep_equivalence(reps: []String, expected_len: i64) {
     // Pairwise equality, ordering, hash, and zero-alloc verification across all representations.
     let mut i: i64 = 0
     while i < n {
-        let a = reps[i]
-        let ga = string_to_german(a)
-        assert_eq(a.len(), expected_len)
-        assert_eq(byte_len(a), expected_len)
+        let ga = string_to_german(reps[i])
+        assert_eq(reps[i].len(), expected_len)
+        assert_eq(byte_len(reps[i]), expected_len)
         assert_eq(unsafe { keel_str_len(ga) }, builtin.lossy_to[usize](expected_len))
 
         // Arm OOM fault injector to prove as_bytes/hash/eq/len do NOT allocate.
         unsafe { keel_rt_audit_oom_arm(0) }
-        let hk = no_alloc_as_bytes_and_hash(a)
-        let fnv = fnv1a_64(a.as_bytes())
+        let hk = no_alloc_as_bytes_and_hash(reps[i])
+        let fnv = fnv1a_64(reps[i].as_bytes())
         let rt0 = unsafe { keel_str_value_hash(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(ga))), 0) }
         let rt1 = unsafe { keel_str_value_hash(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(ga))), seed1) }
         let rt2 = unsafe { keel_str_value_hash(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(ga))), seed2) }
-        let eq_ref = a == ref_s
+        let eq_ref = reps[i] == reps[0]
         unsafe { keel_rt_audit_oom_disarm() }
 
         assert(eq_ref)
@@ -158,16 +159,15 @@ fn verify_cross_rep_equivalence(reps: []String, expected_len: i64) {
         assert_eq(rt0, ref_rt0)
         assert_eq(rt1, ref_rt1)
         assert_eq(rt2, ref_rt2)
-        assert_eq(xxh3_digest(a, 0), ref_xxh0)
-        assert_eq(xxh3_digest(a, seed1), ref_xxh1)
-        assert_eq(xxh3_digest(a, seed2), ref_xxh2)
+        assert_eq(xxh3_digest(reps[i], 0), ref_xxh0)
+        assert_eq(xxh3_digest(reps[i], seed1), ref_xxh1)
+        assert_eq(xxh3_digest(reps[i], seed2), ref_xxh2)
 
         let mut j: i64 = 0
         while j < n {
-            let b = reps[j]
-            let gb = string_to_german(b)
-            assert(a == b)
-            assert(!(a != b))
+            let gb = string_to_german(reps[j])
+            assert(reps[i] == reps[j])
+            assert(!(reps[i] != reps[j]))
             assert(unsafe { keel_str_eq(ga, gb) })
             assert(unsafe {
                 keel_str_value_eq(
@@ -182,7 +182,7 @@ fn verify_cross_rep_equivalence(reps: []String, expected_len: i64) {
                     ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(gb))),
                 )
             }, 0)
-            assert(a.cmp(b) == Ordering.Equal)
+            assert(reps[i].cmp(reps[j]) == Ordering.Equal)
             j += 1
         }
         i += 1
@@ -195,32 +195,31 @@ fn verify_cross_rep_equivalence(reps: []String, expected_len: i64) {
     let mut bmap = BTreeMap[String, i64].new()
     defer bmap.drop()
 
-    let _ = hmap.insert(reps[0], 100)
-    let _ = smap.insert(reps[0], 200)
-    let _ = bmap.insert(reps[0], 300)
+    let _ = hmap.insert(key_snapshot(reps[0]), 100)
+    let _ = smap.insert(key_snapshot(reps[0]), 200)
+    let _ = bmap.insert(key_snapshot(reps[0]), 300)
 
     i = 0
     while i < n {
-        let rep = reps[i]
-        assert(hmap.contains(rep))
-        assert_hashmap_value(hmap, rep, 100 + i)
-        let prev_h = hmap.insert(rep, 100 + i + 1)
+        assert(hmap.contains(reps[i]))
+        assert_hashmap_value(hmap, reps[i], 100 + i)
+        let prev_h = hmap.insert(key_snapshot(reps[i]), 100 + i + 1)
         assert(prev_h == Some(100 + i))
         assert_eq(hmap.len(), 1)
 
-        assert(smap.contains(rep))
-        assert_custom_map_value(smap, rep, 200 + i)
-        let prev_s = smap.insert(rep, 200 + i + 1)
+        assert(smap.contains(reps[i]))
+        assert_custom_map_value(smap, reps[i], 200 + i)
+        let prev_s = smap.insert(key_snapshot(reps[i]), 200 + i + 1)
         assert(prev_s == Some(200 + i))
         assert_eq(smap.len(), 1)
 
-        assert(bmap.contains(rep))
-        assert_btreemap_value(bmap, rep, 300 + i)
-        let prev_b = bmap.insert(rep, 300 + i + 1)
+        assert(bmap.contains(reps[i]))
+        assert_btreemap_value(bmap, reps[i], 300 + i)
+        let prev_b = bmap.insert(key_snapshot(reps[i]), 300 + i + 1)
         assert(prev_b == Some(300 + i))
         assert_eq(bmap.len(), 1)
 
-        let by_bytes = hash_get_bytes(mut hmap, rep.as_bytes())
+        let by_bytes = hash_get_bytes(mut hmap, reps[i].as_bytes())
         assert(by_bytes == Some(100 + i + 1))
         i += 1
     }
@@ -291,11 +290,11 @@ fn test_embedded_nul_keys_and_collections() {
     let mut i: i64 = 0
     while i < 11 {
         let val = (i + 1) * 10
-        assert(hmap.insert(keys[i], val) == None)
-        assert(map1.insert(keys[i], val) == None)
-        assert(map2.insert(keys[i], val) == None)
-        assert(bmap.insert(keys[i], val) == None)
-        assert(hset.insert(keys[i]))
+        assert(hmap.insert(key_snapshot(keys[i]), val) == None)
+        assert(map1.insert(key_snapshot(keys[i]), val) == None)
+        assert(map2.insert(key_snapshot(keys[i]), val) == None)
+        assert(bmap.insert(key_snapshot(keys[i]), val) == None)
+        assert(hset.insert(key_snapshot(keys[i])))
         i += 1
     }
 
@@ -606,7 +605,7 @@ fn test_o1_non_scanning_len_zero_byte_reads() {
             0x1000 as u64,
             0 as u64,
             (1000000000 as u64) | (builtin.to[u64](STR_TAG_STATIC) << 56),
-        ],
+        ]
     }
     let crafted_ptr = unsafe { ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(crafted))) }
     assert_eq(unsafe { keel_str_len(crafted) }, 1000000000)
@@ -729,9 +728,8 @@ fn test_scoped_arena_slice_and_buf_roundtrip() {
         let arena = ArenaMgr.create(ByteSize.b(65536))
         defer arena.destroy()
         with (mem: arena) {
-            let body = cases[c]
-            let size = body.len()
-            let sku = byte_slice(body, 20, size - 24)
+            let size = cases[c].len()
+            let sku = byte_slice(cases[c], 20, size - 24)
             assert_eq(sku.len(), expected_skus[c].len())
             assert_eq(sku, expected_skus[c])
             let formatted = unsafe {

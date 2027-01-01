@@ -1,3 +1,4 @@
+// verify_cmd: bash tests/verify/perf2_std_hotpaths/verify.sh
 //! Streaming JSON cursor, typed reads, and legacy scalar parsers.
 
 package std.json
@@ -921,6 +922,29 @@ impl JsonCursor {
         if end < 0 { return Err(json_cursor_error(end)) }
         self.did_read(end)
         return Ok(void)
+    }
+
+    /// Consume one value and retain its parsed tree for repeated lookups.
+    /// The enclosing stream remains positioned just after this value.
+    @no_suspend
+    pub fn read_document(self) -> Result[JsonDocument, JsonDecodeErr] {
+        let start = self.value_start()?
+        let source = self.state[0].source
+        let root = json_read_data(source, start, [], self.state[0].depth) catch error {
+            if error.reason == "maximum nesting depth exceeded" { return Err(JsonDecodeErr.MaxDepthExceeded) }
+            return Err(json_decode_from_path(error))
+        }
+        // Unlike a parent container, the stream has no separator check after this read.
+        if !json_value_delimiter(self.state[0].input.byte(root.span.end)) {
+            if root.kind == JsonKind.Integer || root.kind == JsonKind.Number {
+                return Err(JsonDecodeErr.InvalidNumber)
+            }
+            if root.kind == JsonKind.Bool || root.kind == JsonKind.Null {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+        }
+        self.did_read(root.span.end)
+        return Ok(JsonDocument { source: source, root: root })
     }
 
     // Return the exact JSON text of one value. The cursor advances past it.

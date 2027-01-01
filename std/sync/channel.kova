@@ -4,10 +4,25 @@
 
 package std.sync
 
+import rt.atomic.{atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64, atomic_fetch_sub_u64,
+                  atomic_fetch_or_u64, atomic_cmpxchg_u64_raw}
 import std.internal.opaque.{OpaqueHandle}
+import std.internal.rt.{keel_monotonic_now_ns, keel_task_ambient_cancel}
 import std.internal.sync.{keel_sync_import_handle, share_for_task}
+import std.internal.task.{deadline_ns as task_deadline_ns}
 import std.mem.{__alloc_state, __free_state}
 import std.time.{Deadline}
+
+@no_suspend
+@no_alloc
+extern "C" fn keel_completion_init(completion: i64) -> void
+@no_suspend
+extern "C" fn keel_completion_signal(completion: i64) -> void
+extern "C" fn keel_completion_wait(completion: i64, cancel: *mut void, deadline_ns: i64) -> i32
+@no_suspend
+extern "C" fn keel_cancel_is_canceled(cancel: *mut void) -> bool
+@no_suspend
+extern "C" fn keel_task_is_canceled() -> bool
 
 extern "C" fn keel_vthread_chan_close(channel: i64) -> void
 extern "C" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) -> i64
@@ -283,97 +298,344 @@ impl[T] Drop for SendPermit[T] {
     }
 }
 
-// A one-slot channel that admits exactly one successful send. The gate also
-// protects teardown, so a sender never publishes into a channel that a
-// receiver has already closed or destroyed.
-pub struct Oneshot[T] {
-    gate: CoMutex,
-    state: LockSlot[i64],
-    channel: Channel[T],
+// Dedicated single-result atomic cell for Oneshot[T], OneshotSender[T], and
+// OneshotReceiver[T]. Avoids CoMutex, LockSlot, and MPMC ring allocations.
+//
+// Layout (single allocation, naturally >= 8-byte aligned):
+//   offset 0:  state: u64 (atomic)
+//                bits 0..2: phase (EMPTY/WRITING/VALUE/TAKEN/CLOSED)
+//                bit 3:     OS_RECEIVER_ABANDONED (independent sticky flag)
+//                bit 4:     OS_WAITER_ARMED (sticky flag set before parking)
+//   offset 8:  refs: u64 (atomic endpoint/handle reference count)
+//   offset 16: completion (32-byte keel_completion_t, initialized lazily once)
+//   offset 48: payload: T (aligned up for align_of[T]() > 8)
+const ONESHOT_REFS_OFFSET: i64 = 8
+const ONESHOT_COMP_OFFSET: i64 = 16
+const ONESHOT_HEADER_SIZE: i64 = 48
+
+const OS_PHASE_MASK: u64 = 7
+const OS_EMPTY: u64 = 0
+const OS_WRITING: u64 = 1
+const OS_VALUE: u64 = 2
+const OS_TAKEN: u64 = 3
+const OS_CLOSED: u64 = 4
+const OS_RECEIVER_ABANDONED: u64 = 8
+const OS_WAITER_ARMED: u64 = 16
+
+@no_suspend
+@no_alloc
+fn oneshot_payload_addr[T](base: i64) -> i64 {
+    let align = builtin.align_of[T]()
+    if align <= 8 {
+        return base + ONESHOT_HEADER_SIZE
+    }
+    return (base + ONESHOT_HEADER_SIZE + align - 1) & -align
 }
 
-const ONESHOT_SENT: i64 = 1
-const ONESHOT_CLOSED: i64 = 2
+@no_suspend
+fn oneshot_cell_new[T](initial_refs: u64) -> i64 {
+    let align = builtin.align_of[T]()
+    let pad = if align <= 8 { 0 } else { align }
+    let base = __alloc_state(ONESHOT_HEADER_SIZE + builtin.size_of[T]() + pad)
+    assert_msg(base != 0, "cannot allocate oneshot cell")
+    atomic_store_u64(builtin.lossy_to[usize](base), OS_EMPTY, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](base + ONESHOT_REFS_OFFSET), initial_refs, .Relaxed)
+    unsafe { keel_completion_init(base + ONESHOT_COMP_OFFSET) }
+    return base
+}
+
+@no_suspend
+fn oneshot_cell_release(base: i64) -> void {
+    let refs_addr = builtin.lossy_to[usize](base + ONESHOT_REFS_OFFSET)
+    if atomic_fetch_sub_u64(refs_addr, 1) == 1 {
+        __free_state(base)
+    }
+}
+
+// Match runtime/sync/waiters.kova interrupted_locked() precedence: check
+// explicit task/ambient cancellation (keel_task_is_canceled, NOT the
+// deadline-conflating keel_task_is_cancelled wrapper) before deadline expiry,
+// so expired unshielded ambient deadlines return SyncErr.Timeout rather than
+// SyncErr.Canceled. All checks respect cancel_shield and cleanup_depth.
+@no_suspend
+fn oneshot_check_interrupted() -> i64 {
+    if unsafe { keel_task_is_canceled() } {
+        return 2
+    }
+    let cancel = unsafe { keel_task_ambient_cancel() }
+    if unsafe { builtin.addr(cancel) } != 0 && unsafe { keel_cancel_is_canceled(cancel) } {
+        return 2
+    }
+    let deadline = task_deadline_ns()
+    if deadline > 0 && unsafe { keel_monotonic_now_ns() } >= deadline {
+        return 3
+    }
+    return 0
+}
+
+@no_suspend
+fn oneshot_cell_send[T](base: i64, move value: T) -> Result[void, SyncErr] {
+    let interrupted = oneshot_check_interrupted()
+    if interrupted != 0 {
+        drop(move value)
+        return Err(wait_error(interrupted))
+    }
+    let state_addr = builtin.lossy_to[usize](base)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(state_addr, .Acquire)
+    while true {
+        if (cur & OS_PHASE_MASK) != OS_EMPTY || (cur & OS_RECEIVER_ABANDONED) != 0 {
+            drop(move value)
+            return Err(SyncErr.Closed)
+        }
+        let next = (cur & ~OS_PHASE_MASK) | OS_WRITING
+        if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+            break
+        }
+        cur = observed
+    }
+    let payload = oneshot_payload_addr[T](base)
+    unsafe { ptr_store[T](payload, 0, move value) }
+    cur = atomic_load_u64(state_addr, .Relaxed)
+    while true {
+        if (cur & OS_RECEIVER_ABANDONED) != 0 {
+            let next = (cur & ~OS_PHASE_MASK) | OS_TAKEN
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                let unused = unsafe { ptr_load[T](payload, 0) }
+                drop(move unused)
+                if (cur & OS_WAITER_ARMED) != 0 {
+                    unsafe { keel_completion_signal(base + ONESHOT_COMP_OFFSET) }
+                }
+                return Err(SyncErr.Closed)
+            }
+            cur = observed
+        } else {
+            let next = (cur & ~OS_PHASE_MASK) | OS_VALUE
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                if (cur & OS_WAITER_ARMED) != 0 {
+                    unsafe { keel_completion_signal(base + ONESHOT_COMP_OFFSET) }
+                }
+                return Ok(void)
+            }
+            cur = observed
+        }
+    }
+    return Err(SyncErr.Closed)
+}
+
+@no_suspend
+fn oneshot_cell_try_take[T](base: i64) -> Option[T] {
+    let state_addr = builtin.lossy_to[usize](base)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(state_addr, .Acquire)
+    while (cur & OS_PHASE_MASK) == OS_VALUE {
+        let next = (cur & ~OS_PHASE_MASK) | OS_TAKEN
+        if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+            let value = unsafe { ptr_load[T](oneshot_payload_addr[T](base), 0) }
+            return Some(move value)
+        }
+        cur = observed
+    }
+    return None
+}
+
+fn oneshot_cell_recv[T](base: i64) -> Result[T, SyncErr] {
+    let state_addr = builtin.lossy_to[usize](base)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    while true {
+        let interrupted = oneshot_check_interrupted()
+        if interrupted != 0 {
+            return Err(wait_error(interrupted))
+        }
+        let mut cur = atomic_load_u64(state_addr, .Acquire)
+        let mut phase = cur & OS_PHASE_MASK
+        if phase == OS_VALUE {
+            let next = (cur & ~OS_PHASE_MASK) | OS_TAKEN
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                let value = unsafe { ptr_load[T](oneshot_payload_addr[T](base), 0) }
+                return Ok(move value)
+            }
+            continue
+        }
+        if phase == OS_TAKEN || phase == OS_CLOSED {
+            return Err(SyncErr.Closed)
+        }
+        if (cur & OS_WAITER_ARMED) == 0 {
+            cur = atomic_fetch_or_u64(state_addr, OS_WAITER_ARMED) | OS_WAITER_ARMED
+            phase = cur & OS_PHASE_MASK
+            if phase == OS_VALUE || phase == OS_TAKEN || phase == OS_CLOSED {
+                continue
+            }
+        }
+        let status = unsafe {
+            keel_completion_wait(base + ONESHOT_COMP_OFFSET, keel_task_ambient_cancel(), 0)
+        }
+        if status != 1 {
+            return Err(wait_error(builtin.to[i64](status)))
+        }
+    }
+    return Err(SyncErr.Closed)
+}
+
+@no_suspend
+fn oneshot_cell_close_sender(base: i64) -> void {
+    let state_addr = builtin.lossy_to[usize](base)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(state_addr, .Acquire)
+    while (cur & OS_PHASE_MASK) == OS_EMPTY {
+        let next = (cur & ~OS_PHASE_MASK) | OS_CLOSED
+        if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+            if (cur & OS_WAITER_ARMED) != 0 {
+                unsafe { keel_completion_signal(base + ONESHOT_COMP_OFFSET) }
+            }
+            return
+        }
+        cur = observed
+    }
+}
+
+@no_suspend
+fn oneshot_cell_abandon[T](base: i64) -> void {
+    let state_addr = builtin.lossy_to[usize](base)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_fetch_or_u64(state_addr, OS_RECEIVER_ABANDONED) | OS_RECEIVER_ABANDONED
+    while true {
+        let phase = cur & OS_PHASE_MASK
+        if phase == OS_EMPTY {
+            let next = (cur & ~OS_PHASE_MASK) | OS_CLOSED
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                if (cur & OS_WAITER_ARMED) != 0 {
+                    unsafe { keel_completion_signal(base + ONESHOT_COMP_OFFSET) }
+                }
+                return
+            }
+            cur = observed
+        } else if phase == OS_VALUE {
+            let next = (cur & ~OS_PHASE_MASK) | OS_TAKEN
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                let unused = unsafe { ptr_load[T](oneshot_payload_addr[T](base), 0) }
+                drop(move unused)
+                if (cur & OS_WAITER_ARMED) != 0 {
+                    unsafe { keel_completion_signal(base + ONESHOT_COMP_OFFSET) }
+                }
+                return
+            }
+            cur = observed
+        } else {
+            // OS_WRITING: sender will observe OS_RECEIVER_ABANDONED and drop the payload.
+            // OS_TAKEN / OS_CLOSED: already terminal.
+            return
+        }
+    }
+}
+
+// A single-result channel backed by one shared refcounted atomic cell.
+// Copies share the same cell; destroy once after all users finish.
+pub struct Oneshot[T] {
+    cell: i64,
+}
 
 impl[T] Oneshot[T] {
     pub fn new() -> Oneshot[T] {
-        return Oneshot[T] {
-            gate: CoMutex.create(),
-            state: LockSlot[i64].new(0),
-            channel: Channel[T].new(1),
-        }
+        return Oneshot[T] { cell: oneshot_cell_new[T](1) }
     }
 
     @doc(hidden)
     pub fn create() -> Oneshot[T] { return Oneshot[T].new() }
 
     pub fn send(self, move value: T) -> Result[void, SyncErr] {
-        self.gate.lock()
-        if self.state.get() != 0 {
-            self.gate.unlock()
-            drop(move value)
-            return Err(SyncErr.Closed)
-        }
-        defer self.gate.unlock()
-        self.state.set(ONESHOT_SENT)
-        let status = self.channel.send(move value)
-        if match status { Ok(_) => false, Err(_) => true } {
-            self.state.set(0)
-        }
-        return status
+        return oneshot_cell_send[T](self.cell, move value)
     }
 
     pub fn recv(self) -> Result[T, SyncErr] {
-        self.gate.lock()
-        if self.state.get() == ONESHOT_CLOSED {
-            self.gate.unlock()
-            return Err(SyncErr.Closed)
-        }
-        self.gate.unlock()
-        let result = self.channel.recv()
-        if match result { Ok(_) => true, Err(_) => false } {
-            self.gate.lock()
-            self.state.set(ONESHOT_CLOSED)
-            self.channel.close()
-            self.gate.unlock()
-        }
-        return result
+        return oneshot_cell_recv[T](self.cell)
     }
 
     pub fn try_recv(self) -> Option[T] {
-        self.gate.lock()
-        if self.state.get() == ONESHOT_CLOSED {
-            self.gate.unlock()
-            return None
-        }
-        self.gate.unlock()
-        let value = self.channel.try_recv()
-        if match value { Some(_) => true, None => false } {
-            self.gate.lock()
-            self.state.set(ONESHOT_CLOSED)
-            self.channel.close()
-            self.gate.unlock()
-        }
-        return value
+        return oneshot_cell_try_take[T](self.cell)
     }
 
     pub fn close(move self) -> void {
-        self.gate.lock()
-        self.state.set(ONESHOT_CLOSED)
-        self.channel.close()
-        self.gate.unlock()
+        oneshot_cell_abandon[T](self.cell)
     }
 
     pub fn destroy(move self) -> void {
-        let gate = self.gate
-        let state = self.state
-        let channel = self.channel
-        gate.lock()
-        state.set(ONESHOT_CLOSED)
-        channel.close()
-        channel.destroy()
-        gate.unlock()
-        gate.destroy()
-        state.destroy()
+        let cell = self.cell
+        oneshot_cell_abandon[T](cell)
+        oneshot_cell_release(cell)
     }
+}
+
+// Linear single-send half of a dedicated oneshot cell. Dropping without
+// sending transitions EMPTY -> CLOSED and wakes any waiting receiver.
+@unique
+pub struct OneshotSender[T] {
+    cell: i64,
+}
+
+impl[T] OneshotSender[T] {
+    @no_suspend
+    pub fn send(move self, move value: T) -> Result[void, SyncErr] {
+        let OneshotSender { cell: cell } = move self
+        let result = oneshot_cell_send[T](cell, move value)
+        if result.is_err() {
+            oneshot_cell_close_sender(cell)
+        }
+        oneshot_cell_release(cell)
+        return result
+    }
+}
+
+impl[T] Drop for OneshotSender[T] {
+    @no_suspend
+    fn drop(move self) -> void {
+        let cell = self.cell
+        if cell == 0 { return }
+        oneshot_cell_close_sender(cell)
+        oneshot_cell_release(cell)
+    }
+}
+
+// Linear single-receive half of a dedicated oneshot cell. Dropping or
+// canceling marks RECEIVER_ABANDONED so an untaken value is dropped once
+// (by the receiver if VALUE, or by the sender if WRITING).
+@unique
+pub struct OneshotReceiver[T] {
+    cell: i64,
+}
+
+impl[T] OneshotReceiver[T] {
+    pub fn recv(move self) -> Result[T, SyncErr] {
+        let OneshotReceiver { cell: cell } = move self
+        let result = oneshot_cell_recv[T](cell)
+        if result.is_err() {
+            oneshot_cell_abandon[T](cell)
+        }
+        oneshot_cell_release(cell)
+        return move result
+    }
+
+    pub fn try_recv(self) -> Option[T] {
+        return oneshot_cell_try_take[T](self.cell)
+    }
+}
+
+impl[T] Drop for OneshotReceiver[T] {
+    @no_suspend
+    fn drop(move self) -> void {
+        let cell = self.cell
+        if cell == 0 { return }
+        oneshot_cell_abandon[T](cell)
+        oneshot_cell_release(cell)
+    }
+}
+
+pub fn oneshot[T]() -> (OneshotSender[T], OneshotReceiver[T]) {
+    let cell = oneshot_cell_new[T](2)
+    return (OneshotSender[T] { cell: cell }, OneshotReceiver[T] { cell: cell })
 }

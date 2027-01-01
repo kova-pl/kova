@@ -262,6 +262,7 @@ def seed_compiler_source(name, text):
     # The handle-based constructors are fallible. Keep each caller's error type.
     if "Bytes.new()" in text:
         constructor = {
+            "autofix.kova": "Bytes.create() catch { continue }",
             "build_dag.kova": 'Bytes.create() catch { assert_msg(false, "out of memory"); return build_bytes() }',
             "direct_wasm32.kova": 'Bytes.create() catch { return Err("cannot allocate Wasm function") }',
             "doc_tags.kova": "Bytes.owned_with_capacity(0) catch { unreachable() }",
@@ -331,7 +332,8 @@ def seed_compiler_source(name, text):
         text = text.replace(".as_slice()", "")
     if name == "obs_mtls.kova":
         text = text.replace(".as_slice()", "")
-        text = text.replace("wire.try_reserve(length)", "wire.reserve(length)")
+        text = re.sub(r"wire\.try_reserve\((?:builtin\.lossy_to\[usize\]\()?(length)\)?\)",
+                      r"wire.reserve(\1)", text)
     if name == "engine.kova":
         text = text.replace("item.value[0]", "item.value")
         text = text.replace("driver_lint_policy_rules(rules: []String,", "driver_lint_policy_rules(rules: Vec[String],")
@@ -355,36 +357,76 @@ def rewrite_seed_key_adapters(path):
     source = path.read_text(encoding="utf-8")
     source = source.replace("import std.cmp.{Eq}", "import std.cmp.{Eq, PartialEq}")
     source = source.replace("Eq + Hash", "PartialEq + Eq + Hash")
-    path.write_text(source, encoding="utf-8", newline="\n")
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
 
 
 def apply_seed_manifest_default(destination):
     workspace = destination / "std/sys/workspace/workspace.kova"
     source = workspace.read_text(encoding="utf-8")
+    if "lint: None" in source:
+        return
     ctor = "return BuildManifest {"
     if source.count(ctor) != 1:
         raise ValueError("expected one BuildManifest constructor in Tier 0")
     workspace.write_text(source.replace(ctor, ctor + " lint: None,"), encoding="utf-8")
 
 
+def adapt_seed_tasks(directory):
+    tasks = directory / "task.kova"
+    source = tasks.read_text(encoding="utf-8")
+    # The seed knows once and @no_suspend, but not send or scoped callable
+    # types. Keep @scoped parameters and the scoped dispatch flag intact.
+    source = source.replace("send @no_suspend once fn()", "@no_suspend once fn()")
+    source = source.replace("scoped send once fn()", "once fn()")
+    source = source.replace("send once fn()", "once fn()")
+    source = source.replace("let start: send fn(i64)", "let start: fn(i64)")
+
+    # 0.5.0 requires an explicit move on every exit. Discard the owner on
+    # rejection without running the job. Do not touch the raw frame paths.
+    def discard_rejected_body(match):
+        return match.group().replace("return Err(SpawnErr.", "let _ = move body; return Err(SpawnErr.")
+
+    source = re.sub(r"(?ms)^(?:fn spawn_owned(?:_always)?\(|    pub fn spawn\(self, move body:).*?^ *\}",
+                    discard_rejected_body, source)
+    if source.count("let _ = move body; return Err(SpawnErr.") < 4:
+        raise ValueError("expected at least four rejected once jobs in std.task")
+    with tasks.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
+
+    # A leading && on the next line terminates the seed's if condition.
+    admission = directory / "admission.kova"
+    source = admission.read_text(encoding="utf-8")
+    source = source.replace("if pressure > 0\n        && state.policy.max_reclaim_backlog > 0\n        &&",
+                            "if pressure > 0 && state.policy.max_reclaim_backlog > 0 &&")
+    with admission.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
+
+    # KOV-2183B structured concurrency modules use 0.5.2 send/scoped callable
+    # syntax and are not imported by Stage-0 compiler sources.
+    for extra in ("join.kova", "join_set.kova", "race.kova", "supervisor.kova"):
+        extra_path = directory / extra
+        if extra_path.exists():
+            extra_path.unlink()
+
+
 def apply_seed_key_adapters(destination):
     keys = destination / "std/collections/key.kova"
     source = keys.read_text(encoding="utf-8")
-    # The pinned seed cannot validate bounded marker impls against their
-    # supertraits. The compiler itself uses neither of these adapters.
-    # Stage-1 checks the real implementations in the installed std.
-    for name in ("StableKey", "PairKey"):
-        source, count = re.subn(rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n", "", source)
+    # The seed cannot validate conditional supertraits. Omit the unused
+    # marker and ordering impls only in staging, keeping PartialEq bounded.
+    for name in ("StableKey", "OrderedStableKey", "PairKey"):
+        for trait in ("PartialOrd", "Ord"):
+            pattern = rf"(?ms)^impl\[[^\n]+\] {trait} for {name}\[.*?^\}}\n"
+            source, count = re.subn(pattern, "", source)
+            if count != 1:
+                raise ValueError(f"expected one {trait} implementation for {name}")
+        marker = rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n"
+        source, count = re.subn(marker, "", source)
         if count != 1:
             raise ValueError(f"expected one conditional Eq implementation for {name}")
-    # Ordered adapters also depend on bounded supertrait proofs. The
-    # bootstrap compiler only needs the hash adapters in Tier 0.
-    source, count = re.subn(
-        r"(?ms)^impl\[[^\n]+\] (?:PartialOrd|Ord) for (?:StableKey|PairKey)\[[^\n]+\] \{.*?^\}\n",
-        "", source)
-    if count != 4:
-        raise ValueError("expected four conditional ordered key implementations")
-    keys.write_text(source, encoding="utf-8", newline="\n")
+    with keys.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
 
     # The seed also predates the scoped callable spelling used by sort.
     maps = destination / "std/collections/map.kova"
@@ -393,7 +435,28 @@ def apply_seed_key_adapters(destination):
                             "@no_suspend fn(i64, i64, i64)", source)
     if count not in (0, 2) or source.count("@no_suspend fn(i64, i64, i64)") < 2:
         raise ValueError("expected two @no_suspend fn(i64, i64, i64) sort callbacks in std.collections.map")
-    maps.write_text(source, encoding="utf-8", newline="\n")
+    with maps.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
+
+    # Pre-KOV-2057 0.5.0 compilers loop monomorphizing Option/Result PartialOrd in
+    # std.cmp.relations and fail conditional supertrait checks (E0723) on Vec/Hash
+    # in std.collections.relations / std.hash.relations during Stage-0 staging.
+    for rel in ("std/cmp/relations.kova", "std/collections/relations.kova", "std/hash/relations.kova"):
+        rel_path = destination / rel
+        if rel_path.is_file():
+            rel_path.unlink()
+
+    # The 0.5.0 parser cannot spell Send on a stored callback. Keep the
+    # constructor's @callback_send check and adapt only the staged field.
+    locks = destination / "std/sync/locks.kova"
+    if locks.is_file():
+        source = locks.read_text(encoding="utf-8")
+        field = "    init: send fn() -> T,"
+        if source.count(field) != 1:
+            raise ValueError("expected one LazyLock initializer field")
+        locks.write_text(source.replace(field, "    init: fn() -> T,"), encoding="utf-8")
+
+    adapt_seed_tasks(destination / "std/task")
 
     # The seed dispatches the inherited eq method only with an explicit
     # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.
@@ -401,29 +464,50 @@ def apply_seed_key_adapters(destination):
         rewrite_seed_key_adapters(destination / name)
 
 
-def rewrite_seed_0_5_0_probe_equality(destination):
+def rewrite_seed_bytes_equality(destination):
+    # Pre-0.5.1 compilers (both the 0.5.0 bitcode seed and the 2026-12-24
+    # nightly in bootstrap.lock) give inherent Bytes.eq([]u8) and
+    # PartialEq.eq(Bytes) the same canonical CBPIR name_sym ("Bytes.eq"),
+    # causing CGU orphan detection to drop Bytes.$tr$PartialEq$eq$sl_sync_thunk.
+    # Rename the slice overload and its staged callers in both staging modes.
+    for name, call, replacement, count in (
+        ("std/bytes/bytes.kova", "fn eq(self, other: []u8)", "fn eq_slice(self, other: []u8)", 1),
+        ("std/fs/mem/mem.kova", ".name.eq(name.as_bytes())", ".name.eq_slice(name.as_bytes())", 1),
+        ("std/compress/lz4.kova", "out.eq(expected)", "out.eq_slice(expected)", 2),
+    ):
+        path = destination / name
+        source = path.read_text(encoding="utf-8")
+        if source.count(call) != count:
+            raise ValueError(f"expected {count} occurrences of {call} in {name}")
+        with path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(source.replace(call, replacement))
+
+
+def rewrite_seed_0_5_0_equality(destination):
     # The 0.5.0 seed type-checks PartialEq.eq but emits a pointer-valued
     # $unresolved_call for primitive keys in both generic probe methods.
     # Use the equality operator (also the body of their PartialEq impls)
     # inside the existing short circuit so hash misses never compare keys.
-    for name, call, comparison in (
-        ("compiler/storage/map.kova", "key.eq(entry.key)", "key == entry.key"),
-        ("std/collections/map.kova", "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key"),
+    for name, call, replacement, count in (
+        ("compiler/storage/map.kova", "key.eq(entry.key)", "key == entry.key", 1),
+        ("std/collections/map.kova", "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key", 2),
     ):
         path = destination / name
         source = path.read_text(encoding="utf-8")
-        if source.count(comparison) == 1 and source.count(call) == 0:
-            continue
-        if source.count(call) != 1:
-            raise ValueError(f"expected one probe equality call in {name}")
-        path.write_text(source.replace(call, comparison), encoding="utf-8", newline="\n")
+        if source.count(call) != count:
+            raise ValueError(f"expected {count} occurrences of {call} in {name}")
+        with path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(source.replace(call, replacement))
 
 
 def stage_seed_distribution(source, destination):
     for name in ("compiler", "runtime"):
         shutil.copytree(source / name, destination / name)
+    if (source / "CMakeLists.txt").is_file():
+        shutil.copy2(source / "CMakeLists.txt", destination / "CMakeLists.txt")
     apply_seed_manifest_default(destination)
     apply_seed_key_adapters(destination)
+    rewrite_seed_bytes_equality(destination)
     # The seed resolves stage1 and rt relative to the selected std root.
     link_source((destination / "compiler").resolve(), destination / "stage1")
     link_source((destination / "runtime").resolve(), destination / "rt")
@@ -449,7 +533,6 @@ def main():
     if args.seed_key_adapters:
         shutil.copytree(args.source / "std", args.destination / "std")
         stage_seed_distribution(args.source, args.destination)
-        rewrite_seed_0_5_0_probe_equality(args.destination)
         return
     tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
     for entry in tier0.read_text(encoding="utf-8").splitlines():
@@ -475,7 +558,7 @@ def main():
                 shutil.copy2(path, destination)
     if args.seed_0_5_0:
         stage_seed_distribution(args.source, args.destination)
-        rewrite_seed_0_5_0_probe_equality(args.destination)
+        rewrite_seed_0_5_0_equality(args.destination)
         return
     if args.portable_seed:
         # The compiler still relies on shared, handle-backed Vec/Bytes and map

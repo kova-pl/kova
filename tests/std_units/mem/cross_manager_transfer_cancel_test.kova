@@ -175,7 +175,8 @@ impl Drop for PoolBackingOwner {
     fn drop(move self) -> void {
         let PoolBackingOwner { pool: pool, gate: move _gate, reclaimed: move _reclaimed } = move self
         assert_eq(pool.live_slots(), 0)
-        pool.destroy()
+        // The final owner has no live slots.
+        unsafe { pool.destroy() }
     }
 }
 
@@ -218,7 +219,8 @@ impl Drop for PoolSlotPin {
         } = move self
         if slot_addr != 0 {
             spin_lock(gate)
-            let released = pool.free_slot(slot_addr)
+            // The pin owns this slot and the gate serializes reclamation.
+            let released = unsafe { pool.free_slot(slot_addr) }
             if released {
                 let _ = reclaimed.fetch_add(1, SyncMemoryOrder.AcqRel)
             }
@@ -309,19 +311,21 @@ struct ResourceLease {
 }
 
 fn read_shared_resource(shared: SharedHandle[TrackedResource]) -> Result[i64, ContractErr] {
-    let val = shared.with[i64](|res: TrackedResource| -> i64 { res.value }) catch {
+    let val = shared.try_with_lock[i64](|mut res: TrackedResource| -> i64 { res.value }) catch err {
+        if let HandleError.WouldBlock = err { return Err(ContractErr.BorrowConflict) }
         return Err(ContractErr.Closed)
     }
     return Ok(val)
 }
 
 fn update_shared_resource(shared: SharedHandle[TrackedResource], f: @no_suspend fn(mut i64) -> i64) -> Result[i64, ContractErr] {
-    let out = shared.with_lock[i64](|mut res: TrackedResource| -> i64 {
+    let out = shared.try_with_lock[i64](|mut res: TrackedResource| -> i64 {
         let mut v = res.value
         let r = f(mut v)
         res.value = v
         return r
-    }) catch {
+    }) catch err {
+        if let HandleError.WouldBlock = err { return Err(ContractErr.BorrowConflict) }
         return Err(ContractErr.Closed)
     }
     return Ok(out)
@@ -421,12 +425,9 @@ impl NormalOwnershipMgr {
     @no_suspend
     fn new(capacity: i64) -> NormalOwnershipMgr {
         let arena = ArenaMgr.new(ByteSize.b(65536))
-        let scope = match ScopeArena.named(65536, "normal-mgr") {
-            Ok(move s) => move s,
-            Err(_) => {
-                assert_msg(false, "ScopeArena.named failed")
-                return panic_normal()
-            },
+        let scope = ScopeArena.named(65536, "normal-mgr") catch {
+            assert_msg(false, "ScopeArena.named failed")
+            return panic_normal()
         }
         return NormalOwnershipMgr {
             capacity: capacity,
@@ -911,23 +912,20 @@ impl ContractManager for PooledGenMgr {
     }
 
     fn read_borrow(self, h: ManagedHandle, f: @no_suspend fn(i64) -> i64) -> Result[i64, ContractErr] {
-        let raw_val = self.pool.with_ref[i64](h.pool_handle, |slot: PooledSlot| -> i64 {
+        let raw_val = self.pool.with_ref[Result[i64, ContractErr]](h.pool_handle, |slot: PooledSlot| -> Result[i64, ContractErr] {
             match slot {
-                PooledSlot.Owned(res) => res.value,
-                PooledSlot.Leased(shared) => read_shared_resource(shared) catch { -999999 },
-                PooledSlot.Empty => -999999,
+                PooledSlot.Owned(res) => Ok(res.value),
+                PooledSlot.Leased(shared) => read_shared_resource(shared),
+                PooledSlot.Empty => Err(ContractErr.Closed),
             }
         }) catch err {
             return Err(map_pool_err(err))
         }
-        if raw_val == -999999 {
-            return Err(ContractErr.Closed)
-        }
-        return Ok(f(raw_val))
+        return Ok(f(raw_val?))
     }
 
     fn write_borrow(mut self, h: ManagedHandle, f: @no_suspend fn(mut i64) -> i64) -> Result[i64, ContractErr] {
-        let out = self.pool.with_mut[i64](h.pool_handle, |mut slot: PooledSlot| -> i64 {
+        let out = self.pool.with_mut[Result[i64, ContractErr]](h.pool_handle, |mut slot: PooledSlot| -> Result[i64, ContractErr] {
             let mut is_owned = false
             let mut cur_val: i64 = 0
             match slot {
@@ -936,21 +934,18 @@ impl ContractManager for PooledGenMgr {
                     cur_val = res.value
                 },
                 PooledSlot.Leased(shared) => {
-                    return update_shared_resource(shared, f) catch { -999999 }
+                    return update_shared_resource(shared, f)
                 },
-                PooledSlot.Empty => { return -999999 },
+                PooledSlot.Empty => { return Err(ContractErr.Closed) },
             }
             assert(is_owned)
             let r = f(mut cur_val)
             set_pooled_owned_value(mut slot, cur_val)
-            return r
+            return Ok(r)
         }) catch err {
             return Err(map_pool_err(err))
         }
-        if out == -999999 {
-            return Err(ContractErr.Closed)
-        }
-        return Ok(out)
+        return out
     }
 
     @no_suspend
@@ -1185,7 +1180,7 @@ fn wait_for_cancel_with_errdefer(ready: Channel[i64], gate: Channel[i64], ed: Sy
 
 // Mode (a): Short Borrow x All 4 Lifecycle Outcomes
 fn run_mode_a_short_borrow[M: ContractManager](
-    make_mgr: @no_suspend fn(i64, DropTracker) -> M,
+    make_mgr: send @no_suspend fn(i64, DropTracker) -> M,
 ) -> void {
     // Outcome 1: Normal success
     {
@@ -1199,6 +1194,10 @@ fn run_mode_a_short_borrow[M: ContractManager](
             assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 42)
             assert_eq(fallible_short_borrow_update(mut mgr, h, false, false) catch { -1 }, 52)
             assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 52)
+            // The former pooled error sentinel is a valid payload and callback result.
+            let written = mgr.write_borrow(h, |mut v: i64| -> i64 { v = -999999; return v })
+            assert_eq(written catch { 0 }, -999999)
+            assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { 0 }, -999999)
             assert_eq(tracker.dropped_count(), 0)
             assert_eq(probe.drop_count(), 0)
         }
@@ -1300,7 +1299,7 @@ fn run_mode_a_short_borrow[M: ContractManager](
 
         assert_eq(ready.recv() catch { 0 }, 1)
         scope.cancel()
-        assert(scope.join() == Err(SpawnErr.Canceled))
+        assert(match scope.join() { Err(SpawnErr.Canceled) => true, _ => false })
         assert_eq(probe_task.drop_count(), 1)
         assert_eq(tracker.dropped_count(), 1)
         assert_eq(tracker.double_drop_count(), 0)
@@ -1333,7 +1332,7 @@ fn run_mode_a_short_borrow[M: ContractManager](
 
 // Mode (b): Independent Copy / Clone x All 4 Lifecycle Outcomes
 fn run_mode_b_independent_copy[M: ContractManager](
-    make_mgr: @no_suspend fn(i64, DropTracker) -> M,
+    make_mgr: send @no_suspend fn(i64, DropTracker) -> M,
 ) -> void {
     // Outcome 1: Normal success — completely independent lifecycles
     {
@@ -1484,7 +1483,7 @@ fn run_mode_b_independent_copy[M: ContractManager](
 
         assert_eq(ready.recv() catch { 0 }, 1)
         scope.cancel()
-        assert(scope.join() == Err(SpawnErr.Canceled))
+        assert(match scope.join() { Err(SpawnErr.Canceled) => true, _ => false })
         assert_eq(probe_worker.drop_count(), 1)
         assert_eq(probe_src.drop_count(), 0)
 
@@ -1524,6 +1523,20 @@ fn run_mode_c_lease_hold[M: ContractManager](
             let lb = la.clone_lease()
             let wk = la.weak_observer()
             assert_eq(la.strong_count(), 3)
+
+            // Hold the same resource lock through a lease to force contention.
+            // The synchronous callback cannot outlive or concurrently access mgr.
+            let mgr_addr = unsafe { builtin.addr(builtin.stack_addr(mgr)) }
+            let locked = la.handle.try_with_lock[bool](|mut res: TrackedResource| -> bool {
+                let m = unsafe { ptr.from_addr[*mut M](mgr_addr) }
+                let read = unsafe { (*m).read_borrow(h, |v: i64| -> i64 { v }) }
+                let write = unsafe { (*m).write_borrow(h, |mut v: i64| -> i64 { v += 1; return v }) }
+                assert(match read { Err(ContractErr.BorrowConflict) => true, _ => false })
+                assert(match write { Err(ContractErr.BorrowConflict) => true, _ => false })
+                return true
+            }) catch { false }
+            assert(locked)
+            assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 500)
 
             // Retire from manager: entry count drops to 0, handle is stale,
             // BUT payload AND pooled slot MUST STAY ALIVE!
@@ -1690,7 +1703,7 @@ fn run_mode_c_lease_hold[M: ContractManager](
 
             // Cancel worker task -> unwinds `worker_lease` -> drops `res_old` ONCE & reclaims its slot!
             scope.cancel()
-            assert(scope.join() == Err(SpawnErr.Canceled))
+            assert(match scope.join() { Err(SpawnErr.Canceled) => true, _ => false })
             assert_eq(probe_old.drop_count(), 1)
             assert(!weak_old.is_alive())
             assert(weak_old.upgrade().is_none())
@@ -1717,7 +1730,7 @@ fn run_mode_c_lease_hold[M: ContractManager](
 //   - PooledGenMgr       -> NormalOwnershipMgr
 fn run_mode_d_cross_manager_transfer[Src: ContractManager, Dst: ContractManager](
     make_src: @no_suspend fn(i64, DropTracker) -> Src,
-    make_dst: @no_suspend fn(i64, DropTracker) -> Dst,
+    make_dst: send @no_suspend fn(i64, DropTracker) -> Dst,
 ) -> void {
     // Outcome 1: Normal success — atomic transfer, zero drops on move, 1 drop on dst teardown
     {
@@ -1869,7 +1882,10 @@ fn run_mode_d_cross_manager_transfer[Src: ContractManager, Dst: ContractManager]
         assert_eq(src.live_entries(), 0)
         assert_eq(src.backing_live_slots(), 0)
 
-        // Move `dst` (owning the transferred resource) into a cancellable TaskScope worker.
+        // Transfer the payload, never the potentially thread-bound manager.
+        let payload = dst.take_for_transfer(h_dst) catch { assert(false); return }
+        assert_eq(dst.live_entries(), 0)
+        let worker_tracker = tracker.retain_clone()
         let ready = Channel[i64].new(1)
         defer ready.destroy()
         let gate = Channel[i64].new(1)
@@ -1880,8 +1896,9 @@ fn run_mode_d_cross_manager_transfer[Src: ContractManager, Dst: ContractManager]
         defer scope.destroy()
 
         assert(scope.spawn(move || {
-            let held_dst = move dst
-            assert_eq(held_dst.read_borrow(h_dst, |v: i64| -> i64 { v }) catch { -1 }, 930)
+            let mut held_dst = make_dst(2, move worker_tracker)
+            let held = held_dst.admit_owned(move payload) catch { assert(false); return }
+            assert_eq(held_dst.read_borrow(held, |v: i64| -> i64 { v }) catch { -1 }, 930)
             ready.send(1) catch { assert(false) }
             let _ = gate.recv()
             let limit = monotonic_now_ns() + 1000000000
@@ -1899,7 +1916,7 @@ fn run_mode_d_cross_manager_transfer[Src: ContractManager, Dst: ContractManager]
 
         // Cancel worker: `dst` unwinds and drops `res_x` ONCE; `src`'s `res_reuse` survives!
         scope.cancel()
-        assert(scope.join() == Err(SpawnErr.Canceled))
+        assert(match scope.join() { Err(SpawnErr.Canceled) => true, _ => false })
         assert_eq(probe_x.drop_count(), 1)
         assert_eq(probe_reuse.drop_count(), 0)
         assert_eq(src.read_borrow(h_reused, |v: i64| -> i64 { v }) catch { -1 }, 931)
@@ -1989,7 +2006,8 @@ fn test_vec_buffer_manager_transfer_and_cancel() {
     let arena = ArenaMgr.new(ByteSize.b(65536))
     defer arena.destroy()
     let pool = PoolMgr.new(512, 8)
-    defer pool.destroy()
+    // All transfers and worker joins complete before pool teardown.
+    defer { unsafe { pool.destroy() } }
 
     // 1. Move elements from ArenaMgr-backed Vec into PoolMgr-backed Vec, then cancel worker.
     let (move r1, move p1) = tracker.make_resource(801, 10)
@@ -2029,7 +2047,7 @@ fn test_vec_buffer_manager_transfer_and_cancel() {
 
     assert_eq(ready.recv() catch { 0 }, 1)
     scope.cancel()
-    assert(scope.join() == Err(SpawnErr.Canceled))
+    assert(match scope.join() { Err(SpawnErr.Canceled) => true, _ => false })
     assert_eq(p1.drop_count(), 1)
     assert_eq(p2.drop_count(), 1)
     assert_eq(pool.live_slots(), 0)
@@ -2140,7 +2158,7 @@ fn test_frozen_version_slot_pooled_lease_and_cancel() {
 
         // Cancel worker -> `lease_v1` unwinds -> v1 drops ONCE and reclaims its PoolMgr slot!
         scope.cancel()
-        assert(scope.join() == Err(SpawnErr.Canceled))
+        assert(match scope.join() { Err(SpawnErr.Canceled) => true, _ => false })
         assert_eq(p1.drop_count(), 1)
         assert_eq(p2.drop_count(), 0)
         assert_eq(pooled_backing_live_slots(pool_mgr, pool_gate), 1)

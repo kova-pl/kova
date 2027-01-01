@@ -1,13 +1,17 @@
+// verify_cmd: bash tests/verify/perf2_std_hotpaths/verify.sh
 //! A confined filesystem capability rooted at an existing directory.
 
 package std.fs
 
+import std.text.{replace_all}
 import std.bytes.bytesize.{ByteSize}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.fs.capability.{DirEntry, FileKind, FsErr, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
+import std.internal.allocation.{malloc, free}
+import std.mem.buffer.{buffer_slice}
 import std.internal.fd.{park_retry}
 import std.internal.io_manifest.{
     io_manifest_check_write_fence,
@@ -153,7 +157,17 @@ fn str_less_than(a: String, b: String) -> bool {
     return ab.len() < bb.len()
 }
 
-fn normalize_walk_prefix(path: String) -> String {
+@cfg(target_os: "windows")
+fn native_separators(path: String) -> String { return replace_all(path, "\\", "/") }
+@cfg(target_os: "macos")
+fn native_separators(path: String) -> String { return path }
+@cfg(target_os: "linux")
+fn native_separators(path: String) -> String { return path }
+@cfg(target_family: "wasm")
+fn native_separators(path: String) -> String { return path }
+
+fn normalize_walk_prefix(input: String) -> String {
+    let path = native_separators(input)
     let bytes = path.as_bytes()
     let mut start = 0
     let mut end = bytes.len()
@@ -196,8 +210,9 @@ impl OsFs {
         return Ok(OsFs { handle: OpaqueHandle[OsFsTag].from_raw(handle), root: root })
     }
 
-    pub fn mkdir_all(self, path: String) -> Result[void, FsErr] {
-        if has_nul(path) { return Err(FsErr.InvalidPath) }
+    pub fn mkdir_all(self, input: String) -> Result[void, FsErr] {
+        let path = native_separators(input)
+        self.check_relative(path)?
         if !io_manifest_check_write_fence(path_join(self.root, path)) {
             return Err(FsErr.PathEscape)
         }
@@ -240,7 +255,7 @@ impl OsFs {
 
     // Preserves every byte, including embedded NUL bytes.
     pub fn write_bytes_atomic(self, path: String, mut data: Bytes) -> Result[void, FsErr] {
-        if has_nul(path) { return Err(FsErr.InvalidPath) }
+        if !self.valid_non_root_relative(path) { return Err(FsErr.InvalidPath) }
         if !io_manifest_check_write_fence(path_join(self.root, path)) {
             return Err(FsErr.PathEscape)
         }
@@ -325,12 +340,17 @@ impl OsFs {
             }
             let cap = buffer.capacity()
             let bound = if cap < limit { cap } else { limit }
-            let room = builtin.lossy_to[usize](bound - total)
-            let base = builtin.addr(buffer.as_mut_ptr())
+            let room_i64 = bound - total
+            let room = builtin.lossy_to[usize](room_i64)
+            let base = builtin.addr(unsafe { buffer.__prepare_init_mut_ptr(bound) })
             let n = unsafe { keel_osfs_read_fd(fd, total, base + builtin.lossy_to[usize](total), room) }
             if n < 0 {
                 buffer.drop()
                 return Err(fs_error(-n))
+            }
+            if n > room_i64 {
+                buffer.drop()
+                return Err(FsErr.Other)
             }
             if n == 0 { break }
             total += n
@@ -344,7 +364,7 @@ impl OsFs {
     }
 
     pub fn remove(self, path: String) -> Result[void, FsErr] {
-        if has_nul(path) { return Err(FsErr.InvalidPath) }
+        if !self.valid_non_root_relative(path) { return Err(FsErr.InvalidPath) }
         if !io_manifest_check_write_fence(path_join(self.root, path)) {
             return Err(FsErr.PathEscape)
         }
@@ -354,7 +374,7 @@ impl OsFs {
     /// Recursively remove a file or non-empty directory strictly within this OsFs root.
     /// Never follows symlinks (a symlink entry itself is unlinked without traversing its target).
     pub fn remove_all(self, path: String) -> Result[void, FsErr] {
-        if !self.valid_relative(path) { return Err(FsErr.InvalidPath) }
+        if !self.valid_non_root_relative(path) { return Err(FsErr.InvalidPath) }
         if !io_manifest_check_write_fence(path_join(self.root, path)) {
             return Err(FsErr.PathEscape)
         }
@@ -363,7 +383,7 @@ impl OsFs {
 
     /// Rename a file or directory within this OsFs root.
     pub fn rename(self, from: String, to: String) -> Result[void, FsErr] {
-        if !self.valid_relative(from) || !self.valid_relative(to) { return Err(FsErr.InvalidPath) }
+        if !self.valid_non_root_relative(from) || !self.valid_non_root_relative(to) { return Err(FsErr.InvalidPath) }
         if !io_manifest_check_write_fence(path_join(self.root, from)) ||
            !io_manifest_check_write_fence(path_join(self.root, to)) {
             return Err(FsErr.PathEscape)
@@ -373,7 +393,7 @@ impl OsFs {
 
     /// Update permission bits on a file or directory within this OsFs root without following symlinks.
     pub fn chmod(self, path: String, mode: u32) -> Result[void, FsErr] {
-        if !self.valid_relative(path) { return Err(FsErr.InvalidPath) }
+        if !self.valid_non_root_relative(path) { return Err(FsErr.InvalidPath) }
         if !io_manifest_check_write_fence(path_join(self.root, path)) {
             return Err(FsErr.PathEscape)
         }
@@ -458,29 +478,60 @@ impl OsFs {
     }
 
     fn valid_relative(self, path: String) -> bool {
+        return self.check_relative(path).is_ok()
+    }
+
+    fn check_relative(self, path: String) -> Result[void, FsErr] {
         if has_nul(path) || path == "" {
-            return false
+            return Err(FsErr.InvalidPath)
         }
         if unsafe { keel_str_byte_at(path, 0) } == 47 {
-            return false
+            return Err(FsErr.InvalidPath)
         }
         // Reject parent-directory components before handing the path to the
         // capability root, matching the sandbox's no-escape contract.
         let size = path.len()
         let mut index = 0
         while index < size {
-            if unsafe { keel_str_byte_at(path, index) } == 46 {
+            let b = unsafe { keel_str_byte_at(path, index) }
+            if b == 92 || b == 58 {
+                return Err(FsErr.InvalidPath)
+            }
+            if b == 46 {
                 let end = index + 2
                 if end <= size &&
                     unsafe { keel_str_byte_at(path, index + 1) } == 46 &&
                     (index == 0 || unsafe { keel_str_byte_at(path, index - 1) } == 47) &&
                     (end == size || unsafe { keel_str_byte_at(path, end) } == 47) {
-                    return false
+                    return Err(FsErr.PermissionDenied)
                 }
             }
             index += 1
         }
-        return true
+        return Ok(void)
+    }
+
+    fn valid_non_root_relative(self, path: String) -> bool {
+        if !self.valid_relative(path) {
+            return false
+        }
+        // Reject paths that normalize to zero components (e.g. ".", "./", "./."),
+        // matching rt_fs.c osfs_walk_parent(allow_root_dot=false) and runtime/fs/walk.kova.
+        let bytes = path.as_bytes()
+        let size = bytes.len()
+        let mut start = 0
+        while start < size {
+            let mut end = start
+            while end < size && bytes[end] != 47 {
+                end += 1
+            }
+            let seg_len = end - start
+            if seg_len > 0 && !(seg_len == 1 && bytes[start] == 46) {
+                return true
+            }
+            start = end + 1
+        }
+        return false
     }
 
     pub fn destroy(self) -> void {
@@ -505,12 +556,14 @@ impl File {
     // Opens a relative path. A read-only "." opens the capability root.
     // Rooted streams reject symlinks in every path component.
     pub fn open(fs: OsFs, path: String, options: OpenOptions) -> Result[File, FsErr] {
-        if has_nul(path) { return Err(FsErr.InvalidPath) }
+        if !fs.valid_relative(path) { return Err(FsErr.InvalidPath) }
         if !options.is_valid() || options.follow_symlinks {
             return Err(FsErr.InvalidOptions)
         }
         let full_path = path_join(fs.root, path)
         if options.write || options.create || options.truncate || options.append {
+            if path == "." { return Err(FsErr.NotAFile) }
+            if !fs.valid_non_root_relative(path) { return Err(FsErr.InvalidPath) }
             if !io_manifest_check_write_fence(full_path) {
                 return Err(FsErr.PathEscape)
             }
@@ -547,18 +600,31 @@ impl File {
         // Match the maximum single native transfer size.
         let capacity = file_read_capacity(max)
         let mut buffer = Bytes.try_with_capacity(capacity) catch { return Err(FsErr.Other) }
-        let empty: [5]usize = [0, 0, 0, 0, 0]
-        let words = empty[..]
-        let raw = buffer.runtime_handle()
-        let bytes_handle = if raw != 0 { raw } else { builtin.lossy_to[i64](builtin.addr(words.as_ptr())) }
-        let count = unsafe {
-            keel_fs_stream_read(self.handle.raw(), offset, capacity, bytes_handle)
+        // Bytes' uninitialized handle is restricted to audited storage providers.
+        // Reserve the result before advancing the cursor, but only touch the
+        // returned prefix. The runtime borrows this descriptor until completion.
+        let data = if capacity == 0 { 0 } else { unsafe { malloc(capacity) } }
+        if data == 0 && capacity > 0 {
+            buffer.drop()
+            return Err(FsErr.Other)
         }
+        defer unsafe { free(data) }
+        let count = file_transfer_raw(self.handle.raw(), offset, builtin.lossy_to[usize](data), capacity, false)
         if count < 0 {
             buffer.drop()
             return Err(fs_error(-count))
         }
-        buffer.set_len(count)
+        if count > capacity {
+            buffer.drop()
+            return Err(FsErr.Other)
+        }
+        if count > 0 {
+            let [..prefix] = buffer_slice[u8](data, count)
+            buffer.append(prefix) catch {
+                buffer.drop()
+                return Err(FsErr.Other)
+            }
+        }
         return Ok(buffer)
     }
 
@@ -706,6 +772,13 @@ pub struct FileIoView {
 @cfg(target_family: "native")
 fn file_transfer(handle: i64, offset: i64, address: usize, size: i64, writing: bool) -> Result[usize, IoErr] {
     if size == 0 { return Ok(0) }
+    let count = file_transfer_raw(handle, offset, address, size, writing)
+    if count < 0 { return Err(file_io_error(fs_error(-count))) }
+    return Ok(builtin.lossy_to[usize](count))
+}
+
+@cfg(target_family: "native")
+fn file_transfer_raw(handle: i64, offset: i64, address: usize, size: i64, writing: bool) -> i64 {
     // rt.collections.bytes.Bytes is repr(C). stream_transfer only
     // borrows data, length and capacity until its blocking job completes.
     // Never commit, resize or release this stack descriptor.
@@ -713,12 +786,10 @@ fn file_transfer(handle: i64, offset: i64, address: usize, size: i64, writing: b
     let header: [5]usize = [address, if writing { n } else { 0 }, n, 0, 0]
     let words = header[..]
     let buffer = builtin.lossy_to[i64](builtin.addr(words.as_ptr()))
-    let count = unsafe {
+    return unsafe {
         if writing { keel_fs_stream_write(handle, offset, buffer) }
         else { keel_fs_stream_read(handle, offset, size, buffer) }
     }
-    if count < 0 { return Err(file_io_error(fs_error(-count))) }
-    return Ok(builtin.lossy_to[usize](count))
 }
 
 @cfg(target_family: "native")
@@ -757,6 +828,9 @@ impl BufFileReader {
     pub fn create(move file: File, capacity: i64) -> BufFileReader { return BufFileReader.new(move file, capacity) }
 
     pub fn read_byte(mut self) -> Result[Option[u8], IoErr] { return self.buffered.read_byte() }
+    pub fn read_buffered(mut self, mut dst: Bytes, limit: i64) -> Result[usize, IoErr] {
+        return self.buffered.read_buffered(mut dst, limit)
+    }
     pub fn read_until(mut self, delim: u8, max_len: i64) -> Result[Option[Bytes], IoErr] {
         return self.buffered.read_until(delim, max_len)
     }
@@ -890,7 +964,9 @@ pub fn io_copy_files(move reader: File, move writer: File, chunk_size: ByteSize)
     return io_copy(FileIoView { handle: reader.handle }, FileIoView { handle: writer.handle }, chunk_size)
 }
 
-pub fn path_join(a: String, b: String) -> String {
+pub fn path_join(left: String, right: String) -> String {
+    let a = native_separators(left)
+    let b = native_separators(right)
     if a == "" { return b }
     if b == "" { return a }
     if unsafe { keel_str_byte_at(b, 0) } == 47 { return b }

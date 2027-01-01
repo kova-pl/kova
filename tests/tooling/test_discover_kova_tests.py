@@ -196,5 +196,75 @@ print("[PASS] " + suite)
         self.assertEqual(list(stage_tmp.iterdir()), [])
 
 
+    def test_glob_semantics_and_non_exponential_backtracking(self) -> None:
+        self.write("tests/glob_suite/a1.kova", "@test\nfn t1() {}\n")
+        self.write("tests/glob_suite/b9.kova", "@test\nfn t2() {}\n")
+        self.write("tests/glob_suite/z_.kova", "@test\nfn t3() {}\n")
+        self.write("tests/glob_suite/]x.kova", "@test\nfn t4() {}\n")
+        self.write("tests/glob_suite/[abc.kova", "@test\nfn t5() {}\n")
+
+        cases = [
+            ("?1.kova", ["tests/glob_suite/a1.kova"]),
+            ("[a-b][0-9].kova", ["tests/glob_suite/a1.kova", "tests/glob_suite/b9.kova"]),
+            ("[!a-b]?.kova", ["tests/glob_suite/]x.kova", "tests/glob_suite/z_.kova"]),
+            ("[^0-9]9.kova", ["tests/glob_suite/b9.kova"]),
+            ("[]a]?.kova", ["tests/glob_suite/]x.kova", "tests/glob_suite/a1.kova"]),
+            ("[abc.kova", ["tests/glob_suite/[abc.kova"]),
+            ("***b9***", ["tests/glob_suite/b9.kova"]),
+        ]
+        for pattern, expected in cases:
+            with self.subTest(pattern=pattern):
+                res = self.run_discover("--root", str(self.root), "tests/glob_suite", "--filter", pattern, "--list", "--json")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(json.loads(res.stdout)["files"], expected)
+
+        # Pathological 12-star mismatch must not suffer exponential backtracking on 32B or 64B inputs.
+        self.write("tests/glob_patho/" + ("a" * 32) + "c.kova", "@test\nfn p1() {}\n")
+        self.write("tests/glob_patho/" + ("a" * 64) + "c.kova", "@test\nfn p2() {}\n")
+        pat = "*a" * 12 + "*b"
+        pres = self.run_discover("--root", str(self.root), "tests/glob_patho", "--filter", pat, "--list", "--json")
+        self.assertEqual(pres.returncode, 0, pres.stderr)
+        self.assertEqual(json.loads(pres.stdout)["files"], [])
+
+    def test_timeout_parallel_and_shard_overflow_bounds(self) -> None:
+        for bad in (
+            ("--timeout", "9223372037"),
+            ("--timeout", "9223372036.855"),
+            ("--timeout", "9223372036854776"),
+            ("--timeout", "9223372036854775.808"),
+            ("--parallel", "9223372036854775808"),
+            ("--shard", "1/9223372036854775808"),
+            ("--shard", "9223372036854775808/9223372036854775808"),
+        ):
+            with self.subTest(bad=bad):
+                res = self.run_discover("--root", str(self.root), *bad)
+                self.assertEqual(res.returncode, 2, f"bad={bad} rc={res.returncode} stderr={res.stderr}")
+
+        # Exact Duration.from_ms i64::MAX / 1_000_000 boundary is accepted in both list and execution modes.
+        ok_timeout = self.run_discover(
+            "--root", str(self.root), "tests/conformance",
+            "--timeout", "9223372036.854", "--list", "--json",
+        )
+        self.assertEqual(ok_timeout.returncode, 0, ok_timeout.stderr)
+        self.assertEqual(len(json.loads(ok_timeout.stdout)["files"]), 3)
+
+        compiler = self.fake_compiler()
+        exec_timeout = self.run_discover(
+            "--root", str(self.root), "tests/conformance",
+            "--filter", "alpha.kova",
+            "--timeout", "9223372036.854",
+            "--compiler", str(compiler),
+        )
+        self.assertEqual(exec_timeout.returncode, 0, exec_timeout.stdout + exec_timeout.stderr)
+
+        # Shard 2 / i64::MAX must return the 2nd suite without overflowing i += shard_total.
+        ok_shard = self.run_discover(
+            "--root", str(self.root), "tests/conformance",
+            "--shard", "2/9223372036854775807", "--list", "--json",
+        )
+        self.assertEqual(ok_shard.returncode, 0, ok_shard.stderr)
+        self.assertEqual(json.loads(ok_shard.stdout)["files"], ["tests/conformance/nested/deep.kova"])
+
+
 if __name__ == "__main__":
     unittest.main()

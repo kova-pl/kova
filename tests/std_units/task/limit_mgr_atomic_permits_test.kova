@@ -1,0 +1,123 @@
+//! Atomic permit fast path tests for LimitMgr.
+//! verify_cmd: "${KOVA_BIN:-./build/kova}" test tests/std_units/task/limit_mgr_atomic_permits_test.kova
+
+package tests.std_units.task
+
+import std.sync.{Channel}
+import std.sync.atomic.{SyncAtomicI64, SyncMemoryOrder}
+import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr, TaskScope, cancel_current, scope, with_cancel_shield}
+import std.time.{Deadline, Duration}
+
+@test("limit_mgr uncontended burst preserves exact admission and permit accounting")
+fn uncontended_burst() {
+    let lim = LimitMgr.new(TaskMgr.isolated(4, 128), 64)
+    let done = SyncAtomicI64.new(0)
+    let mut submitted: i64 = 0
+    while submitted < 640 {
+        let d = done.retain()
+        match lim.spawn(move || {
+            let _ = d.fetch_add(1, SyncMemoryOrder.AcqRel)
+        }) {
+            Ok(_) => {
+                submitted += 1
+            },
+            Err(SpawnErr.Overloaded) => {
+                // Retry once a running worker releases a slot.
+            },
+            Err(_) => {
+                assert_msg(false, "unexpected spawn error in burst")
+            },
+        }
+    }
+    assert_msg(lim.join_all(Deadline.none()), "burst join_all drains")
+    assert_eq(done.load(SyncMemoryOrder.Acquire) catch { -1 }, 640)
+    assert_eq(lim.admitted_count(), 640)
+    assert_eq(lim.active_count(), 0)
+    assert_eq(lim.max_concurrent(), 64)
+    lim.destroy()
+}
+
+@test("limit_mgr enforces permit cap and tracks rejected attempts")
+fn permit_cap_and_rejection() {
+    let gate = Channel[i64].new(8)
+    defer gate.destroy()
+    let lim = LimitMgr.new(TaskMgr.isolated(4, 16), 3)
+
+    let mut i: i64 = 0
+    while i < 3 {
+        assert(lim.spawn(move || {
+            let _ = gate.recv()
+        }).is_ok())
+        i += 1
+    }
+    assert_eq(lim.active_count(), 3)
+    assert_eq(lim.admitted_count(), 3)
+
+    // Saturation must reject and increment rejected_count without losing permits.
+    let r1 = lim.spawn(move || {})
+    let r2 = lim.spawn(move || {})
+    assert(match r1 { Err(SpawnErr.Overloaded) => true, _ => false })
+    assert(match r2 { Err(SpawnErr.Overloaded) => true, _ => false })
+    assert_eq(lim.rejected_count(), 2)
+    assert_eq(lim.active_count(), 3)
+
+    // Release all 3 gated workers.
+    let mut k: i64 = 0
+    while k < 3 {
+        assert(gate.send(k).is_ok())
+        k += 1
+    }
+    assert_msg(lim.join_all(Deadline.none()), "gated workers drain")
+    assert_eq(lim.active_count(), 0)
+    assert_eq(lim.admitted_count(), 3)
+    assert_eq(lim.rejected_count(), 2)
+    lim.destroy()
+}
+
+@test("limit_mgr permit drop, abort, and cancel return permits accurately")
+fn permit_return_and_cancel() {
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let lim = LimitMgr.from_scope(move children, 2)
+
+    // Drop unused permit
+    let p1 = lim.try_spawn_permit[i64]() catch { assert_msg(false, "p1"); return }
+    let p2 = lim.try_spawn_permit[i64]() catch { assert_msg(false, "p2"); return }
+    assert_eq(lim.active_count(), 2)
+    assert(match lim.try_spawn_permit[i64]() { Err(SpawnErr.Overloaded) => true, _ => false })
+    p1.drop()
+    assert_eq(lim.active_count(), 1)
+    assert_eq(lim.admitted_count(), 0)
+    p2.drop()
+    assert_eq(lim.active_count(), 0)
+
+    // Commit one permit and verify admitted + released
+    let p3 = lim.try_spawn_permit[i64]() catch { assert_msg(false, "p3"); return }
+    p3.spawn_with_permit(move || {})
+    assert_msg(lim.join_all(Deadline.none()), "committed permit drains")
+    assert_eq(lim.active_count(), 0)
+    assert_eq(lim.admitted_count(), 1)
+    lim.destroy()
+
+    // Cancel before spawn_with_permit must return reserved permit
+    let mgr2 = TaskMgr.isolated(1, 8)
+    defer mgr2.destroy()
+    let out = Channel[i64].new(4)
+    defer out.destroy()
+    let sres = scope[void](mgr2, Deadline.none(), |s: TaskScope| {
+        assert(s.spawn(move || {
+            let local_m = TaskMgr.local(4)
+            let local_lim = LimitMgr.new(local_m, 1)
+            let perm = local_lim.try_spawn_permit[i64]() catch { assert_msg(false, "perm"); return }
+            cancel_current()
+            perm.spawn_with_permit(move || { assert_msg(false, "canceled permit must not run") })
+            assert_eq(local_lim.active_count(), 0)
+            assert_eq(local_lim.admitted_count(), 0)
+            local_lim.destroy()
+            with_cancel_shield(Duration.from_ms(100), || { let _ = out.send(1) })
+        }).is_ok())
+    })
+    assert(sres.is_ok())
+    assert_eq(out.try_recv() ?? 0, 1)
+}

@@ -200,7 +200,15 @@ impl PermitPool {
 
     @must_use("permit acquisition must be checked")
     pub fn try_acquire(self, count: i64) -> Result[PermitLease, PermitErr] {
-        return self.acquire_claim(count, 0, false)
+        // Keep the non-waiting path statically separate from keel_sync_wait_resource
+        // so @no_suspend callers (including std.task.admission) never inherit suspension.
+        let (permits, claim) = self.prepare_claim(count)
+        let owner = builtin.lossy_to[usize](self.state)
+        let request = builtin.lossy_to[usize](claim)
+        let gate = unsafe { keel_sync_resource_lock(owner) }
+        let status = permit_claim(owner, request, 0, 0, 0)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return self.finish_claim(permits, claim, status)
     }
 
     @must_use("permit acquisition must be checked")
@@ -213,27 +221,19 @@ impl PermitPool {
     @must_use("permit acquisition must be checked")
     pub fn acquire_until(self, count: i64, limit: Deadline) -> Result[PermitLease, PermitErr] {
         let deadline_ns = limit.as_ns()
-        return self.acquire_claim(count, deadline_ns, true)
+        return self.acquire_claim(count, deadline_ns)
     }
 
-    fn acquire_claim(self, count: i64, deadline: i64, wait: bool) -> Result[PermitLease, PermitErr] {
+    fn prepare_claim(self, count: i64) -> (i64, i64) {
         let permits = if count > 0 { count } else { 1 }
-        let owner = builtin.lossy_to[usize](self.state)
         let claim = __alloc_state(builtin.size_of[PermitClaim]())
         assert_msg(claim != 0, "PermitPool claim allocation failed")
         unsafe { ptr_store[PermitClaim](claim, 0, PermitClaim { next: 0, generation: 0, permits: permits }) }
-        let request = builtin.lossy_to[usize](claim)
-        let status = if wait && permits <= self.total {
-            unsafe {
-                keel_sync_wait_resource(owner, permit_claim, request, 0, 0,
-                    keel_task_ambient_cancel(), deadline, true, true, false)
-            }
-        } else {
-            let gate = unsafe { keel_sync_resource_lock(owner) }
-            let result = permit_claim(owner, request, 0, 0, 0)
-            unsafe { keel_sync_resource_unlock(gate) }
-            result
-        }
+        return (permits, claim)
+    }
+
+    fn finish_claim(self, permits: i64, claim: i64, status: i32) -> Result[PermitLease, PermitErr] {
+        let owner = builtin.lossy_to[usize](self.state)
         if status == PERMIT_OK {
             let gate = unsafe { keel_sync_resource_lock(owner) }
             let generation = unsafe { ptr_load[PermitClaim](claim, 0) }.generation
@@ -266,6 +266,24 @@ impl PermitPool {
             keel_sync_resource_unlock(gate)
         }
         return Err(err)
+    }
+
+    fn acquire_claim(self, count: i64, deadline: i64) -> Result[PermitLease, PermitErr] {
+        let (permits, claim) = self.prepare_claim(count)
+        let owner = builtin.lossy_to[usize](self.state)
+        let request = builtin.lossy_to[usize](claim)
+        let status = if permits <= self.total {
+            unsafe {
+                keel_sync_wait_resource(owner, permit_claim, request, 0, 0,
+                    keel_task_ambient_cancel(), deadline, true, true, false)
+            }
+        } else {
+            let gate = unsafe { keel_sync_resource_lock(owner) }
+            let result = permit_claim(owner, request, 0, 0, 0)
+            unsafe { keel_sync_resource_unlock(gate) }
+            result
+        }
+        return self.finish_claim(permits, claim, status)
     }
 
     pub fn release(self, move lease: PermitLease, now_mono_ns: i64) -> Result[i64, PermitErr] {

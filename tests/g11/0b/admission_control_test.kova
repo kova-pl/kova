@@ -1,0 +1,97 @@
+package tests.g11.admission_control
+
+import std.sync.{Channel}
+import std.task.{ProgressProvider as LegacyProvider, DomainPressure, AdmissionPolicy}
+import std.task.admission.{AdmissionMgr, AdaptiveConfig, AdmissionMode, ProgressPublisher, ProgressCell}
+import std.obs.progress.{ProgressProvider, ProgressSnapshotV1}
+import std.task.progress_types.{CONSTRAINT_DEBT, PROGRESS_NET_COMPLETED, PROGRESS_OLDEST_ACTIVE_AGE}
+
+@test("observability exports canonical age, debt, completion and stall evidence")
+fn obs_progress() {
+    let mut source = ProgressProvider.new(1)
+    let active: ProgressSnapshotV1 = source.observe_v1(7, 1, 100, 4, 2, 9)
+    assert_eq(active.coverage_flags, 31)
+    assert_eq(active.unknown_flags, 0)
+    assert_eq(active.net_completed, 4)
+    assert_eq(active.pending_debt, 2)
+    assert_eq(active.oldest_active_age_ns, 9)
+    assert_eq(source.observe_v1(7, 2, 101, 4, 2, 10).constraint_kind, CONSTRAINT_DEBT)
+    let idle = source.observe_v1(7, 3, 102, 4, 0, 10)
+    assert_eq(idle.unknown_flags, PROGRESS_OLDEST_ACTIVE_AGE)
+    let overflow = source.observe_v1(7, 4, 103, 18446744073709551615, 1, 0)
+    assert_eq(overflow.unknown_flags, PROGRESS_NET_COMPLETED)
+}
+
+@test("versioned control rejects replay and freezes on missing, stale, unknown or idle evidence")
+fn versioned_control() {
+    let cfg = AdaptiveConfig {
+        mode: AdmissionMode.Adaptive, min_limit: 1, max_limit: 3, initial_limit: 2,
+        target_rtt_us: 100, backoff_num: 1, backoff_den: 2, sample_window: 1,
+    }
+    assert(AdmissionMgr.new_bounded(cfg, 7, 4, 2).is_none())
+    assert(AdmissionMgr.new_bounded(cfg, 7, 1, 2).is_none())
+    let Some(move manager) = AdmissionMgr.new_bounded(cfg, 7, 5, 2) else { assert(false); return }
+    let mut mgr = move manager
+    let mut publisher = ProgressPublisher.new()
+    let cell: ProgressCell = publisher.reader()
+    let mut source = ProgressProvider.new(2)
+    assert(!mgr.refresh_from_cells(7, 0, cell, 100, 5))
+    assert(publisher.publish(source.observe_v1(7, 50, 100, 3, 1, 5)))
+    assert(mgr.refresh_from_cells(7, 0, cell, 100, 5))
+    assert(!mgr.refresh_from_cells(7, 1, cell, 100, 5))
+    let mut next = source.observe_v1(7, 51, 101, 4, 1, 1)
+    assert(!mgr.apply_progress_snapshot(7, 0, next, 101, 5))
+    next.generation = 8
+    assert(!mgr.apply_progress_snapshot(8, 1, next, 101, 5))
+    next.generation = 7
+    assert(!mgr.apply_progress_snapshot(7, 1, next, 107, 5))
+    next.unknown_flags = 2
+    assert(!mgr.apply_progress_snapshot(7, 1, next, 101, 5))
+    next.unknown_flags = 0
+    next.pending_debt = 0
+    assert(!mgr.apply_progress_snapshot(7, 1, next, 101, 5))
+    assert_eq(mgr.authority().revision, 1)
+    assert_eq(mgr.snapshot().max_inflight, 2)
+    next.pending_debt = 1
+    assert(publisher.publish(next))
+    assert(mgr.refresh_from_cells(7, 1, cell, 101, 5))
+    assert_eq(mgr.snapshot().max_inflight, 3)
+    assert(mgr.apply_progress_snapshot(7, 2, source.observe_v1(7, 52, 102, 5, 1, 1), 102, 5))
+    let key = mgr.authority()
+    assert_eq(key.revision, 3)
+    assert(key.hard + key.reserve <= key.physical)
+    assert_eq(builtin.lossy_to[i64](mgr.adaptive_state().current_limit), key.hard)
+    mgr.close()
+    assert(!mgr.apply_progress_snapshot(7, 3, source.observe_v1(7, 53, 103, 6, 1, 1), 103, 5))
+}
+
+struct CallbackProbe { calls: Channel[i64] }
+
+impl LegacyProvider for CallbackProbe {
+    pub fn sample_pressure(self) -> DomainPressure {
+        self.calls.send(1) catch { assert(false) }
+        return DomainPressure { pending_reclaim: 0, soft_limit: 0, hard_limit: 1, progress_seq: 0 }
+    }
+}
+
+@test("successful and rejected reservations use only cached pressure")
+fn no_callbacks() {
+    let calls = Channel[i64].create(8)
+    defer calls.destroy()
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 1, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 1,
+    })
+    let Some(move registration) = mgr.register_provider(CallbackProbe { calls: calls }) else { assert(false); return }
+    // Unobserved pressure fails closed until an explicit control sample.
+    assert(mgr.try_acquire().is_err())
+    calls.send(0) catch { assert(false) }
+    assert_eq(calls.recv() catch { -1 }, 0)
+    assert_eq(mgr.snapshot().reclaim_backlog, 0)
+    let permit = mgr.try_acquire() catch { assert(false); return }
+    assert(mgr.try_acquire().is_err())
+    permit.complete()
+    calls.send(0) catch { assert(false) }
+    assert_eq(calls.recv() catch { -1 }, 1)
+    assert_eq(calls.recv() catch { -1 }, 0)
+    registration.unregister()
+}

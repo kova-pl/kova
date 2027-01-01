@@ -4,8 +4,8 @@ package kova_stage1
 
 import runtime_abi
 import build_dag.{build_less}
-import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write, driver_unsigned}
-import host_platform.{host_os, hps_absolute, hps_canonical, hps_create_directory, hps_path, hps_real, hps_regular, driver_tool_read, driver_tool_write}
+import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write, driver_positive_i64_bounded}
+import host_platform.{HostDir, HostFile, host_os, hps_absolute, hps_canonical, hps_create_directory, hps_path, hps_real, hps_regular, driver_tool_read, driver_tool_write}
 import build_cas.{BuildCacheFs, keel_fs_os_cache_lock}
 import process.{scratch_directory}
 import std.alloc.{Layout, SystemAllocator}
@@ -228,60 +228,77 @@ fn discover_fnmatch_impl(pat: String, pi: i64, text: String, ti: i64) -> bool {
     let tn = str_len(text)
     let mut p = pi
     let mut t = ti
-    while p < pn {
-        let ch = str_at(pat, p)
-        if ch == 42 {
-            while p < pn && str_at(pat, p) == 42 { p += 1 }
-            if p == pn { return true }
-            let mut k = t
-            while k <= tn {
-                if discover_fnmatch_impl(pat, p, text, k) { return true }
-                k += 1
+    let mut star_p: i64 = -1
+    let mut star_t: i64 = 0
+    while t < tn {
+        if p < pn {
+            let ch = str_at(pat, p)
+            if ch == 42 {
+                while p < pn && str_at(pat, p) == 42 { p += 1 }
+                star_p = p
+                star_t = t
+                continue
             }
-            return false
-        }
-        if t >= tn { return false }
-        if ch == 63 {
-            p += 1
-            t += 1
-            continue
-        }
-        if ch == 91 {
-            let mut close = p + 1
-            let mut negate = false
-            if close < pn && (str_at(pat, close) == 33 || str_at(pat, close) == 94) {
-                negate = true
-                close += 1
+            if ch == 63 {
+                p += 1
+                t += 1
+                continue
             }
-            if close < pn && str_at(pat, close) == 93 { close += 1 }
-            while close < pn && str_at(pat, close) != 93 { close += 1 }
-            if close < pn {
-                let tc = str_at(text, t)
-                let mut matched = false
-                let mut idx = if negate { p + 2 } else { p + 1 }
-                while idx < close {
-                    if idx + 2 < close && str_at(pat, idx + 1) == 45 {
-                        let lo = str_at(pat, idx)
-                        let hi = str_at(pat, idx + 2)
-                        if tc >= lo && tc <= hi { matched = true }
-                        idx += 3
-                    } else {
-                        if tc == str_at(pat, idx) { matched = true }
-                        idx += 1
-                    }
+            if ch == 91 {
+                let mut close = p + 1
+                let mut negate = false
+                if close < pn && (str_at(pat, close) == 33 || str_at(pat, close) == 94) {
+                    negate = true
+                    close += 1
                 }
-                if negate { matched = !matched }
-                if !matched { return false }
-                p = close + 1
+                if close < pn && str_at(pat, close) == 93 { close += 1 }
+                while close < pn && str_at(pat, close) != 93 { close += 1 }
+                if close < pn {
+                    let tc = str_at(text, t)
+                    let mut matched = false
+                    let mut idx = if negate { p + 2 } else { p + 1 }
+                    while idx < close {
+                        if idx + 2 < close && str_at(pat, idx + 1) == 45 {
+                            let lo = str_at(pat, idx)
+                            let hi = str_at(pat, idx + 2)
+                            if tc >= lo && tc <= hi { matched = true }
+                            idx += 3
+                        } else {
+                            if tc == str_at(pat, idx) { matched = true }
+                            idx += 1
+                        }
+                    }
+                    if negate { matched = !matched }
+                    if matched {
+                        p = close + 1
+                        t += 1
+                        continue
+                    }
+                    if star_p >= 0 {
+                        star_t += 1
+                        t = star_t
+                        p = star_p
+                        continue
+                    }
+                    return false
+                }
+            }
+            if ch == str_at(text, t) {
+                p += 1
                 t += 1
                 continue
             }
         }
-        if ch != str_at(text, t) { return false }
-        p += 1
-        t += 1
+        if star_p >= 0 {
+            star_t += 1
+            t = star_t
+            p = star_p
+            continue
+        }
+        return false
     }
-    return t == tn
+    while p < pn && str_at(pat, p) == 42 { p += 1 }
+    return p == pn
 }
 
 fn discover_fnmatch(value: String, pattern: String) -> bool {
@@ -292,10 +309,7 @@ fn discover_fnmatch(value: String, pattern: String) -> bool {
 }
 
 fn discover_is_dir(path: String) -> bool {
-    let fs = unsafe { keel_fs_os_open(path) }
-    if fs == 0 { return false }
-    unsafe { keel_fs_os_destroy(fs) }
-    return true
+    return HostFile.exists(path)
 }
 
 fn discover_strip_trailing_sep(path: String) -> String {
@@ -308,10 +322,10 @@ fn discover_strip_trailing_sep(path: String) -> String {
 
 fn discover_list_names(path: String) -> Result[Vec[String], String] {
     let mut names = Vec[String].new()
-    let directory = unsafe { keel_rt_host_dir_open(path) }
-    if directory == 0 { return Err("cannot enumerate " + path) }
-    defer { unsafe { keel_rt_host_dir_close(directory) } }
+    let Some(dir_handle) = HostDir.open(path) else { return Err("cannot enumerate " + path) }
+    let directory = dir_handle.raw_handle()
     let mut result = Bytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    defer result.drop()
     let kind = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
     while true {
         let name = unsafe { keel_rt_host_dir_next(directory, kind) }
@@ -328,6 +342,7 @@ fn discover_is_symlink(path: String) -> bool {
     let clean = discover_strip_trailing_sep(path)
     if clean == "" || clean == "/" { return false }
     let mut status = Bytes.try_with_capacity(4) catch { return false }
+    defer status.drop()
     let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
     unsafe { *is_link = 0 }
     let _ = unsafe { keel_rt_host_resolve_leaf(clean, is_link) }
@@ -453,10 +468,14 @@ fn discover_shard(suites: []String, shard_index: i64, shard_total: i64) -> Vec[S
     let mut i: i64 = shard_index - 1
     while i < suites.len() {
         out.push(suites[i])
+        if suites.len() - i <= shard_total { break }
         i += shard_total
     }
     return move out
 }
+
+// Maximum millisecond timeout convertible to i64 nanoseconds via Duration.from_ms (i64::MAX / 1_000_000).
+const DISCOVER_MAX_TIMEOUT_MS: i64 = 9223372036854
 
 fn discover_parse_positive_timeout_ms(value: String) -> Option[(i64, String)] {
     let s = trim(value)
@@ -487,8 +506,9 @@ fn discover_parse_positive_timeout_ms(value: String) -> Option[(i64, String)] {
             fi += 1
         }
     }
+    if secs < 0 || secs > (9223372036854775807 - ms) / 1000 { return None }
     let total_ms = secs * 1000 + ms
-    if total_ms <= 0 { return None }
+    if total_ms <= 0 || total_ms > DISCOVER_MAX_TIMEOUT_MS { return None }
     return Some((total_ms, s))
 }
 
@@ -497,11 +517,9 @@ fn discover_parse_shard(value: String) -> Option[(i64, i64)] {
     if find_byte_offset(value, "/", slash + 1).is_some() { return None }
     let left = str_slice(value, 0, slash)
     let right = str_slice(value, slash + 1, str_len(value))
-    let Some(idx_u) = driver_unsigned(left) else { return None }
-    let Some(tot_u) = driver_unsigned(right) else { return None }
-    let idx = builtin.lossy_to[i64](idx_u)
-    let tot = builtin.lossy_to[i64](tot_u)
-    if idx < 1 || tot < 1 || idx > tot { return None }
+    let Some(idx) = driver_positive_i64_bounded(left, 9223372036854775807) else { return None }
+    let Some(tot) = driver_positive_i64_bounded(right, 9223372036854775807) else { return None }
+    if idx > tot { return None }
     return Some((idx, tot))
 }
 
@@ -557,9 +575,10 @@ fn discover_parse_options(argv: []String) -> Result[DiscoverOptions, String] {
             else if name == "--compiler" { opts.compiler = value }
             else if name == "--filter" { opts.filter_glob = value }
             else if name == "--parallel" {
-                let Some(n) = driver_unsigned(value) else { return Err("argument --parallel: must be a positive integer") }
-                if n < 1 { return Err("argument --parallel: must be at least 1") }
-                opts.parallel = builtin.lossy_to[i64](n)
+                let Some(n) = driver_positive_i64_bounded(value, 9223372036854775807) else {
+                    return Err("argument --parallel: must be a positive integer")
+                }
+                opts.parallel = n
             } else if name == "--timeout" {
                 let Some((ms, txt)) = discover_parse_positive_timeout_ms(value) else {
                     return Err("argument --timeout: must be a positive number")
@@ -661,31 +680,38 @@ fn discover_slot_directory() -> String {
     return dir
 }
 
-fn discover_acquire_slot(slot_dir: String, slots: i64) -> (i64, i64) {
-    if slot_dir == "" || slots <= 0 { return (0, 0) }
-    let fs = unsafe { keel_fs_os_open(slot_dir) }
-    if fs == 0 { return (0, 0) }
+@unique
+struct DiscoverSlotGuard {
+    fs: Option[HostFile],
+    lock: i64,
+}
+
+impl Drop for DiscoverSlotGuard {
+    fn drop(move self) -> void {
+        let DiscoverSlotGuard { fs: _fs, lock } = move self
+        if lock != 0 { unsafe { keel_rt_host_unlock_file(lock) } }
+    }
+}
+
+fn discover_acquire_slot(slot_dir: String, slots: i64) -> DiscoverSlotGuard {
+    if slot_dir == "" || slots <= 0 { return DiscoverSlotGuard { fs: None, lock: 0 } }
+    let Some(fs_guard) = HostFile.open(slot_dir) else { return DiscoverSlotGuard { fs: None, lock: 0 } }
+    let fs = fs_guard.raw_handle()
     while true {
         let mut s: i64 = 0
         while s < slots {
             let lock = unsafe { keel_fs_os_cache_lock(fs, i64_text(s), 1) }
-            if lock != 0 { return (fs, lock) }
+            if lock != 0 { return DiscoverSlotGuard { fs: Some(move fs_guard), lock: lock } }
             s += 1
         }
         // If slot 0 lock file could not even be created, the directory is unwritable;
         // fail open to avoid an infinite spin loop.
         if unsafe { keel_fs_os_exists(fs, "0") } == 0 {
-            unsafe { keel_fs_os_destroy(fs) }
-            return (0, 0)
+            return DiscoverSlotGuard { fs: None, lock: 0 }
         }
         unsafe { keel_rt_host_sleep_ms(50) }
     }
-    return (fs, 0)
-}
-
-fn discover_release_slot(fs: i64, lock: i64) {
-    if lock != 0 { unsafe { keel_rt_host_unlock_file(lock) } }
-    if fs != 0 { unsafe { keel_fs_os_destroy(fs) } }
+    return DiscoverSlotGuard { fs: Some(move fs_guard), lock: 0 }
 }
 
 fn discover_alloc_str(text: String) -> (i64, i64) {
@@ -703,6 +729,7 @@ fn discover_take_slot_str(ptr: i64, len: i64) -> String {
     let mut alloc = SystemAllocator.create()
     defer alloc.free(ptr, Layout { size: len, align: 1 })
     let mut b = Bytes.try_with_capacity(len) catch { return "" }
+    defer b.drop()
     let dst = unsafe { builtin.lossy_to[i64](builtin.addr(b.as_mut_ptr())) }
     let _ = unsafe { memcpy(dst, ptr, len) }
     b.set_len(len)
@@ -712,8 +739,7 @@ fn discover_take_slot_str(ptr: i64, len: i64) -> String {
 fn discover_exec_one(root: String, compiler: String, rel: String, source_arg: String,
                      timeout_ms: i64, timeout_text: String, slot_dir: String,
                      shared_slots: i64) -> DiscoverWorkerSlot {
-    let (slot_fs, slot_lock) = discover_acquire_slot(slot_dir, shared_slots)
-    defer discover_release_slot(slot_fs, slot_lock)
+    let _slot_guard = discover_acquire_slot(slot_dir, shared_slots)
     let started = unsafe { keel_monotonic_now_ns() }
     let is_signal = rel == "tests/std_units/signal/signal_test.kova"
     let program = if is_signal { "bash" } else { compiler }
@@ -734,7 +760,8 @@ fn discover_exec_one(root: String, compiler: String, rel: String, source_arg: St
     }
     cmd = cmd.cwd(root).env("KOVA", compiler)
     if timeout_ms > 0 {
-        cmd = cmd.timeout(Duration.from_ms(timeout_ms))
+        let bounded_ms = if timeout_ms > DISCOVER_MAX_TIMEOUT_MS { DISCOVER_MAX_TIMEOUT_MS } else { timeout_ms }
+        cmd = cmd.timeout(Duration.from_ms(bounded_ms))
     }
     let out = cmd.output() catch err {
         let elapsed = (unsafe { keel_monotonic_now_ns() } - started) / 1000000

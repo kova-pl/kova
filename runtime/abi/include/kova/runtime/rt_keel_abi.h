@@ -229,6 +229,12 @@ void keel_io_offload_destroy(int64_t pool);
 int64_t keel_fs_os_open(const char* root);
 int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path);
 const char* keel_fs_os_temp_dir(int64_t fs);
+/* Snapshot is owned by the caller until snapshot_drop. A checked replacement
+ * advances it to the new inode. Negative status requires guarded rollback. */
+uintptr_t keel_fs_os_snapshot(int64_t fs, const char* path);
+void keel_fs_os_snapshot_drop(uintptr_t snapshot);
+int32_t keel_fs_os_replace_checked(int64_t fs, const char* path, uintptr_t snapshot,
+                                   const char* expected, const char* replacement);
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle);
 int64_t keel_fs_cache_crc32(int64_t bytes_handle);

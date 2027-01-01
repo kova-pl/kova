@@ -1,0 +1,81 @@
+package main
+import std.fmt.{fmt_i64}
+import std.task.{TaskMgr, TaskScope, is_canceled}
+import std.sync.{Channel}
+import std.time.{Deadline}
+import std.bytes.bytesize.{ByteSize}
+import std.sync.byte_channel.{ByteBoundedChannel}
+
+@unique
+struct Leaf { started: ByteBoundedChannel[i64], events: ByteBoundedChannel[i64] }
+impl Drop for Leaf {
+    fn drop(move self) {
+        assert(self.started.try_recv().is_err())
+        assert(self.events.try_send(ByteSize.b(1), 2).is_ok())
+    }
+}
+
+@unique
+struct Cascade { leaf: Leaf }
+impl Drop for Cascade {
+    fn drop(move self) {
+        assert(self.leaf.events.try_send(ByteSize.b(1), 1).is_ok())
+    }
+}
+
+fn main() {
+    let mgr = TaskMgr.local(3)
+    defer mgr.destroy()
+    let controller = TaskMgr.isolated(1, 1)
+    defer controller.destroy()
+    let started = ByteBoundedChannel[i64].create(2)
+    defer started.destroy()
+    let ready = ByteBoundedChannel[i64].create(1)
+    defer ready.destroy()
+    let release = Channel[i64].new(2)
+    defer release.destroy()
+    let events = ByteBoundedChannel[i64].create(4)
+    defer events.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let stop = children.handle()
+    let tree = Cascade { leaf: Leaf { started: started, events: events } }
+    // Saturate the sole carrier and both remaining admission slots.
+    // Neither normal job can finish until the observer opens the gate.
+    assert(children.spawn(move || {
+        defer tree.drop()
+        assert(ready.try_send(ByteSize.b(1), 1).is_ok())
+        while !is_canceled() {}
+    }).is_ok())
+    assert(controller.spawn(move || {
+        while ready.try_recv().is_err() {}
+        for i in 0..2 {
+            assert(mgr.spawn(move || {
+                assert(started.try_send(ByteSize.b(1), 1).is_ok())
+                assert_eq(release.recv() catch { -1 }, 1)
+            }).is_ok())
+        }
+        assert_eq(mgr.active(), 3)
+        assert(mgr.spawn(|| {}).is_err())
+        stop.cancel()
+    }).is_ok())
+    let _ = mgr.pump(1)
+    assert(controller.join(Deadline.none()))
+    for i in 0..1000000 { if mgr.completed() == 1 { break } }
+    assert_eq(mgr.completed(), 1)
+    assert_eq(children.active(), 0)
+    assert_eq(mgr.active(), 2)
+    let parent = events.try_recv() catch { -1 }
+    let leaf = events.try_recv() catch { -1 }
+    assert_eq(parent, 1)
+    assert_eq(leaf, 2)
+    assert(events.try_recv().is_err())
+    assert(release.send(1).is_ok())
+    assert(release.send(1).is_ok())
+    assert(mgr.join(Deadline.none()))
+    assert_eq(mgr.completed(), 3)
+    assert(started.try_recv().is_ok())
+    assert(started.try_recv().is_ok())
+    assert_eq(mgr.active(), 0)
+    println("saturated=3 rejected=1 drops=" + fmt_i64(parent) + ","
+        + fmt_i64(leaf) + " held=2 active=" + fmt_i64(mgr.active()))
+}

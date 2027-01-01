@@ -171,10 +171,26 @@ class Kov2046LengthAwareTextTests(unittest.TestCase):
             self.assertNotIn("@keel_str_value_cstr", as_bytes_body)
             self.assertNotIn("@strlen", as_bytes_body)
 
-            # 3. Prove String == String uses length-aware @keel_str_value_eq (never @strcmp).
+            # 3. Prove String == String dispatches through PartialEq.eq (KOV-2056) and that
+            #    the resolved callee lowers to length-aware @keel_str_value_eq (never @strcmp).
             eq_body = extract_llvm_fn_body(ir, "kova_fn_kov2046_ir_str_eq")
-            self.assertIn("@keel_str_value_eq", eq_body)
+            eq_calls = [c for c in re.findall(r"\bcall\b[^\n]*@([A-Za-z0-9_.$]+)", eq_body) if not c.startswith("llvm.")]
+            self.assertEqual(eq_calls, ["kova_fn_std_cmp__String.eq"], eq_body)
             self.assertNotIn("@strcmp", eq_body)
+            cmp_ir_res = subprocess.run(
+                [kova_bin(), "check", str(ROOT / "std" / "cmp" / "cmp.kova"), "--emit-llvm", "--opt=0"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=180,
+            )
+            self.assertEqual(cmp_ir_res.returncode, 0, cmp_ir_res.stdout + cmp_ir_res.stderr)
+            eq_callee_body = extract_llvm_fn_body(cmp_ir_res.stdout, eq_calls[0])
+            callee_calls = [c for c in re.findall(r"\bcall\b[^\n]*@([A-Za-z0-9_.$]+)", eq_callee_body) if not c.startswith("llvm.")]
+            self.assertEqual(callee_calls, ["keel_str_value_eq"], eq_callee_body)
+            self.assertNotIn("@strcmp", eq_callee_body)
+            self.assertNotIn("@strlen", eq_callee_body)
 
             # 4. Prove extern "C" keel_str_concat on String uses @keel_str_value_concat (never C-string @keel_str_concat).
             concat_body = extract_llvm_fn_body(ir, "kova_fn_kov2046_ir_str_concat")

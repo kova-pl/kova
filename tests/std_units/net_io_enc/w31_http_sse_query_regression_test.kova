@@ -1,0 +1,201 @@
+//! Regression tests for HTTP query NUL/UTF-8 decoding, HttpTestClient header
+//! invariants, and fallible SSE formatting/comment streaming.
+
+import std.bytes.{Bytes}
+import std.http.{
+    HttpClientConn,
+    HttpErr,
+    HttpKeepAliveConn,
+    HttpRequest,
+    HttpResponse,
+    HttpRouter,
+    HttpServer,
+    HttpTestClient,
+    HttpTimeouts,
+    RouteParams,
+    SseEvent,
+    SseStream,
+    format_http_request,
+    parse_http_request,
+    parse_query_param,
+    sse_parse,
+}
+import std.task.{TaskMgr}
+import std.time.{Duration}
+
+@test("W31-F1: parse_query_param rejects literal NUL equivalently to %00 and keeps valid fast paths")
+fn test_w31_http_query_decode_nul_and_valid() {
+    assert_eq(parse_query_param("k=a%00b", "k"), None)
+    assert_eq(parse_query_param("k=a\0b", "k"), None)
+    assert_eq(parse_query_param("a\0b=1", "a\0b"), None)
+    assert_eq(parse_query_param("k=a\0%20b", "k"), None)
+    assert_eq(parse_query_param("k=%20a\0b", "k"), None)
+
+    // Unescaped ASCII and multi-byte UTF-8 fast paths remain exact.
+    assert_eq(parse_query_param("k=hello&lang=猫", "k"), Some("hello"))
+    assert_eq(parse_query_param("k=hello&lang=猫", "lang"), Some("猫"))
+    assert_eq(parse_query_param("empty&next=ok", "empty"), Some(""))
+    assert_eq(parse_query_param("m%6fde=hello+%E7%8C%AB", "mode"), Some("hello 猫"))
+}
+
+fn handler_format_request(request: HttpRequest, params: RouteParams) -> Result[HttpResponse, HttpErr] {
+    let headers = request.headers
+    let body_text = request.body_text() catch { "" }
+    let body_bytes = Bytes.from_str(body_text) catch { return Err(HttpErr.OutOfMemory) }
+    let mut req = HttpRequest {
+        method: request.method,
+        path: request.path,
+        query: request.query,
+        headers: headers,
+        body: move body_bytes,
+    }
+    defer req.body.drop()
+    let wire = format_http_request(mut req)?
+    return Ok(HttpResponse.ok(headers + "||" + wire))
+}
+
+@test("W31-F3: HttpTestClient.request maintains no-trailing-CRLF HttpRequest.headers invariant")
+fn test_w31_http_test_client_headers_invariant() {
+    let mut router = HttpRouter.new()
+    defer router.drop()
+    router.get("/ping", handler_format_request)
+    router.post("/items", handler_format_request)
+    let client = HttpTestClient.simple(mut router)
+
+    // 1. GET request without body or content-type
+    let get_res = client.get("/ping")
+    assert_eq(get_res.response.status, 200)
+    let mut parsed_get = parse_http_request("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n") catch {
+        assert_msg(false, "parse_http_request GET failed")
+        return
+    }
+    let expected_get_wire = format_http_request(mut parsed_get) catch {
+        assert_msg(false, "format_http_request GET failed")
+        return
+    }
+    let actual_get = get_res.response.body_text() catch { "" }
+    assert_eq(actual_get, "Host: localhost||" + expected_get_wire)
+
+    // 2. POST JSON with non-empty body
+    let payload = "{\"ok\":true}"
+    let post_res = client.post_json("/items", payload)
+    assert_eq(post_res.response.status, 200)
+    let mut parsed_post = parse_http_request(
+        "POST /items HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+    ) catch {
+        assert_msg(false, "parse_http_request POST failed")
+        return
+    }
+    let expected_post_wire = format_http_request(mut parsed_post) catch {
+        assert_msg(false, "format_http_request POST failed")
+        return
+    }
+    let actual_post = post_res.response.body_text() catch { "" }
+    assert_eq(
+        actual_post,
+        "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: 11||" + expected_post_wire,
+    )
+
+    // 3. POST JSON with empty body
+    let empty_res = client.post_json("/items", "")
+    assert_eq(empty_res.response.status, 200)
+    let mut parsed_empty = parse_http_request(
+        "POST /items HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n",
+    ) catch {
+        assert_msg(false, "parse_http_request empty POST failed")
+        return
+    }
+    let expected_empty_wire = format_http_request(mut parsed_empty) catch {
+        assert_msg(false, "format_http_request empty POST failed")
+        return
+    }
+    let actual_empty = empty_res.response.body_text() catch { "" }
+    assert_eq(
+        actual_empty,
+        "Host: localhost\r\nContent-Type: application/json||" + expected_empty_wire,
+    )
+}
+
+@test("W31-F4: SseEvent.format sanitizes CR/LF/NUL and preserves clean fast path")
+fn test_w31_sse_event_format_exact() {
+    // Clean zero-allocation fast path for id and event.
+    let clean = SseEvent.named("update", "alpha").with_id("evt-1").with_retry(Duration.from_ms(1500))
+    let clean_wire = clean.format() catch {
+        assert_msg(false, "clean SseEvent.format failed")
+        return
+    }
+    assert_eq(clean_wire, "id: evt-1\nevent: update\nretry: 1500\ndata: alpha\n\n")
+
+    // Sanitization path: id strips CR, LF, and NUL; event strips CR and LF.
+    let dirty = SseEvent.named("msg\r\nX: injected\r", "line1\nline2\r\nline3\rline4\n")
+        .with_id("4\0\r\n2")
+    let dirty_wire = dirty.format() catch {
+        assert_msg(false, "dirty SseEvent.format failed")
+        return
+    }
+    assert_eq(
+        dirty_wire,
+        "id: 42\nevent: msgX: injected\ndata: line1\ndata: line2\ndata: line3\ndata: line4\ndata: \n\n",
+    )
+    let parsed = sse_parse(dirty_wire)
+    assert_eq(parsed.len(), 1)
+    assert_eq(parsed.view_at(0, |event| event.id == "42") ?? false, true)
+    assert_eq(parsed.view_at(0, |event| event.event == "msgX: injected") ?? false, true)
+    assert_eq(parsed.view_at(0, |event| event.data == "line1\nline2\nline3\nline4\n") ?? false, true)
+
+    // Empty data emits a single empty data line.
+    let empty_wire = SseEvent.data_only("").format() catch {
+        assert_msg(false, "empty data SseEvent.format failed")
+        return
+    }
+    assert_eq(empty_wire, "data: \n\n")
+}
+
+fn serve_sse_comments(move server: HttpServer) -> Result[void, HttpErr] {
+    let mut srv = move server
+    defer srv.close()
+    let mut conn = srv.accept_conn()?
+    defer conn.close()
+    conn.set_timeouts(HttpTimeouts { read_header_ns: 2000000000, idle_ns: 2000000000 })
+    let Some(move req) = conn.next_request()? else { return Err(HttpErr.Incomplete) }
+    assert_eq(req.path, "/comments")
+    let mut stream = SseStream.open(mut conn, false)?
+    stream.push_comment("")?
+    stream.push_comment("keep-alive")?
+    stream.push_comment("one\ntwo\r\nthree\rfour")?
+    return stream.finish()
+}
+
+@test("W31-F4: SseStream.push_comment formats empty, single-line, and multi-line comments exactly")
+fn test_w31_sse_stream_push_comment_exact() {
+    let server = HttpServer.bind_loopback() catch {
+        assert_msg(false, "HttpServer.bind_loopback failed")
+        return
+    }
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        assert_msg(serve_sse_comments(move server).is_ok(), "serve_sse_comments failed")
+    }).is_ok())
+
+    let client = HttpClientConn.connect_loopback(port) catch {
+        assert_msg(false, "HttpClientConn.connect_loopback failed")
+        return
+    }
+    defer client.close()
+    client.set_timeouts(HttpTimeouts { read_header_ns: 2000000000, idle_ns: 2000000000 })
+    let resp = client.request(.Get, "/comments", "", "") catch {
+        assert_msg(false, "client.request failed")
+        return
+    }
+    assert_eq(resp.status, 200)
+    let body = resp.body_text() catch {
+        assert_msg(false, "resp.body_text failed")
+        return
+    }
+    assert_eq(
+        body,
+        ": \n\n: keep-alive\n\n: one\n: two\n: three\n: four\n\n",
+    )
+}

@@ -1,0 +1,316 @@
+//! Unit tests for 0.5.2 Audit Lane 4 (`052-s-direct-native`):
+//! - B-S4 (ARM64): 16B non-HFA C composites never straddle X7 + stack.
+//! - B-S6 (ARM64): page-by-page 4096B stack-probe loop for frames >= 4096B.
+//! - B-S6 (SysV x86-64): 16B-aligned RBP and slot geometry for even/odd saved GPR counts.
+// verify_cmd: KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std" "${KOVA_BIN:-./build/kova}" test tests/wave052/audit_direct_native/test_direct_native_audit_units.kova --opt=0
+package audit_direct_native_unit_tests
+
+import stage1.direct_aarch64.arm64_abi.{AbiLeaf, abi_stack, abi_stack_slot, gp_leaf}
+import stage1.direct_aarch64.arm64_frame.{Arm64FramePlan}
+import stage1.direct_aarch64.arm64_isa.{CodeBuf, Cond}
+import stage1.direct_common.direct_frame.{ObjFrameEvent, ObjFrameEventKind}
+import stage1.direct_common.direct_types.{DirectAbi}
+import stage1.direct_x86_64.x64_frame.{X64FramePlan, x64_frame_emit_epilogue, x64_frame_emit_prologue}
+import stage1.direct_x86_64.x64_isa.{X64CodeBuf, reg_r12, reg_r13, reg_rbx}
+import stage1.storage.vec.{DomainVec}
+
+fn read_u32_le(code: CodeBuf, off: i64) -> u32 {
+    let b0 = builtin.to[u32](code.buf.at(off) ?? 0)
+    let b1 = builtin.to[u32](code.buf.at(off + 1) ?? 0)
+    let b2 = builtin.to[u32](code.buf.at(off + 2) ?? 0)
+    let b3 = builtin.to[u32](code.buf.at(off + 3) ?? 0)
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn agg16_leaf(off: i64, align16: bool) -> AbiLeaf {
+    return AbiLeaf {
+        off: off, size: 16, fp: false, boolean: false, signed: false,
+        standalone: false, align16: align16, hfa_count: 0,
+    }
+}
+
+fn fp_hfa_leaf(off: i64, size: i64, hfa_count: i64) -> AbiLeaf {
+    return AbiLeaf {
+        off: off, size: size, fp: true, boolean: false, signed: false,
+        standalone: false, align16: false, hfa_count: hfa_count,
+    }
+}
+
+fn assert_true(cond: bool, msg: String) -> Result[void, String] {
+    if !cond { return Err(msg) }
+    return Ok(void)
+}
+
+fn test_arm64_16b_composite_no_x7_straddle() -> Result[void, String] {
+    // 7 scalar GP args (X0..X6) + 8B-aligned 16B composite -> must spill ENTIRE 16B to stack.
+    let leaves = DomainVec[AbiLeaf].new()
+    defer leaves.drop()
+    for i in 0..7 { leaves.push(gp_leaf(i * 8, 8)) }
+    leaves.push(agg16_leaf(56, false))
+    assert_true(abi_stack(leaves, false, false) == 16, "linux 7gp+agg16(align8) must spill full 16B")?
+    assert_true(abi_stack(leaves, true, false) == 16, "darwin 7gp+agg16(align8) must spill full 16B")?
+
+    // Trailing scalar after spilled 16B composite must NOT backfill X7.
+    leaves.push(gp_leaf(72, 8))
+    assert_true(abi_stack(leaves, false, false) == 32, "linux trailing scalar must not backfill X7")?
+    assert_true(abi_stack(leaves, true, false) == 32, "darwin trailing scalar must not backfill X7")?
+
+    // 6 scalar GP args (X0..X5) + 8B-aligned 16B composite -> fits in X6, X7 with 0 stack bytes.
+    let fit = DomainVec[AbiLeaf].new()
+    defer fit.drop()
+    for i in 0..6 { fit.push(gp_leaf(i * 8, 8)) }
+    fit.push(agg16_leaf(48, false))
+    assert_true(abi_stack(fit, false, false) == 0, "6gp+agg16(align8) fits in X6,X7")?
+    assert_true(abi_stack(fit, true, false) == 0, "darwin 6gp+agg16(align8) fits in X6,X7")?
+
+    // 5 scalar GP args (X0..X4) + 8B-aligned 16B composite -> fits in X5, X6 (no even rounding).
+    let odd_fit = DomainVec[AbiLeaf].new()
+    defer odd_fit.drop()
+    for i in 0..5 { odd_fit.push(gp_leaf(i * 8, 8)) }
+    odd_fit.push(agg16_leaf(40, false))
+    odd_fit.push(gp_leaf(56, 8))
+    assert_true(abi_stack(odd_fit, false, false) == 0, "5gp+agg16(align8)+1gp fits in X5..X7")?
+
+    // 5 scalar GP args (X0..X4) + 16B-aligned composite (e.g. i128) on Linux rounds up to X6,X7,
+    // so trailing scalar spills to stack.
+    let odd_a16 = DomainVec[AbiLeaf].new()
+    defer odd_a16.drop()
+    for i in 0..5 { odd_a16.push(gp_leaf(i * 8, 8)) }
+    odd_a16.push(agg16_leaf(40, true))
+    odd_a16.push(gp_leaf(56, 8))
+    assert_true(abi_stack(odd_a16, false, false) == 16, "linux 5gp+i128+1gp rounds i128 to X6,X7")?
+
+    // Stack slot alignment respects align16 flag.
+    let s8 = abi_stack_slot(agg16_leaf(0, false), false)
+    let s16 = abi_stack_slot(agg16_leaf(0, true), false)
+    assert_true(s8.size == 16 && s8.align == 8, "agg16(align8) slot must be size=16 align=8")?
+    assert_true(s16.size == 16 && s16.align == 16, "agg16(align16) slot must be size=16 align=16")?
+    return Ok(void)
+}
+
+fn test_arm64_stack_probe_encoding() -> Result[void, String] {
+    // 0-byte frame: two NOPs
+    let c0 = CodeBuf.with_capacity(64) catch { return Err("oom c0") }
+    defer c0.destroy()
+    c0.nop(); c0.nop()
+    c0.patch_sub_sp_pair(0, 0) catch { return Err("patch 0 failed") }
+    assert_true(read_u32_le(c0, 0) == 0xd503201f, "frame=0 word 0 must be nop")?
+    assert_true(read_u32_le(c0, 4) == 0xd503201f, "frame=0 word 1 must be nop")?
+
+    // Small frame (<4096B): in-place sub sp, sp, #16 + nop
+    let c1 = CodeBuf.with_capacity(64) catch { return Err("oom c1") }
+    defer c1.destroy()
+    c1.nop(); c1.nop(); c1.nop()
+    c1.patch_sub_sp_pair(0, 16) catch { return Err("patch 16 failed") }
+    assert_true(read_u32_le(c1, 0) == 0xd10043ff, "frame=16 word 0 must be sub sp, sp, #16")?
+    assert_true(read_u32_le(c1, 4) == 0xd503201f, "frame=16 word 1 must be nop")?
+
+    // Large frame (4096B): branch to cold stub with sub sp, #4096 + str xzr, [sp] + return branch.
+    let c4k = CodeBuf.with_capacity(128) catch { return Err("oom c4k") }
+    defer c4k.destroy()
+    c4k.nop(); c4k.nop(); c4k.nop()
+    c4k.patch_sub_sp_pair(0, 4096) catch { return Err("patch 4096 failed") }
+    let b0 = read_u32_le(c4k, 0)
+    assert_true((b0 & 0xfc000000) == 0x14000000, "frame=4096 word 0 must be b probe_stub")?
+    assert_true(read_u32_le(c4k, 4) == 0xd503201f, "frame=4096 word 1 must be nop")?
+    assert_true(read_u32_le(c4k, 12) == 0xd14007ff, "probe stub must emit sub sp, sp, #1, lsl #12")?
+    assert_true(read_u32_le(c4k, 16) == 0xf90003ff, "probe stub must emit str xzr, [sp]")?
+    let ret_br = read_u32_le(c4k, 20)
+    assert_true((ret_br & 0xfc000000) == 0x14000000, "probe stub must branch back to at+8")?
+
+    // Multi-page frame (16400B = 4*4096 + 16): loop + subs + b.ne + tail sub + str xzr.
+    let c16k = CodeBuf.with_capacity(128) catch { return Err("oom c16k") }
+    defer c16k.destroy()
+    c16k.emit_stack_probe_sub_sp(16400) catch { return Err("emit probe 16400 failed") }
+    let mut found_sub_4k = false
+    let mut found_str_probe = false
+    let mut found_subs = false
+    let mut found_bne = false
+    let mut found_tail_16 = false
+    let n = c16k.buf.len() / 4
+    for i in 0..n {
+        let ins = read_u32_le(c16k, i * 4)
+        if ins == 0xd14007ff { found_sub_4k = true }
+        if ins == 0xf90003ff { found_str_probe = true }
+        if ins == 0xf1000610 { found_subs = true }
+        if (ins & 0xff00001f) == 0x54000001 { found_bne = true }
+        if ins == 0xd10043ff { found_tail_16 = true }
+    }
+    assert_true(found_sub_4k && found_str_probe && found_subs && found_bne && found_tail_16,
+                "16400B probe must emit 4K sub, str xzr, subs x16, b.ne, and tail sub #16")?
+
+    // Arm64FramePlan.emit_prologue uses probing for >= 4096B frames too.
+    let fp = Arm64FramePlan.fp_only(8192) catch { return Err("fp_only 8192 failed") }
+    let cplan = CodeBuf.with_capacity(128) catch { return Err("oom cplan") }
+    defer cplan.destroy()
+    let evs = DomainVec[ObjFrameEvent].new()
+    defer evs.drop()
+    let _ = fp.emit_prologue(cplan, evs) catch { return Err("emit_prologue 8192 failed") }
+    let mut plan_probed = false
+    for i in 0..(cplan.buf.len() / 4) {
+        if read_u32_le(cplan, i * 4) == 0xf90003ff { plan_probed = true }
+    }
+    assert_true(plan_probed, "Arm64FramePlan.emit_prologue(8192) must probe pages")?
+    return Ok(void)
+}
+
+fn check_sysv_def_cfa_before_fp(plan: X64FramePlan, expected_cfa: i32) -> Result[void, String] {
+    let mut last_cfa: i32 = -1
+    for i in 0..plan.frame_events.len() {
+        let ev = plan.frame_events.index_get(i)
+        match ev.kind {
+            ObjFrameEventKind.DefCfaOffset(off) => { last_cfa = off },
+            ObjFrameEventKind.DefCfaRegister(_) => {
+                return assert_true(last_cfa == expected_cfa, "DefCfaOffset before DefCfaRegister must match entry+pad")
+            },
+            _ => {},
+        }
+    }
+    return Err("missing DefCfaRegister event in SysV prologue")
+}
+
+fn test_sysv_x64_frame_16b_alignment() -> Result[void, String] {
+    // Odd saved GPR count (RBP only): RSP is already 16B-aligned after push rbp.
+    let odd = X64FramePlan.create(DirectAbi.SysVAmd64, 1) catch { return Err("oom odd") }
+    defer odd.destroy()
+    let s_odd = odd.alloc_slot(16, 16)
+    let code_odd = X64CodeBuf.with_capacity(128) catch { return Err("oom code_odd") }
+    defer code_odd.destroy()
+    x64_frame_emit_prologue(odd, code_odd, 0) catch { return Err("odd prologue failed") }
+    assert_true(((-s_odd) & 15) == 0, "odd slot must be 16B multiple")?
+    assert_true(odd.pushed_gpr_count() == 1, "odd pushed_gpr_count must be 1")?
+    assert_true(odd.xmm_save_bytes() == 0, "odd xmm_save_bytes must be 0")?
+    assert_true(odd.incoming_stack_base() == 16, "odd incoming_stack_base must be 16")?
+    assert_true((odd.body_alloc_bytes() & 15) == 0, "odd body_alloc_bytes must be 16B aligned")?
+    check_sysv_def_cfa_before_fp(odd, 16)?
+
+    // Even saved GPR count (RBX + RBP): must emit sub rsp, 8 BEFORE mov rbp, rsp.
+    let even2 = X64FramePlan.create(DirectAbi.SysVAmd64, 2) catch { return Err("oom even2") }
+    defer even2.destroy()
+    even2.mark_gpr_used(reg_rbx())
+    let s_even2 = even2.alloc_slot(16, 16)
+    let code_even2 = X64CodeBuf.with_capacity(128) catch { return Err("oom code_even2") }
+    defer code_even2.destroy()
+    x64_frame_emit_prologue(even2, code_even2, 0) catch { return Err("even2 prologue failed") }
+    assert_true(((-s_even2) & 15) == 0, "even2 slot must be 16B multiple")?
+    assert_true(even2.pushed_gpr_count() == 2, "even2 pushed_gpr_count must be 2")?
+    assert_true(even2.xmm_save_bytes() == 8, "even2 must pad 8B before anchoring RBP")?
+    assert_true(even2.incoming_stack_base() == 32, "even2 incoming_stack_base must be 32")?
+    assert_true((even2.body_alloc_bytes() & 15) == 0, "even2 body_alloc_bytes must be 16B aligned")?
+    assert_true(even2.total_frame_bytes() == 8 + even2.body_alloc_bytes(), "even2 total_frame_bytes includes pad")?
+    check_sysv_def_cfa_before_fp(even2, 32)?
+    x64_frame_emit_epilogue(even2, code_even2, 0)
+
+    // Even saved GPR count (R13 + R12 + RBX + RBP = 4 pushes): pad 8B -> CFA=48.
+    let even4 = X64FramePlan.create(DirectAbi.SysVAmd64, 3) catch { return Err("oom even4") }
+    defer even4.destroy()
+    even4.mark_gpr_used(reg_r13())
+    even4.mark_gpr_used(reg_r12())
+    even4.mark_gpr_used(reg_rbx())
+    let code_even4 = X64CodeBuf.with_capacity(128) catch { return Err("oom code_even4") }
+    defer code_even4.destroy()
+    x64_frame_emit_prologue(even4, code_even4, 0) catch { return Err("even4 prologue failed") }
+    assert_true(even4.pushed_gpr_count() == 4, "even4 pushed_gpr_count must be 4")?
+    assert_true(even4.xmm_save_bytes() == 8, "even4 must pad 8B before anchoring RBP")?
+    assert_true(even4.incoming_stack_base() == 48, "even4 incoming_stack_base must be 48")?
+    assert_true((even4.body_alloc_bytes() & 15) == 0, "even4 body_alloc_bytes must be 16B aligned")?
+    check_sysv_def_cfa_before_fp(even4, 48)?
+    return Ok(void)
+}
+
+fn test_arm64_hfa_no_v7_straddle() -> Result[void, String] {
+    // 7 f64 args (V0..V6) + 2-f64 HFA -> entire HFA spills to stack (16B).
+    let leaves = DomainVec[AbiLeaf].new()
+    defer leaves.drop()
+    for i in 0..7 { leaves.push(fp_hfa_leaf(i * 8, 8, 0)) }
+    leaves.push(fp_hfa_leaf(56, 8, 2))
+    leaves.push(fp_hfa_leaf(64, 8, 0))
+    assert_true(abi_stack(leaves, false, false) == 16, "linux 7f64+Hfa2 must spill full 16B")?
+    assert_true(abi_stack(leaves, true, false) == 16, "darwin 7f64+Hfa2 must spill full 16B")?
+
+    // Trailing f64 scalar must NOT backfill V7.
+    leaves.push(fp_hfa_leaf(72, 8, 0))
+    assert_true(abi_stack(leaves, false, false) == 32, "linux trailing f64 must not backfill V7")?
+    assert_true(abi_stack(leaves, true, false) == 32, "darwin trailing f64 must not backfill V7")?
+
+    // 6 f64 + 2-f64 HFA fits in V6, V7 with 0 stack bytes.
+    let fit = DomainVec[AbiLeaf].new()
+    defer fit.drop()
+    for i in 0..6 { fit.push(fp_hfa_leaf(i * 8, 8, 0)) }
+    fit.push(fp_hfa_leaf(48, 8, 2))
+    fit.push(fp_hfa_leaf(56, 8, 0))
+    assert_true(abi_stack(fit, false, false) == 0, "6f64+Hfa2 fits in V6,V7")?
+    assert_true(abi_stack(fit, true, false) == 0, "darwin 6f64+Hfa2 fits in V6,V7")?
+
+    // 6 f32 + 3-f32 HFA + trailing f32: Linux rounds HFA slot to 8B (12->16 + 8 = 24 -> 32);
+    // Darwin packs at 4B (12 + 4 = 16).
+    let f32s = DomainVec[AbiLeaf].new()
+    defer f32s.drop()
+    for i in 0..6 { f32s.push(fp_hfa_leaf(i * 4, 4, 0)) }
+    f32s.push(fp_hfa_leaf(24, 4, 3))
+    f32s.push(fp_hfa_leaf(28, 4, 0))
+    f32s.push(fp_hfa_leaf(32, 4, 0))
+    f32s.push(fp_hfa_leaf(36, 4, 0))
+    assert_true(abi_stack(f32s, false, false) == 32, "linux 6f32+Hfa3+f32 must align stack slots to 8B")?
+    assert_true(abi_stack(f32s, true, false) == 16, "darwin 6f32+Hfa3+f32 packs at 4B")?
+    return Ok(void)
+}
+
+fn decode_b26_target(inst: u32, pc: i64) -> i64 {
+    let raw = builtin.to[i64](inst & 0x03ffffff)
+    let signed = if (raw & 0x02000000) != 0 { raw - 0x04000000 } else { raw }
+    return pc + signed * 4
+}
+
+fn test_arm64_stack_probe_branch_relaxation() -> Result[void, String] {
+    let code = CodeBuf.with_capacity(1100000) catch { return Err("oom relax buf") }
+    defer code.destroy()
+    // Reserved prologue slot at offset 0..8
+    code.nop()
+    code.nop()
+    // Conditional branch at offset 8 spanning > 1 MiB (262145 NOPs -> forces +4B relaxation).
+    let far_lbl = code.new_label()
+    code.b_cond_label(Cond.Eq, far_lbl)
+    for _ in 0..262145 { code.nop() }
+    code.bind_label(far_lbl)
+    code.ret()
+
+    let old_probe_pc = code.pos()
+    let pc_locs = DomainVec[i64].new()
+    defer pc_locs.drop()
+    pc_locs.push(old_probe_pc)
+    code.patch_sub_sp_pair(0, 16384) catch { return Err("patch 16384 failed") }
+    let relaxed = code.patch_branches_shifting(pc_locs) catch { return Err("relax failed") }
+    assert_true(relaxed == 1, "expected exactly 1 relaxed conditional branch")?
+
+    let new_probe_pc = pc_locs.index_get(0)
+    assert_true(new_probe_pc == old_probe_pc + 4, "probe_pc must shift by +4B after relaxation")?
+
+    let fwd_inst = read_u32_le(code, 0)
+    assert_true((fwd_inst & 0xfc000000) == 0x14000000, "offset 0 must remain B imm26")?
+    assert_true(decode_b26_target(fwd_inst, 0) == new_probe_pc, "forward probe B must target shifted probe_pc")?
+
+    let ret_pc = code.pos() - 4
+    let ret_inst = read_u32_le(code, ret_pc)
+    assert_true((ret_inst & 0xfc000000) == 0x14000000, "probe tail must remain B imm26")?
+    assert_true(decode_b26_target(ret_inst, ret_pc) == 8, "probe return B must target exact at+8")?
+    return Ok(void)
+}
+
+pub fn run_all() -> Result[void, String] {
+    test_arm64_16b_composite_no_x7_straddle()?
+    test_arm64_hfa_no_v7_straddle()?
+    test_arm64_stack_probe_encoding()?
+    test_arm64_stack_probe_branch_relaxation()?
+    test_sysv_x64_frame_16b_alignment()?
+    return Ok(void)
+}
+
+fn main() -> i32 {
+    run_all() catch e {
+        eprintln("FAIL: " + e)
+        return 1
+    }
+    println("PASS: audit_direct_native_units")
+    return 0
+}

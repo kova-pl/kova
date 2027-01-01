@@ -784,7 +784,9 @@ llvm::Value* PirLowerer::emit_simd_op(FnCtx& fctx, unsigned op, llvm::Type* resu
     if (fp && op >= CBPIR_SIMD_AND && op <= CBPIR_SIMD_ROTL) return nullptr;
     if (y->getType() != arr && !(shift && y->getType()->isIntegerTy())) return nullptr;
     auto* rhs = y->getType() == arr ? arr_to_vec(fctx, y) : y;
-    if (!fctx.is_raw_ssa && (op == CBPIR_SIMD_SHL || op == CBPIR_SIMD_LSHR)) {
+    const bool check_arith = !fctx.is_raw_ssa ||
+        (fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u);
+    if (check_arith && (op == CBPIR_SIMD_SHL || op == CBPIR_SIMD_LSHR)) {
         auto* limit = ConstantInt::get(rhs->getType(), elem->getIntegerBitWidth());
         auto* oob = b.CreateICmpUGE(rhs, limit);
         if (oob->getType()->isVectorTy()) oob = b.CreateOrReduce(oob);
@@ -921,11 +923,14 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
             err = "cbpir: integer add/sub/mul on pointer operand in " + fname + " @" + bbname;
             return false;
         }
-        // Raw SSA with explicit nuw/nsw or checked arithmetic with overflow trap
+        // Raw SSA (non-coroutine) or explicit nuw/nsw/NO_OVERFLOW skips overflow traps.
+        // Split coroutine functions ($sl_*) remain raw SSA because of PARAM/SWITCH/BLOCK,
+        // so checked arithmetic must stay active unless an op carries explicit exemption flags.
+        const bool is_sl = fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u;
         const bool no_ov = (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0u;
         const bool has_nuw = ((ins.flags & CBPIR_IF_NUW) != 0u) || (no_ov && is_uns);
         const bool has_nsw = ((ins.flags & CBPIR_IF_NSW) != 0u) || (no_ov && !is_uns);
-        if (fctx.is_raw_ssa || has_nuw || has_nsw) {
+        if ((fctx.is_raw_ssa && !is_sl) || has_nuw || has_nsw) {
             llvm::Value* v = (op == CBPIR_OP_ADD) ? builder_.CreateAdd(lhs.v, rhs.v, "", has_nuw, has_nsw)
                            : (op == CBPIR_OP_SUB) ? builder_.CreateSub(lhs.v, rhs.v, "", has_nuw, has_nsw)
                                                   : builder_.CreateMul(lhs.v, rhs.v, "", has_nuw, has_nsw);
@@ -952,7 +957,9 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
             return true;
         }
         auto* ity = lhs.v->getType();
-        if (!fctx.is_raw_ssa) {
+        const bool check_arith = !fctx.is_raw_ssa ||
+            (fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u);
+        if (check_arith) {
             auto* is_zero = builder_.CreateICmpEQ(rhs.v, llvm::ConstantInt::get(ity, 0));
             emit_trap_if(fctx, is_zero, 4, (op == CBPIR_OP_DIV) ? "division by zero" : "modulo by zero");
             if (!is_uns) {
@@ -981,7 +988,9 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
     if (op == CBPIR_OP_BIT_XOR) { out = {builder_.CreateXor(lhs.v, rhs.v), res_tid, 0}; return true; }
     if (op == CBPIR_OP_SHL || op == CBPIR_OP_SHR) {
         auto* ity = lhs.v->getType();
-        if (!fctx.is_raw_ssa) {
+        const bool check_arith = !fctx.is_raw_ssa ||
+            (fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u);
+        if (check_arith) {
             auto* oob = builder_.CreateICmpUGE(rhs.v, llvm::ConstantInt::get(ity, ity->getIntegerBitWidth()));
             emit_trap_if(fctx, oob, 0, "shift count out of bounds");
         }
@@ -1612,6 +1621,9 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
         if (!build_c_abi_fn_type(c_ret_tid, param_tids, ct->extra_len, expected_ft, ret_abi, param_abis, err)) {
             return false;
         }
+        if (arg_vals.size() != param_abis.size()) {
+            err = "cbpir: c-abi fnptr argument count mismatch"; return false;
+        }
         llvm::SmallVector<llvm::Value*, 12> call_args;
         PirPlace sret_slot{};
         if (ret_abi.mode == CAbiPass::Sret) {
@@ -1626,7 +1638,7 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
         auto gep_off = [&](llvm::Value* base, uint64_t off) {
             return off ? builder_.CreateInBoundsGEP(i8_ty, base, llvm::ConstantInt::get(i64_ty, off)) : base;
         };
-        for (uint32_t i = 0; i < arg_vals.size() && i < param_abis.size(); ++i) {
+        for (uint32_t i = 0; i < arg_vals.size(); ++i) {
             PirVal av = arg_vals[i];
             const auto& pa = param_abis[i];
             if (!coerce_val(fctx, av, param_tids[i], av, err)) return false;
@@ -1643,7 +1655,11 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
                 }
                 call_args.push_back(p);
             } else if (pa.enum_tag_ty) {
-                call_args.push_back(builder_.CreateExtractValue(av.v, {0u}));
+                llvm::Value* tag = builder_.CreateExtractValue(av.v, {0u});
+                if (tag->getType() != pa.enum_tag_ty) {
+                    tag = builder_.CreateIntCast(tag, pa.enum_tag_ty, false);
+                }
+                call_args.push_back(tag);
             } else if (pa.mode != CAbiPass::Direct) {
                 uint64_t al = (pa.mode == CAbiPass::Byval)
                                   ? (fam == CAbiFamily::SysV ? std::max<uint64_t>(8u, pa.layout.align)
@@ -1669,17 +1685,14 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
                 }
             }
         }
-        while (call_args.size() < expected_ft->getNumParams()) {
-            call_args.push_back(llvm::Constant::getNullValue(expected_ft->getParamType(call_args.size())));
-        }
-        if (call_args.size() > expected_ft->getNumParams()) {
-            call_args.resize(expected_ft->getNumParams());
+        if (call_args.size() != expected_ft->getNumParams()) {
+            err = "cbpir: c-abi fnptr lowered argument count mismatch"; return false;
         }
         for (unsigned pi = 0; pi < expected_ft->getNumParams(); ++pi) {
             llvm::Type* ety = expected_ft->getParamType(pi);
             if (call_args[pi]->getType() == ety) continue;
             if (call_args[pi]->getType()->isIntegerTy() && ety->isIntegerTy()) {
-                call_args[pi] = builder_.CreateIntCast(call_args[pi], ety, true);
+                call_args[pi] = builder_.CreateIntCast(call_args[pi], ety, false);
             } else if (call_args[pi]->getType()->isPointerTy() && ety->isIntegerTy()) {
                 call_args[pi] = builder_.CreatePtrToInt(call_args[pi], ety);
             } else if (call_args[pi]->getType()->isIntegerTy() && ety->isPointerTy()) {
@@ -1773,7 +1786,6 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
     auto* ret_ty = types_.get_type(ret_tid, err);
     if (!ret_ty) return false;
 
-    const bool expand_mut_slice = (ct && ct->kind == CBPIR_TY_CLOSURE);
     llvm::SmallVector<llvm::Value*, 8> args;
     llvm::SmallVector<llvm::Type*, 8> arg_tys;
     for (uint32_t i = 0; i < std::max(ins.op1, nparams); ++i) {
@@ -1787,25 +1799,6 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
                 if (!eval_mut_arg(fctx, id, false, av.v, err)) return false;
             } else if (!eval_val(fctx, id, av, err)) return false;
             if (is_block_terminated()) { out = {}; return true; }
-        }
-        const uint32_t param_tid = tid != CBPIR_NONE ? tid : av.type_id;
-        if (expand_mut_slice && !by_ref && is_mut_slice_type(param_tid)) {
-            auto* slice_ty = types_.get_type(param_tid, err);
-            if (!slice_ty) return false;
-            if (av.v && !av.v->getType()->isPointerTy()) {
-                if (!coerce_val(fctx, av, param_tid, av, err)) return false;
-            } else if (!av.v) {
-                av.v = llvm::Constant::getNullValue(slice_ty);
-            }
-            if (!av.v->getType()->isPointerTy()) {
-                llvm::Value* data_ptr = builder_.CreateExtractValue(av.v, {0u});
-                llvm::Value* slice_len = builder_.CreateExtractValue(av.v, {1u});
-                args.push_back(data_ptr);
-                arg_tys.push_back(data_ptr->getType());
-                args.push_back(slice_len);
-                arg_tys.push_back(slice_len->getType());
-                continue;
-            }
         }
         auto* ty = by_ref ? types_.ptr_type() : types_.get_type(tid, err);
         if (!ty) return false;

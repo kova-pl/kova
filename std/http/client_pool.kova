@@ -18,6 +18,10 @@ fn pool_now_ms() -> i64 {
     return Instant.now().as_ns() / 1000000
 }
 
+fn is_http_canceled(error: HttpErr) -> bool {
+    return match error { HttpErr.Canceled => true, _ => false }
+}
+
 pub enum CircuitState {
     Closed,
     Open,
@@ -130,7 +134,7 @@ impl RetryPolicy {
         now_ns: i64,
         canceled: bool,
     ) -> HttpRetryDecision {
-        if error == HttpErr.Canceled {
+        if is_http_canceled(error) {
             return HttpRetryDecision.Stop(HttpErr.Canceled)
         }
         let dl = deadline.as_ns()
@@ -439,7 +443,7 @@ impl PooledConn {
 
     fn exchange_budget(mut self, method: HttpMethod, move request: PreparedRequest, budget: HttpOperationBudget) -> Result[HttpResponse, HttpErr] {
         let response = self.entry.conn.exchange_budget(method, move request, budget) catch error {
-            self.outcome = if error == HttpErr.Canceled { LeaseOutcome.Unused } else { LeaseOutcome.Failed }
+            self.outcome = if is_http_canceled(error) { LeaseOutcome.Unused } else { LeaseOutcome.Failed }
             self.entry.conn.socket.disconnect()
             // Keep the shared base slot in sync; the wire is discarded on failure.
             self.entry.conn.set_timeouts(self.pool.config.timeouts)
@@ -716,7 +720,7 @@ impl HttpClientPool {
                     HttpClientConn.connect_tls_with_deadline(target.host, target.port, TlsClientConfig.new(target.host), budget.deadline)
                 } else { HttpClientConn.connect_with_deadline(target.host, target.port, budget.deadline) }
                 let conn = dial catch error {
-                    let outcome = if error == HttpErr.Canceled { LeaseOutcome.Unused } else { LeaseOutcome.Failed }
+                    let outcome = if is_http_canceled(error) { LeaseOutcome.Unused } else { LeaseOutcome.Failed }
                     self.release(target, outcome, false, None)
                     return Err(PoolErr.Http(error))
                 }

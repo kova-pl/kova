@@ -19,6 +19,10 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     abort();
 }
 
+void kova_heartbeat_set_flight_active(bool active) {
+    (void)active;
+}
+
 static unsigned recorder_lock_attempts;
 static atomic_bool fatal_guard_contended;
 

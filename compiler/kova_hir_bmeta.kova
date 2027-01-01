@@ -1,0 +1,369 @@
+// Declaration-only publication. The parser sees signatures, never provider bodies.
+// Both sides derive the fact key and parameter roles from resolved HIR.
+package kova_stage1
+
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_derive.{hdrv_type_spelling}
+import kova_hir_check_closures.{hir_type_contains_borrowed_slice}
+import abi_flags.{CBPIR_FN_NO_SUSPEND, CBPIR_FN_MAY_SUSPEND}
+import stage1.build_dag_json.{build_quote, build_i64_text, build_json_text, build_json_array, build_json_raw}
+import stage1.hir_facts.fact_contract
+import stage1.hir_facts.fact_wire
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.text.{byte_slice, contains, copy_string}
+
+fn publication_target(target: HirTargetLayout) -> String {
+    return target.triple + " " + build_i64_text(hir_i64(target.ptr_size)) + " little"
+}
+
+fn published_name(hir: TypedHir, f: HirFunc) -> String {
+    let name = hir.pool.sym_text(f.name_sym)
+    if !f.is_method { return name }
+    return hdrv_type_spelling(hir, f.owner_type_id) + "." + name
+}
+
+fn published_type(hir: TypedHir, tid: TypeId) -> String {
+    if tid == HIR_NONE { return "void" }
+    // Canonical keys already recurse through nested callbacks and preserve
+    // their modifiers. Nominals are brought into scope by signature_imports.
+    let key = hir.pool.canonical_type_key(tid)
+    let kb = key.as_bytes()
+    let mut text = ""
+    let mut start = 0
+    let mut token = 0
+    for i in 0..kb.len() {
+        let c = kb[i]
+        if c == 46 { // qualified name
+            text = text + byte_slice(key, start, token)
+            start = i + 1
+            token = start
+        } else if c == 32 || c == 40 || c == 44 || c == 62 || c == 91 || c == 93 {
+            token = i + 1
+        }
+    }
+    return text + byte_slice(key, start, kb.len())
+}
+
+fn signature_imports(hir: TypedHir, pkg: String, tid: TypeId, previous: String) -> String {
+    let mut imports = previous
+    if tid == HIR_NONE { return imports }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM || r.kind == HIR_TY_TRAIT {
+        let dep = hir.pool.sym_text(r.pkg_sym)
+        let line = "import " + dep + ".{" + hir.pool.sym_text(r.name_sym) + "}\n"
+        if dep != "" && dep != pkg && !contains(imports, line) { imports = imports + line }
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_RES || r.kind == HIR_TY_ARRAY ||
+       r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_REF ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_MAYBE_UNINIT ||
+       r.kind == HIR_TY_FNPTR {
+        imports = signature_imports(hir, pkg, r.first, imports)
+    }
+    if r.kind == HIR_TY_RES { imports = signature_imports(hir, pkg, r.second, imports) }
+    for i in 0..hir_i64(r.extra_len) {
+        imports = signature_imports(hir, pkg, hir.pool.extra_at(r.extra_start + hir_u32(i)), imports)
+    }
+    return imports
+}
+
+fn published_role(hir: TypedHir, p: HirParam) -> i64 {
+    if p.is_move { return FACT_PARAM_ROLE_MOVE_HANDOFF }
+    if p.is_mut { return FACT_PARAM_ROLE_BORROW_EXCLUSIVE }
+    if p.is_self || hir_type_contains_borrowed_slice(hir, p.type_id, 0) || hir.pool.is_unique(p.type_id) {
+        return FACT_PARAM_ROLE_BORROW_SHARED
+    }
+    return FACT_PARAM_ROLE_COPY_VALUE
+}
+
+fn published_signature(hir: TypedHir, f: HirFunc, effects_raw: String) -> Result[(String, String), String] {
+    let mut args = ""
+    let mut types = ""
+    let mut names = ""
+    let mut effects = ""
+    let mut effect_names = ""
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        let name = hir.pool.sym_text(p.name_sym)
+        let ty = published_type(hir, p.type_id)
+        let mode = if p.is_move { "move " } else if p.is_mut { "mut " } else { "" }
+        let sep = if i == 0 { "" } else { "," }
+        args = args + sep + mode + name + (if p.is_self { "" } else { ": " + ty })
+        names = names + sep + build_quote(name)
+        types = types + sep + build_quote(mode + ty)
+        if i < 64 && (f.effects_of_param_mask & (1 << builtin.bitcast[u64](i))) != 0 {
+            let comma = if effects == "" { "" } else { "," }
+            effects = effects + comma + build_quote(name)
+            effect_names = effect_names + comma + name
+        }
+    }
+    let ret = published_type(hir, f.ret_type)
+    let no_suspend = (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0
+    let mut decl = if no_suspend { "@no_suspend\n" } else { "" }
+    if hir.attributes.contains("#internal." + hir.module.pkg_name + "." + hir.pool.sym_text(f.name_sym)) { decl = "@internal\n" + decl }
+    if effects != "" { decl = decl + "@effects_of(" + effect_names + ")\n" }
+    decl = decl + "pub fn " + hir.pool.sym_text(f.name_sym) + "(" + args + ") -> " + ret + "\n"
+    if f.is_method { decl = "impl " + published_type(hir, f.owner_type_id) + " {\n" + decl + "}\n" }
+    let record = "{\"name\":" + build_quote(published_name(hir, f)) + ",\"params\":[" + types +
+        "],\"param_names\":[" + names + "],\"ret\":" + build_quote(ret) +
+        (if effects == "" { "" } else { ",\"effects_of\":[" + effects + "]" }) +
+        ",\"no_suspend\":" + (if no_suspend { "true" } else { "false" }) +
+        ",\"l3_entry_abi\":" + build_quote(if no_suspend && effects == "" { "direct" } else { "resumable_l1_anchored" }) + "}"
+    return Ok((decl, published_record(hir, f, record, effects_raw)?))
+}
+
+fn published_record(hir: TypedHir, f: HirFunc, signature: String, effects_raw: String) -> Result[String, String] {
+    let mut scoped = ""
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        let row = hir.pool.type_row(p.type_id)
+        let mut mask: u64 = 0
+        if row.kind == HIR_TY_FNPTR {
+            for j in 0..hir_i64(row.extra_len) {
+                let arg_ty = hir.pool.type_row(hir.pool.extra_at(row.extra_start + hir_u32(j)))
+                if arg_ty.kind == HIR_TY_REF && arg_ty.tag_bits == HIR_REF_SCOPED_MUT {
+                    if j >= 64 { return Err("callback mask exceeds header limit") }
+                    mask = mask | (1 << builtin.bitcast[u64](j))
+                }
+            }
+        }
+        if scoped != "" { scoped = scoped + "," }
+        scoped = scoped + build_i64_text(builtin.bitcast[i64](mask))
+    }
+    return Ok(byte_slice(signature, 0, signature.len() - 1) +
+        ",\"return\":" + build_quote(hir.pool.canonical_type_key(f.ret_type)) +
+        ",\"effect_flags\":" + effects_raw +
+        ",\"effects_of_mask\":" + build_i64_text(builtin.bitcast[i64](f.effects_of_param_mask)) +
+        ",\"scoped_mut_cb_mask\":[" + scoped + "]}")
+}
+
+fn published_callable(f: HirFunc) -> bool {
+    return f.is_pub && !f.is_imported && !f.is_generic && !f.is_extern && !f.is_poly_witness
+}
+
+fn projection_path(hir: TypedHir, tid: TypeId, depth: i64) -> String {
+    if tid == HIR_NONE || depth > 5 { return "" }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_RES { return projection_path(hir, r.first, depth + 1) }
+    if r.kind != HIR_TY_STRUCT || r.def_id == HIR_NONE || hir_i64(r.def_id) >= hir.types.len() { return "" }
+    let td = hir.types.index_get(hir_i64(r.def_id))
+    let mut path = ""
+    for i in 0..hir_i64(td.field_len) {
+        let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if !field.is_pub || !hir_type_contains_borrowed_slice(hir, field.type_id, 0) { continue }
+        if path != "" { return "" } // Multiple fields borrow the aggregate.
+        let sub = projection_path(hir, field.type_id, depth + 1)
+        path = hir.pool.sym_text(field.name_sym) + (if sub == "" { "" } else { "." + sub })
+    }
+    return path
+}
+
+fn required_invalidation(role: i64) -> i64 {
+    let owner = FACT_INV_ON_OWNER_MOVE | FACT_INV_ON_OWNER_WRITE | FACT_INV_ON_OWNER_DROP
+    return if role == FACT_PARAM_ROLE_BORROW_EXCLUSIVE { owner | FACT_INV_ON_CURSOR_ADVANCE } else { owner }
+}
+
+fn published_identity(pkg: String, name: String, record: String) -> Result[StableItemIdentity, String] {
+    let key = bmeta_fact_decl_key(record, "fn")?
+    return Ok(StableItemIdentity { package_path: pkg, item_kind: "fn", canonical_name: name,
+        signature_digest_hex: byte_slice(key, key.len() - 64, key.len()), ir_schema_version: hir_u32(FACT_WIRE_VERSION) })
+}
+
+pub fn hir_publish_callables(hir: TypedHir, pkg: String, target: HirTargetLayout) -> Result[(String, String), String] {
+    let mut decls = ""
+    let mut imports = ""
+    let mut methods = ""
+    let mut funcs = ""
+    let sorted = DomainVec[i64].new()
+    defer sorted.drop()
+    let mut order = sorted
+    for i in 0..hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if !published_callable(f) { continue }
+        let mut j = sorted.len()
+        sorted.push(i)
+        while j > 0 && bmeta_fact_before(published_name(hir, f), published_name(hir, hir.funcs.index_get(sorted.index_get(j - 1)))) {
+            order.index_set(j, sorted.index_get(j - 1))
+            j -= 1
+        }
+        order.index_set(j, i)
+    }
+    let mut rows = ""
+    // The 0.5.0 seed cannot lower omitted aggregate and Option defaults.
+    // Keep these conservative values in sync with fact_contract.kova.
+    let cleanup = PrefixCleanupQuiescenceFact {
+        initialized_prefix: None, frozen: None, cleanup_edges: None, cancel_quiescent: None,
+    }
+    let vf = bmeta_encode_v5_value_facts(HirValueFacts {
+        capabilities: TypeCapabilityFlagsV2 { known: 0, flags: 0 },
+        storage: StorageStrategyKind.UnknownProvenance,
+        modality: AccessKeepaliveFact {
+            access: AccessModalityKind.UnknownConservative,
+            keepalive: KeepaliveKind.UnknownConservative,
+        },
+        interval: None,
+        layout: LayoutWitnessFact {
+            size: None, alignment: None, repr_c: None,
+            in_bounds: false, aligned: false, bit_valid: false, frozen_backing: false,
+        },
+        lifecycle: cleanup,
+    })
+    let caps = DomainVec[HirCaptureEnvFact].new()
+    defer caps.drop()
+    for idx in sorted {
+        let f = hir.funcs.index_get(idx)
+        let (decl, record) = published_signature(hir, f, build_i64_text(builtin.bitcast[i64](f.effect_flags)))?
+        let name = published_name(hir, f)
+        let id = published_identity(pkg, name, record)?
+        decls = decls + decl
+        if f.is_method { methods = methods + (if methods == "" { "" } else { "," }) + record }
+        else { funcs = funcs + (if funcs == "" { "" } else { "," }) + record }
+        let roles = DomainVec[i64].new()
+        defer roles.drop()
+        let mut values = vf
+        let mut proj = HirItemProjectionSummary { defining_package: pkg, defining_symbol: name,
+            return_origin_kind: FACT_RET_ORIGIN_UNKNOWN, return_source_param: None,
+            return_invalidation_mask: None, captures_known: false, precondition_mask: None,
+            handoff_mask: None, exit_drop_mask: None,
+            return_public_path: "", unknown_flags: 0,
+        }
+        if f.is_method { imports = signature_imports(hir, pkg, f.owner_type_id, imports) }
+        imports = signature_imports(hir, pkg, f.ret_type, imports)
+        for i in 0..hir_i64(f.param_len) {
+            let p = hir.params.index_get(hir_i64(f.param_start) + i)
+            imports = signature_imports(hir, pkg, p.type_id, imports)
+            roles.push(published_role(hir, p))
+            values = values + "," + vf
+        }
+        if hir_type_contains_borrowed_slice(hir, f.ret_type, 0) {
+            let link = hir.pool.sym_text(f.link_sym)
+            let mask = hir.attributes.get("$ret_src_mask$" + link) ?? { "" }
+            for i in 0..roles.len() {
+                if i >= 62 || mask != build_i64_text(1 << i) { continue }
+                proj.return_origin_kind = FACT_RET_ORIGIN_PARAM_BORROW
+                proj.return_source_param = Some(i)
+                proj.return_public_path = projection_path(hir, f.ret_type, 0)
+                proj.return_invalidation_mask = Some(required_invalidation(roles.index_get(i)))
+                proj.precondition_mask = Some(FACT_PRECOND_LIVE_INPUT)
+            }
+            if let Some(origin) = hir.attributes.get("$forward_view$" + link) {
+                proj.defining_package = hir.attributes.get("$view_pkg$" + origin) ?? { return Err(FACT_WIRE_ID_ERROR) }
+                proj.defining_symbol = hir.attributes.get("$view_sym$" + origin) ?? { return Err(FACT_WIRE_ID_ERROR) }
+                proj.return_public_path = hir.attributes.get("$view_path$" + origin) ?? { return Err(FACT_WIRE_ID_ERROR) }
+            }
+            // v5 can describe an unknown origin. Preserve inspection of
+            // ambiguous exports, but never accept one as a proven loan.
+            if proj.return_source_param.is_none() { proj.unknown_flags = FACT_UNK_PROJECTION }
+        }
+        let mut function = HirFunctionFacts {
+            effects: FnEffectCostFact {
+                allocation_upper_bound: None, copy_bytes_upper_bound: None,
+                may_suspend: None, may_block: None, may_panic: None,
+                scoped_mut_mask: None, trap_free: false,
+            },
+            cleanup: cleanup,
+        }
+        // A dependent callback has no unconditional non-suspension proof.
+        let suspends = (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 ||
+            (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 ||
+            (f.body_id != HIR_NONE && hir.bodies.index_get(hir_i64(f.body_id)).may_suspend)
+        if suspends || f.effects_of_param_mask == 0 { function.effects.may_suspend = Some(suspends) }
+        rows = rows + (if rows == "" { "" } else { "," }) + "[\"fn\"," + build_quote(name) + "," +
+            build_quote(id.signature_digest_hex) + ",[" + values + "]," +
+            bmeta_encode_v5_function_facts(function) + "," +
+            bmeta_encode_v5_projection_summary(proj, roles, caps) + "]"
+    }
+    let section = bmeta_encode_v5_section(pkg, publication_target(target), "[" + rows + "]")
+    return Ok((imports + decls, "\"package\":" + build_quote(pkg) + ",\"fns\":[" + funcs +
+        "],\"methods\":[" + methods + "],\"structs\":[],\"enums\":[],\"semantic_facts\":" + section))
+}
+
+// Only copied attributes survive the decoder. Recompute each key from the
+// declaration the consumer actually resolved, including receiver mutability.
+pub fn hir_import_callables(hir: TypedHir, summary: String, target: HirTargetLayout) -> Result[void, String] {
+    // Local origins qualify link symbols, while the fact wire uses the declared package.
+    let pkg = build_json_text(summary, "package")
+    let origin = build_json_text(summary, "local_origin")
+    let resolved = if origin == "" { pkg } else { "ki_" + origin + "." + pkg }
+    if resolved != hir.module.pkg_name { return Err(FACT_WIRE_ID_ERROR) }
+    let decoded = bmeta_decode_fact_section(summary, pkg, true)?
+    let Some(move facts) = move decoded else {
+        return Err(FACT_WIRE_ID_ERROR)
+    }
+    defer bmeta_close_facts(move facts)
+    let layout = publication_target(target)
+    if facts.target != layout { return Err(FACT_WIRE_TARGET_ERROR) }
+    // Inferred body effects cannot be recovered from a declaration. Use
+    // their wire value only to reconstruct the digest. Suspension below
+    // comes from the verified function facts, never from these raw flags.
+    let flags = DomainMap[String, String].new()
+    defer flags.drop()
+    for field in ["fns", "methods"] {
+        let records = build_json_array(build_json_raw(summary, field))?
+        defer records.drop()
+        for rec in records {
+            let key = build_json_text(rec, "name")
+            if flags.contains(key) { return Err(FACT_WIRE_ID_ERROR) }
+            let _ = flags.insert(key, build_json_raw(rec, "effect_flags"))
+        }
+    }
+    let mut count = 0
+    for fi in 0..hir.funcs.len() {
+        let mut f = hir.funcs.index_get(fi)
+        if !f.is_header || !f.is_pub || f.is_generic || f.is_extern || f.is_poly_witness { continue }
+        count += 1
+        let name = published_name(hir, f)
+        let raw = flags.get(name) ?? { return Err(FACT_WIRE_ID_ERROR + " for " + name) }
+        let (_, record) = published_signature(hir, f, raw)?
+        let id = published_identity(pkg, name, record)?
+        let proj = bmeta_query_projection_summary(facts, id, layout) ?? { return Err(FACT_WIRE_ID_ERROR + " for " + name) }
+        let function = bmeta_query_function_facts(facts, id) ?? { return Err(FACT_WIRE_ID_ERROR) }
+        if function.effects.may_suspend ?? true {
+            if (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0 { return Err(FACT_WIRE_ID_ERROR) }
+            f.effect_flags = (f.effect_flags & ~HIR_EFF_NO_SUSPEND) | HIR_EFF_MAY_SUSPEND
+            f.cbpir_flags = f.cbpir_flags | CBPIR_FN_MAY_SUSPEND
+            let mut funcs = hir.funcs
+            funcs.index_set(fi, f)
+        }
+        if f.effects_of_param_mask != 0 {
+            let _ = hir.attributes.insert("$published_effects$" + hir.pool.sym_text(f.link_sym), "1")
+        }
+        if !hir_type_contains_borrowed_slice(hir, f.ret_type, 0) {
+            if proj.return_origin_kind == FACT_RET_ORIGIN_PARAM_BORROW || proj.return_source_param.is_some() {
+                return Err(FACT_WIRE_ID_ERROR)
+            }
+            continue
+        }
+        let src = proj.return_source_param ?? { return Err(FACT_WIRE_ID_ERROR) }
+        if facts.wire_version != FACT_WIRE_VERSION || src < 0 || src >= hir_i64(f.param_len) || src >= 62 ||
+           proj.return_origin_kind != FACT_RET_ORIGIN_PARAM_BORROW ||
+           proj.precondition_mask != Some(FACT_PRECOND_LIVE_INPUT) ||
+           (proj.unknown_flags & (FACT_UNK_BLOCKING | FACT_UNK_INVALIDATION | FACT_UNK_TARGET_MISMATCH)) != 0 {
+            return Err(FACT_WIRE_ID_ERROR)
+        }
+        if proj.defining_package == pkg {
+            if proj.defining_symbol != name || proj.return_public_path != projection_path(hir, f.ret_type, 0) {
+                return Err(FACT_WIRE_ID_ERROR)
+            }
+        } else {
+            let origin = hir_mangle_fn_link(proj.defining_package, proj.defining_symbol, false, true, false)
+            if hir.attributes.get("$view_pkg$" + origin) != Some(proj.defining_package) ||
+               hir.attributes.get("$view_sym$" + origin) != Some(proj.defining_symbol) ||
+               hir.attributes.get("$view_path$" + origin) != Some(proj.return_public_path) {
+                return Err(FACT_WIRE_ID_ERROR)
+            }
+        }
+        let role = published_role(hir, hir.params.index_get(hir_i64(f.param_start) + src))
+        let required = required_invalidation(role)
+        if bmeta_query_param_role(facts, id, src) != Some(role) ||
+           ((proj.return_invalidation_mask ?? 0) & required) != required { return Err(FACT_WIRE_ID_ERROR) }
+        let link = hir.pool.sym_text(f.link_sym)
+        let _ = hir.attributes.insert("$view_pkg$" + link, copy_string(proj.defining_package))
+        let _ = hir.attributes.insert("$view_sym$" + link, copy_string(proj.defining_symbol))
+        let _ = hir.attributes.insert("$view_path$" + link, copy_string(proj.return_public_path))
+        let _ = hir.attributes.insert("$ret_src_mask$" + link, build_i64_text(1 << src))
+    }
+    if count != facts.items.len() { return Err(FACT_WIRE_ID_ERROR) }
+    return Ok(void)
+}

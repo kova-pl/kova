@@ -17,19 +17,14 @@ ROOT = Path(__file__).resolve().parents[2]
 EXE = ".exe" if os.name == "nt" else ""
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build" / f"kova{EXE}")).resolve()
 FALLBACK_RE = re.compile(r"^kova [^\s]+ fallback cgu=([^:\s]+):", re.MULTILINE)
-AARCH64_REMAINDER_FALLBACK_RE = re.compile(
+AARCH64_SHIFT128_FALLBACK_RE = re.compile(
     r"fallback cgu=[^:\s]+: direct_aarch64_fallback: "
-    r"(?:float remainder|floating-point remainder \(frem\))(?: in [^\r\n]+)?",
+    r"128-bit shift count(?: in [^\r\n]+)?",
     re.MULTILINE,
 )
-X86_64_PENDING_FALLBACK_RE = re.compile(
+X86_64_SHIFT128_FALLBACK_RE = re.compile(
     r"fallback cgu=[^:\s]+: direct_x86_64_fallback: "
-    r"direct_x86_64: CBPIR body lowering pending on target host",
-    re.MULTILINE,
-)
-X86_64_REMAINDER_FALLBACK_RE = re.compile(
-    r"fallback cgu=[^:\s]+: direct_x86_64_fallback: "
-    r"(?:float remainder|floating-point remainder \(frem\))(?: in [^\r\n]+)?",
+    r"(?:direct_x86_64: 128-bit shift count|direct_x86_64: CBPIR body lowering pending on target host|Win64 opcode 35)(?: in [^\r\n]+)?",
     re.MULTILINE,
 )
 
@@ -40,9 +35,9 @@ import stage1.llvm_ir_lower.{
 }
 import stage1.llvm_lower_cgu.{LilBackendOptions, LilHooks, LilRoots}
 import stage1.pir.cbpir_format.{
-    CBPIR_BLKF_ENTRY, CBPIR_CONST_F64, CBPIR_NONE, CBPIR_OP_CONST, CBPIR_OP_REM, CBPIR_OP_RETURN,
-    CBPIR_TY_F64, CBPIR_TY_VOID, CbpirBlock, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod,
-    CbpirType,
+    CBPIR_BLKF_ENTRY, CBPIR_NONE, CBPIR_OP_PARAM, CBPIR_OP_RETURN, CBPIR_OP_SHL,
+    CBPIR_TY_I128, CBPIR_TY_I64, CBPIR_TY_VOID, CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst,
+    CbpirInternPool, CbpirPod, CbpirType,
 }
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
@@ -62,26 +57,29 @@ fn build_multi_fn_fallback_cbpir() -> Result[stage1.storage.bytes.DomainBytes, S
     defer pool.destroy()
 
     let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID))?
-    let t_f64 = pool.intern_type("f64", prim_type(CBPIR_TY_F64))?
-    // 5.5 and 2.0 in IEEE-754 f64 bit patterns.
-    let c_lhs = pool.intern_const_scalar(4617878467915022336, CBPIR_CONST_F64, t_f64)?
-    let c_rhs = pool.intern_const_scalar(4611686018427387904, CBPIR_CONST_F64, t_f64)?
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let t_i128 = pool.intern_type("i128", prim_type(CBPIR_TY_I128))?
+    let s_lhs = pool.intern_sym("lhs")?
+    let s_rhs = pool.intern_sym("rhs")?
 
     // Emit 8 independent functions so consistent-hash with 2 CGUs populates both shards.
     for idx in 0..8 {
         let name = "shard_fallback_fn_" + fmt_i64(idx)
         let sym = pool.intern_sym(name)?
+        let params_start = builtin.truncate[u32](pool.fields.len())
+        pool.fields.push(CbpirField { name_sym: s_lhs, type_id: t_i64, align: 8, flags: 0 })
+        pool.fields.push(CbpirField { name_sym: s_rhs, type_id: t_i128, align: 16, flags: 0 })
         let insts_start = builtin.truncate[u32](pool.insts.len())
         pool.insts.push(CbpirInst {
-            opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: t_f64,
-            op0: c_lhs, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+            opcode: CBPIR_OP_PARAM, flags: 0, result_id: 0, type_id: t_i64,
+            op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
         })
         pool.insts.push(CbpirInst {
-            opcode: CBPIR_OP_CONST, flags: 0, result_id: 1, type_id: t_f64,
-            op0: c_rhs, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+            opcode: CBPIR_OP_PARAM, flags: 0, result_id: 1, type_id: t_i128,
+            op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
         })
         pool.insts.push(CbpirInst {
-            opcode: CBPIR_OP_REM, flags: 0, result_id: 2, type_id: t_f64,
+            opcode: CBPIR_OP_SHL, flags: 0, result_id: 2, type_id: t_i64,
             op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
         })
         pool.insts.push(CbpirInst {
@@ -103,8 +101,8 @@ fn build_multi_fn_fallback_cbpir() -> Result[stage1.storage.bytes.DomainBytes, S
         let fn_id = builtin.truncate[u32](pool.funcs.len())
         let pod_id = builtin.truncate[u32](pool.pods.len())
         pool.funcs.push(CbpirFuncDecl {
-            name_sym: sym, link_sym: sym, export_sym: CBPIR_NONE, ret_type: t_f64,
-            params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            name_sym: sym, link_sym: sym, export_sym: CBPIR_NONE, ret_type: t_i64,
+            params_start: params_start, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
             flags: 0, pod_index: pod_id, effect_mask: 0,
         })
         pool.pods.push(CbpirPod {
@@ -117,6 +115,8 @@ fn build_multi_fn_fallback_cbpir() -> Result[stage1.storage.bytes.DomainBytes, S
 
     return pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)
 }
+
+extern "C" fn keel_argc() -> i64
 
 fn main() -> i64 {
     let argc = unsafe { keel_argc() }
@@ -276,20 +276,14 @@ class CguShardDirectFallbackTests(unittest.TestCase):
             if "direct_aarch64_fallback:" in run.stderr:
                 self.assertRegex(
                     run.stderr,
-                    AARCH64_REMAINDER_FALLBACK_RE,
-                    f"expected direct AArch64 floating-point remainder fallback:\n{run.stderr}",
-                )
-            elif sys.platform.startswith("linux"):
-                self.assertRegex(
-                    run.stderr,
-                    X86_64_PENDING_FALLBACK_RE,
-                    f"expected direct x86_64 pending-lowering fallback:\n{run.stderr}",
+                    AARCH64_SHIFT128_FALLBACK_RE,
+                    f"expected direct AArch64 128-bit shift fallback:\n{run.stderr}",
                 )
             else:
-                self.assertTrue(
-                    X86_64_PENDING_FALLBACK_RE.search(run.stderr) or
-                    X86_64_REMAINDER_FALLBACK_RE.search(run.stderr),
-                    f"expected direct x86_64 fallback diagnostic:\n{run.stderr}",
+                self.assertRegex(
+                    run.stderr,
+                    X86_64_SHIFT128_FALLBACK_RE,
+                    f"expected direct x86_64 128-bit shift fallback diagnostic:\n{run.stderr}",
                 )
 
             counts = Counter(FALLBACK_RE.findall(run.stderr))

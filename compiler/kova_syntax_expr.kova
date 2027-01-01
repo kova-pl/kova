@@ -33,7 +33,6 @@ fn invoke_block_hook(p: SyntaxParser) -> u32 {
 
 pub fn parse_pattern_list_comma(p: SyntaxParser, close: i64) -> (u32, u32, bool) {
     let items = DomainVec[u32].with_capacity(4)
-    defer items.destroy()
     let mut saw_comma = false
     while !p.at_eof() && p.peek_kind() != close {
         let pstart = p.pos()
@@ -171,7 +170,6 @@ pub fn parse_pattern_atom(p: SyntaxParser) -> u32 {
     if p.consume_kind(TOK_LBRACKET) {
         is_path = true
         let targs = DomainVec[u32].with_capacity(2)
-        defer targs.destroy()
         while !p.at_eof() && p.peek_kind() != TOK_RBRACKET {
             targs.push(syn_parse_type(p))
             if !p.consume_kind(TOK_COMMA) { break }
@@ -216,7 +214,6 @@ pub fn syn_parse_pattern(p: SyntaxParser) -> u32 {
         return first
     }
     let alts = DomainVec[u32].with_capacity(4)
-    defer alts.destroy()
     alts.push(first)
     while p.consume_kind(TOK_PIPE) {
         alts.push(parse_pattern_atom(p))
@@ -384,9 +381,8 @@ fn skip_balanced_until(p: SyntaxParser, close_tok: i64, stop_on_comma: bool) -> 
 
 // ── Call Arguments, Subscripts, Initializers ──────────────────────────────────
 
-fn parse_arg_list(p: SyntaxParser, close: i64, allow_named_and_mut: bool) -> (u32, u32, i64) {
+fn parse_arg_list(p: SyntaxParser, close: i64, allow_named_and_mut: bool, allow_slice_range: bool) -> (u32, u32, i64) {
     let args = DomainVec[u32].with_capacity(4)
-    defer args.destroy()
     let mut max_h: i64 = 0
     while !p.at_eof() && p.peek_kind() != close {
         let astart = p.pos()
@@ -407,9 +403,31 @@ fn parse_arg_list(p: SyntaxParser, close: i64, allow_named_and_mut: bool) -> (u3
             val_h = if vh >= EXPR_HEIGHT_OVERFLOW { EXPR_HEIGHT_OVERFLOW } else { vh + 1 }
             args.push(p.arena.alloc_node(AST_EXPR_ARG, AST_FLAG_MUT, p.span_from(astart), AST_NONE, val, 0, 0))
         } else {
+            if allow_slice_range && p.peek_kind() == TOK_DOTDOT {
+                p.error_at(astart, "E0101", "slice requires a start offset before '..'")
+            }
             let (val, vh) = parse_expr_with_height(p, 1, false, false)
             val_h = vh
-            args.push(val)
+            if allow_slice_range && p.consume_kind(TOK_DOTDOT) {
+                if p.consume_kind(TOK_EQ) {
+                    p.error_at(astart, "E0101", "slice requires a half-open start..end range")
+                }
+                if args.len() != 0 || p.peek_kind() == close || p.peek_kind() == TOK_COMMA {
+                    p.error_at(astart, "E0101", "slice expects one range with both endpoints")
+                    break
+                }
+                let (end, eh) = parse_expr_with_height(p, 1, false, false)
+                val_h = max_i64(vh, eh) + 1
+                // Keep a contiguous argument list for ordinary method checking.
+                let pair = p.arena.push_extra(val)
+                let _end_arg = p.arena.push_extra(end)
+                args.push(p.arena.alloc_node(AST_EXPR_RANGE, AST_FLAG_NONE, p.span_from(astart), val, end, pair, 0))
+                if p.peek_kind() == TOK_COMMA && p.peek_kind_at(1) != close {
+                    p.error_at(astart, "E0101", "slice expects just one range")
+                }
+            } else {
+                args.push(val)
+            }
         }
         if val_h >= EXPR_HEIGHT_OVERFLOW {
             max_h = EXPR_HEIGHT_OVERFLOW
@@ -430,7 +448,6 @@ fn parse_arg_list(p: SyntaxParser, close: i64, allow_named_and_mut: bool) -> (u3
 
 fn parse_array_or_repeat_lit(p: SyntaxParser, start: i64) -> (u32, i64) {
     let items = DomainVec[u32].with_capacity(4)
-    defer items.destroy()
     let mut flags: u16 = AST_FLAG_NONE
     let mut max_child_h: i64 = 0
     while !p.at_eof() && p.peek_kind() != TOK_RBRACKET {
@@ -473,7 +490,6 @@ fn parse_array_or_repeat_lit(p: SyntaxParser, start: i64) -> (u32, i64) {
 
 fn parse_subscript_or_type_args(p: SyntaxParser, start: i64, base: u32) -> (u32, i64) {
     let items = DomainVec[u32].with_capacity(4)
-    defer items.destroy()
     let mut flags: u16 = AST_FLAG_NONE
     let mut max_item_h: i64 = 0
     while !p.at_eof() && p.peek_kind() != TOK_RBRACKET {
@@ -557,7 +573,6 @@ fn parse_subscript_or_type_args(p: SyntaxParser, start: i64, base: u32) -> (u32,
 
 fn parse_struct_initializer(p: SyntaxParser, start: i64, target: u32) -> (u32, i64) {
     let fields = DomainVec[u32].with_capacity(4)
-    defer fields.destroy()
     let mut max_field_h: i64 = 0
     while !p.at_eof() && p.peek_kind() != TOK_RBRACE {
         let fstart = p.pos()
@@ -617,7 +632,6 @@ fn parse_field_projection_expr(p: SyntaxParser, start: i64) -> u32 {
     let _open = p.expect_kind(TOK_LPAREN, "`(` in field projection")
     let root_ty = syn_parse_primary_type(p)
     let hops = DomainVec[u32].with_capacity(4)
-    defer hops.destroy()
     while p.consume_kind(TOK_DOT) {
         if p.peek_kind() == TOK_IDENT {
             hops.push(p.arena.intern_str(p.peek_text()))
@@ -639,7 +653,6 @@ fn parse_field_of_expr(p: SyntaxParser, start: i64) -> u32 {
     let root_ty = syn_parse_primary_type(p)
     let _comma = p.expect_kind(TOK_COMMA, "`,` after root type in `Field.of`")
     let hops = DomainVec[u32].with_capacity(4)
-    defer hops.destroy()
     while p.consume_kind(TOK_DOT) {
         if p.peek_kind() == TOK_IDENT {
             hops.push(p.arena.intern_str(p.peek_text()))
@@ -660,7 +673,6 @@ fn parse_field_of_expr(p: SyntaxParser, start: i64) -> u32 {
 fn parse_template_expr(p: SyntaxParser, start: i64, tag_text: String) -> (u32, i64) {
     let tag_id = p.arena.intern_str(tag_text)
     let parts = DomainVec[u32].with_capacity(4)
-    defer parts.destroy()
     let mut max_child_h: i64 = 0
     while !p.at_eof() && p.peek_kind() != TOK_TEMPLATE_END {
         let pstart = p.pos()
@@ -709,7 +721,6 @@ fn parse_template_expr(p: SyntaxParser, start: i64, tag_text: String) -> (u32, i
 
 fn parse_closure_expr(p: SyntaxParser, start: i64, flags: u16) -> (u32, i64) {
     let params = DomainVec[u32].with_capacity(4)
-    defer params.destroy()
     if !p.consume_kind(TOK_OROR) {
         let _open = p.expect_kind(TOK_PIPE, "`|` before closure parameters")
         while !p.at_eof() && p.peek_kind() != TOK_PIPE {
@@ -747,7 +758,6 @@ fn parse_closure_expr(p: SyntaxParser, start: i64, flags: u16) -> (u32, i64) {
     let p_len = syn_to_u32(params.len())
     let p_start = if p_len > 0 { p.arena.push_extra_vec(params) } else { 0 }
     let hdr = DomainVec[u32].with_capacity(4)
-    defer hdr.destroy()
     hdr.push(p_start)
     hdr.push(p_len)
     hdr.push(ret_ty)
@@ -781,7 +791,6 @@ fn parse_if_expr(p: SyntaxParser, first_start: i64) -> (u32, i64) {
     let d_now = p.state.index_get(PSTATE_EXPR_DEPTH)
     let base_ancestors = if d_now > 0 { d_now - 1 } else { 0 }
     let branches = DomainVec[IfBranchFrame].with_capacity(4)
-    defer branches.destroy()
     let mut cur_start = first_start
     let mut final_else: u32 = AST_NONE
     let mut final_else_h: i64 = 0
@@ -837,7 +846,7 @@ fn parse_if_expr(p: SyntaxParser, first_start: i64) -> (u32, i64) {
                     is_let: is_let,
                     cond_or_pat: cond_or_pat,
                     let_expr: let_expr,
-                    then_block: then_block,
+                    then_block: then_block
                 })
             }
         }
@@ -912,7 +921,6 @@ fn parse_match_expr(p: SyntaxParser, start: i64) -> (u32, i64) {
     }
     let _open = p.expect_kind(TOK_LBRACE, "`{` before match arms")
     let arms = DomainVec[u32].with_capacity(4)
-    defer arms.destroy()
     p.skip_semis()
     while !p.at_eof() && p.peek_kind() != TOK_RBRACE {
         let astart = p.pos()
@@ -987,7 +995,6 @@ fn parse_select_expr(p: SyntaxParser, start: i64) -> (u32, i64) {
     let biased: u32 = if p.consume_kw("biased") { 1 } else { 0 }
     let _open = p.expect_kind(TOK_LBRACE, "`{` before select arms")
     let arms = DomainVec[u32].with_capacity(4)
-    defer arms.destroy()
     let mut max_child_h: i64 = 0
     p.skip_semis()
     while !p.at_eof() && p.peek_kind() != TOK_RBRACE {
@@ -1005,7 +1012,7 @@ fn parse_select_expr(p: SyntaxParser, start: i64) -> (u32, i64) {
         let mut args_len: u32 = 0
         let mut args_h: i64 = 0
         if !str_eq(op_text, "canceled") && p.consume_kind(TOK_LPAREN) {
-            let (s, l, ah) = parse_arg_list(p, TOK_RPAREN, false)
+            let (s, l, ah) = parse_arg_list(p, TOK_RPAREN, false, false)
             args_start = s
             args_len = l
             args_h = ah
@@ -1030,7 +1037,6 @@ fn parse_select_expr(p: SyntaxParser, start: i64) -> (u32, i64) {
             max_child_h = max_i64(max_child_h, max_i64(args_h, body_h) + 1)
         }
         let hdr = DomainVec[u32].with_capacity(3)
-        defer hdr.destroy()
         hdr.push(args_start)
         hdr.push(args_len)
         hdr.push(body)
@@ -1056,7 +1062,6 @@ fn parse_select_expr(p: SyntaxParser, start: i64) -> (u32, i64) {
 fn parse_with_expr(p: SyntaxParser, start: i64) -> (u32, i64) {
     let _open = p.expect_kind(TOK_LPAREN, "`(` before with bindings")
     let bindings = DomainVec[u32].with_capacity(4)
-    defer bindings.destroy()
     let mut max_child_h: i64 = 1
     while !p.at_eof() && p.peek_kind() != TOK_RPAREN {
         let bstart = p.pos()
@@ -1150,7 +1155,6 @@ fn parse_atom(p: SyntaxParser, before_block: bool, match_subject: bool) -> (u32,
         }
         if p.consume_kind(TOK_COMMA) {
             let items = DomainVec[u32].with_capacity(4)
-            defer items.destroy()
             items.push(first)
             let mut max_h: i64 = first_h
             while !p.at_eof() && p.peek_kind() != TOK_RPAREN {
@@ -1332,7 +1336,6 @@ fn parse_prefix_and_postfix(p: SyntaxParser, before_block: bool, match_subject: 
     let d_now = p.state.index_get(PSTATE_EXPR_DEPTH)
     let base_ancestors = if d_now > 0 { d_now - 1 } else { 0 }
     let ustack = DomainVec[UnaryFrame].with_capacity(4)
-    defer ustack.destroy()
     let mut entered: i64 = 0
     let mut depth_exceeded = already_overflowed
 
@@ -1501,7 +1504,8 @@ fn parse_prefix_and_postfix(p: SyntaxParser, before_block: bool, match_subject: 
                 }
                 let _close = p.expect_kind(TOK_RPAREN, "closing delimiter after arguments")
             } else {
-                let (args_start, args_len, args_h) = parse_arg_list(p, TOK_RPAREN, true)
+                let slice_call = last_kind == AST_EXPR_FIELD && str_eq(p.arena.str_at(p.arena.node(value).data1), "slice")
+                let (args_start, args_len, args_h) = parse_arg_list(p, TOK_RPAREN, true, slice_call)
                 if args_h >= EXPR_HEIGHT_OVERFLOW {
                     depth_exceeded = true
                     leave_expr_n(p, entered)
@@ -1735,7 +1739,6 @@ fn parse_expr_with_height(p: SyntaxParser, min_prec: i64, before_block: bool, ma
     defer p.leave_expr()
 
     let stack = DomainVec[PrattFrame].with_capacity(8)
-    defer stack.destroy()
 
     let mut cur_start = start
     let (mut cur, mut cur_h) = parse_prefix_and_postfix(p, before_block, match_subject, false)
@@ -1822,7 +1825,7 @@ fn parse_expr_with_height(p: SyntaxParser, min_prec: i64, before_block: bool, ma
                 op_kind: k,
                 next_min_prec: next_min,
                 catch_bind: catch_bind,
-                start: cur_start,
+                start: cur_start
             })
         }
 
@@ -1908,7 +1911,7 @@ pub fn syntax_parser_from_stream(stream: SyntaxTokenStream, start: i64, file_id:
         file_id: file_id,
         state: state,
         block_hook: None,
-        expr_hook: None,
+        expr_hook: None
     }
 }
 
@@ -1931,6 +1934,6 @@ pub fn syntax_parser_from_raw_handles(tok_kinds: i64, tok_texts: i64, tok_lines:
         file_id: file_id,
         state: state,
         block_hook: None,
-        expr_hook: None,
+        expr_hook: None
     }
 }

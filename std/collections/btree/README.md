@@ -25,7 +25,9 @@ pub trait Ord: Eq + PartialOrd {
 `std.cmp` provides implementations for `i8`, `i16`, `i32`, `i64`, `i128`,
 `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `bool`, `char`, and
 `String`. `std.collections` provides `Ord` for `ByteKey`, `PairKey[A, B]`, and
-effect-checked `StableKey[T]` (via `StableOrdKey.stable_cmp`).
+`OrderedStableKey[T]` for `T: StableOrdKey`. Its equality follows `stable_cmp`.
+Use `StableKey[T]` for keys implementing both `StableHashKey` and `StableOrdKey`.
+For these keys, `stable_equal` must agree with `stable_cmp`.
 
 Types that implement only `PartialOrd` (such as `f32` and `f64`, where `NaN`
 breaks totality and reflexivity) are rejected at compile time.
@@ -85,9 +87,12 @@ Core operations:
 - Non-Copy `@unique` keys and values are supported across `insert`, `upsert`,
   `replace`, `insert_observed`, `get`, `get_mut`, `contains`, `remove`,
   `remove_entry`, `clear`, `validate`, and automatic RAII `Drop`.
-- By-value snapshot projections (`entries`, `keys`, `values`, `range`, `first`,
-  `last`, etc.) are copy-only and reject `@unique` payloads at compile time
-  (`E0713`).
+- Key snapshots (`keys`, `rev_keys`, `first_key`, `last_key`) require `K: Copy`.
+  Entry snapshots, ranges, and `values` require both `K: Copy` and `V: Copy`.
+  Missing bounds produce `E0210`. Set snapshots require `T: Copy`.
+- For non-Copy keys, borrow `let slot = tree.key_slot_at(rank)` and inspect
+  `if let Some(key) = slot[0]` in place. Use `value_at` or `value_at_mut` for
+  values, or `drain` to transfer ownership of all items in ascending order.
 - Even if a custom `Ord` implementation violates totality, antisymmetry, or
   transitivity (for example, a cyclic order), structural operations maintain
   node-slot bounds and 1-to-1 bijection with value slots without out-of-bounds
@@ -95,7 +100,7 @@ Core operations:
 
 `clear_with`, `clear_with_keyed`, `clear_keys_with`, `destroy_with`,
 `destroy_with_keyed`, and `destroy_keys_with` run explicit cleanup callbacks in
-ascending key order for Copy handles when manual finalization is desired.
+ascending key order with borrowed keys or values before clearing the tree.
 
 ## BTreeSet
 
@@ -111,3 +116,6 @@ Run `tests/dwu/043/run_tests.sh`, `tests/std_units/collections/btree_ord_migrati
 and `tests/kov2059/btree_ord_negative.py`.
 
 See `btree_contract.kova` for the reference-only Kova surface.
+
+See [map and set traversal](../ITERATION.md) for read-only key slots,
+exclusive value views and ownership transfer in ascending order.

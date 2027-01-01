@@ -1,0 +1,57 @@
+package http_admission_test
+
+import std.http
+import std.task.{AdmissionMgr, AdmissionPolicy, TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+
+const TEST_TIMEOUT_NS: i64 = 12000000000
+
+struct UnexpectedHandler {}
+
+impl HttpPeerHandler for UnexpectedHandler {
+    @no_suspend
+    fn handle(self, move request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+        assert(false)
+        return Ok(HttpResponse.ok(""))
+    }
+}
+
+fn check_overload(limit: i64, expected: String) -> Result[void, HttpErr] {
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    let shutdown = ServerShutdown.create()?
+    defer shutdown.close()
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 1, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0,
+    })
+    let held = mgr.try_acquire() catch { assert(false); return Ok(void) }
+    let admission = mgr.handle()
+    let mut server = (HttpServer.bind_loopback()?).with_limits(HttpLimits { body_bytes: limit })
+    let port = server.port()
+    assert(runner.spawn(move mut || {
+        defer server.close()
+        assert(server.serve_with_admission(shutdown, workers, HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }, admission, UnexpectedHandler {}).is_ok())
+    }).is_ok())
+    defer shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+    let client = HttpClientConn.connect_loopback(port)?
+    defer client.close()
+    client.set_timeouts(HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 })
+    let response = client.get("/zero")?
+    assert_eq(response.status, 503)
+    assert_eq(header_value(response.headers, "Retry-After") ?? { "" }, "1")
+    assert_eq(response.body_text()?, expected)
+    held.complete()
+    let deadline = monotonic_now_ns() + TEST_TIMEOUT_NS
+    shutdown.signal(Deadline.at_ns(deadline))
+    assert(runner.join(Deadline.at_ns(deadline)))
+    return Ok(void)
+}
+
+@test("overload preserves Retry-After at the response body limit")
+fn test_overload_body_limit() {
+    assert(check_overload(0, "").is_ok())
+    assert(check_overload(18, "").is_ok())
+    assert(check_overload(19, "Service Unavailable").is_ok())
+}

@@ -29,21 +29,69 @@ import std.net.{NetErr, TcpListener, TcpStream}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, scope, with_cancel_shield}
 import std.time.{Deadline, Duration, now_mono_ns}
+import std.tls.{TlsErr}
 
 extern "C" fn keel_rt_audit_live_handles() -> i64
 
 const MS: i64 = 1000000
 
+fn net_err_matches(actual: NetErr, expected: NetErr) -> bool {
+    return match (actual, expected) {
+        (NetErr.BindFailed, NetErr.BindFailed) => true,
+        (NetErr.ConnectFailed, NetErr.ConnectFailed) => true,
+        (NetErr.AcceptFailed, NetErr.AcceptFailed) => true,
+        (NetErr.IoFailed, NetErr.IoFailed) => true,
+        (NetErr.Timeout, NetErr.Timeout) => true,
+        (NetErr.Canceled, NetErr.Canceled) => true,
+        (NetErr.BadDns, NetErr.BadDns) => true,
+        (NetErr.BadFrame, NetErr.BadFrame) => true,
+        (NetErr.FrameTooLarge, NetErr.FrameTooLarge) => true,
+        (NetErr.OutOfMemory, NetErr.OutOfMemory) => true,
+        _ => false,
+    }
+}
+
+fn tls_err_matches(actual: TlsErr, expected: TlsErr) -> bool {
+    return match (actual, expected) {
+        (TlsErr.BackendUnavailable, TlsErr.BackendUnavailable) => true,
+        (TlsErr.BadConfig, TlsErr.BadConfig) => true,
+        (TlsErr.VerificationFailed, TlsErr.VerificationFailed) => true,
+        (TlsErr.HandshakeFailed, TlsErr.HandshakeFailed) => true,
+        (TlsErr.IoFailed, TlsErr.IoFailed) => true,
+        (TlsErr.Canceled, TlsErr.Canceled) => true,
+        (TlsErr.TimedOut, TlsErr.TimedOut) => true,
+        (TlsErr.OutOfMemory, TlsErr.OutOfMemory) => true,
+        _ => false,
+    }
+}
+
+fn http_err_matches(actual: HttpErr, expected: HttpErr) -> bool {
+    return match (actual, expected) {
+        (HttpErr.Malformed, HttpErr.Malformed) => true,
+        (HttpErr.Incomplete, HttpErr.Incomplete) => true,
+        (HttpErr.TrailingData, HttpErr.TrailingData) => true,
+        (HttpErr.UnsupportedTransferEncoding, HttpErr.UnsupportedTransferEncoding) => true,
+        (HttpErr.MessageTooLarge, HttpErr.MessageTooLarge) => true,
+        (HttpErr.OutOfMemory, HttpErr.OutOfMemory) => true,
+        (HttpErr.InvalidPort, HttpErr.InvalidPort) => true,
+        (HttpErr.Timeout, HttpErr.Timeout) => true,
+        (HttpErr.Canceled, HttpErr.Canceled) => true,
+        (HttpErr.Network(actual_net), HttpErr.Network(expected_net)) => net_err_matches(actual_net, expected_net),
+        (HttpErr.Tls(actual_tls), HttpErr.Tls(expected_tls)) => tls_err_matches(actual_tls, expected_tls),
+        _ => false,
+    }
+}
+
 fn is_pool_timeout(move res: Result[HttpResponse, PoolErr]) -> bool {
     return match move res {
-        Err(PoolErr.Http(error)) => error == HttpErr.Timeout,
+        Err(PoolErr.Http(error)) => http_err_matches(error, HttpErr.Timeout),
         _ => false,
     }
 }
 
 fn is_pool_incomplete(move res: Result[HttpResponse, PoolErr]) -> bool {
     return match move res {
-        Err(PoolErr.Http(error)) => error == HttpErr.Incomplete,
+        Err(PoolErr.Http(error)) => http_err_matches(error, HttpErr.Incomplete),
         _ => false,
     }
 }
@@ -210,7 +258,7 @@ fn test_clock_total_deadline_across_phases() -> void {
     let mut c_total = VirtualClock.new(start)
     let r_total = run_virtual_phases(mut c_total, total_100ms, 40, 30, 20, 25, 3)
     assert(!r_total.ok)
-    assert(r_total.err == HttpErr.Timeout)
+    assert(http_err_matches(r_total.err, HttpErr.Timeout))
     assert_eq(r_total.stages_started, 4)
     assert_eq(r_total.final_now_ns, start + 100 * MS)
 
@@ -219,7 +267,7 @@ fn test_clock_total_deadline_across_phases() -> void {
     let mut c_exp = VirtualClock.new(start)
     let r_exp = run_virtual_phases(mut c_exp, expired, 40, 30, 20, 25, 3)
     assert(!r_exp.ok)
-    assert(r_exp.err == HttpErr.Timeout)
+    assert(http_err_matches(r_exp.err, HttpErr.Timeout))
     assert_eq(r_exp.stages_started, 0)
 }
 
@@ -233,21 +281,21 @@ fn test_clock_parent_cancellation() -> void {
     let mut c0 = VirtualClock.with_cancel_at(start, start)
     let r0 = run_virtual_phases(mut c0, budget, 10, 10, 10, 10, 1)
     assert(!r0.ok)
-    assert(r0.err == HttpErr.Canceled)
+    assert(http_err_matches(r0.err, HttpErr.Canceled))
     assert_eq(r0.stages_started, 0)
 
     // 2. Parent cancels between connect (40ms) and TLS (at t=start+35ms) -> stops before TLS.
     let mut c1 = VirtualClock.with_cancel_at(start, start + 35 * MS)
     let r1 = run_virtual_phases(mut c1, budget, 40, 30, 20, 25, 2)
     assert(!r1.ok)
-    assert(r1.err == HttpErr.Canceled)
+    assert(http_err_matches(r1.err, HttpErr.Canceled))
     assert_eq(r1.stages_started, 1)
 
     // 3. Parent cancels during retry loop before backoff -> stops with Canceled, no retry.
     let mut c2 = VirtualClock.with_cancel_at(start, start + 15 * MS)
     let r2 = run_virtual_retry(mut c2, HttpMethod.Get, budget, 20, 2, HttpErr.Incomplete)
     assert(!r2.ok)
-    assert(r2.err == HttpErr.Canceled)
+    assert(http_err_matches(r2.err, HttpErr.Canceled))
     assert_eq(r2.attempts, 1)
 }
 
@@ -271,7 +319,7 @@ fn test_clock_safe_get_retry_budget() -> void {
     let mut c_tight = VirtualClock.new(start)
     let r_tight = run_virtual_retry(mut c_tight, HttpMethod.Get, tight_budget, 15, 3, HttpErr.Incomplete)
     assert(!r_tight.ok)
-    assert(r_tight.err == HttpErr.Timeout)
+    assert(http_err_matches(r_tight.err, HttpErr.Timeout))
     assert_eq(r_tight.attempts, 2)
     assert_eq(r_tight.final_now_ns, start + 50 * MS)
 
@@ -281,14 +329,14 @@ fn test_clock_safe_get_retry_budget() -> void {
     let mut c_cap = VirtualClock.new(start)
     let r_cap = run_virtual_retry(mut c_cap, HttpMethod.Get, cap_budget, 10, 5, HttpErr.Incomplete)
     assert(!r_cap.ok)
-    assert(r_cap.err == HttpErr.Incomplete)
+    assert(http_err_matches(r_cap.err, HttpErr.Incomplete))
     assert_eq(r_cap.attempts, 2)
 
     // 4. Non-retryable protocol error (Malformed) on GET never retries.
     let mut c_mal = VirtualClock.new(start)
     let r_mal = run_virtual_retry(mut c_mal, HttpMethod.Get, ok_budget, 5, 3, HttpErr.Malformed)
     assert(!r_mal.ok)
-    assert(r_mal.err == HttpErr.Malformed)
+    assert(http_err_matches(r_mal.err, HttpErr.Malformed))
     assert_eq(r_mal.attempts, 1)
 }
 
@@ -302,14 +350,14 @@ fn test_clock_post_never_blindly_replayed() -> void {
     let mut c_to = VirtualClock.new(start)
     let r_to = run_virtual_retry(mut c_to, HttpMethod.Post, generous, 10, 1, HttpErr.Timeout)
     assert(!r_to.ok)
-    assert(r_to.err == HttpErr.Timeout)
+    assert(http_err_matches(r_to.err, HttpErr.Timeout))
     assert_eq(r_to.attempts, 1)
 
     // Post-commit disconnect (Incomplete): MUST NOT replay POST.
     let mut c_inc = VirtualClock.new(start)
     let r_inc = run_virtual_retry(mut c_inc, HttpMethod.Post, generous, 10, 1, HttpErr.Incomplete)
     assert(!r_inc.ok)
-    assert(r_inc.err == HttpErr.Incomplete)
+    assert(http_err_matches(r_inc.err, HttpErr.Incomplete))
     assert_eq(r_inc.attempts, 1)
 
     // Post-commit network failure: MUST NOT replay POST.
@@ -344,12 +392,13 @@ fn send_slow_drip_response(mut peer: TcpStream, byte_count: i64, delay_ms: i64) 
 }
 
 fn check_slow_drip_total_deadline_vs_per_phase() -> Result[void, HttpErr] {
-    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(HttpErr.Network(error)) }
-    let port = listener.port
+    let server = TcpListener.bind("127.0.0.1", 0) catch error { return Err(HttpErr.Network(error)) }
+    let port = server.port
     let mgr = TaskMgr.isolated(1, 4)
     defer mgr.destroy()
 
-    assert(mgr.spawn(move mut || {
+    assert(mgr.spawn(move || {
+        let mut listener = move server
         defer listener.close()
         // Connection 1: serves legacy post_url_with_timeout (per-phase idle_ns = 180ms).
         // 8 bytes * 50ms = 400ms total, each gap 50ms < 180ms -> MUST SUCCEED.
@@ -391,15 +440,16 @@ fn test_loopback_slow_drip_total_vs_per_phase() -> void {
 }
 
 fn check_loopback_get_retry_and_post_no_replay() -> Result[void, HttpErr] {
-    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(HttpErr.Network(error)) }
-    let port = listener.port
+    let server = TcpListener.bind("127.0.0.1", 0) catch error { return Err(HttpErr.Network(error)) }
+    let port = server.port
     let counts = Channel[i64].new(4)
     defer counts.destroy()
     let mgr = TaskMgr.isolated(1, 4)
     defer mgr.destroy()
 
     let out_counts = counts
-    assert(mgr.spawn(move mut || {
+    assert(mgr.spawn(move || {
+        let mut listener = move server
         defer listener.close()
         let mut get_count: i64 = 0
         let mut tight_count: i64 = 0
@@ -490,8 +540,8 @@ fn test_loopback_get_retry_and_post_no_replay() -> void {
 }
 
 fn check_expired_deadline_parent_cancel_and_pool_restore() -> Result[void, HttpErr] {
-    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(HttpErr.Network(error)) }
-    let port = listener.port
+    let server = TcpListener.bind("127.0.0.1", 0) catch error { return Err(HttpErr.Network(error)) }
+    let port = server.port
     let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/reuse"
 
     let mut cfg = PoolConfig.defaults()
@@ -546,7 +596,8 @@ fn check_expired_deadline_parent_cancel_and_pool_restore() -> Result[void, HttpE
     //    poison request 2 (which waits 200ms) on the same reused keep-alive connection.
     let server_mgr = TaskMgr.isolated(1, 4)
     defer server_mgr.destroy()
-    assert(server_mgr.spawn(move mut || {
+    assert(server_mgr.spawn(move || {
+        let mut listener = move server
         defer listener.close()
         let mut peer = listener.accept() catch { return }
         defer peer.close()

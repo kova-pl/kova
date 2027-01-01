@@ -12,6 +12,7 @@ import kova_hir_pool
 import kova_hir_model
 import kova_hir_borrow
 import kova_query_graph
+import kova_query_scan.{scan_package_experimental}
 import kova_query_dag
 import kova_query_cache
 import stage1.pir.cbpir_format.{cbpir_validate_blob}
@@ -30,10 +31,10 @@ extern "C" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
 
 /// Little-endian encoding of `"KSYS1\0\0\0"`.
 pub const KSYS_MAGIC_U64: u64 = 0x000000315359534b
-pub const KSYS_VERSION: u32 = 1
+pub const KSYS_VERSION: u32 = 2
 pub const KSYS_FLAG_HAS_BLAKE3: u32 = 0x00000001
 pub const KSYS_HEADER_SIZE: i64 = 152       // 19 * 8 bytes (8-byte aligned)
-pub const KSYS_MOD_ENTRY_SIZE: i64 = 72     // 9 * 8 bytes (8-byte aligned)
+pub const KSYS_MOD_ENTRY_SIZE: i64 = 80     // 10 * 8 bytes (8-byte aligned)
 pub const KSYS_DEP_ENTRY_SIZE: i64 = 4      // u32 target module index
 pub const KSYS_MAX_BUNDLE_BYTES: u64 = 268435456 // 256 MiB safety cap
 
@@ -65,6 +66,7 @@ pub struct SysrootModuleEntry {
     pub pkg_name_len: u32,
     pub dep_start: u32,
     pub dep_len: u32,
+    pub experimental: bool,
     pub exports_digest: u64,
     pub hir_digest: u64,
     pub cbpir_digest: u64,
@@ -270,13 +272,16 @@ pub fn sysroot_read_module_entry(bytes: DomainBytes, hdr: SysrootHeader, index: 
     let off = builtin.bitcast[i64](hdr.mod_index_off) + index * KSYS_MOD_ENTRY_SIZE
     if off < KSYS_HEADER_SIZE || off + KSYS_MOD_ENTRY_SIZE > bytes.len() { return Err("sysroot: module entry offset out of bounds") }
     let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
+    let experimental = ksys_read_u64_at(base, off + 72)
+    if experimental > 1 { return Err("sysroot: invalid experimental flag") }
     return Ok(SysrootModuleEntry {
+        experimental: experimental == 1,
         pkg_name_sym: ksys_read_u32_at(base, off), pkg_name_len: ksys_read_u32_at(base, off + 4),
         dep_start: ksys_read_u32_at(base, off + 8), dep_len: ksys_read_u32_at(base, off + 12),
         exports_digest: ksys_read_u64_at(base, off + 16), hir_digest: ksys_read_u64_at(base, off + 24),
         cbpir_digest: ksys_read_u64_at(base, off + 32), exports_off: ksys_read_u64_at(base, off + 40),
         exports_len: ksys_read_u64_at(base, off + 48), cbpir_off: ksys_read_u64_at(base, off + 56),
-        cbpir_len: ksys_read_u64_at(base, off + 64),
+        cbpir_len: ksys_read_u64_at(base, off + 64)
     })
 }
 
@@ -357,7 +362,7 @@ pub fn sysroot_validate_bundle(bytes: DomainBytes) -> Result[SysrootHeader, Stri
         dep_edges_off: dep_edges_off, dep_edges_len: dep_edges_len,
         exports_sec_off: exports_sec_off, exports_sec_len: exports_sec_len,
         cbpir_sec_off: cbpir_sec_off, cbpir_sec_len: cbpir_sec_len,
-        blake3_bytes: b3,
+        blake3_bytes: b3
     }
 
     // 4. Zero-copy bounds, alignment, and DAG topological order validation for every module entry
@@ -405,14 +410,11 @@ struct SysrootPkgGroup {
 
 impl SysrootPkgGroup {
     fn destroy(self) -> void {
-        self.paths.destroy()
-        self.sources.destroy()
-        self.raw_imports.destroy()
-        self.dep_indices.destroy()
     }
 }
 
 struct CompiledSysrootMod {
+    experimental: bool,
     pkg_name: String,
     dep_topo_indices: DomainVec[u32],
     exports_digest: u64,
@@ -425,7 +427,6 @@ struct CompiledSysrootMod {
 
 impl CompiledSysrootMod {
     fn destroy(self) -> void {
-        self.dep_topo_indices.destroy()
         self.exports_blob.drop()
         self.cbpir_blob.drop()
         self.exports_val.destroy()
@@ -507,13 +508,11 @@ fn ksys_sort_group_files(g: SysrootPkgGroup) -> void {
 fn ksys_destroy_groups(groups: DomainVec[SysrootPkgGroup]) -> void {
     let mut i: i64 = 0
     while i < groups.len() { groups.index_get(i).destroy(); i += 1 }
-    groups.destroy()
 }
 
 fn ksys_destroy_compiled(mods: DomainVec[CompiledSysrootMod]) -> void {
     let mut i: i64 = 0
     while i < mods.len() { mods.index_get(i).destroy(); i += 1 }
-    mods.destroy()
 }
 
 /// Groups `std_files` by package name, resolves inter-`std` edges, and returns
@@ -524,7 +523,6 @@ fn ksys_plan_std_groups(std_files: DomainVec[(String, String)]) -> Result[(Domai
     }
     let groups = DomainVec[SysrootPkgGroup].with_capacity(std_files.len())
     let name_to_raw = DomainMap[String, i64].with_capacity(std_files.len())
-    defer name_to_raw.destroy()
 
     let mut i: i64 = 0
     while i < std_files.len() {
@@ -542,7 +540,7 @@ fn ksys_plan_std_groups(std_files: DomainVec[(String, String)]) -> Result[(Domai
                 paths: DomainVec[String].with_capacity(2),
                 sources: DomainVec[String].with_capacity(2),
                 raw_imports: DomainVec[String].with_capacity(4),
-                dep_indices: DomainVec[u32].with_capacity(4),
+                dep_indices: DomainVec[u32].with_capacity(4)
             })
             let _old = name_to_raw.insert(pname, idx)
             idx
@@ -564,7 +562,6 @@ fn ksys_plan_std_groups(std_files: DomainVec[(String, String)]) -> Result[(Domai
     let gcount = groups.len()
     let sorted_groups = DomainVec[SysrootPkgGroup].with_capacity(gcount)
     let order = DomainVec[i64].with_capacity(gcount)
-    defer order.destroy()
     i = 0
     while i < gcount {
         ksys_sort_group_files(groups.index_get(i))
@@ -586,7 +583,6 @@ fn ksys_plan_std_groups(std_files: DomainVec[(String, String)]) -> Result[(Domai
     }
 
     let by_name = DomainMap[String, u32].with_capacity(gcount)
-    defer by_name.destroy()
     i = 0
     while i < gcount {
         let g = groups.index_get(order.index_get(i))
@@ -595,7 +591,6 @@ fn ksys_plan_std_groups(std_files: DomainVec[(String, String)]) -> Result[(Domai
         i += 1
     }
     // Note: ownership of every `SysrootPkgGroup` moved into `sorted_groups`; only drop outer shell
-    groups.destroy()
 
     // Compute deterministic `std_source_digest` over canonical sorted packages & files
     let mut src_digest: u64 = 0xcbf29ce484222325
@@ -621,13 +616,11 @@ fn ksys_plan_std_groups(std_files: DomainVec[(String, String)]) -> Result[(Domai
     defer {
         let mut ri: i64 = 0
         while ri < rdeps.len() {
-            rdeps.index_get(ri).destroy()
+            rdeps.index_get(ri).drop()
             ri += 1
         }
-        rdeps.destroy()
     }
     let in_deg = DomainVec[i64].with_capacity(gcount)
-    defer in_deg.destroy()
     i = 0
     while i < gcount {
         rdeps.push(DomainVec[u32].with_capacity(4))
@@ -659,7 +652,6 @@ fn ksys_plan_std_groups(std_files: DomainVec[(String, String)]) -> Result[(Domai
     }
 
     let ready = DomainVec[u32].with_capacity(gcount)
-    defer ready.destroy()
     i = 0
     while i < gcount {
         if in_deg.index_get(i) == 0 { ready.push(qdb_u32(i)) }
@@ -696,7 +688,6 @@ fn ksys_plan_std_groups(std_files: DomainVec[(String, String)]) -> Result[(Domai
     }
 
     if topo.len() < gcount {
-        topo.destroy()
         ksys_destroy_groups(sorted_groups)
         return Err("sysroot: cyclic import detected among std modules")
     }
@@ -709,13 +700,9 @@ fn ksys_pack_bundle(mods: DomainVec[CompiledSysrootMod], std_source_digest: u64)
     defer strtab.drop()
 
     let name_syms = DomainVec[u32].with_capacity(mcount)
-    defer name_syms.destroy()
     let name_lens = DomainVec[u32].with_capacity(mcount)
-    defer name_lens.destroy()
     let dep_starts = DomainVec[u32].with_capacity(mcount)
-    defer dep_starts.destroy()
     let dep_edges = DomainVec[u32].with_capacity(mcount * 2)
-    defer dep_edges.destroy()
 
     let mut total_exports_bytes: i64 = 0
     let mut total_cbpir_bytes: i64 = 0
@@ -750,7 +737,6 @@ fn ksys_pack_bundle(mods: DomainVec[CompiledSysrootMod], std_source_digest: u64)
     let exports_sec_off = ksys_align8(dep_edges_off + dep_edges_len)
 
     let exp_offs = DomainVec[i64].with_capacity(mcount)
-    defer exp_offs.destroy()
     let mut exp_cur = exports_sec_off
     i = 0
     while i < mcount {
@@ -763,7 +749,6 @@ fn ksys_pack_bundle(mods: DomainVec[CompiledSysrootMod], std_source_digest: u64)
     let cbpir_sec_off = ksys_align8(exports_sec_off + exports_sec_len)
 
     let cbp_offs = DomainVec[i64].with_capacity(mcount)
-    defer cbp_offs.destroy()
     let mut cbp_cur = cbpir_sec_off
     i = 0
     while i < mcount {
@@ -841,6 +826,7 @@ fn ksys_write_bundle_into(
         ksys_put_u64(out, builtin.bitcast[u64](cm.exports_blob.len()))?
         ksys_put_u64(out, builtin.bitcast[u64](cbp_offs.index_get(i)))?
         ksys_put_u64(out, builtin.bitcast[u64](cm.cbpir_blob.len()))?
+        ksys_put_u64(out, if cm.experimental { 1 } else { 0 })?
         i += 1
     }
     ksys_pad_align8(out)?
@@ -889,11 +875,10 @@ pub fn sysroot_build_bundle_bytes(std_files: DomainVec[(String, String)]) -> Res
     let t0 = unsafe { keel_monotonic_now_ns() }
     let (groups, topo, std_source_digest) = ksys_plan_std_groups(std_files)?
     defer ksys_destroy_groups(groups)
-    defer topo.destroy()
+    defer topo.drop()
 
     let gcount = groups.len()
     let group_to_topo = DomainVec[u32].with_capacity(gcount)
-    defer group_to_topo.destroy()
     let mut i: i64 = 0
     while i < gcount { group_to_topo.push(0); i += 1 }
     let mut g2t = group_to_topo
@@ -920,7 +905,9 @@ pub fn sysroot_build_bundle_bytes(std_files: DomainVec[(String, String)]) -> Res
         let asts = DomainVec[AstArena].with_capacity(fcount)
         let ast_digests = DomainVec[u64].with_capacity(fcount)
         let mut fi: i64 = 0
+        let mut experimental = false
         while fi < fcount {
+            if scan_package_experimental(g.sources.index_get(fi)) { experimental = true }
             let arena = parse_source(g.sources.index_get(fi), g.paths.index_get(fi), builtin.truncate[u16](next_file_id))
             next_file_id += 1
             ast_digests.push(query_compute_ast_digest(arena))
@@ -942,14 +929,14 @@ pub fn sysroot_build_bundle_bytes(std_files: DomainVec[(String, String)]) -> Res
         ksys_sort_u32(dep_topo_ids)
 
         // 3. Lower AST -> TypedHir (`kova_hir`)
-        let hir = lower_ast_to_hir(asts, merged_deps, target)
+        let empty_up = DomainVec[TypedHir].new()
+        let hir = lower_package_hir(asts, merged_deps, empty_up, target, HIR_SOURCE_STD)
         merged_deps.destroy()
         fi = 0
         while fi < asts.len() {
             asts.index_get(fi).destroy()
             fi += 1
         }
-        asts.destroy()
 
         if hir.error_count() > 0 {
             let mut first = hir.diags.items.index_get(0)
@@ -961,43 +948,36 @@ pub fn sysroot_build_bundle_bytes(std_files: DomainVec[(String, String)]) -> Res
             }
             let msg = "sysroot: HIR error in " + g.pkg_name + " [" + first.code + "]: " + first.msg
             hir.destroy()
-            ast_digests.destroy()
-            dep_topo_ids.destroy()
             return Err(msg)
         }
 
         let hir_digest = query_compute_hir_digest(hir, ast_digests)
-        ast_digests.destroy()
 
         // 4. Emit direct CBPIR v1 via `hir_emit_cbpir_with_options` (release sysroot omits runtime contract traps)
         let cbpir_blob = hir_emit_cbpir_with_options(hir, g.paths, false, false) catch err {
             hir.destroy()
-            dep_topo_ids.destroy()
             return Err("sysroot: CBPIR emit failed for " + g.pkg_name + ": " + err)
         }
         let _chdr = cbpir_validate_blob(cbpir_blob) catch err {
             cbpir_blob.drop()
             hir.destroy()
-            dep_topo_ids.destroy()
             return Err("sysroot: invalid emitted CBPIR for " + g.pkg_name + ": " + err)
         }
 
         let cbpir_digest = query_hash_bytes_fnv64(cbpir_blob)
         let cgus = query_partition_cgu_handles(g.pkg_name, hir, cbpir_digest, 1)
         let exports_blob = encode_pkg_exports_sidecar(hir.exports, std_source_digest, hir_digest, cbpir_digest, cgus) catch err {
-            cgus.destroy()
             cbpir_blob.drop()
             hir.destroy()
-            dep_topo_ids.destroy()
             return Err("sysroot: exports encode failed for " + g.pkg_name + ": " + err)
         }
-        cgus.destroy()
 
         let exp_clone = query_clone_pkg_exports(hir.exports)
         let exp_digest = exp_clone.exports_digest
         hir.destroy()
 
         compiled.push(CompiledSysrootMod {
+            experimental: experimental,
             pkg_name: g.pkg_name,
             dep_topo_indices: dep_topo_ids,
             exports_digest: exp_digest,
@@ -1005,7 +985,7 @@ pub fn sysroot_build_bundle_bytes(std_files: DomainVec[(String, String)]) -> Res
             cbpir_digest: cbpir_digest,
             exports_blob: exports_blob,
             cbpir_blob: cbpir_blob,
-            exports_val: exp_clone,
+            exports_val: exp_clone
         })
         ti += 1
     }
@@ -1025,7 +1005,7 @@ pub fn sysroot_build_bundle_bytes(std_files: DomainVec[(String, String)]) -> Res
         std_source_digest: std_source_digest,
         manifest_digest: manifest_digest,
         manifest_blake3_hex: b3_hex,
-        build_time_ns: if elapsed < 0 { 0 } else { elapsed },
+        build_time_ns: if elapsed < 0 { 0 } else { elapsed }
     }
     return Ok((bundle, stats))
 }
@@ -1062,11 +1042,9 @@ pub fn sysroot_hydrate_query_db_bytes(db: QueryDb, bundle: DomainBytes, sentinel
     let sentinel_hash = db.files.index_get(qdb_i64(sentinel_fid)).content_hash
 
     let fids = DomainVec[u32].with_capacity(1)
-    defer fids.destroy()
     fids.push(sentinel_fid)
 
     let mod_pkg_ids = DomainVec[u32].with_capacity(if mcount > 0 { mcount } else { 1 })
-    defer mod_pkg_ids.destroy()
 
     let base = unsafe { builtin.lossy_to[i64](builtin.addr(bundle.as_mut_ptr())) }
     let dep_base = builtin.bitcast[i64](hdr.dep_edges_off)
@@ -1109,7 +1087,7 @@ pub fn sysroot_hydrate_query_db_bytes(db: QueryDb, bundle: DomainBytes, sentinel
         let qdeps = DomainVec[QueryDep].with_capacity(1 + dlen)
         qdeps.push(QueryDep {
             key: DepKey { kind: QK_FILE_TEXT, id: sentinel_fid },
-            digest: sentinel_hash,
+            digest: sentinel_hash
         })
         let mut dj: i64 = 0
         while dj < dlen {
@@ -1118,14 +1096,14 @@ pub fn sysroot_hydrate_query_db_bytes(db: QueryDb, bundle: DomainBytes, sentinel
             dep_pids.push(dep_pid)
             qdeps.push(QueryDep {
                 key: DepKey { kind: QK_PKG_EXPORTS, id: dep_pid },
-                digest: db.pkg_exports.index_get(qdb_i64(dep_pid)).meta.value_digest,
+                digest: db.pkg_exports.index_get(qdb_i64(dep_pid)).meta.value_digest
             })
             dj += 1
         }
 
         let pid = db.register_package(pkg_name, fids, dep_pids)
-        dep_pids.destroy()
         mod_pkg_ids.push(pid)
+        if entry.experimental { db.experimental_sysroot_packages.push(pkg_name) }
 
         // Transfer ownership of `sidecar.exports`, `cbpir_blob`, `sidecar.cgus`, `qdeps` into `db`
         db.install_hydrated_pkg(pid, sidecar.exports, entry.hir_digest, cbpir_blob, entry.cbpir_digest, sidecar.cgus, qdeps)
@@ -1140,7 +1118,7 @@ pub fn sysroot_hydrate_query_db_bytes(db: QueryDb, bundle: DomainBytes, sentinel
         manifest_blake3_hex: b3_hex,
         load_time_ns: if t_end - t0 < 0 { 0 } else { t_end - t0 },
         validate_time_ns: if t_val - t0 < 0 { 0 } else { t_val - t0 },
-        hydrate_time_ns: if t_end - t_val < 0 { 0 } else { t_end - t_val },
+        hydrate_time_ns: if t_end - t_val < 0 { 0 } else { t_end - t_val }
     })
 }
 

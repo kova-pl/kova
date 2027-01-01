@@ -318,7 +318,17 @@ class TestKovaVerifyZ3(unittest.TestCase):
             (
                 "payload_enum_rejected",
                 "package r9\n"
+                "import std.cmp.{PartialEq}\n"
                 "pub enum Msg { Val(i32), Empty }\n"
+                "impl PartialEq for Msg {\n"
+                "    @no_suspend\n"
+                "    pub fn eq(self, other: Msg) -> bool {\n"
+                "        match self {\n"
+                "            Msg.Val(x) => match other { Msg.Val(y) => x == y, Msg.Empty => false },\n"
+                "            Msg.Empty => match other { Msg.Empty => true, Msg.Val(_) => false },\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
                 "@ensures(res => res == true)\n"
                 "pub fn f(a: i32, b: i32) -> bool {\n"
                 "    return Msg.Val(a) == Msg.Val(b)\n"
@@ -668,7 +678,18 @@ class TestKovaVerifyZ3(unittest.TestCase):
                 with self.subTest(case=name):
                     p = Path(tmp) / f"{name}.kova"
                     p.write_text(src, encoding="utf-8")
-                    res = self.run_kova(["verify", "--json", "--solver", self.z3, str(p)])
+                    args = ["verify", "--json", "--solver", self.z3]
+                    if name == "closure_param_enum_ctor_and_subslice_alongside_loop_invariant":
+                        # The helper's invariants make it a target too. Its closures
+                        # are outside the solver fragment, but must not leak scope.
+                        whole = self.run_kova([*args, str(p)])
+                        self.assertEqual(whole.returncode, 10, whole.stdout + whole.stderr)
+                        report = json.loads(whole.stdout)
+                        self.assertEqual(report["status"], "partial")
+                        self.assertEqual(report["scope"]["skipped_function_keys"], ["helper_constructs:unsupported"])
+                        self.assertEqual(report["summary"]["goals_failed"], 0)
+                        args.extend(["--fn", "verified_loop_with_siblings"])
+                    res = self.run_kova([*args, str(p)])
                     self.assertEqual(res.returncode, 0, f"{name}: stdout={res.stdout}\nstderr={res.stderr}")
                     payload = json.loads(res.stdout)
                     self.assertEqual(payload["status"], "proved", f"{name}: {payload}")

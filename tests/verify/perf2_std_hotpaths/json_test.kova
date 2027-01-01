@@ -1,0 +1,70 @@
+// verify_cmd: bash tests/verify/perf2_std_hotpaths/verify.sh
+import std.json.{JsonDocument, JsonCursor, json_get_raw, json_get_string, json_get_i64, json_get_bool}
+import std.testing.{assert, assert_eq}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+@test
+fn reusable_fields() -> void {
+    let text = "{\"items\":[12,34],\"flag\":true,\"a/b\":\"hi\\n\",\"nil\":null}"
+    let doc = JsonDocument.parse(text) catch { assert(false); return }
+    assert_eq(doc.get_i64("items.1"), json_get_i64(text, "items.1"))
+    assert_eq(doc.get_bool("$.flag"), json_get_bool(text, "$.flag"))
+    assert_eq(doc.get_string("/a~1b"), json_get_string(text, "/a~1b"))
+    assert_eq(doc.get_raw("items"), json_get_raw(text, "items"))
+    assert_eq(doc.get_i64("nil"), json_get_i64(text, "nil"))
+    assert_eq(doc.get_i64("missing"), json_get_i64(text, "missing"))
+    assert_eq(doc.get_i64("/items/01"), json_get_i64(text, "/items/01"))
+    assert_eq(doc.get_i64("flag"), json_get_i64(text, "flag"))
+    let node = doc.get_path("$.items[0]") catch { assert(false); return }
+    assert_eq(node.raw(), "12")
+    assert(JsonDocument.parse(text + "x").is_err())
+    assert(JsonDocument.parse("{\"x\":1,\"x\":2}").is_err())
+}
+
+@test
+fn cursor_document_consumes_one_value() -> void {
+    let cursor = JsonCursor.new("[{\"a\":1,\"b\":2},42]")
+    assert(cursor.expect_array_start().is_ok())
+    assert(cursor.next_array_elem() catch { false })
+    let doc = cursor.read_document() catch { assert(false); return }
+    assert(cursor.next_array_elem() catch { false })
+    assert_eq(cursor.read_i64() catch { -1 }, 42)
+    assert(!(cursor.next_array_elem() catch { true }))
+    assert(cursor.expect_eof().is_ok())
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    for i in 0..256 {
+        assert_eq(doc.get_i64("a") catch { None }, Some(1))
+        assert_eq(doc.get_i64("b") catch { None }, Some(2))
+    }
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after, before)
+}
+
+@test
+fn cursor_document_accepts_scalar_delimiters() -> void {
+    let cursor = JsonCursor.new("true\nnull 123")
+    assert(cursor.read_document().is_ok())
+    assert(cursor.read_document().is_ok())
+    assert(cursor.read_document().is_ok())
+    assert(cursor.expect_eof().is_ok())
+
+    let array = JsonCursor.new("[false,-1.5e2]")
+    assert(array.expect_array_start().is_ok())
+    assert(array.next_array_elem() catch { false })
+    assert(array.read_document().is_ok())
+    assert(array.next_array_elem() catch { false })
+    assert(array.read_document().is_ok())
+    assert(!(array.next_array_elem() catch { true }))
+    assert(array.expect_eof().is_ok())
+}
+
+@test
+fn cursor_document_rejects_undelimited_scalars() -> void {
+    for text in ["truefalse", "falsetrue", "nullnull", "false1", "123true", "1-2", "-1.5e2null"] {
+        let cursor = JsonCursor.new(text)
+        let first = cursor.peek_byte()
+        assert(cursor.read_document().is_err())
+        assert_eq(cursor.peek_byte(), first)
+    }
+}

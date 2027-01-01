@@ -1,0 +1,283 @@
+//! Canonical ARM64 Frame Planner (`FP = entry_SP - 16`, callee-saved GPR/D-reg pairs,
+//! symmetric prologue/epilogue emission, and PC-indexed `ObjFrameEvent` generation).
+//!
+//! Layout matches `stage1.direct_common.direct_frame`:
+//!   - `FP + 8` = saved LR (`CFA - 8`)
+//!   - `FP + 0` = saved FP (`CFA - 16`)
+//!   - Saved pair ordinal `j` (`0..G+F-1`): GPR pairs `x19/x20..x27/x28` followed by
+//!     64-bit FP/SIMD pairs `d8/d9..d14/d15` at `FP - (16*j + 8)` / `FP - (16*j + 16)`
+//!     (`CFA - (24 + 16*j)` / `CFA - (32 + 16*j)`).
+//!   - Scalar local promotion (`arm64_promotion`) selects `(G, F)` in `[0..5] x [0..4]`
+//!     before prologue emission; this planner emits exact symmetric pair saves/restores
+//!     and matching `ObjFrameEvent`s.
+
+package stage1.direct_aarch64.arm64_frame
+
+import stage1.direct_aarch64.arm64_isa.{
+    CodeBuf, FReg, FP, LR, Reg, SP,
+    V8, V9, V10, V11, V12, V13, V14, V15,
+    X19, X20, X21, X22, X23, X24, X25, X26, X27, X28,
+}
+import stage1.direct_common.direct_frame.{
+    ARM64_FP_CFA_OFFSET, ARM64_FRAME_CFA_FP_OFFSET, ARM64_LR_CFA_OFFSET,
+    DWARF_ARM64_FP, DWARF_ARM64_LR, DWARF_ARM64_SP,
+    DWARF_ARM64_V8, DWARF_ARM64_V9, DWARF_ARM64_V10, DWARF_ARM64_V11,
+    DWARF_ARM64_V12, DWARF_ARM64_V13, DWARF_ARM64_V14, DWARF_ARM64_V15,
+    DWARF_ARM64_X19, DWARF_ARM64_X20, DWARF_ARM64_X21, DWARF_ARM64_X22, DWARF_ARM64_X23,
+    DWARF_ARM64_X24, DWARF_ARM64_X25, DWARF_ARM64_X26, DWARF_ARM64_X27, DWARF_ARM64_X28,
+    ObjFrameEvent, ObjFrameEventKind,
+    arm64_compact_unwind_encoding, arm64_frame_pairs_valid, arm64_frame_save_area_bytes,
+    arm64_saved_pair_cfa_offsets, arm64_saved_pair_fp_offsets,
+}
+import stage1.direct_common.direct_obj.{ObjUnwindInfo}
+import stage1.direct_common.direct_types.{DirectError, align_up}
+import stage1.storage.vec.{DomainVec}
+
+pub const ARM64_DIRECT_MAX_LOCAL_FRAME_BYTES: i64 = 16777200
+
+pub struct Arm64FramePlan {
+    pub gpr_pairs: i32,
+    pub fp_pairs: i32,
+    pub local_frame_bytes: i64,
+    pub save_area_bytes: i32,
+    pub total_frame_bytes: i64,
+    pub compact_unwind: u32,
+}
+
+pub fn callee_gpr_pair(pair_idx: i32) -> (Reg, Reg) {
+    return match pair_idx {
+        0 => (X19, X20),
+        1 => (X21, X22),
+        2 => (X23, X24),
+        3 => (X25, X26),
+        _ => (X27, X28),
+    }
+}
+
+pub fn callee_gpr_dwarf_pair(pair_idx: i32) -> (i32, i32) {
+    return match pair_idx {
+        0 => (DWARF_ARM64_X19, DWARF_ARM64_X20),
+        1 => (DWARF_ARM64_X21, DWARF_ARM64_X22),
+        2 => (DWARF_ARM64_X23, DWARF_ARM64_X24),
+        3 => (DWARF_ARM64_X25, DWARF_ARM64_X26),
+        _ => (DWARF_ARM64_X27, DWARF_ARM64_X28),
+    }
+}
+
+pub fn callee_fp_pair(pair_idx: i32) -> (FReg, FReg) {
+    return match pair_idx {
+        0 => (V8, V9),
+        1 => (V10, V11),
+        2 => (V12, V13),
+        _ => (V14, V15),
+    }
+}
+
+pub fn callee_fp_dwarf_pair(pair_idx: i32) -> (i32, i32) {
+    return match pair_idx {
+        0 => (DWARF_ARM64_V8, DWARF_ARM64_V9),
+        1 => (DWARF_ARM64_V10, DWARF_ARM64_V11),
+        2 => (DWARF_ARM64_V12, DWARF_ARM64_V13),
+        _ => (DWARF_ARM64_V14, DWARF_ARM64_V15),
+    }
+}
+
+pub fn arm64_gpr_pair_count(gpr_count: i32) -> i32 {
+    if gpr_count <= 0 { return 0 }
+    let p = (gpr_count + 1) / 2
+    return if p > 5 { 5 } else { p }
+}
+
+pub fn arm64_fp_pair_count(fp_count: i32) -> i32 {
+    if fp_count <= 0 { return 0 }
+    let p = (fp_count + 1) / 2
+    return if p > 4 { 4 } else { p }
+}
+
+pub fn callee_gpr_reg(slot: i32) -> Reg {
+    let (r1, r2) = callee_gpr_pair(slot / 2)
+    return if (slot & 1) == 0 { r1 } else { r2 }
+}
+
+pub fn callee_gpr_dwarf(slot: i32) -> i32 {
+    let (d1, d2) = callee_gpr_dwarf_pair(slot / 2)
+    return if (slot & 1) == 0 { d1 } else { d2 }
+}
+
+pub fn callee_fp_reg(slot: i32) -> FReg {
+    let (v1, v2) = callee_fp_pair(slot / 2)
+    return if (slot & 1) == 0 { v1 } else { v2 }
+}
+
+pub fn callee_fp_dwarf(slot: i32) -> i32 {
+    let (d1, d2) = callee_fp_dwarf_pair(slot / 2)
+    return if (slot & 1) == 0 { d1 } else { d2 }
+}
+
+fn push_event(events: DomainVec[ObjFrameEvent], code: CodeBuf, kind: ObjFrameEventKind) {
+    events.push(ObjFrameEvent {
+        code_off: builtin.truncate[i32](code.pos()),
+        kind: kind,
+    })
+}
+
+fn emit_sub_sp_exact(code: CodeBuf, frame_size: i64) -> Result[void, DirectError] {
+    if frame_size < 0 || frame_size > ARM64_DIRECT_MAX_LOCAL_FRAME_BYTES {
+        return Err(DirectError.Fallback("stack frame exceeds 16MiB direct limit"))
+    }
+    return code.emit_stack_probe_sub_sp(frame_size)
+}
+
+impl Arm64FramePlan {
+    pub fn create(gpr_pairs: i32, fp_pairs: i32, local_frame_bytes: i64) -> Result[Arm64FramePlan, DirectError] {
+        if !arm64_frame_pairs_valid(gpr_pairs, fp_pairs) {
+            return Err(DirectError.Encode("invalid ARM64 callee-save pair counts"))
+        }
+        if local_frame_bytes < 0 || local_frame_bytes > ARM64_DIRECT_MAX_LOCAL_FRAME_BYTES {
+            return Err(DirectError.Fallback("stack frame exceeds 16MiB direct limit"))
+        }
+        let aligned_local = align_up(local_frame_bytes, 16)
+        let save_area = arm64_frame_save_area_bytes(gpr_pairs, fp_pairs)
+        return Ok(Arm64FramePlan {
+            gpr_pairs: gpr_pairs,
+            fp_pairs: fp_pairs,
+            local_frame_bytes: aligned_local,
+            save_area_bytes: save_area,
+            total_frame_bytes: builtin.to[i64](save_area) + aligned_local,
+            compact_unwind: arm64_compact_unwind_encoding(gpr_pairs, fp_pairs),
+        })
+    }
+
+    pub fn fp_only(local_frame_bytes: i64) -> Result[Arm64FramePlan, DirectError] {
+        return Arm64FramePlan.create(0, 0, local_frame_bytes)
+    }
+
+    pub fn callee_save_bytes(self) -> i32 {
+        return 16 * (self.gpr_pairs + self.fp_pairs)
+    }
+
+    pub fn pair_fp_offsets(self, pair_ordinal_j: i32) -> (i32, i32) {
+        return arm64_saved_pair_fp_offsets(pair_ordinal_j)
+    }
+
+    pub fn pair_cfa_offsets(self, pair_ordinal_j: i32) -> (i32, i32) {
+        return arm64_saved_pair_cfa_offsets(pair_ordinal_j)
+    }
+
+    pub fn saved_gpr_mask(self) -> u16 {
+        let g = builtin.truncate[u32](self.gpr_pairs)
+        return builtin.truncate[u16](((1 as u32) << g) - (1 as u32))
+    }
+
+    pub fn saved_fp_mask(self) -> u16 {
+        let f = builtin.truncate[u32](self.fp_pairs)
+        return builtin.truncate[u16](((1 as u32) << f) - (1 as u32))
+    }
+
+    fn emit_fp_and_callee_saves(self, code: CodeBuf, events: DomainVec[ObjFrameEvent]) {
+        code.stp_pre(FP, LR, SP, -16)
+        push_event(events, code, ObjFrameEventKind.DefCfaOffset(ARM64_FRAME_CFA_FP_OFFSET))
+        push_event(events, code, ObjFrameEventKind.SaveReg(DWARF_ARM64_FP, ARM64_FP_CFA_OFFSET))
+        push_event(events, code, ObjFrameEventKind.SaveReg(DWARF_ARM64_LR, ARM64_LR_CFA_OFFSET))
+
+        code.mov_sp_reg(FP, SP)
+        push_event(events, code, ObjFrameEventKind.DefCfaRegister(DWARF_ARM64_FP))
+
+        let mut j: i32 = 0
+        for gi in 0..self.gpr_pairs {
+            let gidx = builtin.truncate[i32](gi)
+            let (r1, r2) = callee_gpr_pair(gidx)
+            let (d1, d2) = callee_gpr_dwarf_pair(gidx)
+            let (cfa_hi, cfa_lo) = arm64_saved_pair_cfa_offsets(j)
+            // Apple `__compact_unwind` order: `stp r2, r1, [sp, #-16]!` places
+            // `r1` (lower reg, e.g. x19) at FP-(16j+8)=cfa_hi and `r2` (x20) at FP-(16j+16)=cfa_lo.
+            code.stp_pre(r2, r1, SP, -16)
+            push_event(events, code, ObjFrameEventKind.SaveReg(d1, cfa_hi))
+            push_event(events, code, ObjFrameEventKind.SaveReg(d2, cfa_lo))
+            j += 1
+        }
+        for fi in 0..self.fp_pairs {
+            let fidx = builtin.truncate[i32](fi)
+            let (v1, v2) = callee_fp_pair(fidx)
+            let (df1, df2) = callee_fp_dwarf_pair(fidx)
+            let (cfa_hi, cfa_lo) = arm64_saved_pair_cfa_offsets(j)
+            // Apple `__compact_unwind` order: `stp d9, d8, [sp, #-16]!` places
+            // `d8` at FP-(16j+8)=cfa_hi and `d9` at FP-(16j+16)=cfa_lo.
+            code.stp_d_pre(v2, v1, SP, -16)
+            push_event(events, code, ObjFrameEventKind.SaveReg(df1, cfa_hi))
+            push_event(events, code, ObjFrameEventKind.SaveReg(df2, cfa_lo))
+            j += 1
+        }
+    }
+
+    // Emit canonical prologue with exact fixed `local_frame_bytes`; returns `prolog_size`.
+    pub fn emit_prologue(self, code: CodeBuf, events: DomainVec[ObjFrameEvent]) -> Result[i64, DirectError] {
+        let start = code.pos()
+        self.emit_fp_and_callee_saves(code, events)
+        emit_sub_sp_exact(code, self.local_frame_bytes)?
+        return Ok(code.pos() - start)
+    }
+
+    // Emit canonical prologue reserving an 8-byte (2-inst) `sub sp` slot to patch after lowering.
+    // Returns `(sub_sp_at, prolog_size)`.
+    pub fn emit_prologue_reservable(self, code: CodeBuf, events: DomainVec[ObjFrameEvent]) -> Result[(i64, i64), DirectError] {
+        let start = code.pos()
+        self.emit_fp_and_callee_saves(code, events)
+        let sub_sp_at = code.pos()
+        code.nop()
+        code.nop()
+        return Ok((sub_sp_at, code.pos() - start))
+    }
+
+    // Emit exact mirror epilogue restoring callee-saved pairs, FP/LR, and returning.
+    pub fn emit_epilogue(self, code: CodeBuf, events: DomainVec[ObjFrameEvent]) {
+        let save_only = self.callee_save_bytes()
+        if save_only == 0 {
+            code.mov_sp_reg(SP, FP)
+        } else {
+            code.sub_imm(SP, FP, builtin.truncate[u32](save_only), false, true)
+            let mut fi = self.fp_pairs - 1
+            while fi >= 0 {
+                let (v1, v2) = callee_fp_pair(fi)
+                let (df1, df2) = callee_fp_dwarf_pair(fi)
+                code.ldp_d_post(v2, v1, SP, 16)
+                push_event(events, code, ObjFrameEventKind.RestoreReg(df1))
+                push_event(events, code, ObjFrameEventKind.RestoreReg(df2))
+                fi -= 1
+            }
+            let mut gi = self.gpr_pairs - 1
+            while gi >= 0 {
+                let (r1, r2) = callee_gpr_pair(gi)
+                let (d1, d2) = callee_gpr_dwarf_pair(gi)
+                code.ldp_post(r2, r1, SP, 16)
+                push_event(events, code, ObjFrameEventKind.RestoreReg(d1))
+                push_event(events, code, ObjFrameEventKind.RestoreReg(d2))
+                gi -= 1
+            }
+        }
+        code.ldp_post(FP, LR, SP, 16)
+        push_event(events, code, ObjFrameEventKind.RestoreReg(DWARF_ARM64_FP))
+        push_event(events, code, ObjFrameEventKind.RestoreReg(DWARF_ARM64_LR))
+        push_event(events, code, ObjFrameEventKind.DefCfa(DWARF_ARM64_SP, 0))
+        code.ret()
+    }
+
+    pub fn to_unwind_info(self, sym_id: u32, begin_off: i64, end_off: i64, prolog_size: i64) -> ObjUnwindInfo {
+        let clamped_prolog: u8 = if prolog_size < 0 { 0 } else if prolog_size > 255 { 255 } else { builtin.truncate[u8](prolog_size) }
+        return ObjUnwindInfo {
+            func_sym_id: sym_id,
+            begin_offset: begin_off,
+            end_offset: end_off,
+            prolog_size: clamped_prolog,
+            frame_bytes: self.total_frame_bytes,
+            uses_frame_ptr: true,
+            frame_reg: 29,
+            frame_offset: 0,
+            saved_gpr_mask: self.saved_gpr_mask(),
+            saved_xmm_mask: self.saved_fp_mask(),
+            uses_chkstk: false,
+            ops_start: 0,
+            ops_len: 0,
+        }
+    }
+}

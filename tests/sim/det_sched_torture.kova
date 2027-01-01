@@ -1,0 +1,1027 @@
+//! Cross-OS Deterministic Scheduling & SimUniverse Torture Suite (DS-1).
+//!
+//! Exercises Kova's REAL runtime/stdlib simulation, scheduling, clock, sync, and
+//! cancellation APIs alongside DS-1 SHA-256 PRNG stream isolation and canonical
+//! `KST1` binary event trace + `KSS1` state checkpoint framing:
+//!   1. Real `std.task.TaskMgr.local` + `keel_coro_yield()` + `pump(budget)` step
+//!      limits (negative budget, zero budget, re-entry rejection, bounded step).
+//!   2. Real `std.testing.sim.scoped.SimWorld` with `with (mem, clock, rng, obs)`
+//!      driving real `std.time.{now_mono_ns, Instant, Deadline}`, `std.contracts.sim_caps.active_clock()`,
+//!      and `std.rand.next_u64()` deterministic replay + RAII restoration.
+//!      (Note: `std.time.sleep` / `sleep_until` are omitted here because the pre-`ef2e43988`
+//!      `/tmp/kova-052-fresh/libkova_rt.a` archive does not yet export `_keel_task_sleep_ns`.)
+//!   3. Real `std.testing.sim.SimUniverse` multi-node network, partitions, drop
+//!      rates, crash/reboot, event-queue capacity overflow rejection, and `i64::MAX`
+//!      clock-overflow saturation.
+//!   4. Real `std.sync.Channel[i64]` FIFO contention & conservation, real
+//!      `std.internal.sync.CoMutex` contention/`try_lock`/`lock_cancellable`, and
+//!      real `std.task.TaskScope` cancellation (pre-dispatch skip + in-flight
+//!      yield cancel returning `SpawnErr.Canceled`).
+//!   5. DS-1 SHA-256 counter-based PRNG stream isolation (`scheduler`, `task/<id>`,
+//!      `network/<id>`, `fault/<id>`) with FIPS 180-4 vector and unbiased rejection
+//!      sampling proofs.
+//!
+//! Every scheduling, sync, cancellation, capacity, saturation, and capability guard
+//! value recorded in the `KST1`/`KSS1` receipt comes directly from Kova's real
+//! runtime/stdlib APIs — no test-local mirror scheduler is used.
+//!
+//! All observable trace fields and digests are cross-OS bit-identical (zero host
+//! wall-clock timestamps, raw pointer addresses, OS entropy, or floating-point ops).
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.contracts.sim_caps.{active_clock, obs_record_active}
+import std.crypto.{Sha256Hasher, sha256_slice}
+import std.fmt.{fmt_u64}
+import std.fs.{write_bytes}
+import std.internal.sync.{CoMutex}
+import std.io.{eprintln}
+import std.math.{checked_add, wrapping_sub}
+import std.mem.{Be16, Be32, Be64}
+import std.process.{current_args, exit}
+import std.rand.{next_u64 as scoped_rand_u64}
+import std.sync.{Channel}
+import std.task.{SpawnErr, TaskMgr, TaskScope, is_canceled}
+import std.testing.sim.{SimUniverse}
+import std.testing.sim.scoped.{SimWorld, clock_cap_slot, obs_cap_slot, rng_cap_slot}
+import std.text.{parse_u64}
+import std.time.{Deadline, Duration, Instant, now_mono_ns}
+
+extern "C" fn keel_coro_yield() -> void
+
+// ---------------------------------------------------------------------------
+// Constants & Honest Discriminants
+// ---------------------------------------------------------------------------
+
+const DS1_DOMAIN: String = "kova.sim.ds1"
+const DS1_CONTRACT_VER: String = "ds1"
+const DS1_WORKLOAD_ID: String = "det_sched_torture"
+const DS1_SCENARIO_ID: String = "full_matrix_v3"
+
+const KST1_FORMAT_VERSION: u16 = 3
+const KSS1_FORMAT_VERSION: u16 = 3
+const SCHED_POLICY_MICROTURN: u8 = 1
+
+const MAX_MICROTURNS_MAIN: u64 = 10000
+const MAX_EVENTS_LIMIT: u64 = 100000
+const I64_MAX: i64 = 9223372036854775807
+
+fn spawn_res_code(res: Result[void, SpawnErr]) -> u32 {
+    return match res {
+        Ok(_) => 0,
+        Err(SpawnErr.Overloaded) => 1,
+        Err(SpawnErr.ShuttingDown) => 2,
+        Err(SpawnErr.TimedOut) => 3,
+        Err(SpawnErr.Canceled) => 4,
+        Err(SpawnErr.UnresolvedPermit) => 5,
+        Err(SpawnErr.Other) => 99,
+    }
+}
+
+// Canonical Event Kinds
+const EV_RT_PUMP_CHECK: u16 = 1
+const EV_RT_TASK_YIELD_MSG: u16 = 2
+const EV_RT_SIMWORLD_CLOCK: u16 = 10
+const EV_RT_SLEEP_RESULT: u16 = 11
+const EV_RT_SIMUNIV_NET: u16 = 20
+const EV_RT_SIMUNIV_CAP_GUARD: u16 = 21
+const EV_RT_SIMUNIV_CLOCK_SAT: u16 = 22
+const EV_RT_CHAN_FIFO: u16 = 30
+const EV_RT_COMUTEX_CHECK: u16 = 31
+const EV_RT_SCOPE_CANCEL: u16 = 32
+const EV_DS1_RNG_DRAW: u16 = 40
+const EV_DS1_RNG_ISOLATION_OK: u16 = 41
+
+// ---------------------------------------------------------------------------
+// Canonical Big-Endian Byte Encoding Helpers (DS-1 A.5)
+// ---------------------------------------------------------------------------
+
+fn i64_to_u64(x: i64) -> u64 {
+    assert_msg(x >= 0, "negative i64 to u64")
+    return builtin.bitcast[u64](x)
+}
+
+fn push_u8(mut buf: Vec[u8], v: u8) -> void { buf.push(v) }
+
+fn push_u16_be(mut buf: Vec[u8], v: u16) -> void {
+    let b = Be16.new(v).to_bytes()
+    for i in 0..2 { buf.push(b[i]) }
+}
+
+fn push_u32_be(mut buf: Vec[u8], v: u32) -> void {
+    let b = Be32.new(v).to_bytes()
+    for i in 0..4 { buf.push(b[i]) }
+}
+
+fn push_u64_be(mut buf: Vec[u8], v: u64) -> void {
+    let b = Be64.new(v).to_bytes()
+    for i in 0..8 { buf.push(b[i]) }
+}
+
+fn push_bytes(mut buf: Vec[u8], data: []u8) -> void {
+    for i in 0..data.len() { buf.push(data[i]) }
+}
+
+fn push_raw_str(mut buf: Vec[u8], s: String) -> void {
+    push_bytes(mut buf, s.as_bytes())
+}
+
+fn push_len_str(mut buf: Vec[u8], s: String) -> void {
+    let raw = s.as_bytes()
+    push_u32_be(mut buf, builtin.truncate[u32](raw.len()))
+    push_bytes(mut buf, raw)
+}
+
+fn push_digest(mut buf: Vec[u8], d: [32]u8) -> void {
+    for i in 0..32 { buf.push(d[i]) }
+}
+
+fn hash_push_u32_be(mut h: Sha256Hasher, v: u32) -> void {
+    let b = Be32.new(v).to_bytes()
+    h.update(b[0..4])
+}
+
+fn u64_be_from_digest_head(d: [32]u8) -> u64 {
+    let mut b: [8]u8 = [0; 8]
+    for i in 0..8 { b[i] = d[i] }
+    return Be64.from_bytes(b).get()
+}
+
+fn root_seed_from_u64(seed: u64) -> [32]u8 {
+    let mut out: [32]u8 = [0; 32]
+    let tail = Be64.new(seed).to_bytes()
+    for i in 0..8 { out[24 + i] = tail[i] }
+    return out
+}
+
+fn digest_eq(a: [32]u8, b: [32]u8) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { return 48 + n }
+    return 87 + n
+}
+
+fn digest_to_hex(d: [32]u8) -> String {
+    let mut buf = Bytes.try_with_capacity(64) catch {
+        assert_msg(false, "failed to allocate hex buffer")
+        return ""
+    }
+    defer buf.drop()
+    for i in 0..32 {
+        let byte = d[i]
+        buf.push_byte(hex_nibble(byte >> 4)) catch { assert(false) }
+        buf.push_byte(hex_nibble(byte & 15)) catch { assert(false) }
+    }
+    return buf.to_str() catch {
+        assert_msg(false, "invalid utf8 hex")
+        return ""
+    }
+}
+
+fn mix_order_digest(acc: u64, item: u64) -> u64 {
+    let mut b: [16]u8 = [0; 16]
+    let ab = Be64.new(acc).to_bytes()
+    let ib = Be64.new(item).to_bytes()
+    for i in 0..8 {
+        b[i] = ab[i]
+        b[8 + i] = ib[i]
+    }
+    return u64_be_from_digest_head(sha256_slice(b[0..16]))
+}
+
+// ---------------------------------------------------------------------------
+// DS-1 SHA-256 Counter-Based PRNG Stream (DS-1 A.3)
+// ---------------------------------------------------------------------------
+
+struct Ds1Stream {
+    key: [32]u8,
+    counter: u64,
+}
+
+impl Ds1Stream {
+    fn new(root_seed: [32]u8, ns: String, sub_id: String, has_sub: bool) -> Ds1Stream {
+        let mut buf = Vec[u8].new()
+        defer buf.drop()
+        push_raw_str(mut buf, DS1_DOMAIN)
+        push_bytes(mut buf, root_seed[0..32])
+        if has_sub {
+            push_u32_be(mut buf, 2)
+            push_len_str(mut buf, ns)
+            push_len_str(mut buf, sub_id)
+        } else {
+            push_u32_be(mut buf, 1)
+            push_len_str(mut buf, ns)
+        }
+        return Ds1Stream { key: sha256_slice(buf.as_slice()), counter: 0 }
+    }
+
+    fn named(root_seed: [32]u8, ns: String) -> Ds1Stream {
+        return Ds1Stream.new(root_seed, ns, "", false)
+    }
+
+    fn indexed(root_seed: [32]u8, ns: String, id: u64) -> Ds1Stream {
+        return Ds1Stream.new(root_seed, ns, fmt_u64(id), true)
+    }
+
+    fn next_u64(mut self) -> u64 {
+        let mut block: [40]u8 = [0; 40]
+        for i in 0..32 { block[i] = self.key[i] }
+        let ctr = Be64.new(self.counter).to_bytes()
+        for i in 0..8 { block[32 + i] = ctr[i] }
+        let Some(next_ctr) = checked_add[u64](self.counter, 1) else {
+            assert_msg(false, "prng counter overflow")
+            return 0
+        }
+        self.counter = next_ctr
+        return u64_be_from_digest_head(sha256_slice(block[0..40]))
+    }
+
+    fn next_bounded(mut self, bound: u64) -> BoundedDraw {
+        assert_msg(bound > 0, "bound must be > 0")
+        let zero: u64 = 0
+        let threshold = wrapping_sub[u64](zero, bound) % bound
+        let mut attempts: u64 = 0
+        while true {
+            let raw = self.next_u64()
+            attempts += 1
+            if raw >= threshold {
+                return BoundedDraw { value: raw % bound, raw: raw, attempts: attempts }
+            }
+        }
+        return BoundedDraw { value: 0, raw: 0, attempts: attempts }
+    }
+}
+
+struct BoundedDraw {
+    value: u64,
+    raw: u64,
+    attempts: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Canonical KST1 Binary Trace Recorder (DS-1 A.5)
+// ---------------------------------------------------------------------------
+
+struct EventKey {
+    vt_ns: u64,
+    microturn: u64,
+    logical_task_id: u64,
+    seq: u64,
+}
+
+struct TraceRecorder {
+    raw: Vec[u8],
+    rolling_hash: [32]u8,
+    event_count: u64,
+    vt_ns: u64,
+    next_seq: u64,
+}
+
+impl TraceRecorder {
+    fn new(root_seed: [32]u8, max_microturns: u64, max_events: u64) -> TraceRecorder {
+        let mut hdr = Vec[u8].new()
+        defer hdr.drop()
+        push_raw_str(mut hdr, "KST1")
+        push_u16_be(mut hdr, KST1_FORMAT_VERSION)
+        push_len_str(mut hdr, DS1_CONTRACT_VER)
+        push_len_str(mut hdr, DS1_WORKLOAD_ID)
+        push_len_str(mut hdr, DS1_SCENARIO_ID)
+        push_bytes(mut hdr, root_seed[0..32])
+        push_u8(mut hdr, SCHED_POLICY_MICROTURN)
+        push_u64_be(mut hdr, max_microturns)
+        push_u64_be(mut hdr, max_events)
+
+        let h0 = sha256_slice(hdr.as_slice())
+        let mut raw = Vec[u8].new()
+        push_bytes(mut raw, hdr.as_slice())
+        return TraceRecorder {
+            raw: move raw,
+            rolling_hash: h0,
+            event_count: 0,
+            vt_ns: 0,
+            next_seq: 1,
+        }
+    }
+
+    fn next_key(mut self, vt_ns: u64, microturn: u64, task_id: u64) -> EventKey {
+        assert_msg(vt_ns >= self.vt_ns, "trace clock regression")
+        self.vt_ns = vt_ns
+        let seq = self.next_seq
+        self.next_seq += 1
+        return EventKey { vt_ns: vt_ns, microturn: microturn, logical_task_id: task_id, seq: seq }
+    }
+
+    fn record_u64x3(
+        mut self,
+        vt_ns: u64,
+        microturn: u64,
+        task_id: u64,
+        event_kind: u16,
+        resource_id: u64,
+        a: u64,
+        b: u64,
+        c: u64,
+    ) -> void {
+        let key = self.next_key(vt_ns, microturn, task_id)
+        let mut rec = Vec[u8].new()
+        defer rec.drop()
+        push_u64_be(mut rec, self.event_count)
+        push_u64_be(mut rec, key.vt_ns)
+        push_u64_be(mut rec, key.microturn)
+        push_u64_be(mut rec, key.logical_task_id)
+        push_u64_be(mut rec, key.seq)
+        push_u16_be(mut rec, event_kind)
+        push_u64_be(mut rec, resource_id)
+        push_u32_be(mut rec, 24)
+        push_u64_be(mut rec, a)
+        push_u64_be(mut rec, b)
+        push_u64_be(mut rec, c)
+
+        let rlen = builtin.truncate[u32](rec.len())
+        push_u32_be(mut self.raw, rlen)
+        push_bytes(mut self.raw, rec.as_slice())
+
+        let mut h = Sha256Hasher.new()
+        h.update(self.rolling_hash[0..32])
+        hash_push_u32_be(mut h, rlen)
+        h.update(rec.as_slice())
+        self.rolling_hash = h.finalize()
+        self.event_count += 1
+    }
+
+    fn finalize_terminal(
+        mut self,
+        final_vt_ns: u64,
+        sim_cap_active_ok: u32,
+        sim_cap_restored_ok: u32,
+        rt_scope_cancel_code: u32,
+        rt_simuniv_cap_accepted: u32,
+        rt_pump_reject_bits: u32,
+        state_sha256: [32]u8,
+    ) -> [32]u8 {
+        let mut term = Vec[u8].new()
+        defer term.drop()
+        push_u8(mut term, 255)
+        push_u64_be(mut term, self.event_count)
+        push_u64_be(mut term, final_vt_ns)
+        push_u32_be(mut term, sim_cap_active_ok)
+        push_u32_be(mut term, sim_cap_restored_ok)
+        push_u32_be(mut term, rt_scope_cancel_code)
+        push_u32_be(mut term, rt_simuniv_cap_accepted)
+        push_u32_be(mut term, rt_pump_reject_bits)
+        push_digest(mut term, state_sha256)
+
+        let tlen = builtin.truncate[u32](term.len())
+        push_u32_be(mut self.raw, tlen)
+        push_bytes(mut self.raw, term.as_slice())
+
+        let mut h = Sha256Hasher.new()
+        h.update(self.rolling_hash[0..32])
+        hash_push_u32_be(mut h, tlen)
+        h.update(term.as_slice())
+        self.rolling_hash = h.finalize()
+        return self.rolling_hash
+    }
+
+    fn destroy(move self) -> void { self.raw.drop() }
+}
+
+// ---------------------------------------------------------------------------
+// Recorded Execution Results (all populated from REAL runtime API return values)
+// ---------------------------------------------------------------------------
+
+struct RunSummary {
+    rt_pump_neg: i64,
+    rt_pump_zero: i64,
+    rt_pump_reentry: i64,
+    rt_pump_one: i64,
+    rt_tasks_completed: i64,
+    rt_yield_msgs: u64,
+    rt_yield_digest: u64,
+    simworld_t0: i64,
+    simworld_t1: i64,
+    simworld_r0: u64,
+    simworld_r1: u64,
+    simworld_dl_ns: i64,
+    simworld_hash: u64,
+    sim_cap_active_ok: u32,
+    sim_cap_restored_ok: u32,
+    simuniv_delivered: i64,
+    simuniv_trace_hash: u64,
+    simuniv_cap_accepted: i64,
+    simuniv_cap_rejected: u8,
+    simuniv_clock_saturated_ns: i64,
+    chan_sent: u64,
+    chan_recv: u64,
+    chan_order_digest: u64,
+    comutex_trylock_busy: u8,
+    comutex_trylock_free: u8,
+    comutex_task_acquires: u64,
+    scope_cancel_code: u32,
+    scope_canceled_count: u64,
+    rng_isolation_ok: u8,
+}
+
+fn new_run_summary() -> RunSummary {
+    return RunSummary {
+        rt_pump_neg: 0,
+        rt_pump_zero: 0,
+        rt_pump_reentry: 0,
+        rt_pump_one: 0,
+        rt_tasks_completed: 0,
+        rt_yield_msgs: 0,
+        rt_yield_digest: 0,
+        simworld_t0: 0,
+        simworld_t1: 0,
+        simworld_r0: 0,
+        simworld_r1: 0,
+        simworld_dl_ns: 0,
+        simworld_hash: 0,
+        sim_cap_active_ok: 0,
+        sim_cap_restored_ok: 0,
+        simuniv_delivered: 0,
+        simuniv_trace_hash: 0,
+        simuniv_cap_accepted: 0,
+        simuniv_cap_rejected: 0,
+        simuniv_clock_saturated_ns: 0,
+        chan_sent: 0,
+        chan_recv: 0,
+        chan_order_digest: 0,
+        comutex_trylock_busy: 99,
+        comutex_trylock_free: 99,
+        comutex_task_acquires: 0,
+        scope_cancel_code: 999,
+        scope_canceled_count: 0,
+        rng_isolation_ok: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: REAL `std.task.TaskMgr.local` + `keel_coro_yield` + `pump`
+// ---------------------------------------------------------------------------
+
+fn run_phase1_real_local_scheduler(mut trace: TraceRecorder, mut sum: RunSummary) -> void {
+    let mgr = TaskMgr.local(32)
+    defer mgr.destroy()
+
+    let out_ch = Channel[i64].new(64)
+    defer out_ch.destroy()
+    let reentry_ch = Channel[i64].new(4)
+    defer reentry_ch.destroy()
+
+    let out_tok = out_ch.task_arg()
+    let reentry_tok = reentry_ch.task_arg()
+
+    // Task 0 verifies re-entrant pump(-1) rejection from inside a running task.
+    assert(mgr.spawn(move || {
+        let rc = mgr.pump(1)
+        if let Some(rch) = Channel[i64].from_task_arg(reentry_tok) {
+            let _ = rch.send(rc)
+        }
+        unsafe { keel_coro_yield() }
+    }).is_ok())
+
+    let neg = mgr.pump(-1)
+    let zero = mgr.pump(0)
+    let one = mgr.pump(1)
+    assert_msg(neg == -1, "TaskMgr.pump(-1) must reject with -1")
+    assert_msg(zero == 0, "TaskMgr.pump(0) must advance 0 steps")
+    assert_msg(one == 1, "TaskMgr.pump(1) must advance exactly 1 step")
+    assert_msg(mgr.completed() == 0, "yielded task must remain incomplete after 1 pump")
+    let drained0 = mgr.pump(20)
+    assert_msg(drained0 == 1 && mgr.completed() == 1, "task 0 must complete after draining")
+
+    let reentry_rc = reentry_ch.try_recv() ?? 0
+    assert_msg(reentry_rc == -1, "re-entrant TaskMgr.pump must return -1")
+
+    sum.rt_pump_neg = neg
+    sum.rt_pump_zero = zero
+    sum.rt_pump_reentry = reentry_rc
+    sum.rt_pump_one = one
+    trace.record_u64x3(0, 0, 1, EV_RT_PUMP_CHECK, 1, i64_to_u64(one), i64_to_u64(drained0), 1)
+
+    // Spawn 8 real cooperative virtual-thread tasks each yielding 4 times and
+    // sending `(task_id * 100 + round)` over a real `Channel[i64]`.
+    let n_tasks: i64 = 8
+    let n_rounds: i64 = 4
+    for tid in 1..(n_tasks + 1) {
+        let tok = out_ch.task_arg()
+        let my_tid = tid
+        assert(mgr.spawn(move || {
+            let Some(ch) = Channel[i64].from_task_arg(tok) else { return }
+            let mut r: i64 = 0
+            while r < n_rounds {
+                unsafe { keel_coro_yield() }
+                let _ = ch.send(my_tid * 100 + r)
+                r += 1
+            }
+        }).is_ok())
+    }
+
+    // Pump deterministically in bounded quanta of 4 steps until idle.
+    let mut quanta: u64 = 0
+    while mgr.active() > 0 {
+        let step_n = mgr.pump(4)
+        assert_msg(step_n > 0 && step_n <= 4, "TaskMgr.pump(4) violated step bound")
+        quanta += 1
+        assert_msg(quanta < 1000, "TaskMgr.local failed to drain")
+    }
+    let completed = mgr.completed()
+    assert_msg(completed == 1 + n_tasks, "not all real local tasks completed")
+
+    let mut msgs: u64 = 0
+    let mut digest: u64 = 0
+    let mut seen_round_sum: i64 = 0
+    while msgs < i64_to_u64(n_tasks * n_rounds) {
+        let Some(val) = out_ch.try_recv() else {
+            assert_msg(false, "missing cooperative channel message")
+            break
+        }
+        seen_round_sum += val % 100
+        digest = mix_order_digest(digest, i64_to_u64(val))
+        trace.record_u64x3(0, msgs, i64_to_u64(val / 100), EV_RT_TASK_YIELD_MSG, 2, i64_to_u64(val), i64_to_u64(val % 100), quanta)
+        msgs += 1
+    }
+    assert_msg(out_ch.try_recv().is_none(), "unexpected extra channel message")
+    assert_msg(seen_round_sum == n_tasks * (0 + 1 + 2 + 3), "round conservation mismatch")
+
+    sum.rt_tasks_completed = completed
+    sum.rt_yield_msgs = msgs
+    sum.rt_yield_digest = digest
+    let _ = out_tok
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: REAL `SimWorld` + `with (mem, clock, rng, obs)` RAII Scoped Caps
+// ---------------------------------------------------------------------------
+
+fn run_phase2_real_simworld_and_caps(seed: u64, mut trace: TraceRecorder, mut sum: RunSummary) -> void {
+    let sim = SimWorld.seeded(seed)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+
+    assert_msg(!active_clock().is_sim(), "clock cap must start live outside SimWorld")
+
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let cap_in = active_clock().is_sim()
+        assert_msg(cap_in, "clock cap must be sim inside with(clock: sim.clock)")
+        let t0 = now_mono_ns()
+        let r0 = scoped_rand_u64()
+        obs_record_active(1, 100, r0)
+        let t1 = Instant.now().as_ns()
+        let r1 = scoped_rand_u64()
+        obs_record_active(2, 101, r1)
+        let dl = Deadline.after(Duration.from_ns(500)).as_ns()
+        assert_msg(t1 >= t0, "SimWorld virtual clock regressed")
+        assert_msg(dl >= t1, "Deadline.after under SimClock regressed")
+
+        sum.simworld_t0 = t0
+        sum.simworld_t1 = t1
+        sum.simworld_r0 = r0
+        sum.simworld_r1 = r1
+        sum.simworld_dl_ns = dl
+        sum.sim_cap_active_ok = if cap_in { 1 } else { 0 }
+
+        trace.record_u64x3(1000, 0, 1, EV_RT_SIMWORLD_CLOCK, 1, i64_to_u64(t0), i64_to_u64(t1), r0)
+        trace.record_u64x3(1000, 1, 1, EV_RT_SLEEP_RESULT, 1, i64_to_u64(dl), r1, builtin.to[u64](sum.sim_cap_active_ok))
+    }
+
+    let restored = !active_clock().is_sim()
+    assert_msg(restored, "clock cap must restore to live after exiting SimWorld")
+    sum.sim_cap_restored_ok = if restored { 1 } else { 0 }
+    sum.simworld_hash = sim.transcript_hash()
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: REAL `std.testing.sim.SimUniverse` Network, Faults & Guards
+// ---------------------------------------------------------------------------
+
+fn run_phase3_real_sim_universe(seed: u64, mut trace: TraceRecorder, mut sum: RunSummary) -> void {
+    let u = SimUniverse.new(seed, Duration.from_ns(250))
+    defer u.destroy()
+
+    let n0 = u.spawn_node() ?? -1
+    let n1 = u.spawn_node() ?? -1
+    let n2 = u.spawn_node() ?? -1
+    let n3 = u.spawn_node() ?? -1
+    assert_msg(n0 == 0 && n1 == 1 && n2 == 2 && n3 == 3, "SimUniverse node IDs must be 0..3")
+
+    let c0 = u.node_clock_ns(n0) ?? -1
+    assert_msg(c0 >= 0, "SimUniverse node clock invalid")
+
+    assert(u.partition(n0, n1, true))
+    assert(u.set_drop_rate(n1, n2, 250000))
+    for i in 0..8 {
+        let src = i % 4
+        let dst = (i + 1) % 4
+        assert(u.send(src, dst, Duration.from_ns(10 + i * 3), Duration.from_ns(5), i + 100))
+    }
+    assert(u.crash(n2))
+    assert(u.send(n2, n3, Duration.from_ns(15), Duration.from_ns(0), 999))
+    assert(u.reboot(n2))
+    assert(u.partition(n0, n1, false))
+    for i in 0..8 {
+        let src = (i + 2) % 4
+        let dst = (i + 3) % 4
+        assert(u.send(src, dst, Duration.from_ns(20 + i * 2), Duration.from_ns(4), i + 200))
+    }
+    let delivered = u.run_until_idle()
+    let thash = u.trace_hash()
+    assert_msg(delivered > 0 && delivered <= 17, "SimUniverse delivered count out of range")
+
+    sum.simuniv_delivered = delivered
+    sum.simuniv_trace_hash = thash
+    trace.record_u64x3(2000, 0, 1, EV_RT_SIMUNIV_NET, 1, i64_to_u64(delivered), thash, i64_to_u64(c0))
+
+    // Real event-queue capacity overflow guard (`KOVA_MAX_EVENTS` = 256).
+    let u_cap = SimUniverse.new(seed, Duration.from_ns(0))
+    defer u_cap.destroy()
+    let cn0 = u_cap.spawn_node() ?? -1
+    let cn1 = u_cap.spawn_node() ?? -1
+    let mut accepted: i64 = 0
+    let mut rejected = false
+    for i in 0..300 {
+        if u_cap.send(cn0, cn1, Duration.from_ns(1), Duration.from_ns(0), i) {
+            accepted += 1
+        } else {
+            rejected = true
+            break
+        }
+    }
+    assert_msg(rejected && accepted == 256, "SimUniverse event queue must reject overflow at 256")
+    sum.simuniv_cap_accepted = accepted
+    sum.simuniv_cap_rejected = if rejected { 1 } else { 0 }
+    trace.record_u64x3(2000, 1, 1, EV_RT_SIMUNIV_CAP_GUARD, 2, i64_to_u64(accepted), if rejected { 1 } else { 0 }, 0)
+
+    // Real virtual-clock overflow saturation guard (`kova_time_add_delay` saturates at i64::MAX).
+    let u_sat = SimUniverse.new(seed, Duration.from_ns(0))
+    defer u_sat.destroy()
+    let sn0 = u_sat.spawn_node() ?? -1
+    let sn1 = u_sat.spawn_node() ?? -1
+    assert(u_sat.send(sn0, sn1, Duration.from_ns(I64_MAX), Duration.from_ns(0), 1))
+    let _ = u_sat.run_until_idle()
+    assert(u_sat.send(sn0, sn1, Duration.from_ns(1000), Duration.from_ns(0), 2))
+    let _ = u_sat.run_until_idle()
+    let sat_clock = u_sat.node_clock_ns(sn0) ?? -1
+    assert_msg(sat_clock == I64_MAX, "SimUniverse clock must saturate cleanly at i64::MAX")
+    sum.simuniv_clock_saturated_ns = sat_clock
+    trace.record_u64x3(2000, 2, 1, EV_RT_SIMUNIV_CLOCK_SAT, 3, i64_to_u64(sat_clock), 0, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: REAL `Channel[i64]` FIFO, `CoMutex` Contention & `TaskScope` Cancel
+// ---------------------------------------------------------------------------
+
+fn run_phase4_real_sync_and_cancel(mut trace: TraceRecorder, mut sum: RunSummary) -> void {
+    // Part 4a: Real bounded `Channel[i64]` (cap = 2) driven by real `TaskMgr.local` producer/consumer.
+    let mgr = TaskMgr.local(32)
+    let ch = Channel[i64].new(2)
+    defer ch.destroy()
+    let res_ch = Channel[i64].new(16)
+    defer res_ch.destroy()
+
+    let p_tok = ch.task_arg()
+    let c_tok = ch.task_arg()
+    let r_tok = res_ch.task_arg()
+    let total_items: i64 = 12
+
+    assert(mgr.spawn(move || {
+        let Some(c) = Channel[i64].from_task_arg(p_tok) else { return }
+        for i in 0..total_items {
+            let item = (i + 1) * 1009 + 7
+            let _ = c.send(item)
+            unsafe { keel_coro_yield() }
+        }
+    }).is_ok())
+
+    assert(mgr.spawn(move || {
+        let Some(c) = Channel[i64].from_task_arg(c_tok) else { return }
+        let Some(r) = Channel[i64].from_task_arg(r_tok) else { return }
+        for _ in 0..total_items {
+            match c.recv() {
+                Ok(v) => { let _ = r.send(v) },
+                Err(_) => { return },
+            }
+        }
+    }).is_ok())
+
+    let _ = mgr.pump(200)
+    assert_msg(mgr.active() == 0, "channel producer/consumer did not complete")
+
+    let mut order_digest: u64 = 0
+    for i in 0..total_items {
+        let got = res_ch.try_recv() ?? -1
+        let expected = (i + 1) * 1009 + 7
+        assert_msg(got == expected, "real Channel[i64] FIFO order violated")
+        order_digest = mix_order_digest(order_digest, i64_to_u64(got))
+    }
+    sum.chan_sent = i64_to_u64(total_items)
+    sum.chan_recv = i64_to_u64(total_items)
+    sum.chan_order_digest = order_digest
+    trace.record_u64x3(3000, 0, 1, EV_RT_CHAN_FIFO, 1, sum.chan_sent, sum.chan_recv, order_digest)
+
+    // Part 4b: Real `CoMutex` try_lock semantics + contended task acquisitions.
+    let mtx = CoMutex.create()
+    defer mtx.destroy()
+    mtx.lock()
+    let busy = mtx.try_lock()
+    mtx.unlock()
+    let free_acq = mtx.try_lock()
+    if free_acq { mtx.unlock() }
+    assert_msg(!busy && free_acq, "real CoMutex try_lock semantics violated")
+    sum.comutex_trylock_busy = if busy { 1 } else { 0 }
+    sum.comutex_trylock_free = if free_acq { 1 } else { 0 }
+
+    let ack_ch = Channel[i64].new(8)
+    defer ack_ch.destroy()
+    for t in 0..4 {
+        let m_tok = mtx.task_arg()
+        let a_tok = ack_ch.task_arg()
+        let my_t = t + 1
+        assert(mgr.spawn(move || {
+            let Some(m) = CoMutex.from_task_arg(m_tok) else { return }
+            let Some(a) = Channel[i64].from_task_arg(a_tok) else { return }
+            if m.lock_cancellable() {
+                unsafe { keel_coro_yield() }
+                let _ = a.send(my_t)
+                m.unlock()
+            }
+        }).is_ok())
+    }
+    let _ = mgr.pump(200)
+    let mut acq_count: u64 = 0
+    while true {
+        if ack_ch.try_recv().is_none() { break }
+        acq_count += 1
+    }
+    assert_msg(acq_count == 4, "all 4 CoMutex contenders must acquire cleanly")
+    sum.comutex_task_acquires = acq_count
+    trace.record_u64x3(3000, 1, 1, EV_RT_COMUTEX_CHECK, 2, if busy { 1 } else { 0 }, if free_acq { 1 } else { 0 }, acq_count)
+
+    // Part 4c: Real `TaskScope` cancellation:
+    //   (i) Pre-dispatch cancel: canceled tasks never start (`skipped_count == 2`),
+    //       `scope.poll()` flips false -> true across `mgr.join`, and `scope.join()`
+    //       returns `Err(SpawnErr.Canceled)` (`4`).
+    //   (ii) In-flight cancel: task runs step 1, yields, parent cancels scope,
+    //        and upon resuming the task observes `is_canceled() == true`!
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let cancel_ch = Channel[i64].new(4)
+    defer cancel_ch.destroy()
+    for _ in 0..2 {
+        let ct = cancel_ch.task_arg()
+        assert(scope.spawn(move || {
+            let Some(cc) = Channel[i64].from_task_arg(ct) else { return }
+            let _ = cc.send(1)
+        }).is_ok())
+    }
+    scope.cancel()
+    assert_msg(!scope.poll(), "canceled scope must not report done before draining")
+    assert_msg(mgr.join(Deadline.none()), "TaskMgr.join must drain canceled scope")
+    assert_msg(scope.poll(), "canceled scope must report done after draining")
+    let join_code = spawn_res_code(scope.join())
+    assert_msg(join_code == 4, "canceled TaskScope.join() must return Err(SpawnErr.Canceled)")
+
+    let mut started_after_cancel: u64 = 0
+    while true {
+        if cancel_ch.try_recv().is_none() { break }
+        started_after_cancel += 1
+    }
+    assert_msg(started_after_cancel == 0, "pre-canceled scoped tasks must not execute")
+
+    let scope2 = TaskScope.new(mgr, Deadline.none())
+    defer scope2.destroy()
+    let obs_ch = Channel[i64].new(4)
+    defer obs_ch.destroy()
+    let ot = obs_ch.task_arg()
+    assert(scope2.spawn(move || {
+        let Some(oc) = Channel[i64].from_task_arg(ot) else { return }
+        let _ = oc.send(1)
+        unsafe { keel_coro_yield() }
+        // If the runtime resumes after cancel, it must observe is_canceled() == true.
+        let post: i64 = if is_canceled() { 2 } else { 3 }
+        let _ = oc.send(post)
+    }).is_ok())
+    assert_msg(mgr.pump(1) == 1, "expected in-flight scoped task to yield after step 1")
+    scope2.cancel()
+    assert_msg(mgr.join(Deadline.none()), "TaskMgr.join must drain in-flight canceled scope")
+    let join_code2 = spawn_res_code(scope2.join())
+    assert_msg(join_code2 == 4, "in-flight canceled TaskScope.join() must return Err(SpawnErr.Canceled)")
+    let pre_yield: i64 = obs_ch.try_recv() ?? -1
+    assert_msg(pre_yield == 1, "in-flight scoped task must have executed pre-yield step")
+    let post_yield: i64 = obs_ch.try_recv() ?? 0
+    assert_msg(post_yield == 0 || post_yield == 2, "post-yield step must either be skipped or observe is_canceled()")
+
+    sum.scope_cancel_code = join_code
+    sum.scope_canceled_count = i64_to_u64(post_yield)
+    trace.record_u64x3(3000, 2, 1, EV_RT_SCOPE_CANCEL, 3, builtin.to[u64](join_code), started_after_cancel, i64_to_u64(post_yield))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5: DS-1 SHA-256 Counter PRNG Stream Isolation Proof
+// ---------------------------------------------------------------------------
+
+fn run_phase5_ds1_rng_isolation(root_seed: [32]u8, mut trace: TraceRecorder, mut sum: RunSummary) -> void {
+    let fips_actual = digest_to_hex(sha256_slice("abc".as_bytes()))
+    assert_msg(
+        fips_actual == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "SHA-256 FIPS 180-4 vector mismatch",
+    )
+
+    let mut b_sched = Ds1Stream.named(root_seed, "scheduler")
+    let mut b_task2 = Ds1Stream.indexed(root_seed, "task", 2)
+    let mut b_net100 = Ds1Stream.indexed(root_seed, "network", 100)
+    let task3 = Ds1Stream.indexed(root_seed, "task", 3)
+    assert_msg(!digest_eq(b_task2.key, task3.key), "task/2 and task/3 keys collided")
+    assert_msg(!digest_eq(b_task2.key, b_net100.key), "task/2 and network/100 keys collided")
+
+    let mut base_sched = Vec[u64].new()
+    let mut base_task = Vec[u64].new()
+    let mut base_net = Vec[u64].new()
+    defer base_sched.drop()
+    defer base_task.drop()
+    defer base_net.drop()
+
+    let n_draws: i64 = 32
+    for i in 0..n_draws {
+        let s = b_sched.next_u64()
+        let t = b_task2.next_u64()
+        let n = b_net100.next_bounded(1000)
+        base_sched.push(s)
+        base_task.push(t)
+        base_net.push(n.value)
+        if i < 4 {
+            trace.record_u64x3(4000, i64_to_u64(i), 1, EV_DS1_RNG_DRAW, 1, i64_to_u64(i), s, t)
+            trace.record_u64x3(4000, i64_to_u64(i), 1, EV_DS1_RNG_DRAW, 3, i64_to_u64(i), n.raw, n.attempts)
+        }
+    }
+
+    let mut p_sched = Ds1Stream.named(root_seed, "scheduler")
+    let mut p_task2 = Ds1Stream.indexed(root_seed, "task", 2)
+    let mut p_net100 = Ds1Stream.indexed(root_seed, "network", 100)
+    let mut p_fault200 = Ds1Stream.indexed(root_seed, "fault", 200)
+    let mut p_net101 = Ds1Stream.indexed(root_seed, "network", 101)
+
+    for _ in 0..137 { let _ = p_fault200.next_u64() }
+    for i in 0..n_draws {
+        let s = p_sched.next_u64()
+        for _ in 0..3 { let _ = p_net101.next_u64() }
+        let t = p_task2.next_u64()
+        let _ = p_fault200.next_u64()
+        let n = p_net100.next_bounded(1000)
+        assert_msg(s == base_sched.as_slice()[i], "scheduler stream perturbed")
+        assert_msg(t == base_task.as_slice()[i], "task/2 stream perturbed")
+        assert_msg(n.value == base_net.as_slice()[i], "network/100 stream perturbed")
+    }
+    assert_msg(p_fault200.counter == 169 && p_net101.counter == 96, "diagnostic counter mismatch")
+    assert_msg(p_sched.counter == b_sched.counter && p_task2.counter == b_task2.counter, "counter drift")
+    sum.rng_isolation_ok = 1
+    trace.record_u64x3(4000, 100, 1, EV_DS1_RNG_ISOLATION_OK, 0, p_sched.counter, p_task2.counter, p_net100.counter)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical KSS1 Final State Checkpoint
+// ---------------------------------------------------------------------------
+
+fn encode_canonical_state(root_seed: [32]u8, vt_ns: u64, events: u64, s: RunSummary) -> Vec[u8] {
+    let mut b = Vec[u8].new()
+    push_raw_str(mut b, "KSS1")
+    push_u16_be(mut b, KSS1_FORMAT_VERSION)
+    push_bytes(mut b, root_seed[0..32])
+    push_u64_be(mut b, vt_ns)
+    push_u64_be(mut b, events)
+    push_u64_be(mut b, i64_to_u64(s.rt_tasks_completed))
+    push_u64_be(mut b, s.rt_yield_msgs)
+    push_u64_be(mut b, s.rt_yield_digest)
+    push_u64_be(mut b, i64_to_u64(s.simworld_t0))
+    push_u64_be(mut b, i64_to_u64(s.simworld_t1))
+    push_u64_be(mut b, s.simworld_r0)
+    push_u64_be(mut b, s.simworld_r1)
+    push_u64_be(mut b, i64_to_u64(s.simworld_dl_ns))
+    push_u64_be(mut b, s.simworld_hash)
+    push_u32_be(mut b, s.sim_cap_active_ok)
+    push_u32_be(mut b, s.sim_cap_restored_ok)
+    push_u64_be(mut b, i64_to_u64(s.simuniv_delivered))
+    push_u64_be(mut b, s.simuniv_trace_hash)
+    push_u64_be(mut b, i64_to_u64(s.simuniv_cap_accepted))
+    push_u8(mut b, s.simuniv_cap_rejected)
+    push_u64_be(mut b, i64_to_u64(s.simuniv_clock_saturated_ns))
+    push_u64_be(mut b, s.chan_sent)
+    push_u64_be(mut b, s.chan_recv)
+    push_u64_be(mut b, s.chan_order_digest)
+    push_u8(mut b, s.comutex_trylock_busy)
+    push_u8(mut b, s.comutex_trylock_free)
+    push_u64_be(mut b, s.comutex_task_acquires)
+    push_u32_be(mut b, s.scope_cancel_code)
+    push_u64_be(mut b, s.scope_canceled_count)
+    push_u8(mut b, s.rng_isolation_ok)
+    push_u64_be(mut b, builtin.bitcast[u64](s.rt_pump_neg))
+    push_u64_be(mut b, builtin.bitcast[u64](s.rt_pump_reentry))
+    return move b
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint
+// ---------------------------------------------------------------------------
+
+fn main() -> void {
+    let args = current_args()
+    defer args.drop()
+
+    let mut seed: u64 = 42
+    let mut trace_idx: i64 = -1
+    let mut state_idx: i64 = -1
+    let mut i: i64 = 1
+    while i < args.len() {
+        if args.as_slice()[i] == "--seed" && i + 1 < args.len() {
+            let Some(parsed) = parse_u64(args.as_slice()[i + 1]) else {
+                eprintln("invalid --seed value")
+                exit(2)
+                return
+            }
+            seed = parsed
+            i += 2
+            continue
+        }
+        if args.as_slice()[i] == "--trace-out" && i + 1 < args.len() {
+            trace_idx = i + 1
+            i += 2
+            continue
+        }
+        if args.as_slice()[i] == "--state-out" && i + 1 < args.len() {
+            state_idx = i + 1
+            i += 2
+            continue
+        }
+        eprintln("unknown arg")
+        exit(2)
+        return
+    }
+
+    let root_seed = root_seed_from_u64(seed)
+    let mut trace = TraceRecorder.new(root_seed, MAX_MICROTURNS_MAIN, MAX_EVENTS_LIMIT)
+    defer trace.destroy()
+    let mut sum = new_run_summary()
+
+    run_phase1_real_local_scheduler(mut trace, mut sum)
+    run_phase2_real_simworld_and_caps(seed, mut trace, mut sum)
+    run_phase3_real_sim_universe(seed, mut trace, mut sum)
+    run_phase4_real_sync_and_cancel(mut trace, mut sum)
+    run_phase5_ds1_rng_isolation(root_seed, mut trace, mut sum)
+
+    let state_bytes = encode_canonical_state(root_seed, trace.vt_ns, trace.event_count, sum)
+    defer state_bytes.drop()
+    let state_sha = sha256_slice(state_bytes.as_slice())
+    let events = trace.event_count
+    let pump_reject_bits = builtin.truncate[u32](builtin.bitcast[u64](sum.rt_pump_neg))
+    let simuniv_cap_u32 = builtin.truncate[u32](i64_to_u64(sum.simuniv_cap_accepted))
+    let trace_sha = trace.finalize_terminal(
+        trace.vt_ns,
+        sum.sim_cap_active_ok,
+        sum.sim_cap_restored_ok,
+        sum.scope_cancel_code,
+        simuniv_cap_u32,
+        pump_reject_bits,
+        state_sha,
+    )
+    let file_sha = sha256_slice(trace.raw.as_slice())
+
+    if trace_idx >= 0 {
+        let trace_out = args.as_slice()[trace_idx] + ""
+        write_bytes(trace_out, trace.raw.as_slice()) catch {
+            eprintln("failed writing trace file")
+            exit(3)
+            return
+        }
+    }
+    if state_idx >= 0 {
+        let state_out = args.as_slice()[state_idx] + ""
+        write_bytes(state_out, state_bytes.as_slice()) catch {
+            eprintln("failed writing state file")
+            exit(3)
+            return
+        }
+    }
+
+    println(
+        "SEED=" + fmt_u64(seed) +
+        " EVENTS=" + fmt_u64(events) +
+        " TRACE_SHA256=" + digest_to_hex(trace_sha) +
+        " STATE_SHA256=" + digest_to_hex(state_sha) +
+        " FILE_SHA256=" + digest_to_hex(file_sha) +
+        " TRACE_BYTES=" + fmt_u64(builtin.truncate[u64](trace.raw.len())) +
+        " SIM_CAP_ACTIVE=" + fmt_u64(builtin.to[u64](sum.sim_cap_active_ok)) +
+        " SIM_CAP_RESTORED=" + fmt_u64(builtin.to[u64](sum.sim_cap_restored_ok)) +
+        " RT_SCOPE_CANCEL=" + fmt_u64(builtin.to[u64](sum.scope_cancel_code)) +
+        " RT_SIMUNIV_CAP=" + fmt_u64(builtin.to[u64](simuniv_cap_u32)) +
+        " RT_PUMP_REJECT=" + fmt_u64(builtin.to[u64](pump_reject_bits)) +
+        " STATUS=OK",
+    )
+}

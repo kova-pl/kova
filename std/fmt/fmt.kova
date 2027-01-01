@@ -1,3 +1,4 @@
+// verify_cmd: bash tests/verify/perf2_std_hotpaths/verify.sh
 //! Locale-independent formatting and string writers.
 
 package std.fmt
@@ -48,87 +49,66 @@ fn fmt_digit(v: i64, upper: bool) -> String {
 }
 
 @pure
-fn fmt_unsigned(mut n: u64, radix: u64, upper: bool) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    if n == 0 {
-        unsafe { keel_buf_push_byte(buffer, 48) }
-        return fmt_writer_snapshot(buffer)
+fn fmt_hex_u64(initial: u64, upper: bool) -> String {
+    let mut buf: [16]u8 = [0; 16]
+    let mut start: i64 = 16
+    let mut n = initial
+    let alpha_base: u8 = if upper { 55 } else { 87 }
+    while true {
+        start -= 1
+        let d = builtin.truncate[u8](n & 15)
+        buf[start] = if d < 10 { 48 + d } else { alpha_base + d }
+        n >>= 4
+        if n == 0 { break }
     }
-    if radix == 10 && n <= 9223372036854775807 {
-        unsafe { keel_buf_push_i64(buffer, builtin.bitcast[i64](n)) }
-        return fmt_writer_snapshot(buffer)
-    }
+    let bytes = buf[start..]
+    return fmt_snapshot(bytes.as_ptr(), builtin.lossy_to[usize](bytes.len()))
+}
 
-    // Emit least-significant digits into a scratch buffer, then copy them
-    // back in reverse. This never computes a place value, so full-width
-    // u64 inputs cannot overflow.
-    let scratch = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(scratch) } }
-    while n != 0 {
-        unsafe { keel_buf_push_byte(scratch, fmt_digit_byte(builtin.bitcast[i64](n % radix), upper)) }
+@pure
+fn fmt_unsigned(initial: u64, radix: u64, upper: bool) -> String {
+    if radix == 16 { return fmt_hex_u64(initial, upper) }
+    if radix == 10 { return decimal_string(decimal_digits(initial, false)) }
+    let mut buf: [64]u8 = [0; 64]
+    let mut start: i64 = 64
+    let mut n = initial
+    let alpha_base: u8 = if upper { 55 } else { 87 }
+    while true {
+        start -= 1
+        let d = builtin.truncate[u8](n % radix)
+        buf[start] = if d < 10 { 48 + d } else { alpha_base + d }
         n /= radix
+        if n == 0 { break }
     }
-    let digits = unsafe { keel_buf_as_str(scratch) }
-    let mut index = unsafe { keel_str_byte_len(digits) }
-    while index > 0 {
-        index -= 1
-        unsafe { keel_buf_push_byte(buffer, keel_str_byte_at(digits, index)) }
-    }
-    return fmt_writer_snapshot(buffer)
+    let bytes = buf[start..]
+    return fmt_snapshot(bytes.as_ptr(), builtin.lossy_to[usize](bytes.len()))
 }
 
 @pure
-@no_alloc
-fn fmt_digit_byte(value: i64, upper: bool) -> i64 {
-    if value < 10 {
-        return 48 + value
-    }
-    return if upper { 55 + value } else { 87 + value }
-}
-
-@pure
-fn fmt_push_u64_decimal(buffer: i64, n: u64) -> void {
-    if n <= 9223372036854775807 {
-        unsafe { keel_buf_push_i64(buffer, builtin.bitcast[i64](n)) }
-        return
-    }
-    fmt_push_u64_decimal(buffer, n / 10)
-    unsafe { keel_buf_push_byte(buffer, 48 + builtin.bitcast[i64](n % 10)) }
+fn decimal_string(digits: Decimal) -> String {
+    let bytes = digits.bytes[digits.start..]
+    return fmt_snapshot(bytes.as_ptr(), builtin.lossy_to[usize](bytes.len()))
 }
 
 @pure
 pub fn fmt_i64(v: i64) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    if v < 0 {
-        // Compute the magnitude without negating i64's minimum value.
-        let magnitude = builtin.bitcast[u64](-(v + 1))
-        unsafe { keel_buf_push_byte(buffer, 45) }
-        fmt_push_u64_decimal(buffer, magnitude + 1)
-        return fmt_writer_snapshot(buffer)
-    }
-    fmt_push_u64_decimal(buffer, builtin.bitcast[u64](v))
-    return fmt_writer_snapshot(buffer)
+    return decimal_string(signed_digits(v))
 }
 
 @pure
 pub fn fmt_u64(v: u64) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    fmt_push_u64_decimal(buffer, v)
-    return fmt_writer_snapshot(buffer)
+    return decimal_string(decimal_digits(v, false))
 }
 
 // Hex formats the full two's-complement bit pattern for negative integers.
 @pure
 pub fn fmt_hex_lower(v: i64) -> String {
-    return fmt_unsigned(builtin.bitcast[u64](v), 16, false)
+    return fmt_hex_u64(builtin.bitcast[u64](v), false)
 }
 
 @pure
 pub fn fmt_hex_upper(v: i64) -> String {
-    return fmt_unsigned(builtin.bitcast[u64](v), 16, true)
+    return fmt_hex_u64(builtin.bitcast[u64](v), true)
 }
 
 @pure
@@ -180,37 +160,112 @@ pub fn fmt_debug_str(s: String) -> String {
 }
 
 extern "C" fn keel_json_format_f64(value: f64, output: i64) -> String
+@pure
+@no_suspend
+extern "C" fn keel_json_decimal_point() -> String
+
+fn fmt_normalize_f64_decimal(formatted: String, decimal: String) -> String {
+    let decimal_size = unsafe { keel_str_byte_len(decimal) }
+    assert_msg(decimal_size > 0, "cannot read decimal point")
+    let formatted_len = unsafe { keel_str_byte_len(formatted) }
+    let out = unsafe { keel_buf_new() }
+    assert_msg(out != 0, "cannot allocate float format output buffer")
+    defer { unsafe { keel_buf_free(out) } }
+    let mut pos: i64 = 0
+    while pos < formatted_len {
+        let ch = unsafe { keel_str_byte_at(formatted, pos) }
+        if (ch >= 48 && ch <= 57) || ch == 43 || ch == 45 || ch == 101 || ch == 69 {
+            unsafe { keel_buf_push_byte(out, ch) }
+            pos += 1
+        } else {
+            pos += decimal_size
+            if pos < formatted_len {
+                let next_ch = unsafe { keel_str_byte_at(formatted, pos) }
+                if next_ch >= 48 && next_ch <= 57 {
+                    unsafe { keel_buf_push_byte(out, 46) }
+                }
+            }
+        }
+    }
+    return fmt_writer_snapshot(out)
+}
+
+fn fmt_f64_with_decimal(value: f64, decimal: String) -> String {
+    let decimal_size = unsafe { keel_str_byte_len(decimal) }
+    assert_msg(decimal_size > 0, "cannot read decimal point")
+    let mut stack_buf: [64]u8 = [0; 64]
+    let mut heap_scratch: i64 = 0
+    let address = if decimal_size <= 16 {
+        unsafe { builtin.lossy_to[i64](builtin.addr(stack_buf[0..64].as_mut_ptr())) }
+    } else {
+        heap_scratch = unsafe { keel_buf_new() }
+        assert_msg(heap_scratch != 0, "cannot allocate float format scratch space")
+        unsafe {
+            keel_buf_push_str(heap_scratch, decimal)
+            keel_buf_push_str(heap_scratch, "                                ")
+            keel_buf_data_address(heap_scratch)
+        }
+    }
+    defer {
+        if heap_scratch != 0 {
+            unsafe { keel_buf_free(heap_scratch) }
+        }
+    }
+    let formatted = unsafe { keel_json_format_f64(value, address) }
+    return fmt_normalize_f64_decimal(formatted, decimal)
+}
 
 /// Round-trip binary64 formatting using the runtime's decimal converter.
 pub fn fmt_f64(value: f64) -> String {
-    // Sign, seventeen digits, decimal point, exponent and terminator.
-    let mut scratch: [32]u8 = [0; 32]
-    let bytes = scratch[0..32]
-    let address = unsafe { builtin.addr(bytes.as_ptr()) }
-    return unsafe { keel_json_format_f64(value, builtin.lossy_to[i64](address)) } + ""
+    let raw = builtin.bitcast[u64](value)
+    let bits = raw & 0x7fffffffffffffff
+    if bits > 0x7ff0000000000000 { return "nan" }
+    if bits == 0x7ff0000000000000 {
+        return if (raw >> 63) != 0 { "-inf" } else { "inf" }
+    }
+    let decimal = unsafe { keel_json_decimal_point() }
+    if decimal == "." {
+        // Sign, seventeen digits, decimal point, exponent and terminator.
+        let mut scratch: [32]u8 = [0; 32]
+        let bytes = scratch[0..32]
+        let address = unsafe { builtin.addr(bytes.as_ptr()) }
+        return unsafe { keel_json_format_f64(value, builtin.lossy_to[i64](address)) } + ""
+    }
+    return fmt_f64_with_decimal(value, decimal)
 }
 
 @pure
-fn fmt_push_u128_decimal(buffer: i64, n: u128) -> void {
-    if n >= 10 { fmt_push_u128_decimal(buffer, n / 10) }
-    let digit = builtin.truncate[u8](n % 10)
-    unsafe { keel_buf_push_byte(buffer, 48 + builtin.to[i64](digit)) }
+fn fmt_u128_digits(value: u128, negative: bool) -> String {
+    let mut buf: [40]u8 = [0; 40]
+    let mut start: i64 = 40
+    let mut n = value
+    while n > 18446744073709551615 {
+        start -= 1
+        buf[start] = 48 + builtin.truncate[u8](n % 10)
+        n /= 10
+    }
+    let mut lo = builtin.truncate[u64](n)
+    while true {
+        start -= 1
+        buf[start] = 48 + builtin.truncate[u8](lo % 10)
+        lo /= 10
+        if lo == 0 { break }
+    }
+    if negative {
+        start -= 1
+        buf[start] = 45
+    }
+    let bytes = buf[start..]
+    return fmt_snapshot(bytes.as_ptr(), builtin.lossy_to[usize](bytes.len()))
 }
 
 @pure
 pub fn fmt_u128(v: u128) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    fmt_push_u128_decimal(buffer, v)
-    return fmt_writer_snapshot(buffer)
+    return fmt_u128_digits(v, false)
 }
 
 @pure
 pub fn fmt_i128(v: i128) -> String {
-    if v >= 0 { return fmt_u128(builtin.bitcast[u128](v)) }
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    unsafe { keel_buf_push_byte(buffer, 45) }
-    fmt_push_u128_decimal(buffer, builtin.bitcast[u128](-(v + 1)) + 1)
-    return fmt_writer_snapshot(buffer)
+    if v >= 0 { return fmt_u128_digits(builtin.bitcast[u128](v), false) }
+    return fmt_u128_digits(builtin.bitcast[u128](-(v + 1)) + 1, true)
 }

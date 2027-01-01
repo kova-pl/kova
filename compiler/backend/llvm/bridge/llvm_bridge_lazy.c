@@ -63,6 +63,10 @@ typedef struct kova_llvm_bridge_vtable {
     kova_llvm_bridge_status (*cgu_lower_pir)(
         kova_llvm_bridge_cgu *, const uint8_t *, size_t,
         const kova_llvm_bridge_pir_options *, kova_llvm_bridge_error *);
+    kova_llvm_bridge_status (*cgu_lower_pir_analyzed)(
+        kova_llvm_bridge_cgu *, const uint8_t *, size_t,
+        const kova_llvm_bridge_pir_options *, const CguAnalysisV1 *,
+        kova_llvm_bridge_error *);
     kova_llvm_bridge_status (*cgu_load_portable_bitcode)(
         kova_llvm_bridge_cgu *, const char *, kova_llvm_bridge_error *);
     kova_llvm_bridge_status (*cgu_optimize)(
@@ -276,6 +280,8 @@ static void bridge_init_once(void)
     load_optional_symbol(handle, "kova_llvm_bridge_host_cpu_profile", &g_bridge_vt.host_cpu_profile);
     load_optional_symbol(handle, "kova_llvm_bridge_cgu_create_with_cpu",
                          &g_bridge_vt.cgu_create_with_cpu);
+    load_optional_symbol(handle, "kova_llvm_bridge_cgu_lower_pir_analyzed",
+                         &g_bridge_vt.cgu_lower_pir_analyzed);
 
     g_bridge_handle = handle;
     g_bridge_ready = true;
@@ -444,6 +450,21 @@ kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir(
 {
     if (!ensure_bridge_loaded()) {
         return report_unavailable(error);
+    }
+    return g_bridge_vt.cgu_lower_pir(cgu, pir_blob, pir_size, options, error);
+}
+
+kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_analyzed(
+    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
+    kova_llvm_bridge_error *error)
+{
+    if (!ensure_bridge_loaded()) {
+        return report_unavailable(error);
+    }
+    if (g_bridge_vt.cgu_lower_pir_analyzed != NULL) {
+        return g_bridge_vt.cgu_lower_pir_analyzed(cgu, pir_blob, pir_size,
+                                                  options, analysis, error);
     }
     return g_bridge_vt.cgu_lower_pir(cgu, pir_blob, pir_size, options, error);
 }

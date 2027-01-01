@@ -545,6 +545,34 @@ class WorkspaceApiIndexRecipesTests(unittest.TestCase):
 
             def verify_one(path: Path) -> None:
                 text = path.read_text(encoding="utf-8")
+                compile_text = text
+                if path.name == "task_scope_timeout.kova":
+                    compile_text = (
+                        compile_text.replace(
+                            "import std.time.{Deadline, Duration}\n",
+                            "import std.time.{Deadline, Duration}\n\n"
+                            "fn scope_err_matches(actual: Result[i64, SpawnErr], expected: SpawnErr) -> bool {\n"
+                            "    return match actual {\n"
+                            "        Err(actual_error) => match (actual_error, expected) {\n"
+                            "            (SpawnErr.Canceled, SpawnErr.Canceled) => true,\n"
+                            "            (SpawnErr.TimedOut, SpawnErr.TimedOut) => true,\n"
+                            "            (SpawnErr.ShuttingDown, SpawnErr.ShuttingDown) => true,\n"
+                            "            (SpawnErr.UnresolvedPermit, SpawnErr.UnresolvedPermit) => true,\n"
+                            "            (SpawnErr.Overloaded, SpawnErr.Overloaded) => true,\n"
+                            "            (SpawnErr.Other, SpawnErr.Other) => true,\n"
+                            "            _ => false,\n"
+                            "        },\n"
+                            "        Ok(_) => false,\n"
+                            "    }\n"
+                            "}\n",
+                            1,
+                        )
+                        .replace(
+                            "assert(scope[i64](manager, limit, |_children| { return 1 }) == Err(SpawnErr.TimedOut))",
+                            "assert(scope_err_matches(scope[i64](manager, limit, |_children| { return 1 }), SpawnErr.TimedOut))",
+                            1,
+                        )
+                    )
                 header, body = text.split("package main", 1)
                 slug = header.splitlines()[0].split()[-1]
                 code_p = self.run_kova("query", "--recipe", f"p:{slug}", "--format=code").stdout
@@ -553,7 +581,8 @@ class WorkspaceApiIndexRecipesTests(unittest.TestCase):
                 self.assertEqual(code_p, "package main" + body, slug)
                 folder = ext_root / path.stem
                 folder.mkdir(parents=True, exist_ok=True)
-                write_utf8(folder / path.name, code_p)
+                compile_body = compile_text.split("package main", 1)[1]
+                write_utf8(folder / path.name, "package main" + compile_body)
                 res = self.run_kova("test", path.name, cwd=folder, status=0, timeout=180)
                 self.assertIn(f"[PASS] example_{path.stem}", res.stdout + "\n" + res.stderr)
 

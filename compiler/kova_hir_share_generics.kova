@@ -21,7 +21,7 @@ import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 
 pub const CBPIR_FN_SHARED_MONO: u32 = 0x00400000
-const KGTM_MAGIC: u32 = 0x3254474b // "KGT2" includes callee parameter flags
+const KGTM_MAGIC: u32 = 0x3354474b // "KGT3" includes u32 expression flags
 
 // ── 1. Cross-Package Type-Arg Shareability & Pub-Reachable Collector ──────────
 
@@ -98,35 +98,6 @@ pub fn mono_targs_are_cross_pkg_shareable(hir: TypedHir, targs: DomainVec[u32]) 
     return true
 }
 
-fn sg_sort_strings(mut xs: DomainVec[String]) -> void {
-    let n = xs.len()
-    let mut i: i64 = 1
-    while i < n {
-        let key = xs.index_get(i)
-        let mut j = i - 1
-        while j >= 0 && sg_str_lt(key, xs.index_get(j)) {
-            let _ = xs.set(j + 1, xs.index_get(j))
-            j -= 1
-        }
-        let _ = xs.set(j + 1, key)
-        i += 1
-    }
-}
-
-fn sg_str_lt(a: String, b: String) -> bool {
-    let la = str_len(a)
-    let lb = str_len(b)
-    let lim = if la < lb { la } else { lb }
-    let mut i: i64 = 0
-    while i < lim {
-        let ca = str_at(a, i)
-        let cb = str_at(b, i)
-        if ca != cb { return ca < cb }
-        i += 1
-    }
-    return la < lb
-}
-
 pub fn hir_collect_pub_reachable_shared_monos(hir: TypedHir, out: DomainVec[String]) -> void {
     let fn_n = hir.funcs.len()
     let mut any_shared = false
@@ -137,8 +108,6 @@ pub fn hir_collect_pub_reachable_shared_monos(hir: TypedHir, out: DomainVec[Stri
     // Index outgoing edges once so large packages take linear traversal time.
     let first = DomainVec[i64].with_capacity(fn_n)
     let next = DomainVec[i64].with_capacity(hir.call_edges.len())
-    defer first.destroy()
-    defer next.destroy()
     for idx in 0..fn_n { first.push(-1) }
     for edge in hir.call_edges {
         let caller = hir_i64(edge.caller_fn_id)
@@ -148,9 +117,7 @@ pub fn hir_collect_pub_reachable_shared_monos(hir: TypedHir, out: DomainVec[Stri
         } else { next.push(-1) }
     }
     let visited = DomainVec[bool].with_capacity(fn_n)
-    defer visited.destroy()
     let queue = DomainVec[u32].with_capacity(32)
-    defer queue.destroy()
 
     let mut i: i64 = 0
     while i < fn_n {
@@ -169,7 +136,6 @@ pub fn hir_collect_pub_reachable_shared_monos(hir: TypedHir, out: DomainVec[Stri
     }
 
     let seen_syms = DomainMap[String, bool].with_capacity(16)
-    defer seen_syms.destroy()
     let mut head: i64 = 0
     while head < queue.len() {
         let cur = queue.index_get(head)
@@ -193,7 +159,7 @@ pub fn hir_collect_pub_reachable_shared_monos(hir: TypedHir, out: DomainVec[Stri
             ei = next.index_get(ei)
         }
     }
-    sg_sort_strings(out)
+    hir_sort_strings(out)
 }
 
 // ── 2. Binary Primitive Helpers for Exported Generic HIR Body ─────────────────
@@ -376,6 +342,34 @@ fn sg_encode_expr_list(hir: TypedHir, ectx: SgEncCtx, start: i64, count: i64, bu
     return Ok(void)
 }
 
+// Tags 4 and 5 identify fixed std.mem contracts. Validate both ends of
+// the wire against the same signature, including the non-receiver arguments.
+fn sg_mem_signature(hir: TypedHir, tm: HirTraitMethodDef, policy: bool, ordinal: u32) -> bool {
+    if !tm.has_self || tm.is_mut_self || hir_i64(tm.param_start) + hir_i64(tm.param_len) > hir.params.len() {
+        return false
+    }
+    let name = hir.pool.sym_text(tm.name_sym)
+    if policy {
+        if ordinal == 0 {
+            if name != "admit" || tm.param_len != 3 || tm.ret_type != HIR_TID_BOOL { return false }
+        } else if ordinal != 1 || name != "record" || tm.param_len != 4 || tm.ret_type != HIR_TID_VOID {
+            return false
+        }
+    } else if ordinal == 0 {
+        if name != "alloc_bytes" || tm.param_len != 3 || tm.ret_type != HIR_TID_I64 { return false }
+    } else if ordinal == 1 {
+        if name != "reset" || tm.param_len != 1 || tm.ret_type != HIR_TID_VOID { return false }
+    } else if ordinal != 2 || name != "used_bytes" || tm.param_len != 1 || tm.ret_type != HIR_TID_I64 {
+        return false
+    }
+    for i in 0..hir_i64(tm.param_len) {
+        let param = hir.params.index_get(hir_i64(tm.param_start) + i)
+        if param.is_self != (i == 0) || param.is_move || param.is_mut { return false }
+        if i > 0 && param.type_id != (if i == 3 { HIR_TID_BOOL } else { HIR_TID_I64 }) { return false }
+    }
+    return true
+}
+
 fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainBytes) -> Result[void, String] {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() {
         sg_put_u8(buf, 0)?
@@ -395,7 +389,7 @@ fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainByt
     }
     sg_put_u8(buf, 1)?
     sg_put_u16(buf, e.kind)?
-    sg_put_u16(buf, e.flags)?
+    sg_put_u32(buf, e.flags)?
     sg_put_str(buf, hir.pool.canonical_type_key(e.type_id))?
 
     if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_FLOAT || e.kind == HIR_EXPR_STR || e.kind == HIR_EXPR_CHAR {
@@ -475,8 +469,19 @@ fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainByt
                 sg_put_str(buf, hir.pool.canonical_type_key(bt))?
             }
         } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 && hir_i64(e.data3) < hir.trait_methods.len() {
-            sg_put_u8(buf, 3)? // trait method call tag
             let tm = hir.trait_methods.index_get(hir_i64(e.data3))
+            let policy = hir.verified_mem_policy(tm.trait_id)
+            if policy || hir.manager_candidate(tm.trait_id) {
+                // A name-only synthetic method cannot be reauthorized by mono.
+                let tr = hir.traits.index_get(hir_i64(tm.trait_id))
+                if hir.trait_origin(tm.trait_id) != "std.mem" || e.data3 < tr.method_start ||
+                   e.data3 >= tr.method_start + tr.method_len ||
+                   !sg_mem_signature(hir, tm, policy, e.data3 - tr.method_start) {
+                    return Err("sg: invalid std.mem slot")
+                }
+                sg_put_u8(buf, if policy { 5 } else { 4 })?
+                sg_put_u32(buf, e.data3 - tr.method_start)?
+            } else { sg_put_u8(buf, 3)? }
             sg_put_str(buf, hir.pool.sym_text(tm.name_sym))?
             sg_put_str(buf, hir.pool.canonical_type_key(tm.ret_type))?
             sg_put_u8(buf, if tm.is_no_suspend { 1 } else { 0 })?
@@ -605,11 +610,10 @@ fn sg_encode_template(hir: TypedHir, fn_def_id: DefId, out_pool: DomainBytes) ->
     let body = hir.bodies.index_get(hir_i64(f.body_id))
 
     if body.root_block == HIR_NONE { return (0, 0) }
-    let scratch = DomainBytes.try_with_capacity(256) catch { return (0, 0) }
+    let scratch = DomainBytes.owned_with_capacity(256) catch { return (0, 0) }
     defer scratch.drop()
 
     let site_by_expr = DomainMap[i64, i64].with_capacity(8)
-    defer site_by_expr.destroy()
     let mut si: i64 = 0
     while si < hir.mono_sites.len() {
         let ms = hir.mono_sites.index_get(si)
@@ -621,7 +625,7 @@ fn sg_encode_template(hir: TypedHir, fn_def_id: DefId, out_pool: DomainBytes) ->
     let ectx = SgEncCtx {
         local_base: body.local_start,
         local_len: body.local_len,
-        site_by_expr: site_by_expr,
+        site_by_expr: site_by_expr
     }
 
     let res = sg_encode_body_inner(hir, f, body, ectx, scratch)
@@ -653,7 +657,6 @@ fn sg_encode_body_inner(hir: TypedHir, f: HirFunc, body: HirBody, ectx: SgEncCtx
 
     // Type param bounds for `f.def_id`
     let bounds = DomainVec[HirTypeParamBound].with_capacity(4)
-    defer bounds.destroy()
     let mut bi: i64 = 0
     while bi < hir.type_param_bounds.len() {
         let b = hir.type_param_bounds.index_get(bi)
@@ -734,9 +737,7 @@ fn sg_decode_callee_ref(hir: TypedHir, ctx: HirResolveContext, mut r: SgReader) 
     let (plen, r12) = sg_read_u32(r11)?; r = r12
 
     let ptypes = DomainVec[TypeId].with_capacity(hir_i64(plen))
-    defer ptypes.destroy()
     let flags = DomainVec[u8].with_capacity(hir_i64(plen))
-    defer flags.destroy()
     let mut pi: i64 = 0
     while pi < hir_i64(plen) {
         let (pk, rn) = sg_read_str(r)?
@@ -774,7 +775,7 @@ fn sg_decode_callee_ref(hir: TypedHir, ctx: HirResolveContext, mut r: SgReader) 
             is_move: (pfl & 2) != 0,
             is_self: (pfl & 4) != 0,
             is_callback: hir.pool.is_callable(pty),
-            local_id: HIR_NONE,
+            local_id: HIR_NONE
         })
         pi += 1
     }
@@ -784,6 +785,7 @@ fn sg_decode_callee_ref(hir: TypedHir, ctx: HirResolveContext, mut r: SgReader) 
     let pkg_abi_bit: u32 = if !is_ext { CBPIR_FN_PACKAGE_ABI } else { 0 }
     let clean_flags = (cb_flags & ~(CBPIR_FN_WEAK_ODR | CBPIR_FN_SHARED_MONO)) | CBPIR_FN_IMPORTED | pkg_abi_bit
     hir.funcs.push(HirFunc {
+        is_header: false,
         def_id: new_fid,
         name_sym: hir.pool.intern_sym(fname),
         link_sym: hir.pool.intern_sym(link_str),
@@ -807,7 +809,7 @@ fn sg_decode_callee_ref(hir: TypedHir, ctx: HirResolveContext, mut r: SgReader) 
         effect_flags: eff_flags,
         effects_of_param_mask: eff_mask,
         body_id: HIR_NONE,
-        span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+        span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
     })
     return Ok((new_fid, r))
 }
@@ -823,7 +825,7 @@ fn sg_decode_pat(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: S
     let ty = hir_resolve_type_key_str(hir, ctx, tkey)
     let lid = sg_abs_local(dctx, rel_lid)
     let d0 = if pkind == HIR_PAT_BIND && !str_eq(bname, "") { hir.pool.intern_sym(bname) } else { 0 }
-    let pid = hir.alloc_pat(pkind, pflags, ty, lid, AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }, d0, 0)
+    let pid = hir.alloc_pat(pkind, pflags, ty, lid, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }, d0, 0)
     return Ok((pid, r))
 }
 
@@ -839,14 +841,46 @@ fn sg_decode_expr_list(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mu
     return Ok(r)
 }
 
+// Tag 3 also represents trait bounds on type parameters. Only a dyn receiver
+// has a concrete vtable here, so resolve its slot after decoding the arguments.
+fn sg_trait_call_slot(hir: TypedHir, kind: u16, args: DomainVec[u32], method: HirTraitMethodDef) -> Result[u32, String] {
+    if kind == HIR_EXPR_METHOD_CALL && args.len() > 0 {
+        let recv = args.index_get(0)
+        if hir_i64(recv) >= hir.exprs.len() { return Err("sg: missing trait receiver") }
+        let row = hir.pool.type_row(hir.exprs.index_get(hir_i64(recv)).type_id)
+        if row.kind == HIR_TY_DYN {
+            let tid = row.def_id
+            if hir_i64(tid) >= hir.traits.len() || hir.manager_candidate(tid) || hir.verified_mem_policy(tid) {
+                return Err("sg: invalid dynamic trait for tag 3")
+            }
+            let tr = hir.traits.index_get(hir_i64(tid))
+            let mut slot = hir_i64(tr.method_start)
+            let end = slot + hir_i64(tr.method_len)
+            if end > hir.trait_methods.len() { return Err("sg: invalid dynamic trait slots") }
+            while slot < end {
+                let tm = hir.trait_methods.index_get(slot)
+                if tm.trait_id == tid && tm.name_sym == method.name_sym && tm.has_self &&
+                   hir_i64(tm.param_len) == args.len() && tm.ret_type == method.ret_type {
+                    return Ok(hir_u32(slot))
+                }
+                slot += 1
+            }
+            return Err("sg: missing dynamic trait method")
+        }
+    }
+    let idx = hir_u32(hir.trait_methods.len())
+    hir.trait_methods.push(method)
+    return Ok(idx)
+}
+
 fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: SgReader) -> Result[(ExprId, SgReader), String] {
     let (present, r0) = sg_read_u8(r)?; r = r0
     if present == 0 { return Ok((HIR_NONE, r)) }
     let (ekind, r1) = sg_read_u16(r)?
-    let (eflags, r2) = sg_read_u16(r1)?
+    let (eflags, r2) = sg_read_u32(r1)?
     let (tkey, r3) = sg_read_str(r2)?; r = r3
     let ty = hir_resolve_type_key_str(hir, ctx, tkey)
-    let zspan = AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }
+    let zspan = AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
 
     let mut d0: u32 = 0
     let mut d1: u32 = 0
@@ -904,11 +938,11 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
         let (skey, r_sk) = sg_read_str(r)?
         let stid = hir_resolve_type_key_str(hir, ctx, skey)
         let sdef = hir_base_type_def_id(hir, stid)
-        let items = DomainVec[u32].with_capacity(4); defer items.destroy()
+        let items = DomainVec[u32].with_capacity(4)
         r = sg_decode_expr_list(hir, ctx, dctx, r_sk, items)?
         d0 = sdef; d1 = hir.push_extra_vec(items); d2 = hir_u32(items.len())
     } else if ekind == HIR_EXPR_ARRAY_LIT || ekind == HIR_EXPR_TUPLE_LIT {
-        let items = DomainVec[u32].with_capacity(4); defer items.destroy()
+        let items = DomainVec[u32].with_capacity(4)
         r = sg_decode_expr_list(hir, ctx, dctx, r, items)?
         d0 = hir.push_extra_vec(items); d1 = hir_u32(items.len())
     } else if ekind == HIR_EXPR_ENUM_CTOR {
@@ -935,17 +969,18 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
         d0 = bid; d1 = extra1
     } else if ekind == HIR_EXPR_SUSPEND {
         let (snm, rs) = sg_read_str(r)?
-        let items = DomainVec[u32].with_capacity(2); defer items.destroy()
+        let items = DomainVec[u32].with_capacity(2)
         r = sg_decode_expr_list(hir, ctx, dctx, rs, items)?
         d0 = hir.pool.intern_sym(snm); d1 = hir.push_extra_vec(items); d2 = hir_u32(items.len())
     } else if ekind == HIR_EXPR_INDIRECT_CALL {
         let (ce, rc) = sg_decode_expr(hir, ctx, dctx, r)?
-        let items = DomainVec[u32].with_capacity(4); defer items.destroy()
+        let items = DomainVec[u32].with_capacity(4)
         let ra = sg_decode_expr_list(hir, ctx, dctx, rc, items)?
         let (rel_loc, rl) = sg_read_u32(ra)?; r = rl
         d0 = ce; d1 = hir.push_extra_vec(items); d2 = hir_u32(items.len()); d3 = sg_abs_local(dctx, rel_loc)
     } else if ekind == HIR_EXPR_CALL || ekind == HIR_EXPR_METHOD_CALL {
         let (ctag, r_tag) = sg_read_u8(r)?; r = r_tag
+        let args = DomainVec[u32].with_capacity(4)
         let mut btarg_ty: TypeId = HIR_NONE
         if ctag == 2 {
             let (bname, rb1) = sg_read_str(r)?
@@ -956,12 +991,36 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
                 let (btk, rb3) = sg_read_str(r)?; r = rb3
                 btarg_ty = hir_resolve_type_key_str(hir, ctx, btk)
             }
+        } else if ctag == 4 || ctag == 5 {
+            let (ordinal, ro) = sg_read_u32(r)?
+            let (name, rn) = sg_read_str(ro)?
+            let (ret_key, rk) = sg_read_str(rn)?
+            let (no_suspend, rs) = sg_read_u8(rk)?; r = rs
+            let policy = ctag == 5
+            let identity = if policy { "std.mem.MemPolicy" } else { "std.mem.MemManager" }
+            let tid = ctx.trait_by_name.get(identity) ?? HIR_NONE
+            if hir.trait_origin(tid) != "std.mem" || !hir.attributes.contains("#verified.std.mem") ||
+               (policy && !hir.verified_mem_policy(tid)) || (!policy && !hir.manager_candidate(tid)) {
+                return Err("sg: missing std.mem trait identity")
+            }
+            let tr = hir.traits.index_get(hir_i64(tid))
+            if ordinal >= tr.method_len || hir_i64(tr.method_start) + hir_i64(ordinal) >= hir.trait_methods.len() {
+                return Err("sg: invalid std.mem ordinal")
+            }
+            d0 = HIR_NONE
+            d3 = tr.method_start + ordinal
+            let tm = hir.trait_methods.index_get(hir_i64(d3))
+            if tm.trait_id != tid || hir.pool.sym_text(tm.name_sym) != name ||
+               hir.pool.canonical_type_key(tm.ret_type) != ret_key || no_suspend > 1 ||
+               tm.is_no_suspend != (no_suspend != 0) || !sg_mem_signature(hir, tm, policy, ordinal) {
+                return Err("sg: std.mem slot signature mismatch")
+            }
         } else if ctag == 3 {
             let (mname, rm1) = sg_read_str(r)?
             let (mret_k, rm2) = sg_read_str(rm1)?
             let (mno_s, rm3) = sg_read_u8(rm2)?; r = rm3
-            let tm_idx = hir_u32(hir.trait_methods.len())
-            hir.trait_methods.push(HirTraitMethodDef {
+            r = sg_decode_expr_list(hir, ctx, dctx, r, args)?
+            d3 = sg_trait_call_slot(hir, ekind, args, HirTraitMethodDef {
                 trait_id: HIR_NONE,
                 name_sym: hir.pool.intern_sym(mname),
                 param_start: 0,
@@ -971,17 +1030,18 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
                 is_mut_self: false,
                 is_no_suspend: mno_s != 0,
                 effects_of_param_mask: 0,
-                span: zspan,
-            })
+                span: zspan
+            })?
             d0 = HIR_NONE
-            d3 = tm_idx
         } else {
             let (cfid, rc1) = sg_decode_callee_ref(hir, ctx, r)?; r = rc1
             d0 = cfid
         }
-        let args = DomainVec[u32].with_capacity(4); defer args.destroy()
-        r = sg_decode_expr_list(hir, ctx, dctx, r, args)?
+        if ctag != 3 { r = sg_decode_expr_list(hir, ctx, dctx, r, args)? }
         let arg_count = hir_u32(args.len())
+        if (ctag == 4 || ctag == 5) && arg_count != hir.trait_methods.index_get(hir_i64(d3)).param_len {
+            return Err("sg: std.mem call arity mismatch")
+        }
         if btarg_ty != HIR_NONE { args.push(btarg_ty) }
         d1 = hir.push_extra_vec(args)
         d2 = arg_count
@@ -992,7 +1052,7 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
             let (gfid, rg1) = sg_decode_callee_ref(hir, ctx, r)?
             let (eff_m, rg2) = sg_read_u64(rg1)?
             let (tlen, rg3) = sg_read_u32(rg2)?; r = rg3
-            let tvec = DomainVec[u32].with_capacity(hir_i64(tlen)); defer tvec.destroy()
+            let tvec = DomainVec[u32].with_capacity(hir_i64(tlen))
             let mut ti: i64 = 0
             while ti < hir_i64(tlen) {
                 let (tk, rtk) = sg_read_str(r)?; r = rtk
@@ -1007,7 +1067,7 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
                     targ_start: ts,
                     targ_len: hir_u32(tvec.len()),
                     eff_susp_mask: eff_m,
-                    caller_fn_id: dctx.fn_def_id,
+                    caller_fn_id: dctx.fn_def_id
                 })
             }
         }
@@ -1025,7 +1085,7 @@ fn sg_decode_stmt(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
     let (sflags, r2) = sg_read_u16(r1)?
     let (tkey, r3) = sg_read_str(r2)?; r = r3
     let ty = hir_resolve_type_key_str(hir, ctx, tkey)
-    let zspan = AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }
+    let zspan = AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
     let mut d0: u32 = 0
     let mut d1: u32 = 0
     let mut d2: u32 = 0
@@ -1074,7 +1134,7 @@ fn sg_decode_stmt(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
 fn sg_decode_block(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: SgReader) -> Result[(u32, SgReader), String] {
     let (sdepth, r1) = sg_read_u32(r)?
     let (slen, r2) = sg_read_u32(r1)?; r = r2
-    let stmts = DomainVec[u32].with_capacity(hir_i64(slen)); defer stmts.destroy()
+    let stmts = DomainVec[u32].with_capacity(hir_i64(slen))
     let mut i: i64 = 0
     while i < hir_i64(slen) {
         let (sid, rn) = sg_decode_stmt(hir, ctx, dctx, r)?; r = rn
@@ -1095,7 +1155,7 @@ fn sg_decode_block(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r:
         stmt_len: hir_u32(stmts.len()),
         tail_expr: tail_e,
         scope_depth: sdepth,
-        span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+        span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
     })
     return Ok((bid, r))
 }
@@ -1119,6 +1179,9 @@ pub fn hir_hydrate_all_exported_generic_bodies(hir: TypedHir, ctx: HirResolveCon
                 hir, ctx, hir_u32(base + i),
                 imports.generic_templates, ef.template_off, ef.template_len,
             )
+            if ef.pkg_name != "" && hir.attributes.contains("#verified." + ef.pkg_name) {
+                let _ = hir.attributes.insert("$std_body$" + hir_fmt_u32(hir_u32(base + i)), "1")
+            }
         }
         i += 1
     }
@@ -1136,6 +1199,7 @@ fn sg_hydrate_body_inner(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId
         let (pidx, rb1) = sg_read_u32(r)?
         let (tname, rb2) = sg_read_str(rb1)?; r = rb2
         let b_args = DomainVec[u32].with_capacity(4)
+        let eq_start = hir_u32(hir.assoc_eqs.len())
         let (base_tname, tid) = hir_parse_bound_trait_and_args(hir, ctx, tname, b_args)
         let ba_start = if b_args.len() > 0 { hir.push_extra_vec(b_args) } else { hir_u32(0) }
         let ba_len = hir_u32(b_args.len())
@@ -1144,6 +1208,12 @@ fn sg_hydrate_body_inner(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId
         while ei < hir.type_param_bounds.len() {
             let mut eb = hir.type_param_bounds.index_get(ei)
             if eb.owner_fn_id == fn_def_id && eb.param_idx == pidx && eb.trait_id == tid {
+                if eb.assoc_len == 0 && hir_u32(hir.assoc_eqs.len()) > eq_start && eb.trait_arg_len == ba_len {
+                    eb.assoc_start = eq_start
+                    eb.assoc_len = hir_u32(hir.assoc_eqs.len()) - eq_start
+                    let mut updated = hir.type_param_bounds
+                    updated.index_set(ei, eb)
+                }
                 if eb.trait_arg_len == 0 && ba_len > 0 {
                     eb.trait_arg_start = ba_start
                     eb.trait_arg_len = ba_len
@@ -1169,15 +1239,15 @@ fn sg_hydrate_body_inner(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId
             }
             ei += 1
         }
-        b_args.destroy()
         if !matched {
             hir.type_param_bounds.push(HirTypeParamBound {
+                assoc_start: eq_start, assoc_len: hir_u32(hir.assoc_eqs.len()) - eq_start,
                 owner_fn_id: fn_def_id,
                 param_idx: pidx,
                 trait_id: tid,
                 trait_sym: hir.pool.intern_sym(base_tname),
                 trait_arg_start: ba_start,
-                trait_arg_len: ba_len,
+                trait_arg_len: ba_len
             })
         }
         bi += 1
@@ -1185,9 +1255,9 @@ fn sg_hydrate_body_inner(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId
 
     let f = hir.funcs.index_get(hir_i64(fn_def_id))
     let (plen, r3) = sg_read_u32(r)?; r = r3
-    let p_rel_locals = DomainVec[u32].with_capacity(hir_i64(plen)); defer p_rel_locals.destroy()
-    let p_flags_vec = DomainVec[u8].with_capacity(hir_i64(plen)); defer p_flags_vec.destroy()
-    let p_names_vec = DomainVec[String].with_capacity(hir_i64(plen)); defer p_names_vec.destroy()
+    let p_rel_locals = DomainVec[u32].with_capacity(hir_i64(plen))
+    let p_flags_vec = DomainVec[u8].with_capacity(hir_i64(plen))
+    let p_names_vec = DomainVec[String].with_capacity(hir_i64(plen))
     let mut pi: i64 = 0
     while pi < hir_i64(plen) {
         let (pfl, rp1) = sg_read_u8(r)?
@@ -1220,7 +1290,7 @@ fn sg_hydrate_body_inner(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId
             closure_id: HIR_NONE,
             field_proj_id: HIR_NONE,
             loan_owner_local: HIR_NONE,
-            span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+            span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
         })
         li += 1
     }
@@ -1228,7 +1298,7 @@ fn sg_hydrate_body_inner(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId
     let dctx = SgDecCtx {
         fn_def_id: fn_def_id,
         local_base: local_base,
-        local_len: loc_len,
+        local_len: loc_len
     }
 
     // Bind hydrated param flags, names, and local_ids on `hir.params`
@@ -1248,8 +1318,10 @@ fn sg_hydrate_body_inner(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId
         pi += 1
     }
 
+    let provider_pkg = hir.generic_providers.get(hir_i64(fn_def_id)) ?? ""
     let new_body_id = hir_u32(hir.bodies.len())
     hir.bodies.push(HirBody {
+        sdk_origin: if str_starts_with(provider_pkg, "std.") && hir.attributes.contains("#verified." + provider_pkg) { HIR_SOURCE_STD } else { HIR_SOURCE_USER },
         body_id: new_body_id,
         fn_id: fn_def_id,
         root_block: HIR_NONE,
@@ -1263,7 +1335,7 @@ fn sg_hydrate_body_inner(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId
         may_suspend: (bflags & 4) != 0,
         allow_arena_growth: (bflags & 8) != 0,
         allow_unbounded_arena: (bflags & 16) != 0,
-        is_poly_witness: false,
+        is_poly_witness: false
     })
 
     let (root_blk, _rend) = sg_decode_block(hir, ctx, dctx, r)?

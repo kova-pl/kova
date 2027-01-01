@@ -1,0 +1,52 @@
+#pragma once
+
+#include "rt_sched_internal.h"
+
+/* Links are addresses of mail_next, so the permanent stub needs only a
+ * single word. A queue cannot move after initialization. */
+typedef struct {
+    _Atomic uintptr_t head;
+    uintptr_t tail;
+    _Atomic uintptr_t stub;
+} kova_mail_queue_t;
+
+static inline void kova_mail_queue_init(kova_mail_queue_t* queue) {
+    atomic_init(&queue->stub, 0);
+    queue->tail = (uintptr_t)&queue->stub;
+    atomic_init(&queue->head, queue->tail);
+}
+
+static inline uintptr_t kova_mail_exchange(kova_mail_queue_t* queue, uintptr_t link) {
+    atomic_store_explicit((_Atomic uintptr_t*)link, 0, memory_order_relaxed);
+    return atomic_exchange_explicit(&queue->head, link, memory_order_acq_rel);
+}
+
+static inline void kova_mail_link(uintptr_t prev, uintptr_t link) {
+    atomic_store_explicit((_Atomic uintptr_t*)prev, link, memory_order_release);
+}
+
+static inline void kova_mail_enqueue(kova_mail_queue_t* queue, keel_sl_task_layout_t* task) {
+    uintptr_t link = (uintptr_t)&task->mail_next;
+    uintptr_t prev = kova_mail_exchange(queue, link);
+    kova_mail_link(prev, link);
+}
+
+/* rt.sched.mail returns an aligned link or one of these two sentinels. */
+enum { KOVA_MAIL_EMPTY = 0, KOVA_MAIL_GAP = 1 };
+uintptr_t kova_mail_consume(_Atomic uintptr_t* head, uintptr_t* tail, _Atomic uintptr_t* stub);
+
+static inline uintptr_t kova_mail_poll(kova_mail_queue_t* queue) {
+    return kova_mail_consume(&queue->head, &queue->tail, &queue->stub);
+}
+
+static inline keel_sl_task_layout_t* kova_mail_task(uintptr_t link) {
+    return (keel_sl_task_layout_t*)(link - offsetof(keel_sl_task_layout_t, mail_next));
+}
+
+/* At most limit detached tasks. No consumer claim survives the call. */
+size_t kova_sched_mail_drain(ws_worker_t* worker, unsigned lane,
+                             keel_sl_task_layout_t** out, size_t limit);
+
+/* Pause a single stealable pop immediately before and after clearing its hint. */
+keel_sl_task_layout_t* kova_sched_mail_pop_for_test(ws_worker_t* worker,
+                                                   void (*on_empty)(ws_worker_t*, bool cleared));

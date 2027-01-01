@@ -5,6 +5,7 @@ import rt.atomic.{atomic_load_usize, atomic_store_usize, atomic_cmpxchg_usize_ra
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_cond_create}
 
 const SHARDS: usize = 64
+pub const CANCEL_SHARDS: usize = 64
 const INITIALIZING: usize = 1
 
 @repr(.c)
@@ -13,11 +14,17 @@ pub struct WaitQueue { pub head: usize, pub tail: usize, pub count: usize }
 @repr(.c)
 pub struct WaitSource { pub gate: *mut void, pub queue: WaitQueue, pub flights: usize }
 
-@repr(.c)
-pub struct CancelRegistry { pub gate: *mut void, pub drained: *mut void, pub head: *mut usize }
+@repr(.c, align: 64)
+pub struct CancelShard {
+    pub gate: *mut void,
+    pub drained: *mut void,
+    pub head: usize,
+    pub task_subs: usize,
+    pub _pad: [4]usize,
+}
 
 @repr(.c)
-struct Storage { registry: CancelRegistry, subscriptions: usize, shards: [64]WaitSource }
+struct Storage { cancel_shards: [64]CancelShard, shards: [64]WaitSource }
 
 extern "C" fn keel_os_sync_storage() -> usize
 extern "C" fn keel_carrier_spin_yield()
@@ -25,19 +32,26 @@ extern "C" fn calloc(count: usize, size: usize) -> usize
 extern "C" fn abort()
 
 fn shards_at(storage: usize) -> usize {
-    return storage + (builtin.size_of[CancelRegistry]() + builtin.size_of[usize]()) as usize
+    return storage + CANCEL_SHARDS * (builtin.size_of[CancelShard]() as usize)
 }
 
 fn initialize_storage() -> usize {
     unsafe {
-        let storage = calloc(1, builtin.size_of[Storage]() as usize)
-        if storage == 0 { abort() }
-        let gate = keel_os_mutex_create()
-        let drained = keel_os_cond_create()
-        if builtin.addr(gate) == 0 || builtin.addr(drained) == 0 { abort() }
-        let head = ptr.from_addr[*mut usize](storage + builtin.size_of[CancelRegistry]() as usize)
-        let registry = ptr.from_addr[*mut CancelRegistry](storage)
-        *registry = CancelRegistry { gate: gate, drained: drained, head: head }
+        // Round up to a true 64-byte boundary on all platforms so cache-line-padded
+        // cancel shards never false-share (process-lifetime allocation, never freed).
+        let raw = calloc(1, (builtin.size_of[Storage]() as usize) + 63)
+        if raw == 0 { abort() }
+        let storage = (raw + 63) & ~63
+
+        let mut i: usize = 0
+        while i < CANCEL_SHARDS {
+            let shard = ptr.from_addr[*mut CancelShard](storage + i * (builtin.size_of[CancelShard]() as usize))
+            let gate = keel_os_mutex_create()
+            let drained = keel_os_cond_create()
+            if builtin.addr(gate) == 0 || builtin.addr(drained) == 0 { abort() }
+            *shard = CancelShard { gate: gate, drained: drained, head: 0, task_subs: 0, _pad: [0; 4] }
+            i += 1
+        }
 
         let mut shard: usize = 0
         while shard < SHARDS {
@@ -67,8 +81,9 @@ fn process_storage() -> usize {
     return storage
 }
 
-pub fn cancel_registry() -> *const CancelRegistry {
-    return unsafe { ptr.from_addr[*const CancelRegistry](process_storage()) }
+pub fn cancel_shard_at(index: usize) -> *mut CancelShard {
+    let base = process_storage()
+    return unsafe { ptr.from_addr[*mut CancelShard](base + (index & (CANCEL_SHARDS - 1)) * (builtin.size_of[CancelShard]() as usize)) }
 }
 
 pub fn source_for(owner: usize) -> usize {

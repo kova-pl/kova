@@ -41,6 +41,7 @@ pub struct DaemonDevSession {
 pub struct DaemonRequest {
     pub op: String,
     pub mode: String,
+    pub strict_openness: bool,
     pub protocol_version: i64,
     pub compiler_digest: String,
     pub cwd: String,
@@ -128,7 +129,7 @@ pub fn daemon_dev_session_destroy(session: DaemonDevSession) {
 
 pub fn daemon_send_header(fd: i32, kind: u8, length: i64, deadline: u64) -> bool {
     if length < 0 || length > DAEMON_MAX_FRAME_BYTES { return false }
-    let mut frame = DomainBytes.try_with_capacity(8) catch { return false }
+    let mut frame = DomainBytes.owned_with_capacity(8) catch { return false }
     defer frame.drop()
     frame.set_len(8)
     let len_u = builtin.lossy_to[u64](length)
@@ -155,7 +156,7 @@ pub fn daemon_send_frame(fd: i32, payload: String, deadline: u64) -> bool {
 }
 
 pub fn daemon_header(fd: i32, deadline: u64) -> Result[(u8, i64), String] {
-    let mut header = DomainBytes.try_with_capacity(8) catch { return Err("cannot allocate daemon header") }
+    let mut header = DomainBytes.owned_with_capacity(8) catch { return Err("cannot allocate daemon header") }
     defer header.drop()
     header.set_len(8)
     if !host_uds_transfer(fd, header, 0, 8, false, deadline) {
@@ -177,7 +178,7 @@ pub fn daemon_header(fd: i32, deadline: u64) -> Result[(u8, i64), String] {
 
 pub fn daemon_payload(fd: i32, length: i64, deadline: u64) -> Result[String, String] {
     if length == 0 { return Ok("") }
-    let mut payload = DomainBytes.try_with_capacity(length) catch { return Err("cannot allocate daemon payload") }
+    let mut payload = DomainBytes.owned_with_capacity(length) catch { return Err("cannot allocate daemon payload") }
     defer payload.drop()
     payload.set_len(length)
     if !host_uds_transfer(fd, payload, 0, length, false, deadline) {
@@ -261,7 +262,8 @@ pub fn daemon_encode_dev_unregister_request(session_id: String) -> String {
 }
 
 pub fn daemon_encode_query_check_request(compiler_digest: String, cwd: String,
-                                         entry_path: String, sysroot_path: String, target: String, mode: String) -> String {
+                                         entry_path: String, sysroot_path: String, target: String, mode: String,
+                                         strict_openness: bool) -> String {
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_object()
@@ -272,6 +274,7 @@ pub fn daemon_encode_query_check_request(compiler_digest: String, cwd: String,
     json.field_str("entry", entry_path)
     json.field_str("target", target)
     json.field_str("mode", mode)
+    json.field_bool("strict_openness", strict_openness)
     if sysroot_path != "" {
         json.field_str("sysroot_path", sysroot_path)
     }
@@ -455,6 +458,7 @@ pub fn daemon_decode_request(payload: String) -> Result[DaemonRequest, String] {
     let mut req = DaemonRequest {
         op: "",
         mode: "",
+        strict_openness: false,
         protocol_version: 0,
         compiler_digest: "",
         cwd: "",
@@ -466,7 +470,7 @@ pub fn daemon_decode_request(payload: String) -> Result[DaemonRequest, String] {
         hotpatch_sock: "",
         watch_paths: DomainVec[String].new(),
         entry_path: "",
-        sysroot_path: "",
+        sysroot_path: ""
     }
     let mut ok = false
     defer { if !ok { daemon_request_destroy(req) } }
@@ -514,6 +518,8 @@ pub fn daemon_decode_request(payload: String) -> Result[DaemonRequest, String] {
             req.session_id = cursor.read_string() catch { return Err("invalid session_id") }
         } else if field == "workspace_root" {
             req.workspace_root = cursor.read_string() catch { return Err("invalid workspace_root") }
+        } else if field == "strict_openness" {
+            req.strict_openness = cursor.read_bool() catch { return Err("invalid strict_openness") }
         } else if field == "mode" {
             req.mode = cursor.read_string() catch { return Err("invalid mode") }
         } else if field == "target" {

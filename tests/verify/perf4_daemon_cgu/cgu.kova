@@ -1,0 +1,243 @@
+package tests.verify.perf4_daemon_cgu.cgu
+
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.pir.cbpir_format
+import stage1.pir.cbpir_cgu
+
+fn add_body(pool: CbpirInternPool, name: String, flags: u32, start: u32) -> Result[void, String] {
+    let id = builtin.truncate[u32](pool.funcs.len())
+    let sym = pool.intern_sym(name)?
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: sym, link_sym: sym, export_sym: CBPIR_NONE, flags: flags,
+        ret_type: 0, params_start: 0, params_len: 0, decl_span: id,
+        tls_dtor_fn: CBPIR_NONE, pod_index: id, effect_mask: 0,
+    })
+    pool.spans.push(CbpirSpan { line: 1, col: 1, file_id: builtin.truncate[u16](id) })
+    pool.pods.push(CbpirPod {
+        fn_id: id, insts_start: start, insts_len: builtin.truncate[u32](pool.insts.len()) - start,
+        blocks_start: 0, blocks_len: 0, spans_start: id, spans_len: 1, scopes_start: 0,
+        scopes_len: 0, decl_span_id: id, entry_block: CBPIR_NONE, reserved: 0,
+    })
+    return Ok(void)
+}
+
+fn call(pool: CbpirInternPool, target: u32, flags: u16) {
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_CALL, flags: flags, result_id: CBPIR_NONE, type_id: 0,
+        op0: 0, op1: 0, op2: target, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+}
+
+fn check_view(pool: CbpirInternPool, checksum: bool) -> Result[void, String] {
+    let blob = pool.serialize(0, CBPIR_NONE, 0, checksum)?
+    defer blob.drop()
+    let view = cbpir_validate_view(blob)?
+    let (decoded, hdr) = cbpir_decode_view_to_pool(view)?
+    defer decoded.destroy()
+    let copy = decoded.serialize(hdr.module_flags, hdr.pkg_name_sym, hdr.entry_fn_id, checksum)?
+    defer copy.drop()
+    assert(copy.eq(blob))
+    assert(cbpir_view_inst(view, CBPIR_NONE).is_err())
+    assert(cbpir_view_pod(view, CBPIR_NONE).is_err())
+    let mut opts = CbpirCguOptions.defaults()
+    opts.mode = CBPIR_CGU_MODE_PER_FILE
+    let shards = cbpir_partition_view(view, 4, opts)?
+    defer cbpir_destroy_cgu_shards(shards)
+    let raw = cbpir_partition_cgus(blob, 4, opts)?
+    defer cbpir_destroy_cgu_shards(raw)
+    assert(shards.len() == 2 && raw.len() == shards.len())
+    for i in 0..shards.len() {
+        let sh = shards.index_get(i)
+        let other = raw.index_get(i)
+        assert(sh.inst_weight == other.inst_weight)
+        assert(cbpir_shard_body_digest(view, sh)? ==
+               cbpir_shard_fn_digest_with_blob(blob, other.fn_ids, other.defines_vtables))
+    }
+    // The same FuncIds have a different hot link symbol in the supplied blob.
+    let mut helper = decoded.funcs.index_get(1)
+    helper.link_sym = decoded.intern_sym("helper.hot")?
+    let _ = decoded.funcs.set(1, helper)
+    let renamed = decoded.serialize(0, CBPIR_NONE, 0, checksum)?
+    defer renamed.drop()
+    let hot = DomainMap[String, bool].new()
+    defer hot.drop()
+    let _ = hot.insert("helper.hot", true)
+    cbpir_cluster_hot(renamed, shards, hot)?
+    assert(shards.len() == 1 && shards.index_get(0).fn_ids.len() == 2)
+
+    // End the view lifetime before corrupting the checksum or directory.
+    let at: i64 = if checksum { 40 } else { 64 }
+    blob.set(at, (blob.at(at) ?? 0) ^ 1) catch { return Err("mutation failed") }
+    assert(cbpir_validate_blob(blob).is_err())
+    assert(cbpir_cluster_hot(blob, raw, hot).is_err())
+    assert(raw.len() == 2)
+    assert(cbpir_partition_cgus(blob, 4, opts).is_err())
+    assert(cbpir_decode_to_pool(blob).is_err())
+    return Ok(void)
+}
+
+fn check_inline(pool: CbpirInternPool) -> Result[void, String] {
+    let inline = CBPIR_FN_ALWAYSINLINE | CBPIR_FN_WEAK_ODR
+    // main -> helper (ordinary cross-shard call), left -> common -> left.
+    // helper -> right via link symbol, right -> common.
+    call(pool, 2, 0)
+    let mut main = pool.pods.index_get(0)
+    main.insts_len = 2
+    let _ = pool.pods.set(0, main)
+    let alias = pool.intern_sym("right.link")?
+    call(pool, alias, CBPIR_IF_AUX_A)
+    let mut helper = pool.pods.index_get(1)
+    helper.insts_start = 2
+    helper.insts_len = 1
+    let _ = pool.pods.set(1, helper)
+    call(pool, 4, 0)
+    add_body(pool, "left", inline, 3)?
+    call(pool, 4, 0)
+    add_body(pool, "right", inline | CBPIR_FN_IS_PUB, 4)?
+    let mut right = pool.funcs.index_get(3)
+    right.link_sym = alias
+    let _ = pool.funcs.set(3, right)
+    call(pool, 2, 0)
+    add_body(pool, "common", inline, 5)?
+    // Only a downstream instantiation of a public template calls this helper.
+    // The unused private specialization and imported copy need no provider.
+    add_body(pool, "template_helper", inline, 6)?
+    add_body(pool, "dead$m$i64", inline, 6)?
+    add_body(pool, "unused_import", CBPIR_FN_ALWAYSINLINE, 6)?
+    let blob = pool.serialize(0, CBPIR_NONE, 0, true)?
+    defer blob.drop()
+    let view = cbpir_validate_view(blob)?
+    let mut opts = CbpirCguOptions.defaults()
+    opts.mode = CBPIR_CGU_MODE_PER_FILE
+    let shards = cbpir_partition_view(view, 2, opts)?
+    defer cbpir_destroy_cgu_shards(shards)
+    assert(shards.len() == 2)
+    let a = shards.index_get(0)
+    let b = shards.index_get(1)
+    assert(a.fn_ids.len() == 4 && a.inst_weight == 8)
+    assert(b.fn_ids.len() == 4 && b.inst_weight == 8)
+    assert(a.fn_ids.index_get(0) == 0 && a.fn_ids.index_get(1) == 2 && a.fn_ids.index_get(2) == 4)
+    assert(a.fn_ids.index_get(3) == 5)
+    assert(b.fn_ids.index_get(0) == 1 && b.fn_ids.index_get(1) == 2 &&
+           b.fn_ids.index_get(2) == 3 && b.fn_ids.index_get(3) == 4)
+    let mut ins = pool.insts.index_get(4)
+    ins.result_id = 42
+    let _ = pool.insts.set(4, ins)
+    let changed = pool.serialize(0, CBPIR_NONE, 0, true)?
+    defer changed.drop()
+    let after = cbpir_validate_view(changed)?
+    assert(cbpir_shard_body_digest(view, a)? == cbpir_shard_body_digest(after, a)?)
+    assert(cbpir_shard_body_digest(view, b)? != cbpir_shard_body_digest(after, b)?)
+    let allowed = DomainVec[bool].new()
+    defer allowed.drop()
+    for i in 0..pool.funcs.len() { allowed.push(i == 0 || i == 2 || i == 4) }
+    let filtered = cbpir_partition_cgus_filtered(view, 2, opts, allowed)?
+    defer cbpir_destroy_cgu_shards(filtered)
+    assert(filtered.len() == 1 && filtered.index_get(0).fn_ids.len() == 3)
+
+    let invalidated = DomainVec[bool].new()
+    defer invalidated.drop()
+    for i in 0..pool.funcs.len() { invalidated.push(i == 3) }
+    let keys = DomainVec[String].new()
+    defer keys.drop()
+    let backend = cbpir_partition_backend_cgus(view, 2, opts, "test", keys, invalidated)?
+    defer cbpir_free_backend_shards(backend)
+    assert(!backend.index_get(0).invalidated && backend.index_get(1).invalidated)
+
+    let hot = DomainMap[String, bool].new()
+    defer hot.drop()
+    let _ = hot.insert("helper", true)
+    cbpir_cluster_hot(blob, shards, hot)?
+    assert(shards.len() == 1)
+    let merged = shards.index_get(0)
+    assert(merged.fn_ids.len() == 6 && merged.inst_weight == 12)
+    for i in 0..6 { assert(builtin.to[i64](merged.fn_ids.index_get(i)) == i) }
+    return Ok(void)
+}
+
+fn add_void(pool: CbpirInternPool) {
+    pool.types.push(CbpirType {
+        kind: CBPIR_TY_VOID, flags: 0, tag_bits: 0, align: 1,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: 0, second: 0, extra_start: 0, extra_len: 0,
+    })
+}
+
+fn check_address_of() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    add_void(pool)
+    add_body(pool, "main", 0, 0)?
+    // SymId 1 names FuncId 2, while FuncId 1 is the address taker itself.
+    let target = pool.intern_sym("target")?
+    assert(target == 1)
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_ADDRESS_OF, flags: 0, result_id: 0, type_id: 0,
+        op0: target, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    add_body(pool, "worker", 0, 0)?
+    add_body(pool, "target", CBPIR_FN_ALWAYSINLINE | CBPIR_FN_WEAK_ODR, 1)?
+    let blob = pool.serialize(0, CBPIR_NONE, 0, true)?
+    defer blob.drop()
+    let mut opts = CbpirCguOptions.defaults()
+    opts.mode = CBPIR_CGU_MODE_PER_FILE
+    let shards = cbpir_partition_cgus(blob, 2, opts)?
+    defer cbpir_destroy_cgu_shards(shards)
+    assert(shards.len() == 2)
+    let ids = shards.index_get(1).fn_ids
+    assert(ids.len() == 2 && ids.index_get(0) == 1 && ids.index_get(1) == 2)
+    return Ok(void)
+}
+
+fn check_hot_blob_mismatch() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    add_void(pool)
+    add_body(pool, "main", 0, 0)?
+    add_body(pool, "helper", 0, 0)?
+    let smaller = pool.serialize(0, CBPIR_NONE, 0, true)?
+    defer smaller.drop()
+    cbpir_validate_blob(smaller)?
+    add_body(pool, "extra", 0, 0)?
+    let blob = pool.serialize(0, CBPIR_NONE, 0, true)?
+    defer blob.drop()
+    let mut opts = CbpirCguOptions.defaults()
+    opts.mode = CBPIR_CGU_MODE_PER_FILE
+    let shards = cbpir_partition_cgus(blob, 3, opts)?
+    defer cbpir_destroy_cgu_shards(shards)
+    assert(shards.len() == 3)
+
+    // Moving helper would destroy shard 1 before the missing FuncId in shard 2.
+    let hot = DomainMap[String, bool].new()
+    defer hot.drop()
+    let _ = hot.insert("helper", true)
+    assert(cbpir_cluster_hot(smaller, shards, hot).is_err())
+    assert(shards.len() == 3)
+    for i in 0..3 {
+        let sh = shards.index_get(i)
+        assert(builtin.to[i64](sh.shard_id) == i && sh.defines_vtables == (i == 0))
+        assert(sh.inst_weight == 1 && sh.fn_ids.len() == 1)
+        assert(builtin.to[i64](sh.fn_ids.index_get(0)) == i)
+    }
+    return Ok(void)
+}
+
+fn check() -> Result[void, String] {
+    check_hot_blob_mismatch()?
+    check_address_of()?
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    add_void(pool)
+    call(pool, 1, 0)
+    add_body(pool, "main", 0, 0)?
+    add_body(pool, "helper", 0, 1)?
+    check_view(pool, true)?
+    check_view(pool, false)?
+    check_inline(pool)?
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    check() catch msg { println(msg); return 1 }
+    return 0
+}

@@ -1,0 +1,55 @@
+package stage1.progress.inspect
+
+import stage1.pir.cbpir_format.{cbpir_decode_to_pool, CBPIR_NONE}
+import stage1.pir.cbpir_verify.{cbpir_verify}
+import stage1.progress.progress_facts.{progress_points, verify_progress}
+import stage1.progress.point_caps.{predicate, POLL, YIELD, MIGRATE, CANCEL}
+import stage1.storage.bytes.{DomainBytes}
+import std.json.{JsonBuilder}
+
+// Each enabled bit must also satisfy BOTH required masks in the actual
+// transition pre-state. Never serialize an assumed runtime state.
+pub fn inspect_progress(blob: DomainBytes) -> Result[String, String] {
+    let report = cbpir_verify(blob)?
+    defer report.destroy()
+    let (pool, _) = cbpir_decode_to_pool(blob)?
+    defer pool.destroy()
+    let points = progress_points(pool)
+    if !verify_progress(pool, points) { return Err("inconsistent CBPIR progress evidence") }
+    let mut json = JsonBuilder.new()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "kova.progress/1")
+    json.begin_field_array("predicates")
+    let kinds: [4]u32 = [POLL, YIELD, MIGRATE, CANCEL]
+    let names: [4]String = ["Poll", "Yield", "Migrate", "Cancel"]
+    for i in 0..4 {
+        let Some(req) = predicate(kinds[i]) else { return Err("unknown progress capability") }
+        json.begin_object()
+        json.field_str("kind", names[i])
+        json.field_i64("bit", builtin.to[i64](kinds[i]))
+        json.field_i64("mvs_required", builtin.to[i64](req.mvs))
+        json.field_i64("guard_required", builtin.to[i64](req.guard))
+        json.end_object()
+    }
+    json.end_array()
+    json.begin_field_array("points")
+    for i in 0..points.len() {
+        let p = points.index_get(i)
+        json.begin_object()
+        json.field_i64("function", p.function)
+        json.field_str("name", pool.sym_str(pool.funcs.index_get(p.function).name_sym))
+        json.field_i64("instruction", if p.instruction == CBPIR_NONE { -1 } else { builtin.to[i64](p.instruction) })
+        json.field_i64("effects", builtin.to[i64](p.effects))
+        json.field_i64("caps", builtin.to[i64](p.caps))
+        json.field_str("work", if p.bounded { "affine" } else { "unknown" })
+        if p.bounded {
+            json.field_i64("constant", p.constant)
+            json.field_i64("linear", p.linear)
+        }
+        json.end_object()
+    }
+    json.end_array()
+    json.end_object()
+    return Ok(json.finish())
+}

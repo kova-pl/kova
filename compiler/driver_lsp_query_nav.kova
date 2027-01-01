@@ -191,10 +191,8 @@ fn lspq_empty_target() -> LspTargetInfo {
 
 pub fn lspq_collect_dep_pkg_ids(engine: LspQueryEngine, pkg_id: u32, out: DomainVec[u32]) -> void {
     let visited = DomainMap[i64, bool].with_capacity(16)
-    defer visited.destroy()
     let _self_v = visited.insert(qdb_i64(pkg_id), true)
     let queue = DomainVec[u32].with_capacity(16)
-    defer queue.destroy()
     queue.push(pkg_id)
     let mut head: i64 = 0
     while head < queue.len() {
@@ -291,7 +289,6 @@ fn lspq_resolve_local_field_target(engine: LspQueryEngine, hir: TypedHir, fd: Hi
 
 fn lspq_resolve_dep_func_target(engine: LspQueryEngine, pkg_id: u32, fn_name: String, owner_name: String) -> LspTargetInfo {
     let dep_ids = DomainVec[u32].with_capacity(8)
-    defer dep_ids.destroy()
     lspq_collect_dep_pkg_ids(engine, pkg_id, dep_ids)
     let mut di: i64 = 0
     while di < dep_ids.len() {
@@ -321,7 +318,6 @@ fn lspq_resolve_dep_func_target(engine: LspQueryEngine, pkg_id: u32, fn_name: St
 
 fn lspq_resolve_dep_type_target(engine: LspQueryEngine, pkg_id: u32, type_name: String) -> LspTargetInfo {
     let dep_ids = DomainVec[u32].with_capacity(8)
-    defer dep_ids.destroy()
     lspq_collect_dep_pkg_ids(engine, pkg_id, dep_ids)
     let mut di: i64 = 0
     while di < dep_ids.len() {
@@ -346,7 +342,6 @@ fn lspq_resolve_dep_type_target(engine: LspQueryEngine, pkg_id: u32, type_name: 
 
 fn lspq_resolve_dep_field_target(engine: LspQueryEngine, pkg_id: u32, owner_name: String, field_name: String) -> LspTargetInfo {
     let dep_ids = DomainVec[u32].with_capacity(8)
-    defer dep_ids.destroy()
     lspq_collect_dep_pkg_ids(engine, pkg_id, dep_ids)
     let mut di: i64 = 0
     while di < dep_ids.len() {
@@ -378,7 +373,6 @@ fn lspq_resolve_dep_field_target(engine: LspQueryEngine, pkg_id: u32, owner_name
 
 fn lspq_resolve_dep_global_target(engine: LspQueryEngine, pkg_id: u32, global_name: String) -> LspTargetInfo {
     let dep_ids = DomainVec[u32].with_capacity(8)
-    defer dep_ids.destroy()
     lspq_collect_dep_pkg_ids(engine, pkg_id, dep_ids)
     let mut di: i64 = 0
     while di < dep_ids.len() {
@@ -403,7 +397,12 @@ fn lspq_resolve_dep_global_target(engine: LspQueryEngine, pkg_id: u32, global_na
 
 // ── Snapshot Extraction Over AstArena + TypedHir (Error-Resilient!) ───────────
 
-fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec[LspQuerySymbol]) -> void {
+fn lspq_path_matches_filter(path_filter: String, path: String) -> bool {
+    return str_eq(path_filter, "") || str_eq(path_filter, path)
+}
+
+fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, path_filter: String,
+                           out: DomainVec[LspQuerySymbol]) -> void {
     let pkg = hir.module.pkg_name
     // 1. Structs, Enums, Fields, Variants
     let mut ti: i64 = 0
@@ -413,6 +412,7 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
         let fid = builtin.to[u32](td.span.file_id)
         let fidx = qdb_i64(fid)
         let ft = engine.db.files.index_get(fidx)
+        if !lspq_path_matches_filter(path_filter, ft.path) { ti += 1; continue }
         let st = engine.ensure_stream(fid)
         let src_len = byte_len(ft.content)
         let tname = hir.pool.sym_text(td.name_sym)
@@ -499,6 +499,7 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
         let fidx = qdb_i64(fid)
         if fidx >= 0 && fidx < engine.db.files.len() {
             let ft = engine.db.files.index_get(fidx)
+            if !lspq_path_matches_filter(path_filter, ft.path) { tri += 1; continue }
             let st = engine.ensure_stream(fid)
             let src_len = byte_len(ft.content)
             let trname = hir.pool.sym_text(tr.name_sym)
@@ -535,6 +536,7 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
         let fidx = qdb_i64(fid)
         if fidx >= 0 && fidx < engine.db.files.len() {
             let ft = engine.db.files.index_get(fidx)
+            if !lspq_path_matches_filter(path_filter, ft.path) { gi += 1; continue }
             let st = engine.ensure_stream(fid)
             let src_len = byte_len(ft.content)
             let gname = hir.pool.sym_text(g.name_sym)
@@ -575,6 +577,7 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
         let fid = builtin.to[u32](f.span.file_id)
         let fidx = qdb_i64(fid)
         let ft = engine.db.files.index_get(fidx)
+        if !lspq_path_matches_filter(path_filter, ft.path) { fni += 1; continue }
         let st = engine.ensure_stream(fid)
         let src_len = byte_len(ft.content)
         let (off, len) = lspq_find_name_token(st, f.span, fname, src_len)
@@ -613,27 +616,29 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
                     let lfidx = qdb_i64(lfid)
                     if lfidx >= 0 && lfidx < engine.db.files.len() {
                         let lft = engine.db.files.index_get(lfidx)
-                        let lst = engine.ensure_stream(lfid)
-                        let lsrc_len = byte_len(lft.content)
-                        let (loff, llen) = lspq_find_name_token(lst, loc.span, lname, lsrc_len)
-                        let (lsp_s, lsp_l) = lspq_span_bytes(lst, loc.span, lsrc_len)
-                        let lty = lsp_format_hir_type(hir.pool, loc.type_id, pkg)
-                        let lkind = if loc.is_param { "param" } else { "local" }
-                        out.push(LspQuerySymbol {
-                            file: lft.path,
-                            offset: loff,
-                            length: llen,
-                            span_start: lsp_s,
-                            span_end: lsp_s + lsp_l,
-                            name: lname,
-                            kind: lkind,
-                            owner: fn_owner_key,
-                            signature: lname + ": " + lty,
-                            receiver: false,
-                            ty: lty,
-                            doc: "",
-                            is_pub: false,
-                        })
+                        if lspq_path_matches_filter(path_filter, lft.path) {
+                            let lst = engine.ensure_stream(lfid)
+                            let lsrc_len = byte_len(lft.content)
+                            let (loff, llen) = lspq_find_name_token(lst, loc.span, lname, lsrc_len)
+                            let (lsp_s, lsp_l) = lspq_span_bytes(lst, loc.span, lsrc_len)
+                            let lty = lsp_format_hir_type(hir.pool, loc.type_id, pkg)
+                            let lkind = if loc.is_param { "param" } else { "local" }
+                            out.push(LspQuerySymbol {
+                                file: lft.path,
+                                offset: loff,
+                                length: llen,
+                                span_start: lsp_s,
+                                span_end: lsp_s + lsp_l,
+                                name: lname,
+                                kind: lkind,
+                                owner: fn_owner_key,
+                                signature: lname + ": " + lty,
+                                receiver: false,
+                                ty: lty,
+                                doc: "",
+                                is_pub: false,
+                            })
+                        }
                     }
                 }
                 li += 1
@@ -936,7 +941,7 @@ pub fn lsp_query_build_snapshot(engine: LspQueryEngine, path: String) -> LspQuer
     // Emit symbols from this package AND directly imported packages (for cross-file hover/completions)
     let he = engine.db.pkg_hirs.index_get(qdb_i64(pkg_id))
     if he.has_hir {
-        lspq_append_hir_symbols(engine, he.hir, snap.symbols)
+        lspq_append_hir_symbols(engine, he.hir, "", snap.symbols)
         let ae = engine.db.asts.index_get(qdb_i64(fid))
         if ae.has_arena {
             lspq_append_hir_refs(engine, pkg_id, fid, he.hir, ae.arena, snap.references)
@@ -944,7 +949,6 @@ pub fn lsp_query_build_snapshot(engine: LspQueryEngine, path: String) -> LspQuer
     }
 
     let dep_ids = DomainVec[u32].with_capacity(8)
-    defer dep_ids.destroy()
     lspq_collect_dep_pkg_ids(engine, pkg_id, dep_ids)
     let mut di: i64 = 0
     while di < dep_ids.len() {
@@ -952,7 +956,7 @@ pub fn lsp_query_build_snapshot(engine: LspQueryEngine, path: String) -> LspQuer
         let _ok = engine.db.query_pkg_hir(dep_id)
         let dhe = engine.db.pkg_hirs.index_get(qdb_i64(dep_id))
         if dhe.has_hir {
-            lspq_append_hir_symbols(engine, dhe.hir, snap.symbols)
+            lspq_append_hir_symbols(engine, dhe.hir, "", snap.symbols)
         }
         di += 1
     }
@@ -969,6 +973,31 @@ pub fn lsp_query_build_snapshot(engine: LspQueryEngine, path: String) -> LspQuer
         hir_green_hits: after.hir_green_hits - before.hir_green_hits,
         syntax_errors: syn_cnt,
         semantic_errors: sem_cnt,
+    })
+    return snap
+}
+
+pub fn lsp_query_build_outline_snapshot(engine: LspQueryEngine, path: String) -> LspQuerySnapshot {
+    let snap = LspQuerySnapshot.empty()
+    let t0 = unsafe { keel_monotonic_now_ns() }
+    let before = engine.db.stats()
+    let Some((_fid, pkg_id)) = engine.ensure_file_ready(path) else { return snap }
+    let he = engine.db.pkg_hirs.index_get(qdb_i64(pkg_id))
+    if he.has_hir {
+        lspq_append_hir_symbols(engine, he.hir, path, snap.symbols)
+    }
+    let after = engine.db.stats()
+    let elapsed = unsafe { keel_monotonic_now_ns() } - t0
+    engine.set_last_metrics(LspQueryMetrics {
+        elapsed_ns: elapsed,
+        ast_recomputes: after.ast_recomputes - before.ast_recomputes,
+        ast_green_hits: after.ast_green_hits - before.ast_green_hits,
+        exports_green_cutoffs: after.exports_green_cutoffs - before.exports_green_cutoffs,
+        exports_red_changes: after.exports_red_changes - before.exports_red_changes,
+        hir_recomputes: after.hir_recomputes - before.hir_recomputes,
+        hir_green_hits: after.hir_green_hits - before.hir_green_hits,
+        syntax_errors: 0,
+        semantic_errors: 0,
     })
     return snap
 }
@@ -1149,10 +1178,8 @@ fn lspq_completions_from_snapshot_core(snap: LspQuerySnapshot, path: String, sou
     let clamped = if cursor > src_len { src_len } else { cursor }
 
     let seen = DomainMap[String, bool].with_capacity(64)
-    defer seen.destroy()
 
     let fn_index = DomainMap[String, i64].with_capacity(32)
-    defer fn_index.destroy()
     let mut ops = lspq_build_fn_scope_index(snap, path, fn_index)
 
     let mut at = clamped
@@ -1226,7 +1253,6 @@ fn lspq_completions_from_snapshot_core(snap: LspQuerySnapshot, path: String, sou
 
     // 2. Top-level declarations in this file and directly imported files
     let direct_imports = DomainMap[String, bool].with_capacity(16)
-    defer direct_imports.destroy()
     ops += lspq_build_direct_import_index(snap, path, direct_imports)
 
     i = 0

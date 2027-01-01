@@ -8,12 +8,11 @@
 package std.obs.sinks.sim_ledger_sink
 
 import std.collections.{Vec}
-import std.mem.{SharedHandle}
 import std.obs.causal_graph.{
     CausalSliceHeader, CausalSliceView, ObsBatchView, ObsEventKind, ObsEventRecord,
     ObsMapSnapshot,
 }
-import std.obs.exporter.{ObsExportErr, ObsExporter}
+import std.obs.exporter.{ObsExportErr, ObsExporter, SinkSpinHandle}
 
 /// Deterministic summary counters recorded by `SimLedgerSink`.
 pub struct SimLedgerSummary {
@@ -65,7 +64,7 @@ impl Drop for SimLedgerState {
 /// Deterministic in-memory `SimUniverse` causal ledger implementing `ObsExporter`.
 @unique
 pub struct SimLedgerSink {
-    state: SharedHandle[SimLedgerState],
+    state: SinkSpinHandle[SimLedgerState],
 }
 
 impl SimLedgerSink {
@@ -84,7 +83,7 @@ impl SimLedgerSink {
             flush_count: 0,
             last_dropped_reported: 0,
         }
-        return SimLedgerSink { state: SharedHandle[SimLedgerState].new(move state) }
+        return SimLedgerSink { state: SinkSpinHandle[SimLedgerState].new(move state) }
     }
 
     pub fn clone_handle(self) -> SimLedgerSink {
@@ -111,75 +110,37 @@ impl SimLedgerSink {
                 flush_count: s.flush_count,
                 last_dropped_reported: s.last_dropped_reported,
             }
-        }) catch {
-            SimLedgerSummary {
-                batch_count: 0,
-                total_events: 0,
-                span_events: 0,
-                wait_wake_events: 0,
-                mem_events: 0,
-                boundary_events: 0,
-                log_events: 0,
-                map_snapshots: 0,
-                slice_count: 0,
-                flush_count: 0,
-                last_dropped_reported: 0,
-            }
-        }
+        })
     }
 
     pub fn event_count(self) -> i64 {
-        return match self.state.with_lock(|mut s| -> i64 { return s.events.len() }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "SimLedgerSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> i64 { return s.events.len() })
     }
 
     pub fn event_at(self, index: i64) -> Option[ObsEventRecord] {
-        return match self.state.with_lock(|mut s| -> Option[ObsEventRecord] {
+        return self.state.with_lock(|mut s| -> Option[ObsEventRecord] {
             if index < 0 || index >= s.events.len() { return None }
-            return Some(s.events.index_get(index))
-        }) {
-            Ok(v) => v,
-            Err(_) => None,
-        }
+            return Some(s.events.as_slice()[index])
+        })
     }
 
     pub fn map_snapshot_count(self) -> i64 {
-        return match self.state.with_lock(|mut s| -> i64 { return s.map_snapshots.len() }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "SimLedgerSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> i64 { return s.map_snapshots.len() })
     }
 
     pub fn slice_header_at(self, index: i64) -> Option[CausalSliceHeader] {
-        return match self.state.with_lock(|mut s| -> Option[CausalSliceHeader] {
+        return self.state.with_lock(|mut s| -> Option[CausalSliceHeader] {
             if index < 0 || index >= s.slice_headers.len() { return None }
-            return Some(s.slice_headers.index_get(index))
-        }) {
-            Ok(v) => v,
-            Err(_) => None,
-        }
+            return Some(s.slice_headers.as_slice()[index])
+        })
     }
 
     pub fn slice_event_count(self) -> i64 {
-        return match self.state.with_lock(|mut s| -> i64 { return s.slice_events.len() }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "SimLedgerSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> i64 { return s.slice_events.len() })
     }
 
     pub fn clear(self) -> void {
-        let _ = self.state.with_lock(|mut s| -> void {
+        self.state.with_lock(|mut s| -> void {
             s.events.clear()
             s.map_snapshots.clear()
             s.slice_headers.clear()
@@ -201,7 +162,7 @@ impl ObsExporter for SimLedgerSink {
 
     @no_suspend
     fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
-        let res = self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.batch_count = s.batch_count.wrapping_add(1)
             s.last_dropped_reported = batch.dropped_events
             let mut i: i64 = 0
@@ -224,38 +185,35 @@ impl ObsExporter for SimLedgerSink {
                 s.map_snapshots.push(batch.map_snapshots[i])
                 i += 1
             }
-        })
-        return match res {
-            Ok(_) => Ok(void),
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
+        return Ok(void)
     }
 
     @no_suspend
     fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
-        let res = self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.slice_headers.push(slice.header)
             let mut i: i64 = 0
             while i < slice.records.len() {
                 s.slice_events.push(slice.records[i])
                 i += 1
             }
-        })
-        return match res {
-            Ok(_) => Ok(void),
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
+        return Ok(void)
     }
 
     @no_suspend
     fn flush(mut self) -> Result[void, ObsExportErr] {
-        let res = self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.flush_count = s.flush_count.wrapping_add(1)
-        })
-        return match res {
-            Ok(_) => Ok(void),
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
+        return Ok(void)
     }
 }
 

@@ -1,0 +1,460 @@
+//! Android target classification, NDK discovery, and Bionic shared-link policy.
+package kova_stage1
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.fs.{File, OpenOptions, OsFs, path_basename, path_dirname, path_join}
+import std.os.{host_os}
+import std.process.{env_get}
+import std.text.{byte_at, byte_len, byte_slice, contains, copy_string, join, replace_all, starts_with, trim}
+
+pub const ANDROID_DEFAULT_API: i64 = 24
+pub const ANDROID_MIN_API: i64 = 21
+pub const ANDROID_RUNTIME_ARCHIVE_NAME: String = "libkova_rt_pic.a"
+
+fn android_normalize_path(path: String) -> String {
+    if host_os() == "windows" { return replace_all(path, "\\", "/") }
+    return path
+}
+
+fn android_is_dir(path: String) -> bool {
+    if path == "" { return false }
+    let fs = match OsFs.open(android_normalize_path(path)) {
+        Ok(value) => value,
+        Err(_) => { return false },
+    }
+    fs.destroy()
+    return true
+}
+
+fn android_list_dir_names(dir_path: String) -> Vec[String] {
+    let mut names = Vec[String].new()
+    let fs = match OsFs.open(android_normalize_path(dir_path)) {
+        Ok(value) => value,
+        Err(_) => { return names },
+    }
+    defer fs.destroy()
+    let dir = match File.open(fs, ".", OpenOptions.read_only()) {
+        Ok(value) => value,
+        Err(_) => { return names },
+    }
+    defer { dir.close() catch { } }
+    let mut reader = match dir.readdir(4096) {
+        Ok(value) => value,
+        Err(_) => { return names },
+    }
+    defer { reader.close() catch { } }
+    while true {
+        let next = reader.next() catch { break }
+        let Some(entry) = next else { break }
+        names.push(entry.name)
+    }
+    return names
+}
+
+fn android_dir_has_entry(dir_path: String, entry_name: String) -> bool {
+    let names = android_list_dir_names(dir_path)
+    let mut found = false
+    let mut i: i64 = 0
+    while i < names.len() {
+        if names[i] == entry_name { found = true; break }
+        i += 1
+    }
+    names.drop()
+    return found
+}
+
+fn android_is_file(path: String) -> bool {
+    if path == "" { return false }
+    let normalized = android_normalize_path(path)
+    let mut parent = path_dirname(normalized)
+    let leaf = path_basename(normalized)
+    if leaf == "" || leaf == "/" || leaf == "." || leaf == ".." { return false }
+    if host_os() == "windows" && parent.len() == 2 && byte_at(parent, 1) == 58 {
+        parent = parent + "/"
+    }
+    let fs = match OsFs.open(parent) {
+        Ok(value) => value,
+        Err(_) => { return false },
+    }
+    defer fs.destroy()
+    return fs.is_file(leaf)
+}
+
+fn android_tool_name(tool: String) -> String {
+    return if host_os() == "windows" { tool + ".exe" } else { tool }
+}
+
+pub fn android_default_api() -> i64 {
+    return ANDROID_DEFAULT_API
+}
+
+pub fn android_ndk_arch(triple: String) -> String {
+    if !contains(triple, "-linux-android") { return "" }
+    if starts_with(triple, "aarch64-") || starts_with(triple, "arm64-") { return "aarch64" }
+    if starts_with(triple, "x86_64-") { return "x86_64" }
+    return ""
+}
+
+pub fn is_android_triple(triple: String) -> bool {
+    return android_ndk_arch(triple) != ""
+}
+
+pub fn android_abi_dir(triple: String) -> String {
+    let arch = android_ndk_arch(triple)
+    if arch == "aarch64" { return "arm64-v8a" }
+    if arch == "x86_64" { return "x86_64" }
+    return ""
+}
+
+pub fn android_validate_api(api: i64) -> Result[void, String] {
+    if api < ANDROID_MIN_API {
+        return Err("unsupported Android API level " + fmt_i64(api) + ": expected API " +
+            fmt_i64(ANDROID_MIN_API) + " or newer")
+    }
+    return Ok(void)
+}
+
+pub fn android_ndk_target(triple: String, api: i64) -> Result[String, String] {
+    android_validate_api(api)?
+    let arch = android_ndk_arch(triple)
+    if arch == "" { return Err("unsupported Android target triple: " + triple) }
+    return Ok(arch + "-linux-android" + fmt_i64(api))
+}
+
+pub fn android_api_from_triple(triple: String) -> Result[i64, String] {
+    let arch = android_ndk_arch(triple)
+    if arch == "" { return Err("unsupported Android target triple: " + triple) }
+    let marker = "-linux-android"
+    let mlen = byte_len(marker)
+    let n = byte_len(triple)
+    let mut pos: i64 = 0
+    while pos + mlen <= n {
+        if byte_slice(triple, pos, pos + mlen) == marker { break }
+        pos += 1
+    }
+    let suffix_start = pos + mlen
+    if suffix_start >= n { return Ok(ANDROID_DEFAULT_API) }
+    let mut api: i64 = 0
+    let mut i = suffix_start
+    while i < n {
+        let c = byte_at(triple, i)
+        if c < 48 || c > 57 {
+            return Err("invalid Android API suffix in target triple: " + triple)
+        }
+        api = api * 10 + (c - 48)
+        i += 1
+    }
+    android_validate_api(api)?
+    return Ok(api)
+}
+
+pub fn android_version_greater(a: String, b: String) -> bool {
+    let mut ia: i64 = 0
+    let mut ib: i64 = 0
+    let na = byte_len(a)
+    let nb = byte_len(b)
+    while ia < na || ib < nb {
+        let mut va: i64 = 0
+        while ia < na {
+            let c = byte_at(a, ia)
+            if c >= 48 && c <= 57 { break }
+            ia += 1
+        }
+        while ia < na {
+            let c = byte_at(a, ia)
+            if c < 48 || c > 57 { break }
+            va = va * 10 + (c - 48)
+            ia += 1
+        }
+        let mut vb: i64 = 0
+        while ib < nb {
+            let c = byte_at(b, ib)
+            if c >= 48 && c <= 57 { break }
+            ib += 1
+        }
+        while ib < nb {
+            let c = byte_at(b, ib)
+            if c < 48 || c > 57 { break }
+            vb = vb * 10 + (c - 48)
+            ib += 1
+        }
+        if va != vb { return va > vb }
+        if ia >= na && ib >= nb { break }
+        if ia < na { ia += 1 }
+        if ib < nb { ib += 1 }
+    }
+    return false
+}
+
+fn android_ndk_prebuilt_dir(ndk_root: String, tag: String) -> String {
+    return path_join(path_join(path_join(ndk_root, "toolchains"), "llvm"), path_join("prebuilt", tag))
+}
+
+fn android_prebuilt_is_complete(prebuilt: String) -> bool {
+    let bin = path_join(prebuilt, "bin")
+    let sysroot = path_join(prebuilt, "sysroot")
+    return android_dir_has_entry(bin, android_tool_name("clang")) &&
+        android_dir_has_entry(bin, android_tool_name("llvm-ar")) &&
+        android_dir_has_entry(bin, android_tool_name("llvm-readelf")) &&
+        android_is_dir(path_join(path_join(sysroot, "usr"), "include")) &&
+        android_is_dir(path_join(path_join(sysroot, "usr"), "lib"))
+}
+
+pub fn android_ndk_host_tag(ndk_root: String) -> String {
+    if ndk_root == "" { return "" }
+    let host = host_os()
+    let mut tags = Vec[String].new()
+    defer tags.drop()
+    if host == "macos" || host == "darwin" {
+        tags.push("darwin-arm64")
+        tags.push("darwin-x86_64")
+    } else if host == "windows" {
+        tags.push("windows-x86_64")
+    } else {
+        tags.push("linux-x86_64")
+        tags.push("linux-aarch64")
+    }
+    let mut i: i64 = 0
+    while i < tags.len() {
+        if android_prebuilt_is_complete(android_ndk_prebuilt_dir(ndk_root, tags.as_slice()[i])) {
+            return copy_string(tags.as_slice()[i])
+        }
+        i += 1
+    }
+    return ""
+}
+
+pub fn android_is_complete_ndk(ndk_root: String) -> bool {
+    return android_ndk_host_tag(ndk_root) != ""
+}
+
+fn android_list_versions(sdk_root: String) -> String {
+    let names = android_list_dir_names(path_join(sdk_root, "ndk"))
+    let text = join(names, "\n")
+    names.drop()
+    return text
+}
+
+fn android_env_get(name: String) -> String {
+    return env_get(name) ?? { "" }
+}
+
+pub fn android_standard_sdk_roots(host: String, get_env: @no_suspend fn(String) -> String) -> Vec[String] {
+    let mut roots = Vec[String].new()
+    let home = get_env(if host == "windows" { "USERPROFILE" } else { "HOME" })
+    if host == "macos" || host == "darwin" {
+        if home != "" { roots.push(path_join(path_join(home, "Library"), "Android/sdk")) }
+        roots.push("/usr/local/share/android-sdk")
+        roots.push("/opt/homebrew/share/android-sdk")
+    } else if host == "windows" {
+        let local = get_env("LOCALAPPDATA")
+        if local != "" { roots.push(path_join(path_join(local, "Android"), "Sdk")) }
+        if home != "" {
+            roots.push(path_join(path_join(path_join(home, "AppData"), "Local"), "Android/Sdk"))
+        }
+        roots.push("C:/Android/Sdk")
+    } else {
+        if home != "" { roots.push(path_join(home, "Android/Sdk")) }
+        roots.push("/usr/local/lib/android/sdk")
+        roots.push("/opt/android-sdk")
+        roots.push("/opt/android-sdk-linux")
+        roots.push("/usr/lib/android-sdk")
+    }
+    return roots
+}
+
+fn android_latest_ndk_in(sdk_root: String, valid_ndk: @no_suspend fn(String) -> bool,
+                         versions_for: @no_suspend fn(String) -> String) -> String {
+    let versions = versions_for(sdk_root)
+    let n = byte_len(versions)
+    let ndk_root = path_join(sdk_root, "ndk")
+    let mut i: i64 = 0
+    let mut best_version = ""
+    let mut best_path = ""
+    while i < n {
+        let mut start = i
+        while start < n && (byte_at(versions, start) == 10 || byte_at(versions, start) == 13) {
+            start += 1
+        }
+        let mut end = start
+        while end < n && byte_at(versions, end) != 10 && byte_at(versions, end) != 13 {
+            end += 1
+        }
+        i = if end < n { end + 1 } else { end }
+        let version = trim(byte_slice(versions, start, end))
+        if version == "" { continue }
+        let candidate = path_join(ndk_root, version)
+        if !valid_ndk(candidate) { continue }
+        if best_path == "" || android_version_greater(version, best_version) {
+            best_version = version
+            best_path = candidate
+        }
+    }
+    return best_path
+}
+
+pub fn discover_android_ndk_with(
+    explicit: String,
+    host: String,
+    get_env: @no_suspend fn(String) -> String,
+    valid_ndk: @no_suspend fn(String) -> bool,
+    versions_for: @no_suspend fn(String) -> String) -> Result[String, String] {
+    if explicit != "" {
+        if valid_ndk(explicit) { return Ok(explicit) }
+        return Err("--ndk is not a complete Android NDK: " + explicit +
+            " (need toolchains/llvm/prebuilt/<host>/bin/clang, llvm-ar, llvm-readelf and sysroot)")
+    }
+    let ndk_home = get_env("ANDROID_NDK_HOME")
+    if ndk_home != "" {
+        if valid_ndk(ndk_home) { return Ok(ndk_home) }
+        return Err("ANDROID_NDK_HOME is not a complete Android NDK: " + ndk_home)
+    }
+    let ndk_root = get_env("ANDROID_NDK_ROOT")
+    if ndk_root != "" {
+        if valid_ndk(ndk_root) { return Ok(ndk_root) }
+        return Err("ANDROID_NDK_ROOT is not a complete Android NDK: " + ndk_root)
+    }
+    let sdk_root = get_env("ANDROID_SDK_ROOT")
+    if sdk_root != "" {
+        let found = android_latest_ndk_in(sdk_root, valid_ndk, versions_for)
+        if found != "" { return Ok(found) }
+    }
+    let android_home = get_env("ANDROID_HOME")
+    if android_home != "" {
+        let found = android_latest_ndk_in(android_home, valid_ndk, versions_for)
+        if found != "" { return Ok(found) }
+    }
+    let roots = android_standard_sdk_roots(host, get_env)
+    defer roots.drop()
+    let mut i: i64 = 0
+    while i < roots.len() {
+        let found = android_latest_ndk_in(roots.as_slice()[i], valid_ndk, versions_for)
+        if found != "" { return Ok(found) }
+        i += 1
+    }
+    return Err("Android NDK not found: pass --ndk=<path>, set ANDROID_NDK_HOME or ANDROID_NDK_ROOT, " +
+        "or install an NDK under ANDROID_SDK_ROOT/ndk/<version>, ANDROID_HOME/ndk/<version>, or a standard Android SDK")
+}
+
+pub fn discover_android_ndk(explicit: String) -> Result[String, String] {
+    return discover_android_ndk_with(explicit, host_os(), android_env_get,
+        android_is_complete_ndk, android_list_versions)
+}
+
+pub fn android_ndk_tool(ndk_root: String, tool: String) -> Result[String, String] {
+    if ndk_root == "" {
+        return Err("Android NDK not found: pass --ndk=<path>, set ANDROID_NDK_HOME, or install an NDK")
+    }
+    let tag = android_ndk_host_tag(ndk_root)
+    if tag == "" {
+        return Err("incomplete Android NDK at " + ndk_root +
+            ": missing host LLVM prebuilt (clang, llvm-ar, llvm-readelf, sysroot)")
+    }
+    let bin = path_join(android_ndk_prebuilt_dir(ndk_root, tag), "bin")
+    let name = android_tool_name(tool)
+    if !android_dir_has_entry(bin, name) {
+        return Err("Android NDK is missing " + tool + ": " + path_join(bin, name))
+    }
+    return Ok(path_join(bin, name))
+}
+
+pub fn locate_android_ndk_clang(ndk_root: String) -> Result[String, String] {
+    return android_ndk_tool(ndk_root, "clang")
+}
+
+pub fn android_ndk_supports_api(ndk_root: String, triple: String, api: i64) -> bool {
+    if api < ANDROID_MIN_API { return false }
+    let arch = android_ndk_arch(triple)
+    if arch == "" { return false }
+    let tag = android_ndk_host_tag(ndk_root)
+    if tag == "" { return false }
+    let bin = path_join(android_ndk_prebuilt_dir(ndk_root, tag), "bin")
+    let prefix = arch + "-linux-android" + fmt_i64(api) + "-clang"
+    let names = android_list_dir_names(bin)
+    let mut found = false
+    let mut i: i64 = 0
+    while i < names.len() {
+        if starts_with(names.as_slice()[i], prefix) { found = true; break }
+        i += 1
+    }
+    names.drop()
+    return found
+}
+
+pub fn android_pic_compile_flags() -> [4]String {
+    return ["-fPIC", "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections"]
+}
+
+pub fn android_final_link_args(ndk_clang: String, triple: String, api: i64) -> Result[Vec[String], String] {
+    if ndk_clang == "" { return Err("Android NDK Clang path is empty") }
+    android_validate_api(api)?
+    let target = android_ndk_target(triple, api)?
+    let mut args = Vec[String].new()
+    args.push(copy_string(ndk_clang))
+    args.push("--target=" + target)
+    args.push("-shared")
+    args.push("-Wl,--gc-sections")
+    args.push("-Wl,--no-undefined")
+    args.push("-Wl,-z,max-page-size=16384")
+    return Ok(args)
+}
+
+pub fn android_runtime_archive_relpath(triple: String) -> Result[String, String] {
+    let abi = android_abi_dir(triple)
+    if abi == "" { return Err("unsupported Android target triple: " + triple) }
+    return Ok("lib/android/" + abi + "/" + ANDROID_RUNTIME_ARCHIVE_NAME)
+}
+
+pub fn android_runtime_archive_path(project_root: String, triple: String) -> Result[String, String] {
+    let rel = android_runtime_archive_relpath(triple)?
+    if project_root == "" { return Ok(rel) }
+    return Ok(path_join(project_root, rel))
+}
+
+pub fn locate_android_runtime_archive(project_root: String, triple: String) -> Result[String, String] {
+    let path = android_runtime_archive_path(project_root, triple)?
+    if !android_is_file(path) {
+        return Err("Android Bionic PIC runtime archive not found: " + path +
+            "; build it with `python3 -B scripts/build_android_runtime.py --target=" + triple + "`")
+    }
+    return Ok(path)
+}
+
+pub struct AndroidLinkPlan {
+    pub clang: String,
+    pub target: String,
+    pub abi: String,
+    pub api: i64,
+    pub runtime_archive: String,
+    pub args: Vec[String],
+}
+
+pub fn android_shared_link_plan(project_root: String, ndk_root: String, triple: String, api: i64) -> Result[AndroidLinkPlan, String] {
+    android_validate_api(api)?
+    if !is_android_triple(triple) {
+        return Err("unsupported Android target triple: " + triple)
+    }
+    let clang = locate_android_ndk_clang(ndk_root)?
+    if !android_ndk_supports_api(ndk_root, triple, api) {
+        return Err("Android NDK at " + ndk_root + " does not support API " + fmt_i64(api) +
+            " for " + triple + " (missing LLVM Clang target wrapper)")
+    }
+    let runtime_archive = locate_android_runtime_archive(project_root, triple)?
+    let target = android_ndk_target(triple, api)?
+    let args = android_final_link_args(clang, triple, api)?
+    return Ok(AndroidLinkPlan {
+        clang: clang,
+        target: target,
+        abi: android_abi_dir(triple),
+        api: api,
+        runtime_archive: runtime_archive,
+        args: args,
+    })
+}
+
+pub fn android_shared_link_plan_for_target(project_root: String, explicit_ndk: String, triple: String) -> Result[AndroidLinkPlan, String] {
+    let api = android_api_from_triple(triple)?
+    let ndk_root = discover_android_ndk(explicit_ndk)?
+    return android_shared_link_plan(project_root, ndk_root, triple, api)
+}

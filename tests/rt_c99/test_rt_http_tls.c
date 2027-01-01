@@ -1874,15 +1874,18 @@ static void test_plain_step_send_no_progress_deadline(void) {
      * must succeed even when the caller reuses a stale out_deadline variable. */
     peers_t ka_peers = open_peers();
     set_socket_buffer(ka_peers.client, SO_SNDBUF, 4096);
-    set_socket_buffer(ka_peers.server, SO_RCVBUF, 4096);
+    /* Keep the peer receive window larger than the clamped client send buffer
+     * so Linux TCP loopback does not stall in 3 x ~208 ms zero-window persist
+     * backoffs while draining ka_filler before ka_idle_ns (500 ms) expires. */
+    set_socket_buffer(ka_peers.server, SO_RCVBUF, 65536);
     const size_t ka_filler = fill_socket_send_buffer(ka_peers.client);
     const int64_t ka_wire = open_wire(&ka_peers.client, 0);
     const uint64_t ka_idle_ns = 500 * 1000000ULL;
-    keel_http_wire_timeouts(ka_wire, second, ka_idle_ns);
+    keel_http_wire_timeouts(ka_wire, happy_path_deadline, ka_idle_ns);
 
     const char ka_first[] = "FIRST-KA:";
     const size_t ka_first_head = sizeof(ka_first) - 1;
-    const size_t ka_first_body = body_size;
+    const size_t ka_first_body = 64 * 1024;
     const int64_t ka_first_total = (int64_t)(ka_first_head + ka_first_body);
     int64_t ka_sent = 0;
     int64_t ka_fd = -1;
@@ -1909,15 +1912,36 @@ static void test_plain_step_send_no_progress_deadline(void) {
                                          KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + happy_path_deadline) == KEEL_IO_OK,
                     "wait for plaintext keep-alive socket filler");
             const int64_t got = raw_recv(ka_peers.server, drain_buf, want);
+#ifndef _WIN32
+            if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+#else
+            if (got < 0 && WSAGetLastError() == WSAEWOULDBLOCK) continue;
+#endif
             require(got > 0, "drain plaintext keep-alive socket filler");
             ka_filler_drained += (size_t)got;
         }
-        while (ka_drained < (size_t)ka_first_total) {
-            const int64_t got = raw_recv(ka_peers.server, drain_buf, sizeof(drain_buf));
-            if (got <= 0) break;
-            ka_drained += (size_t)got;
+        const uint64_t ready_deadline = keel_monotonic_now_ns() + happy_path_deadline;
+        for (;;) {
+            while (ka_drained < (size_t)ka_first_total) {
+                const int64_t got = raw_recv(ka_peers.server, drain_buf, sizeof(drain_buf));
+                if (got > 0) {
+                    ka_drained += (size_t)got;
+                    continue;
+                }
+#ifndef _WIN32
+                if (got < 0 && errno == EINTR) continue;
+#endif
+                break;
+            }
+            const uint64_t now = keel_monotonic_now_ns();
+            const uint64_t slice = now + 2 * 1000000ULL;
+            const uint64_t wait_until = slice < ready_deadline ? slice : ready_deadline;
+            const keel_io_err_t w = keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_fd,
+                                                         ka_ev, NULL, wait_until);
+            if (w == KEEL_IO_OK) break;
+            require(w == KEEL_IO_WOULD_BLOCK && now < ready_deadline,
+                    "wait for plaintext keep-alive send readiness");
         }
-        sleep_us(1000);
     }
     require(stale_dl > 0, "plaintext keep-alive first send observed SOCKET_PENDING");
     while (ka_drained < (size_t)ka_first_total) {

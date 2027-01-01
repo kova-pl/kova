@@ -195,3 +195,25 @@ fn main() -> i64 {{ return 42 }}
     if argument != "get()":
         assert "select" in errors[0]["message"]
     compiler.run("check", compiler.source("main.kova", text.replace(f"apply({argument})", "apply(|n| n)")))
+
+
+def test_pub_callback_does_not_shadow_imported_specialization_suspend_abi(consumer):
+    compiler, module = consumer
+    module.write_text("""package std.effect_probe
+@effects_of(action)
+pub fn apply_gen[T](value: T, action: fn(i64) -> i64) -> i64 {
+    let _ = value
+    return action(42)
+}
+""", encoding="utf-8")
+    source = compiler.source("main.kova", """package demo
+import std.effect_probe.{apply_gen}
+pub fn local_pub_cb(action: fn(i64) -> i64) -> i64 { return action(42) }
+fn pause_cb(n: i64) -> i64 { return select { tick_ns(0) => n } }
+fn main() -> i64 {
+    return apply_gen(1, pause_cb)
+}
+""")
+    compiler.run("check", source)
+    compiler.run("run", source, status=42)
+    compiler.run("run", source, "--release", status=42)

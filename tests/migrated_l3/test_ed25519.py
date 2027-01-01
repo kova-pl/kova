@@ -115,6 +115,9 @@ class Ed25519Tests(unittest.TestCase):
         env = {
             **os.environ,
             "KEEL_STD_DIR": str(ROOT / "std"),
+            "KOVA_SOURCE_ROOT": str(ROOT),
+            "KEEL_SOURCE_ROOT": str(ROOT),
+            "KOVA_STD_DIR": str(ROOT / "std"),
             "KEEL_CACHE_DIR": str(directory / "cache"),
             "KEEL_GLOBAL_CACHE": "0",
         }

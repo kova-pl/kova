@@ -1,0 +1,485 @@
+//! Bounded `O(N)` Callee-Saved GPR Scalar Promotion for x86_64 (`SysVAmd64` & `Win64`).
+//!
+//! Enforces the strict one-way pipeline:
+//!   `Value Analysis -> Promotion Select -> Frame Plan -> Emit -> Unwind`
+//!
+//! Promotes up to 5 non-address-taken, non-shadowed scalar locals (`i8..i64`, `u8..u64`,
+//! `isize`, `usize`, `bool`, `char`, `ptr`, non-escaping handles) into callee-saved GPRs
+//! (`RBX, R12, R13, R14, R15`). All 5 registers are callee-saved on BOTH SysV AMD64 and
+//! Win64 and strictly disjoint from all argument, return, frame, and scratch registers
+//! (`RAX, RCX, RDX, RDI, RSI, R8, R9, R10, R11, RBP, RSP`).
+
+package stage1.direct_x86_64.x64_promote
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, u32_to_i64}
+import stage1.direct_x86_64.x64_frame.{X64FramePlan, x64_dwarf_reg_for_gpr}
+import stage1.direct_x86_64.x64_isa.{
+    X64Reg, reg_r12, reg_r13, reg_r14, reg_r15, reg_rbx,
+}
+import stage1.pir.cbpir_format.{
+    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_NONE,
+    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE, CBPIR_OP_DEREF, CBPIR_OP_FIELD,
+    CBPIR_OP_FOR, CBPIR_OP_LET, CBPIR_OP_PARAM, CBPIR_OP_SET, CBPIR_OP_UPDATE,
+    CBPIR_OP_VAR, CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_I16, CBPIR_TY_I32,
+    CBPIR_TY_I64, CBPIR_TY_I8, CBPIR_TY_ISIZE, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT,
+    CBPIR_TY_REF, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U8,
+    CBPIR_TY_USIZE, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM,
+    CbpirFuncDecl, CbpirPod,
+}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+
+pub const X64_PROMOTE_MAX_GPRS: i64 = 5
+
+pub fn x64_promote_gpr_at(slot: i64) -> Option[X64Reg] {
+    if slot == 0 { return Some(reg_rbx()) }
+    if slot == 1 { return Some(reg_r12()) }
+    if slot == 2 { return Some(reg_r13()) }
+    if slot == 3 { return Some(reg_r14()) }
+    if slot == 4 { return Some(reg_r15()) }
+    return None
+}
+
+pub struct X64PromoteConfig {
+    pub enabled: bool,
+    pub max_gprs: i64,
+}
+
+pub fn x64_promote_default_config() -> X64PromoteConfig {
+    return X64PromoteConfig { enabled: true, max_gprs: X64_PROMOTE_MAX_GPRS }
+}
+
+pub fn x64_promote_disabled_config() -> X64PromoteConfig {
+    return X64PromoteConfig { enabled: false, max_gprs: 0 }
+}
+
+pub struct X64PromotedBinding {
+    pub name_sym: u32,
+    pub reg: X64Reg,
+    pub dwarf_reg: i32,
+    pub type_id: u32,
+    pub size: i64,
+    pub is_signed: bool,
+    pub is_param: bool,
+    pub param_idx: i64,
+    pub score: i64,
+}
+
+pub struct X64PromoteStats {
+    pub eligible_count: i64,
+    pub promoted_count: i64,
+    pub skipped_addr_taken: i64,
+    pub skipped_shadowed: i64,
+    pub skipped_type: i64,
+    pub skipped_escaped: i64,
+    pub disabled_by_opaque_addr: bool,
+    pub saved_gpr_mask: u16,
+}
+
+pub fn x64_empty_promote_stats() -> X64PromoteStats {
+    return X64PromoteStats {
+        eligible_count: 0,
+        promoted_count: 0,
+        skipped_addr_taken: 0,
+        skipped_shadowed: 0,
+        skipped_type: 0,
+        skipped_escaped: 0,
+        disabled_by_opaque_addr: false,
+        saved_gpr_mask: 0,
+    }
+}
+
+pub struct X64PromotePlan {
+    pub bindings: DomainVec[X64PromotedBinding],
+    pub stats: X64PromoteStats,
+}
+
+impl X64PromotePlan {
+    pub fn empty() -> X64PromotePlan {
+        return X64PromotePlan {
+            bindings: DomainVec[X64PromotedBinding].new(),
+            stats: x64_empty_promote_stats(),
+        }
+    }
+
+    pub fn destroy(self) {
+        self.bindings.drop()
+    }
+
+    pub fn lookup(self, name_sym: u32) -> Option[X64PromotedBinding] {
+        for i in 0..self.bindings.len() {
+            let b = self.bindings.index_get(i)
+            if b.name_sym == name_sym { return Some(b) }
+        }
+        return None
+    }
+
+    pub fn lookup_param(self, param_idx: i64) -> Option[X64PromotedBinding] {
+        for i in 0..self.bindings.len() {
+            let b = self.bindings.index_get(i)
+            if b.is_param && b.param_idx == param_idx { return Some(b) }
+        }
+        return None
+    }
+
+    pub fn apply_to_frame(self, frame: X64FramePlan) {
+        for i in 0..self.bindings.len() {
+            let b = self.bindings.index_get(i)
+            frame.mark_promoted_gpr(b.reg)
+        }
+    }
+}
+
+struct Candidate {
+    name_sym: u32,
+    type_id: u32,
+    size: i64,
+    is_signed: bool,
+    is_param: bool,
+    param_idx: i64,
+    decl_count: i64,
+    use_count: i64,
+    loop_bonus: i64,
+    addr_taken: bool,
+    escaped: bool,
+    type_ok: bool,
+    selected: bool,
+}
+
+fn is_promotable_scalar_type(cur: CbpirCursor, abi: DirectAbi, tid: u32) -> Result[(bool, i64, bool), DirectError] {
+    if tid == CBPIR_NONE || cur.is_void(tid) {
+        return Ok((false, 0, false))
+    }
+    let t = cur.type_row(tid)?
+    let k = t.kind
+    let ok = k == CBPIR_TY_BOOL || k == CBPIR_TY_CHAR ||
+        k == CBPIR_TY_I8 || k == CBPIR_TY_U8 ||
+        k == CBPIR_TY_I16 || k == CBPIR_TY_U16 ||
+        k == CBPIR_TY_I32 || k == CBPIR_TY_U32 ||
+        k == CBPIR_TY_I64 || k == CBPIR_TY_U64 ||
+        k == CBPIR_TY_ISIZE || k == CBPIR_TY_USIZE ||
+        k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF
+    if !ok {
+        return Ok((false, 0, false))
+    }
+    let lay = cur.type_layout_for_abi(tid, abi)?
+    if !lay.is_scalar || lay.is_float || lay.size <= 0 || lay.size > 8 {
+        return Ok((false, 0, false))
+    }
+    return Ok((true, lay.size, lay.is_signed))
+}
+
+fn find_candidate(sym_map: DomainMap[i64, i64], sym: u32) -> i64 {
+    return sym_map.get(u32_to_i64(sym)) ?? -1
+}
+
+fn mark_addr_taken(cands: DomainVec[Candidate], sym_map: DomainMap[i64, i64], sym: u32) {
+    let idx = find_candidate(sym_map, sym)
+    if idx >= 0 {
+        let mut cs = cands
+        let mut c = cs.index_get(idx)
+        c.addr_taken = true
+        cs.index_set(idx, c)
+    }
+}
+
+fn mark_escaped(cands: DomainVec[Candidate], sym_map: DomainMap[i64, i64], sym: u32) {
+    let idx = find_candidate(sym_map, sym)
+    if idx >= 0 {
+        let mut cs = cands
+        let mut c = cs.index_get(idx)
+        c.escaped = true
+        cs.index_set(idx, c)
+    }
+}
+
+fn bump_use(cands: DomainVec[Candidate], sym_map: DomainMap[i64, i64], sym: u32, weight: i64) {
+    let idx = find_candidate(sym_map, sym)
+    if idx >= 0 {
+        let mut cs = cands
+        let mut c = cs.index_get(idx)
+        c.use_count += weight
+        cs.index_set(idx, c)
+    }
+}
+
+fn resolve_val_to_inst(r2i: DomainVec[u32], val_or_inst: u32) -> u32 {
+    let vid = u32_to_i64(val_or_inst)
+    if vid >= 0 && vid < r2i.len() {
+        let m = r2i.index_get(vid)
+        if m != CBPIR_NONE { return m }
+    }
+    return val_or_inst
+}
+
+// Trace an instruction back through FIELD/DEREF chains to a VAR symbol if possible.
+// Returns `Some(sym)` when resolved to a local VAR, or `None` when opaque.
+fn trace_root_var_sym(cur: CbpirCursor, istart: i64, ilen: i64, r2i: DomainVec[u32],
+                      start_val: u32) -> Result[Option[u32], DirectError] {
+    let mut cur_val = start_val
+    for _ in 0..16 {
+        let il = resolve_val_to_inst(r2i, cur_val)
+        let idx = u32_to_i64(il)
+        if idx < 0 || idx >= ilen { return Ok(None) }
+        let ins = cur.inst_row(istart + idx)?
+        if ins.opcode == CBPIR_OP_VAR {
+            return Ok(Some(ins.op0))
+        }
+        if ins.opcode == CBPIR_OP_FIELD || ins.opcode == CBPIR_OP_DEREF {
+            cur_val = ins.op0
+            continue
+        }
+        return Ok(None)
+    }
+    return Ok(None)
+}
+
+fn register_candidate(cur: CbpirCursor, abi: DirectAbi, cands: DomainVec[Candidate],
+                      sym_map: DomainMap[i64, i64],
+                      name_sym: u32, tid: u32, is_param: bool, param_idx: i64,
+                      loop_bonus: i64, force_ineligible: bool) -> Result[void, DirectError] {
+    if name_sym == CBPIR_NONE { return Ok(void) }
+    let existing = find_candidate(sym_map, name_sym)
+    if existing >= 0 {
+        let mut cs = cands
+        let mut c = cs.index_get(existing)
+        c.decl_count += 1
+        cs.index_set(existing, c)
+        return Ok(void)
+    }
+    let (tok, sz, sgn) = if force_ineligible {
+        (false, 0, false)
+    } else {
+        is_promotable_scalar_type(cur, abi, tid)?
+    }
+    let mut cs = cands
+    let new_idx = cs.len()
+    cs.push(Candidate {
+        name_sym: name_sym,
+        type_id: tid,
+        size: sz,
+        is_signed: sgn,
+        is_param: is_param,
+        param_idx: param_idx,
+        decl_count: 1,
+        use_count: 0,
+        loop_bonus: loop_bonus,
+        addr_taken: false,
+        escaped: false,
+        type_ok: tok,
+        selected: false,
+    })
+    let mut sm = sym_map
+    let _ = sm.insert(u32_to_i64(name_sym), new_idx)
+    return Ok(void)
+}
+
+// Run bounded `O(N)` value analysis + top-K promotion selection for a single function pod.
+// Does NOT mutate `frame`; call `plan.apply_to_frame(frame)` to advance to Frame Plan stage.
+pub fn x64_analyze_and_select_promotions(
+    cur: CbpirCursor,
+    abi: DirectAbi,
+    fd: CbpirFuncDecl,
+    pod: CbpirPod,
+    cfg: X64PromoteConfig,
+) -> Result[X64PromotePlan, DirectError] {
+    if !cfg.enabled || cfg.max_gprs <= 0 {
+        return Ok(X64PromotePlan.empty())
+    }
+    let cap = if cfg.max_gprs > X64_PROMOTE_MAX_GPRS { X64_PROMOTE_MAX_GPRS } else { cfg.max_gprs }
+    let istart = u32_to_i64(pod.insts_start)
+    let ilen = u32_to_i64(pod.insts_len)
+
+    let mut r2i = DomainVec[u32].try_with_capacity(if ilen < 8 { 8 } else { ilen }) catch {
+        return Err(DirectError.Encode("oom x64 promote r2i"))
+    }
+    defer r2i.drop()
+    for _ in 0..ilen { r2i.push(CBPIR_NONE) }
+    for ii in 0..ilen {
+        let ins = cur.inst_row(istart + ii)?
+        if ins.result_id != CBPIR_NONE {
+            let rid = u32_to_i64(ins.result_id)
+            while r2i.len() <= rid { r2i.push(CBPIR_NONE) }
+            r2i.index_set(rid, builtin.truncate[u32](builtin.bitcast[u64](ii)))
+        }
+    }
+
+    let cands = DomainVec[Candidate].new()
+    defer cands.drop()
+    let sym_map = DomainMap[i64, i64].with_capacity(64)
+    defer sym_map.drop()
+
+    // Phase 1a: Collect function parameter declarations.
+    let pstart = u32_to_i64(fd.params_start)
+    let plen = u32_to_i64(fd.params_len)
+    for pi in 0..plen {
+        let pf = cur.field_row(pstart + pi)?
+        let is_byref = (pi == 0 && (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0) ||
+            (pf.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
+        register_candidate(cur, abi, cands, sym_map, pf.name_sym, pf.type_id, true, pi, 0, is_byref)?
+    }
+
+    // Phase 1b: Single O(N) pass collecting LET / FOR declarations.
+    let targs = DomainVec[TaggedArg].new()
+    defer targs.drop()
+    for ii in 0..ilen {
+        let ins = cur.inst_row(istart + ii)?
+        let op = ins.opcode
+        if op == CBPIR_OP_LET {
+            let tid = if ins.op2 != CBPIR_NONE {
+                ins.op2
+            } else {
+                let init_il = resolve_val_to_inst(r2i, ins.op1)
+                let idx = u32_to_i64(init_il)
+                if idx >= 0 && idx < ilen {
+                    let init_ins = cur.inst_row(istart + idx)?
+                    init_ins.type_id
+                } else {
+                    CBPIR_NONE
+                }
+            }
+            register_candidate(cur, abi, cands, sym_map, ins.op0, tid, false, -1, 0, false)?
+        } else if op == CBPIR_OP_FOR {
+            cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+            if targs.len() >= 5 && targs.index_get(3).tag == CBPIR_XTAG_BINDING &&
+               targs.index_get(4).tag == CBPIR_XTAG_BLOCK {
+                let ba = targs.index_get(3)
+                register_candidate(cur, abi, cands, sym_map, ba.payload, ba.extra, false, -1, 8, false)?
+            } else if targs.len() >= 3 && targs.index_get(0).tag == CBPIR_XTAG_BINDING {
+                let ba = targs.index_get(0)
+                register_candidate(cur, abi, cands, sym_map, ba.payload, ba.extra, false, -1, 8, false)?
+            }
+        }
+    }
+
+    if cands.len() == 0 {
+        return Ok(X64PromotePlan.empty())
+    }
+
+    // Phase 1c: Single O(N) pass scanning uses, address-taking, and closure captures.
+    let mut opaque_addr = false
+    for ii in 0..ilen {
+        let ins = cur.inst_row(istart + ii)?
+        let op = ins.opcode
+        if op == CBPIR_OP_VAR {
+            bump_use(cands, sym_map, ins.op0, 1)
+        } else if op == CBPIR_OP_PARAM {
+            let pidx = u32_to_i64(ins.op0)
+            if pidx >= 0 && pidx < plen {
+                let pf = cur.field_row(pstart + pidx)?
+                bump_use(cands, sym_map, pf.name_sym, 1)
+            }
+        } else if op == CBPIR_OP_SET || op == CBPIR_OP_UPDATE {
+            cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+            let t_idx: i64 = if op == CBPIR_OP_UPDATE && targs.len() >= 3 &&
+                targs.index_get(0).tag == CBPIR_XTAG_SYM { 1 } else { 0 }
+            if t_idx < targs.len() {
+                let tgt = targs.index_get(t_idx)
+                if tgt.tag == CBPIR_XTAG_SYM || tgt.tag == CBPIR_XTAG_BINDING {
+                    bump_use(cands, sym_map, tgt.payload, 2)
+                }
+            }
+        } else if op == CBPIR_OP_ADDR_LOCAL {
+            if ins.op1 == 0 {
+                mark_addr_taken(cands, sym_map, ins.op0)
+            } else {
+                match trace_root_var_sym(cur, istart, ilen, r2i, ins.op0)? {
+                    Some(sym) => { mark_addr_taken(cands, sym_map, sym) },
+                    None => { opaque_addr = true },
+                }
+            }
+        } else if op == CBPIR_OP_CLOSURE {
+            if ins.op1 != CBPIR_NONE {
+                if let Some(sym) = trace_root_var_sym(cur, istart, ilen, r2i, ins.op1)? {
+                    mark_escaped(cands, sym_map, sym)
+                }
+            }
+        } else if op == CBPIR_OP_CALL_RESOLVED {
+            let cf = cur.func_row(u32_to_i64(ins.op2))?
+            let borrowed = (cf.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
+            let fp_start = u32_to_i64(cf.params_start)
+            let fp_len = u32_to_i64(cf.params_len)
+            let argc = u32_to_i64(ins.op1)
+            let astart = u32_to_i64(ins.op0)
+            for ai in 0..argc {
+                let is_byref = (ai == 0 && borrowed) ||
+                    (ai < fp_len && ((cur.field_row(fp_start + ai)?).flags & CBPIR_FIELDF_SCOPED_MUT) != 0)
+                if is_byref {
+                    let aid = cur.extra_at(astart + ai)?
+                    if let Some(sym) = trace_root_var_sym(cur, istart, ilen, r2i, aid)? {
+                        mark_addr_taken(cands, sym_map, sym)
+                    }
+                }
+            }
+        }
+    }
+
+    let mut stats = x64_empty_promote_stats()
+    if opaque_addr {
+        stats.disabled_by_opaque_addr = true
+        return Ok(X64PromotePlan { bindings: DomainVec[X64PromotedBinding].new(), stats: stats })
+    }
+
+    // Phase 2: Count eligibility and select up to `cap` highest-scoring candidates.
+    for i in 0..cands.len() {
+        let c = cands.index_get(i)
+        if !c.type_ok {
+            stats.skipped_type += 1
+        } else if c.decl_count > 1 {
+            stats.skipped_shadowed += 1
+        } else if c.addr_taken {
+            stats.skipped_addr_taken += 1
+        } else if c.escaped {
+            stats.skipped_escaped += 1
+        } else {
+            stats.eligible_count += 1
+        }
+    }
+
+    let bindings = DomainVec[X64PromotedBinding].try_with_capacity(cap) catch {
+        return Err(DirectError.Encode("oom x64 promote bindings"))
+    }
+    let mut gpr_mask: u16 = 0
+    let mut slot: i64 = 0
+    while slot < cap {
+        let mut best_idx: i64 = -1
+        let mut best_score: i64 = -1
+        for i in 0..cands.len() {
+            let c = cands.index_get(i)
+            if c.selected || !c.type_ok || c.decl_count > 1 || c.addr_taken || c.escaped {
+                continue
+            }
+            let score = c.use_count + c.loop_bonus
+            if score <= 0 && !c.is_param { continue }
+            if best_idx < 0 || score > best_score {
+                best_idx = i
+                best_score = score
+            }
+        }
+        if best_idx < 0 { break }
+        let mut cs = cands
+        let mut chosen = cs.index_get(best_idx)
+        chosen.selected = true
+        cs.index_set(best_idx, chosen)
+        let Some(reg) = x64_promote_gpr_at(slot) else { break }
+        let one: u64 = 1
+        gpr_mask = gpr_mask | builtin.truncate[u16](one << builtin.to[u64](reg.code()))
+        bindings.push(X64PromotedBinding {
+            name_sym: chosen.name_sym,
+            reg: reg,
+            dwarf_reg: x64_dwarf_reg_for_gpr(reg),
+            type_id: chosen.type_id,
+            size: chosen.size,
+            is_signed: chosen.is_signed,
+            is_param: chosen.is_param,
+            param_idx: chosen.param_idx,
+            score: best_score,
+        })
+        slot += 1
+    }
+
+    stats.promoted_count = bindings.len()
+    stats.saved_gpr_mask = gpr_mask
+    return Ok(X64PromotePlan { bindings: bindings, stats: stats })
+}

@@ -223,16 +223,24 @@ fn cancel_uring(loop_addr: usize, address: usize) -> bool {
 }
 
 fn drain_uring(loop_addr: usize, backend: usize) -> bool {
-    let mut local = Cqe { id: 0, request: 0, transferred: 0, error: 0 }
+    let mut local = Cqe { id: 0, request: 0, transferred: 0, error: 0, retry_cancel: false }
     let cqe = unsafe { builtin.stack_addr(local) }
     unsafe {
         while kova_pal_uring_pop(backend, cqe) {
-            if (*cqe).id == 0 {
+            if (*cqe).id == 0 || (*cqe).retry_cancel {
                 // ASYNC_CANCEL acknowledgments have no DMA ownership.
                 // Reclamation requires WAIT_IO_QUIESCED for the original id.
                 let pending = at[usize](loop_addr + LOOP_PENDING_CANCELS)
                 if *pending == 0 { keel_rt_fatal_trap("unmatched file I/O cancel acknowledgment") }
                 *pending = *pending - 1
+                if (*cqe).retry_cancel {
+                    // Retry only after draining originals, which may retire this orphan.
+                    let target = (*cqe).id
+                    let orphan = *orphan_entry(loop_addr, slot(target))
+                    if orphan != 0 && (*at[Inflight](orphan)).id == target {
+                        put[bool](orphan + IO_CANCEL_SENT, false)
+                    }
+                }
             } else {
                 deliver(loop_addr, *cqe)
             }
@@ -286,7 +294,7 @@ fn linear_driver(loop_addr: usize) {
         let backend = (*loop_ref).backend
         let kind = (*loop_ref).kind
         let gate = (*loop_ref).gate
-        let blank = Cqe { id: 0, request: 0, transferred: 0, error: 0 }
+        let blank = Cqe { id: 0, request: 0, transferred: 0, error: 0, retry_cancel: false }
         let mut batch: [16]Cqe = [blank; 16]
         let cqes = builtin.addr(builtin.stack_addr(batch))
         keel_os_mutex_lock(gate)

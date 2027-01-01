@@ -4,6 +4,7 @@
 package kova_stage1
 
 import runtime_abi
+import std.text.{contains}
 import kinds
 import kova_syntax_arena
 import kova_hir_pool
@@ -38,14 +39,359 @@ pub struct HirConstInt {
     pub neg: bool,
 }
 
+// The scanner emits only dotted identifiers here. Bindings belong to the
+// importing file, never to the exported declaration.
+pub fn hir_bound_import(bindings: String, path: String) -> String {
+    let n = str_len(bindings)
+    let mut start: i64 = 0
+    while start < n {
+        let mut end = start
+        while end < n && str_at(bindings, end) != 10 { end += 1 }
+        let eq = start + str_len(path)
+        if eq < end && str_at(bindings, eq) == 61 && str_slice(bindings, start, eq) == path {
+            return str_slice(bindings, eq + 1, end)
+        }
+        start = end + 1
+    }
+    return path
+}
+
+pub fn hir_internal_module(imp: String) -> bool {
+    if str_eq(imp, "std.internal") || str_starts_with(imp, "std.internal.") { return true }
+    if str_eq(imp, "std.sys") || str_starts_with(imp, "std.sys.") { return true }
+    if str_eq(imp, "std.recipes") || str_starts_with(imp, "std.recipes.") { return true }
+    if str_eq(imp, "core") || str_starts_with(imp, "core.") { return true }
+    if str_starts_with(imp, "std.contracts.") {
+        // RFC-0023 Phase 1 (`@ghost` 16-axiom formal verification kernel):
+        // `std.contracts.axioms` is purely erased ghost specifications used by `kova verify`;
+        // all other `std.contracts.*` submodules remain strictly internal.
+        return !str_eq(imp, "std.contracts.axioms") && !str_starts_with(imp, "std.contracts.axioms.")
+    }
+    return false
+}
+
+fn hir_split_qualified(q: String) -> (String, String) {
+    let n = str_len(q)
+    let mut i = n - 1
+    while i >= 0 {
+        if str_at(q, i) == 46 {
+            return (str_slice(q, 0, i), str_slice(q, i + 1, n))
+        }
+        i -= 1
+    }
+    return ("", q)
+}
+
+fn hir_register_reexport_attr(hir: TypedHir, entry: String) -> void {
+    let n = str_len(entry)
+    let mut eq: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(entry, i) == 61 {
+            eq = i
+            break
+        }
+        i += 1
+    }
+    if eq <= 0 { return }
+    let key = str_slice(entry, 0, eq)
+    let val = str_slice(entry, eq + 1, n)
+    if str_starts_with(key, "#reexport_ns.") {
+        let rest = str_slice(key, 13, str_len(key))
+        let mut colon: i64 = -1
+        let mut ci: i64 = 0
+        while ci < str_len(rest) {
+            if str_at(rest, ci) == 58 { colon = ci; break }
+            ci += 1
+        }
+        if colon > 0 && str_slice(rest, colon + 1, str_len(rest)) == "*" {
+            let rpkg = str_slice(rest, 0, colon)
+            let list_key = "#reexport_ns_all." + rpkg
+            let existing = hir.attributes.get(list_key) ?? ""
+            if existing == "" {
+                let _ = hir.attributes.insert(list_key, val)
+            } else {
+                let items = DomainVec[String].with_capacity(4)
+                hir_parse_csv_names(existing, items)
+                let mut found = false
+                for item in items {
+                    if item == val { found = true; break }
+                }
+                if !found {
+                    let _ = hir.attributes.insert(list_key, existing + "," + val)
+                }
+            }
+            return
+        }
+    }
+    if let Some(prev) = hir.attributes.get(key) {
+        if prev != val && prev != "$ambiguous$" {
+            let _ = hir.attributes.insert(key, "$ambiguous$")
+        }
+    } else {
+        let _ = hir.attributes.insert(key, val)
+    }
+}
+
+// Follows explicit `#reexport.<pkg>:<sym>` chains with cycle & ambiguity detection.
+// Status: 0 = not a re-export, 1 = resolved, 2 = cycle, 3 = ambiguous.
+pub fn hir_reexport_lookup_chain(hir: TypedHir, start_pkg: String, start_sym: String) -> (String, String, i64) {
+    let mut cur_pkg = start_pkg
+    let mut cur_sym = start_sym
+    let mut saw_any = false
+    let visited = DomainMap[String, bool].with_capacity(8)
+    let mut depth: i64 = 0
+    while depth < 32 {
+        let vkey = cur_pkg + ":" + cur_sym
+        if visited.contains(vkey) { return ("", "", 2) }
+        let _ = visited.insert(vkey, true)
+        let rkey = "#reexport." + cur_pkg + ":" + cur_sym
+        let opt = hir.attributes.get(rkey)
+        if let Some(val) = opt {
+            if val == "$ambiguous$" { return ("", "", 3) }
+            saw_any = true
+            let (next_pkg, next_sym) = hir_split_qualified(val)
+            if next_pkg == "" || next_sym == "" { return ("", "", 0) }
+            let nkey = next_pkg + ":" + next_sym
+            if visited.contains(nkey) { return ("", "", 2) }
+            cur_pkg = next_pkg
+            cur_sym = next_sym
+            depth += 1
+        } else {
+            break
+        }
+    }
+    if depth >= 32 { return ("", "", 2) }
+    if !saw_any { return ("", "", 0) }
+    return (cur_pkg, cur_sym, 1)
+}
+
+// Status: 0 = not found, 1 = exists but private, 2 = exists and public.
+pub fn hir_reexport_symbol_status(hir: TypedHir, ctx: HirResolveContext, pkg: String, sym: String) -> i64 {
+    let q = if pkg != "" { pkg + "." + sym } else { sym }
+    if let Some(def_id) = ctx.type_by_name.get(q) {
+        let td = hir.types.index_get(hir_i64(def_id))
+        if td.is_imported && !td.is_pub { return 1 }
+        return 2
+    }
+    if ctx.alias_by_name.contains(q) {
+        if let Some(origin) = ctx.alias_origins.get(q) {
+            return if origin.is_pub { 2 } else { 1 }
+        }
+        return 2
+    }
+    if ctx.func_by_name.contains(q) || ctx.trait_by_name.contains(q) ||
+       ctx.global_by_name.contains(q) || ctx.const_ints.contains(q) {
+        return 2
+    }
+    return 0
+}
+
+fn hir_canonical_symbol_provider(hir: TypedHir, ctx: HirResolveContext, pkg: String, sym: String) -> String {
+    let q = if pkg != "" { pkg + "." + sym } else { sym }
+    if let Some(def_id) = ctx.type_by_name.get(q) {
+        let p = hir.pool.sym_text(hir.types.index_get(hir_i64(def_id)).pkg_sym)
+        if p != "" { return p }
+    }
+    if ctx.alias_by_name.contains(q) {
+        if let Some(origin) = ctx.alias_origins.get(q) {
+            if origin.pkg != "" { return origin.pkg }
+        }
+    }
+    if let Some(fid) = ctx.func_by_name.get(q) {
+        if let Some(p) = hir.generic_providers.get(hir_i64(fid)) {
+            if p != "" { return p }
+        }
+    }
+    if let Some(trid) = ctx.trait_by_name.get(q) {
+        if let Some(p) = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(trid)) {
+            if p != "" { return p }
+        }
+    }
+    if let Some(gid) = ctx.global_by_name.get(q) {
+        if let Some(p) = hir.attributes.get("$global_pkg$" + hir_fmt_u32(gid)) {
+            if p != "" { return p }
+        }
+    }
+    return pkg
+}
+
+fn hir_reexport_allows_depth(hir: TypedHir, imp_pkg: String, member: String, provider: String, depth: i64) -> bool {
+    if depth > 16 { return false }
+    if hir.attributes.contains("#reexport_ambig." + imp_pkg + "." + member) { return false }
+    let (rpkg, _rsym, status) = hir_reexport_lookup_chain(hir, imp_pkg, member)
+    if status == 3 || status == 2 { return false }
+    if status == 1 { return rpkg == provider }
+    let mut dot: i64 = -1
+    let mlen = str_len(member)
+    let mut mi: i64 = 0
+    while mi < mlen {
+        if str_at(member, mi) == 46 { dot = mi; break }
+        mi += 1
+    }
+    if dot > 0 {
+        let ns = str_slice(member, 0, dot)
+        let rest = str_slice(member, dot + 1, mlen)
+        if let Some(ns_pkg) = hir.attributes.get("#reexport_ns." + imp_pkg + ":" + ns) {
+            if ns_pkg == "$ambiguous$" { return false }
+            if ns_pkg == provider { return true }
+            return hir_reexport_allows_depth(hir, ns_pkg, rest, provider, depth + 1)
+        }
+        return false
+    }
+    let list = hir.attributes.get("#reexport_ns_all." + imp_pkg) ?? ""
+    if list == "" { return false }
+    let pkgs = DomainVec[String].with_capacity(4)
+    hir_parse_csv_names(list, pkgs)
+    for tpkg in pkgs {
+        if tpkg == provider { return true }
+        if hir_reexport_allows_depth(hir, tpkg, member, provider, depth + 1) { return true }
+    }
+    return false
+}
+
+fn hir_reexport_allows(hir: TypedHir, imp_pkg: String, member: String, provider: String) -> bool {
+    return hir_reexport_allows_depth(hir, imp_pkg, member, provider, 0)
+}
+
+pub fn hir_resolve_reexport_target(hir: TypedHir, ctx: HirResolveContext, pkg: String, sym: String,
+                                   span: AstSpan) -> (String, String, bool) {
+    if hir.attributes.contains("#reexport_ambig." + pkg + "." + sym) {
+        hir.diags.error("E0201", span, "ambiguous public re-export `" + pkg + "." + sym + "`")
+        return (pkg, sym, false)
+    }
+    let (rpkg, rsym, status) = hir_reexport_lookup_chain(hir, pkg, sym)
+    if status == 2 {
+        hir.diags.error("E0201", span, "cyclic `pub import` re-export for `" + pkg + "." + sym + "`")
+        return (pkg, sym, false)
+    }
+    if status == 3 {
+        hir.diags.error("E0201", span, "ambiguous public re-export `" + pkg + "." + sym + "`")
+        return (pkg, sym, false)
+    }
+    if status == 1 {
+        let canon = hir_canonical_symbol_provider(hir, ctx, rpkg, rsym)
+        return (canon, rsym, true)
+    }
+    if hir_reexport_symbol_status(hir, ctx, pkg, sym) != 0 {
+        let canon = hir_canonical_symbol_provider(hir, ctx, pkg, sym)
+        if canon != "" && canon != pkg {
+            return (canon, sym, true)
+        }
+        return (pkg, sym, false)
+    }
+    let ns_csv = hir.attributes.get("#reexport_ns_all." + pkg) ?? ""
+    if ns_csv == "" { return (pkg, sym, false) }
+    let pkgs = DomainVec[String].with_capacity(4)
+    hir_parse_csv_names(ns_csv, pkgs)
+    let mut found_pkg = ""
+    let mut found_sym = ""
+    let mut match_count: i64 = 0
+    for tpkg in pkgs {
+        let mut cand_pkg = tpkg
+        let mut cand_sym = sym
+        let (cp, cs, cst) = hir_reexport_lookup_chain(hir, tpkg, sym)
+        if cst == 2 {
+            hir.diags.error("E0201", span, "cyclic `pub import` re-export for `" + tpkg + "." + sym + "`")
+            return (pkg, sym, false)
+        }
+        if cst == 3 {
+            hir.diags.error("E0201", span, "ambiguous public re-export `" + tpkg + "." + sym + "`")
+            return (pkg, sym, false)
+        }
+        if cst == 1 {
+            cand_pkg = hir_canonical_symbol_provider(hir, ctx, cp, cs)
+            cand_sym = cs
+        } else {
+            cand_pkg = hir_canonical_symbol_provider(hir, ctx, tpkg, sym)
+        }
+        if hir_reexport_symbol_status(hir, ctx, cand_pkg, cand_sym) == 2 {
+            if match_count == 0 || cand_pkg != found_pkg || cand_sym != found_sym {
+                found_pkg = cand_pkg
+                found_sym = cand_sym
+                match_count += 1
+            }
+        }
+    }
+    if match_count > 1 {
+        hir.diags.error("E0201", span, "ambiguous public re-export `" + pkg + "." + sym + "`")
+        return (pkg, sym, false)
+    }
+    if match_count == 1 { return (found_pkg, found_sym, true) }
+    return (pkg, sym, false)
+}
+
+pub fn hir_check_symbol_access(arena: AstArena, hir: TypedHir, pkg: String, name: String, span: AstSpan) -> void {
+    if pkg == "" || pkg == hir.module.pkg_name { return }
+    let source = hir_bound_import(arena.resolved_imports, "#source")
+    if source == "verified" || source == "file" { return }
+    let symbol = pkg + "." + name
+    // A public facade can return a capability defined in a contracts module.
+    // Direct imports are rejected by graph discovery. Keep explicit @internal
+    // restrictions even when dispatching through a publicly exposed receiver.
+    let exposed_method = str_starts_with(pkg, "std.contracts.") && hir_last_dot_segment(name) != name
+    if (hir_internal_module(pkg) && !exposed_method) || hir.attributes.contains("#internal." + symbol) {
+        hir.diags.error("E0925", span, "cannot access internal symbol `" + symbol + "`")
+    }
+}
+
+pub fn hir_require_opt_in(arena: AstArena, hir: TypedHir, provider: String, span: AstSpan) -> void {
+    if provider == "" || arena.resolved_imports == "" { return }
+    let key = "!" + provider
+    let name = hir_bound_import(arena.resolved_imports, key)
+    if name != key {
+        hir.diags.error("E0987", span, "use of experimental package `" + name +
+            "` requires exact allow_experimental selection in the consuming mod.kova")
+    }
+}
+
+pub fn hir_check_function_access(arena: AstArena, hir: TypedHir, fid: DefId, span: AstSpan) -> void {
+    let f = hir.funcs.index_get(hir_i64(fid))
+    if f.is_imported {
+        let provider = hir.generic_providers.get(hir_i64(fid)) ?? ""
+        hir_check_symbol_access(arena, hir, provider, hir.pool.sym_text(f.name_sym), span)
+        hir_require_opt_in(arena, hir, provider, span)
+    }
+}
+
+pub fn hir_check_type_origin(arena: AstArena, hir: TypedHir, tid: TypeId, span: AstSpan) -> void {
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM || row.kind == HIR_TY_TRAIT {
+        hir_require_opt_in(arena, hir, hir.pool.sym_text(row.pkg_sym), span)
+        hir_check_symbol_access(arena, hir, hir.pool.sym_text(row.pkg_sym), hir.pool.sym_text(row.name_sym), span)
+    }
+}
+
+pub struct HirAliasOrigin {
+    pub pkg: String,
+    pub is_pub: bool,
+}
+
+fn hir_check_alias_origin(arena: AstArena, hir: TypedHir, ctx: HirResolveContext,
+                          key: String, span: AstSpan) -> bool {
+    if let Some(origin) = ctx.alias_origins.get(key) {
+        if !origin.is_pub {
+            hir.diags.error("E0986", span, "cannot name private alias `" + key + "`")
+            return false
+        }
+        hir_check_symbol_access(arena, hir, origin.pkg, hir_last_dot_segment(key), span)
+        hir_require_opt_in(arena, hir, origin.pkg, span)
+    }
+    return true
+}
+
 pub struct HirResolveContext {
+    pub alias_origins: DomainMap[String, HirAliasOrigin],
     pub type_by_name: DomainMap[String, u32],
     pub alias_by_name: DomainMap[String, u32],
     pub func_by_name: DomainMap[String, u32],
+    pub exact_export_by_name: DomainMap[String, u32],
     pub local_fn_names: DomainMap[String, u32],
     pub global_by_name: DomainMap[String, u32],
     pub trait_by_name: DomainMap[String, u32],
     pub import_aliases: DomainMap[String, String],
+    // Borrowed from the importing package for the duration of lowering.
+    pub dependency_imports: Option[DomainVec[HirDependencyImport]],
     pub const_ints: DomainMap[String, HirConstInt],
     pub const_bools: DomainMap[String, bool],
     pub const_chars: DomainMap[String, String],
@@ -73,12 +419,10 @@ fn hir_impl_supplies_assoc(hir: TypedHir, impl_id: u32, assoc: String) -> bool {
         let mut i: i64 = 0
         while i < found.len() {
             if str_eq(found.index_get(i), assoc) {
-                found.destroy()
                 return true
             }
             i += 1
         }
-        found.destroy()
     }
     return false
 }
@@ -114,17 +458,14 @@ fn hir_normalize_trait_assoc_projection(hir: TypedHir, base_tid: TypeId, assoc: 
                     } else {
                         binding
                     }
-                    params.destroy()
                     if found == HIR_NONE {
                         found = normalized
                     } else if !str_eq(hir.pool.canonical_type_key(found), hir.pool.canonical_type_key(normalized)) {
-                        bindings.destroy()
                         return HIR_NONE
                     }
                     found_count += 1
                 }
             }
-            bindings.destroy()
         }
         i += 1
     }
@@ -194,7 +535,6 @@ fn hir_assoc_projection_candidates(hir: TypedHir, base_tid: TypeId, assoc: Strin
                     if !out.contains(key) { let _ = out.insert(key, binding) }
                 }
             }
-            bindings.destroy()
         }
         i += 1
     }
@@ -202,7 +542,6 @@ fn hir_assoc_projection_candidates(hir: TypedHir, base_tid: TypeId, assoc: Strin
 
 fn hir_unique_trait_assoc_projection(hir: TypedHir, base_tid: TypeId, assoc: String) -> TypeId {
     let candidates = DomainMap[i64, TypeId].with_capacity(4)
-    defer candidates.destroy()
     hir_assoc_projection_candidates(hir, base_tid, assoc, candidates)
     if candidates.len() != 1 { return HIR_NONE }
     let keys = candidates.keys()
@@ -214,12 +553,15 @@ impl HirResolveContext {
     pub fn new(target: HirTargetLayout) -> HirResolveContext {
         return HirResolveContext {
             type_by_name: DomainMap[String, u32].with_capacity(32),
+            alias_origins: DomainMap[String, HirAliasOrigin].with_capacity(16),
             alias_by_name: DomainMap[String, u32].with_capacity(16),
             func_by_name: DomainMap[String, u32].with_capacity(64),
+            exact_export_by_name: DomainMap[String, u32].with_capacity(64),
             local_fn_names: DomainMap[String, u32].with_capacity(64),
             global_by_name: DomainMap[String, u32].with_capacity(16),
             trait_by_name: DomainMap[String, u32].with_capacity(16),
             import_aliases: DomainMap[String, String].with_capacity(16),
+            dependency_imports: None,
             const_ints: DomainMap[String, HirConstInt].with_capacity(16),
             const_bools: DomainMap[String, bool].with_capacity(8),
             const_chars: DomainMap[String, String].with_capacity(8),
@@ -236,33 +578,32 @@ impl HirResolveContext {
             impls_by_trait_tail: DomainMap[i64, i64].with_capacity(16),
             impls_by_trait_next: DomainVec[i64].with_capacity(16),
             current_owner_fn: HIR_NONE,
-            target: target,
+            target: target
         }
     }
 
     pub fn destroy(self) -> void {
-        self.type_by_name.destroy()
-        self.alias_by_name.destroy()
-        self.func_by_name.destroy()
-        self.local_fn_names.destroy()
-        self.global_by_name.destroy()
-        self.trait_by_name.destroy()
-        self.import_aliases.destroy()
-        self.const_ints.destroy()
-        self.const_bools.destroy()
-        self.const_chars.destroy()
-        self.invalid_consts.destroy()
-        self.decl_metas.destroy()
-        self.pending_bodies.destroy()
-        self.bounds_by_fn_head.destroy()
-        self.bounds_by_fn_tail.destroy()
-        self.bounds_by_fn_next.destroy()
-        self.impl_bounds_by_impl_head.destroy()
-        self.impl_bounds_by_impl_tail.destroy()
-        self.impl_bounds_by_impl_next.destroy()
-        self.impls_by_trait_head.destroy()
-        self.impls_by_trait_tail.destroy()
-        self.impls_by_trait_next.destroy()
+    }
+
+    pub fn import_display_name(self, file_id: u16, name: String) -> String {
+        if let Some(imports) = self.dependency_imports {
+            let member = hir_last_dot_segment(name)
+            for imp in imports {
+                if imp.file_id == file_id && name == imp.package + "." + member {
+                    return hir_last_dot_segment(imp.package) + "." + member
+                }
+            }
+        }
+        return name
+    }
+
+    pub fn dependency_package(self, file_id: u16, path: String) -> Option[String] {
+        if let Some(imports) = self.dependency_imports {
+            for imp in imports {
+                if imp.file_id == file_id && imp.path == path { return Some(imp.package) }
+            }
+        }
+        return None
     }
 
     pub fn insert_import_alias(self, file_id: u16, local_name: String, target: String) -> void {
@@ -273,6 +614,28 @@ impl HirResolveContext {
     pub fn lookup_import_alias(self, file_id: u16, local_name: String) -> Option[String] {
         let key = hir_fmt_i64(builtin.to[i64](file_id)) + ":" + local_name
         return self.import_aliases.get(key)
+    }
+
+    // A manifest binding is authoritative even when its export is missing.
+    // Only the general lookup accepts shortened package names.
+    pub fn lookup_call(self, hir: TypedHir, file_id: u16, name: String) -> (Option[u32], bool) {
+        if let Some(imports) = self.dependency_imports {
+            for imp in imports {
+                if imp.file_id != file_id { continue }
+                let pfx = imp.package + "."
+                if !str_starts_with(name, pfx) { continue }
+                let rel_member = str_slice(name, str_len(pfx), str_len(name))
+                if rel_member == "" { continue }
+                if let Some(fid) = self.exact_export_by_name.get(name) {
+                    let provider = hir.generic_providers.get(hir_i64(fid)) ?? ""
+                    if provider == imp.package || hir_reexport_allows(hir, imp.package, rel_member, provider) {
+                        return (Some(fid), true)
+                    }
+                }
+                return (None, true)
+            }
+        }
+        return (self.func_by_name.get(name), false)
     }
 
     pub fn has_func_named(self, file_id: u16, raw_name: String) -> bool {
@@ -340,7 +703,7 @@ impl HirResolveContext {
             allow_arena_growth: false,
             allow_unbounded_arena: false,
             is_callback_send: false,
-            is_callback_sync: false,
+            is_callback_sync: false
         }
     }
 }
@@ -448,7 +811,7 @@ pub fn hir_unescape_str(raw: String) -> String {
         scan += 1
     }
     if !has_bs { return raw }
-    let out = DomainBytes.try_with_capacity(n) catch { return raw }
+    let out = DomainBytes.owned_with_capacity(n) catch { return raw }
     defer out.drop()
     let mut i: i64 = 0
     while i < n {
@@ -503,6 +866,7 @@ pub fn hir_last_dot_segment(path: String) -> String {
 // ── Annotation Validation, Consumption & Stripping ────────────────────────────
 
 pub struct ParsedAnnInfo {
+    pub is_internal: bool = false,
     pub cbpir_ty_flags: u8,
     pub cbpir_fn_flags: u32,
     pub align: u32,
@@ -532,7 +896,7 @@ pub struct ParsedAnnInfo {
     pub is_ghost: bool,
 }
 
-fn hir_checked_alignment(mut hir: TypedHir, span: AstSpan, value: i64) -> u32 {
+fn hir_checked_alignment(hir: TypedHir, span: AstSpan, value: i64) -> u32 {
     if value < 1 || value > 4096 || (value & (value - 1)) != 0 {
         hir.diags.error("E0816", span, "alignment must be a power of two between 1 and 4096")
         return 0
@@ -543,6 +907,7 @@ fn hir_checked_alignment(mut hir: TypedHir, span: AstSpan, value: i64) -> u32 {
 impl ParsedAnnInfo {
     pub fn new() -> ParsedAnnInfo {
         return ParsedAnnInfo {
+            is_internal: false,
             cbpir_ty_flags: 0,
             cbpir_fn_flags: 0,
             align: 0,
@@ -569,16 +934,11 @@ impl ParsedAnnInfo {
             stripped_count: 0,
             abi_count: 0,
             cfg_disabled: false,
-            is_ghost: false,
+            is_ghost: false
         }
     }
 
     pub fn destroy(self) -> void {
-        self.callback_send_names.destroy()
-        self.callback_sync_names.destroy()
-        self.scoped_names.destroy()
-        self.effects_of_names.destroy()
-        self.derived_traits.destroy()
     }
 }
 
@@ -735,7 +1095,7 @@ fn hir_find_annotation_type(hir: TypedHir, name: String) -> Option[HirTypeDef] {
 }
 
 fn hir_builtin_annotation_targets(name: String) -> u32 {
-    if str_eq(name, "unique") || str_eq(name, "thread_bound") ||
+    if name == "open" || name == "closed" || str_eq(name, "unique") || str_eq(name, "thread_bound") ||
        str_eq(name, "sync_lock_guard") || str_eq(name, "derive") {
         return HIR_ANN_TGT_STRUCT | HIR_ANN_TGT_ENUM
     }
@@ -749,7 +1109,7 @@ fn hir_builtin_annotation_targets(name: String) -> u32 {
        str_eq(name, "effects_of") || str_eq(name, "callback_send") ||
        str_eq(name, "callback_sync") || str_eq(name, "scoped") ||
        str_eq(name, "requires") || str_eq(name, "ensures") ||
-       str_eq(name, "trusted_premise") ||
+       str_eq(name, "trusted_premise") || str_eq(name, "should_panic") ||
        str_eq(name, "comptime_check") {
         return HIR_ANN_TGT_FN
     }
@@ -785,11 +1145,16 @@ pub fn hir_validate_decl_annotations(arena: AstArena, ctx: HirResolveContext, an
             i += 1
             continue
         }
-        if name == "aspect" {
+        let short = hir_last_dot_segment(name)
+        if short != name && (short == "open" || short == "closed") {
+            hir.diags.error("E0801", ann.span, "openness annotations are unqualified compiler built-ins")
+        } else if name == "aspect" {
             if target_kind != HIR_ANN_TGT_FN {
                 hir.diags.error("E0812", ann.span, "behavioral @aspect requires a function body; manual migration required")
             }
-        } else if hir_is_frontend_only_annotation(name) || hir_is_abi_annotation(name) {
+        } else if name == "default" && target_kind != HIR_ANN_TGT_VARIANT {
+            hir.diags.error("E0827", ann.span, "`@default` requires a unit enum variant")
+        } else if name == "default" || hir_is_frontend_only_annotation(name) || hir_is_abi_annotation(name) {
             let allowed = hir_builtin_annotation_targets(name)
             if allowed != 0 && (allowed & target_kind) == 0 {
                 hir.diags.error("E0801", ann.span, "annotation `@" + name + "` is not allowed on this target")
@@ -859,7 +1224,6 @@ fn hir_mv_level(x86: bool, level: String) -> u32 {
 // The syntax parser separates tokens with spaces and re-quotes string literals.
 fn hir_mv_targets(raw: String) -> u32 {
     let tokens = DomainVec[String].with_capacity(16)
-    defer tokens.destroy()
     let mut pos: i64 = 0
     while pos < str_len(raw) {
         let start = pos
@@ -940,6 +1304,15 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
         if hir_is_frontend_only_annotation(name) {
             // Consumed & STRIPPED from TypedHir!
             info.stripped_count += 1
+            if name == "open" || name == "closed" {
+                if has_args { hir.diags.error("E0801", ann.span, "@" + name + " takes no arguments") }
+                let mode = if name == "open" { HIR_TSEMA_OPEN } else { HIR_TSEMA_CLOSED }
+                let prev = info.sema_flags & HIR_TSEMA_EVOLUTION_MASK
+                if prev != 0 {
+                    hir.diags.error("E0801", ann.span, if prev == mode { "duplicate @" + name } else { "conflicting @open and @closed" })
+                } else { info.sema_flags = info.sema_flags | mode }
+            }
+            if name == "internal" { info.is_internal = true }
             if str_eq(name, "deprecated") {
                 info.is_deprecated = true
                 if has_args {
@@ -975,6 +1348,9 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                             if str_eq(t, "W0961") || str_eq(t, "hot_loop_alloc") {
                                 let _ = hir.attributes.insert(hir_perf_allow_key(list_node.span, "W0961"), "true")
                             }
+                            if str_eq(t, "W1207") || str_eq(t, "large_value_copy") {
+                                let _ = hir.attributes.insert(hir_perf_allow_key(list_node.span, "W1207"), "true")
+                            }
                             if str_eq(t, "W0952") || str_eq(t, "arena_loop_growth") || str_eq(t, "arena_growth") {
                                 info.allow_arena_growth = true
                                 let _ = hir.attributes.insert(hir_perf_allow_key(list_node.span, "W0952"), "true")
@@ -989,6 +1365,9 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                         }
                         if hir_raw_has_word(raw, "W0961") || hir_raw_has_word(raw, "hot_loop_alloc") {
                             let _ = hir.attributes.insert(hir_perf_allow_key(list_node.span, "W0961"), "true")
+                        }
+                        if hir_raw_has_word(raw, "W1207") || hir_raw_has_word(raw, "large_value_copy") {
+                            let _ = hir.attributes.insert(hir_perf_allow_key(list_node.span, "W1207"), "true")
                         }
                         if hir_raw_has_word(raw, "W0952") || hir_raw_has_word(raw, "arena_loop_growth") || hir_raw_has_word(raw, "arena_growth") {
                             info.allow_arena_growth = true
@@ -1057,7 +1436,7 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                                 }
                                 if aidx < arg_end && aidx < st.len() {
                                     if let Some(v) = hir_parse_int_literal(st.texts.index_get(aidx)) {
-                                        info.align = hir_checked_alignment(mut hir, ann.span, v)
+                                        info.align = hir_checked_alignment(hir, ann.span, v)
                                     }
                                     k = aidx
                                 }
@@ -1088,7 +1467,7 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                                     while rpos < rlen && str_at(raw, rpos) >= 48 && str_at(raw, rpos) <= 57 { rpos += 1 }
                                     if rpos > astart {
                                         if let Some(v) = hir_parse_int_literal(str_slice(raw, astart, rpos)) {
-                                            info.align = hir_checked_alignment(mut hir, ann.span, v)
+                                            info.align = hir_checked_alignment(hir, ann.span, v)
                                         }
                                     }
                                 }
@@ -1106,7 +1485,7 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                         while k < arg_end && k < st.len() {
                             if st.kinds.index_get(k) == TOK_INT {
                                 if let Some(v) = hir_parse_int_literal(st.texts.index_get(k)) {
-                                    info.align = hir_checked_alignment(mut hir, ann.span, v)
+                                    info.align = hir_checked_alignment(hir, ann.span, v)
                                 }
                                 break
                             }
@@ -1114,7 +1493,7 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                         }
                     } else if ann.data3 != AST_NONE {
                         if let Some(v) = hir_parse_int_literal(arena.str_at(ann.data3)) {
-                            info.align = hir_checked_alignment(mut hir, ann.span, v)
+                            info.align = hir_checked_alignment(hir, ann.span, v)
                         }
                     } else {
                         info.align = 16
@@ -1344,7 +1723,7 @@ fn hir_const_eval_ok(val: HirConstInt) -> HirConstEvalResult {
         value: bits,
         is_unsigned_hi: !val.neg && bits < 0,
         span: hir_const_eval_zero_span(),
-        message: "",
+        message: ""
     }
 }
 
@@ -1355,7 +1734,7 @@ fn hir_const_eval_unfoldable() -> HirConstEvalResult {
         value: 0,
         is_unsigned_hi: false,
         span: hir_const_eval_zero_span(),
-        message: "",
+        message: ""
     }
 }
 
@@ -1366,7 +1745,7 @@ fn hir_const_eval_invalid(span: AstSpan, message: String) -> HirConstEvalResult 
         value: 0,
         is_unsigned_hi: false,
         span: span,
-        message: message,
+        message: message
     }
 }
 
@@ -1563,7 +1942,6 @@ fn hir_const_bool(value: bool) -> HirConstInt {
 fn hir_const_operand_hint(arena: AstArena, ctx: HirResolveContext, root: u32, fallback: TypeId) -> TypeId {
     if root == AST_NONE || arena.node(root).kind != AST_EXPR_BINARY { return fallback }
     let pending = DomainVec[u32].with_capacity(8)
-    defer pending.destroy()
     pending.push(root)
     let mut steps: i64 = 0
     while steps < HIR_CONST_EVAL_MAX_STEPS {
@@ -1593,15 +1971,13 @@ fn hir_const_operand_hint(arena: AstArena, ctx: HirResolveContext, root: u32, fa
 pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node_id: u32, expected: TypeId) -> HirConstEvalResult {
     if node_id == AST_NONE { return hir_const_eval_unfoldable() }
     let frames = DomainVec[HirConstEvalFrame].with_capacity(16)
-    defer frames.destroy()
     let values = DomainVec[HirConstInt].with_capacity(16)
-    defer values.destroy()
     frames.push(HirConstEvalFrame {
         kind: HIR_CONST_FRAME_OPERANDS,
         node_id: node_id,
         op: 0,
         depth: 0,
-        expected: expected,
+        expected: expected
     })
     let mut steps: i64 = 0
     while !frames.is_empty() {
@@ -1659,7 +2035,7 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
                     node_id: node.data0,
                     op: 0,
                     expected: hint,
-                    depth: frame.depth + 1,
+                    depth: frame.depth + 1
                 })
                 continue
             }
@@ -1674,14 +2050,14 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
                     node_id: frame.node_id,
                     op: op,
                     expected: HIR_NONE,
-                    depth: frame.depth,
+                    depth: frame.depth
                 })
                 frames.push(HirConstEvalFrame {
                     kind: frame.kind,
                     node_id: node.data1,
                     op: op,
                     expected: hint,
-                    depth: frame.depth + 1,
+                    depth: frame.depth + 1
                 })
                 continue
             }
@@ -1696,7 +2072,7 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
                     node_id: frame.node_id,
                     op: op,
                     expected: HIR_NONE,
-                    depth: frame.depth,
+                    depth: frame.depth
                 })
                 frames.push(HirConstEvalFrame {
                     // A shift count has its own independent integer type.
@@ -1704,14 +2080,14 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
                     node_id: node.data2,
                     op: 0,
                     expected: if op == TOK_SHL || op == TOK_SHR { HIR_NONE } else { hint },
-                    depth: frame.depth + 1,
+                    depth: frame.depth + 1
                 })
                 frames.push(HirConstEvalFrame {
                     kind: HIR_CONST_FRAME_EVAL,
                     node_id: node.data1,
                     op: 0,
                     expected: hint,
-                    depth: frame.depth + 1,
+                    depth: frame.depth + 1
                 })
                 continue
             }
@@ -1726,14 +2102,14 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
                         node_id: frame.node_id,
                         op: cop,
                         expected: dst_tid,
-                        depth: frame.depth,
+                        depth: frame.depth
                     })
                     frames.push(HirConstEvalFrame {
                         kind: HIR_CONST_FRAME_OPERANDS,
                         node_id: arg_nid,
                         op: 0,
                         expected: if node.kind == AST_EXPR_CAST { dst_tid } else { HIR_NONE },
-                        depth: frame.depth + 1,
+                        depth: frame.depth + 1
                     })
                     continue
                 }
@@ -1949,6 +2325,10 @@ fn hir_find_top_level_char(s: String, target: i64) -> i64 {
 }
 
 pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: String) -> TypeId {
+    return hir_resolve_type_key_in_pkg(hir, ctx, "", key)
+}
+
+fn hir_resolve_type_key_in_pkg(hir: TypedHir, ctx: HirResolveContext, owner_pkg: String, key: String) -> TypeId {
     if str_eq(key, "") || str_eq(key, "void") { return HIR_TID_VOID }
     if str_eq(key, "unknown") { return HIR_TID_UNKNOWN }
     if str_eq(key, "<error>") { return HIR_TID_ERROR }
@@ -1983,36 +2363,43 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
         return hir.pool.intern_type_param(rest, 0)
     }
     if str_starts_with(key, "*mut ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 5, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 5, klen))
         return hir.pool.intern_ptr(inner, true)
     }
     if str_starts_with(key, "*const ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 7, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 7, klen))
         return hir.pool.intern_ptr(inner, false)
     }
     if str_starts_with(key, "[]mut ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 6, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 6, klen))
         return hir.pool.intern_slice(inner, true)
     }
     if str_starts_with(key, "[]") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 2, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 2, klen))
         return hir.pool.intern_slice(inner, false)
     }
     if str_starts_with(key, "ref mut ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 8, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 8, klen))
         return hir.pool.intern_ref(inner, HIR_REF_MUT)
     }
     if str_starts_with(key, "ref frozen ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 11, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 11, klen))
         return hir.pool.intern_ref(inner, HIR_REF_FROZEN)
     }
     if str_starts_with(key, "ref ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 4, klen))
+        let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(key, 4, klen))
         return hir.pool.intern_ref(inner, HIR_REF_SHARED)
     }
     if str_starts_with(key, "dyn ") {
         let tname = str_slice(key, 4, klen)
-        let tid_def = ctx.trait_by_name.get(tname) ?? { HIR_NONE }
+        let short_t = hir_last_dot_segment(tname)
+        let mut tid_def = HIR_NONE
+        if owner_pkg != "" && short_t == tname && short_t != "MemManager" && short_t != "MemPolicy" {
+            tid_def = ctx.trait_by_name.get(owner_pkg + "." + tname) ?? HIR_NONE
+        }
+        if tid_def == HIR_NONE {
+            tid_def = ctx.trait_by_name.get(tname) ?? HIR_NONE
+        }
         return hir.pool.intern_dyn(tname, tid_def)
     }
     // Fixed array `[T;N]`
@@ -2020,10 +2407,10 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
         let inner_s = str_slice(key, 1, klen - 1)
         let semi = hir_find_top_level_char(inner_s, 59)
         if semi > 0 {
-            let elem = hir_resolve_type_key_str(hir, ctx, str_slice(inner_s, 0, semi))
+            let elem = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(inner_s, 0, semi))
             let len_s = str_slice(inner_s, semi + 1, str_len(inner_s))
             if str_starts_with(len_s, "T$") {
-                let expr = hir_resolve_type_key_str(hir, ctx, len_s)
+                let expr = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, len_s)
                 return hir.pool.intern_array(elem, 3221225472 | expr)
             }
             let arr_len: u32 = if let Some(n) = hir_parse_int_literal(len_s) { if n >= 0 { hir_u32(n) } else { 0 } } else { 0 }
@@ -2033,13 +2420,11 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
     // Tuple `(A,B,...)`
     if klen >= 2 && str_at(key, 0) == 40 && str_at(key, klen - 1) == 41 {
         let parts = DomainVec[String].with_capacity(4)
-        defer parts.destroy()
         hir_split_top_level_commas(str_slice(key, 1, klen - 1), parts)
         let elems = DomainVec[u32].with_capacity(parts.len())
-        defer elems.destroy()
         let mut pi: i64 = 0
         while pi < parts.len() {
-            elems.push(hir_resolve_type_key_str(hir, ctx, parts.index_get(pi)))
+            elems.push(hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(pi)))
             pi += 1
         }
         return hir.pool.intern_tuple(elems)
@@ -2077,24 +2462,22 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
         }
         if rp >= 3 {
             let pparts = DomainVec[String].with_capacity(4)
-            defer pparts.destroy()
             hir_split_top_level_commas(str_slice(fn_key, 3, rp), pparts)
             let ptys = DomainVec[u32].with_capacity(pparts.len())
-            defer ptys.destroy()
             let mut pi: i64 = 0
             while pi < pparts.len() {
                 let part = pparts.index_get(pi)
                 if str_starts_with(part, "mut ") && !str_starts_with(part, "mut fn(") {
-                    let inner = hir_resolve_type_key_str(hir, ctx, str_slice(part, 4, str_len(part)))
+                    let inner = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(part, 4, str_len(part)))
                     ptys.push(hir.pool.intern_ref(inner, HIR_REF_SCOPED_MUT))
                 } else {
-                    ptys.push(hir_resolve_type_key_str(hir, ctx, part))
+                    ptys.push(hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, part))
                 }
                 pi += 1
             }
             let mut ret_t: TypeId = HIR_TID_VOID
             if rp + 2 < flen && str_at(fn_key, rp + 1) == 45 && str_at(fn_key, rp + 2) == 62 {
-                ret_t = hir_resolve_type_key_str(hir, ctx, str_slice(fn_key, rp + 3, flen))
+                ret_t = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, str_slice(fn_key, rp + 3, flen))
             }
             return hir.pool.intern_fn_type(fkind, ptys, ret_t)
         }
@@ -2106,31 +2489,29 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
             let base_name = str_slice(key, 0, lb)
             let args_s = str_slice(key, lb + 1, klen - 1)
             let parts = DomainVec[String].with_capacity(4)
-            defer parts.destroy()
             hir_split_top_level_commas(args_s, parts)
             if str_eq(base_name, "MaybeUninit") && parts.len() == 1 {
-                return hir.pool.intern_maybe_uninit(hir_resolve_type_key_str(hir, ctx, parts.index_get(0)))
+                return hir.pool.intern_maybe_uninit(hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(0)))
             }
             if str_eq(base_name, "Option") && parts.len() == 1 {
-                return hir.pool.intern_opt(hir_resolve_type_key_str(hir, ctx, parts.index_get(0)))
+                return hir.pool.intern_opt(hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(0)))
             }
             if str_eq(base_name, "Result") && parts.len() == 2 {
-                let ok_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(0))
-                let err_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(1))
+                let ok_t = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(0))
+                let err_t = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(1))
                 return hir.pool.intern_res(ok_t, err_t)
             }
             if str_eq(base_name, "Field") && parts.len() == 2 {
-                let r_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(0))
-                let l_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(1))
+                let r_t = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(0))
+                let l_t = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(1))
                 return hir.pool.intern_field_proj(r_t, l_t)
             }
-            let base_tid = hir_resolve_type_key_str(hir, ctx, base_name)
+            let base_tid = hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, base_name)
             if base_tid != HIR_TID_UNKNOWN && parts.len() > 0 {
                 let targs = DomainVec[u32].with_capacity(parts.len())
-                defer targs.destroy()
                 let mut pi: i64 = 0
                 while pi < parts.len() {
-                    targs.push(hir_resolve_type_key_str(hir, ctx, parts.index_get(pi)))
+                    targs.push(hir_resolve_type_key_in_pkg(hir, ctx, owner_pkg, parts.index_get(pi)))
                     pi += 1
                 }
                 return hir.pool.intern_generic_inst(base_tid, targs)
@@ -2369,9 +2750,10 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         // Check per-file import alias mapping first
         let lookup = ctx.resolve_import_alias(arena.file_id, raw_name)
         if let Some(aliased) = ctx.alias_by_name.get(lookup) {
+            if !hir_check_alias_origin(arena, hir, ctx, lookup, node.span) { return HIR_TID_ERROR }
+            hir_check_type_origin(arena, hir, aliased, node.span)
             if arg_len == 0 { return aliased }
             let args = DomainVec[u32].with_capacity(arg_len)
-            defer args.destroy()
             for i in 0..arg_len {
                 args.push(hir_resolve_generic_type_arg(arena, stream_opt, hir, ctx, tparams, self_ty, arena.extra_at(hir_u32(arg_start + i))))
             }
@@ -2379,13 +2761,20 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         }
         let mut base_tid: TypeId = HIR_NONE
         if let Some(def_id) = ctx.type_by_name.get(lookup) {
-            base_tid = hir.types.index_get(hir_i64(def_id)).type_id
+            let td = hir.types.index_get(hir_i64(def_id))
+            if td.is_imported && !td.is_pub {
+                hir.diags.error("E0986", node.span, "cannot name private type `" + lookup + "`")
+                return HIR_TID_ERROR
+            }
+            hir_check_type_origin(arena, hir, td.type_id, node.span)
+            base_tid = td.type_id
         } else {
             let short = hir_last_dot_segment(lookup)
             if let Some(aliased_short) = ctx.alias_by_name.get(short) {
+                if !hir_check_alias_origin(arena, hir, ctx, short, node.span) { return HIR_TID_ERROR }
+                hir_check_type_origin(arena, hir, aliased_short, node.span)
                 if arg_len == 0 { return aliased_short }
                 let args = DomainVec[u32].with_capacity(arg_len)
-                defer args.destroy()
                 for i in 0..arg_len {
                     args.push(hir_resolve_generic_type_arg(arena, stream_opt, hir, ctx, tparams, self_ty, arena.extra_at(hir_u32(arg_start + i))))
                 }
@@ -2404,7 +2793,6 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         }
         if arg_len > 0 {
             let args = DomainVec[u32].with_capacity(arg_len)
-            defer args.destroy()
             let mut i: i64 = 0
             while i < arg_len {
                 let a_id = arena.extra_at(hir_u32(arg_start + i))
@@ -2454,7 +2842,6 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         let len = hir_i64(node.data1)
         if len == 0 { return HIR_TID_VOID }
         let elems = DomainVec[u32].with_capacity(len)
-        defer elems.destroy()
         let mut i: i64 = 0
         while i < len {
             elems.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, arena.extra_at(hir_u32(start + i))))
@@ -2467,7 +2854,6 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         let start = hir_i64(node.data0)
         let len = hir_i64(node.data1)
         let members = DomainVec[u32].with_capacity(len)
-        defer members.destroy()
         let mut i: i64 = 0
         while i < len {
             members.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, arena.extra_at(hir_u32(start + i))))
@@ -2481,8 +2867,21 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         let tname = if inner_node.kind == AST_TYPE_NAMED { arena.str_at(inner_node.data0) } else { "Trait" }
         let lookup_t = ctx.resolve_import_alias(arena.file_id, tname)
         let mut tr_id = ctx.trait_by_name.get(lookup_t) ?? HIR_NONE
-        if tr_id == HIR_NONE {
+        if tr_id == HIR_NONE && hir_last_dot_segment(lookup_t) != "MemManager" {
             tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup_t)) ?? HIR_NONE
+        }
+        if hir.verified_mem_policy(tr_id) {
+            return hir.pool.intern_dyn("std.mem.MemPolicy", tr_id)
+        }
+        if hir_last_dot_segment(lookup_t) == "MemManager" {
+            let origin = hir.trait_origin(tr_id)
+            if origin == "" { hir.diags.error("E0223", node.span, "unresolved dynamic manager trait") }
+            else { return hir.pool.intern_dyn(origin + ".MemManager", tr_id) }
+        }
+        let origin = hir.trait_origin(tr_id)
+        if origin != "" {
+            let canon_name = hir_last_dot_segment(hir.pool.sym_text(hir.traits.index_get(hir_i64(tr_id)).name_sym))
+            return hir.pool.intern_dyn(origin + "." + canon_name, tr_id)
         }
         return hir.pool.intern_dyn(lookup_t, tr_id)
     }
@@ -2527,7 +2926,6 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
             ann_info.destroy()
         }
         let params = DomainVec[u32].with_capacity(p_len)
-        defer params.destroy()
         let mut i: i64 = 0
         while i < p_len {
             let pn = arena.node(arena.extra_at(hir_u32(p_start + i)))
@@ -2542,6 +2940,51 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
     }
 
     return HIR_TID_UNKNOWN
+}
+
+pub fn hir_parse_csv_names(csv: String, out: DomainVec[String]) {
+    let n = str_len(csv)
+    if n == 0 { return }
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        if i == n || str_at(csv, i) == 44 {
+            if i > start {
+                out.push(str_slice(csv, start, i))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+pub fn hir_sort_strings(mut xs: DomainVec[String]) -> void {
+    let n = xs.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = xs.index_get(i)
+        let mut j = i - 1
+        while j >= 0 && hir_string_lt(key, xs.index_get(j)) {
+            let _ = xs.set(j + 1, xs.index_get(j))
+            j -= 1
+        }
+        let _ = xs.set(j + 1, key)
+        i += 1
+    }
+}
+
+fn hir_string_lt(a: String, b: String) -> bool {
+    let la = str_len(a)
+    let lb = str_len(b)
+    let lim = if la < lb { la } else { lb }
+    let mut i: i64 = 0
+    while i < lim {
+        let ca = str_at(a, i)
+        let cb = str_at(b, i)
+        if ca != cb { return ca < cb }
+        i += 1
+    }
+    return la < lb
 }
 
 pub fn hir_format_bound_trait_with_args(hir: TypedHir, b: HirTypeParamBound) -> String {
@@ -2565,7 +3008,7 @@ pub fn hir_format_bound_trait_with_args(hir: TypedHir, b: HirTypeParamBound) -> 
             base = tname
         }
     }
-    if b.trait_arg_len == 0 { return base }
+    if b.trait_arg_len == 0 && b.assoc_len == 0 { return base }
     let mut out = base + "["
     let mut i: i64 = 0
     while i < hir_i64(b.trait_arg_len) {
@@ -2576,11 +3019,24 @@ pub fn hir_format_bound_trait_with_args(hir: TypedHir, b: HirTypeParamBound) -> 
         }
         i += 1
     }
+    if b.assoc_len > 0 {
+        let mut entries = DomainVec[String].with_capacity(hir_i64(b.assoc_len))
+        for j in 0..hir_i64(b.assoc_len) {
+            let eq = hir.assoc_eqs.index_get(hir_i64(b.assoc_start) + j)
+            entries.push(hir.pool.sym_text(eq.name_sym) + "=" + hir.pool.canonical_type_key(eq.rhs))
+        }
+        hir_sort_strings(entries)
+        for j in 0..entries.len() {
+            if i + j > 0 { out = out + "," }
+            out = out + entries.index_get(j)
+        }
+    }
     return out + "]"
 }
 
 pub fn hir_parse_bound_trait_and_args(hir: TypedHir, ctx: HirResolveContext, trait_raw: String,
                                       out_args: DomainVec[u32]) -> (String, DefId) {
+    let eq_start = hir.assoc_eqs.len()
     let tlen = str_len(trait_raw)
     let lb = hir_find_top_level_char(trait_raw, 91)
     let mut base_raw = trait_raw
@@ -2601,7 +3057,16 @@ pub fn hir_parse_bound_trait_and_args(hir: TypedHir, ctx: HirResolveContext, tra
             } else if at_end || (ch == 44 && depth == 0) {
                 let part = str_slice(inner, start, i)
                 if !str_eq(part, "") {
-                    out_args.push(hir_resolve_type_key_str(hir, ctx, part))
+                    let sep = hir_find_top_level_char(part, 61)
+                    if sep > 0 {
+                        hir.assoc_eqs.push(HirAssocEq {
+                            name_sym: hir.pool.intern_sym(str_slice(part, 0, sep)),
+                            rhs: hir_resolve_type_key_str(hir, ctx, str_slice(part, sep + 1, str_len(part))),
+                            span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
+                        })
+                    } else {
+                        out_args.push(hir_resolve_type_key_str(hir, ctx, part))
+                    }
                 }
                 start = i + 1
             }
@@ -2611,10 +3076,34 @@ pub fn hir_parse_bound_trait_and_args(hir: TypedHir, ctx: HirResolveContext, tra
     let mut lookup = base_raw
     if let Some(mapped) = ctx.import_aliases.get(base_raw) { lookup = mapped }
     let mut trait_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
-    if trait_id == HIR_NONE {
+    // A qualified private equality must not capture another package's trait.
+    if trait_id == HIR_NONE && hir_last_dot_segment(lookup) != "MemManager" && hir.assoc_eqs.len() == eq_start {
         trait_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
     }
     return (base_raw, trait_id)
+}
+
+pub fn hir_collect_bound_arg(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
+                             ctx: HirResolveContext, tmap: DomainMap[String, u32], self_ty: TypeId,
+                             arg: u32, start: u32, positional: DomainVec[u32]) -> void {
+    let node = arena.node(arg)
+    if node.kind != AST_TYPE_ASSOC_BIND {
+        positional.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, self_ty, arg))
+        return
+    }
+    let name = hir.pool.intern_sym(arena.str_at(node.data0))
+    for i in hir_i64(start)..hir.assoc_eqs.len() {
+        if hir.assoc_eqs.index_get(i).name_sym == name {
+            hir.diags.error("E0883", node.span, "duplicate associated type `" + arena.str_at(node.data0) + "`")
+            return
+        }
+    }
+    let rhs = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, self_ty, node.data1)
+    if hir.pool.is_error_or_unknown(rhs) || (hir.pool.type_uses_tparam(rhs) && hir.pool.type_row(rhs).kind != HIR_TY_PARAM) {
+        hir.diags.error("E0883", node.span, "expected a type parameter or concrete associated type")
+        return
+    }
+    hir.assoc_eqs.push(HirAssocEq { name_sym: name, rhs: rhs, span: node.span })
 }
 
 pub fn hir_record_type_param_bounds(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
@@ -2640,26 +3129,29 @@ pub fn hir_record_type_param_bounds(arena: AstArena, stream_opt: Option[SyntaxTo
                         let raw_b = arena.str_at(bnode.data0)
                         let lookup = ctx.resolve_import_alias(arena.file_id, raw_b)
                         let mut tr_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
-                        if tr_id == HIR_NONE {
+                        if tr_id == HIR_NONE && hir_last_dot_segment(lookup) == "MemManager" {
+                            hir.diags.error("E0223", bnode.span, "missing manager bound identity")
+                        } else if tr_id == HIR_NONE {
                             tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
                         }
                         let b_args = DomainVec[u32].with_capacity(hir_i64(bnode.data2))
+                        let eq_start = hir_u32(hir.assoc_eqs.len())
                         let mut ai: i64 = 0
                         while ai < hir_i64(bnode.data2) {
                             let arg_node = arena.extra_at(hir_u32(hir_i64(bnode.data1) + ai))
-                            b_args.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, self_ty, arg_node))
+                            hir_collect_bound_arg(arena, stream_opt, hir, ctx, tmap, self_ty, arg_node, eq_start, b_args)
                             ai += 1
                         }
                         let ba_start = if b_args.len() > 0 { hir.push_extra_vec(b_args) } else { hir_u32(0) }
                         let ba_len = hir_u32(b_args.len())
-                        b_args.destroy()
                         hir.type_param_bounds.push(HirTypeParamBound {
+                            assoc_start: eq_start, assoc_len: hir_u32(hir.assoc_eqs.len()) - eq_start,
                             owner_fn_id: owner_fn_id,
                             param_idx: tp_idx,
                             trait_id: tr_id,
                             trait_sym: hir.pool.intern_sym(lookup),
                             trait_arg_start: ba_start,
-                            trait_arg_len: ba_len,
+                            trait_arg_len: ba_len
                         })
                     }
                     bi += 1
@@ -2692,7 +3184,6 @@ pub fn collect_type_params_into_map_with_offset(arena: AstArena, hir: TypedHir, 
                     let scope = HirResolveContext.new(HirTargetLayout.host_default())
                     defer scope.destroy()
                     let empty = DomainMap[String, u32].new()
-                    defer empty.destroy()
                     const_ty = hir_resolve_ast_type(arena, None, hir, scope, empty, HIR_NONE, tp_node.data1)
                 }
                 if const_ty != HIR_TID_USIZE && const_ty != HIR_TID_I64 && const_ty != HIR_TID_BOOL {
@@ -2714,7 +3205,6 @@ pub fn collect_type_params_into_map_with_offset(arena: AstArena, hir: TypedHir, 
 
 pub fn collect_type_params_into_map(arena: AstArena, hir: TypedHir, tparams_node: u32, map: DomainMap[String, u32]) -> (u32, u32) {
     let ids = DomainVec[u32].with_capacity(4)
-    defer ids.destroy()
     let added = collect_type_params_into_map_with_offset(arena, hir, tparams_node, 0, map, ids)
     if added == 0 { return (0, 0) }
     let e_start = hir.push_extra_vec(ids)
@@ -2723,12 +3213,43 @@ pub fn collect_type_params_into_map(arena: AstArena, hir: TypedHir, tparams_node
 
 // ── Hydrate Cross-Package `PkgExports` ────────────────────────────────────────
 
+fn hir_note_instance(owners: DomainMap[String, String], pkg: String) -> void {
+    let short = hir_last_dot_segment(pkg)
+    if let Some(other) = owners.get(short) {
+        if other != pkg && (str_starts_with(other, "ki_") || str_starts_with(pkg, "ki_")) {
+            let _ = owners.insert(short, "")
+        }
+    } else { let _ = owners.insert(short, pkg) }
+}
+
+pub fn hir_restore_impl_assocs(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports,
+                                im: ExportedImpl, id: DefId) -> void {
+    let _ = hir.attributes.insert("$impl_pkg$" + hir_fmt_u32(id), im.pkg_name)
+    for i in 0..hir_i64(im.assoc_len) {
+        let entry = imports.str_pool.index_get(hir_i64(im.assoc_start) + i)
+        let sep = hir_find_top_level_char(entry, 61)
+        if sep > 0 {
+            let rhs = hir_resolve_type_key_in_pkg(hir, ctx, im.pkg_name, str_slice(entry, sep + 1, str_len(entry)))
+            let _ = hir.impl_assoc_types.insert(hir_fmt_u32(id) + "." + str_slice(entry, 0, sep), rhs)
+        }
+    }
+}
+
 pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> void {
+    for key in imports.access_keys {
+        if str_starts_with(key, "#reexport.") || str_starts_with(key, "#reexport_ns.") {
+            hir_register_reexport_attr(hir, key)
+        } else {
+            let _ = hir.attributes.insert(key, "1")
+        }
+    }
+    // A short spelling cannot select between distinct package instances.
+    let owners = DomainMap[String, String].with_capacity(16)
+    for t in imports.types { hir_note_instance(owners, t.pkg_name) }
+    for f in imports.funcs { hir_note_instance(owners, f.pkg_name) }
     // Pass A: Register imported types first so fields/funcs can refer to them
     let imported_def_ids = DomainVec[u32].with_capacity(imports.types.len() + 1)
-    defer imported_def_ids.destroy()
     let last_nom_idx = DomainMap[String, i64].with_capacity(imports.types.len())
-    defer last_nom_idx.destroy()
     let mut i: i64 = 0
     while i < imports.types.len() {
         let et = imports.types.index_get(i)
@@ -2737,11 +3258,17 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             i += 1
             continue
         }
+        if (et.kind == HIR_TY_STRUCT || et.kind == HIR_TY_ENUM) && hir_openness(et.sema_flags) == "" {
+            hir.diags.error("E0801", AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 },
+                "missing openness metadata for " + et.pkg_name + "." + et.name + "; rebuild dependency")
+        }
         let is_pub_t = (et.sema_flags & 1073741824) == 0
         let clean_sema = et.sema_flags & ~1073741824
         let def_id = hir_u32(hir.types.len())
         let tid = hir.pool.intern_nominal(et.kind, et.pkg_name, et.name, def_id, et.cbpir_flags, et.align, clean_sema)
+        // Never install a producer file id in a different query session.
         hir.types.push(HirTypeDef {
+            origin_file: et.origin_file, origin_line: et.origin_line, origin_col: et.origin_col,
             def_id: def_id,
             name_sym: hir.pool.intern_sym(et.name),
             pkg_sym: hir.pool.intern_sym_opt(et.pkg_name),
@@ -2758,7 +3285,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             field_len: 0,
             variant_start: 0,
             variant_len: 0,
-            span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+            span: AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 }
         })
         imported_def_ids.push(def_id)
         if !str_eq(et.pkg_name, "") {
@@ -2767,7 +3294,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let _ = ctx.alias_by_name.remove(qname)
             let _ = last_nom_idx.insert(qname, i)
         }
-        if is_pub_t {
+        if is_pub_t && (owners.get(hir_last_dot_segment(et.pkg_name)) ?? "") != "" {
             let _old1 = ctx.type_by_name.insert(et.name, def_id)
             let _ = ctx.alias_by_name.remove(et.name)
             let _ = last_nom_idx.insert(et.name, i)
@@ -2784,6 +3311,32 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         i += 1
     }
 
+    // Fields precede trait hydration. Reserve the exact IDs used by pass C
+    // so a dyn field never binds to HIR_NONE or a later same-name import.
+    let base_trait_id = hir.traits.len()
+    for ti in 0..imports.traits.len() {
+        let tr = imports.traits.index_get(ti)
+        let def_id = hir_u32(base_trait_id + ti)
+        if !str_eq(tr.pkg_name, "") {
+            let _ = hir.attributes.insert("$tr_pkg$" + hir_fmt_u32(def_id), tr.pkg_name)
+        }
+        if tr.name == "MemManager" || tr.name == "MemPolicy" {
+            if tr.pkg_name != "" {
+                let _ = ctx.trait_by_name.insert(tr.pkg_name + "." + tr.name, def_id)
+            }
+            continue
+        }
+        let _ = ctx.trait_by_name.insert(tr.name, def_id)
+        if !str_eq(tr.pkg_name, "") {
+            let _ = ctx.trait_by_name.insert(tr.pkg_name + "." + tr.name, def_id)
+            let short_pkg = hir_last_dot_segment(tr.pkg_name)
+            if !str_eq(short_pkg, tr.pkg_name) {
+                let _ = ctx.trait_by_name.insert(short_pkg + "." + tr.name, def_id)
+            }
+        }
+    }
+    hir_hydrate_trait_reexports(hir, ctx, imports)
+
     // Pass B: Populate fields & variants on imported types
     i = 0
     while i < imports.types.len() {
@@ -2791,20 +3344,22 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         if et.kind == 255 {
             if et.field_len >= 1 {
                 let ef = imports.fields.index_get(hir_i64(et.field_start))
-                let aty = hir_resolve_type_key_str(hir, ctx, ef.type_key)
+                let aty = hir_resolve_type_key_in_pkg(hir, ctx, et.pkg_name, ef.type_key)
                 let is_pub_a = (et.sema_flags & 1073741824) == 0
                 if !str_eq(et.pkg_name, "") {
                     let qname = et.pkg_name + "." + et.name
                     let qnom_idx = last_nom_idx.get(qname) ?? -1
                     if i > qnom_idx {
                         let _oa2 = ctx.alias_by_name.insert(qname, aty)
+                        let _ = ctx.alias_origins.insert(qname, HirAliasOrigin { pkg: et.pkg_name, is_pub: is_pub_a })
                         let _ = ctx.type_by_name.remove(qname)
                     }
                 }
-                if is_pub_a {
+                if is_pub_a && (owners.get(hir_last_dot_segment(et.pkg_name)) ?? "") != "" {
                     let nom_idx = last_nom_idx.get(et.name) ?? -1
                     if i > nom_idx {
                         let _oa1 = ctx.alias_by_name.insert(et.name, aty)
+                        let _ = ctx.alias_origins.insert(et.name, HirAliasOrigin { pkg: et.pkg_name, is_pub: is_pub_a })
                         let _ = ctx.type_by_name.remove(et.name)
                     }
                     if !str_eq(et.pkg_name, "") {
@@ -2814,6 +3369,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                             let snom_idx = last_nom_idx.get(sqname) ?? -1
                             if i > snom_idx {
                                 let _oa3 = ctx.alias_by_name.insert(sqname, aty)
+                                let _ = ctx.alias_origins.insert(sqname, HirAliasOrigin { pkg: et.pkg_name, is_pub: is_pub_a })
                                 let _ = ctx.type_by_name.remove(sqname)
                             }
                         }
@@ -2830,7 +3386,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         }
         for k in 0..hir_i64(et.checked_head_len) {
             let key = imports.str_pool.index_get(hir_i64(et.checked_head_start) + k)
-            hir.checked_construction_heads.push(hir_resolve_type_key_str(hir, ctx, key))
+            hir.checked_construction_heads.push(hir_resolve_type_key_in_pkg(hir, ctx, et.pkg_name, key))
         }
         let f_start = hir_u32(hir.fields.len())
         let mut j: i64 = 0
@@ -2838,12 +3394,13 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let ef = imports.fields.index_get(hir_i64(et.field_start) + j)
             let fprefix = hir_attr_prefix(hir, td, ef.name)
             if let Some(raw) = ef.literal_default {
+                let _ = hir.attributes.insert(fprefix + "=default_kind", ef.literal_kind)
                 let _ = hir.attributes.insert(fprefix + "=default", raw)
             }
             if let Some(raw) = ef.expr_default {
                 let _ = hir.attributes.insert(fprefix + "=expr", raw)
             }
-            let fty = hir_resolve_type_key_str(hir, ctx, ef.type_key)
+            let fty = hir_resolve_type_key_in_pkg(hir, ctx, et.pkg_name, ef.type_key)
             hir.fields.push(HirFieldDef {
                 name_sym: hir.pool.intern_sym(ef.name),
                 type_id: fty,
@@ -2851,7 +3408,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 align: ef.align,
                 cbpir_flags: ef.cbpir_flags,
                 has_default: ef.literal_default.is_some() || ef.expr_default.is_some(),
-                span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+                span: AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 }
             })
             j += 1
         }
@@ -2863,7 +3420,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let mut k: i64 = 0
             while k < hir_i64(ev.payload_len) {
                 let pkey = imports.str_pool.index_get(hir_i64(ev.payload_start) + k)
-                payloads.push(hir_resolve_type_key_str(hir, ctx, pkey))
+                payloads.push(hir_resolve_type_key_in_pkg(hir, ctx, et.pkg_name, pkey))
                 k += 1
             }
             if ev.is_struct_payload {
@@ -2879,14 +3436,13 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 }
             }
             let ps = hir.push_extra_vec(payloads)
-            payloads.destroy()
             hir.variants.push(HirVariantDef {
                 name_sym: hir.pool.intern_sym(ev.name),
                 tag: ev.tag,
                 payload_start: ps,
                 payload_len: ev.payload_len,
                 is_struct_payload: ev.is_struct_payload,
-                span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+                span: AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 }
             })
             j += 1
         }
@@ -2957,7 +3513,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                         else if pch == 93 || pch == 41 { if pdepth > 0 { pdepth -= 1 } }
                         else if pch == 44 && pdepth == 0 {
                             let pkey = str_slice(params_str, pstart_c, pi)
-                            let pty = hir_resolve_type_key_str(hir, ctx, pkey)
+                            let pty = hir_resolve_type_key_in_pkg(hir, ctx, etr.pkg_name, pkey)
                             hir.params.push(HirParam {
                                 name_sym: hir.pool.intern_sym("p" + hir_fmt_i64(hir_i64(p_len))),
                                 type_id: pty,
@@ -2965,7 +3521,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                                 is_move: false,
                                 is_self: p_len == 0,
                                 is_callback: hir.pool.is_callable(pty),
-                                local_id: HIR_NONE,
+                                local_id: HIR_NONE
                             })
                             p_len += 1
                             pstart_c = pi + 1
@@ -2975,7 +3531,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 }
                 let mut ret_ty: TypeId = HIR_TID_VOID
                 if rp + 2 < slen && str_at(sig, rp + 1) == 45 && str_at(sig, rp + 2) == 62 {
-                    ret_ty = hir_resolve_type_key_str(hir, ctx, str_slice(sig, rp + 3, slen))
+                    ret_ty = hir_resolve_type_key_in_pkg(hir, ctx, etr.pkg_name, str_slice(sig, rp + 3, slen))
                 }
                 hir.trait_methods.push(HirTraitMethodDef {
                     trait_id: def_id,
@@ -2987,7 +3543,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                     is_mut_self: false,
                     is_no_suspend: false,
                     effects_of_param_mask: 0,
-                    span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+                    span: AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 }
                 })
                 tm_count += 1
             }
@@ -3005,7 +3561,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             is_no_suspend: false,
             method_start: tm_start,
             method_len: tm_count,
-            span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+            span: AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 }
         })
         let _old = ctx.trait_by_name.insert(etr.name, def_id)
         if !str_eq(etr.pkg_name, "") {
@@ -3025,7 +3581,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     i = 0
     while i < imports.impls.len() {
         let ei = imports.impls.index_get(i)
-        let target_tid = hir_resolve_type_key_str(hir, ctx, ei.target_name)
+        let target_tid = hir_resolve_type_key_in_pkg(hir, ctx, ei.pkg_name, ei.target_name)
         let short_tr = hir_last_dot_segment(ei.trait_name)
         let mut trait_id = HIR_NONE
         if !str_eq(short_tr, ei.trait_name) {
@@ -3033,10 +3589,10 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         } else if !str_eq(ei.pkg_name, "") {
             trait_id = ctx.trait_by_name.get(ei.pkg_name + "." + ei.trait_name) ?? HIR_NONE
         }
-        if trait_id == HIR_NONE {
+        if trait_id == HIR_NONE && short_tr != "MemManager" {
             trait_id = ctx.trait_by_name.get(ei.trait_name) ?? HIR_NONE
         }
-        if trait_id == HIR_NONE && !str_eq(short_tr, ei.trait_name) {
+        if trait_id == HIR_NONE && short_tr != "MemManager" && !str_eq(short_tr, ei.trait_name) {
             trait_id = ctx.trait_by_name.get(short_tr) ?? HIR_NONE
         }
         if target_tid != HIR_NONE && trait_id != HIR_NONE {
@@ -3049,7 +3605,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             while taj < hir_i64(ei.trait_arg_len) {
                 let aidx = hir_i64(ei.trait_arg_start) + taj
                 if aidx < imports.str_pool.len() {
-                    imp_targs.push(hir_resolve_type_key_str(hir, ctx, imports.str_pool.index_get(aidx)))
+                    imp_targs.push(hir_resolve_type_key_in_pkg(hir, ctx, ei.pkg_name, imports.str_pool.index_get(aidx)))
                 }
                 taj += 1
             }
@@ -3072,7 +3628,11 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                         }
                         ak += 1
                     }
-                    if args_same {
+                    if args_same && (hir.manager_candidate(trait_id) ||
+                        (hir.attributes.get("$impl_pkg$" + hir_fmt_u32(existing.def_id)) ?? hir.module.pkg_name) == ei.pkg_name) {
+                        if hir.manager_candidate(trait_id) {
+                            hir.diags.error("E0223", existing.span, "duplicate imported manager provider")
+                        }
                         duplicate = true
                         break
                     }
@@ -3086,6 +3646,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 hir.impls.push(HirImplDef {
                     def_id: impl_id,
                     trait_sym: hir.pool.intern_sym(ei.trait_name),
+                    defining_pkg_sym: hir.pool.intern_sym_opt(ei.pkg_name),
                     trait_arg_type_id: first_targ,
                     trait_arg_start: ta_start,
                     trait_arg_len: hir_u32(imp_targs.len()),
@@ -3094,8 +3655,9 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                     is_imported: true,
                     method_start: 0,
                     method_len: 0,
-                    span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+                    span: AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 }
                 })
+                hir_restore_impl_assocs(hir, ctx, imports, ei, impl_id)
                 let _ = hir.impl_head_types.insert(hir_i64(impl_id), target_tid)
                 let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), trait_id)
                 if ei.type_param_count > 0 {
@@ -3112,6 +3674,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                             if v >= 0 { hir_u32(v) } else { 0 }
                         } else { 0 }
                         let b_args = DomainVec[u32].with_capacity(4)
+                        let eq_start = hir_u32(hir.assoc_eqs.len())
                         let (base_trait_raw, parsed_tid) = hir_parse_bound_trait_and_args(hir, ctx, trait_raw, b_args)
                         let mut b_trait_id = parsed_tid
                         if b_trait_id == HIR_NONE && !str_eq(ei.pkg_name, "") {
@@ -3119,20 +3682,19 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                         }
                         let ba_start = if b_args.len() > 0 { hir.push_extra_vec(b_args) } else { hir_u32(0) }
                         let ba_len = hir_u32(b_args.len())
-                        b_args.destroy()
                         hir.impl_type_param_bounds.push(HirTypeParamBound {
+                            assoc_start: eq_start, assoc_len: hir_u32(hir.assoc_eqs.len()) - eq_start,
                             owner_fn_id: impl_id,
                             param_idx: param_idx,
                             trait_id: b_trait_id,
                             trait_sym: hir.pool.intern_sym(base_trait_raw),
                             trait_arg_start: ba_start,
-                            trait_arg_len: ba_len,
+                            trait_arg_len: ba_len
                         })
                     }
                     bound_i += 1
                 }
             }
-            imp_targs.destroy()
         }
         i += 1
     }
@@ -3141,7 +3703,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     while i < imports.consts.len() {
         let ec = imports.consts.index_get(i)
         let def_id = hir_u32(hir.globals.len())
-        let cty = hir_resolve_type_key_str(hir, ctx, ec.type_key)
+        let cty = hir_resolve_type_key_in_pkg(hir, ctx, ec.pkg_name, ec.type_key)
         hir.globals.push(HirGlobal {
             def_id: def_id,
             name_sym: hir.pool.intern_sym(ec.name),
@@ -3161,7 +3723,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             wide_neg: ec.wide_neg,
             const_str_sym: hir.pool.intern_sym_opt(ec.str_val),
             init_expr: HIR_NONE,
-            span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+            span: AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 }
         })
         let has_pkg = !str_eq(ec.pkg_name, "")
         let qname = if has_pkg { ec.pkg_name + "." + ec.name } else { "" }
@@ -3169,6 +3731,8 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         let has_short = has_pkg && !str_eq(short_pkg, ec.pkg_name)
         let sname = if has_short { short_pkg + "." + ec.name } else { "" }
         if has_pkg {
+            // A later cross-package instantiation assigns a fresh global ID.
+            let _ = hir.attributes.insert("$global_pkg$" + hir_fmt_u32(def_id), ec.pkg_name)
             let _oldq = ctx.global_by_name.insert(qname, def_id)
             if has_short { let _olds = ctx.global_by_name.insert(sname, def_id) }
         }
@@ -3186,7 +3750,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let cval = HirConstInt {
                 tid: cty,
                 mag: if ec.is_unsigned_hi { builtin.to[u128](builtin.bitcast[u64](ec.int_val)) } else { hir_const_val_signed(ec.int_val).mag },
-                neg: ec.int_val < 0 && !ec.is_unsigned_hi,
+                neg: ec.int_val < 0 && !ec.is_unsigned_hi
             }
             if has_pkg {
                 let _oldcq = ctx.const_ints.insert(qname, cval)
@@ -3206,7 +3770,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let _ = hir.attributes.insert("$fn_pkg$" + hir_fmt_i64(hir_i64(def_id)), ef.pkg_name)
         }
         let is_meth = !str_eq(ef.owner_type, "")
-        let owner_tid = if is_meth { hir_resolve_type_key_str(hir, ctx, ef.owner_type) } else { HIR_NONE }
+        let owner_tid = if is_meth { hir_resolve_type_key_in_pkg(hir, ctx, ef.pkg_name, ef.owner_type) } else { HIR_NONE }
         let owner_def_id = if owner_tid != HIR_NONE { hir.pool.type_row(owner_tid).def_id } else { HIR_NONE }
         let p_start = hir_u32(hir.params.len())
         let mut j: i64 = 0
@@ -3216,15 +3780,24 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let mut p_is_mut = false
             let mut p_is_move = false
             let mut pkey = raw_pkey
-            if str_starts_with(pkey, "$mut:") {
-                p_is_mut = true
-                pkey = str_slice(pkey, 5, str_len(pkey))
-            } else if str_starts_with(pkey, "$move:") {
+            let is_static = str_starts_with(pkey, "$static:")
+            if is_static {
+                pkey = str_slice(pkey, 8, str_len(pkey))
+            } else if str_starts_with(pkey, "$self:") {
+                p_is_self = true
+                pkey = str_slice(pkey, 6, str_len(pkey))
+            }
+            if str_starts_with(pkey, "$move:") {
                 p_is_move = true
                 pkey = str_slice(pkey, 6, str_len(pkey))
             }
-            let pty = hir_resolve_type_key_str(hir, ctx, pkey)
-            if j == 0 && is_meth {
+            if str_starts_with(pkey, "$mut:") {
+                p_is_mut = true
+                pkey = str_slice(pkey, 5, str_len(pkey))
+            }
+            let pty = hir_resolve_type_key_in_pkg(hir, ctx, ef.pkg_name, pkey)
+            // Older export records did not encode the receiver role.
+            if j == 0 && is_meth && !is_static && !p_is_self {
                 let mut check_ty = pty
                 let pr0 = hir.pool.type_row(check_ty)
                 if pr0.kind == HIR_TY_REF || pr0.kind == HIR_TY_PTR || pr0.kind == HIR_TY_PTR_MUT {
@@ -3244,22 +3817,31 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 is_move: p_is_move,
                 is_self: p_is_self,
                 is_callback: hir.pool.is_callable(pty),
-                local_id: HIR_NONE,
+                local_id: HIR_NONE
             })
             j += 1
         }
         let tp_start = hir_u32(hir.extra_u32.len())
         for k in 0..hir_i64(ef.type_param_count) {
             let key = imports.str_pool.index_get(hir_i64(ef.param_start) + hir_i64(ef.param_len) + k)
-            hir.extra_u32.push(hir_resolve_type_key_str(hir, ctx, key))
+            hir.extra_u32.push(hir_resolve_type_key_in_pkg(hir, ctx, ef.pkg_name, key))
         }
-        let ret_tid = hir_resolve_type_key_str(hir, ctx, ef.ret_key)
+        let ret_tid = hir_resolve_type_key_in_pkg(hir, ctx, ef.pkg_name, ef.ret_key)
         let name_sym = hir.pool.intern_sym(ef.name)
         let is_ext = (ef.cbpir_flags & CBPIR_FN_EXTERN) != 0
-        let full_name = if is_meth { hir_last_dot_segment(ef.owner_type) + "." + ef.name } else { ef.name }
-        let link_str = hir_mangle_fn_link(ef.pkg_name, full_name, is_ext, is_meth, ef.type_param_count > 0)
+        // Builtin sum types carry their parameters in the owner key.
+        // Match register_fn_decl's unparameterized link name.
+        let owner_kind = hir.pool.type_row(owner_tid).kind
+        let full_name = if is_meth && (owner_kind == HIR_TY_OPT || owner_kind == HIR_TY_RES) {
+            let owner = hir.pool.sym_text(hir.pool.type_row(owner_tid).name_sym)
+            if owner == "" { ef.name } else { owner + "." + ef.name }
+        } else if is_meth { hir_last_dot_segment(ef.owner_type) + "." + ef.name } else { ef.name }
+        let link_str = if ef.link_name != "" { ef.link_name } else {
+            hir_mangle_fn_link(ef.pkg_name, full_name, is_ext, is_meth, ef.type_param_count > 0)
+        }
         let pkg_abi_bit: u32 = if !is_ext { CBPIR_FN_PACKAGE_ABI } else { 0 }
         hir.funcs.push(HirFunc {
+            is_header: false,
             def_id: def_id,
             name_sym: name_sym,
             link_sym: hir.pool.intern_sym(link_str),
@@ -3283,7 +3865,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             effect_flags: ef.effect_flags,
             effects_of_param_mask: ef.effects_of_mask,
             body_id: HIR_NONE,
-            span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+            span: AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 }
         })
         let mut bound_i: i64 = 0
         while bound_i < hir_i64(ef.bound_len) {
@@ -3296,6 +3878,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                     if v >= 0 { hir_u32(v) } else { 0 }
                 } else { 0 }
                 let b_args = DomainVec[u32].with_capacity(4)
+                let eq_start = hir_u32(hir.assoc_eqs.len())
                 let (base_trait_raw, parsed_tid) = hir_parse_bound_trait_and_args(hir, ctx, trait_raw, b_args)
                 let mut trait_id = parsed_tid
                 if trait_id == HIR_NONE && !str_eq(ef.pkg_name, "") {
@@ -3303,29 +3886,355 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 }
                 let ba_start = if b_args.len() > 0 { hir.push_extra_vec(b_args) } else { hir_u32(0) }
                 let ba_len = hir_u32(b_args.len())
-                b_args.destroy()
                 hir.type_param_bounds.push(HirTypeParamBound {
+                    assoc_start: eq_start, assoc_len: hir_u32(hir.assoc_eqs.len()) - eq_start,
                     owner_fn_id: def_id,
                     param_idx: param_idx,
                     trait_id: trait_id,
                     trait_sym: hir.pool.intern_sym(base_trait_raw),
                     trait_arg_start: ba_start,
-                    trait_arg_len: ba_len,
+                    trait_arg_len: ba_len
                 })
             }
             bound_i += 1
         }
         if str_eq(ef.owner_type, "") {
-            let _old = ctx.func_by_name.insert(ef.name, def_id)
+            let unique = ef.pkg_name == "" || (owners.get(hir_last_dot_segment(ef.pkg_name)) ?? "") != ""
+            if unique { let _old = ctx.func_by_name.insert(ef.name, def_id) }
             if !str_eq(ef.pkg_name, "") {
-                let _old2 = ctx.func_by_name.insert(ef.pkg_name + "." + ef.name, def_id)
+                let qualified = ef.pkg_name + "." + ef.name
+                let _ = ctx.exact_export_by_name.insert(qualified, def_id)
+                let _old2 = ctx.func_by_name.insert(qualified, def_id)
                 let short_pkg = hir_last_dot_segment(ef.pkg_name)
-                if !str_eq(short_pkg, ef.pkg_name) {
+                if unique && !str_eq(short_pkg, ef.pkg_name) {
                     let _old3 = ctx.func_by_name.insert(short_pkg + "." + ef.name, def_id)
                 }
             }
         }
         i += 1
+    }
+    hir_hydrate_reexports(hir, ctx, imports)
+}
+
+fn hir_bind_reexport_symbol(hir: TypedHir, ctx: HirResolveContext, q_reexp: String, q_target: String,
+                            target_pkg: String, target_sym: String) -> void {
+    if hir_internal_module(target_pkg) { return }
+    if hir.attributes.contains("#internal." + q_target) { return }
+    if let Some(def_id) = ctx.type_by_name.get(q_target) {
+        let td = hir.types.index_get(hir_i64(def_id))
+        if (!td.is_imported || td.is_pub) && !ctx.type_by_name.contains(q_reexp) {
+            let _ = ctx.type_by_name.insert(q_reexp, def_id)
+        }
+    }
+    if let Some(atid) = ctx.alias_by_name.get(q_target) {
+        let pub_alias = if let Some(origin) = ctx.alias_origins.get(q_target) { origin.is_pub } else { true }
+        if pub_alias && !ctx.alias_by_name.contains(q_reexp) {
+            let _ = ctx.alias_by_name.insert(q_reexp, atid)
+            let _ = ctx.alias_origins.insert(q_reexp, HirAliasOrigin { pkg: target_pkg, is_pub: true })
+        }
+    }
+    if let Some(fid) = ctx.func_by_name.get(q_target) {
+        if !ctx.func_by_name.contains(q_reexp) {
+            let _ = ctx.func_by_name.insert(q_reexp, fid)
+            let _ = ctx.exact_export_by_name.insert(q_reexp, fid)
+        }
+    }
+    if let Some(trid) = ctx.trait_by_name.get(q_target) {
+        if !ctx.trait_by_name.contains(q_reexp) {
+            let _ = ctx.trait_by_name.insert(q_reexp, trid)
+        }
+    }
+    if let Some(gid) = ctx.global_by_name.get(q_target) {
+        if !ctx.global_by_name.contains(q_reexp) {
+            let _ = ctx.global_by_name.insert(q_reexp, gid)
+        }
+    }
+    if let Some(cval) = ctx.const_ints.get(q_target) {
+        if !ctx.const_ints.contains(q_reexp) {
+            let _ = ctx.const_ints.insert(q_reexp, cval)
+        }
+    }
+}
+
+fn hir_pkg_has_direct_symbol(imports: PkgExports, pkg: String, sym: String) -> bool {
+    for t in imports.types {
+        if t.pkg_name == pkg && t.name == sym && (t.sema_flags & 1073741824) == 0 { return true }
+    }
+    for f in imports.funcs {
+        if f.pkg_name == pkg && str_eq(f.owner_type, "") && f.name == sym { return true }
+    }
+    for tr in imports.traits {
+        if tr.pkg_name == pkg && tr.name == sym { return true }
+    }
+    for c in imports.consts {
+        if c.pkg_name == pkg && c.name == sym { return true }
+    }
+    return false
+}
+
+fn hir_record_reexport_candidate(candidates: DomainMap[String, String], ambiguous: DomainMap[String, bool],
+                                 q_reexp: String, q_target: String) -> void {
+    if ambiguous.contains(q_reexp) { return }
+    if let Some(prev) = candidates.get(q_reexp) {
+        if !str_eq(prev, q_target) {
+            let _ = ambiguous.insert(q_reexp, true)
+        }
+    } else {
+        let _ = candidates.insert(q_reexp, q_target)
+    }
+}
+
+fn hir_record_ns_key(ns_keys: DomainVec[String], ns_seen: DomainMap[String, bool], k: String) -> void {
+    if !ns_seen.contains(k) {
+        let _ = ns_seen.insert(k, true)
+        ns_keys.push(k)
+    }
+}
+
+fn hir_add_shadowed_sym(shadowed: String, sym: String) -> String {
+    let token = "|" + sym + "|"
+    if contains(shadowed, token) { return shadowed }
+    return shadowed + sym + "|"
+}
+
+fn hir_collect_reexport_ns_candidates(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports,
+                                      rpkg: String, ns_alias: String, src_pkg: String,
+                                      path_pkgs: String, shadowed_syms: String,
+                                      candidates: DomainMap[String, String],
+                                      ambiguous: DomainMap[String, bool],
+                                      ns_keys: DomainVec[String],
+                                      ns_seen: DomainMap[String, bool]) -> void {
+    if hir_internal_module(src_pkg) { return }
+    // Path-scoped cycle guard: prevents infinite recursion on cycles while still
+    // allowing a package to be revisited along a sibling branch with a different
+    // shadowing context.
+    if contains(path_pkgs, "|" + src_pkg + "|") { return }
+    let next_path = path_pkgs + src_pkg + "|"
+    let is_star = ns_alias == "*"
+    let prefix = if is_star { rpkg + "." } else { rpkg + "." + ns_alias + "." }
+    let mut child_shadowed = shadowed_syms
+    // 1. Direct public symbols defined in src_pkg.
+    for t in imports.types {
+        if t.pkg_name == src_pkg && (t.sema_flags & 1073741824) == 0 {
+            child_shadowed = hir_add_shadowed_sym(child_shadowed, t.name)
+            if is_star && hir_pkg_has_direct_symbol(imports, rpkg, t.name) { continue }
+            if contains(shadowed_syms, "|" + t.name + "|") { continue }
+            let k = prefix + t.name
+            let canon = hir_canonical_symbol_provider(hir, ctx, src_pkg, t.name)
+            hir_record_reexport_candidate(candidates, ambiguous, k, canon + "." + t.name)
+            hir_record_ns_key(ns_keys, ns_seen, k)
+        }
+    }
+    for f in imports.funcs {
+        if f.pkg_name == src_pkg && str_eq(f.owner_type, "") {
+            child_shadowed = hir_add_shadowed_sym(child_shadowed, f.name)
+            if is_star && hir_pkg_has_direct_symbol(imports, rpkg, f.name) { continue }
+            if contains(shadowed_syms, "|" + f.name + "|") { continue }
+            let k = prefix + f.name
+            let canon = hir_canonical_symbol_provider(hir, ctx, src_pkg, f.name)
+            hir_record_reexport_candidate(candidates, ambiguous, k, canon + "." + f.name)
+            hir_record_ns_key(ns_keys, ns_seen, k)
+        }
+    }
+    for tr in imports.traits {
+        if tr.pkg_name == src_pkg {
+            child_shadowed = hir_add_shadowed_sym(child_shadowed, tr.name)
+            if is_star && hir_pkg_has_direct_symbol(imports, rpkg, tr.name) { continue }
+            if contains(shadowed_syms, "|" + tr.name + "|") { continue }
+            let k = prefix + tr.name
+            let canon = hir_canonical_symbol_provider(hir, ctx, src_pkg, tr.name)
+            hir_record_reexport_candidate(candidates, ambiguous, k, canon + "." + tr.name)
+            hir_record_ns_key(ns_keys, ns_seen, k)
+        }
+    }
+    for c in imports.consts {
+        if c.pkg_name == src_pkg {
+            child_shadowed = hir_add_shadowed_sym(child_shadowed, c.name)
+            if is_star && hir_pkg_has_direct_symbol(imports, rpkg, c.name) { continue }
+            if contains(shadowed_syms, "|" + c.name + "|") { continue }
+            let k = prefix + c.name
+            let canon = hir_canonical_symbol_provider(hir, ctx, src_pkg, c.name)
+            hir_record_reexport_candidate(candidates, ambiguous, k, canon + "." + c.name)
+            hir_record_ns_key(ns_keys, ns_seen, k)
+        }
+    }
+    // 2. Explicit selective re-exports published by src_pkg (`#reexport.<src_pkg>:<sym>`).
+    for entry in imports.access_keys {
+        if !str_starts_with(entry, "#reexport.") { continue }
+        let (epkg, esym, _rhs, ok) = hir_split_reexport_entry(entry, 10)
+        if !ok || epkg != src_pkg { continue }
+        child_shadowed = hir_add_shadowed_sym(child_shadowed, esym)
+        if is_star && hir_pkg_has_direct_symbol(imports, rpkg, esym) { continue }
+        if contains(shadowed_syms, "|" + esym + "|") { continue }
+        let k = prefix + esym
+        let (tpkg, tsym, status) = hir_reexport_lookup_chain(hir, src_pkg, esym)
+        if status == 3 || status == 2 {
+            let _ = ambiguous.insert(k, true)
+            hir_record_ns_key(ns_keys, ns_seen, k)
+            continue
+        }
+        if status == 1 {
+            let canon = hir_canonical_symbol_provider(hir, ctx, tpkg, tsym)
+            hir_record_reexport_candidate(candidates, ambiguous, k, canon + "." + tsym)
+            hir_record_ns_key(ns_keys, ns_seen, k)
+        }
+    }
+    // 3. Transitive namespace re-exports published by src_pkg (`#reexport_ns.<src_pkg>:*`).
+    for entry in imports.access_keys {
+        if !str_starts_with(entry, "#reexport_ns.") { continue }
+        let (epkg, en_alias, next_pkg, ok) = hir_split_reexport_entry(entry, 13)
+        if !ok || epkg != src_pkg || en_alias != "*" { continue }
+        hir_collect_reexport_ns_candidates(hir, ctx, imports, rpkg, ns_alias, next_pkg,
+            next_path, child_shadowed, candidates, ambiguous, ns_keys, ns_seen)
+    }
+}
+
+fn hir_remove_reexport_binding(ctx: HirResolveContext, q_reexp: String) -> void {
+    let _ = ctx.type_by_name.remove(q_reexp)
+    let _ = ctx.alias_by_name.remove(q_reexp)
+    let _ = ctx.alias_origins.remove(q_reexp)
+    let _ = ctx.func_by_name.remove(q_reexp)
+    let _ = ctx.exact_export_by_name.remove(q_reexp)
+    let _ = ctx.trait_by_name.remove(q_reexp)
+    let _ = ctx.global_by_name.remove(q_reexp)
+    let _ = ctx.const_ints.remove(q_reexp)
+}
+
+fn hir_split_reexport_entry(entry: String, pfx_len: i64) -> (String, String, String, bool) {
+    let n = str_len(entry)
+    let mut eq: i64 = -1
+    let mut ei: i64 = pfx_len
+    while ei < n {
+        if str_at(entry, ei) == 61 { eq = ei; break }
+        ei += 1
+    }
+    if eq <= pfx_len { return ("", "", "", false) }
+    let lhs = str_slice(entry, pfx_len, eq)
+    let rhs = str_slice(entry, eq + 1, n)
+    let mut colon: i64 = -1
+    let mut ci: i64 = 0
+    while ci < str_len(lhs) {
+        if str_at(lhs, ci) == 58 { colon = ci; break }
+        ci += 1
+    }
+    if colon <= 0 { return ("", "", "", false) }
+    return (str_slice(lhs, 0, colon), str_slice(lhs, colon + 1, str_len(lhs)), rhs, true)
+}
+
+fn hir_hydrate_trait_reexports(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> void {
+    // Pre-resolve unambiguous trait re-export bindings before Pass B so fields
+    // referencing `dyn facade.T` from existing/cached exports never bind HIR_NONE.
+    let ns_candidates = DomainMap[String, String].with_capacity(16)
+    let ns_ambiguous = DomainMap[String, bool].with_capacity(8)
+    let ns_keys = DomainVec[String].with_capacity(16)
+    let ns_seen = DomainMap[String, bool].with_capacity(16)
+    for entry in imports.access_keys {
+        if !str_starts_with(entry, "#reexport_ns.") { continue }
+        let (rpkg, ns_alias, target_pkg, ok) = hir_split_reexport_entry(entry, 13)
+        if !ok { continue }
+        hir_collect_reexport_ns_candidates(hir, ctx, imports, rpkg, ns_alias, target_pkg,
+            "|" + rpkg + "|", "|", ns_candidates, ns_ambiguous, ns_keys, ns_seen)
+    }
+    for k in ns_keys {
+        if ns_ambiguous.contains(k) { continue }
+        if let Some(q_target) = ns_candidates.get(k) {
+            let (tpkg, _tsym) = hir_split_qualified(q_target)
+            if hir_internal_module(tpkg) || hir.attributes.contains("#internal." + q_target) { continue }
+            if let Some(trid) = ctx.trait_by_name.get(q_target) {
+                if !ctx.trait_by_name.contains(k) {
+                    let _ = ctx.trait_by_name.insert(k, trid)
+                }
+            }
+        }
+    }
+    let mut pass: i64 = 0
+    while pass < 8 {
+        let mut progressed = false
+        for entry in imports.access_keys {
+            if !str_starts_with(entry, "#reexport.") { continue }
+            let (rpkg, rsym, _rhs, ok) = hir_split_reexport_entry(entry, 10)
+            if !ok { continue }
+            let q_reexp = rpkg + "." + rsym
+            let (tpkg, tsym, status) = hir_reexport_lookup_chain(hir, rpkg, rsym)
+            if status == 3 || status == 2 {
+                let _ = ctx.trait_by_name.remove(q_reexp)
+                continue
+            }
+            if status == 1 && !hir_internal_module(tpkg) && !ctx.trait_by_name.contains(q_reexp) {
+                let canon = hir_canonical_symbol_provider(hir, ctx, tpkg, tsym)
+                let q_target = canon + "." + tsym
+                if !hir.attributes.contains("#internal." + q_target) {
+                    if let Some(trid) = ctx.trait_by_name.get(q_target) {
+                        let _ = ctx.trait_by_name.insert(q_reexp, trid)
+                        progressed = true
+                    }
+                }
+            }
+        }
+        if !progressed { break }
+        pass += 1
+    }
+}
+
+fn hir_hydrate_reexports(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> void {
+    // Phase 1: Collect ALL namespace re-export candidates transitively first so
+    // competing direct or re-exported providers exporting the same symbol name
+    // are detected as ambiguous before any binding is installed into ctx.
+    let ns_candidates = DomainMap[String, String].with_capacity(32)
+    let ns_ambiguous = DomainMap[String, bool].with_capacity(8)
+    let ns_keys = DomainVec[String].with_capacity(32)
+    let ns_seen = DomainMap[String, bool].with_capacity(32)
+    for entry in imports.access_keys {
+        if !str_starts_with(entry, "#reexport_ns.") { continue }
+        let (rpkg, ns_alias, target_pkg, ok) = hir_split_reexport_entry(entry, 13)
+        if !ok { continue }
+        hir_collect_reexport_ns_candidates(hir, ctx, imports, rpkg, ns_alias, target_pkg,
+            "|" + rpkg + "|", "|", ns_candidates, ns_ambiguous, ns_keys, ns_seen)
+    }
+    for k in ns_keys {
+        if ns_ambiguous.contains(k) {
+            let _ = hir.attributes.insert("#reexport_ambig." + k, "1")
+            hir_remove_reexport_binding(ctx, k)
+            continue
+        }
+        if let Some(q_target) = ns_candidates.get(k) {
+            let (tpkg, tsym) = hir_split_qualified(q_target)
+            if hir_reexport_symbol_status(hir, ctx, tpkg, tsym) == 2 {
+                hir_bind_reexport_symbol(hir, ctx, k, q_target, tpkg, tsym)
+            }
+        }
+    }
+    // Phase 2: Hydrate explicit `#reexport.` entries in a bounded fixed-point loop
+    // (after namespace bindings exist, so even intermediate namespace targets resolve).
+    let mut pass: i64 = 0
+    while pass < 8 {
+        let mut progressed = false
+        for entry in imports.access_keys {
+            if !str_starts_with(entry, "#reexport.") { continue }
+            let (rpkg, rsym, _rhs, ok) = hir_split_reexport_entry(entry, 10)
+            if !ok { continue }
+            let q_reexp = rpkg + "." + rsym
+            let (tpkg, tsym, status) = hir_reexport_lookup_chain(hir, rpkg, rsym)
+            if status == 3 || status == 2 {
+                let _ = hir.attributes.insert("#reexport_ambig." + q_reexp, "1")
+                hir_remove_reexport_binding(ctx, q_reexp)
+                continue
+            }
+            if status == 1 && hir_reexport_symbol_status(hir, ctx, tpkg, tsym) == 2 {
+                let canon = hir_canonical_symbol_provider(hir, ctx, tpkg, tsym)
+                if !ctx.type_by_name.contains(q_reexp) &&
+                   !ctx.alias_by_name.contains(q_reexp) &&
+                   !ctx.func_by_name.contains(q_reexp) &&
+                   !ctx.trait_by_name.contains(q_reexp) &&
+                   !ctx.global_by_name.contains(q_reexp) &&
+                   !ctx.const_ints.contains(q_reexp) {
+                    hir_bind_reexport_symbol(hir, ctx, q_reexp, canon + "." + tsym, canon, tsym)
+                    progressed = true
+                }
+            }
+        }
+        if !progressed { break }
+        pass += 1
     }
 }
 
@@ -3413,7 +4322,13 @@ fn hir_type_needs_drop_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i6
     if kind == HIR_TY_INFER || kind == HIR_TY_UNKNOWN || kind == HIR_TY_ERROR || kind == HIR_TY_INVALID {
         return true
     }
-    if kind == HIR_TY_DYN { return true }
+    if kind == HIR_TY_DYN {
+        // These two verified interfaces borrow their targets. Keep ordinary
+        // dyn values conservative and let aggregates recurse through all fields.
+        if !hir.pool.manager_accepts(row.def_id, tid) && !hir.verified_mem_policy(row.def_id) { return true }
+        let tr = hir.traits.index_get(hir_i64(row.def_id))
+        return !contains("," + tr.parents + ",", ",NoDrop,")
+    }
     if kind == HIR_TY_MAYBE_UNINIT { return false }
     if kind == HIR_TY_OPT || kind == HIR_TY_ARRAY {
         return hir_type_needs_drop_depth(hir, fn_id, row.first, depth + 1, visited)
@@ -3443,51 +4358,85 @@ fn hir_type_needs_drop_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i6
             if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 || hir_type_has_explicit_drop(hir, td.type_id) {
                 return true
             }
-            let targs = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
-            defer targs.destroy()
-            let mut ai: i64 = 0
-            while ai < hir_i64(row.extra_len) {
-                targs.push(hir.pool.extra_at(row.extra_start + hir_u32(ai)))
-                ai += 1
-            }
-            if td.kind == HIR_TY_STRUCT && td.field_len > 0 {
-                let mut fi: i64 = 0
-                while fi < hir_i64(td.field_len) {
-                    let fidx = hir_i64(td.field_start) + fi
-                    if fidx >= hir.fields.len() { break }
-                    let fd = hir.fields.index_get(fidx)
-                    if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
-                        let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
-                        if hir_type_needs_drop_depth(hir, fn_id, fty, depth + 1, visited) { return true }
-                    }
-                    fi += 1
+            if row.extra_len > 0 {
+                let targs = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+                let mut ai: i64 = 0
+                while ai < hir_i64(row.extra_len) {
+                    targs.push(hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+                    ai += 1
                 }
-                return false
-            }
-            if td.kind == HIR_TY_ENUM && td.variant_len > 0 {
-                let mut vk: i64 = 0
-                while vk < hir_i64(td.variant_len) {
-                    let vidx = hir_i64(td.variant_start) + vk
-                    if vidx >= hir.variants.len() { break }
-                    let vd = hir.variants.index_get(vidx)
-                    let mut pk: i64 = 0
-                    while pk < hir_i64(vd.payload_len) {
-                        let pidx = hir_i64(vd.payload_start) + pk
-                        if pidx >= hir.extra_u32.len() { break }
-                        let raw_pty = hir.extra_u32.index_get(pidx)
-                        let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
-                        if hir_type_needs_drop_depth(hir, fn_id, pty, depth + 1, visited) { return true }
-                        pk += 1
+                if td.kind == HIR_TY_STRUCT && td.field_len > 0 {
+                    let mut fi: i64 = 0
+                    while fi < hir_i64(td.field_len) {
+                        let fidx = hir_i64(td.field_start) + fi
+                        if fidx >= hir.fields.len() { break }
+                        let fd = hir.fields.index_get(fidx)
+                        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
+                            let fty = hir_subst_type_list(hir, fd.type_id, targs)
+                            if hir_type_needs_drop_depth(hir, fn_id, fty, depth + 1, visited) { return true }
+                        }
+                        fi += 1
                     }
-                    vk += 1
+                    return false
                 }
-                return false
-            }
-            if row.extra_len > 0 && (td.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 {
-                let mut ti: i64 = 0
-                while ti < targs.len() {
-                    if hir_type_needs_drop_depth(hir, fn_id, targs.index_get(ti), depth + 1, visited) { return true }
-                    ti += 1
+                if td.kind == HIR_TY_ENUM && td.variant_len > 0 {
+                    let mut vk: i64 = 0
+                    while vk < hir_i64(td.variant_len) {
+                        let vidx = hir_i64(td.variant_start) + vk
+                        if vidx >= hir.variants.len() { break }
+                        let vd = hir.variants.index_get(vidx)
+                        let mut pk: i64 = 0
+                        while pk < hir_i64(vd.payload_len) {
+                            let pidx = hir_i64(vd.payload_start) + pk
+                            if pidx >= hir.extra_u32.len() { break }
+                            let raw_pty = hir.extra_u32.index_get(pidx)
+                            let pty = hir_subst_type_list(hir, raw_pty, targs)
+                            if hir_type_needs_drop_depth(hir, fn_id, pty, depth + 1, visited) { return true }
+                            pk += 1
+                        }
+                        vk += 1
+                    }
+                    return false
+                }
+                if (td.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 {
+                    let mut ti: i64 = 0
+                    while ti < targs.len() {
+                        if hir_type_needs_drop_depth(hir, fn_id, targs.index_get(ti), depth + 1, visited) { return true }
+                        ti += 1
+                    }
+                    return false
+                }
+            } else {
+                if td.kind == HIR_TY_STRUCT && td.field_len > 0 {
+                    let mut fi: i64 = 0
+                    while fi < hir_i64(td.field_len) {
+                        let fidx = hir_i64(td.field_start) + fi
+                        if fidx >= hir.fields.len() { break }
+                        let fd = hir.fields.index_get(fidx)
+                        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
+                            if hir_type_needs_drop_depth(hir, fn_id, fd.type_id, depth + 1, visited) { return true }
+                        }
+                        fi += 1
+                    }
+                    return false
+                }
+                if td.kind == HIR_TY_ENUM && td.variant_len > 0 {
+                    let mut vk: i64 = 0
+                    while vk < hir_i64(td.variant_len) {
+                        let vidx = hir_i64(td.variant_start) + vk
+                        if vidx >= hir.variants.len() { break }
+                        let vd = hir.variants.index_get(vidx)
+                        let mut pk: i64 = 0
+                        while pk < hir_i64(vd.payload_len) {
+                            let pidx = hir_i64(vd.payload_start) + pk
+                            if pidx >= hir.extra_u32.len() { break }
+                            let pty = hir.extra_u32.index_get(pidx)
+                            if hir_type_needs_drop_depth(hir, fn_id, pty, depth + 1, visited) { return true }
+                            pk += 1
+                        }
+                        vk += 1
+                    }
+                    return false
                 }
             }
         }
@@ -3497,21 +4446,50 @@ fn hir_type_needs_drop_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i6
 }
 
 pub fn hir_type_needs_drop_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId) -> bool {
+    if tid == HIR_NONE { return true }
+    if hir.pool.is_const_generic_param(tid) { return false }
+    let r0 = hir.pool.type_row(tid)
+    let k0 = r0.kind
+    if (r0.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return true }
+    if k0 == HIR_TY_PARAM {
+        return !hir_type_param_has_builtin_bound(hir, fn_id, r0.first, "NoDrop")
+    }
+    if k0 == HIR_TY_INFER || k0 == HIR_TY_UNKNOWN || k0 == HIR_TY_ERROR || k0 == HIR_TY_INVALID {
+        return true
+    }
+    if k0 == HIR_TY_DYN {
+        if !hir.pool.manager_accepts(r0.def_id, tid) && !hir.verified_mem_policy(r0.def_id) { return true }
+        let tr = hir.traits.index_get(hir_i64(r0.def_id))
+        return !contains("," + tr.parents + ",", ",NoDrop,")
+    }
+    if k0 != HIR_TY_OPT && k0 != HIR_TY_ARRAY && k0 != HIR_TY_RES &&
+       k0 != HIR_TY_TUPLE && k0 != HIR_TY_ERRUNION &&
+       k0 != HIR_TY_STRUCT && k0 != HIR_TY_ENUM {
+        return false
+    }
     let visited = DomainVec[u32].with_capacity(16)
-    defer visited.destroy()
+    defer visited.drop()
     return hir_type_needs_drop_depth(hir, fn_id, tid, 0, visited)
 }
 
-fn hir_copy_capability_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> u32 {
+// Cache only successful proofs within this query. A proof obtained at a
+// deeper level also fits the recursion budget at a shallower use. Active
+// entries still detect cycles, and unknown evidence is never reused.
+fn hir_copy_capability_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i64, visited: DomainMap[u32, i64]) -> u32 {
     if tid == HIR_NONE || depth > 64 { return HIR_COPY_UNKNOWN }
     if hir.pool.is_const_generic_param(tid) { return HIR_COPY_PROVEN_COPY }
-    let mut vi: i64 = 0
-    while vi < visited.len() {
-        if visited.index_get(vi) == tid { return HIR_COPY_UNKNOWN }
-        vi += 1
+    if let Some(proven_depth) = visited.get(tid) {
+        if proven_depth < 0 { return HIR_COPY_UNKNOWN }
+        if depth <= proven_depth { return HIR_COPY_PROVEN_COPY }
     }
-    visited.push(tid)
-    defer { let _ = visited.pop() }
+    let _ = visited.insert(tid, -1)
+    let result = hir_compute_copy_capability(hir, fn_id, tid, depth, visited)
+    if result == HIR_COPY_PROVEN_COPY { let _ = visited.insert(tid, depth) }
+    else { let _ = visited.remove(tid) }
+    return result
+}
+
+fn hir_compute_copy_capability(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i64, visited: DomainMap[u32, i64]) -> u32 {
     let row = hir.pool.type_row(tid)
     let kind = row.kind
     if (row.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return HIR_COPY_PROVEN_NON_COPY }
@@ -3575,66 +4553,106 @@ fn hir_copy_capability_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i6
                hir_type_has_explicit_drop(hir, td.type_id) {
                 return HIR_COPY_PROVEN_NON_COPY
             }
-            let targs = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
-            defer targs.destroy()
-            let mut ai: i64 = 0
-            while ai < hir_i64(row.extra_len) {
-                targs.push(hir.pool.extra_at(row.extra_start + hir_u32(ai)))
-                ai += 1
-            }
-            if td.kind == HIR_TY_STRUCT && td.field_len > 0 {
-                let mut evidence = HIR_COPY_PROVEN_COPY
-                let mut fi: i64 = 0
-                while fi < hir_i64(td.field_len) {
-                    let fidx = hir_i64(td.field_start) + fi
-                    if fidx >= hir.fields.len() { break }
-                    let fd = hir.fields.index_get(fidx)
-                    if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
-                        let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
-                        let part = hir_copy_capability_depth(hir, fn_id, fty, depth + 1, visited)
-                        if part == HIR_COPY_PROVEN_NON_COPY { return part }
-                        if part == HIR_COPY_UNKNOWN { evidence = part }
-                    }
-                    fi += 1
+            if row.extra_len > 0 {
+                let targs = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+                let mut ai: i64 = 0
+                while ai < hir_i64(row.extra_len) {
+                    targs.push(hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+                    ai += 1
                 }
-                return evidence
-            }
-            if td.kind == HIR_TY_ENUM && td.variant_len > 0 {
-                // Check ALL possible enum payloads; never relax based on constructed variant.
-                let mut evidence = HIR_COPY_PROVEN_COPY
-                let mut vk: i64 = 0
-                while vk < hir_i64(td.variant_len) {
-                    let vidx = hir_i64(td.variant_start) + vk
-                    if vidx >= hir.variants.len() { break }
-                    let vd = hir.variants.index_get(vidx)
-                    let mut pk: i64 = 0
-                    while pk < hir_i64(vd.payload_len) {
-                        let pidx = hir_i64(vd.payload_start) + pk
-                        if pidx >= hir.extra_u32.len() { break }
-                        let raw_pty = hir.extra_u32.index_get(pidx)
-                        let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
-                        let part = hir_copy_capability_depth(hir, fn_id, pty, depth + 1, visited)
-                        if part == HIR_COPY_PROVEN_NON_COPY { return part }
-                        if part == HIR_COPY_UNKNOWN { evidence = part }
-                        pk += 1
+                if td.kind == HIR_TY_STRUCT && td.field_len > 0 {
+                    let mut evidence = HIR_COPY_PROVEN_COPY
+                    let mut fi: i64 = 0
+                    while fi < hir_i64(td.field_len) {
+                        let fidx = hir_i64(td.field_start) + fi
+                        if fidx >= hir.fields.len() { break }
+                        let fd = hir.fields.index_get(fidx)
+                        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
+                            let fty = hir_subst_type_list(hir, fd.type_id, targs)
+                            let part = hir_copy_capability_depth(hir, fn_id, fty, depth + 1, visited)
+                            if part == HIR_COPY_PROVEN_NON_COPY { return part }
+                            if part == HIR_COPY_UNKNOWN { evidence = part }
+                        }
+                        fi += 1
                     }
-                    vk += 1
+                    return evidence
                 }
-                return evidence
-            }
-            // Opaque / imported generic nominal without hydrated fields.
-            if row.extra_len > 0 && (td.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 {
-                let mut evidence = HIR_COPY_PROVEN_COPY
-                let mut ti: i64 = 0
-                while ti < targs.len() {
-                    if hir.pool.tparam_is_value_sensitive(td.type_id, ti) {
-                        let part = hir_copy_capability_depth(hir, fn_id, targs.index_get(ti), depth + 1, visited)
-                        if part == HIR_COPY_PROVEN_NON_COPY { return part }
-                        if part == HIR_COPY_UNKNOWN { evidence = part }
+                if td.kind == HIR_TY_ENUM && td.variant_len > 0 {
+                    // Check ALL possible enum payloads; never relax based on constructed variant.
+                    let mut evidence = HIR_COPY_PROVEN_COPY
+                    let mut vk: i64 = 0
+                    while vk < hir_i64(td.variant_len) {
+                        let vidx = hir_i64(td.variant_start) + vk
+                        if vidx >= hir.variants.len() { break }
+                        let vd = hir.variants.index_get(vidx)
+                        let mut pk: i64 = 0
+                        while pk < hir_i64(vd.payload_len) {
+                            let pidx = hir_i64(vd.payload_start) + pk
+                            if pidx >= hir.extra_u32.len() { break }
+                            let raw_pty = hir.extra_u32.index_get(pidx)
+                            let pty = hir_subst_type_list(hir, raw_pty, targs)
+                            let part = hir_copy_capability_depth(hir, fn_id, pty, depth + 1, visited)
+                            if part == HIR_COPY_PROVEN_NON_COPY { return part }
+                            if part == HIR_COPY_UNKNOWN { evidence = part }
+                            pk += 1
+                        }
+                        vk += 1
                     }
-                    ti += 1
+                    return evidence
                 }
-                return evidence
+                // Opaque / imported generic nominal without hydrated fields.
+                if (td.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 {
+                    let mut evidence = HIR_COPY_PROVEN_COPY
+                    let mut ti: i64 = 0
+                    while ti < targs.len() {
+                        if hir.pool.tparam_is_value_sensitive(td.type_id, ti) {
+                            let part = hir_copy_capability_depth(hir, fn_id, targs.index_get(ti), depth + 1, visited)
+                            if part == HIR_COPY_PROVEN_NON_COPY { return part }
+                            if part == HIR_COPY_UNKNOWN { evidence = part }
+                        }
+                        ti += 1
+                    }
+                    return evidence
+                }
+            } else {
+                if td.kind == HIR_TY_STRUCT && td.field_len > 0 {
+                    let mut evidence = HIR_COPY_PROVEN_COPY
+                    let mut fi: i64 = 0
+                    while fi < hir_i64(td.field_len) {
+                        let fidx = hir_i64(td.field_start) + fi
+                        if fidx >= hir.fields.len() { break }
+                        let fd = hir.fields.index_get(fidx)
+                        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
+                            let part = hir_copy_capability_depth(hir, fn_id, fd.type_id, depth + 1, visited)
+                            if part == HIR_COPY_PROVEN_NON_COPY { return part }
+                            if part == HIR_COPY_UNKNOWN { evidence = part }
+                        }
+                        fi += 1
+                    }
+                    return evidence
+                }
+                if td.kind == HIR_TY_ENUM && td.variant_len > 0 {
+                    // Check ALL possible enum payloads; never relax based on constructed variant.
+                    let mut evidence = HIR_COPY_PROVEN_COPY
+                    let mut vk: i64 = 0
+                    while vk < hir_i64(td.variant_len) {
+                        let vidx = hir_i64(td.variant_start) + vk
+                        if vidx >= hir.variants.len() { break }
+                        let vd = hir.variants.index_get(vidx)
+                        let mut pk: i64 = 0
+                        while pk < hir_i64(vd.payload_len) {
+                            let pidx = hir_i64(vd.payload_start) + pk
+                            if pidx >= hir.extra_u32.len() { break }
+                            let pty = hir.extra_u32.index_get(pidx)
+                            let part = hir_copy_capability_depth(hir, fn_id, pty, depth + 1, visited)
+                            if part == HIR_COPY_PROVEN_NON_COPY { return part }
+                            if part == HIR_COPY_UNKNOWN { evidence = part }
+                            pk += 1
+                        }
+                        vk += 1
+                    }
+                    return evidence
+                }
             }
             return HIR_COPY_PROVEN_COPY
         }
@@ -3648,8 +4666,39 @@ fn hir_copy_capability_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i6
 // (KOV-2091, KOV-2148, KOV-2108, KOV-2081, KOV-2144). Never depends on ABI size,
 // target bit-width, optimization level, cost config, BitwiseCopy, NoDrop, Send/Sync, or Clone.
 pub fn hir_copy_capability_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId) -> u32 {
-    let visited = DomainVec[u32].with_capacity(16)
-    defer visited.destroy()
+    if tid == HIR_NONE { return HIR_COPY_UNKNOWN }
+    if hir.pool.is_const_generic_param(tid) { return HIR_COPY_PROVEN_COPY }
+    let r0 = hir.pool.type_row(tid)
+    let k0 = r0.kind
+    if (r0.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return HIR_COPY_PROVEN_NON_COPY }
+    if k0 == HIR_TY_STRING || k0 == HIR_TY_BYTES || k0 == HIR_TY_MEM ||
+       k0 == HIR_TY_INTERNAL_ERROR || k0 == HIR_TY_SLICE_MUT || k0 == HIR_TY_DYN {
+        return HIR_COPY_PROVEN_NON_COPY
+    }
+    if k0 == HIR_TY_REF && (r0.tag_bits == HIR_REF_MUT || r0.tag_bits == HIR_REF_SCOPED_MUT) {
+        return HIR_COPY_PROVEN_NON_COPY
+    }
+    if k0 == HIR_TY_FNPTR && (r0.tag_bits & (HIR_FN_KIND_ONCE_FN | HIR_FN_KIND_MUT_FN)) != 0 {
+        return HIR_COPY_PROVEN_NON_COPY
+    }
+    if k0 == HIR_TY_CLOSURE && (r0.sema_flags & HIR_TSEMA_COPY) == 0 {
+        return HIR_COPY_PROVEN_NON_COPY
+    }
+    if k0 == HIR_TY_PARAM {
+        if hir_type_param_has_builtin_bound(hir, fn_id, r0.first, "Copy") {
+            return HIR_COPY_PROVEN_COPY
+        }
+        return HIR_COPY_UNKNOWN
+    }
+    if k0 == HIR_TY_INFER || k0 == HIR_TY_UNKNOWN || k0 == HIR_TY_ERROR || k0 == HIR_TY_INVALID {
+        return HIR_COPY_UNKNOWN
+    }
+    if k0 != HIR_TY_OPT && k0 != HIR_TY_ARRAY && k0 != HIR_TY_MAYBE_UNINIT &&
+       k0 != HIR_TY_RES && k0 != HIR_TY_TUPLE && k0 != HIR_TY_ERRUNION &&
+       k0 != HIR_TY_STRUCT && k0 != HIR_TY_ENUM {
+        return HIR_COPY_PROVEN_COPY
+    }
+    let visited = DomainMap[u32, i64].new()
     return hir_copy_capability_depth(hir, fn_id, tid, 0, visited)
 }
 
@@ -3669,3 +4718,38 @@ pub fn hir_is_copy_unknown_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId) -> bo
     return hir_copy_capability_in_fn(hir, fn_id, tid) == HIR_COPY_UNKNOWN
 }
 
+// SDK metadata records contain immutable strings and plain values.
+// This is a call snapshot only, never evidence for a generic Copy bound.
+pub fn sdk_record_snapshot(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 16 { return false }
+    if tid == HIR_TID_STRING { return true }
+    let row = hir.pool.type_row(tid)
+    // A nested mutable slice carries access to the same backing storage
+    // when its enclosing SDK record is passed by value.
+    if depth > 0 && row.kind == HIR_TY_SLICE_MUT { return true }
+    if row.kind == HIR_TY_ARRAY && !hir.pool.is_unique(tid) {
+        return sdk_record_snapshot(hir, row.first, depth + 1)
+    }
+    if row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM {
+        return depth > 0 && hir.pool.copy_evidence(tid) == HIR_COPY_PROVEN_COPY
+    }
+    if row.def_id == HIR_NONE || hir_i64(row.def_id) >= hir.types.len() || hir.pool.is_unique(tid) { return false }
+    let td = hir.types.index_get(hir_i64(row.def_id))
+    if td.type_param_len != 0 || hir_type_has_explicit_drop(hir, tid) { return false }
+    if row.kind == HIR_TY_ENUM {
+        for i in 0..hir_i64(td.variant_len) {
+            let variant = hir.variants.index_get(hir_i64(td.variant_start) + i)
+            for j in 0..hir_i64(variant.payload_len) {
+                let payload = hir.extra_u32.index_get(hir_i64(variant.payload_start) + j)
+                if !sdk_record_snapshot(hir, payload, depth + 1) { return false }
+            }
+        }
+        return td.variant_len > 0
+    }
+    if td.field_len == 0 { return false }
+    for i in 0..hir_i64(td.field_len) {
+        let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if !sdk_record_snapshot(hir, field.type_id, depth + 1) { return false }
+    }
+    return true
+}

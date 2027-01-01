@@ -6,7 +6,11 @@
 
 package stage1.rts.hir_capture
 
-import stage1.kova_hir_model.{HIR_EFF_IO, HirFunc, TypedHir}
+import stage1.kova_hir_model.{
+    HIR_EFF_EFFECTS_OF, HIR_EFF_IMPURE, HIR_EFF_INFERRED_SUSPEND, HIR_EFF_IO,
+    HIR_EFF_MAY_IO, HIR_EFF_MAY_SUSPEND, HIR_EFF_MUT_GLOBAL, HirFunc, TypedHir,
+}
+import stage1.kova_hir_pool.{HIR_NONE}
 import stage1.rts.dep_graph.{
     RTS_PIR_CALL_RESOLVED,
     RtaGlobalBinding,
@@ -44,6 +48,61 @@ fn hir_func_index(hir: TypedHir, def_id: u32) -> i64 {
 
 fn hir_func_symbol(hir: TypedHir, func: HirFunc) -> String {
     return hir.module.pkg_name + "::" + hir.pool.sym_text(func.name_sym)
+}
+
+const RTS_SCALAR_CMP_FORBIDDEN_EFF: u64 =
+    HIR_EFF_IO | HIR_EFF_MAY_IO | HIR_EFF_IMPURE |
+    HIR_EFF_MUT_GLOBAL | HIR_EFF_MAY_SUSPEND | HIR_EFF_INFERRED_SUSPEND |
+    HIR_EFF_EFFECTS_OF
+
+fn hir_is_scalar_cmp_type(key: String) -> bool {
+    return key == "i8" || key == "i16" || key == "i32" || key == "i64" ||
+        key == "i128" || key == "isize" || key == "u8" || key == "u16" ||
+        key == "u32" || key == "u64" || key == "u128" || key == "usize" ||
+        key == "f32" || key == "f64" || key == "bool" || key == "char" ||
+        key == "String"
+}
+
+fn hir_is_scalar_cmp_method(name: String) -> bool {
+    return name == "eq" || name == "ne" || name == "cmp" || name == "partial_cmp" ||
+        name == "lt" || name == "le" || name == "gt" || name == "ge"
+}
+
+fn hir_pure_scalar_cmp_target(hir: TypedHir, func: HirFunc) -> String {
+    if !func.is_imported || func.is_generic || func.is_extern ||
+       func.link_sym == HIR_NONE || func.owner_type_id == HIR_NONE ||
+       (func.effect_flags & RTS_SCALAR_CMP_FORBIDDEN_EFF) != 0 {
+        return ""
+    }
+    let Some(pkg) = hir.attributes.get("$fn_pkg$" + fmt_u64(builtin.to[u64](func.def_id))) else {
+        return ""
+    }
+    if pkg != "std.cmp" { return "" }
+    let owner_key = hir.pool.canonical_type_key(func.owner_type_id)
+    if !hir_is_scalar_cmp_type(owner_key) { return "" }
+    let method = hir.pool.sym_text(func.name_sym)
+    if !hir_is_scalar_cmp_method(method) { return "" }
+    let qual = owner_key + "." + method
+    if hir.pool.sym_text(func.link_sym) != "kova_fn_std_cmp__" + qual { return "" }
+    return "std.cmp::scalar::" + qual
+}
+
+const RTS_TAINTED_EFF_MASK: u64 =
+    HIR_EFF_IO | HIR_EFF_MAY_IO | HIR_EFF_IMPURE | HIR_EFF_MUT_GLOBAL
+
+fn hir_call_target_symbol(hir: TypedHir, func: HirFunc) -> String {
+    let scalar_cmp = hir_pure_scalar_cmp_target(hir, func)
+    if scalar_cmp != "" { return scalar_cmp }
+    if func.is_imported {
+        let name = hir.pool.sym_text(func.name_sym)
+        if let Some(imp_pkg) = hir.attributes.get("$fn_pkg$" + fmt_u64(builtin.to[u64](func.def_id))) {
+            if imp_pkg != "" && imp_pkg != hir.module.pkg_name {
+                return imp_pkg + "::" + name
+            }
+        }
+        return "<imported>::" + name
+    }
+    return hir_func_symbol(hir, func)
 }
 
 fn hir_layout_fingerprint(hir: TypedHir) -> String {
@@ -155,7 +214,7 @@ fn rts_capture_hir_module_with_hashes(hir: TypedHir, hashes: DomainVec[RtsBodyHa
             if edge.caller_fn_id == func.def_id {
                 let target_index = hir_func_index(hir, edge.callee_fn_id)
                 let target_symbol = if target_index >= 0 {
-                    hir_func_symbol(hir, hir.funcs.index_get(target_index))
+                    hir_call_target_symbol(hir, hir.funcs.index_get(target_index))
                 } else { "" }
                 let target_pod = if target_index >= 0 { func_to_pod.index_get(target_index) } else { -1 }
                 insts.push(RtsPirInst {
@@ -187,7 +246,6 @@ fn rts_capture_hir_module_with_hashes(hir: TypedHir, hashes: DomainVec[RtsBodyHa
 
 pub fn rts_capture_hir_module(hir: TypedHir) -> Result[RtsPirModule, String] {
     let hashes = DomainVec[RtsBodyHash].new()
-    defer hashes.destroy()
     return rts_capture_hir_module_with_hashes(hir, hashes)
 }
 
@@ -196,9 +254,9 @@ fn rts_analyze_hir_module(hir: TypedHir, hashes: DomainVec[RtsBodyHash]) -> Resu
     let mut fi = 0
     while fi < hir.funcs.len() {
         let func = hir.funcs.index_get(fi)
-        if (func.effect_flags & HIR_EFF_IO) != 0 {
+        if (func.effect_flags & RTS_TAINTED_EFF_MASK) != 0 {
             extra_taints.push(RtsTaintOverride {
-                symbol: hir_func_symbol(hir, func),
+                symbol: hir_call_target_symbol(hir, func),
                 taint_flags: TAINT_UNCACHEABLE_IO,
             })
         }
@@ -228,7 +286,6 @@ fn rts_analyze_hir_module(hir: TypedHir, hashes: DomainVec[RtsBodyHash]) -> Resu
 
 pub fn rts_analyze_hir(hir: TypedHir) -> Result[RtsAnalysisOutput, String] {
     let hashes = DomainVec[RtsBodyHash].new()
-    defer hashes.destroy()
     return rts_analyze_hir_module(hir, hashes)
 }
 

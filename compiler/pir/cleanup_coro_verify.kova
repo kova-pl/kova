@@ -5,12 +5,13 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST,
     CBPIR_OP_EXPR_STMT, CBPIR_OP_FIELD, CBPIR_OP_FN_ADDR, CBPIR_OP_JUMP, CBPIR_OP_MATCH,
     CBPIR_OP_MATCH_ARM, CBPIR_OP_NE, CBPIR_OP_RETURN, CBPIR_OP_STORE, CBPIR_OP_SWITCH,
-    CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_XTAG_VALUE, CbpirInst, CbpirInternPool, CbpirPod,
+    CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_TY_ARRAY, CBPIR_XTAG_VALUE, CbpirInst, CbpirInternPool, CbpirPod,
 }
 import stage1.pir.pir_coro_frame.{
-    CORO_CLEANUP_DEFER, CORO_FLD_CLEANUP_MASK, CORO_HDR_DESTROY_FN, CORO_HDR_STATE,
-    PirCoroPlan, cf_i64,
+    CORO_CLEANUP_DEFER, CORO_FLD_FIRST_PAYLOAD, CORO_HDR_DESTROY_FN, CORO_HDR_STATE,
+    PirCoroPlan, cf_i64, cf_u32,
 }
+import stage1.pir.pir_coro_layout.{cleanup_bit, cleanup_word_count, storage_fits, storage_shape}
 import stage1.storage.vec.{DomainVec}
 
 fn ccv_inst(pool: CbpirInternPool, pod: CbpirPod, id: u32) -> Option[CbpirInst] {
@@ -44,26 +45,26 @@ fn ccv_store_field(pool: CbpirInternPool, pod: CbpirPod, ins: CbpirInst, frame_t
     return ccv_frame_field(pool, pod, addr.op0, frame_ty)
 }
 
-fn ccv_mask_test(pool: CbpirInternPool, pod: CbpirPod, id: u32, frame_ty: u32) -> u64 {
+fn ccv_mask_test(pool: CbpirInternPool, pod: CbpirPod, id: u32, frame_ty: u32, word: u32) -> u64 {
     let cmp = ccv_inst(pool, pod, id) ?? { return 0 }
     if cmp.opcode != CBPIR_OP_NE || (ccv_const(pool, pod, cmp.op1) ?? { 1 }) != 0 { return 0 }
     let masked = ccv_inst(pool, pod, cmp.op0) ?? { return 0 }
     if masked.opcode != CBPIR_OP_BIT_AND ||
-        ccv_frame_field(pool, pod, masked.op0, frame_ty) != CORO_FLD_CLEANUP_MASK { return 0 }
+        ccv_frame_field(pool, pod, masked.op0, frame_ty) != word { return 0 }
     return ccv_const(pool, pod, masked.op1) ?? { 0 }
 }
 
-fn ccv_mask_update(pool: CbpirInternPool, pod: CbpirPod, ins: CbpirInst, frame_ty: u32, op: u16, bits: u64) -> bool {
-    if ccv_store_field(pool, pod, ins, frame_ty) != CORO_FLD_CLEANUP_MASK { return false }
+fn ccv_mask_update(pool: CbpirInternPool, pod: CbpirPod, ins: CbpirInst, frame_ty: u32, word: u32, op: u16, bits: u64) -> bool {
+    if ccv_store_field(pool, pod, ins, frame_ty) != word { return false }
     let val = ccv_inst(pool, pod, ins.op1) ?? { return false }
-    return val.opcode == op && ccv_frame_field(pool, pod, val.op0, frame_ty) == CORO_FLD_CLEANUP_MASK &&
+    return val.opcode == op && ccv_frame_field(pool, pod, val.op0, frame_ty) == word &&
         (ccv_const(pool, pod, val.op1) ?? { 0 }) == bits
 }
 
 // Raw split pods have explicit CFG terminators. On an unstarted frame the
 // cleanup mask and dispatch state are both zero, so every mask test bypasses
 // its action and the destroy state switch follows its default edge.
-fn ccv_reachable(pool: CbpirInternPool, pod: CbpirPod, start: u32, stop: u32, frame_ty: u32, unstarted: bool) -> DomainVec[bool] {
+fn ccv_reachable(pool: CbpirInternPool, pod: CbpirPod, start: u32, stop: u32, plan: PirCoroPlan, unstarted: bool) -> DomainVec[bool] {
     let mut seen = DomainVec[bool].with_capacity(cf_i64(pod.blocks_len))
     let work = DomainVec[u32].with_capacity(8)
     defer work.drop()
@@ -77,14 +78,21 @@ fn ccv_reachable(pool: CbpirInternPool, pod: CbpirPod, start: u32, stop: u32, fr
             let id = if k == cf_i64(blk.insts_len) { blk.tail_inst } else { ccv_extra(pool, blk.insts_start, k) }
             let ins = ccv_inst(pool, pod, id) ?? { continue }
             if ins.opcode == CBPIR_OP_BRANCH {
-                if !unstarted || ccv_mask_test(pool, pod, ins.op0, frame_ty) == 0 { work.push(ins.op1) }
+                let mut inactive = false
+                if unstarted {
+                    for w in 0..cleanup_word_count(plan.cleanups.len()) {
+                        let field = plan.physical_field(plan.cleanup_field(cf_u32(64 * w)))
+                        if ccv_mask_test(pool, pod, ins.op0, plan.frame_ptr_type_id, field) != 0 { inactive = true }
+                    }
+                }
+                if !inactive { work.push(ins.op1) }
                 work.push(ins.op2)
                 break
             }
             if ins.opcode == CBPIR_OP_JUMP { work.push(ins.op0); break }
             if ins.opcode == CBPIR_OP_SWITCH {
                 work.push(ccv_extra(pool, ins.op0, 0))
-                if !unstarted || ccv_frame_field(pool, pod, ins.op2, frame_ty) != CORO_HDR_STATE {
+                if !unstarted || ccv_frame_field(pool, pod, ins.op2, plan.frame_ptr_type_id) != CORO_HDR_STATE {
                     let mut pos: i64 = 2
                     while pos < cf_i64(ins.op1) {
                         work.push(ccv_extra(pool, ins.op0, pos))
@@ -136,7 +144,7 @@ fn ccv_original_drops(pool: CbpirInternPool, plan: PirCoroPlan, pod: CbpirPod, r
                 }
                 let slot = if arg.opcode == CBPIR_OP_VAR { plan.local_slot_by_sym.get(arg.op0) ?? { CBPIR_NONE } }
                     else { CBPIR_NONE }
-                drops.push(CcvDrop { callee: call.op2, span: call.span_id, frame_field: slot })
+                drops.push(CcvDrop { callee: call.op2, span: call.span_id, frame_field: plan.physical_field(slot) })
             }
         }
     }
@@ -164,19 +172,19 @@ fn ccv_has_drop(pool: CbpirInternPool, pod: CbpirPod, seen: DomainVec[bool], dro
 }
 
 fn ccv_cancel_site(pool: CbpirInternPool, pod: CbpirPod, reachable: DomainVec[bool],
-                   frame_ty: u32, bit: u64) -> Option[(u32, u32)] {
+                   frame_ty: u32, word: u32, bit: u64) -> Option[(u32, u32)] {
     for b in 0..cf_i64(pod.blocks_len) {
         if !reachable.index_get(b) { continue }
         let blk = pool.blocks.index_get(cf_i64(pod.blocks_start) + b)
         for k in 0..cf_i64(blk.insts_len) + 1 {
             let id = if k == cf_i64(blk.insts_len) { blk.tail_inst } else { ccv_extra(pool, blk.insts_start, k) }
             let ins = ccv_inst(pool, pod, id) ?? { continue }
-            if ins.opcode != CBPIR_OP_BRANCH || ccv_mask_test(pool, pod, ins.op0, frame_ty) != bit ||
+            if ins.opcode != CBPIR_OP_BRANCH || ccv_mask_test(pool, pod, ins.op0, frame_ty, word) != bit ||
                 ins.op1 >= pod.blocks_len || ins.op2 >= pod.blocks_len || ins.op1 == ins.op2 { continue }
             let arm = pool.blocks.index_get(cf_i64(pod.blocks_start) + cf_i64(ins.op1))
             for j in 0..cf_i64(arm.insts_len) {
                 let clear = ccv_inst(pool, pod, ccv_extra(pool, arm.insts_start, j)) ?? { continue }
-                if ccv_mask_update(pool, pod, clear, frame_ty, CBPIR_OP_BIT_AND, ~bit) { return Some((ins.op1, ins.op2)) }
+                if ccv_mask_update(pool, pod, clear, frame_ty, word, CBPIR_OP_BIT_AND, ~bit) { return Some((ins.op1, ins.op2)) }
             }
         }
     }
@@ -185,7 +193,11 @@ fn ccv_cancel_site(pool: CbpirInternPool, pod: CbpirPod, reachable: DomainVec[bo
 
 pub fn cleanup_verify_coro_frame(pool: CbpirInternPool, plan: PirCoroPlan, init: u32, resume: u32,
                                 destroy: u32) -> Result[void, String] {
-    let orig = pool.pods.index_get(cf_i64(plan.pod_idx))
+    return check_original_cleanup(pool, pool.pods.index_get(cf_i64(plan.pod_idx)), plan, init, resume, destroy)
+}
+
+pub fn check_original_cleanup(pool: CbpirInternPool, orig: CbpirPod, plan: PirCoroPlan,
+                              init: u32, resume: u32, destroy: u32) -> Result[void, String] {
     let name = pool.sym_str(pool.funcs.index_get(cf_i64(plan.fn_id)).name_sym)
     let loc = "cleanup_obligations: leaked_cleanup at " + name
     let init_fn = pool.funcs.index_get(cf_i64(init))
@@ -200,56 +212,122 @@ pub fn cleanup_verify_coro_frame(pool: CbpirInternPool, plan: PirCoroPlan, init:
     let resume_pod = pool.pods.index_get(cf_i64(resume_fn.pod_index))
     let destroy_pod = pool.pods.index_get(cf_i64(destroy_fn.pod_index))
     let frame_ty = plan.frame_ptr_type_id
-    let mut zero_mask = false
+    let mut zero_words: i64 = 0
     let mut zero_state = false
     let mut destroy_address = false
     for i in 0..cf_i64(init_pod.insts_len) {
         let ins = pool.insts.index_get(cf_i64(init_pod.insts_start) + i)
         let field = ccv_store_field(pool, init_pod, ins, frame_ty)
-        if field == CORO_FLD_CLEANUP_MASK { zero_mask = (ccv_const(pool, init_pod, ins.op1) ?? { 1 }) == 0 }
+        if zero_words < cleanup_word_count(plan.cleanups.len()) &&
+            field == plan.physical_field(plan.cleanup_field(cf_u32(zero_words * 64))) &&
+            (ccv_const(pool, init_pod, ins.op1) ?? { 1 }) == 0 { zero_words += 1 }
         if field == CORO_HDR_STATE { zero_state = (ccv_const(pool, init_pod, ins.op1) ?? { 1 }) == 0 }
         if field == CORO_HDR_DESTROY_FN {
             let addr = ccv_inst(pool, init_pod, ins.op1) ?? { continue }
             destroy_address = addr.opcode == CBPIR_OP_FN_ADDR && addr.op0 == destroy
         }
     }
-    if !zero_mask || !zero_state || !destroy_address {
+    if zero_words != cleanup_word_count(plan.cleanups.len()) || !zero_state || !destroy_address {
         return Err(loc + " unstarted frame must have a zero cleanup mask and its own destroy entry")
     }
-    let reachable = ccv_reachable(pool, destroy_pod, destroy_pod.entry_block, CBPIR_NONE, frame_ty, false)
-    let unstarted = ccv_reachable(pool, destroy_pod, destroy_pod.entry_block, CBPIR_NONE, frame_ty, true)
+    let resume_reachable = ccv_reachable(pool, resume_pod, resume_pod.entry_block, CBPIR_NONE, plan, false)
+    defer resume_reachable.drop()
+    let reachable = ccv_reachable(pool, destroy_pod, destroy_pod.entry_block, CBPIR_NONE, plan, false)
+    let unstarted = ccv_reachable(pool, destroy_pod, destroy_pod.entry_block, CBPIR_NONE, plan, true)
     defer reachable.drop()
     defer unstarted.drop()
     for i in 0..plan.cleanups.len() {
         let site = plan.cleanups.index_get(i)
+        let word = plan.physical_field(plan.cleanup_field(site.bit_idx))
+        let bit = cleanup_bit(site.bit_idx)
+        let (run, skip) = ccv_cancel_site(pool, destroy_pod, reachable, frame_ty, word, bit) ?? {
+            return Err(loc + " cancellation is missing an installed cleanup-mask action")
+        }
+        if unstarted.index_get(cf_i64(run)) {
+            return Err("cleanup_obligations: premature_reuse at " + name + " unstarted cleanup arm")
+        }
+        let mut installed = false
+        let registration = ccv_inst(pool, orig, site.orig_inst) ?? { return Err(loc + " missing original defer") }
+        for b in 0..cf_i64(resume_pod.blocks_len) {
+            if installed { break }
+            if !resume_reachable.index_get(b) { continue }
+            let block = pool.blocks.index_get(cf_i64(resume_pod.blocks_start) + b)
+            for j in 0..cf_i64(block.insts_len) {
+                let ins = ccv_inst(pool, resume_pod, ccv_extra(pool, block.insts_start, j)) ?? { continue }
+                if (site.kind != CORO_CLEANUP_DEFER || ins.span_id == registration.span_id) &&
+                    ccv_mask_update(pool, resume_pod, ins, frame_ty, word, CBPIR_OP_BIT_OR, bit) {
+                    installed = true
+                    break
+                }
+            }
+        }
+        if !installed { return Err(loc + " resume never installs the capture cleanup") }
         if site.kind != CORO_CLEANUP_DEFER { continue }
         let drops = ccv_original_drops(pool, plan, orig, site.blk_local)
         defer drops.drop()
         if drops.is_empty() { continue }
-        let bit: u64 = 1 << builtin.to[u64](site.bit_idx)
-        let (run, skip) = ccv_cancel_site(pool, destroy_pod, reachable, frame_ty, bit) ?? {
-            return Err(loc + " cancellation is missing an installed cleanup-mask action")
-        }
-        let mut installed = false
-        let registration = ccv_inst(pool, orig, site.orig_inst) ?? { return Err(loc + " missing original defer") }
-        for j in 0..cf_i64(resume_pod.insts_len) {
-            let ins = pool.insts.index_get(cf_i64(resume_pod.insts_start) + j)
-            if ins.span_id == registration.span_id && ccv_mask_update(pool, resume_pod, ins, frame_ty, CBPIR_OP_BIT_OR, bit) {
-                installed = true
-            }
-        }
-        if !installed { return Err(loc + " resume never installs the capture cleanup") }
-        let action = ccv_reachable(pool, destroy_pod, run, skip, frame_ty, false)
+        let action = ccv_reachable(pool, destroy_pod, run, skip, plan, false)
         defer action.drop()
         for d in 0..drops.len() {
             let drop = drops.index_get(d)
             if !ccv_has_drop(pool, destroy_pod, action, drop, frame_ty) {
                 return Err(loc + " cancellation lost the destructor for a captured value")
             }
-            if unstarted.index_get(cf_i64(run)) || ccv_has_drop(pool, destroy_pod, unstarted, drop, frame_ty) {
+            if ccv_has_drop(pool, destroy_pod, unstarted, drop, frame_ty) {
                 return Err("cleanup_obligations: premature_reuse at " + name + " an unstarted frame can drop a capture")
             }
         }
+    }
+    return Ok(void)
+}
+
+// Check the committed field table independently of the coloring order. A
+// logical slot remains typed even when the physical field is a larger union.
+pub fn verify_frame_layout(pool: CbpirInternPool, plan: PirCoroPlan) -> Result[void, String] {
+    let ty = pool.types.index_get(cf_i64(plan.frame_type_id))
+    if !plan.children.is_empty() {
+        if plan.child_field < CORO_FLD_FIRST_PAYLOAD || plan.child_field >= ty.extra_len {
+            return Err("pir_coro: missing embedded activation")
+        }
+        let child = pool.fields.index_get(cf_i64(ty.extra_start + plan.child_field))
+        if child.align < 16 || pool.types.index_get(cf_i64(child.type_id)).kind != CBPIR_TY_ARRAY {
+            return Err("pir_coro: invalid embedded activation region")
+        }
+    }
+    let n = plan.slots.len()
+    if plan.physical.len() != n + cleanup_word_count(plan.cleanups.len()) - 1 {
+        return Err("pir_coro: incomplete frame mapping")
+    }
+    let heads = DomainVec[i64].with_capacity(cf_i64(ty.extra_len)); defer heads.drop()
+    let links = DomainVec[i64].with_capacity(n); defer links.drop()
+    for _ in 0..cf_i64(ty.extra_len) { heads.push(-1) }
+    for i in 0..plan.physical.len() {
+        let idx = plan.physical.index_get(i)
+        links.push(-1)
+        if idx == CBPIR_NONE {
+            if i >= n || plan.live.persistent.index_get(i) { return Err("pir_coro: missing live frame value") }
+            continue
+        }
+        if idx == plan.child_field || idx < CORO_FLD_FIRST_PAYLOAD || idx >= ty.extra_len { return Err("pir_coro: invalid storage field") }
+        let field = pool.fields.index_get(cf_i64(ty.extra_start + idx))
+        if i < n {
+            let logical = plan.slots.index_get(i)
+            let need = storage_shape(pool, plan.shapes, logical.type_id, 0)
+            if field.align < need.alignment || field.align > ty.align ||
+                (field.type_id != logical.type_id && !storage_fits(storage_shape(pool, plan.shapes, field.type_id, 0), need)) {
+                return Err("pir_coro: incompatible slot size or alignment")
+            }
+        }
+        let head = heads.index_get(cf_i64(idx))
+        let mut prev = head
+        while prev >= 0 {
+            if i >= n || plan.live.interferes(i, prev) {
+                return Err("pir_coro: overlapping resume or destroy lifetimes")
+            }
+            prev = links.index_get(prev)
+        }
+        let _ = links.set(i, head)
+        let _ = heads.set(cf_i64(idx), i)
     }
     return Ok(void)
 }

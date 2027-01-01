@@ -176,7 +176,7 @@ pub fn x64_fits_i32(v: i64) -> bool {
 impl X64CodeBuf {
     pub fn with_capacity(bytes_cap: i64) -> Result[X64CodeBuf, DirectError] {
         let cap = if bytes_cap < 64 { 64 } else { bytes_cap }
-        let buf = DomainBytes.try_with_capacity(cap) catch {
+        let buf = DomainBytes.owned_with_capacity(cap) catch {
             return Err(DirectError.Encode("oom x64 code buffer"))
         }
         let labels = DomainVec[Option[i32]].try_with_capacity(16) catch {
@@ -397,6 +397,28 @@ impl X64CodeBuf {
         self.modrm(3, 2, reg.low3())
     }
 
+    pub fn call_mem(self, base: X64Reg, disp: i64) {
+        self.rex(false, 0, 0, base.code(), false)
+        self.emit_u8(0xFF)
+        self.mem_modrm(2, base, disp)
+    }
+
+    pub fn and_rsp_16(self) {
+        self.emit_u8(0x48)
+        self.emit_u8(0x83)
+        self.emit_u8(0xE4)
+        self.emit_u8(0xF0)
+    }
+
+    pub fn cqo(self) {
+        self.emit_u8(0x48)
+        self.emit_u8(0x99)
+    }
+
+    pub fn cdq(self) {
+        self.emit_u8(0x99)
+    }
+
     pub fn jmp_reg(self, reg: X64Reg) {
         if reg.is_ext() { self.emit_u8(0x41) }
         self.emit_u8(0xFF)
@@ -502,6 +524,18 @@ impl X64CodeBuf {
         })
     }
 
+    // `mov dst, qword ptr [rip + sym@GOTPCREL]` (Linux x86_64 PIE/PIC external address load).
+    pub fn mov_r64_rip_got_sym(self, dst: X64Reg, sym_id: u32) {
+        self.rex(true, dst.code(), 0, 0, false)
+        self.emit_u8(0x8B)
+        self.modrm(0, dst.low3(), 5)
+        let rel_off = self.base_offset + self.buf.len()
+        self.emit_i32(0)
+        self.relocs.push(ObjRelocEntry {
+            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64GotPcRel, addend: -4,
+        })
+    }
+
     // --- Memory Loads & Stores ---
     pub fn load_mem(self, dst: X64Reg, base: X64Reg, disp: i64, size_bytes: i64, signed: bool) {
         if size_bytes == 1 {
@@ -589,6 +623,28 @@ impl X64CodeBuf {
             self.modrm(3, 5, reg.low3())
             self.emit_i32(imm)
         }
+    }
+
+    // Immediate 64-bit ALU op (`ALU_ADD`, `ALU_OR`, `ALU_AND`, `ALU_SUB`, `ALU_XOR`, `ALU_CMP`).
+    pub fn alu_ri64(self, op: u8, reg: X64Reg, imm: i64) {
+        self.rex(true, 0, 0, reg.code(), false)
+        if x64_fits_i8(imm) {
+            self.emit_u8(0x83)
+            self.modrm(3, op & 7, reg.low3())
+            self.emit_b(imm & 255)
+        } else {
+            self.emit_u8(0x81)
+            self.modrm(3, op & 7, reg.low3())
+            self.emit_i32(imm)
+        }
+    }
+
+    // Bit Scan Forward (64-bit): writes index of least-significant set bit of `src` into `dst`.
+    pub fn bsf_r64(self, dst: X64Reg, src: X64Reg) {
+        self.rex(true, dst.code(), 0, src.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0xBC)
+        self.modrm(3, dst.low3(), src.low3())
     }
 
     pub fn cmp_ri(self, reg: X64Reg, imm: i64, bits: i64) {
@@ -956,6 +1012,18 @@ impl X64CodeBuf {
         self.emit_u8(0x0F)
         self.emit_u8(0xAE)
         self.emit_u8(0xF0)
+    }
+
+    pub fn lfence(self) {
+        self.emit_u8(0x0F)
+        self.emit_u8(0xAE)
+        self.emit_u8(0xE8)
+    }
+
+    pub fn sfence(self) {
+        self.emit_u8(0x0F)
+        self.emit_u8(0xAE)
+        self.emit_u8(0xF8)
     }
 
     pub fn pause(self) {

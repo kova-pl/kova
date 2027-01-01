@@ -8,14 +8,14 @@ import stage1.kova_hir_pool.{
     HIR_NONE, HIR_TID_I64,
     HIR_TY_PTR, HIR_TY_PTR_MUT,
     HIR_TSEMA_THREAD_BOUND,
-    HIR_FN_KIND_FN, HIR_FN_KIND_MUT_FN, HIR_FN_KIND_ONCE_FN,
+    HIR_FN_KIND_FN, HIR_FN_KIND_MUT_FN, HIR_FN_KIND_ONCE_FN, HIR_FN_KIND_SEND,
     hir_i64,
 }
 import stage1.kova_hir_model.{
     TypedHir,
     HIR_CAP_MOVE,
     HIR_INVOKE_SHARED, HIR_INVOKE_EXCLUSIVE, HIR_INVOKE_ONCE,
-    HIR_XFER_SEND, HIR_XFER_THREAD_BOUND,
+    HIR_XFER_SEND,
 }
 import stage1.kova_hir_borrow.{lower_source_to_hir}
 import stage1.storage.vec.{DomainVec}
@@ -40,23 +40,23 @@ fn assert_exclusive_move_closure_invariants(hir: TypedHir, closure_idx: i64, lab
     let ci = hir.closures.index_get(closure_idx)
     assert_eq(ci.capture_mode, HIR_CAP_MOVE)
     assert_eq(ci.invoke_mode, HIR_INVOKE_EXCLUSIVE)
-    assert_eq(ci.transfer_mode, HIR_XFER_THREAD_BOUND)
-    assert_msg(!ci.is_send, label + ": exclusive closure must not be Send")
+    assert_eq(ci.transfer_mode, HIR_XFER_SEND)
+    assert_msg(ci.is_send, label + ": exclusive closure must be Send")
     assert_msg(!ci.is_sync, label + ": exclusive closure must not be Sync")
 
-    // Environment struct type must be !Send, !Sync, and ThreadBound
+    // Environment struct type must be Send and !Sync
     assert_msg(ci.env_struct_type_id != HIR_NONE, label + ": env struct must be synthesized")
-    assert_msg(!hir.pool.is_send(ci.env_struct_type_id), label + ": env type must not be Send")
+    assert_msg(hir.pool.is_send(ci.env_struct_type_id), label + ": env type must be Send")
     assert_msg(!hir.pool.is_sync(ci.env_struct_type_id), label + ": env type must not be Sync")
     let env_row = hir.pool.type_row(ci.env_struct_type_id)
-    assert_msg((env_row.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0, label + ": env type must be ThreadBound")
+    assert_msg((env_row.sema_flags & HIR_TSEMA_THREAD_BOUND) == 0, label + ": env type must not be ThreadBound")
 
-    // Closure type must be !Send, !Sync, and carry HIR_FN_KIND_MUT_FN
-    assert_msg(!hir.pool.is_send(ci.closure_type_id), label + ": closure type must not be Send")
+    // Closure type must be Send, !Sync, and carry HIR_FN_KIND_MUT_FN
+    assert_msg(hir.pool.is_send(ci.closure_type_id), label + ": closure type must be Send")
     assert_msg(!hir.pool.is_sync(ci.closure_type_id), label + ": closure type must not be Sync")
     let cl_row = hir.pool.type_row(ci.closure_type_id)
     assert_msg((cl_row.tag_bits & HIR_FN_KIND_MUT_FN) != 0, label + ": closure type must carry HIR_FN_KIND_MUT_FN")
-    assert_msg((cl_row.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0, label + ": closure type must be ThreadBound")
+    assert_msg((cl_row.sema_flags & HIR_TSEMA_THREAD_BOUND) == 0, label + ": closure type must not be ThreadBound")
 
     // Lifted function `$env` parameter must be `*mut $closure_env_N` with `is_mut = true`
     assert_msg(ci.lifted_fn_id != HIR_NONE, label + ": lifted fn must be synthesized")
@@ -75,7 +75,7 @@ fn test_move_mut_closure_classification_and_lifted_env() {
     let src = "package demo.r23_move_mut\n" +
         "fn test_mutating_move() -> i64 {\n" +
         "    let mut count: i64 = 0\n" +
-        "    let mut inc = move || -> i64 { count = count + 1; return count }\n" +
+        "    let mut inc = move mut || -> i64 { count = count + 1; return count }\n" +
         "    let a = inc()\n" +
         "    let b = inc()\n" +
         "    return a + b\n" +
@@ -102,7 +102,7 @@ fn test_readonly_move_shared_and_once_priority() {
     let src = "package demo.r23_modes\n" +
         "@unique\n" +
         "struct Token { id: i64 }\n" +
-        "fn consume(t: Token) -> i64 { return t.id }\n" +
+        "fn consume(move t: Token) -> i64 { return t.id }\n" +
         "fn test_readonly_move() -> i64 {\n" +
         "    let x: i64 = 42\n" +
         "    let r = move || -> i64 { return x }\n" +
@@ -116,7 +116,7 @@ fn test_readonly_move_shared_and_once_priority() {
         "fn test_consuming_unique_takes_once_priority() -> i64 {\n" +
         "    let mut n: i64 = 1\n" +
         "    let tok = Token { id: 9 }\n" +
-        "    let f = move || -> i64 { n = n + 1; return consume(move tok) + n }\n" +
+        "    let f = move mut || -> i64 { n = n + 1; return consume(move tok) + n }\n" +
         "    return f()\n" +
         "}\n"
 
@@ -165,9 +165,11 @@ fn test_exclusive_fn_type_compatibility() {
         "fn take_mut(mut f: mut fn() -> i64) -> i64 { return f() }\n" +
         "fn ok_calls() -> i64 {\n" +
         "    let mut n: i64 = 0\n" +
-        "    let a = take_mut(move || -> i64 { n = n + 1; return n })\n" +
+        "    let mut first = move mut || -> i64 { n = n + 1; return n }\n" +
+        "    let a = take_mut(mut first)\n" +
         "    let mut m: i64 = 5\n" +
-        "    let b = take_mut(move mut || -> i64 { m = m + 2; return m })\n" +
+        "    let mut second = move mut || -> i64 { m = m + 2; return m }\n" +
+        "    let b = take_mut(mut second)\n" +
         "    return a + b\n" +
         "}\n"
     let ok_hir = lower_source_to_hir(ok_src, "r23_compat_ok.kova", 3, empty_exp, HirTargetLayout.host_default())
@@ -179,7 +181,7 @@ fn test_exclusive_fn_type_compatibility() {
         "fn take_shared(f: fn() -> i64) -> i64 { return f() }\n" +
         "fn bad_call() -> i64 {\n" +
         "    let mut n: i64 = 0\n" +
-        "    return take_shared(move || -> i64 { n = n + 1; return n })\n" +
+        "    return take_shared(move mut || -> i64 { n = n + 1; return n })\n" +
         "}\n"
     let bad_cl_hir = lower_source_to_hir(bad_closure_src, "r23_compat_bad_cl.kova", 4, empty_exp, HirTargetLayout.host_default())
     defer bad_cl_hir.destroy()
@@ -203,7 +205,7 @@ fn test_exclusive_fn_type_compatibility() {
     let fn_shared = pool.intern_fn_type(HIR_FN_KIND_FN, params, HIR_TID_I64)
     let fn_mut = pool.intern_fn_type(HIR_FN_KIND_MUT_FN, params, HIR_TID_I64)
     let fn_once = pool.intern_fn_type(HIR_FN_KIND_ONCE_FN, params, HIR_TID_I64)
-    let cl_mut = pool.intern_closure_type(0, HIR_FN_KIND_MUT_FN, params, HIR_TID_I64, false, false)
+    let cl_mut = pool.intern_closure_type(0, HIR_FN_KIND_MUT_FN | HIR_FN_KIND_SEND, params, HIR_TID_I64, true, false, false, false)
 
     assert_msg(!pool.types_compatible(fn_shared, cl_mut), "exclusive closure must not coerce to shared fn")
     assert_msg(pool.types_compatible(fn_mut, cl_mut), "exclusive closure must coerce to mut fn")
@@ -220,7 +222,7 @@ fn test_immutable_binding_exclusive_move_closure_e0203() {
     let src = "package demo.r23_immut_call\n" +
         "fn bad_immut_call() -> i64 {\n" +
         "    let mut n: i64 = 0\n" +
-        "    let f = move || -> i64 { n = n + 1; return n }\n" +
+        "    let f = move mut || -> i64 { n = n + 1; return n }\n" +
         "    return f()\n" +
         "}\n"
 

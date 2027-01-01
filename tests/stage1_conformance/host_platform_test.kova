@@ -1,0 +1,103 @@
+package stage1_conformance_host_platform
+
+import stage1.host_platform.{
+    HpsEnvironment, host_os, hps_absolute_for, hps_env_pair_valid, hps_start, hps_tool_in_with_suffix,
+}
+import stage1.storage.vec.{DomainVec}
+import std.fs.{OsFs}
+import std.process.{env_get}
+import std.text.{ends_with}
+
+fn test_temp_root() -> String {
+    if host_os() == "windows" {
+        let temp = env_get("TEMP") ?? { "" }
+        if temp != "" { return temp }
+        let tmp = env_get("TMP") ?? { "" }
+        if tmp != "" { return tmp }
+        return "."
+    }
+    let tmpdir = env_get("TMPDIR") ?? { "" }
+    if tmpdir != "" { return tmpdir }
+    return "/tmp"
+}
+
+@test("hps_absolute_for normalizes Windows drive-relative roots without duplicating cwd")
+fn hps_absolute_for_windows_drive_relative() {
+    assert_eq(hps_absolute_for("\\foo\\bar", "C:/work/proj", true), "C:/foo/bar")
+    assert_eq(hps_absolute_for("\\foo\\bar", "C:\\work\\proj", true), "C:/foo/bar")
+    assert_eq(hps_absolute_for("/foo", "D:/sub", true), "D:/foo")
+    assert_eq(hps_absolute_for("\\\\server\\share\\file", "C:/work", true), "//server/share/file")
+    assert_eq(hps_absolute_for("rel/path", "C:/work", true), "C:/work/rel/path")
+    assert_eq(hps_absolute_for("rel/path", "C:\\", true), "C:/rel/path")
+    assert_eq(hps_absolute_for("rel/path", "C:\\work\\", true), "C:/work/rel/path")
+    assert_eq(hps_absolute_for("rel/path", "", true), "rel/path")
+    assert_eq(hps_absolute_for("C:foo\\bar", "C:\\work", true), "C:/work/foo/bar")
+    assert_eq(hps_absolute_for("c:foo", "C:/work", true), "C:/work/foo")
+    assert_eq(hps_absolute_for("D:foo", "C:/work", true), "D:foo")
+    assert_eq(hps_absolute_for("C:", "C:/work", true), "C:/work")
+    assert_eq(hps_absolute_for("/foo", "/tmp/work", false), "/foo")
+    assert_eq(hps_absolute_for("rel/path", "/tmp/work", false), "/tmp/work/rel/path")
+    assert_eq(hps_absolute_for("rel/path", "", false), "rel/path")
+}
+
+@test("hps_start rejects empty equals and NUL environment variable names")
+fn hps_start_rejects_invalid_env_names() {
+    assert(!hps_env_pair_valid("", "value"))
+    assert(!hps_env_pair_valid("A=B", "value"))
+    assert(!hps_env_pair_valid("A\0B", "value"))
+    assert(!hps_env_pair_valid("VALID", "val\0ue"))
+    assert(hps_env_pair_valid("KOVA_BIN", "/usr/bin/kova"))
+
+    let args = DomainVec[String].new()
+    defer args.drop()
+
+    let mut env_empty = DomainVec[HpsEnvironment].new()
+    defer env_empty.drop()
+    env_empty.push(HpsEnvironment { name: "", value: "1" })
+    assert_eq(hps_start("/bin/true", ".", args, env_empty, false, true), -1)
+
+    let mut env_eq = DomainVec[HpsEnvironment].new()
+    defer env_eq.drop()
+    env_eq.push(HpsEnvironment { name: "BAD=KEY", value: "1" })
+    assert_eq(hps_start("/bin/true", ".", args, env_eq, false, true), -1)
+
+    let mut env_nul = DomainVec[HpsEnvironment].new()
+    defer env_nul.drop()
+    env_nul.push(HpsEnvironment { name: "BAD\0KEY", value: "1" })
+    assert_eq(hps_start("/bin/true", ".", args, env_nul, false, true), -1)
+}
+
+@test("hps_tool_in_with_suffix resolves bare compiler name with .exe and avoids duplicate .exe")
+fn hps_tool_in_with_suffix_windows_exe_resolution() {
+    let tmp_root = test_temp_root()
+    let Ok(root_fs) = OsFs.open(tmp_root) else { assert_msg(false, "open temp root"); return }
+    defer root_fs.destroy()
+    let Ok(leaf) = root_fs.temp_dir() else { assert_msg(false, "create temp dir"); return }
+    defer { let _ = root_fs.remove_all(leaf) }
+
+    let base = tmp_root + "/" + leaf
+    let Ok(dir_fs) = OsFs.open(base) else { assert_msg(false, "open test dir"); return }
+    defer dir_fs.destroy()
+
+    let script = "#!/bin/sh\nexit 0\n"
+    assert(match dir_fs.write_all("kova.exe", script) { .Ok(_) => true, .Err(_) => false })
+    assert(match dir_fs.write_all("kova.exe.exe", script) { .Ok(_) => true, .Err(_) => false })
+    assert(match dir_fs.write_all("other.EXE.exe", script) { .Ok(_) => true, .Err(_) => false })
+    if host_os() != "windows" {
+        assert(match dir_fs.chmod("kova.exe", 493) { .Ok(_) => true, .Err(_) => false })
+        assert(match dir_fs.chmod("kova.exe.exe", 493) { .Ok(_) => true, .Err(_) => false })
+        assert(match dir_fs.chmod("other.EXE.exe", 493) { .Ok(_) => true, .Err(_) => false })
+    }
+
+    let resolved_bare = hps_tool_in_with_suffix(base, "kova", ".exe")
+    assert(ends_with(resolved_bare, "/kova.exe"))
+
+    let resolved_explicit = hps_tool_in_with_suffix(base, "kova.exe", ".exe")
+    assert(ends_with(resolved_explicit, "/kova.exe"))
+    assert(!ends_with(resolved_explicit, ".exe.exe"))
+
+    // Use a distinct stem so a case-insensitive filesystem cannot
+    // resolve the explicit suffix to the existing kova.exe.
+    let resolved_upper = hps_tool_in_with_suffix(base, "other.EXE", ".exe")
+    assert_eq(resolved_upper, "")
+}

@@ -9,14 +9,13 @@ package std.obs.sinks.slice_sink
 
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
-import std.mem.{SharedHandle}
 import std.obs.causal_graph.{
     CausalSliceView, OBS_MAP_KIND_HISTOGRAM, OBS_MAP_SNAPSHOT_BUCKETS,
     OBS_MAP_SNAPSHOT_BUCKET_COUNTS, OBS_MAX_RECORD_ATTRS, ObsAttrValue,
     ObsBatchView, ObsEventKind, ObsEventRecord, ObsMapSnapshot,
     event_kind_name, event_op_name, severity_name,
 }
-import std.obs.exporter.{ObsExportErr, ObsExporter}
+import std.obs.exporter.{ObsExportErr, ObsExporter, SinkSpinHandle}
 import std.obs.redaction.{RedactionPolicy, sanitize_event_record, sanitize_message}
 import std.text.{byte_len}
 
@@ -164,7 +163,7 @@ pub fn encode_causal_slice_capsule(slice: CausalSliceView) -> String {
 /// Built-in Hindsight Causal Slice (`.kova-capsule`) exporter implementing `ObsExporter`.
 @unique
 pub struct SliceSink {
-    state: SharedHandle[SliceSinkState],
+    state: SinkSpinHandle[SliceSinkState],
 }
 
 impl SliceSink {
@@ -188,7 +187,7 @@ impl SliceSink {
             batch_events_observed: 0,
             flushes: 0,
         }
-        return SliceSink { state: SharedHandle[SliceSinkState].new(move state) }
+        return SliceSink { state: SinkSpinHandle[SliceSinkState].new(move state) }
     }
 
     pub fn clone_handle(self) -> SliceSink {
@@ -201,57 +200,30 @@ impl SliceSink {
     }
 
     pub fn capsule_count(self) -> i64 {
-        return match self.state.with_lock(|mut s| -> i64 { return s.capsules.len() }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "SliceSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> i64 { return s.capsules.len() })
     }
 
     pub fn capsule_at(self, index: i64) -> Option[String] {
-        return match self.state.with_lock(|mut s| -> Option[String] {
+        return self.state.with_lock(|mut s| -> Option[String] {
             if index < 0 || index >= s.capsules.len() { return None }
-            return Some(s.capsules.index_get(index))
-        }) {
-            Ok(v) => v,
-            Err(_) => None,
-        }
+            return Some(s.capsules.as_slice()[index])
+        })
     }
 
     pub fn last_capsule(self) -> String {
-        return match self.state.with_lock(|mut s| -> String {
+        return self.state.with_lock(|mut s| -> String {
             let n = s.capsules.len()
             if n == 0 { return "" }
-            return s.capsules.index_get(n - 1)
-        }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "SliceSink internal state unexpectedly closed")
-                ""
-            },
-        }
+            return s.capsules.as_slice()[n - 1]
+        })
     }
 
     pub fn batch_events_observed(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.batch_events_observed }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "SliceSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.batch_events_observed })
     }
 
     pub fn flush_count(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.flushes }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "SliceSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.flushes })
     }
 }
 
@@ -266,13 +238,12 @@ impl ObsExporter for SliceSink {
         // SliceSink only materializes `.kova-capsule` dumps on frozen Causal Slices;
         // regular batches simply advance its observed counter without extra allocations.
         let count = builtin.lossy_to[u64](batch.records.len())
-        let res = self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.batch_events_observed = s.batch_events_observed.wrapping_add(count)
-        })
-        return match res {
-            Ok(_) => Ok(void),
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
+        return Ok(void)
     }
 
     @no_suspend
@@ -280,33 +251,30 @@ impl ObsExporter for SliceSink {
         let capsule = encode_causal_slice_capsule(slice)
         let slice_id = slice.header.slice_id
         // Snapshot writer callback under lock, then invoke OUTSIDE the lock to avoid reentrancy deadlocks.
-        let (has_w, writer_fn) = match self.state.with_lock(|mut s| -> (bool, SliceWriteCallback) {
+        let Some((has_w, writer_fn)) = self.state.with_lock_panic_safe(|mut s| -> (bool, SliceWriteCallback) {
             return (s.has_writer, s.writer)
-        }) {
-            Ok(pair) => pair,
-            Err(_) => return Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
         if has_w {
             writer_fn(slice_id, capsule)?
         }
-        let res = self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.capsules.push(capsule)
-        })
-        return match res {
-            Ok(_) => Ok(void),
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
+        return Ok(void)
     }
 
     @no_suspend
     fn flush(mut self) -> Result[void, ObsExportErr] {
-        let res = self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.flushes = s.flushes.wrapping_add(1)
-        })
-        return match res {
-            Ok(_) => Ok(void),
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
+        return Ok(void)
     }
 }
 

@@ -1,26 +1,76 @@
 # verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -m unittest tests/tooling/test_arch_ratchet.py tests/cli/test_r22_tls_sansio.py && git diff --check
 # Keep the tracked output in a subdirectory so the Ninja phony target can
 # share the public executable's basename without generating legacy aliases.
+# Out-of-tree compilers cannot find the checkout by walking up from the
+# executable. Keep the pointer beside each build binary, never install it.
+get_filename_component(_kova_public_bin_dir "${_keel_public_exe}" DIRECTORY)
+set(_kova_bin_dirs "${CMAKE_CURRENT_BINARY_DIR}" "${_keel_stage1_dir}" "${_kova_public_bin_dir}")
+list(REMOVE_DUPLICATES _kova_bin_dirs)
+list(FILTER _kova_bin_dirs EXCLUDE REGEX "^$")
+foreach(_dir IN LISTS _kova_bin_dirs)
+    file(GENERATE OUTPUT "${_dir}/kova-source-root.txt" CONTENT "${CMAKE_CURRENT_SOURCE_DIR}")
+endforeach()
+
 set(_kova_obs_copy)
+set(_kova_query_root "${CMAKE_CURRENT_SOURCE_DIR}")
+set(_kova_public_env)
+set(_kova_query_outputs)
+set(_kova_query_stage)
+set(_kova_query_deps compiler/query_fingerprints.kova)
+set(_kova_public_deps)
+if(KOVA_GENERATED_QUERY_FINGERPRINTS)
+    # Stage-1 still uses the checked-in module to break the dependency cycle.
+    # Only the public compiler needs the constants for the packaged indexes.
+    set(_kova_query_root "${CMAKE_CURRENT_BINARY_DIR}/query-sources")
+    set(_kova_query_outputs "${_kova_query_root}/compiler/query_fingerprints.kova")
+    set(_kova_query_stage COMMAND "${CMAKE_COMMAND}" "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StageQuerySources.cmake")
+    set(_kova_query_deps cmake/StageQuerySources.cmake CMakeLists.txt
+        ${_keel_bootstrap_source_deps} ${_kova_rt_sources})
+    # Use the same path identity as the self-link working directory. On macOS
+    # /tmp and /private/tmp otherwise load two copies of each stage1 module.
+    file(REAL_PATH "${CMAKE_CURRENT_BINARY_DIR}" _kova_real_binary_dir)
+    set(_kova_sdk_root "${_kova_real_binary_dir}/query-sources")
+    set(_kova_public_env "KOVA_INSTALLED_ROOT=${_kova_sdk_root}"
+        "KOVA_SOURCE_ROOT=${_kova_sdk_root}" "KEEL_SOURCE_ROOT=${_kova_sdk_root}"
+        "KOVA_STD_DIR=${_kova_sdk_root}/std" "KEEL_STD_DIR=${_kova_sdk_root}/std")
+endif()
+if(NOT _keel_compiler_only)
+    set(_kova_public_deps kova_rt kova_rt_compact kova_crypto_rt kova_rt_core)
+endif()
 if(KOVA_COMPILER_OBS_LITE AND NOT _keel_compiler_only)
     # Stage 1 can be relinked from a cached object. Generate symbols at the
     # final self-link so the build ID and RVAs describe the public binary.
     set(_kova_obs_sym "${_keel_public_exe}.kova_sym")
-    add_custom_command(OUTPUT "${_keel_public_exe}" "${_kova_obs_sym}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
-        COMMAND ${_keel_stage1_bootstrap_env}
-                "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KOVA_NO_CACHE=1"
-                "${_keel_stage1_exe}" build "${_keel_stage1_entry}" --self-link --obs=lite
-                "$<IF:$<CONFIG:Debug>,--opt=0,--release>" -o "${_keel_public_exe}"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
-                "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
-                kova_rt kova_rt_compact kova_crypto_rt kova_rt_core
-        JOB_POOL keel_stage1_compile
-        VERBATIM
-        COMMENT "Building self-hosted kova with OBS lite")
+    set(_kova_obs_flag --obs=lite)
     set(_kova_obs_copy COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${_kova_obs_sym}" "${_keel_public_alias}.kova_sym")
+endif()
+if(_kova_obs_sym OR KOVA_GENERATED_QUERY_FINGERPRINTS OR (TARGET keel_seed_budget_override AND NOT _keel_compiler_only))
+    set(_kova_self_link OUTPUT "${_keel_public_exe}" ${_kova_obs_sym}
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
+        COMMAND ${_keel_stage1_bootstrap_env} ${_kova_public_env}
+                "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KOVA_NO_CACHE=1"
+                "${_keel_stage1_exe}" build "${_keel_stage1_entry}" --self-link ${_kova_obs_flag}
+                "$<IF:$<CONFIG:Debug>,--opt=0,--release>" -o "${_keel_public_exe}"
+        WORKING_DIRECTORY "${_kova_query_root}"
+        DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
+                "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
+                ${_kova_public_deps} ${_kova_query_outputs}
+        VERBATIM)
+    if(_kova_obs_sym)
+        add_custom_command(${_kova_self_link}
+            JOB_POOL keel_stage1_compile
+            COMMENT "Building self-hosted kova with OBS lite")
+    elseif(KOVA_GENERATED_QUERY_FINGERPRINTS)
+        add_custom_command(${_kova_self_link}
+            JOB_POOL keel_stage1_compile
+            COMMENT "Building self-hosted kova with generated query fingerprints")
+    else()
+        add_custom_command(${_kova_self_link}
+            JOB_POOL keel_stage1_compile
+            COMMENT "Building self-hosted kova")
+    endif()
 elseif(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
     add_custom_command(OUTPUT "${_keel_public_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
@@ -57,7 +107,11 @@ if(KEEL_PREBUILT_STAGE1_COMPILER)
     add_dependencies(keel_stage1_backend kova_rt kova_rt_compact kova_crypto_rt kova_rt_obs_stub kova_rt_wasm)
     add_dependencies(kova keel_stage1_backend)
 endif()
-install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+if(KOVA_GENERATED_QUERY_FINGERPRINTS OR (TARGET keel_seed_budget_override AND NOT _keel_compiler_only))
+    install(PROGRAMS "${_keel_public_exe}" DESTINATION bin)
+else()
+    install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+endif()
 if(_keel_compiler_only_bridge_install)
     install(FILES "${_keel_compiler_only_bridge_install}" DESTINATION bin)
 elseif(KEEL_SHARED_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
@@ -75,17 +129,19 @@ set(_kova_query_inputs ${_keel_std_sources} ${_keel_extension_sources})
 list(JOIN _kova_query_inputs "\n" _kova_query_sources)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     CONTENT "@_kova_query_sources@\n" @ONLY)
-add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}"
+add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}" ${_kova_query_outputs}
+    ${_kova_query_stage}
     COMMAND "${_keel_stage1_exe}" query --reindex
-        --root "${CMAKE_CURRENT_SOURCE_DIR}"
+        --root "${_kova_query_root}"
         --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
         --update-fingerprints
     DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_compiler_only_bridge_files} ${_kova_query_inputs}
-        contracts/std_core_manifest.json compiler/kova_s1.kova compiler/query_fingerprints.kova
+        contracts/std_core_manifest.json compiler/kova_s1.kova ${_kova_query_deps}
         "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
+    JOB_POOL keel_stage1_compile
     VERBATIM
     COMMENT "Generating the offline std query index and doc-tests")
-add_custom_target(std-query-index DEPENDS "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}")
+add_custom_target(std-query-index DEPENDS "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}" ${_kova_query_outputs})
 add_dependencies(kova std-query-index)
 install(FILES "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}" DESTINATION index)
 
@@ -133,6 +189,12 @@ list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_core.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_hooks_native.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/json_strings.kova")
+# verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-vt-step0 -j 2 --target test_vtn_abi kova_rt_carrier_sched_tests kova_rt_sched_pressure_tests kova_rt_sched_deque_tests kova_rt_sched_park_tests && build-vt-step0/test_vtn_abi && build-vt-step0/kova_rt_carrier_sched_tests && build-vt-step0/kova_rt_sched_pressure_tests && build-vt-step0/kova_rt_sched_deque_tests && build-vt-step0/kova_rt_sched_park_tests && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && git diff --check
+file(GLOB _kova_vt_roots CONFIGURE_DEPENDS
+    "runtime/sched/mail.kova" "runtime/sched/shard.kova" "runtime/sched/shard_message.kova"
+    "runtime/io/reactor_local.kova" "runtime/sched/edf.kova" "runtime/sched/priority.kova"
+    "runtime/sched/policy.kova")
+list(APPEND _kova_rt_subsystem_roots ${_kova_vt_roots})
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
@@ -207,7 +269,7 @@ foreach(source IN LISTS _keel_obs_roots)
     endif()
     add_custom_command(OUTPUT "${object}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
-        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${source}"
+        COMMAND ${_keel_stage1_bootstrap_env} "KOVA_NO_CACHE=1" "${_keel_runtime_compiler}" build "${source}"
             --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
         ${rewrite}
         DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
@@ -413,7 +475,7 @@ else()
         endif()
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
-            COMMAND ${_keel_stage1_bootstrap_env} ${runtime_launch} "${_keel_runtime_compiler}" build "${piece}"
+            COMMAND ${_keel_stage1_bootstrap_env} "KOVA_NO_CACHE=1" ${runtime_launch} "${_keel_runtime_compiler}" build "${piece}"
                     --emit-obj --export-only ${runtime_opt} ${runtime_target_args} -o "${object}" ${depfile_arg}
             ${rewrite}
             DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
@@ -434,9 +496,13 @@ else()
 endif()
 if(TARGET keel_bootstrap_wait_core)
     # The relink reuses the object produced by the legacy bootstrap compiler.
+    set(_keel_stage1_seed_budget_override)
+    if(TARGET keel_seed_budget_override)
+        set(_keel_stage1_seed_budget_override "$<TARGET_OBJECTS:keel_seed_budget_override>")
+    endif()
     keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED BOOTSTRAP_OBJECT LINK_RUNTIME_CORE
         RELINK_OBJECT "${_keel_stage1_dir}/kova.o"
-        LINK_INPUTS)
+        LINK_INPUTS ${_keel_stage1_seed_budget_override})
 endif()
 add_dependencies(kova kova_rt_core)
 

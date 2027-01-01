@@ -1,0 +1,603 @@
+// verify_cmd: KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std" "${KOVA_BIN:-./build/kova}" test tests/wave052/arch_a7/test_read_buffered.kova && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fs.{BufFileReader, BufFileWriter, File, FsErr, OpenOptions, OsFs}
+import std.io.{BufReader, IoErr, MemoryReader, Reader}
+import std.mem.{ArenaMgr}
+
+extern "C" fn keel_coro_yield()
+
+struct PatternCountingReader {
+    remaining: i64,
+    offset: i64,
+    max_chunk: i64,
+    stats: []mut i64,
+}
+
+fn pattern_byte(offset: i64) -> u8 {
+    return builtin.lossy_to[u8](65 + (offset & 31))
+}
+
+impl Reader for PatternCountingReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.stats[0] += 1
+        self.stats[1] = dst.len()
+        if self.remaining <= 0 {
+            return Ok(0)
+        }
+        let mut count = if dst.len() < self.remaining { dst.len() } else { self.remaining }
+        if self.max_chunk > 0 && count > self.max_chunk {
+            count = self.max_chunk
+        }
+        let mut index = 0
+        while index < count {
+            dst[index] = pattern_byte(self.offset + index)
+            index += 1
+        }
+        self.offset += count
+        self.remaining -= count
+        self.stats[2] += count
+        return Ok(builtin.lossy_to[usize](count))
+    }
+}
+
+struct SuspendingPatternReader {
+    done: bool,
+}
+
+impl Reader for SuspendingPatternReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        if self.done {
+            return Ok(0)
+        }
+        self.done = true
+        assert(dst.len() >= 5)
+        dst[0] = 104
+        dst[1] = 101
+        dst[2] = 108
+        dst[3] = 108
+        dst[4] = 111
+        unsafe { keel_coro_yield() }
+        return Ok(5)
+    }
+}
+
+struct CancelOncePatternReader {
+    canceled: bool,
+    offset: i64,
+    calls: []mut i64,
+}
+
+impl Reader for CancelOncePatternReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.calls[0] += 1
+        if !self.canceled {
+            self.canceled = true
+            return Err(IoErr.Canceled)
+        }
+        let mut count = if dst.len() < 8 { dst.len() } else { 8 }
+        let mut index = 0
+        while index < count {
+            dst[index] = pattern_byte(self.offset + index)
+            index += 1
+        }
+        self.offset += count
+        self.calls[1] = count
+        return Ok(builtin.lossy_to[usize](count))
+    }
+}
+
+fn perform_small_reads(stats: []mut i64) -> void {
+    let inner = PatternCountingReader {
+        remaining: 8192,
+        offset: 0,
+        max_chunk: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[PatternCountingReader].new(inner, 8192)
+    defer reader.drop()
+    let mut dst = Bytes.with_capacity(128)
+    defer dst.drop()
+    dst.set_len(7)
+
+    let mut block = 0
+    while block < 128 {
+        let count = reader.read_buffered(mut dst, 64) catch {
+            assert_msg(false, "read_buffered failed during small-read loop")
+            return
+        }
+        assert_eq(builtin.lossy_to[i64](count), 64)
+        assert_eq(dst.len(), 64)
+        let mut index = 0
+        while index < 64 {
+            assert_eq(builtin.lossy_to[i64](dst.at(index) ?? 0),
+                65 + (((block * 64) + index) & 31))
+            index += 1
+        }
+        block += 1
+    }
+}
+
+@test("128 sequential 64-byte read_buffered calls on an 8 KiB buffer use exactly one refill")
+fn test_single_refill_small_reads() -> void {
+    let stats: []mut i64 = [0, 0, 0]
+    perform_small_reads(stats)
+    assert_eq(stats[0], 1)
+    assert_eq(stats[1], 8192)
+    assert_eq(stats[2], 8192)
+}
+
+fn perform_limit_edges(stats: []mut i64) -> void {
+    let inner = PatternCountingReader {
+        remaining: 20,
+        offset: 0,
+        max_chunk: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[PatternCountingReader].new(inner, 16)
+    defer reader.drop()
+    let mut dst = Bytes.with_capacity(32)
+    defer dst.drop()
+    dst.set_len(4)
+
+    match reader.read_buffered(mut dst, -1) {
+        Err(IoErr.InvalidInput) => {},
+        Ok(_) => assert_msg(false, "negative limit returned Ok"),
+        Err(_) => assert_msg(false, "negative limit returned a different error"),
+    }
+
+    let zero = reader.read_buffered(mut dst, 0) catch {
+        assert_msg(false, "zero limit returned an error")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](zero), 0)
+    assert_eq(dst.len(), 0)
+
+    let first = reader.read_buffered(mut dst, 5) catch {
+        assert_msg(false, "initial small read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](first), 5)
+    let mut index = 0
+    while index < 5 {
+        assert_eq(builtin.lossy_to[i64](dst.at(index) ?? 0), 65 + index)
+        index += 1
+    }
+
+    let buffered = reader.read_buffered(mut dst, 100) catch {
+        assert_msg(false, "buffered remainder read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](buffered), 11)
+    index = 0
+    while index < 11 {
+        assert_eq(builtin.lossy_to[i64](dst.at(index) ?? 0), 65 + ((5 + index) & 31))
+        index += 1
+    }
+
+    let refill = reader.read_buffered(mut dst, 2) catch {
+        assert_msg(false, "short refill read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](refill), 2)
+    assert_eq(builtin.lossy_to[i64](dst.at(0) ?? 0), 65 + (16 & 31))
+    assert_eq(builtin.lossy_to[i64](dst.at(1) ?? 0), 65 + (17 & 31))
+
+    let tail = reader.read_buffered(mut dst, 100) catch {
+        assert_msg(false, "short-refill remainder read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](tail), 2)
+    assert_eq(builtin.lossy_to[i64](dst.at(0) ?? 0), 65 + (18 & 31))
+    assert_eq(builtin.lossy_to[i64](dst.at(1) ?? 0), 65 + (19 & 31))
+
+    let eof = reader.read_buffered(mut dst, 1) catch {
+        assert_msg(false, "EOF read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](eof), 0)
+    assert_eq(dst.len(), 0)
+}
+
+@test("limit edges perform no I/O for negative or zero limits and preserve unread buffered bytes")
+fn test_limit_edges_and_eof() -> void {
+    let stats: []mut i64 = [0, 0, 0]
+    perform_limit_edges(stats)
+    assert_eq(stats[0], 3)
+    assert_eq(stats[1], 16)
+    assert_eq(stats[2], 20)
+}
+
+@test("mixed byte, line, buffered and generic block reads preserve stream order")
+fn test_mixed_reads() -> void {
+    let content = "AB\nCDEF\nGHIJKLMNOP\nQRST"
+    let mut reader = BufReader[MemoryReader].new(MemoryReader.new(content.as_bytes()), 8)
+    defer reader.drop()
+    let mut dst = Bytes.with_capacity(64)
+    defer dst.drop()
+
+    let first = reader.read_buffered(mut dst, 2) catch {
+        assert_msg(false, "initial read_buffered failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](first), 2)
+    assert_msg((dst.to_str() catch { "" }) == "AB", "unexpected initial buffered bytes")
+
+    match reader.read_byte() catch {
+        assert_msg(false, "read_byte failed")
+        return
+    } {
+        Some(byte) => assert_eq(byte, 10),
+        None => assert_msg(false, "read_byte returned EOF"),
+    }
+
+    let line = reader.read_line(16) catch {
+        assert_msg(false, "read_line failed")
+        return
+    }
+    assert_msg((line ?? "") == "CDEF", "unexpected line after buffered read")
+
+    let block = reader.read_buffered(mut dst, 50) catch {
+        assert_msg(false, "buffered block read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](block), 8)
+    assert_msg((dst.to_str() catch { "" }) == "GHIJKLMN", "unexpected buffered block")
+
+    let mut direct: []mut u8 = [0; 4]
+    let direct_count = reader.read(direct) catch {
+        assert_msg(false, "generic Reader.read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](direct_count), 4)
+    assert_eq(builtin.lossy_to[i64](direct[0]), 79)
+    assert_eq(builtin.lossy_to[i64](direct[1]), 80)
+    assert_eq(builtin.lossy_to[i64](direct[2]), 10)
+    assert_eq(builtin.lossy_to[i64](direct[3]), 81)
+
+    match reader.read_byte() catch {
+        assert_msg(false, "read_byte after direct read failed")
+        return
+    } {
+        Some(byte) => assert_eq(byte, 82),
+        None => assert_msg(false, "read_byte after direct read returned EOF"),
+    }
+
+    let tail = reader.read_buffered(mut dst, 8) catch {
+        assert_msg(false, "tail read_buffered failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](tail), 2)
+    assert_msg((dst.to_str() catch { "" }) == "ST", "unexpected tail buffered bytes")
+
+    let eof = reader.read_buffered(mut dst, 8) catch {
+        assert_msg(false, "EOF read_buffered failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](eof), 0)
+    assert_eq(dst.len(), 0)
+}
+
+fn perform_generic_read_from_buffer(stats: []mut i64) -> void {
+    let inner = PatternCountingReader {
+        remaining: 16,
+        offset: 0,
+        max_chunk: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[PatternCountingReader].new(inner, 8)
+    defer reader.drop()
+    let mut dst = Bytes.with_capacity(8)
+    defer dst.drop()
+    let first = reader.read_buffered(mut dst, 2) catch {
+        assert_msg(false, "read_buffered before generic read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](first), 2)
+
+    let mut block: []mut u8 = [0; 4]
+    let count = reader.read(block) catch {
+        assert_msg(false, "generic Reader.read from buffer failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](count), 4)
+    let mut index = 0
+    while index < 4 {
+        assert_eq(builtin.lossy_to[i64](block[index]), 65 + 2 + index)
+        index += 1
+    }
+}
+
+@test("generic Reader.read consumes the existing buffer without another refill")
+fn test_generic_read_from_buffer() -> void {
+    let stats: []mut i64 = [0, 0, 0]
+    perform_generic_read_from_buffer(stats)
+    assert_eq(stats[0], 1)
+    assert_eq(stats[1], 8)
+    assert_eq(stats[2], 8)
+}
+
+fn perform_generic_direct_read(stats: []mut i64) -> void {
+    let inner = PatternCountingReader {
+        remaining: 16,
+        offset: 0,
+        max_chunk: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[PatternCountingReader].new(inner, 8)
+    defer reader.drop()
+    let mut block: []mut u8 = [0; 5]
+    let count = reader.read(block) catch {
+        assert_msg(false, "generic direct Reader.read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](count), 5)
+    let mut index = 0
+    while index < 5 {
+        assert_eq(builtin.lossy_to[i64](block[index]), 65 + index)
+        index += 1
+    }
+}
+
+@test("generic Reader.read forwards directly when the internal buffer is empty")
+fn test_generic_read_direct_forward() -> void {
+    let stats: []mut i64 = [0, 0, 0]
+    perform_generic_direct_read(stats)
+    assert_eq(stats[0], 1)
+    assert_eq(stats[1], 5)
+    assert_eq(stats[2], 5)
+}
+
+fn perform_suspending_refill() -> void {
+    let inner = SuspendingPatternReader { done: false }
+    let mut reader = BufReader[SuspendingPatternReader].new(inner, 8)
+    defer reader.drop()
+    let mut dst = Bytes.with_capacity(16)
+    defer dst.drop()
+
+    let first = reader.read_buffered(mut dst, 3) catch {
+        assert_msg(false, "suspending refill read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](first), 3)
+    assert_msg((dst.to_str() catch { "" }) == "hel", "unexpected prefix after suspending refill")
+
+    let tail = reader.read_buffered(mut dst, 8) catch {
+        assert_msg(false, "buffered tail after suspending refill failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](tail), 2)
+    assert_msg((dst.to_str() catch { "" }) == "lo", "unexpected tail after suspending refill")
+
+    let eof = reader.read_buffered(mut dst, 8) catch {
+        assert_msg(false, "EOF after suspending refill failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](eof), 0)
+    assert_eq(dst.len(), 0)
+}
+
+@test("read_buffered preserves fragmented data across a suspending refill")
+fn test_suspending_refill() -> void {
+    perform_suspending_refill()
+}
+
+fn perform_oom_before_refill(stats: []mut i64) -> void {
+    let tiny = ArenaMgr.new(ByteSize.b(16))
+    defer tiny.destroy()
+    let mut dst = Bytes.new_in(tiny)
+    defer dst.drop()
+    let inner = PatternCountingReader {
+        remaining: 64,
+        offset: 0,
+        max_chunk: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[PatternCountingReader].new(inner, 8)
+    defer reader.drop()
+
+    match reader.read_buffered(mut dst, 4) {
+        Err(IoErr.OutOfMemory) => {},
+        Ok(_) => assert_msg(false, "allocation failure read returned Ok"),
+        Err(_) => assert_msg(false, "allocation failure read returned a different error"),
+    }
+    assert_eq(dst.len(), 0)
+}
+
+@test("read_buffered reserves before refilling when destination allocation fails")
+fn test_oom_before_refill() -> void {
+    let stats: []mut i64 = [0, 0, 0]
+    perform_oom_before_refill(stats)
+    assert_eq(stats[0], 0)
+}
+
+fn perform_oom_preserves_buffer(stats: []mut i64) -> void {
+    let inner = PatternCountingReader {
+        remaining: 64,
+        offset: 0,
+        max_chunk: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[PatternCountingReader].new(inner, 8)
+    defer reader.drop()
+    let mut warm = Bytes.with_capacity(8)
+    defer warm.drop()
+    let first = reader.read_buffered(mut warm, 2) catch {
+        assert_msg(false, "warm-up read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](first), 2)
+
+    let tiny = ArenaMgr.new(ByteSize.b(16))
+    defer tiny.destroy()
+    let mut small = Bytes.new_in(tiny)
+    defer small.drop()
+    match reader.read_buffered(mut small, 4) {
+        Err(IoErr.OutOfMemory) => {},
+        Ok(_) => assert_msg(false, "allocation failure read returned Ok"),
+        Err(_) => assert_msg(false, "allocation failure read returned a different error"),
+    }
+    assert_eq(small.len(), 0)
+
+    let mut out = Bytes.with_capacity(8)
+    defer out.drop()
+    let second = reader.read_buffered(mut out, 2) catch {
+        assert_msg(false, "post-OOM buffered read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](second), 2)
+    assert_eq(builtin.lossy_to[i64](out.at(0) ?? 0), 65 + 2)
+    assert_eq(builtin.lossy_to[i64](out.at(1) ?? 0), 65 + 3)
+}
+
+@test("allocation failure preserves unread buffered bytes without another refill")
+fn test_oom_preserves_buffer() -> void {
+    let stats: []mut i64 = [0, 0, 0]
+    perform_oom_preserves_buffer(stats)
+    assert_eq(stats[0], 1)
+    assert_eq(stats[2], 8)
+}
+
+fn perform_cancel_once(stats: []mut i64) -> void {
+    let inner = CancelOncePatternReader { canceled: false, offset: 0, calls: stats }
+    let mut reader = BufReader[CancelOncePatternReader].new(inner, 8)
+    defer reader.drop()
+    let mut dst = Bytes.with_capacity(8)
+    defer dst.drop()
+
+    match reader.read_buffered(mut dst, 4) {
+        Err(IoErr.Canceled) => {},
+        Ok(_) => assert_msg(false, "canceled refill returned Ok"),
+        Err(_) => assert_msg(false, "canceled refill returned a different error"),
+    }
+    assert_eq(dst.len(), 0)
+
+    let retry = reader.read_buffered(mut dst, 4) catch {
+        assert_msg(false, "read after canceled refill failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](retry), 4)
+    let mut index = 0
+    while index < 4 {
+        assert_eq(builtin.lossy_to[i64](dst.at(index) ?? 0), 65 + index)
+        index += 1
+    }
+}
+
+@test("read_buffered propagates canceled refill and recovers on retry")
+fn test_canceled_refill() -> void {
+    let stats: []mut i64 = [0, 0]
+    perform_cancel_once(stats)
+    assert_eq(stats[0], 2)
+    assert_eq(stats[1], 8)
+}
+
+fn real_file_read_buffered() -> Result[void, FsErr] {
+    let fs = OsFs.open(".")?
+    defer fs.destroy()
+    let directory = fs.temp_dir()?
+    let path = directory + "/read-buffered"
+    defer {
+        fs.remove(path) catch {}
+        fs.remove(directory) catch {}
+    }
+
+    let output = File.open(fs, path, OpenOptions.create_new())?
+    let mut writer = BufFileWriter.create(move output, 8)
+    assert_eq(writer.write_str("abc\ndefghij\nklmno\n") catch { -1 }, 18)
+    let (move written, flushed) = writer.into_inner()
+    assert(flushed.is_ok())
+    written.close()?
+
+    let input = File.open(fs, path, OpenOptions.read_only())?
+    let mut reader = BufFileReader.create(move input, 8)
+    defer reader.drop()
+    let mut dst = Bytes.with_capacity(32)
+    defer dst.drop()
+
+    match reader.read_buffered(mut dst, -1) {
+        Err(IoErr.InvalidInput) => {},
+        Ok(_) => {
+            assert_msg(false, "BufFileReader negative limit returned Ok")
+            return Err(FsErr.Other)
+        },
+        Err(_) => {
+            assert_msg(false, "BufFileReader negative limit returned a different error")
+            return Err(FsErr.Other)
+        },
+    }
+
+    let zero = reader.read_buffered(mut dst, 0) catch {
+        assert_msg(false, "BufFileReader zero limit returned an error")
+        return Err(FsErr.Other)
+    }
+    assert_eq(builtin.lossy_to[i64](zero), 0)
+    assert_eq(dst.len(), 0)
+
+    let first = reader.read_buffered(mut dst, 4) catch {
+        assert_msg(false, "BufFileReader initial read failed")
+        return Err(FsErr.Other)
+    }
+    assert_eq(builtin.lossy_to[i64](first), 4)
+    assert_msg((dst.to_str() catch { "" }) == "abc\n", "unexpected BufFileReader prefix")
+
+    let second = reader.read_buffered(mut dst, 2) catch {
+        assert_msg(false, "BufFileReader second read failed")
+        return Err(FsErr.Other)
+    }
+    assert_eq(builtin.lossy_to[i64](second), 2)
+    assert_msg((dst.to_str() catch { "" }) == "de", "unexpected second BufFileReader read")
+
+    let line = reader.read_line(16) catch {
+        assert_msg(false, "BufFileReader read_line failed")
+        return Err(FsErr.Other)
+    }
+    assert_msg((line ?? "") == "fghij", "unexpected BufFileReader line")
+
+    let block = reader.read_buffered(mut dst, 10) catch {
+        assert_msg(false, "BufFileReader block read failed")
+        return Err(FsErr.Other)
+    }
+    assert_eq(builtin.lossy_to[i64](block), 4)
+    assert_msg((dst.to_str() catch { "" }) == "klmn", "unexpected BufFileReader block")
+
+    let last_line = reader.read_line(16) catch {
+        assert_msg(false, "BufFileReader final line failed")
+        return Err(FsErr.Other)
+    }
+    assert_msg((last_line ?? "") == "o", "unexpected BufFileReader final line")
+
+    let eof = reader.read_buffered(mut dst, 1) catch {
+        assert_msg(false, "BufFileReader EOF read failed")
+        return Err(FsErr.Other)
+    }
+    assert_eq(builtin.lossy_to[i64](eof), 0)
+    assert_eq(dst.len(), 0)
+
+    let handoff_input = File.open(fs, path, OpenOptions.read_only())?
+    let mut handoff = BufFileReader.create(move handoff_input, 8)
+    let mut handoff_dst = Bytes.with_capacity(8)
+    defer handoff_dst.drop()
+    let prefix = handoff.read_buffered(mut handoff_dst, 3) catch {
+        handoff.drop()
+        assert_msg(false, "BufFileReader handoff read failed")
+        return Err(FsErr.Other)
+    }
+    assert_eq(builtin.lossy_to[i64](prefix), 3)
+    let returned = handoff.into_inner()
+    let tail = returned.read_bytes(ByteSize.b(4)) catch error {
+        returned.drop()
+        return Err(error)
+    }
+    assert_msg((tail.to_str() catch { "" }) == "hij\n", "into_inner changed the OS cursor")
+    tail.drop()
+    returned.close()?
+    return Ok(void)
+}
+
+@test("BufFileReader read_buffered handles real files, EOF, limits and into_inner cursor handoff")
+fn test_buffered_file_reader() -> void {
+    real_file_read_buffered() catch {
+        assert_msg(false, "real-file read_buffered contract failed")
+    }
+}

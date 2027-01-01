@@ -35,7 +35,7 @@ def _compiler(root):
 def _frontend_document(root, path):
     result = subprocess.run(
         [_compiler(root), "check", str(path), "--emit-sema-json"],
-        cwd=root, capture_output=True, text=True,
+        cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     try:
         return json.loads(result.stdout)

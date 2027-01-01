@@ -239,7 +239,7 @@ class TestKov1860ConditionalHofForwarding(EffectsTestBase):
         # Positive: both callbacks pure passes all 5 restrictions and executes!
         self.assert_check_ok(
             """@effects_of(first, second)
-fn dual_apply(x: i64, first: fn(i64) -> i64, second: fn(i64) -> i64) -> i64 {
+fn dual_apply(x: i64, first: fn(i64) -> i64, second: send fn(i64) -> i64) -> i64 {
     return first(x) + second(x)
 }
 
@@ -274,7 +274,7 @@ fn main() -> i64 {
                     b_cb = dirty_cb if slot == "second" else "|v| v * 2"
                     other = "second" if slot == "first" else "first"
                     code = f"""@effects_of(first, second)
-fn dual_apply(x: i64, first: fn(i64) -> i64, second: fn(i64) -> i64) -> i64 {{
+fn dual_apply(x: i64, first: fn(i64) -> i64, second: send fn(i64) -> i64) -> i64 {{
     return first(x) + second(x)
 }}
 
@@ -886,7 +886,7 @@ fn run_worker(x: i64, worker: @no_alloc fn(i64) -> i64) -> i64 {
 
 @scoped(reader)
 @callback_sync(shared_fn)
-fn split_caps(x: i64, reader: fn(i64) -> i64, shared_fn: fn(i64) -> i64) -> i64 {
+fn split_caps(x: i64, reader: @no_suspend fn(i64) -> i64, shared_fn: fn(i64) -> i64) -> i64 {
     return reader(x) + shared_fn(x)
 }
 
@@ -948,7 +948,7 @@ fn main() -> i64 {
             self.assertNotIn("@callback_sync", migrated)
             self.assertIn("borrow_cb: scoped fn(i64) -> i64", migrated)
             self.assertIn("worker: send @no_alloc fn(i64) -> i64", migrated)
-            self.assertIn("reader: scoped fn(i64) -> i64", migrated)
+            self.assertIn("reader: scoped @no_suspend fn(i64) -> i64", migrated)
             self.assertIn("shared_fn: sync fn(i64) -> i64", migrated)
             self.assertIn("local_rd: scoped fn(i64) -> i64", migrated)
             self.assertIn("bg_worker: send fn(i64) -> i64", migrated)
@@ -1171,13 +1171,13 @@ fn main() -> i64 { return 0 }
             self.assertEqual(diff["l3_abi_drifted"], 1, diff)
 
     def test_manifest_capabilities_never_conjure_handles_and_ffi_callback_escape_rejected(self) -> None:
-        # 1. Manifest declaring `capabilities: ["io", "clock", "fs", "net"]` does NOT conjure
+        # 1. Manifest declaring `capabilities: [.fs, .net]` does NOT conjure
         #    capability handles or waive `@no_io` checks!
         with tempfile.TemporaryDirectory(prefix="kova_cap_manifest_") as tmp:
             root = Path(tmp)
             (root / "mod.kova").write_text(
                 'Mod {\n    name: "cap_demo",\n    version: "0.1.0",\n'
-                '    capabilities: ["io", "clock", "fs", "net"],\n}\n',
+                '    capabilities: [.fs, .net],\n}\n',
                 encoding="utf-8",
             )
             src = root / "src" / "main.kova"
@@ -1195,7 +1195,7 @@ fn bad_conjure() -> i64 { return read_with_cap(io_handle) }
             r_conj = run_kova(["check", str(src)], cwd=root)
             self.assertNotEqual(r_conj.returncode, 0, r_conj.stdout + r_conj.stderr)
 
-            # Manifest `capabilities: ["io"]` also does NOT waive `@no_io` on `context.io` / `println`!
+            # Manifest `capabilities: [.fs, .net]` also does NOT waive `@no_io` on `context.io` / `println`!
             src.write_text(
                 """package cap_demo
 @no_io

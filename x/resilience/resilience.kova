@@ -173,12 +173,12 @@ impl CircuitBreaker {
     @io
     pub fn allow(self, now_ns: i64) -> bool {
         let state = self.state()
-        if state == CircuitState.Closed {
+        if let CircuitState.Closed = state {
             self.remember_admission()
             return true
         }
         let elapsed = builtin.to[i128](now_ns) - builtin.to[i128](self.words.load(2))
-        if state == CircuitState.HalfOpen || elapsed < builtin.to[i128](self.open_duration_ns) {
+        if (match state { CircuitState.HalfOpen => true, _ => false }) || elapsed < builtin.to[i128](self.open_duration_ns) {
             let trip = builtin.bitcast[u64](self.words.load(3))
             let _ = unsafe { keel_task_causal_fail(CIRCUIT_OPEN_SITE, CAUSE_CIRCUIT_OPEN, trip) }
             return false
@@ -228,8 +228,8 @@ impl CircuitBreaker {
     pub fn record_success(self) -> void {
         self.release_admission()
         let state = self.state()
-        if state == CircuitState.Open { return }
-        if state == CircuitState.HalfOpen {
+        if let CircuitState.Open = state { return }
+        if let CircuitState.HalfOpen = state {
             self.words.store(3, 0)
             self.words.store(4, 0)
             self.words.store(5, 0)
@@ -310,12 +310,12 @@ impl CircuitBreaker {
 
 // Attempt zero returns the base. Double each time and cap before overflow.
 @ensures((!(base_ms <= 0 || max_ms <= 0) || result == 0) && (!(base_ms > 0 && max_ms > 0) || (result >= 0 && result <= max_ms)))
-@loop_invariant(expr: "delay >= base_ms && remaining >= 0")
-@decreases(measure: "remaining")
 pub fn backoff_delay_ms(attempt: i64, base_ms: i64, max_ms: i64) -> i64 {
     if base_ms <= 0 || max_ms <= 0 { return 0 }
     let mut delay = base_ms
-    let mut remaining = attempt
+    let mut remaining = if attempt > 0 { attempt } else { 0 }
+    @loop_invariant(delay >= base_ms && remaining >= 0)
+    @decreases(remaining)
     while remaining > 0 && delay < max_ms {
         if delay > max_ms / 2 { return max_ms }
         delay *= 2
@@ -325,9 +325,9 @@ pub fn backoff_delay_ms(attempt: i64, base_ms: i64, max_ms: i64) -> i64 {
 }
 
 @ensures(result >= 0)
-fn splitmix64(mut value: u64) -> u64 {
-    value = value.wrapping_add(0x9E3779B97F4A7C15)
-    let mut mixed = value
+fn splitmix64(value: u64) -> u64 {
+    let incremented = value.wrapping_add(0x9E3779B97F4A7C15)
+    let mut mixed = incremented
     mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
     mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D049BB133111EB)
     return mixed ^ (mixed >> 31)

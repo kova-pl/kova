@@ -791,9 +791,6 @@ def compare_runtime(case: Case, checked: subprocess.CompletedProcess[str],
         raise AssertionError(
             f"{case.case_id}: accepted incomplete match would depend on a runtime trap")
     if ran.returncode != 0:
-        if case.subject_type.startswith("[]") and "flat match arm cannot lower complex pattern kind 5" in ran.stderr:
-            result["runtime_path"] = "backend_unavailable: slice-pattern lowering"
-            return result
         raise AssertionError(
             f"{case.case_id}: complete runtime trapped: {ran.returncode}\n{ran.stdout}\n{ran.stderr}")
     observed_lines = [line.strip() for line in ran.stdout.splitlines() if line.strip()]
@@ -1090,10 +1087,10 @@ FROZEN_VERDICTS = {
     "bool-option-gap": ("not_reachable: static rejection", False, False),
     "shape-complete": ("executed", True, True),
     "shape-pair-gap": ("not_reachable: static rejection", False, False),
-    "slice-rest-complete": ("backend_unavailable: slice-pattern lowering", True, True),
+    "slice-rest-complete": ("executed", True, True),
     "slice-or-bounded": ("not_reachable: conservative static rejection", False, True),
     "slice-runtime-gap": ("not_reachable: static rejection", False, False),
-    "slice-head-tail": ("backend_unavailable: slice-pattern lowering", True, True),
+    "slice-head-tail": ("executed", True, True),
     "guard-false-missing": ("not_reachable: static rejection", False, False),
     "flag-constructor": ("executed", True, True),
     "open-wildcard": ("executed", True, True),

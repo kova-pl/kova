@@ -1,0 +1,54 @@
+package tests.r28.http_exchange
+
+// Link the in-tree counted receive export absent in the preview runtime archive.
+import rt.http.send.{wire_take_into}
+import std.http
+import std.task.{AdmissionMgr, AdmissionPolicy, TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+
+struct ExchangeHandler {}
+
+impl HttpPeerHandler for ExchangeHandler {
+    @no_suspend
+    fn handle(self, move request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+        return Ok(HttpResponse.ok("admitted"))
+    }
+}
+
+@test("KOV-2156 HTTP overload rejects an exchange and resumes after release")
+fn http_exchange() {
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 1, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0,
+    })
+    let held = mgr.try_acquire() catch { assert(false); return }
+    let admission = mgr.handle()
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(1, 4)
+    defer workers.destroy()
+    let shutdown = ServerShutdown.create() catch { assert(false); return }
+    defer shutdown.close()
+    let server = HttpServer.bind_loopback() catch { assert(false); return }
+    let port = server.port()
+    let limits = HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+    assert(runner.spawn(move || {
+        assert(server.serve_with_admission(shutdown, workers, HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }, admission, ExchangeHandler {}).is_ok())
+    }).is_ok())
+    let rejected = HttpClientConn.connect_loopback(port) catch { assert(false); return }
+    rejected.set_timeouts(limits)
+    let busy = rejected.get("/busy") catch { assert(false); return }
+    assert_eq(busy.status, 503)
+    assert_eq(header_value(busy.headers, "Retry-After") ?? { "" }, "1")
+    rejected.close()
+    held.complete()
+    let accepted = HttpClientConn.connect_loopback(port) catch { assert(false); return }
+    accepted.set_timeouts(limits)
+    let ok = accepted.get("/ready") catch { assert(false); return }
+    assert_eq(ok.status, 200)
+    accepted.close()
+    let deadline = Deadline.at_ns(monotonic_now_ns() + 12000000000)
+    shutdown.signal(deadline)
+    assert(runner.join(deadline))
+    assert_eq(mgr.snapshot().inflight, 0)
+    assert_eq(mgr.rejected(), 1)
+}

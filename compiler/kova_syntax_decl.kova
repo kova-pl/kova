@@ -6,6 +6,7 @@ package kova_stage1
 import kova_syntax_arena
 import kova_syntax_type
 import kova_syntax_expr
+import std.text.{byte_slice, ends_with}
 import kinds
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
@@ -125,7 +126,6 @@ fn syn_parse_for_stmt(p: SyntaxParser, start: i64, ann_list: u32, is_comptime: b
         if p.consume_kind(TOK_COMMA) {
             let second = syn_parse_pattern(p)
             let pair = DomainVec[u32].with_capacity(2)
-            defer pair.destroy()
             pair.push(first)
             pair.push(second)
             let p_start = p.arena.push_extra_vec(pair)
@@ -146,7 +146,6 @@ fn syn_parse_for_stmt(p: SyntaxParser, start: i64, ann_list: u32, is_comptime: b
     }
     let body = syn_parse_block(p)
     let hdr = DomainVec[u32].with_capacity(5)
-    defer hdr.destroy()
     hdr.push(pat)
     hdr.push(iter_or_start)
     hdr.push(end_expr)
@@ -250,7 +249,6 @@ pub fn syn_parse_block(p: SyntaxParser) -> u32 {
         return p.arena.alloc_node(AST_ERROR_STMT, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
     }
     let stmts = DomainVec[u32].with_capacity(8)
-    defer stmts.destroy()
     p.skip_semis()
     while !p.at_eof() && p.peek_kind() != TOK_RBRACE {
         let before = p.pos()
@@ -290,12 +288,11 @@ fn parse_package_decl(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
     return p.arena.alloc_node(AST_PACKAGE_DECL, AST_FLAG_NONE, p.span_from(start), path_id, ann_list, 0, 0)
 }
 
-fn parse_import_decl(p: SyntaxParser, start: i64, is_lazy: bool) -> u32 {
+fn parse_import_decl(p: SyntaxParser, start: i64, is_lazy: bool, is_pub: bool) -> u32 {
     let path = parse_dotted_path(p, "an import path")
     let path_id = p.arena.intern_str(path)
     let mut alias_id: u32 = AST_NONE
     let items = DomainVec[u32].with_capacity(4)
-    defer items.destroy()
     if p.peek_kind() == TOK_DOT && p.peek_kind_at(1) == TOK_LBRACE {
         p.advance()
         p.advance()
@@ -317,7 +314,8 @@ fn parse_import_decl(p: SyntaxParser, start: i64, is_lazy: bool) -> u32 {
     }
     let count = syn_to_u32(items.len())
     let e_start = if count > 0 { p.arena.push_extra_vec(items) } else { 0 }
-    let flags: u16 = if is_lazy { AST_FLAG_LAZY } else { AST_FLAG_NONE }
+    let mut flags: u16 = if is_lazy { AST_FLAG_LAZY } else { AST_FLAG_NONE }
+    if is_pub { flags = flags | AST_FLAG_PUB }
     return p.arena.alloc_node(AST_IMPORT_DECL, flags, p.span_from(start), path_id, alias_id, e_start, count)
 }
 
@@ -326,7 +324,6 @@ fn parse_fn_decl(p: SyntaxParser, start: i64, ann_list: u32, flags_in: u16, abi_
     let name_id = p.expect_ident("a function name")
     let tparams = parse_type_params(p)
     let params = DomainVec[u32].with_capacity(4)
-    defer params.destroy()
     if p.expect_kind(TOK_LPAREN, "`(` before function parameters") {
         while !p.at_eof() && p.peek_kind() != TOK_RPAREN && p.peek_kind() != TOK_RBRACE && p.peek_kind() != TOK_LBRACE {
             let pstart = p.pos()
@@ -360,13 +357,12 @@ fn parse_fn_decl(p: SyntaxParser, start: i64, ann_list: u32, flags_in: u16, abi_
     let mut body: u32 = AST_NONE
     if p.peek_kind() == TOK_LBRACE {
         body = syn_parse_block(p)
-    } else if !allow_no_body {
+    } else if !allow_no_body && p.arena.published_summary == "" {
         p.error_at(p.pos(), "E0101", "expected `{` before function body")
     }
     let p_len = syn_to_u32(params.len())
     let p_start = if p_len > 0 { p.arena.push_extra_vec(params) } else { 0 }
     let hdr = DomainVec[u32].with_capacity(7)
-    defer hdr.destroy()
     hdr.push(ann_list)
     hdr.push(tparams)
     hdr.push(p_start)
@@ -380,7 +376,6 @@ fn parse_fn_decl(p: SyntaxParser, start: i64, ann_list: u32, flags_in: u16, abi_
 
 fn parse_struct_fields(p: SyntaxParser) -> (u32, u32) {
     let fields = DomainVec[u32].with_capacity(8)
-    defer fields.destroy()
     let _open = p.expect_kind(TOK_LBRACE, "`{` before struct fields")
     p.skip_semis()
     while !p.at_eof() && p.peek_kind() != TOK_RBRACE {
@@ -437,7 +432,6 @@ fn parse_struct_decl(p: SyntaxParser, start: i64, ann_list: u32, flags: u16) -> 
         p.error_at(p.pos(), "E0101", "expected `{` before struct body")
     }
     let hdr = DomainVec[u32].with_capacity(4)
-    defer hdr.destroy()
     hdr.push(ann_list)
     hdr.push(tparams)
     hdr.push(f_start)
@@ -450,13 +444,12 @@ fn parse_enum_decl(p: SyntaxParser, start: i64, ann_list: u32, flags: u16) -> u3
     let name_id = p.expect_ident("an enum name")
     let tparams = parse_type_params(p)
     let variants = DomainVec[u32].with_capacity(8)
-    defer variants.destroy()
     if p.expect_kind(TOK_LBRACE, "`{` before enum variants") {
         p.skip_semis()
         while !p.at_eof() && p.peek_kind() != TOK_RBRACE {
             let vstart = p.pos()
             let before = vstart
-            let v_ann = parse_annotations(p)
+            let v_ann = parse_annotation_stack(p, false, true)
             let _vpub = p.consume_kw("pub")
             if p.peek_kind() != TOK_IDENT {
                 p.error_at(p.pos(), "E0101", "expected a variant name")
@@ -476,7 +469,6 @@ fn parse_enum_decl(p: SyntaxParser, start: i64, ann_list: u32, flags: u16) -> u3
             if p.consume_kind(TOK_LPAREN) {
                 vflags = AST_FLAG_TUPLE_PAYLOAD
                 let payload = DomainVec[u32].with_capacity(4)
-                defer payload.destroy()
                 while !p.at_eof() && p.peek_kind() != TOK_RPAREN {
                     let b = p.pos()
                     payload.push(syn_parse_type(p))
@@ -493,6 +485,7 @@ fn parse_enum_decl(p: SyntaxParser, start: i64, ann_list: u32, flags: u16) -> u3
                 p_len = fl
             } else if p.consume_kind(TOK_EQ) {
                 // Optional discriminant expression
+                vflags = vflags | AST_FLAG_VARIANT_DISCRIMINANT
                 let disc = parse_expr(p, 1, false, false)
                 p_start = disc
                 p_len = 0
@@ -509,7 +502,6 @@ fn parse_enum_decl(p: SyntaxParser, start: i64, ann_list: u32, flags: u16) -> u3
     let v_len = syn_to_u32(variants.len())
     let v_start = if v_len > 0 { p.arena.push_extra_vec(variants) } else { 0 }
     let hdr = DomainVec[u32].with_capacity(4)
-    defer hdr.destroy()
     hdr.push(ann_list)
     hdr.push(tparams)
     hdr.push(v_start)
@@ -540,7 +532,6 @@ fn parse_type_alias_decl(p: SyntaxParser, start: i64, ann_list: u32, flags: u16,
         }
     }
     let hdr = DomainVec[u32].with_capacity(2)
-    defer hdr.destroy()
     hdr.push(ann_list)
     hdr.push(tparams)
     let m_start = p.arena.push_extra_vec(hdr)
@@ -566,7 +557,6 @@ fn parse_trait_decl(p: SyntaxParser, start: i64, ann_list: u32, flags: u16) -> u
     let name_id = p.expect_ident("a trait name")
     let tparams = parse_type_params(p)
     let supers = DomainVec[u32].with_capacity(2)
-    defer supers.destroy()
     if p.consume_kind(TOK_COLON) {
         let mut more = true
         while more && !p.at_eof() {
@@ -575,7 +565,6 @@ fn parse_trait_decl(p: SyntaxParser, start: i64, ann_list: u32, flags: u16) -> u
         }
     }
     let members = DomainVec[u32].with_capacity(8)
-    defer members.destroy()
     if p.expect_kind(TOK_LBRACE, "`{` before trait members") {
         p.skip_semis()
         while !p.at_eof() && p.peek_kind() != TOK_RBRACE {
@@ -591,7 +580,6 @@ fn parse_trait_decl(p: SyntaxParser, start: i64, ann_list: u32, flags: u16) -> u
     let m_len = syn_to_u32(members.len())
     let m_start = if m_len > 0 { p.arena.push_extra_vec(members) } else { 0 }
     let hdr = DomainVec[u32].with_capacity(6)
-    defer hdr.destroy()
     hdr.push(ann_list)
     hdr.push(tparams)
     hdr.push(s_start)
@@ -614,7 +602,6 @@ fn parse_impl_decl(p: SyntaxParser, start: i64, ann_list: u32, flags_in: u16) ->
         flags = flags | 1
     }
     let members = DomainVec[u32].with_capacity(8)
-    defer members.destroy()
     if p.expect_kind(TOK_LBRACE, "`{` before impl members") {
         p.skip_semis()
         while !p.at_eof() && p.peek_kind() != TOK_RBRACE {
@@ -628,7 +615,6 @@ fn parse_impl_decl(p: SyntaxParser, start: i64, ann_list: u32, flags_in: u16) ->
     let m_len = syn_to_u32(members.len())
     let m_start = if m_len > 0 { p.arena.push_extra_vec(members) } else { 0 }
     let hdr = DomainVec[u32].with_capacity(6)
-    defer hdr.destroy()
     hdr.push(ann_list)
     hdr.push(tparams)
     hdr.push(trait_ty)
@@ -654,22 +640,39 @@ fn parse_test_or_bench_decl(p: SyntaxParser, start: i64, ann_list: u32, is_bench
 
 fn parse_decl_inner(p: SyntaxParser, is_trait_member: bool, in_impl: bool) -> u32 {
     let start = p.pos()
-    let ann_list = parse_annotations(p)
+    let ann_list = parse_annotation_stack(p, false, true)
 
+    // Imports and test declarations discard their annotation list before HIR.
+    if (p.at_kw("import") || p.at_kw("lazy") ||
+        (p.at_kw("pub") && (p.at_kw_at(1, "import") || (p.at_kw_at(1, "lazy") && p.at_kw_at(2, "import")))) ||
+        p.at_kw("test") || p.at_kw("bench")) &&
+       (ann_list_has_name(p.arena, ann_list, "open") || ann_list_has_name(p.arena, ann_list, "closed")) {
+        p.error_at(start, "E0801", "@open and @closed require a struct or enum")
+    }
     if !in_impl && p.consume_kw("package") {
         return parse_package_decl(p, start, ann_list)
     }
     if !in_impl && p.at_kw("lazy") && p.at_kw_at(1, "import") {
         p.advance()
         p.advance()
-        return parse_import_decl(p, start, true)
+        return parse_import_decl(p, start, true, false)
     }
     if !in_impl && p.consume_kw("import") {
-        return parse_import_decl(p, start, false)
+        return parse_import_decl(p, start, false, false)
     }
 
     let mut flags: u16 = AST_FLAG_NONE
     if p.consume_kw("pub") { flags = flags | AST_FLAG_PUB }
+    if !in_impl && (flags & AST_FLAG_PUB) != 0 {
+        if p.at_kw("lazy") && p.at_kw_at(1, "import") {
+            p.advance()
+            p.advance()
+            return parse_import_decl(p, start, true, true)
+        }
+        if p.consume_kw("import") {
+            return parse_import_decl(p, start, false, true)
+        }
+    }
 
     if p.at_kw("const") && p.at_kw_at(1, "fn") {
         p.advance()
@@ -737,7 +740,6 @@ fn parse_file_root(mut p: SyntaxParser) -> AstArena {
     p.expr_hook = Some(parse_expr)
     let file_start = p.pos()
     let items = DomainVec[u32].with_capacity(16)
-    defer items.destroy()
     let mut pkg_node: u32 = AST_NONE
 
     p.skip_semis()
@@ -763,9 +765,17 @@ fn parse_file_root(mut p: SyntaxParser) -> AstArena {
     return arena
 }
 
+fn syntax_source_name(file: String) -> String {
+    let mut base = str_len(file)
+    while base > 0 && str_at(file, base - 1) != 47 && str_at(file, base - 1) != 92 { base -= 1 }
+    return str_slice(file, base, str_len(file))
+}
+
 pub fn parse_syntax_tokens(tokens: SyntaxTokenStream, start: i64, file_id: u16) -> AstArena {
     let parser = syntax_parser_from_stream(tokens, start, file_id)
-    return parse_file_root(parser)
+    let mut arena = parse_file_root(parser)
+    arena.source_name = syntax_source_name(tokens.file)
+    return arena
 }
 
 pub fn parse_raw_token_handles(tok_kinds: i64, tok_texts: i64, tok_lines: i64, tok_cols: i64, tok_offsets: i64, start: i64, file_id: u16) -> AstArena {
@@ -775,7 +785,18 @@ pub fn parse_raw_token_handles(tok_kinds: i64, tok_texts: i64, tok_lines: i64, t
 
 pub fn parse_source(src: String, file: String, file_id: u16) -> AstArena {
     let stream = lex_syntax_source(src, file, file_id)
-    let mut arena = parse_syntax_tokens(stream, 0, file_id)
+    let mut parser = syntax_parser_from_stream(stream, 0, file_id)
+    if ends_with(file, ".bmeta") {
+        let sb = src.as_bytes()
+        let mut i = sb.len()
+        while i > 0 && sb[i - 1] != 10 { i -= 1 }
+        if i + 2 < sb.len() && byte_slice(src, i, i + 2) == "//" {
+            parser.arena.published_summary = byte_slice(src, i + 2, sb.len())
+        }
+    }
+    let mut arena = parse_file_root(parser)
+    arena.source_path = file
+    arena.source_name = syntax_source_name(file)
     // Query workers discard ordinary tokens after parsing. Reflection bodies
     // need their original token ranges until the HIR template is created.
     for name in arena.strings {
@@ -790,7 +811,7 @@ pub fn parse_source(src: String, file: String, file_id: u16) -> AstArena {
     for node in arena.nodes {
         if node.kind == AST_ANNOTATION {
             let aname = arena.str_at(node.data0)
-            if aname == "requires" || aname == "ensures" || aname == "invariant" || aname == "trusted_premise" || aname == "loop_invariant" {
+            if aname == "derive" || aname == "requires" || aname == "ensures" || aname == "invariant" || aname == "trusted_premise" || aname == "loop_invariant" {
                 arena.reflection_tokens = Some(stream)
                 return arena
             }

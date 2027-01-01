@@ -1,8 +1,10 @@
+// verify_cmd: KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std" "${KOVA_BIN:-./build/kova}" test tests/wave052/f3/test_stdlib_ffi.kova && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 //! Affine byte storage and checked UTF-8 snapshots.
 package std.bytes
 
 import endian
 import std.bits.{byte_swap_u64}
+import std.cmp.{Eq, Ord, Ordering, PartialEq, PartialOrd}
 import std.mem.buffer
 
 @pure
@@ -16,7 +18,7 @@ extern "C" fn memmove(dst: *mut u8, src: *const u8, bytes: usize) -> *mut u8
 @pure
 @no_alloc
 @no_suspend
-extern "C" fn memcmp(a: i64, b: i64, n: usize) -> i32
+extern "C" fn memcmp(a: usize, b: usize, n: usize) -> i32
 @pure
 @no_alloc
 extern "C" fn keel_bytes_index_of_byte(handle: i64, byte: i64, start: i64) -> i64
@@ -144,13 +146,7 @@ impl Bytes {
 
     pub fn try_with_capacity(capacity: i64) -> Result[Bytes, BytesErr] {
         if capacity < 0 { return Err(BytesErr.InvalidCapacity) }
-        let mgr = scoped_arena_header()
-        let mut out = if mgr == 0 {
-            Bytes.new()
-        } else {
-            if mgr == -1 { return Err(BytesErr.OutOfMemory) }
-            Bytes { data: mgr, count: 0, tagged: CUSTOM_MEM_BIT }
-        }
+        let mut out = Bytes.new()
         out.grow(capacity) catch kind { return Err(kind) }
         return Ok(out)
     }
@@ -162,9 +158,38 @@ impl Bytes {
         if size > 0 {
             let address = unsafe { builtin.lossy_to[i64](builtin.addr(src.as_ptr())) }
             buffer_copy(out.data, address, size)
-            out.publish_len(size)
+            unsafe { out.publish_len(size) }
         }
         return out
+    }
+
+    /// Internal trusted raw-pointer boundary. Copy `len` raw bytes into an
+    /// independent owned `Bytes`. The caller MUST guarantee that
+    /// `[ptr, ptr + len)` is live, initialized, and readable for the requested
+    /// extent; raw pointer readability cannot be checked here. Null is accepted
+    /// only for an empty copy. Negative lengths, null pointers with non-zero
+    /// length, lengths above the Bytes capacity limit, and pointer-range
+    /// overflow trap. Safe code should use `from_slice`.
+    @internal
+    pub fn copy_from_raw(ptr: *const u8, len: i64) -> Bytes {
+        if len < 0 {
+            assert_msg(false, "negative raw byte length")
+            return Bytes.new()
+        }
+        if len == 0 {
+            return Bytes.new()
+        }
+        let address = builtin.addr(ptr)
+        assert_msg(address != 0, "null raw byte pointer with non-zero length")
+        assert_msg(len <= buffer_limit(1, 8) - BYTES_PREFIX, "raw byte length exceeds Bytes capacity")
+        let Some(length) = builtin.try_to[usize](len) else {
+            assert_msg(false, "raw byte length overflows usize")
+            return Bytes.new()
+        }
+        assert_msg(address.checked_add(length).is_some(), "raw byte pointer range overflows")
+        let source_address = unsafe { builtin.lossy_to[i64](address) }
+        let [..source] = unsafe { buffer_slice[u8](source_address, len) }
+        return Bytes.from_slice(source)
     }
 
     pub fn from_str(text: String) -> Result[Bytes, BytesErr] {
@@ -249,6 +274,17 @@ impl Bytes {
         return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](address)) }
     }
 
+    /// Initialize `[0..end)` without zeroing spare capacity beyond `end`, and
+    /// return the raw data pointer for bounded writes into `[0..end)`. Use this
+    /// for generic `Reader` implementations that may read `dst` before writing.
+    @internal
+    pub fn __prepare_init_mut_ptr(mut self, end: i64) -> *mut u8 {
+        assert_msg(end >= 0 && end <= self.capacity(), "Bytes init range exceeds capacity")
+        self.initialize_to(end)
+        let address = if self.capacity() == 0 { 0 } else { self.data }
+        return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](address)) }
+    }
+
     /// Runtime descriptor handle without pre-zeroing spare capacity.
     @internal
     pub fn __runtime_handle_uninit(self) -> i64 {
@@ -268,14 +304,14 @@ impl Bytes {
                 }
             }
         }
-        self.publish_len(length)
+        unsafe { self.publish_len(length) }
     }
 
     /// Preserve previously written bytes and zero newly exposed storage.
     pub fn set_len(mut self, length: i64) -> void {
         assert_msg(length >= 0 && length <= self.capacity(), "Bytes length exceeds capacity")
         self.initialize_to(length)
-        self.publish_len(length)
+        unsafe { self.publish_len(length) }
     }
 
     fn publish_len(mut self, length: i64) -> void {
@@ -298,7 +334,7 @@ impl Bytes {
         if length > self.count {
             unsafe { let _ = memset(ptr.from_addr[*mut u8](bytes_native(self.data + self.count)), 0, bytes_native(length - self.count)) }
         }
-        self.publish_len(length)
+        unsafe { self.publish_len(length) }
         return Ok(void)
     }
 
@@ -402,7 +438,7 @@ impl Bytes {
             self.try_reserve(1) catch kind { return Err(kind) }
         }
         unsafe { ptr_store[u8](self.data, self.count, byte) }
-        self.publish_len(self.count + 1)
+        unsafe { self.publish_len(self.count + 1) }
         return Ok(void)
     }
 
@@ -431,7 +467,7 @@ impl Bytes {
             if offset >= 0 && offset < self.count { src = self.data + offset }
         }
         buffer_copy(self.data + self.count, src, size)
-        self.publish_len(self.count + size)
+        unsafe { self.publish_len(self.count + size) }
         return Ok(void)
     }
 
@@ -479,8 +515,8 @@ impl Bytes {
         let n = prefix.len()
         if n > self.count { return false }
         if n == 0 { return true }
-        let b = unsafe { builtin.lossy_to[i64](builtin.addr(prefix.as_ptr())) }
-        return unsafe { memcmp(self.data, b, builtin.lossy_to[usize](n)) } == 0
+        let b = unsafe { builtin.addr(prefix.as_ptr()) }
+        return unsafe { memcmp(bytes_native(self.data), b, bytes_native(n)) } == 0
     }
 
     pub fn ends_with(self, suffix: []u8) -> bool {
@@ -488,8 +524,8 @@ impl Bytes {
         let offset = self.count - n
         if offset < 0 { return false }
         if n == 0 { return true }
-        let b = unsafe { builtin.lossy_to[i64](builtin.addr(suffix.as_ptr())) }
-        return unsafe { memcmp(self.data + offset, b, builtin.lossy_to[usize](n)) } == 0
+        let b = unsafe { builtin.addr(suffix.as_ptr()) }
+        return unsafe { memcmp(bytes_native(self.data + offset), b, bytes_native(n)) } == 0
     }
 
     pub fn index_of_byte(self, byte: u8, start: i64) -> Option[i64] {
@@ -525,5 +561,41 @@ pub fn from_utf8(bytes: []u8) -> Result[String, BytesErr] {
 impl Drop for Bytes {
     fn drop(move self) -> void {
         buffer_destroy(if self.capacity() == 0 { self.data } else { self.header() }, self.tagged, 8)
+    }
+}
+
+impl PartialEq for Bytes {
+    @no_suspend
+    pub fn eq(self, other: Bytes) -> bool {
+        let n = self.count
+        if n != other.count { return false }
+        if n == 0 || self.data == other.data { return true }
+        return unsafe { memcmp(bytes_native(self.data), bytes_native(other.data), bytes_native(n)) } == 0
+    }
+}
+
+impl Eq for Bytes {}
+
+impl PartialOrd for Bytes {
+    @no_suspend
+    pub fn partial_cmp(self, other: Bytes) -> Option[Ordering] {
+        return Some(self.cmp(other))
+    }
+}
+
+impl Ord for Bytes {
+    @no_suspend
+    pub fn cmp(self, other: Bytes) -> Ordering {
+        let la = self.count
+        let lb = other.count
+        let min_len = if la < lb { la } else { lb }
+        if min_len > 0 && self.data != other.data {
+            let diff = unsafe { memcmp(bytes_native(self.data), bytes_native(other.data), bytes_native(min_len)) }
+            if diff < 0 { return Ordering.Less }
+            if diff > 0 { return Ordering.Greater }
+        }
+        if la < lb { return Ordering.Less }
+        if la > lb { return Ordering.Greater }
+        return Ordering.Equal
     }
 }

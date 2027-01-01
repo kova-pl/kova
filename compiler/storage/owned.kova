@@ -1,0 +1,551 @@
+//! Move-only RAII bridge for detached compiler storage (`OwnedDomainVec[T]` and
+//! `OwnedDomainBytes`).
+//!
+//! Architectural rules:
+//! - Standard RAII (`std.collections.Vec[T]`, `std.collections.HashMap[K, V]`,
+//!   `std.bytes.Bytes`) is the default for independently heap-owned containers.
+//! - `OwnedDomainVec[T]` is strictly for POD / `Copy` elements ONLY. Never store
+//!   elements with nontrivial `Drop` inside `OwnedDomainVec[T]` — use
+//!   `std.collections.Vec[T]` for those so element destructors run.
+//! - Neither type exposes an unrestricted safe `.view() -> DomainVec[T]` or
+//!   `.view() -> DomainBytes`, preventing `Copy` handle escape and use-after-free
+//!   after `Drop`.
+package compiler.storage
+
+import storage
+import vec.{DomainVec}
+import bytes.{DomainBytes}
+import std.bytes.{BytesErr}
+import std.internal.rt
+import std.collections.{CollectionErrorKind, CapacityRejected, ReplaceRejected}
+import std.mem.buffer.{buffer_copy}
+
+extern "C" fn keel_typed_buf_clone_owned(buffer: DomainBuffer) -> DomainBuffer
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_check_unpinned(buffer: DomainBuffer) -> void
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_iter_begin(buffer: DomainBuffer) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_iter_end(buffer: DomainBuffer) -> void
+
+extern "C" fn keel_bytes_create_owned(capacity: i64) -> i64
+extern "C" fn keel_bytes_destroy(handle: i64) -> void
+extern "C" fn keel_bytes_capacity(handle: i64) -> i64
+extern "C" fn keel_bytes_clear(handle: i64) -> void
+extern "C" fn keel_bytes_reserve(handle: i64, extra: i64) -> i32
+extern "C" fn keel_bytes_push(handle: i64, byte: i64) -> i32
+extern "C" fn keel_bytes_append(handle: i64, source: i64) -> i32
+extern "C" fn keel_bytes_set(handle: i64, index: i64, byte: i64) -> i32
+extern "C" fn keel_bytes_slice_owned(handle: i64, start: i64, end: i64) -> i64
+extern "C" fn keel_bytes_eq(left: i64, right: i64) -> i32
+extern "C" fn keel_bytes_valid_text(handle: i64) -> i32
+extern "C" fn keel_utf8_validate(data: *const u8, size: usize) -> bool
+
+@repr(.c)
+struct OwnedTextSnapshot {
+    words: [3]u64,
+    status: i64,
+}
+
+extern "C" fn keel_str_copy_snapshot(data: *const u8, size: usize, oom: i64) -> OwnedTextSnapshot
+
+/// Move-only RAII owner for a detached typed runtime buffer holding POD/Copy
+/// elements. Automatically destroys its backing buffer on `Drop`.
+@unique
+pub struct OwnedDomainVec[T] {
+    handle: DomainBuffer,
+}
+
+impl[T] OwnedDomainVec[T] {
+    @no_suspend
+    pub fn new() -> OwnedDomainVec[T] {
+        return OwnedDomainVec[T].with_capacity(0)
+    }
+
+    @no_suspend
+    pub fn with_capacity(capacity: i64) -> OwnedDomainVec[T] {
+        assert_eq(if capacity >= 0 { 1 } else { 0 }, 1)
+        let handle = unsafe {
+            keel_typed_buf_create_owned(
+                domain_contiguous_stride_for(builtin.size_of[T](), builtin.align_of[T]()),
+                domain_contiguous_align_for(builtin.align_of[T]()),
+                capacity,
+            )
+        }
+        assert_msg(handle != 0, "cannot allocate OwnedDomainVec")
+        return OwnedDomainVec[T] { handle: handle }
+    }
+
+    pub fn try_with_capacity(capacity: i64) -> Option[OwnedDomainVec[T]] {
+        if capacity < 0 { return None }
+        let handle = unsafe {
+            keel_typed_buf_create_owned(
+                domain_contiguous_stride_for(builtin.size_of[T](), builtin.align_of[T]()),
+                domain_contiguous_align_for(builtin.align_of[T]()),
+                capacity,
+            )
+        }
+        if handle == 0 { return None }
+        return Some(OwnedDomainVec[T] { handle: handle })
+    }
+
+    pub fn try_clone_from(src: DomainVec[T]) -> Option[OwnedDomainVec[T]] {
+        let count = src.len()
+        let Some(mut out) = OwnedDomainVec[T].try_with_capacity(count) else { return None }
+        let mut i: i64 = 0
+        while i < count {
+            out.push(src.index_get(i))
+            i += 1
+        }
+        return Some(move out)
+    }
+
+    pub fn try_clone(self) -> Option[OwnedDomainVec[T]] {
+        if self.handle == 0 { return OwnedDomainVec[T].try_with_capacity(0) }
+        let handle = unsafe { keel_typed_buf_clone_owned(self.handle) }
+        if handle == 0 { return None }
+        return Some(OwnedDomainVec[T] { handle: handle })
+    }
+
+    @no_suspend
+    @no_alloc
+    pub fn len(self) -> i64 {
+        if self.handle == 0 { return 0 }
+        return unsafe { keel_typed_buf_len(self.handle) }
+    }
+
+    @no_suspend
+    @no_alloc
+    pub fn capacity(self) -> i64 {
+        if self.handle == 0 { return 0 }
+        return unsafe { keel_typed_buf_cap(self.handle) }
+    }
+
+    @no_suspend
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    @no_suspend
+    @no_alloc
+    fn check_unpinned(self) -> void {
+        if self.handle != 0 {
+            unsafe { keel_typed_buf_check_unpinned(self.handle) }
+        }
+    }
+
+    @no_suspend
+    @no_alloc
+    fn read(self, index: i64) -> T {
+        return unsafe { ptr_load[T](keel_typed_buf_data(self.handle), index) }
+    }
+
+    @no_suspend
+    @no_alloc
+    fn write(mut self, index: i64, value: T) -> void {
+        unsafe { ptr_store[T](keel_typed_buf_data(self.handle), index, value) }
+    }
+
+    @no_suspend
+    @no_alloc
+    fn contains_index(self, index: i64) -> bool {
+        return builtin.bitcast[u64](index) < builtin.bitcast[u64](self.len())
+    }
+
+    @no_suspend
+    pub fn reserve(mut self, needed: i64) -> void {
+        self.check_unpinned()
+        assert_eq(if needed >= 0 { 1 } else { 0 }, 1)
+        domain_typed_buffer_reserve(self.handle, needed)
+    }
+
+    pub fn try_reserve(mut self, needed: i64) -> bool {
+        self.check_unpinned()
+        return unsafe { keel_typed_buf_reserve(self.handle, needed) } != 0
+    }
+
+    @no_suspend
+    pub fn push(mut self, value: T) -> void {
+        self.try_push(value) catch { assert_msg(false, "cannot grow OwnedDomainVec") }
+    }
+
+    @no_suspend
+    pub fn try_push(mut self, value: T) -> Result[void, CapacityRejected[T]] {
+        self.check_unpinned()
+        let index = self.len()
+        let cap = self.capacity()
+        if index >= cap {
+            if index == 9223372036854775807 {
+                return Err(CapacityRejected[T] { kind: CollectionErrorKind.CapacityExceeded, value: value })
+            }
+            let next = if cap == 0 { 8 } else {
+                if cap > 4611686018427387903 { index + 1 } else { cap * 2 }
+            }
+            if unsafe { keel_typed_buf_reserve(self.handle, next) } == 0 {
+                return Err(CapacityRejected[T] {
+                    kind: CollectionErrorKind.AllocationFailed,
+                    value: value,
+                })
+            }
+        }
+        self.write(index, value)
+        unsafe { keel_typed_buf_set_len(self.handle, index + 1) }
+        return Ok(void)
+    }
+
+    pub fn replace(mut self, index: i64, value: T) -> Result[T, ReplaceRejected[T]] {
+        self.check_unpinned()
+        if !self.contains_index(index) {
+            return Err(ReplaceRejected[T] {
+                kind: CollectionErrorKind.IndexOutOfRange,
+                value: value,
+            })
+        }
+        let previous = self.read(index)
+        self.write(index, value)
+        return Ok(previous)
+    }
+
+    pub fn pop(mut self) -> Option[T] {
+        self.check_unpinned()
+        let len = self.len()
+        if len == 0 { return None }
+        let value = self.read(len - 1)
+        unsafe { keel_typed_buf_set_len(self.handle, len - 1) }
+        return Some(value)
+    }
+
+    pub fn first(self) -> Option[T] { return self.get(0) }
+    pub fn last(self) -> Option[T] { return self.get(self.len() - 1) }
+
+    pub fn remove(mut self, index: i64) -> Option[T] {
+        self.check_unpinned()
+        let count = self.len()
+        if index < 0 || index >= count { return None }
+        let value = self.read(index)
+        let mut cursor = index
+        while cursor + 1 < count {
+            self.write(cursor, self.read(cursor + 1))
+            cursor += 1
+        }
+        unsafe { keel_typed_buf_set_len(self.handle, count - 1) }
+        return Some(value)
+    }
+
+    pub fn swap_remove(mut self, index: i64) -> Option[T] {
+        self.check_unpinned()
+        let count = self.len()
+        if index < 0 || index >= count { return None }
+        let value = self.read(index)
+        let last = count - 1
+        if index != last {
+            self.write(index, self.read(last))
+        }
+        unsafe { keel_typed_buf_set_len(self.handle, last) }
+        return Some(value)
+    }
+
+    pub fn reverse(mut self) -> void {
+        self.check_unpinned()
+        let count = self.len()
+        let mut left = 0
+        let mut right = count - 1
+        while left < right {
+            let value = self.read(left)
+            self.write(left, self.read(right))
+            self.write(right, value)
+            left += 1
+            right -= 1
+        }
+    }
+
+    @effects_of(less)
+    pub fn sort_by(mut self, less: fn(T, T) -> bool) -> void {
+        self.check_unpinned()
+        let count = self.len()
+        if count < 2 { return }
+        unsafe { keel_typed_buf_iter_begin(self.handle) }
+        defer unsafe { keel_typed_buf_iter_end(self.handle) }
+        let mut root = count / 2
+        while root > 0 {
+            root -= 1
+            self.sift_down(root, count, less)
+        }
+        let mut end = count - 1
+        while end > 0 {
+            let value = self.read(0)
+            self.write(0, self.read(end))
+            self.write(end, value)
+            self.sift_down(0, end, less)
+            end -= 1
+        }
+    }
+
+    @effects_of(less)
+    fn sift_down(mut self, root: i64, end: i64, less: fn(T, T) -> bool) -> void {
+        let mut parent = root
+        while parent * 2 + 1 < end {
+            let mut child = parent * 2 + 1
+            let mut child_value = self.read(child)
+            let right = child + 1
+            if right < end {
+                let right_value = self.read(right)
+                if less(child_value, right_value) {
+                    child = right
+                    child_value = right_value
+                }
+            }
+            let parent_value = self.read(parent)
+            if !less(parent_value, child_value) {
+                return
+            }
+            self.write(parent, child_value)
+            self.write(child, parent_value)
+            parent = child
+        }
+    }
+
+    @no_suspend
+    pub fn get(self, index: i64) -> Option[T] {
+        if !self.contains_index(index) { return None }
+        return Some(self.read(index))
+    }
+
+    @no_suspend
+    pub fn set(mut self, index: i64, value: T) -> bool {
+        self.check_unpinned()
+        if !self.contains_index(index) { return false }
+        self.write(index, value)
+        return true
+    }
+
+    @no_suspend
+    pub fn clear(mut self) -> void {
+        self.check_unpinned()
+        if self.handle != 0 {
+            unsafe { keel_typed_buf_clear(self.handle) }
+        }
+    }
+
+    @no_suspend
+    @no_alloc
+    pub fn index_get(self, index: i64) -> T {
+        return self.iter_get(index)
+    }
+
+    @no_suspend
+    pub fn index_set(mut self, index: i64, value: T) -> void {
+        self.check_unpinned()
+        if !self.contains_index(index) {
+            assert_msg(false, "OwnedDomainVec index out of bounds")
+            return
+        }
+        self.write(index, value)
+    }
+
+    pub fn iter_len(self) -> i64 { return self.len() }
+
+    @no_suspend
+    @no_alloc
+    pub fn iter_get(self, index: i64) -> T {
+        if !self.contains_index(index) {
+            assert_msg(false, "OwnedDomainVec index out of bounds")
+        }
+        return self.read(index)
+    }
+
+    /// Copy elements into a fresh arena-scoped `DomainVec[T]` in the active domain.
+    pub fn copy_into_domain(self) -> DomainVec[T] {
+        let count = self.len()
+        let out = DomainVec[T].with_capacity(count)
+        let mut i: i64 = 0
+        while i < count {
+            out.push(self.read(i))
+            i += 1
+        }
+        return out
+    }
+}
+
+impl[T] Drop for OwnedDomainVec[T] {
+    fn drop(move self) -> void {
+        let OwnedDomainVec { handle } = move self
+        if handle != 0 {
+            unsafe { keel_typed_buf_destroy(handle) }
+        }
+    }
+}
+
+/// Move-only RAII owner for a detached runtime byte buffer.
+/// Automatically destroys its backing buffer on `Drop`.
+@unique
+pub struct OwnedDomainBytes {
+    handle: i64,
+}
+
+impl OwnedDomainBytes {
+    pub fn new() -> OwnedDomainBytes {
+        let handle = unsafe { keel_bytes_create_owned(0) }
+        assert_msg(handle != 0, "cannot allocate OwnedDomainBytes")
+        return OwnedDomainBytes { handle: handle }
+    }
+
+    pub fn try_with_capacity(capacity: i64) -> Result[OwnedDomainBytes, BytesErr] {
+        if capacity < 0 { return Err(BytesErr.InvalidCapacity) }
+        let handle = unsafe { keel_bytes_create_owned(capacity) }
+        if handle == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(OwnedDomainBytes { handle: handle })
+    }
+
+    pub fn from_str(text: String) -> Result[OwnedDomainBytes, BytesErr] {
+        let bytes = text.as_bytes()
+        let mut out = OwnedDomainBytes.try_with_capacity(bytes.len())?
+        out.write_text(0, bytes)
+        return Ok(move out)
+    }
+
+    pub fn try_from_domain(src: DomainBytes) -> Result[OwnedDomainBytes, BytesErr] {
+        let handle = unsafe { keel_bytes_slice_owned(src.runtime_handle(), 0, src.len()) }
+        if handle == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(OwnedDomainBytes { handle: handle })
+    }
+
+    // Borrow for a synchronous runtime call. The buffer must outlive the call.
+    pub fn runtime_handle(self) -> i64 { return self.handle }
+
+    pub fn as_mut_ptr(mut self) -> *mut u8 {
+        return unsafe { keel_bytes_data(self.handle) }
+    }
+
+    pub fn set_len(mut self, length: i64) -> void {
+        unsafe { keel_bytes_commit(self.handle, length) }
+    }
+
+    pub fn len(self) -> i64 {
+        if self.handle == 0 { return 0 }
+        return unsafe { keel_bytes_len(self.handle) }
+    }
+
+    pub fn capacity(self) -> i64 {
+        if self.handle == 0 { return 0 }
+        return unsafe { keel_bytes_capacity(self.handle) }
+    }
+
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    pub fn clear(mut self) -> void {
+        if self.handle != 0 {
+            unsafe { keel_bytes_clear(self.handle) }
+        }
+    }
+
+    pub fn reserve(mut self, extra: i64) -> Result[void, BytesErr] {
+        if extra < 0 { return Err(BytesErr.InvalidCapacity) }
+        if unsafe { keel_bytes_reserve(self.handle, extra) } == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(void)
+    }
+
+    pub fn try_reserve(mut self, extra: i64) -> Result[void, BytesErr] {
+        return self.reserve(extra)
+    }
+
+    pub fn push_byte(mut self, byte: u8) -> Result[void, BytesErr] {
+        if unsafe { keel_bytes_push(self.handle, builtin.to[i64](byte)) } == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(void)
+    }
+
+    pub fn append_domain_bytes(mut self, source: DomainBytes) -> Result[void, BytesErr] {
+        if unsafe { keel_bytes_append(self.handle, source.runtime_handle()) } == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(void)
+    }
+
+    pub fn append_owned_bytes(mut self, source: OwnedDomainBytes) -> Result[void, BytesErr] {
+        if unsafe { keel_bytes_append(self.handle, source.handle) } == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(void)
+    }
+
+    fn write_text(mut self, start: i64, bytes: []u8) -> void {
+        if bytes.len() == 0 { return }
+        let dst = unsafe { builtin.lossy_to[i64](builtin.addr(self.as_mut_ptr())) }
+        let src = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())) }
+        buffer_copy(dst + start, src, bytes.len())
+        self.set_len(start + bytes.len())
+    }
+
+    pub fn append_str(mut self, text: String) -> Result[void, BytesErr] {
+        let bytes = text.as_bytes()
+        self.reserve(bytes.len())?
+        self.write_text(self.len(), bytes)
+        return Ok(void)
+    }
+
+    pub fn at(self, index: i64) -> Option[u8] {
+        let value = unsafe { keel_bytes_at(self.handle, index) }
+        if value < 0 { return None }
+        return Some(builtin.truncate[u8](value))
+    }
+
+    pub fn set(mut self, index: i64, byte: u8) -> Result[void, BytesErr] {
+        if unsafe { keel_bytes_set(self.handle, index, builtin.to[i64](byte)) } == 0 { return Err(BytesErr.OutOfBounds) }
+        return Ok(void)
+    }
+
+    pub fn slice_owned(self, start: i64, end: i64) -> Result[OwnedDomainBytes, BytesErr] {
+        if start < 0 || end < start || end > self.len() { return Err(BytesErr.OutOfBounds) }
+        let handle = unsafe { keel_bytes_slice_owned(self.handle, start, end) }
+        if handle == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(OwnedDomainBytes { handle: handle })
+    }
+
+    pub fn eq_owned(self, other: OwnedDomainBytes) -> bool {
+        return unsafe { keel_bytes_eq(self.handle, other.handle) } == 1
+    }
+
+    pub fn to_str(self) -> Result[String, BytesErr] {
+        let count = self.len()
+        if count == 0 { return Ok("") }
+        if unsafe { keel_bytes_valid_text(self.handle) } == 0 { return Err(BytesErr.InvalidText) }
+        let data = unsafe { builtin.ptr_cast[*const u8](keel_bytes_data(self.handle)) }
+        let copy = unsafe { keel_str_copy_snapshot(data, builtin.lossy_to[usize](count), 1) }
+        if copy.status != 0 { return Err(BytesErr.OutOfMemory) }
+        let words = copy.words[0..3]
+        let address = unsafe { builtin.addr(words.as_ptr()) }
+        return Ok(unsafe { *ptr.from_addr[*const String](address) })
+    }
+
+    pub fn to_str_utf8(self) -> Result[String, BytesErr] {
+        let count = self.len()
+        if count == 0 { return Ok("") }
+        let data = unsafe { builtin.ptr_cast[*const u8](keel_bytes_data(self.handle)) }
+        let size = builtin.lossy_to[usize](count)
+        if !unsafe { keel_utf8_validate(data, size) } { return Err(BytesErr.InvalidText) }
+        let copy = unsafe { keel_str_copy_snapshot(data, size, 1) }
+        if copy.status != 0 { return Err(BytesErr.OutOfMemory) }
+        let words = copy.words[0..3]
+        let address = unsafe { builtin.addr(words.as_ptr()) }
+        return Ok(unsafe { *ptr.from_addr[*const String](address) })
+    }
+
+    pub fn to_str_raw(self) -> Result[String, BytesErr] {
+        let count = self.len()
+        if count == 0 { return Ok("") }
+        let data = unsafe { builtin.ptr_cast[*const u8](keel_bytes_data(self.handle)) }
+        let copy = unsafe { keel_str_copy_snapshot(data, builtin.lossy_to[usize](count), 1) }
+        if copy.status != 0 { return Err(BytesErr.OutOfMemory) }
+        let words = copy.words[0..3]
+        let address = unsafe { builtin.addr(words.as_ptr()) }
+        return Ok(unsafe { *ptr.from_addr[*const String](address) })
+    }
+}
+
+impl Drop for OwnedDomainBytes {
+    fn drop(move self) -> void {
+        let OwnedDomainBytes { handle } = move self
+        if handle != 0 {
+            unsafe { keel_bytes_destroy(handle) }
+        }
+    }
+}

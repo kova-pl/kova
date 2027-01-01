@@ -1,0 +1,65 @@
+//! Opt-in native proof production for build. The old verifier has no HIR IDs
+//! on VC records. Only accept a closed expression grammar for which there is
+//! a one-to-one traversal in the verifier's evaluation order.
+package kova_stage1
+
+import driver_stdio.{bmeta_quote}
+import host_project_build_link.{hpb_native_target_matches}
+import llvm_ir_lower.{LilLowerOptions}
+import llvm_ir_tv.{tv_resolve_effective_target, tv_validate_artifact}
+import stage1.storage.bytes.{DomainBytes}
+import std.fmt.{fmt_i64}
+import kova_hir_model
+import kova_hir_pool
+import kova_query_graph
+import stage1.verify.proof_api
+import stage1.storage.vec.{DomainVec}
+
+pub fn build_prove_package(db: QueryDb, pid: u32, solver: String) -> Result[i64, String] {
+    let count = db.publish_verified_proof_bundle(pid, solver)
+    if count == 0 { return Ok(0) }
+    let _ = db.query_pkg_artifact(pid)?
+    return Ok(count)
+}
+
+// Independently lower the current HIR with only live, eligible facts. This
+// also accounts for pre-existing local range optimizations and split pods.
+// Comparing the complete blob prevents moving one flag to a sibling operation.
+pub fn tv_validate_llvm(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,
+                        ir: String) -> Result[TranslationReceiptV1, String] {
+    if hir_i64(pid) >= db.pkgs.len() { return Err("TV: missing package") }
+    let target = db.config().target
+    let (effective_triple, effective_ptr_bytes) = tv_resolve_effective_target(opts.target.triple)?
+    if !hpb_native_target_matches(effective_triple, target.triple) ||
+       effective_ptr_bytes != builtin.to[i64](target.ptr_size) {
+        return Err("TV: target differs from HIR layout")
+    }
+    let idx = hir_i64(pid)
+    let he = db.pkg_hirs.index_get(idx)
+    if !he.has_hir || he.error_count != 0 || !db.verify_pkg_deps_green(pid, he.meta.deps) {
+        return Err("TV: stale input HIR")
+    }
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    for id in db.pkgs.index_get(idx).file_ids { paths.push(db.files.index_get(hir_i64(id)).path) }
+    let plan = db.query_pco_plan(pid)
+    let expected = query_encode_with_plan(he.hir, paths, db.config().emit_contracts, plan)?
+    defer expected.drop()
+    if let Some(p) = plan {
+        return tv_validate_artifact(expected, p.receipt, p.rows.len(), blob, opts, ir)
+    }
+    return tv_validate_artifact(expected, "", 0, blob, opts, ir)
+}
+
+pub fn build_validate_translation(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,
+                                  ir: String) -> Result[String, String] {
+    let r = tv_validate_llvm(db, pid, blob, opts, ir)?
+    return Ok("{\"package\":" + bmeta_quote(db.pkgs.index_get(hir_i64(pid)).pkg_name) +
+        ",\"input_digest\":" + bmeta_quote(r.input_digest) +
+        ",\"output_digest\":" + bmeta_quote(r.output_digest) +
+        ",\"target_abi\":" + bmeta_quote(r.target_abi) +
+        ",\"checked_ops\":" + fmt_i64(r.checked_ops) +
+        ",\"uncovered_ops\":" + fmt_i64(r.uncovered_ops) +
+        ",\"consumed_fact_count\":" + fmt_i64(r.consumed_fact_count) +
+        ",\"passed\":" + (if r.passed { "true" } else { "false" }) + "}")
+}

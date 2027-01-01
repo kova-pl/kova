@@ -1,3 +1,4 @@
+// verify_cmd: export KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std"; "${KOVA_BIN:-./build/kova}" test tests/http/r30_chunk_trailers_test.kova && "${KOVA_BIN:-./build/kova}" test tests/http/r38_chunk_overhead_test.kova && "${KOVA_BIN:-./build/kova}" test tests/wave052/arch_s5/test_http1_chunk_scratch.kova && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 //! Server-Sent Events parsing and response helpers.
 
 package std.http
@@ -5,8 +6,7 @@ package std.http
 import std.bytes.bytesize.{ByteSize}
 import std.time.{Duration}
 import std.collections.{Vec}
-import std.bytes.{Bytes}
-import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_as_str}
+import std.bytes.{Bytes, BytesErr}
 import wire
 import octets
 import std.fmt
@@ -147,58 +147,93 @@ fn sse_append_bytes(mut out: Bytes, slice: []u8) -> void {
     out.append(slice) catch { assert_msg(false, "sse buffer allocation failed") }
 }
 
-fn sse_append_str(mut out: Bytes, text: String) -> void {
-    out.append_str(text) catch { assert_msg(false, "sse buffer allocation failed") }
-}
-
 fn sse_push_byte(mut out: Bytes, byte: u8) -> void {
     out.push_byte(byte) catch { assert_msg(false, "sse buffer allocation failed") }
 }
 
-fn sse_sanitize_field(value: String, strip_nul: bool) -> String {
-    let size = byte_len(value)
-    if size == 0 {
-        return ""
+fn sse_try_append_bytes(mut out: Bytes, slice: []u8) -> Result[void, HttpErr] {
+    out.append(slice) catch { return Err(HttpErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn sse_try_append_str(mut out: Bytes, text: String) -> Result[void, HttpErr] {
+    out.append_str(text) catch { return Err(HttpErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn sse_try_push_byte(mut out: Bytes, byte: u8) -> Result[void, HttpErr] {
+    out.push_byte(byte) catch { return Err(HttpErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn sse_bytes_to_str(out: Bytes) -> Result[String, HttpErr] {
+    return match out.to_str() {
+        Ok(text) => Ok(text),
+        Err(BytesErr.InvalidText) => Err(HttpErr.Malformed),
+        Err(_) => Err(HttpErr.OutOfMemory),
     }
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
+}
+
+fn sse_sanitize_field(value: String, strip_nul: bool) -> Result[String, HttpErr] {
+    let raw = value.as_bytes()
+    let size = raw.len()
+    if size == 0 {
+        return Ok("")
+    }
+    let mut needs_filter = false
+    let mut scan = 0
+    while scan < size {
+        let ch = builtin.to[i64](raw[scan])
+        if ch == 10 || ch == 13 || (strip_nul && ch == 0) {
+            needs_filter = true
+            break
+        }
+        scan += 1
+    }
+    if !needs_filter {
+        return Ok(value)
+    }
+    let mut out = Bytes.try_with_capacity(size) catch { return Err(HttpErr.OutOfMemory) }
+    defer out.drop()
     let mut index = 0
     while index < size {
-        let ch = http_byte(value, index)
+        let byte = raw[index]
+        let ch = builtin.to[i64](byte)
         if ch != 10 && ch != 13 && !(strip_nul && ch == 0) {
-            unsafe { keel_buf_push_byte(buffer, ch) }
+            out.push_byte(byte) catch { return Err(HttpErr.OutOfMemory) }
         }
         index += 1
     }
-    return unsafe { keel_buf_as_str(buffer) } + ""
+    return sse_bytes_to_str(out)
 }
 
-fn sse_write_prefixed_lines(mut out: Bytes, text: String, prefix: String) -> void {
+fn sse_try_write_prefixed_lines(mut out: Bytes, text: String, prefix: String) -> Result[void, HttpErr] {
     let raw = text.as_bytes()
     let size = raw.len()
     if size == 0 {
-        sse_append_str(mut out, prefix)
-        sse_push_byte(mut out, 10)
-        return
+        sse_try_append_str(mut out, prefix)?
+        sse_try_push_byte(mut out, 10)?
+        return Ok(void)
     }
     let mut position = 0
     while let Some(span) = sse_line_span(text, size, position) {
-        sse_append_str(mut out, prefix)
+        sse_try_append_str(mut out, prefix)?
         if span.end > span.start {
             let slice = raw[span.start..span.end]
-            sse_append_bytes(mut out, slice)
+            sse_try_append_bytes(mut out, slice)?
         }
-        sse_push_byte(mut out, 10)
+        sse_try_push_byte(mut out, 10)?
         position = span.next
     }
     if sse_ends_with_terminator(text, size) {
-        sse_append_str(mut out, prefix)
-        sse_push_byte(mut out, 10)
+        sse_try_append_str(mut out, prefix)?
+        sse_try_push_byte(mut out, 10)?
     }
+    return Ok(void)
 }
 
-fn sse_data_lines(mut out: Bytes, data: String) -> void {
-    sse_write_prefixed_lines(mut out, data, "data: ")
+fn sse_try_data_lines(mut out: Bytes, data: String) -> Result[void, HttpErr] {
+    return sse_try_write_prefixed_lines(mut out, data, "data: ")
 }
 
 impl SseEvent {
@@ -220,33 +255,37 @@ impl SseEvent {
     }
 
     pub fn format(self) -> Result[String, HttpErr] {
-        let id = sse_sanitize_field(self.id, true)
-        let event = sse_sanitize_field(self.event, false)
-        let mut out = Bytes.with_capacity(byte_len(self.data) + 32)
+        let id = sse_sanitize_field(self.id, true)?
+        let event = sse_sanitize_field(self.event, false)?
+        let data_len = byte_len(self.data)
+        if data_len > 9223372036854775807 - 32 {
+            return Err(HttpErr.OutOfMemory)
+        }
+        let mut out = Bytes.try_with_capacity(data_len + 32) catch { return Err(HttpErr.OutOfMemory) }
         defer out.drop()
         if id != "" {
-            sse_append_str(mut out, "id: ")
-            sse_append_str(mut out, id)
-            sse_push_byte(mut out, 10)
+            sse_try_append_str(mut out, "id: ")?
+            sse_try_append_str(mut out, id)?
+            sse_try_push_byte(mut out, 10)?
         }
         if event != "" {
-            sse_append_str(mut out, "event: ")
-            sse_append_str(mut out, event)
-            sse_push_byte(mut out, 10)
+            sse_try_append_str(mut out, "event: ")?
+            sse_try_append_str(mut out, event)?
+            sse_try_push_byte(mut out, 10)?
         }
         match self.retry_ms {
             Some(retry_ms) => {
                 if retry_ms >= 0 {
-                    sse_append_str(mut out, "retry: ")
-                    sse_append_str(mut out, fmt_i64(retry_ms))
-                    sse_push_byte(mut out, 10)
+                    sse_try_append_str(mut out, "retry: ")?
+                    sse_try_append_str(mut out, fmt_i64(retry_ms))?
+                    sse_try_push_byte(mut out, 10)?
                 }
             },
             None => {},
         }
-        sse_data_lines(mut out, self.data)
-        sse_push_byte(mut out, 10)
-        return Ok(out.to_str() catch { return Err(HttpErr.OutOfMemory) })
+        sse_try_data_lines(mut out, self.data)?
+        sse_try_push_byte(mut out, 10)?
+        return sse_bytes_to_str(out)
     }
 }
 
@@ -277,10 +316,11 @@ impl SseStream {
     pub fn push_comment(mut self, comment: String) -> Result[void, HttpErr] {
         let size = byte_len(comment)
         if size == 0 { return self.send(": \n\n") }
+        if size > 9223372036854775807 - 16 { return Err(HttpErr.OutOfMemory) }
         let mut out = Bytes.try_with_capacity(size + 16) catch { return Err(HttpErr.OutOfMemory) }
         defer out.drop()
-        sse_write_prefixed_lines(mut out, comment, ": ")
-        sse_push_byte(mut out, 10)
+        sse_try_write_prefixed_lines(mut out, comment, ": ")?
+        sse_try_push_byte(mut out, 10)?
         return self.writer.write_chunk(out.as_slice())
     }
 
@@ -300,7 +340,7 @@ pub struct SseReader {
 }
 
 impl SseReader {
-    pub fn create(body: HttpBodyReader, max_event_bytes: ByteSize) -> Result[SseReader, HttpErr] {
+    pub fn create(move body: HttpBodyReader, max_event_bytes: ByteSize) -> Result[SseReader, HttpErr] {
         if max_event_bytes.as_bytes() == 0 { return Err(HttpErr.MessageTooLarge) }
         let limit = builtin.try_to[i64](max_event_bytes.as_bytes()) ?? 9223372036854775807
         let mut block = Bytes.try_with_capacity(4096) catch { return Err(HttpErr.OutOfMemory) }

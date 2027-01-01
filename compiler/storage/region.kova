@@ -1,0 +1,265 @@
+//! Bounded compiler memory regions (`ScopeArena`) and telemetry (`RegionStats`).
+//!
+//! Phase 2 of the Compiler Memory Ownership & Anti-Leak RFC:
+//! - Isolates low-level `ArenaMgr` creation inside `compiler/storage/region.kova`.
+//! - Classifies every compiler region into Package, Pass, or Request lifetimes
+//!   with explicit finite byte budgets (never `ArenaMgr.unbounded()` outside
+//!   this module).
+//! - `@unique` + `impl Drop` ensures deterministic release on scope exit, early
+//!   return, and error paths without manual `defer arena.destroy()`.
+//! - Exposes `.mgr() -> ArenaMgr` for `with (mem: region.mgr())` and for
+//!   Phase 3 `HashMap.new_in(mgr)` / `Bytes.new_in(mgr)` compatibility.
+package compiler.storage
+
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr, __arena_handle, __arena_from_handle}
+
+// Read-only arena chunk census exported by `runtime/mem/arena_core.kova`
+// (`kova_arena_attribution_report_t`: 176 bytes = 22 x u64, with
+// `committed_chunk_bytes` at byte offset 32 / word index 4).
+extern "C" fn kova_mem_arena_census(manager: usize, out_report: usize, out_sites: usize, sites_cap: usize) -> bool
+
+/// Default budget for package-level / whole-compilation regions (4 GiB).
+pub const REGION_BUDGET_PACKAGE: u64 = 4294967296
+/// Default budget for pass-level scratch regions (512 MiB).
+pub const REGION_BUDGET_PASS: u64 = 536870912
+/// Default budget for daemon / LSP / worker request regions (1 GiB).
+pub const REGION_BUDGET_REQUEST: u64 = 1073741824
+
+const REGION_CHUNK_GRANULARITY: i64 = 65536
+const REGION_MAX_I64_BUDGET: i64 = 9223372036854775807
+
+/// Lifetime classification for a compiler memory region.
+pub enum RegionKind {
+    Package,
+    Pass,
+    Request,
+}
+
+/// Telemetry snapshot of a `ScopeArena` for diagnostics and Gate B verification.
+pub struct RegionStats {
+    pub live_bytes: i64,
+    pub reserved_bytes: i64,
+    pub peak_reserved_bytes: i64,
+    pub allocation_count: i64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn region_clamp_budget(budget: ByteSize) -> i64 {
+    let raw = budget.as_bytes()
+    if raw == 0 {
+        return REGION_CHUNK_GRANULARITY
+    }
+    if raw > 9223372036854775807 {
+        return REGION_MAX_I64_BUDGET
+    }
+    return builtin.lossy_to[i64](raw)
+}
+
+@no_suspend
+fn region_reserved_bytes(handle: i64) -> i64 {
+    if handle == 0 { return 0 }
+    let mut report: [22]u64 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let words = report[0..22]
+    let addr = unsafe { builtin.addr(words.as_ptr()) }
+    if unsafe { kova_mem_arena_census(builtin.lossy_to[usize](handle), addr, 0, 0) } {
+        return builtin.lossy_to[i64](report[4])
+    }
+    return 0
+}
+
+/// Move-only RAII bounded compiler region wrapping a labeled `ArenaMgr`.
+/// Deterministically destroys its underlying arena on `Drop`.
+@unique
+pub struct ScopeArena {
+    handle: i64,
+    kind: RegionKind,
+    label: String,
+    budget_bytes: i64,
+    peak_reserved: i64,
+}
+
+impl ScopeArena {
+    @no_suspend
+    fn create_bounded(kind: RegionKind, label: String, budget: ByteSize) -> ScopeArena {
+        let clamped = region_clamp_budget(budget)
+        let bounded = ByteSize.b(builtin.lossy_to[u64](clamped))
+        let mgr = ArenaMgr.named(bounded, label)
+        return ScopeArena {
+            handle: __arena_handle(mgr),
+            kind: kind,
+            label: label,
+            budget_bytes: clamped,
+            peak_reserved: 0,
+        }
+    }
+
+    /// Create a package-level or whole-invocation region with the default package budget.
+    @no_suspend
+    pub fn new_package(label: String) -> ScopeArena {
+        return ScopeArena.create_bounded(RegionKind.Package, label, ByteSize.b(REGION_BUDGET_PACKAGE))
+    }
+
+    /// Create a package-level region with an explicit byte budget.
+    @no_suspend
+    pub fn new_package_with_budget(label: String, budget: ByteSize) -> ScopeArena {
+        return ScopeArena.create_bounded(RegionKind.Package, label, budget)
+    }
+
+    /// Create a pass-level scratch region with the default pass budget.
+    @no_suspend
+    pub fn new_pass(label: String) -> ScopeArena {
+        return ScopeArena.create_bounded(RegionKind.Pass, label, ByteSize.b(REGION_BUDGET_PASS))
+    }
+
+    /// Create a pass-level scratch region with an explicit byte budget.
+    @no_suspend
+    pub fn new_pass_with_budget(label: String, budget: ByteSize) -> ScopeArena {
+        return ScopeArena.create_bounded(RegionKind.Pass, label, budget)
+    }
+
+    /// Create a daemon / LSP / worker request region with the default request budget.
+    @no_suspend
+    pub fn new_request(label: String) -> ScopeArena {
+        return ScopeArena.create_bounded(RegionKind.Request, label, ByteSize.b(REGION_BUDGET_REQUEST))
+    }
+
+    /// Create a daemon / LSP / worker request region with an explicit byte budget.
+    @no_suspend
+    pub fn new_request_with_budget(label: String, budget: ByteSize) -> ScopeArena {
+        return ScopeArena.create_bounded(RegionKind.Request, label, budget)
+    }
+
+    /// Create a nested pass-level region whose budget is capped by this parent region.
+    @no_suspend
+    pub fn new_nested_pass(self, label: String, budget: ByteSize) -> ScopeArena {
+        let req = region_clamp_budget(budget)
+        let capped = if self.budget_bytes > 0 && req > self.budget_bytes {
+            self.budget_bytes
+        } else {
+            req
+        }
+        return ScopeArena.create_bounded(
+            RegionKind.Pass,
+            label,
+            ByteSize.b(builtin.lossy_to[u64](capped)),
+        )
+    }
+
+    /// Create a nested pass-level region with the default pass budget (capped by parent).
+    @no_suspend
+    pub fn new_child_pass(self, label: String) -> ScopeArena {
+        return self.new_nested_pass(label, ByteSize.b(REGION_BUDGET_PASS))
+    }
+
+    /// Borrow the underlying `ArenaMgr` for `with (mem: region.mgr())` and for
+    /// allocator-parameterized containers (`HashMap.new_in(mgr)`, `Bytes.new_in(mgr)`).
+    @no_alloc
+    @no_suspend
+    pub fn mgr(self) -> ArenaMgr {
+        return __arena_from_handle(self.handle)
+    }
+
+    /// Alias for `.mgr()` for call sites that prefer `.arena()`.
+    @no_alloc
+    @no_suspend
+    pub fn arena(self) -> ArenaMgr {
+        return __arena_from_handle(self.handle)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn kind(self) -> RegionKind {
+        return self.kind
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn label(self) -> String {
+        return self.label
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn budget_bytes(self) -> i64 {
+        return self.budget_bytes
+    }
+
+    /// Snapshot live bytes, reserved bytes, peak reserved bytes, and live allocation count.
+    @no_suspend
+    pub fn stats(self) -> RegionStats {
+        if self.handle == 0 {
+            return RegionStats {
+                live_bytes: 0,
+                reserved_bytes: 0,
+                peak_reserved_bytes: self.peak_reserved,
+                allocation_count: 0,
+            }
+        }
+        let mgr = __arena_from_handle(self.handle)
+        let live = mgr.used()
+        let reserved = region_reserved_bytes(self.handle)
+        let peak = if reserved > self.peak_reserved { reserved } else { self.peak_reserved }
+        let allocs = mgr.live()
+        return RegionStats {
+            live_bytes: live,
+            reserved_bytes: reserved,
+            peak_reserved_bytes: peak,
+            allocation_count: allocs,
+        }
+    }
+
+    /// Update the tracked high-water mark and return the latest `RegionStats`.
+    @no_suspend
+    pub fn record_peak(mut self) -> RegionStats {
+        let snap = self.stats()
+        if snap.peak_reserved_bytes > self.peak_reserved {
+            self.peak_reserved = snap.peak_reserved_bytes
+        }
+        return snap
+    }
+
+    /// Explicitly destroy this region ahead of lexical scope exit.
+    @no_suspend
+    pub fn close(move self) -> void {
+        let ScopeArena { handle, kind, label, budget_bytes, peak_reserved } = move self
+        let _ = kind
+        let _ = label
+        let _ = budget_bytes
+        let _ = peak_reserved
+        if handle != 0 {
+            __arena_from_handle(handle).destroy()
+        }
+    }
+
+    /// Transfer ownership of the underlying `ArenaMgr` out of this `ScopeArena`.
+    /// Only for low-level registries or worker tables that own raw `ArenaMgr` slots
+    /// and destroy them explicitly.
+    @no_suspend
+    pub fn into_raw(move self) -> ArenaMgr {
+        let ScopeArena { handle, kind, label, budget_bytes, peak_reserved } = move self
+        let _ = kind
+        let _ = label
+        let _ = budget_bytes
+        let _ = peak_reserved
+        return __arena_from_handle(handle)
+    }
+}
+
+impl Drop for ScopeArena {
+    fn drop(move self) -> void {
+        let ScopeArena { handle, kind, label, budget_bytes, peak_reserved } = move self
+        let _ = kind
+        let _ = label
+        let _ = budget_bytes
+        let _ = peak_reserved
+        if handle != 0 {
+            __arena_from_handle(handle).destroy()
+        }
+    }
+}

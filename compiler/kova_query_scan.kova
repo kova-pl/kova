@@ -3,15 +3,22 @@
 package kova_stage1
 
 import runtime_abi
+import build_dag_json.{build_json_text, build_json_raw, build_json_array, build_canonical_json}
+import build_workspace_resolver.{workspace_is_source_module}
+import host_project_build.{LockedDependency, host_load_locked_dependency_instances, hpb_import_name, hpb_check_manifest_error}
 import session_config.{compile_session_config_from_env}
 import kova_query_model
+import kova_syntax_decl.{parse_source}
+import kova_syntax_arena.{AST_NONE, AST_STRUCT_DECL, AST_ENUM_DECL, AST_FLAG_PUB}
+import stage1.kova_openness_wire.{scan_wire_openness}
 import kova_query_graph
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
-import std.text.{copy_string}
+import stage1.storage.text.{domain_split}
+import std.text.{contains, copy_string, trim}
 
 extern "C" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
 
@@ -35,7 +42,6 @@ impl ScannedSourceIdentity {
 
 impl ScannedPackageHeader {
     pub fn destroy(self) -> void {
-        self.imports.destroy()
     }
 }
 
@@ -115,6 +121,10 @@ fn scan_skip_quoted(src: String, n: i64, mut i: i64, quote: i64) -> i64 {
 }
 
 fn scan_find_matching_brace(src: String, n: i64, open: i64) -> i64 {
+    return scan_find_matching_group(src, n, open, 123, 125)
+}
+
+fn scan_find_matching_group(src: String, n: i64, open: i64, left: i64, right: i64) -> i64 {
     let mut depth: i64 = 0
     let mut i = open
     while i < n {
@@ -130,8 +140,8 @@ fn scan_find_matching_brace(src: String, n: i64, open: i64) -> i64 {
                 continue
             }
         }
-        if ch == 123 { depth += 1 }
-        else if ch == 125 {
+        if ch == left { depth += 1 }
+        else if ch == right {
             if depth == 0 { return -1 }
             depth -= 1
             if depth == 0 { return i }
@@ -214,7 +224,7 @@ pub fn scan_source_identity_with_digest(src: String, source_digest: u64) -> Scan
                     bodies.items.push(BodyHashEntry {
                         fn_name: name,
                         decl_index: qdb_u32(bodies.items.len()),
-                        digest: query_hash_blake3_u64(body),
+                        digest: query_hash_blake3_u64(body)
                     })
                     copied = close + 1
                     i = close + 1
@@ -236,7 +246,7 @@ pub fn scan_source_identity_with_digest(src: String, source_digest: u64) -> Scan
             digest: decl_digest,
             source_digest: source_digest
         },
-        body_hashes: bodies,
+        body_hashes: bodies
     }
 }
 
@@ -298,6 +308,14 @@ fn scan_can_auto_import_derive(pkg_name: String) -> bool {
         !str_starts_with(pkg_name, "std.time")
 }
 
+fn scan_comparison_module(recipe: String) -> String {
+    if recipe == "Hash" { return "std.hash" }
+    if recipe == "PartialEq" || recipe == "Eq" || recipe == "PartialOrd" || recipe == "Ord" {
+        return "std.cmp"
+    }
+    return ""
+}
+
 fn scan_recipe_needs_std_derive(recipe: String) -> bool {
     return recipe == "Error" || recipe == "SqlRow" || recipe == "Json"
 }
@@ -311,6 +329,58 @@ fn vec_contains_str(v: DomainVec[String], target: String) -> bool {
     return false
 }
 
+// The dependency graph is built before operand types are known. A
+// comparison may need std.cmp even when the
+// source never spells the trait. Bootstrap packages use scalar intrinsics
+// and must not gain a dependency on the library they build.
+fn scan_needs_cmp(pkg: String) -> bool {
+    return pkg != "kova_stage1" && !str_starts_with(pkg, "stage1.") &&
+        !str_starts_with(pkg, "std.") && !str_starts_with(pkg, "rt.")
+}
+
+// Skip a balanced proof expression or block without interpreting its operators.
+fn scan_skip_proof_group(src: String, n: i64, i: i64, left: i64, right: i64) -> i64 {
+    let close = scan_find_matching_group(src, n, i, left, right)
+    return if close < 0 { n } else { close + 1 }
+}
+
+// Leave delimiters, strings and comments to the enclosing header scanner.
+fn scan_body_chunk(src: String, n: i64, mut i: i64, mut has_cmp: bool) -> (i64, bool) {
+    let start = i
+    while i < n {
+        let c = unsafe { keel_str_byte_at_known(src, n, i) }
+        if c == 123 || c == 125 || c == 34 || c == 39 || (c == 47 && i != start) {
+            break
+        }
+        if !has_cmp && (c == 64 || c == 103) && (c == 64 || i == 0 || !scan_is_ident_cont(str_at(src, i - 1))) {
+            let begin = if c == 64 { i + 1 } else { i }
+            let mut end = begin
+            while end < n && scan_is_ident_cont(str_at(src, end)) { end += 1 }
+            let word = str_slice(src, begin, end)
+            let pos = scan_skip_ws_and_comments(src, n, end)
+            if word == "ghost" && pos < n && str_at(src, pos) == 123 {
+                i = scan_skip_proof_group(src, n, pos, 123, 125)
+                continue
+            }
+            if c == 64 && pos < n && str_at(src, pos) == 40 &&
+               (word == "requires" || word == "ensures" || word == "invariant" ||
+                word == "loop_invariant" || word == "trusted_premise") {
+                i = scan_skip_proof_group(src, n, pos, 40, 41)
+                continue
+            }
+        }
+        if !has_cmp && (c == 61 || c == 33) && i + 1 < n && str_at(src, i + 1) == 61 {
+            has_cmp = true
+        } else if !has_cmp && (c == 60 || c == 62) {
+            let prev = if i > 0 { str_at(src, i - 1) } else { 0 }
+            if i + 1 < n && str_at(src, i + 1) == c { i += 1 }
+            else if c == 60 || (prev != 45 && prev != 61) { has_cmp = true }
+        }
+        i += 1
+    }
+    return (i, has_cmp)
+}
+
 pub fn scan_package_imports(src: String) -> ScannedPackageHeader {
     return scan_package_header(src, true)
 }
@@ -319,6 +389,8 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
     let n = str_len(src)
     let imports = DomainVec[String].with_capacity(8)
     let mut pkg_name = ""
+    let mut ghost_decl = false
+    let mut has_cmp = false
     let mut depth: i64 = 0
     let mut i: i64 = 0
     while i < n {
@@ -330,6 +402,11 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
             continue
         }
         if ch == 123 { // '{'
+            if ghost_decl {
+                ghost_decl = false
+                i = scan_skip_proof_group(src, n, i, 123, 125)
+                continue
+            }
             depth += 1
             i += 1
             continue
@@ -339,15 +416,10 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
             i += 1
             continue
         }
-        // Inside braces only nesting, strings and comments affect the
-        // header. Leave those delimiters to the normal scanner above.
         if depth > 0 {
-            i += 1
-            while i < n {
-                let c = unsafe { keel_str_byte_at_known(src, n, i) }
-                if c == 123 || c == 125 || c == 34 || c == 39 || c == 47 { break }
-                i += 1
-            }
+            let (end, found) = scan_body_chunk(src, n, i, has_cmp)
+            has_cmp = found
+            i = end
             continue
         }
         if scan_is_ident_start(ch) {
@@ -360,6 +432,7 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
                 continue
             }
             let word = str_slice(src, start, i)
+            if word == "ghost" && start > 0 && str_at(src, start - 1) == 64 { ghost_decl = true }
             if str_eq(word, "package") && str_eq(pkg_name, "") {
                 let (p, next_i) = scan_read_dotted_path(src, n, i)
                 if !str_eq(p, "") {
@@ -375,6 +448,10 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
                 if pos < n && str_at(src, pos) == 40 {
                     while pos < n {
                         let (recipe, end) = scan_read_dotted_path(src, n, pos + 1)
+                        let dep = scan_comparison_module(recipe)
+                        if dep != "" && pkg_name != dep && !vec_contains_str(imports, dep) {
+                            imports.push(dep)
+                        }
                         if recipe == "Json" && pkg_name != "std.json" && !vec_contains_str(imports, "std.json") {
                             imports.push("std.json")
                         }
@@ -397,6 +474,9 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
             continue
         }
         i += 1
+    }
+    if collect_imports && has_cmp && scan_needs_cmp(pkg_name) && !vec_contains_str(imports, "std.cmp") {
+        imports.push("std.cmp")
     }
     return ScannedPackageHeader { pkg_name: pkg_name, imports: imports }
 }
@@ -423,7 +503,6 @@ impl PkgSourceSpec {
     }
 
     pub fn destroy(self) -> void {
-        self.files.destroy()
     }
 }
 
@@ -435,7 +514,6 @@ pub struct DagError {
 
 impl DagError {
     pub fn destroy(self) -> void {
-        self.cycle_pkgs.destroy()
     }
 }
 
@@ -455,12 +533,9 @@ impl PkgDagPlan {
     pub fn destroy(self) -> void {
         let mut i: i64 = 0
         while i < self.waves.len() {
-            self.waves.index_get(i).pkg_ids.destroy()
+            self.waves.index_get(i).pkg_ids.drop()
             i += 1
         }
-        self.waves.destroy()
-        self.pkg_names.destroy()
-        self.topo_order.destroy()
     }
 
     pub fn pkg_count(self) -> i64 {
@@ -504,7 +579,6 @@ pub fn qscan_sort_u32_vec(v: DomainVec[u32]) -> void {
 
 pub fn resolve_import_to_pkg(imp: String, pkg_by_name: DomainMap[String, u32]) -> Option[u32] {
     let empty_aliases = DomainMap[String, u32].with_capacity(1)
-    defer empty_aliases.destroy()
     return resolve_import_to_pkg_with_aliases(imp, pkg_by_name, empty_aliases)
 }
 
@@ -578,9 +652,7 @@ pub fn vec_contains_u32(v: DomainVec[u32], target: u32) -> bool {
 pub fn find_deterministic_cycle(n: i64, db: QueryDb, active: DomainVec[bool]) -> DomainVec[u32] {
     // 0 = unvisited, 1 = on stack, 2 = done
     let color = DomainVec[i64].with_capacity(n)
-    defer color.destroy()
     let parent = DomainVec[i64].with_capacity(n)
-    defer parent.destroy()
     let mut i: i64 = 0
     while i < n {
         color.push(0)
@@ -593,9 +665,7 @@ pub fn find_deterministic_cycle(n: i64, db: QueryDb, active: DomainVec[bool]) ->
 
     // Iterative DFS over active nodes in ascending `pkg_id` order
     let stack_node = DomainVec[i64].with_capacity(n)
-    defer stack_node.destroy()
     let stack_edge = DomainVec[i64].with_capacity(n)
-    defer stack_edge.destroy()
 
     let mut start: i64 = 0
     while start < n {
@@ -622,7 +692,6 @@ pub fn find_deterministic_cycle(n: i64, db: QueryDb, active: DomainVec[bool]) ->
                 if vc == 1 {
                     // Found deterministic cycle v -> ... -> u -> v!
                     let rev = DomainVec[u32].with_capacity(8)
-                    defer rev.destroy()
                     rev.push(qdb_u32(v))
                     let mut cur = u
                     while cur != v && cur >= 0 {
@@ -660,18 +729,15 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
 
     // 1. Scan all package headers + sort canonically by package name
     let resolved_names = DomainVec[String].with_capacity(n)
-    defer resolved_names.destroy()
     let raw_imports_per_spec = DomainVec[DomainVec[String]].with_capacity(n)
     defer {
         let mut ri: i64 = 0
         while ri < raw_imports_per_spec.len() {
-            raw_imports_per_spec.index_get(ri).destroy()
+            raw_imports_per_spec.index_get(ri).drop()
             ri += 1
         }
-        raw_imports_per_spec.destroy()
     }
     let order = DomainVec[i64].with_capacity(n)
-    defer order.destroy()
 
     let mut i: i64 = 0
     while i < n {
@@ -719,7 +785,6 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
     // 2. Register files & packages in deterministic sorted order into `db`
     let pkg_names = DomainVec[String].with_capacity(n)
     let spec_to_pid = DomainVec[u32].with_capacity(n)
-    defer spec_to_pid.destroy()
     i = 0
     while i < n { spec_to_pid.push(0); i += 1 }
     let mut s2p = spec_to_pid
@@ -734,8 +799,6 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         while fi < sp.files.len() {
             let f = sp.files.index_get(fi)
             let fid = db.try_register_file(f.path, f.content, f.mtime_ns, f.size) catch msg {
-                fids.destroy()
-                pkg_names.destroy()
                 return Err(DagError { code: "file_limit", message: msg, cycle_pkgs: DomainVec[String].new() })
             }
             fids.push(fid)
@@ -743,8 +806,6 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         }
         let empty_deps = DomainVec[u32].new()
         let pid = db.register_package(pname, fids, empty_deps)
-        fids.destroy()
-        empty_deps.destroy()
         s2p.index_set(si, pid)
         pkg_names.push(pname)
         i += 1
@@ -752,9 +813,7 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
 
     // 3. Resolve package edges (including unique short leaf aliases) & update `db` dependency graph
     let leaf_aliases = DomainMap[String, u32].with_capacity(n + 4)
-    defer leaf_aliases.destroy()
     let leaf_ambiguous = DomainMap[String, bool].with_capacity(8)
-    defer leaf_ambiguous.destroy()
     i = 0
     while i < n {
         let si = order.index_get(i)
@@ -770,9 +829,15 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         let pid = spec_to_pid.index_get(si)
         let raw_imps = raw_imports_per_spec.index_get(si)
         let deps = DomainVec[u32].with_capacity(raw_imps.len())
+        let pname = resolved_names.index_get(si)
         let mut k: i64 = 0
         while k < raw_imps.len() {
-            if let Some(target_pid) = resolve_import_to_pkg_with_aliases(raw_imps.index_get(k), db.pkg_by_name, leaf_aliases) {
+            let target_opt = if scan_starts_with(pname, "std.") {
+                resolve_import_to_pkg(raw_imps.index_get(k), db.pkg_by_name)
+            } else {
+                resolve_import_to_pkg_with_aliases(raw_imps.index_get(k), db.pkg_by_name, leaf_aliases)
+            }
+            if let Some(target_pid) = target_opt {
                 if target_pid != pid && !vec_contains_u32(deps, target_pid) {
                     deps.push(target_pid)
                 }
@@ -781,7 +846,6 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         }
         qscan_sort_u32_vec(deps)
         db.set_package_deps_for_scan(pid, deps)
-        deps.destroy()
         i += 1
     }
     db.rebuild_reverse_deps()
@@ -789,9 +853,7 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
     // 4. Kahn topological waves (Wave 0 leaves -> Wave K root) + cycle detection
     let total_pkgs = db.pkgs.len()
     let in_deg = DomainVec[i64].with_capacity(total_pkgs)
-    defer in_deg.destroy()
     let cur_wave = DomainVec[u32].with_capacity(total_pkgs)
-    defer cur_wave.destroy()
     let mut idm = in_deg
 
     i = 0
@@ -834,21 +896,18 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
             cur_wave.push(next_wave.index_get(wi))
             wi += 1
         }
-        next_wave.destroy()
         widx += 1
     }
 
     if topo.len() < total_pkgs {
         // Clean up partial plan allocations before returning deterministic cycle error
         let active = DomainVec[bool].with_capacity(total_pkgs)
-        defer active.destroy()
         i = 0
         while i < total_pkgs {
             active.push(in_deg.index_get(i) > 0)
             i += 1
         }
         let cyc_ids = find_deterministic_cycle(total_pkgs, db, active)
-        defer cyc_ids.destroy()
         let cyc_names = DomainVec[String].with_capacity(cyc_ids.len())
         let mb = buf_new()
         buf_push_str(mb, "cyclic package import detected: ")
@@ -862,16 +921,13 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         }
         let mut wi: i64 = 0
         while wi < waves.len() {
-            waves.index_get(wi).pkg_ids.destroy()
+            waves.index_get(wi).pkg_ids.drop()
             wi += 1
         }
-        waves.destroy()
-        pkg_names.destroy()
-        topo.destroy()
         return Err(DagError {
             code: "E0152",
             message: buf_as_str(mb),
-            cycle_pkgs: cyc_names,
+            cycle_pkgs: cyc_names
         })
     }
 
@@ -880,7 +936,7 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         pkg_names: pkg_names,
         waves: waves,
         topo_order: topo,
-        scan_time_ns: if elapsed < 0 { 0 } else { elapsed },
+        scan_time_ns: if elapsed < 0 { 0 } else { elapsed }
     })
 }
 
@@ -924,23 +980,65 @@ pub fn scan_ends_with(s: String, suffix: String) -> bool {
 
 // Canonical spelling used by discovery and QueryDb file identity maps.
 pub fn scan_normalize_path(path: String) -> String {
+    return scan_normalize_path_impl(path, false)
+}
+
+// Trust comparisons use lowercase drive letters without changing QueryDb keys.
+pub fn scan_trust_path(path: String) -> String {
+    return scan_normalize_path_impl(path, true)
+}
+
+fn scan_is_windows_or_unc_input(path: String) -> bool {
+    let n = str_len(path)
+    if n < 2 { return false }
+    let c0 = unsafe { keel_str_byte_at_known(path, n, 0) }
+    let c1 = unsafe { keel_str_byte_at_known(path, n, 1) }
+    if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) && c1 == 58 {
+        return true
+    }
+    if c0 == 47 && c1 == 47 { return true }
+    if c0 == 92 && c1 == 92 { return true }
+    return false
+}
+
+fn scan_normalize_path_impl(path: String, trust: bool) -> String {
     let n = str_len(path)
     if n == 0 { return "" }
-    let slashed_buf = buf_new()
-    let mut i: i64 = 0
-    while i < n {
-        let ch = unsafe { keel_str_byte_at_known(path, n, i) }
-        buf_push_byte(slashed_buf, if ch == 92 { 47 } else { ch })
-        i += 1
+    // Only convert backslashes on Windows or for explicit drive/UNC/extended Windows paths.
+    // POSIX filenames may legally contain literal backslash characters.
+    let convert_slashes = unsafe { keel_rt_host_os() } == "windows" || scan_is_windows_or_unc_input(path)
+    let slashed = if convert_slashes {
+        let slashed_buf = buf_new()
+        let mut i: i64 = 0
+        while i < n {
+            let ch = unsafe { keel_str_byte_at_known(path, n, i) }
+            buf_push_byte(slashed_buf, if ch == 92 { 47 } else { ch })
+            i += 1
+        }
+        buf_as_str(slashed_buf)
+    } else {
+        path
     }
-    let slashed = buf_as_str(slashed_buf)
+    // Some Windows hosts return extended DOS or UNC names from realpath.
+    if scan_starts_with(slashed, "//?/UNC/") || scan_starts_with(slashed, "//?/unc/") {
+        return scan_normalize_path_impl("//" + str_slice(slashed, 8, n), trust)
+    }
+    if n >= 7 && scan_starts_with(slashed, "//?/") {
+        let ext_drv = unsafe { keel_str_byte_at_known(slashed, n, 4) }
+        if ((ext_drv >= 65 && ext_drv <= 90) || (ext_drv >= 97 && ext_drv <= 122)) && str_slice(slashed, 5, 7) == ":/" {
+            return scan_normalize_path_impl(str_slice(slashed, 4, n), trust)
+        }
+    }
     let sn = str_len(slashed)
-    let drive = sn >= 2 && unsafe { keel_str_byte_at_known(slashed, sn, 1) } == 58
-    let unc = sn >= 2 && unsafe { keel_str_byte_at_known(slashed, sn, 0) } == 47 && unsafe { keel_str_byte_at_known(slashed, sn, 1) } == 47
-    let rooted = drive || (sn > 0 && unsafe { keel_str_byte_at_known(slashed, sn, 0) } == 47)
-    let prefix_len = if drive { 2 } else if unc { 2 } else if rooted { 1 } else { 0 }
+    let first_ch = if sn > 0 { unsafe { keel_str_byte_at_known(slashed, sn, 0) } } else { 0 }
+    let drive = sn >= 2 && ((first_ch >= 65 && first_ch <= 90) || (first_ch >= 97 && first_ch <= 122)) &&
+        unsafe { keel_str_byte_at_known(slashed, sn, 1) } == 58
+    let drive_rooted = drive && sn >= 3 && unsafe { keel_str_byte_at_known(slashed, sn, 2) } == 47
+    let unc = sn >= 2 && first_ch == 47 && unsafe { keel_str_byte_at_known(slashed, sn, 1) } == 47
+    let rooted = drive_rooted || (sn > 0 && first_ch == 47)
+    let prefix_len = if drive_rooted { 3 } else if drive { 2 } else if unc { 2 } else if rooted { 1 } else { 0 }
+    let min_parts: i64 = if unc { 2 } else { 0 }
     let mut parts = DomainVec[String].with_capacity(8)
-    defer parts.destroy()
     let mut part_count: i64 = 0
     let mut start = prefix_len
     let mut j = prefix_len
@@ -952,7 +1050,7 @@ pub fn scan_normalize_path(path: String) -> String {
                 let part = str_slice(slashed, start, j)
                 if part == "." {
                 } else if part == ".." {
-                    if part_count > 0 && parts.index_get(part_count - 1) != ".." { part_count -= 1 }
+                    if part_count > min_parts && parts.index_get(part_count - 1) != ".." { part_count -= 1 }
                     else if !rooted { if part_count < parts.len() { parts.index_set(part_count, part) } else { parts.push(part) }; part_count += 1 }
                 } else { if part_count < parts.len() { parts.index_set(part_count, part) } else { parts.push(part) }; part_count += 1 }
             }
@@ -963,9 +1061,13 @@ pub fn scan_normalize_path(path: String) -> String {
     let out = buf_new()
     if drive {
         let drive_ch = unsafe { keel_str_byte_at_known(slashed, sn, 0) }
-        buf_push_byte(out, if drive_ch >= 97 && drive_ch <= 122 { drive_ch - 32 } else { drive_ch })
+        if trust {
+            buf_push_byte(out, if drive_ch >= 65 && drive_ch <= 90 { drive_ch + 32 } else { drive_ch })
+        } else {
+            buf_push_byte(out, if drive_ch >= 97 && drive_ch <= 122 { drive_ch - 32 } else { drive_ch })
+        }
         buf_push_byte(out, 58)
-        if rooted { buf_push_byte(out, 47) }
+        if drive_rooted { buf_push_byte(out, 47) }
     } else if unc { buf_push_byte(out, 47); buf_push_byte(out, 47) }
     else if rooted { buf_push_byte(out, 47) }
     let mut pi: i64 = 0
@@ -980,6 +1082,31 @@ pub fn scan_normalize_path(path: String) -> String {
     let result = buf_as_str(out)
     if result == "" { return if rooted { if drive { slashed + "/" } else { "/" } } else { "." } }
     return result
+}
+
+// Return a strict descendant's path relative to the trusted directory.
+// Both arguments are scan_trust_path keys from resolved filesystem paths.
+// Normalize once at discovery, outside the per-file loop over trusted roots.
+pub fn scan_trust_relative(root: String, candidate: String) -> String {
+    let n = str_len(root)
+    if n == 0 || str_len(candidate) <= n { return "" }
+    let prefix = if str_at(root, n - 1) == 47 { root } else { root + "/" }
+    if !scan_starts_with(candidate, prefix) { return "" }
+    return str_slice(candidate, str_len(prefix), str_len(candidate))
+}
+
+pub fn scan_is_abs_path(p: String) -> bool {
+    let n = str_len(p)
+    if n == 0 { return false }
+    let b0 = unsafe { keel_str_byte_at_known(p, n, 0) }
+    if b0 == 47 { return true }
+    if n >= 2 && b0 == 92 && unsafe { keel_str_byte_at_known(p, n, 1) } == 92 { return true }
+    if n >= 3 && ((b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)) &&
+       unsafe { keel_str_byte_at_known(p, n, 1) } == 58 {
+        let b2 = unsafe { keel_str_byte_at_known(p, n, 2) }
+        if b2 == 47 || b2 == 92 { return true }
+    }
+    return false
 }
 
 pub fn scan_path_join(a: String, b: String) -> String {
@@ -1049,7 +1176,7 @@ pub fn scan_file_exists(path: String) -> bool {
     return st.exists
 }
 
-fn scan_sort_str_vec(v: DomainVec[String]) -> void {
+pub fn scan_sort_str_vec(v: DomainVec[String]) -> void {
     let n = v.len()
     let mut m = v
     let mut i: i64 = 1
@@ -1070,7 +1197,7 @@ pub fn scan_list_dir_names(dir: String, out: DomainVec[String]) -> bool {
     let h = unsafe { keel_rt_host_dir_open(dir) }
     if h == 0 { return false }
     defer { unsafe { keel_rt_host_dir_close(h) } }
-    let slot = DomainBytes.try_with_capacity(8) catch { return false }
+    let slot = DomainBytes.owned_with_capacity(8) catch { return false }
     defer slot.drop()
     let kind_ptr = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
     while true {
@@ -1110,6 +1237,7 @@ fn scan_read_quoted_value(src: String, n: i64, start: i64) -> (String, i64) {
 }
 
 pub struct ScannedModManifest {
+    pub explicit_dirs: i64,
     pub name: String,
     pub root_dir: String,
     pub entry_file: String,
@@ -1124,9 +1252,6 @@ pub struct ScannedModManifest {
 
 impl ScannedModManifest {
     pub fn destroy(self) -> void {
-        self.paths.destroy()
-        self.source_dirs.destroy()
-        self.allow_experimental.destroy()
     }
 }
 
@@ -1169,16 +1294,7 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
     let mut trusted_pure_ffi_csv = ""
     let mut depth: i64 = 0
     let mut i: i64 = 0
-    // Regular Kova source files named `mod.kova` begin with `package ...` (never a manifest).
-    let first_tok = scan_skip_ws_and_comments(src, n, 0)
-    let mut is_source_pkg_file = false
-    if first_tok < n && scan_is_ident_start(unsafe { keel_str_byte_at_known(src, n, first_tok) }) {
-        let mut fe = first_tok + 1
-        while fe < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, fe) }) { fe += 1 }
-        if str_eq(str_slice(src, first_tok, fe), "package") {
-            is_source_pkg_file = true
-        }
-    }
+    let is_source_pkg_file = workspace_is_source_module(src)
     while !is_source_pkg_file && i < n {
         i = scan_skip_ws_and_comments(src, n, i)
         if i >= n { break }
@@ -1321,11 +1437,12 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
         let p = paths.index_get(pi)
         pi += 1
         if str_eq(p, "mod.kova") || scan_ends_with(p, ".kova") { continue }
-        let resolved = if scan_starts_with(p, "/") { p } else if str_eq(p, ".") { root_dir } else { scan_path_join(root_dir, p) }
+        let resolved = if scan_is_abs_path(p) { scan_normalize_path(p) } else if str_eq(p, ".") { root_dir } else { scan_path_join(root_dir, p) }
         if !str_eq(resolved, "") && !vec_contains_str(source_dirs, resolved) {
             source_dirs.push(resolved)
         }
     }
+    let explicit_dirs = source_dirs.len()
     if source_dirs.len() == 0 && !str_eq(root_dir, "") {
         let default_src = scan_path_join(root_dir, "src")
         if scan_dir_exists(default_src) {
@@ -1337,6 +1454,7 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
     }
 
     return ScannedModManifest {
+        explicit_dirs: explicit_dirs,
         name: name,
         root_dir: root_dir,
         entry_file: entry_file,
@@ -1346,7 +1464,7 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
         has_allow_unsafe: has_allow_unsafe,
         allow_unsafe_ffi: allow_unsafe_ffi,
         allow_unsafe_mem: allow_unsafe_mem,
-        trusted_pure_ffi_csv: trusted_pure_ffi_csv,
+        trusted_pure_ffi_csv: trusted_pure_ffi_csv
     }
 }
 
@@ -1371,6 +1489,7 @@ pub fn scan_find_project_root(start: String) -> String {
 }
 
 pub struct QuerySearchRoots {
+    pub explicit_dirs: i64,
     pub project_root: String,
     pub entry_file: String,
     pub entry_dir: String,
@@ -1388,11 +1507,43 @@ pub struct QuerySearchRoots {
     pub trusted_pure_ffi_csv: String,
 }
 
+pub fn scan_package_experimental(src: String) -> bool {
+    if !contains(src, "@experimental") { return false }
+    let lines = domain_split(src, "\n")
+    defer lines.drop()
+    let mut saw_exp = false
+    let mut i: i64 = 0
+    while i < lines.len() {
+        let line = trim(lines.index_get(i))
+        if line == "@experimental" || scan_starts_with(line, "@experimental(") { saw_exp = true }
+        if scan_starts_with(line, "package ") { return saw_exp }
+        i += 1
+    }
+    return false
+}
+
+pub fn scan_experimental_allowed(path: String, roots: QuerySearchRoots, defining: String) -> bool {
+    let root = scan_find_project_root(path)
+    if root == "" || defining == "" { return false }
+    if root == roots.project_root { return vec_contains_str(roots.allow_experimental, defining) }
+    let manifest = scan_parse_mod_kova(unsafe { keel_read_file(scan_path_join(root, "mod.kova")) }, root)
+    defer manifest.destroy()
+    return vec_contains_str(manifest.allow_experimental, defining)
+}
+
+// Reserved binding keys follow the defining instance through aliases.
+pub fn scan_experimental_binding(consumer: String, roots: QuerySearchRoots, package_name: String,
+                                 provider: String, experimental: DomainMap[String, String]) -> String {
+    if provider == package_name { return "" }
+    let Some(name) = experimental.get(provider) else { return "" }
+    // Standalone SDK consumers receive W0113 at import.
+    if scan_starts_with(name, "std.") && scan_find_project_root(consumer) == "" { return "" }
+    if scan_experimental_allowed(consumer, roots, name) { return "" }
+    return "!" + provider + "=" + name + "\n"
+}
+
 impl QuerySearchRoots {
     pub fn destroy(self) -> void {
-        self.source_dirs.destroy()
-        self.allow_experimental.destroy()
-        self.x_dirs.destroy()
     }
 }
 
@@ -1432,7 +1583,6 @@ fn scan_resolve_global_cache_root(sess: CompileSessionConfig) -> String {
 fn scan_add_dependency_cache_dirs(root: String, dirs: DomainVec[String], global: bool) -> void {
     if str_eq(root, "") || !scan_dir_exists(root) { return }
     let names = DomainVec[String].with_capacity(16)
-    defer names.destroy()
     if !scan_list_dir_names(root, names) { return }
     for name in names {
         let first = scan_path_join(root, name)
@@ -1442,13 +1592,11 @@ fn scan_add_dependency_cache_dirs(root: String, dirs: DomainVec[String], global:
         }
         if name != "p" || !scan_dir_exists(first) { continue }
         let shards = DomainVec[String].with_capacity(16)
-        defer shards.destroy()
         if !scan_list_dir_names(first, shards) { continue }
         for shard in shards {
             let shard_dir = scan_path_join(first, shard)
             if !scan_dir_exists(shard_dir) { continue }
             let packages = DomainVec[String].with_capacity(16)
-            defer packages.destroy()
             if !scan_list_dir_names(shard_dir, packages) { continue }
             for package in packages {
                 let package_dir = scan_path_join(shard_dir, package)
@@ -1459,11 +1607,11 @@ fn scan_add_dependency_cache_dirs(root: String, dirs: DomainVec[String], global:
 }
 
 pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) -> QuerySearchRoots {
-    return scan_discover_search_roots_locked(entry_or_dir, compiler_exe, false)
+    return scan_discover_search_roots_locked(entry_or_dir, compiler_exe, false, "")
 }
 
 pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: String,
-                                         skip_unscoped_cache: bool) -> QuerySearchRoots {
+                                         skip_unscoped_cache: bool, root_entry: String) -> QuerySearchRoots {
     let real_input = unsafe { keel_rt_host_realpath(entry_or_dir) }
     let abs_input = scan_normalize_path(if !str_eq(real_input, "") { real_input } else { entry_or_dir })
     let is_dir = scan_dir_exists(abs_input)
@@ -1472,6 +1620,7 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
     let source_dirs = DomainVec[String].with_capacity(8)
     let allow_experimental = DomainVec[String].with_capacity(4)
     let mut mod_name = ""
+    let mut explicit_dirs: i64 = 0
     let mut manifest_entry = ""
     let mut has_allow_unsafe = false
     let mut allow_unsafe_ffi = false
@@ -1482,7 +1631,8 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
         if scan_file_exists(mod_path) {
             let mod_src = unsafe { keel_read_file(mod_path) }
             let man = scan_parse_mod_kova(mod_src, project_root)
-            mod_name = man.name
+            mod_name = hpb_import_name(man.name)
+            explicit_dirs = man.explicit_dirs
             manifest_entry = man.entry_file
             has_allow_unsafe = man.has_allow_unsafe
             allow_unsafe_ffi = man.allow_unsafe_ffi
@@ -1506,6 +1656,8 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
     let mut entry_file = ""
     if !is_dir {
         entry_file = abs_input
+    } else if root_entry != "" {
+        entry_file = root_entry
     } else {
         if !str_eq(manifest_entry, "") {
             let c0 = scan_path_join(if !str_eq(project_root, "") { project_root } else { abs_input }, manifest_entry)
@@ -1571,10 +1723,12 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
                scan_file_exists(scan_path_join(project_root, "include/kova/runtime/rt_types.h"))) {
         std_dir = scan_path_join(project_root, "std")
     } else {
-        // Walk up from `exe_dir` (handles `build/kova`, `build/self-hosted-bin/kova`, `build/stage1-bin/kova`, etc.)
+        let dist = host_executable_distribution(exe_real)
+        if dist != "" { std_dir = scan_path_join(dist, "std") }
+        // Walk up from the executable for older in-tree builds.
         let mut cur_e = exe_dir
         let mut estep: i64 = 0
-        while !str_eq(cur_e, "") && estep < 5 {
+        while std_dir == "" && !str_eq(cur_e, "") && estep < 5 {
             if scan_dir_exists(scan_path_join(cur_e, "std")) {
                 std_dir = scan_path_join(cur_e, "std")
                 break
@@ -1664,6 +1818,7 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
     let x_dir = if x_dirs.len() > 0 { x_dirs.index_get(0) } else { "" }
 
     return QuerySearchRoots {
+        explicit_dirs: explicit_dirs,
         project_root: scan_normalize_path(project_root),
         entry_file: scan_normalize_path(entry_file),
         entry_dir: scan_normalize_path(entry_dir),
@@ -1678,13 +1833,12 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
         has_allow_unsafe: has_allow_unsafe,
         allow_unsafe_ffi: allow_unsafe_ffi,
         allow_unsafe_mem: allow_unsafe_mem,
-        trusted_pure_ffi_csv: trusted_pure_ffi_csv,
+        trusted_pure_ffi_csv: trusted_pure_ffi_csv
     }
 }
 
-fn scan_collect_dir_kova_files(dir: String, expected: String, include_tests: bool, out_files: DomainVec[String]) -> bool {
+pub fn scan_collect_dir_kova_files(dir: String, expected: String, include_tests: bool, out_files: DomainVec[String]) -> bool {
     let names = DomainVec[String].with_capacity(8)
-    defer names.destroy()
     if !scan_list_dir_names(dir, names) { return false }
     let mut found = false
     let mut i: i64 = 0
@@ -1731,7 +1885,7 @@ fn scan_implicit_package_file(dir: String, pkg: String, path: String) -> bool {
     return matches && !scan_is_child_extension(dir, pkg, source)
 }
 
-fn scan_file_defines_top_level_main(path: String) -> bool {
+pub fn scan_file_defines_top_level_main(path: String) -> bool {
     let source = unsafe { keel_read_file(path) }
     let n = str_len(source)
     let mut depth: i64 = 0
@@ -1843,7 +1997,6 @@ fn scan_collect_top_level_types(path: String, out: DomainVec[String]) -> void {
 fn scan_has_conflicting_type(primary_types: DomainVec[String], spath: String) -> bool {
     if primary_types.len() == 0 { return false }
     let stypes = DomainVec[String].with_capacity(4)
-    defer stypes.destroy()
     scan_collect_top_level_types(spath, stypes)
     let mut i: i64 = 0
     while i < stypes.len() {
@@ -1859,10 +2012,8 @@ pub fn scan_collect_pkg_siblings(file_path: String, pkg_name: String, include_te
     let dir = scan_path_dirname(file_path)
     if str_eq(dir, "") { return }
     let names = DomainVec[String].with_capacity(8)
-    defer names.destroy()
     if !scan_list_dir_names(dir, names) { return }
     let primary_types = DomainVec[String].with_capacity(4)
-    defer primary_types.destroy()
     let mut primary_scanned = false
     let mut i: i64 = 0
     while i < names.len() {
@@ -1885,7 +2036,7 @@ pub fn scan_collect_pkg_siblings(file_path: String, pkg_name: String, include_te
     }
 }
 
-fn scan_try_resolve_under_base_exact(base: String, expected: String, rel: String, leaf: String,
+pub fn scan_try_resolve_under_base_exact(base: String, expected: String, rel: String, leaf: String,
                                      include_tests: bool, out_files: DomainVec[String]) -> bool {
     if str_eq(base, "") { return false }
     let c1 = scan_path_join(base, rel + ".kova")
@@ -1933,6 +2084,17 @@ fn scan_try_resolve_under_base(base: String, rel: String, leaf: String,
     return false
 }
 
+pub fn scan_resolve_dependency(source: String, entry: String, suffix: String,
+                               include_tests: bool, files: DomainVec[String]) -> bool {
+    if suffix != "" {
+        return scan_try_resolve_under_base_exact(source, "", scan_dots_to_slashes(suffix),
+            scan_pkg_leaf_name(suffix), include_tests, files)
+    }
+    if entry == "" { return false }
+    files.push(entry)
+    return true
+}
+
 pub fn scan_resolve_import_files(imp: String, roots: QuerySearchRoots, include_tests: bool,
                                  out_files: DomainVec[String]) -> bool {
     return scan_resolve_import_files_from(imp, "", roots, include_tests, out_files)
@@ -1956,7 +2118,6 @@ pub fn scan_resolve_import_files_from(imp: String, cur_dir: String, roots: Query
     if !str_eq(cur_dir, "") && !scan_starts_with(imp, "std.") && !scan_starts_with(imp, "x.") &&
        !scan_starts_with(imp, "rt.") && !scan_starts_with(imp, "stage1.") {
         let names = DomainVec[String].with_capacity(8)
-        defer names.destroy()
         if scan_list_dir_names(cur_dir, names) {
             let mut ni: i64 = 0
             while ni < names.len() {
@@ -2095,6 +2256,9 @@ pub fn scan_resolve_import_files_from(imp: String, cur_dir: String, roots: Query
 // ── Selective Import Scanner & Demand-Driven `std.*` Sibling Loader ──────────
 
 pub struct ScannedImportSpec {
+    pub implicit_cmp: bool,
+    pub line: i64 = 1,
+    pub col: i64 = 1,
     pub path: String,
     pub is_selective: bool,
     pub symbols: DomainVec[String],
@@ -2102,7 +2266,6 @@ pub struct ScannedImportSpec {
 
 impl ScannedImportSpec {
     pub fn destroy(self) -> void {
-        self.symbols.destroy()
     }
 }
 
@@ -2118,7 +2281,6 @@ impl ScannedPackageDetail {
             self.imports.index_get(i).destroy()
             i += 1
         }
-        self.imports.destroy()
     }
 }
 
@@ -2126,8 +2288,13 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
     let n = str_len(src)
     let imports = DomainVec[ScannedImportSpec].with_capacity(8)
     let mut pkg_name = ""
+    let mut ghost_decl = false
+    let mut has_cmp = false
     let mut depth: i64 = 0
     let mut i: i64 = 0
+    let mut cursor: i64 = 0
+    let mut line: i64 = 1
+    let mut line_start: i64 = 0
     while i < n {
         i = scan_skip_ws_and_comments(src, n, i)
         if i >= n { break }
@@ -2137,6 +2304,11 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
             continue
         }
         if ch == 123 { // '{'
+            if ghost_decl {
+                ghost_decl = false
+                i = scan_skip_proof_group(src, n, i, 123, 125)
+                continue
+            }
             depth += 1
             i += 1
             continue
@@ -2147,12 +2319,9 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
             continue
         }
         if depth > 0 {
-            i += 1
-            while i < n {
-                let c = unsafe { keel_str_byte_at_known(src, n, i) }
-                if c == 123 || c == 125 || c == 34 || c == 39 || c == 47 { break }
-                i += 1
-            }
+            let (end, found) = scan_body_chunk(src, n, i, has_cmp)
+            has_cmp = found
+            i = end
             continue
         }
         if scan_is_ident_start(ch) {
@@ -2164,6 +2333,7 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
                 continue
             }
             let word = str_slice(src, start, i)
+            if word == "ghost" && start > 0 && str_at(src, start - 1) == 64 { ghost_decl = true }
             if str_eq(word, "package") && str_eq(pkg_name, "") {
                 let (p, next_i) = scan_read_dotted_path(src, n, i)
                 if !str_eq(p, "") { pkg_name = p }
@@ -2175,18 +2345,31 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
                 if pos < n && str_at(src, pos) == 40 {
                     while pos < n {
                         let (recipe, end) = scan_read_dotted_path(src, n, pos + 1)
+                        let dep = scan_comparison_module(recipe)
+                        if dep != "" && pkg_name != dep {
+                            imports.push(ScannedImportSpec {
+                                implicit_cmp: false,
+                                path: dep,
+                                is_selective: false,
+                                symbols: DomainVec[String].with_capacity(0)
+                            })
+                        }
                         if recipe == "Json" && pkg_name != "std.json" {
                             imports.push(ScannedImportSpec {
+                                implicit_cmp: false,
+                                col: 1, line: 1,
                                 path: "std.json",
                                 is_selective: false,
-                                symbols: DomainVec[String].with_capacity(0),
+                                symbols: DomainVec[String].with_capacity(0)
                             })
                         }
                         if scan_recipe_needs_std_derive(recipe) && scan_can_auto_import_derive(pkg_name) {
                             imports.push(ScannedImportSpec {
+                                implicit_cmp: false,
+                                col: 1, line: 1,
                                 path: "std.derive",
                                 is_selective: false,
-                                symbols: DomainVec[String].with_capacity(0),
+                                symbols: DomainVec[String].with_capacity(0)
                             })
                         }
                         pos = scan_skip_ws_and_comments(src, n, end)
@@ -2239,13 +2422,18 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
                     }
                 }
                 if !str_eq(imp, "") {
+                    while cursor < start {
+                        if str_at(src, cursor) == 10 { line += 1; line_start = cursor + 1 }
+                        cursor += 1
+                    }
                     imports.push(ScannedImportSpec {
+                        implicit_cmp: false,
+                        line: line, col: start - line_start + 1,
                         path: imp,
                         is_selective: is_sel,
-                        symbols: syms,
+                        symbols: syms
                     })
                 } else {
-                    syms.destroy()
                 }
                 i = cur_pos
                 continue
@@ -2253,6 +2441,18 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
             continue
         }
         i += 1
+    }
+    if has_cmp && scan_needs_cmp(pkg_name) {
+        let mut present = false
+        for j in 0..imports.len() {
+            if imports.index_get(j).path == "std.cmp" { present = true; break }
+        }
+        if !present {
+            imports.push(ScannedImportSpec {
+                implicit_cmp: true,
+                path: "std.cmp", is_selective: false, symbols: DomainVec[String].with_capacity(0),
+            })
+        }
     }
     return ScannedPackageDetail { pkg_name: pkg_name, imports: imports }
 }
@@ -2270,10 +2470,6 @@ struct StdFileEntry {
 
 impl StdFileEntry {
     fn destroy(self) -> void {
-        self.defs.destroy()
-        self.inherent_impls.destroy()
-        self.trait_impl_traits.destroy()
-        self.trait_impl_types.destroy()
     }
 }
 
@@ -2295,10 +2491,6 @@ impl StdDirDemand {
             self.files.index_get(i).destroy()
             i += 1
         }
-        self.files.destroy()
-        self.defined_traits.destroy()
-        self.all_defs.destroy()
-        self.seen_idents.destroy()
     }
 }
 
@@ -2458,7 +2650,7 @@ fn scan_std_file_decls(path: String, src: String,
         trait_impl_traits: trait_impl_traits,
         trait_impl_types: trait_impl_types,
         active: false,
-        idents_scanned: false,
+        idents_scanned: false
     }
 }
 
@@ -2534,7 +2726,7 @@ impl StdDemandState {
             include_tests: include_tests,
             dirs: DomainVec[StdDirDemand].with_capacity(16),
             dir_idx: DomainMap[String, i64].with_capacity(16),
-            file_pkg_cache: DomainMap[String, String].with_capacity(32),
+            file_pkg_cache: DomainMap[String, String].with_capacity(32)
         }
     }
 
@@ -2544,9 +2736,6 @@ impl StdDemandState {
             self.dirs.index_get(i).destroy()
             i += 1
         }
-        self.dirs.destroy()
-        self.dir_idx.destroy()
-        self.file_pkg_cache.destroy()
     }
 
     pub fn peek_pkg_name(self, path: String) -> String {
@@ -2571,7 +2760,6 @@ impl StdDemandState {
         let all_defs = DomainMap[String, bool].with_capacity(32)
         let seen_idents = DomainMap[String, bool].with_capacity(64)
         let names = DomainVec[String].with_capacity(8)
-        defer names.destroy()
         if scan_list_dir_names(dir, names) {
             let mut i: i64 = 0
             while i < names.len() {
@@ -2601,7 +2789,7 @@ impl StdDemandState {
             all_defs: all_defs,
             seen_idents: seen_idents,
             need_full: false,
-            full_emitted: false,
+            full_emitted: false
         })
         let _ = self.dir_idx.insert(key, idx)
         return idx
@@ -2815,11 +3003,362 @@ fn scan_qload_get_str(m: HashMap[String, String], key: String) -> Option[String]
 // Discover a target `.kova` file (or project directory) plus its same-package
 // siblings and transitive local/std/x imports, register them into `db`, and
 fn qscan_vec_str_or(items: Vec[String], idx: i64, fallback: String) -> String {
-    if idx >= 0 && idx < items.len() { return items.index_get(idx) }
+    if idx >= 0 && idx < items.len() { return items.as_slice()[idx] }
     return fallback
 }
 
+pub fn scan_find_header(dir: String, imp: String, files: DomainVec[String]) -> void {
+    let flat = scan_path_join(dir, imp + ".bmeta")
+    let nested = scan_path_join(dir, scan_dots_to_slashes(imp) + ".bmeta")
+    if scan_file_exists(flat) { files.push(flat) }
+    else if nested != flat && scan_file_exists(nested) { files.push(nested) }
+}
+
+pub const SCAN_HEADER_FEATURES: String = "[\"package_identity_v1\",\"scoped_mut_callbacks_v2\",\"layout_capabilities_v1\",\"type_openness_v1\"]"
+
+pub fn scan_header_digest(decls: String, summary: String) -> Result[String, String] {
+    let canonical = build_canonical_json(summary)?
+    return Ok(query_hash_blake3_hex("kova.public.v1\n" + query_hash_blake3_hex(decls) + "\n" + canonical))
+}
+
+fn scan_header_hex(value: String) -> bool {
+    if str_len(value) != 64 { return false }
+    for i in 0..64 {
+        let ch = str_at(value, i)
+        if !(ch >= 48 && ch <= 57) && !(ch >= 97 && ch <= 102) { return false }
+    }
+    return true
+}
+
+pub fn scan_openness_bindings(decls: String, types: String, path: String) -> Result[String, String] {
+    let invalid = "invalid type openness metadata; rebuild " + path
+    let arena = parse_source(decls, path, 0)
+    defer arena.destroy()
+    if arena.root == AST_NONE || arena.error_count() != 0 { return Err(invalid) }
+    let root = arena.node(arena.root)
+    let names = DomainMap[String, bool].with_capacity(8)
+    for i in 0..qdb_i64(root.data2) {
+        let decl = arena.node(arena.extra_at(root.data1 + qdb_u32(i)))
+        if (decl.flags & AST_FLAG_PUB) == 0 || (decl.kind != AST_STRUCT_DECL && decl.kind != AST_ENUM_DECL) { continue }
+        let name = arena.str_at(decl.data0)
+        if names.contains(name) { return Err(invalid) }
+        let _ = names.insert(name, true)
+    }
+    return scan_wire_openness(names, types, path)
+}
+
+// Both CLI and query load the same projection. No source-selected flags
+// can grant official privileges or install arbitrary linker names.
+pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
+                           size: i64, target: String) -> Result[(u32, String), String] {
+    if !scan_ends_with(path, ".bmeta") {
+        let fid = db.try_register_file(path, raw, mtime, size)?
+        return Ok((fid, raw))
+    }
+    let decls = build_json_text(raw, "declarations")
+    let summary = build_json_raw(raw, "summary")
+    let abi = build_json_text(summary, "abi_digest")
+    let instance = build_json_text(summary, "package_instance")
+    let origin = build_json_text(summary, "local_origin")
+    let pkg = build_json_text(summary, "package")
+    let features = build_json_raw(summary, "required_features")
+    let dependencies = build_json_raw(summary, "dependencies")
+    let content = query_source_text(path, raw)?
+    let hdr = scan_package_imports(decls)
+    defer hdr.destroy()
+    let invalid = "invalid or incompatible package metadata, rebuild " + path
+    if build_json_raw(raw, "schema_version") != "1" || pkg == "" || hdr.pkg_name != pkg ||
+       (origin != "" && !scan_header_hex(origin)) ||
+       dependencies == "" || build_json_text(summary, "target") == "" ||
+       !scan_header_hex(abi) || !scan_header_hex(instance) ||
+       build_json_text(summary, "visibility") != "public" ||
+       build_json_text(build_json_raw(summary, "bmeta_layers"), "l3_entry_abi") != abi ||
+       (target != "" && build_json_text(summary, "target") != target) ||
+       build_json_raw(summary, "fns") == "" || build_json_raw(summary, "experimental") == "" ||
+       build_json_raw(summary, "definition_locations") == "" || features == "" {
+        return Err(invalid)
+    }
+    let normalized = build_canonical_json(features)?
+    let digest = scan_header_digest(decls, summary)?
+    if normalized != SCAN_HEADER_FEATURES || build_json_text(raw, "digest") != digest { return Err(invalid) }
+    let locations = build_json_array(build_json_raw(summary, "definition_locations"))?
+    defer locations.drop()
+    let mut bindings = "#header=1\n#abi=" + abi + "\n"
+    let types = build_json_raw(build_json_raw(summary, "wire"), "types")
+    bindings = bindings + scan_openness_bindings(content, types, path)?
+    for loc in locations {
+        let name = build_json_text(loc, "name")
+        let file = build_json_text(loc, "file")
+        let line = build_json_raw(loc, "line")
+        let col = build_json_raw(loc, "col")
+        if name == "" || file == "" || scan_path_basename(file) != file ||
+           scan_csv_contains(name + file + line + col, "\n") || scan_csv_contains(name, "=") { return Err(invalid) }
+        bindings = bindings + "#file." + name + "=" + file + "\n#line." + name + "=" + line + "\n#col." + name + "=" + col + "\n"
+    }
+    let fid = db.try_register_file(path, content, mtime, size)?
+    let mut files = db.files
+    let mut file = files.index_get(qdb_i64(fid))
+    file.resolved_imports = bindings
+    file.published_instance = instance
+    // Installing a header in another directory must not remangle its exports.
+    file.resolved_package = if origin == "" { pkg } else { "ki_" + origin + "." + pkg }
+    file.published_dependencies = dependencies
+    file.content_hash = query_hash_fnv64(digest)
+    files.index_set(qdb_i64(fid), file)
+    return Ok((fid, content))
+}
+
+pub fn query_package_identity(db: QueryDb, rec: PkgRecord) -> String {
+    let memo = DomainMap[u32, String].with_capacity(16)
+    return scan_package_identity(db.files, db.pkgs, rec, memo)
+}
+
+// A selective SDK import and a full import can activate different files
+// in the same package. Pin the verified SDK sources independently of that
+// demand. Directory entries are sorted and paths are relative to the SDK.
+fn scan_sdk_digest(dir: String) -> String {
+    let names = DomainVec[String].new()
+    defer names.drop()
+    if !scan_list_dir_names(dir, names) { return "" }
+    let mut material = "kova.sdk.v1"
+    for name in names {
+        if scan_starts_with(name, ".") { continue }
+        let path = scan_path_join(dir, name)
+        let mut digest = ""
+        if scan_dir_exists(path) {
+            if scan_trust_path(unsafe { keel_rt_host_realpath(path) }) != scan_trust_path(path) { return "" }
+            digest = scan_sdk_digest(path)
+        } else if scan_ends_with(name, ".kova") && !scan_ends_with(name, "_test.kova") {
+            digest = query_hash_blake3_hex(unsafe { keel_read_file(path) })
+        } else { continue }
+        if digest == "" { return "" }
+        material = material + "\n" + name + "=" + digest
+    }
+    return query_hash_blake3_hex(material)
+}
+
+// Graph construction may still contain a cycle before diagnostics run.
+// Memoize completed subgraphs and bound recursion on an active edge.
+fn scan_package_identity(files: DomainVec[FileTextEntry], pkgs: DomainVec[PkgRecord],
+                         rec: PkgRecord, memo: DomainMap[u32, String]) -> String {
+    if let Some(id) = memo.get(rec.pkg_id) { return id }
+    let _ = memo.insert(rec.pkg_id, query_hash_blake3_hex("cycle:" + rec.pkg_name))
+    let rows = DomainVec[String].new()
+    defer rows.drop()
+    for fid in rec.file_ids {
+        let file = files.index_get(qdb_i64(fid))
+        if file.published_instance != "" {
+            let _ = memo.insert(rec.pkg_id, file.published_instance)
+            return file.published_instance
+        }
+        if file.verified_source && file.verified_std_root != "" {
+            let sdk = memo.get(QDB_NONE) ?? scan_sdk_digest(file.verified_std_root)
+            if sdk != "" {
+                let _ = memo.insert(QDB_NONE, sdk)
+                let id = query_hash_blake3_hex(rec.pkg_name + "\n" + sdk)
+                let _ = memo.insert(rec.pkg_id, id)
+                return id
+            }
+        }
+        rows.push(scan_path_basename(file.path) + "=" + file.blake3_hex)
+    }
+    for dep in rec.dep_pkg_ids {
+        let upstream = pkgs.index_get(qdb_i64(dep))
+        rows.push("dependency:" + scan_package_identity(files, pkgs, upstream, memo))
+    }
+    scan_sort_str_vec(rows)
+    let mut material = "kova.package.v2\n" + rec.pkg_name
+    for row in rows { material = material + "\n" + row }
+    let identity = query_hash_blake3_hex(material)
+    let _ = memo.insert(rec.pkg_id, identity)
+    return identity
+}
+
+// The forwarding package pins its upstream declaration owners. Check
+// after every file has been registered so traversal order cannot select A.
+pub fn scan_validate_headers(db: QueryDb) -> Result[void, String] {
+    return scan_validate_header_graph(db.files, db.pkgs, db.pkg_by_name)
+}
+
+// Accept a read-only graph so the daemon can validate proposed edges without
+// installing them in the persistent incremental query database.
+pub fn scan_validate_header_graph(files: DomainVec[FileTextEntry], pkgs: DomainVec[PkgRecord],
+                                  by_name: DomainMap[String, u32]) -> Result[void, String] {
+    for rec in pkgs {
+        for fid in rec.file_ids {
+            let file = files.index_get(qdb_i64(fid))
+            if file.published_instance == "" { continue }
+            if rec.file_ids.len() != 1 { return Err("ambiguous package metadata for " + rec.pkg_name) }
+            let pins = build_json_array(file.published_dependencies)?
+            defer pins.drop()
+            for pin in pins {
+                let name = build_json_text(pin, "package")
+                let expected = build_json_text(pin, "instance")
+                let key = build_json_text(pin, "key")
+                let Some(pid) = by_name.get(key) else { return Err("missing metadata dependency " + name) }
+                let memo = DomainMap[u32, String].with_capacity(16)
+                if !vec_contains_u32(rec.dep_pkg_ids, pid) ||
+                   scan_package_identity(files, pkgs, pkgs.index_get(qdb_i64(pid)), memo) != expected {
+                    return Err("metadata dependency identity mismatch for " + name)
+                }
+            }
+        }
+    }
+    return Ok(void)
+}
+
+pub fn scan_owner(path: String, deps: DomainVec[LockedDependency]) -> Option[LockedDependency] {
+    let mut owner: Option[LockedDependency] = None
+    let mut longest: i64 = 0
+    for dep in deps {
+        if str_len(dep.root) > longest && scan_starts_with(path, scan_normalize_path(dep.root) + "/") {
+            owner = Some(dep)
+            longest = str_len(dep.root)
+        }
+    }
+    return owner
+}
+
+// Resolve a locked edge against its selected source only. A missing file
+// must not fall through to an unrelated checkout or another dependency.
+pub fn scan_bound_import(roots: QuerySearchRoots, deps: DomainVec[LockedDependency], importer: String, imp: String,
+                        tests: bool, files: DomainVec[String]) -> Result[bool, String] {
+    let mut selected: Option[LockedDependency] = None
+    let mut matched: i64 = 0
+    let mut ambiguous = false
+    for dep in deps {
+        if dep.importer != importer { continue }
+        for spelling in [dep.alias, dep.package] {
+            if spelling == "" || (spelling != imp && !scan_starts_with(imp, spelling + ".")) { continue }
+            let n = str_len(spelling)
+            if n > matched {
+                selected = Some(dep)
+                matched = n
+                ambiguous = false
+            } else if n == matched {
+                if let Some(prev) = selected { if prev.instance != dep.instance { ambiguous = true } }
+            }
+        }
+    }
+    if ambiguous { return Err("ambiguous locked import `" + imp + "`") }
+    let Some(dep) = selected else {
+        // Explicit manifest roots have equal priority. Resolve exact paths
+        // before short-name fallbacks, coalescing symlinks to the same file.
+        if roots.explicit_dirs < 2 || scan_starts_with(imp, "std.") ||
+           scan_starts_with(imp, "rt.") || scan_starts_with(imp, "stage1.") ||
+           scan_starts_with(imp, "x.") { return Ok(false) }
+        let rel = scan_dots_to_slashes(imp)
+        let leaf = scan_pkg_leaf_name(imp)
+        let mut first = ""
+        let mut i: i64 = 0
+        while i < roots.explicit_dirs {
+            let candidates = DomainVec[String].with_capacity(4)
+            if scan_try_resolve_under_base_exact(roots.source_dirs.index_get(i), imp, rel, leaf, tests, candidates) {
+                let path = candidates.index_get(0)
+                let real = unsafe { keel_rt_host_realpath(path) }
+                let key = if real == "" { path } else { real }
+                if first != "" && key != first {
+                    return Err("ambiguous project import `" + imp + "`")
+                }
+                if first == "" {
+                    first = copy_string(key)
+                    for candidate in candidates { files.push(copy_string(candidate)) }
+                }
+            }
+            i += 1
+        }
+        return Ok(first != "")
+    }
+    if matched == str_len(imp) && dep.entry_file != "" {
+        files.push(copy_string(dep.entry_file))
+        return Ok(true)
+    }
+    let suffix = str_slice(imp, matched, str_len(imp))
+    let expected = dep.package + suffix
+    let leaf = scan_pkg_leaf_name(expected)
+    for base in [scan_path_join(dep.root, "src"), dep.root] {
+        if scan_try_resolve_under_base_exact(base, expected, scan_dots_to_slashes(expected), leaf, tests, files) ||
+           (suffix != "" && scan_try_resolve_under_base_exact(base, expected,
+                scan_dots_to_slashes(str_slice(suffix, 1, str_len(suffix))), leaf, tests, files)) ||
+           scan_collect_dir_kova_files(base, expected, tests, files) { return Ok(true) }
+    }
+    return Err("missing locked package `" + expected + "`")
+}
+
+// A local short package name under two different module directories
+// denotes two origins. Never bake the absolute checkout path into the key.
+pub fn scan_local_instance(roots: QuerySearchRoots, file: FileTextEntry, declared: String) -> String {
+    if file.published_instance != "" { return file.resolved_package }
+    // Implicit program packages have no importable local identity.
+    if declared == "main" { return declared }
+    let path = file.path
+    let base = if roots.project_root != "" { roots.project_root } else { roots.entry_dir }
+    let dir = scan_path_dirname(path)
+    if base != "" && scan_starts_with(dir, base + "/") &&
+       declared == scan_pkg_leaf_name(declared) && declared != path && declared != "kova_stage1" &&
+       (roots.compiler_dir == "" || !scan_starts_with(path, roots.compiler_dir + "/")) {
+        let rel = str_slice(dir, str_len(base) + 1, str_len(dir))
+        return "ki_" + query_hash_blake3_hex("kova.local.v1\n" + rel + "\n" + declared) + "." + declared
+    }
+    return copy_string(declared)
+}
+
+// Keep the instance key for resolution and identity, but expose the declared
+// package spelling in query symbols.
+pub fn scan_declared_package(pkg: String) -> String {
+    if str_len(pkg) > 68 && scan_starts_with(pkg, "ki_") && str_at(pkg, 67) == 46 &&
+       scan_header_hex(str_slice(pkg, 3, 67)) {
+        return str_slice(pkg, 68, str_len(pkg))
+    }
+    return pkg
+}
+
+pub fn scan_bind_files(db: QueryDb, fids: DomainVec[u32], pkg: String, bindings: String) -> void {
+    if bindings != "" || scan_starts_with(pkg, "ki_") {
+        let mut files = db.files
+        for fid in fids {
+            let mut file = files.index_get(qdb_i64(fid))
+            file.resolved_package = pkg
+            file.resolved_imports = file.resolved_imports + bindings
+            file.content_hash = qdb_fnv_mix_str(file.content_hash, pkg + "\n" + bindings)
+            files.index_set(qdb_i64(fid), file)
+        }
+    }
+}
+
 // return the entry package's `pkg_id`.
+fn scan_mark_verified_std_package(db: QueryDb, fids: DomainVec[u32], std_dir: String) -> void {
+    if fids.len() == 0 || std_dir == "" { return }
+    let exe = unsafe { keel_rt_host_realpath(keel_rt_host_executable()) }
+    let dist = host_executable_distribution(exe)
+    let mut reference = if dist != "" { dist } else { host_source_ancestor(exe) }
+    if reference == "" { reference = host_source_ancestor(host_path_join(host_root_path("."), "kova")) }
+    if reference == "" {
+        let cfg = compile_session_config_from_env()
+        if cfg.source_root != "" { reference = host_root_path(cfg.source_root) }
+    }
+    let root = scan_trust_path(unsafe { keel_rt_host_realpath(std_dir) })
+    if reference == "" || root == "" { return }
+    for fid in fids {
+        let file = db.files.index_get(qdb_i64(fid))
+        if scan_ends_with(file.path, ".bmeta") { return }
+        let path = scan_trust_path(unsafe { keel_rt_host_realpath(file.path) })
+        let rel = scan_trust_relative(root, path)
+        if rel == "" { return }
+        let source = scan_path_join(scan_path_join(reference, "std"), rel)
+        if path != scan_trust_path(source) && (!scan_file_exists(source) || unsafe { keel_read_file(source) } != file.content) {
+            return
+        }
+    }
+    let mut files = db.files
+    for fid in fids {
+        let mut ft = files.index_get(qdb_i64(fid))
+        ft.verified_std_root = root
+        ft.verified_source = true
+        files.index_set(qdb_i64(fid), ft)
+    }
+}
+
 pub fn scan_load_package_graph_into_db(
     db: QueryDb,
     target_input: String,
@@ -2827,10 +3366,14 @@ pub fn scan_load_package_graph_into_db(
     read_file: fn(String) -> Result[String, String],
 ) -> Result[u32, String] {
     let target = if str_eq(target_input, "") { "." } else { target_input }
-    let roots = scan_discover_search_roots(target, compiler_exe)
+    let (locked, root_entry, locked_deps) = host_load_locked_dependency_instances(scan_find_project_root(target))?
+    defer locked_deps.drop()
+    let roots = scan_discover_search_roots_locked(target, compiler_exe, locked, root_entry)
     let entry_abs = scan_normalize_path(roots.entry_file)
     if str_eq(entry_abs, "") || !scan_file_exists(entry_abs) {
+        let project_root = roots.project_root
         roots.destroy()
+        if project_root != "" { hpb_check_manifest_error(project_root)? }
         return Err("cannot locate entry .kova file for '" + target + "'")
     }
     let include_tests = scan_ends_with(entry_abs, "_test.kova")
@@ -2855,20 +3398,26 @@ pub fn scan_load_package_graph_into_db(
     let mut entry_pkg_name = ""
     let mut q_head: i64 = 0
     while q_head < queue.len() {
-        let cur_path = scan_normalize_path(queue.index_get(q_head))
+        let cur_path = scan_normalize_path(queue.as_slice()[q_head])
         q_head += 1
-        let content = read_file(cur_path) catch err_msg {
+        let raw = read_file(cur_path) catch err_msg {
             std_demand.destroy()
             roots.destroy()
             return Err(err_msg)
         }
-        let fid = db.try_register_file(cur_path, content, 0, -1) catch msg {
+        let (fid, content) = scan_register_input(db, cur_path, raw, 0, -1, "") catch err {
             std_demand.destroy()
             roots.destroy()
-            return Err(msg)
+            return Err(err)
         }
         let hdr = scan_package_imports_detailed(content)
-        let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if q_head == 1 { "main" } else { cur_path })
+        let declared = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if q_head == 1 { "main" } else { cur_path })
+        let owner = scan_owner(cur_path, locked_deps)
+        let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
+        let pname = match owner {
+            Some(dep) => "ki_" + dep.instance + "." + declared,
+            None => scan_local_instance(roots, db.files.index_get(qdb_i64(fid)), declared),
+        }
         if q_head == 1 { entry_pkg_name = pname }
         let _ = file_pkg_map.insert(cur_path, pname)
 
@@ -2890,13 +3439,12 @@ pub fn scan_load_package_graph_into_db(
                         queue.push(spath)
                     }
                 }
-                sibs.destroy()
             } else {
                 let dir_key = copy_string(cur_dir_sib + "\n" + pname)
                 if !scanned_pkg_dirs.contains(dir_key) {
                     let _ = scanned_pkg_dirs.insert(dir_key, true)
                     let sibs = DomainVec[String].with_capacity(8)
-                    scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
+                    scan_collect_pkg_siblings(cur_path, declared, include_tests, sibs)
                     let mut si: i64 = 0
                     while si < sibs.len() {
                         let spath = scan_normalize_path(sibs.index_get(si))
@@ -2906,7 +3454,6 @@ pub fn scan_load_package_graph_into_db(
                             queue.push(spath)
                         }
                     }
-                    sibs.destroy()
                 }
             }
         }
@@ -2936,16 +3483,23 @@ pub fn scan_load_package_graph_into_db(
             let imp_key = copy_string(pname + "\n" + imp)
             let mut resolved_files = DomainVec[String].with_capacity(4)
             let cur_dir = scan_path_dirname(cur_path)
-            let same_pkg = scan_resolve_same_package_import(imp, cur_dir, pname, include_tests, resolved_files)
-            let resolved = same_pkg || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let same_pkg = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
+            let bound = if same_pkg { false } else {
+                scan_bound_import(roots, locked_deps, importer, imp, include_tests, resolved_files) catch err {
+                    hdr.destroy()
+                    std_demand.destroy()
+                    roots.destroy()
+                    return Err(err)
+                }
+            }
+            let resolved = same_pkg || bound || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
             let mut ri: i64 = 0
             while ri < resolved_files.len() {
                 resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
                 ri += 1
             }
             if !resolved && resolved_files.len() == 0 {
-                let header = scan_path_join(cur_dir, imp + ".bmeta")
-                if scan_file_exists(header) { resolved_files.push(header) }
+                scan_find_header(cur_dir, imp, resolved_files)
             }
             if resolved || resolved_files.len() > 0 {
                 if same_pkg && resolved_files.len() > 0 && !import_file_map.contains(imp_key) {
@@ -2978,7 +3532,6 @@ pub fn scan_load_package_graph_into_db(
                                     queue.push(dpath)
                                 }
                             }
-                            demanded.destroy()
                         }
                     }
                 }
@@ -2997,7 +3550,6 @@ pub fn scan_load_package_graph_into_db(
                     }
                 }
             }
-            resolved_files.destroy()
         }
         hdr.destroy()
     }
@@ -3038,7 +3590,6 @@ pub fn scan_load_package_graph_into_db(
         qscan_sort_u32_vec(fids)
         let pid = db.register_package(pname, fids, empty_deps)
         scan_register_leaf_alias(pname, pid, alias_to_pid, alias_ambig)
-        fids.destroy()
         i += 1
     }
 
@@ -3057,19 +3608,29 @@ pub fn scan_load_package_graph_into_db(
         }
         qscan_sort_u32_vec(fids)
         let dep_pids = DomainVec[u32].with_capacity(8)
+        let mut bindings = ""
         let mut ki: i64 = 0
         while ki < pkg_imp_owners.len() {
             if pkg_imp_owners.get_or(ki, -1) == pi {
                 let imp = qscan_vec_str_or(pkg_imp_vals, ki, "")
                 let mut dep_opt: Option[u32] = None
+                let mut resolved_file = false
                 let imp_key = pname + "\n" + imp
                 if let Some(fpath) = scan_qload_get_str(import_file_map, imp_key) {
+                    resolved_file = true
                     if let Some(target_pname) = scan_qload_get_str(file_pkg_map, fpath) {
                         dep_opt = db.pkg_by_name.get(target_pname)
+                        if scan_starts_with(target_pname, "ki_") {
+                            bindings = bindings + imp + "=" + target_pname + "\n"
+                        }
                     }
                 }
-                if dep_opt.is_none() {
-                    dep_opt = resolve_import_to_pkg_with_aliases(imp, db.pkg_by_name, alias_to_pid)
+                if dep_opt.is_none() && !resolved_file {
+                    dep_opt = if scan_starts_with(pname, "std.") {
+                        resolve_import_to_pkg(imp, db.pkg_by_name)
+                    } else {
+                        resolve_import_to_pkg_with_aliases(imp, db.pkg_by_name, alias_to_pid)
+                    }
                 }
                 if let Some(dep_pid) = dep_opt {
                     if dep_pid != my_pid && !vec_contains_u32(dep_pids, dep_pid) {
@@ -3079,18 +3640,18 @@ pub fn scan_load_package_graph_into_db(
             }
             ki += 1
         }
+        scan_bind_files(db, fids, pname, bindings)
+        if scan_starts_with(pname, "std.") {
+            scan_mark_verified_std_package(db, fids, roots.std_dir)
+        }
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(pname, fids, dep_pids)
-        fids.destroy()
-        dep_pids.destroy()
         i += 1
     }
 
-    alias_ambig.destroy()
-    alias_to_pid.destroy()
-    empty_deps.destroy()
     std_demand.destroy()
     roots.destroy()
+    scan_validate_headers(db)?
     db.rebuild_reverse_deps()
 
     let Some(entry_pid) = db.pkg_by_name.get(entry_pkg_name) else {
@@ -3113,7 +3674,9 @@ pub fn scan_load_workspace_packages_into_db(
         return Ok(Vec[u32].with_capacity(0))
     }
     let root_hint = if !str_eq(workspace_root, "") { workspace_root } else { entry_files[0] }
-    let roots = scan_discover_search_roots(root_hint, compiler_exe)
+    let (locked, root_entry, locked_deps) = host_load_locked_dependency_instances(scan_find_project_root(root_hint))?
+    defer locked_deps.drop()
+    let roots = scan_discover_search_roots_locked(root_hint, compiler_exe, locked, root_entry)
     let mut edi: i64 = 0
     while edi < extra_search_dirs.len() {
         scan_push_unique_dir(roots.source_dirs, extra_search_dirs[edi])
@@ -3153,18 +3716,24 @@ pub fn scan_load_workspace_packages_into_db(
     while q_head < queue.len() {
         let cur_path = scan_normalize_path(qscan_vec_str_or(queue, q_head, ""))
         q_head += 1
-        let content = read_file(cur_path) catch err_msg {
+        let raw = read_file(cur_path) catch err_msg {
             std_demand.destroy()
             roots.destroy()
             return Err(err_msg)
         }
-        let fid = db.try_register_file(cur_path, content, 0, -1) catch msg {
+        let (fid, content) = scan_register_input(db, cur_path, raw, 0, -1, "") catch err {
             std_demand.destroy()
             roots.destroy()
-            return Err(msg)
+            return Err(err)
         }
         let hdr = scan_package_imports_detailed(content)
-        let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if entry_set.contains(cur_path) { "main" } else { cur_path })
+        let declared = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if entry_set.contains(cur_path) { "main" } else { cur_path })
+        let owner = scan_owner(cur_path, locked_deps)
+        let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
+        let pname = match owner {
+            Some(dep) => "ki_" + dep.instance + "." + declared,
+            None => scan_local_instance(roots, db.files.index_get(qdb_i64(fid)), declared),
+        }
         if entry_set.contains(cur_path) {
             let _ = workspace_pkgs.insert(pname, true)
         }
@@ -3184,13 +3753,12 @@ pub fn scan_load_workspace_packages_into_db(
                         queue.push(spath)
                     }
                 }
-                sibs.destroy()
             } else {
                 let dir_key = copy_string(cur_dir_sib + "\n" + pname)
                 if !scanned_pkg_dirs.contains(dir_key) {
                     let _ = scanned_pkg_dirs.insert(dir_key, true)
                     let sibs = DomainVec[String].with_capacity(8)
-                    scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
+                    scan_collect_pkg_siblings(cur_path, declared, include_tests, sibs)
                     let mut si: i64 = 0
                     while si < sibs.len() {
                         let spath = scan_normalize_path(sibs.index_get(si))
@@ -3200,7 +3768,6 @@ pub fn scan_load_workspace_packages_into_db(
                             queue.push(spath)
                         }
                     }
-                    sibs.destroy()
                 }
             }
         }
@@ -3230,16 +3797,23 @@ pub fn scan_load_workspace_packages_into_db(
             let imp_key = copy_string(pname + "\n" + imp)
             let mut resolved_files = DomainVec[String].with_capacity(4)
             let cur_dir = scan_path_dirname(cur_path)
-            let same_pkg = scan_resolve_same_package_import(imp, cur_dir, pname, include_tests, resolved_files)
-            let resolved = same_pkg || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let same_pkg = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
+            let bound = if same_pkg { false } else {
+                scan_bound_import(roots, locked_deps, importer, imp, include_tests, resolved_files) catch err {
+                    hdr.destroy()
+                    std_demand.destroy()
+                    roots.destroy()
+                    return Err(err)
+                }
+            }
+            let resolved = same_pkg || bound || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
             let mut ri: i64 = 0
             while ri < resolved_files.len() {
                 resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
                 ri += 1
             }
             if !resolved && resolved_files.len() == 0 {
-                let header = scan_path_join(cur_dir, imp + ".bmeta")
-                if scan_file_exists(header) { resolved_files.push(header) }
+                scan_find_header(cur_dir, imp, resolved_files)
             }
             if resolved || resolved_files.len() > 0 {
                 if same_pkg && resolved_files.len() > 0 && !import_file_map.contains(imp_key) {
@@ -3272,7 +3846,6 @@ pub fn scan_load_workspace_packages_into_db(
                                     queue.push(dpath)
                                 }
                             }
-                            demanded.destroy()
                         }
                     }
                 }
@@ -3291,7 +3864,6 @@ pub fn scan_load_workspace_packages_into_db(
                     }
                 }
             }
-            resolved_files.destroy()
         }
         hdr.destroy()
     }
@@ -3332,7 +3904,6 @@ pub fn scan_load_workspace_packages_into_db(
         qscan_sort_u32_vec(fids)
         let pid = db.register_package(pname, fids, empty_deps)
         scan_register_leaf_alias(pname, pid, alias_to_pid, alias_ambig)
-        fids.destroy()
         i += 1
     }
 
@@ -3352,19 +3923,29 @@ pub fn scan_load_workspace_packages_into_db(
         }
         qscan_sort_u32_vec(fids)
         let dep_pids = DomainVec[u32].with_capacity(8)
+        let mut bindings = ""
         let mut ki: i64 = 0
         while ki < pkg_imp_owners.len() {
             if pkg_imp_owners.get_or(ki, -1) == pi {
                 let imp = qscan_vec_str_or(pkg_imp_vals, ki, "")
                 let mut dep_opt: Option[u32] = None
+                let mut resolved_file = false
                 let imp_key = pname + "\n" + imp
                 if let Some(fpath) = scan_qload_get_str(import_file_map, imp_key) {
+                    resolved_file = true
                     if let Some(target_pname) = scan_qload_get_str(file_pkg_map, fpath) {
                         dep_opt = db.pkg_by_name.get(target_pname)
+                        if scan_starts_with(target_pname, "ki_") {
+                            bindings = bindings + imp + "=" + target_pname + "\n"
+                        }
                     }
                 }
-                if dep_opt.is_none() {
-                    dep_opt = resolve_import_to_pkg_with_aliases(imp, db.pkg_by_name, alias_to_pid)
+                if dep_opt.is_none() && !resolved_file {
+                    dep_opt = if scan_starts_with(pname, "std.") {
+                        resolve_import_to_pkg(imp, db.pkg_by_name)
+                    } else {
+                        resolve_import_to_pkg_with_aliases(imp, db.pkg_by_name, alias_to_pid)
+                    }
                 }
                 if let Some(dep_pid) = dep_opt {
                     if dep_pid != my_pid && !vec_contains_u32(dep_pids, dep_pid) {
@@ -3374,21 +3955,21 @@ pub fn scan_load_workspace_packages_into_db(
             }
             ki += 1
         }
+        scan_bind_files(db, fids, pname, bindings)
+        if scan_starts_with(pname, "std.") {
+            scan_mark_verified_std_package(db, fids, roots.std_dir)
+        }
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(pname, fids, dep_pids)
         if workspace_pkgs.contains(pname) {
             ws_pids.push(my_pid)
         }
-        fids.destroy()
-        dep_pids.destroy()
         i += 1
     }
 
-    alias_ambig.destroy()
-    alias_to_pid.destroy()
-    empty_deps.destroy()
     std_demand.destroy()
     roots.destroy()
+    scan_validate_headers(db)?
     db.rebuild_reverse_deps()
     return Ok(move ws_pids)
 }

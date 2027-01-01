@@ -80,7 +80,7 @@ fn make_unit_with_reloc(kind: ObjRelocKind, addend: i64) -> Result[ObjUnit, Stri
 }
 
 fn check_pair_ok_addend(label: String, kind: ObjRelocKind, primary_flags: u64, addend: i64, expected_add24: u64) -> Result[void, String] {
-    let out = DomainBytes.try_with_capacity(32) catch { return Err(label + ": oom") }
+    let out = DomainBytes.owned_with_capacity(32) catch { return Err(label + ": oom") }
     defer out.drop()
     let rel = ObjRelocEntry { offset: 12, sym_id: 0, kind: kind, addend: addend }
     let n = macho_reloc_pair(rel, 5, out) catch err {
@@ -105,7 +105,7 @@ fn check_pair_ok_addend(label: String, kind: ObjRelocKind, primary_flags: u64, a
 }
 
 fn check_pair_err_addend(label: String, kind: ObjRelocKind, addend: i64) -> Result[void, String] {
-    let out = DomainBytes.try_with_capacity(32) catch { return Err(label + ": oom") }
+    let out = DomainBytes.owned_with_capacity(32) catch { return Err(label + ": oom") }
     defer out.drop()
     let rel = ObjRelocEntry { offset: 12, sym_id: 0, kind: kind, addend: addend }
     match macho_reloc_pair(rel, 5, out) {
@@ -175,7 +175,7 @@ fn test_symbol_index_bounds() -> Result[void, String] {
     let oob_sym: u32 = 0x01000000
 
     // Max valid 24-bit symbol index with ADDEND + Page21 pair.
-    let ok_out = DomainBytes.try_with_capacity(32) catch { return Err("sym_max: oom") }
+    let ok_out = DomainBytes.owned_with_capacity(32) catch { return Err("sym_max: oom") }
     defer ok_out.drop()
     let rel_page21 = ObjRelocEntry { offset: 16, sym_id: 0, kind: ObjRelocKind.Arm64Page21, addend: 4 }
     let n = macho_reloc_pair(rel_page21, max_sym, ok_out) catch err {
@@ -195,7 +195,7 @@ fn test_symbol_index_bounds() -> Result[void, String] {
     }
 
     // Out-of-range symbol index must fail BEFORE emitting the ADDEND record (0 bytes written).
-    let bad_out = DomainBytes.try_with_capacity(32) catch { return Err("sym_oob: oom") }
+    let bad_out = DomainBytes.owned_with_capacity(32) catch { return Err("sym_oob: oom") }
     defer bad_out.drop()
     match macho_reloc_pair(rel_page21, oob_sym, bad_out) {
         Ok(_) => { return Err("sym_oob_page21: expected Err for symbol index 0x01000000") },
@@ -221,7 +221,7 @@ fn test_compact_unwind_symbol_index_bounds() -> Result[void, String] {
     let max_sym: u32 = 0x00ffffff
     let oob_sym: u32 = 0x01000000
 
-    let ok_out = DomainBytes.try_with_capacity(16) catch { return Err("unwind_max: oom") }
+    let ok_out = DomainBytes.owned_with_capacity(16) catch { return Err("unwind_max: oom") }
     defer ok_out.drop()
     macho_compact_unwind_reloc(64, max_sym, ok_out) catch err {
         return Err("unwind_max: unexpected err: " + err.message())
@@ -235,7 +235,7 @@ fn test_compact_unwind_symbol_index_bounds() -> Result[void, String] {
         return Err("unwind_max: encoded bytes mismatch")
     }
 
-    let bad_out = DomainBytes.try_with_capacity(16) catch { return Err("unwind_oob: oom") }
+    let bad_out = DomainBytes.owned_with_capacity(16) catch { return Err("unwind_oob: oom") }
     defer bad_out.drop()
     match macho_compact_unwind_reloc(64, oob_sym, bad_out) {
         Ok(_) => { return Err("unwind_oob: expected Err for symbol index 0x01000000") },
@@ -249,7 +249,7 @@ fn test_compact_unwind_symbol_index_bounds() -> Result[void, String] {
 
 fn test_abs64_and_elf64_large_addends() -> Result[void, String] {
     // Abs64 uses an in-place addend, so signed24 limits must NOT reject large addends.
-    let out = DomainBytes.try_with_capacity(16) catch { return Err("abs64: oom") }
+    let out = DomainBytes.owned_with_capacity(16) catch { return Err("abs64: oom") }
     defer out.drop()
     let rel_abs = ObjRelocEntry { offset: 0, sym_id: 0, kind: ObjRelocKind.Abs64, addend: 16777216 }
     let n = macho_reloc_pair(rel_abs, 3, out) catch err {

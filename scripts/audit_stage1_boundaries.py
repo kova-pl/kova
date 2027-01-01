@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B -m unittest tests/tooling/test_stage1_boundaries.py && git diff --check
 """Audit stage1 import acyclicity, facade direction, and repository layering."""
 
 import argparse
@@ -45,9 +46,10 @@ def compiler_package_layer(module):
         "session_config",
         "diagnostics/registry",
         "build_dag_json",
+        "verify/proof_api",
     ):
         return 0
-    if module.startswith(("kova_hir_", "hir_facts/")):
+    if module.startswith(("kova_hir_", "hir/", "hir_facts/")):
         return 1
     if module.startswith((
         "pir/", "direct_aarch64/", "direct_common/", "direct_x86_64/", "compile_baseline/",
@@ -55,6 +57,7 @@ def compiler_package_layer(module):
         "direct_backend",
         "pkg/solver",
         "opt/coff_x86_64_writer",
+        "opt/dwarf5_ehframe_writer",
         "opt/elf64_direct_writer",
         "direct_aarch64",
         "direct_wasm32",

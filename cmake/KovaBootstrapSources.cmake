@@ -156,10 +156,19 @@ if(NOT _keel_compiler_only AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     set(_keel_runtime_compiler "${_keel_stage1_dir}/kova-bootstrap${CMAKE_EXECUTABLE_SUFFIX}")
     set(_keel_bootstrap_link_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_bootstrap_libs.rsp")
 endif()
+option(KOVA_GENERATED_QUERY_FINGERPRINTS
+    "Generate query-sources/compiler/query_fingerprints.kova in the build tree and self-link against it" ON)
 set(_keel_public_alias "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${_keel_public_alias}")
 set(_keel_public_copy_dep "${_keel_stage1_exe}")
 set(_keel_compiler_only_bridge_install "")
+if(KOVA_GENERATED_QUERY_FINGERPRINTS OR
+   ((KOVA_USE_EXACT_DEPFILE OR KOVA_COMPILER_OBS_LITE OR KEEL_BOOTSTRAP_FROM_SEED) AND NOT _keel_compiler_only))
+    # Ninja reserves the root-level kova node for the phony target on Unix.
+    set(_keel_public_dir "${CMAKE_CURRENT_BINARY_DIR}/self-hosted-bin")
+    set(_keel_public_exe "${_keel_public_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+    set(_keel_public_copy_dep "${_keel_public_exe}")
+endif()
 if(_keel_compiler_only)
     keel_find_prebuilt_shared_bridge_runtime(
         _keel_compiler_only_bridge_source ${_keel_prebuilt_backend_inputs})
@@ -184,15 +193,8 @@ if(_keel_compiler_only)
 elseif(KEEL_SHARED_LLVM_BRIDGE)
     keel_stage_shared_bridge(_keel_stage1_dll "${_keel_stage1_dir}")
 endif()
-if((KOVA_USE_EXACT_DEPFILE OR KOVA_COMPILER_OBS_LITE) AND NOT _keel_compiler_only)
-    # Ninja reserves the root-level kova node for the phony target on Unix.
-    # Give self-hosted edges a tracked compiler file in a separate directory.
-    set(_keel_public_dir "${CMAKE_CURRENT_BINARY_DIR}/self-hosted-bin")
-    set(_keel_public_exe "${_keel_public_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
-    set(_keel_public_copy_dep "${_keel_public_exe}")
-    if(KEEL_SHARED_LLVM_BRIDGE)
-        keel_stage_shared_bridge(_keel_public_dll "${_keel_public_dir}")
-    endif()
+if(KEEL_SHARED_LLVM_BRIDGE AND NOT _keel_compiler_only AND _keel_public_dir)
+    keel_stage_shared_bridge(_keel_public_dll "${_keel_public_dir}")
 endif()
 
 function(keel_depfile_args depfile)
@@ -270,7 +272,7 @@ if(NOT _keel_compiler_only AND _keel_musl_triple)
     configure_file("${_keel_static_sdk_root}/share/licenses/${_keel_crypto_license}"
         "${_keel_packaged_crypto_license}" COPYONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_keel_packaged_crypto_license}" DESTINATION share/licenses)
-    add_library(kova_rt_tls_static STATIC runtime/native/rt_tls_dyn.c runtime/native/rt_tls_sansio.c runtime/native/rt_tls_os_roots.c)
+    add_library(kova_rt_tls_static STATIC runtime/native/rt_tls_dyn.c runtime/native/rt_tls_schannel.c runtime/native/rt_tls_sansio.c runtime/native/rt_tls_os_roots.c)
     target_include_directories(kova_rt_tls_static PRIVATE runtime/abi/include)
     target_compile_definitions(kova_rt_tls_static PRIVATE _GNU_SOURCE)
     if(_keel_static_aws_lc)
@@ -388,6 +390,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         ${_keel_seed_causal_inputs} ${_keel_seed_obs_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
         ${_keel_seed_types_inputs} ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs}
         ${_keel_seed_io_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs})
+    target_sources(kova-seed-boot PRIVATE bootstrap/seed_boot_vthread_stubs.c)
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} kova_llvm_bridge kova_rt)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_sources(kova-seed-boot PRIVATE bootstrap/seed_flight_compat.c)
@@ -508,7 +511,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core
             "$<${_keel_win_crt_static}:lib>vcruntime${_keel_win_crt_suffix}.lib"
             "$<${_keel_win_crt_static}:lib>ucrt${_keel_win_crt_suffix}.lib"
             legacy_stdio_definitions.lib kernel32.lib ws2_32.lib bcrypt.lib synchronization.lib
-            advapi32.lib crypt32.lib user32.lib)
+            advapi32.lib secur32.lib crypt32.lib user32.lib)
     else()
         if(KOVA_STATIC_TOOLCHAIN)
             set(_keel_seed_crt_dir "${KOVA_MUSL_SYSROOT}/lib")
@@ -720,6 +723,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP OR (_keel_compiler_only AND NOT KOVA_BOOTSTRAP
 
     set(_keel_seed_rt_core_source "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_rt_core_compat.c")
     add_library(keel_seed_rt_core_compat STATIC "${_keel_seed_rt_core_source}")
+    target_include_directories(keel_seed_rt_core_compat PRIVATE runtime/abi/include)
     set_target_properties(keel_seed_rt_core_compat PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     target_compile_options(keel_seed_rt_core_compat PRIVATE ${_keel_rt_atomic_flags})
     if(MSVC)
@@ -769,7 +773,10 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$"
     elseif(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0.5.0")
         # This seed needs the explicit BuildManifest.lint initializer and the
         # KOV-2058 key-adapter rewrites.
-        set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-0.5.0")
+        # The seed compares source paths against resolved stage1/rt links.
+        # A symlinked build root (notably /tmp on Darwin) splits type identity.
+        file(REAL_PATH "${CMAKE_CURRENT_BINARY_DIR}" _keel_seed_build_root)
+        set(_keel_bootstrap_inputs "${_keel_seed_build_root}/stage0-sources-0.5.0")
         list(APPEND _keel_bootstrap_prepare_args --seed-0-5-0)
     else()
         # Keep outputs separate when reconfiguring between bootstrap modes.
@@ -840,10 +847,47 @@ elseif(_keel_bootstrap_needs_key_adapters)
         DEPENDS ${_keel_std_sources} ${_keel_bootstrap_source_deps} ${_kova_rt_sources} cmake/prepare_stage0_std.py
         VERBATIM
         COMMENT "Preparing hash key adapters for the selected bootstrap compiler")
+    if(KOVA_BOOTSTRAP)
+        # Stage the prebuilt bootstrap compiler inside stage0-key-adapters/bin so
+        # its distribution trust root matches the staged std/compiler sources.
+        set(_keel_bootstrap_bin "${_keel_bootstrap_inputs}/bin")
+        set(_keel_staged_bootstrap "${_keel_bootstrap_bin}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+        get_filename_component(_keel_original_bootstrap_dir "${KOVA_BOOTSTRAP}" DIRECTORY)
+        set(_keel_bootstrap_bridge
+            "${_keel_original_bootstrap_dir}/${CMAKE_SHARED_LIBRARY_PREFIX}kova_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+        set(_keel_bootstrap_bridge_command)
+        set(_keel_bootstrap_bridge_output)
+        set(_keel_bootstrap_bridge_dep)
+        if(EXISTS "${_keel_bootstrap_bridge}")
+            get_filename_component(_keel_bootstrap_bridge_name "${_keel_bootstrap_bridge}" NAME)
+            set(_keel_bootstrap_bridge_output "${_keel_bootstrap_bin}/${_keel_bootstrap_bridge_name}")
+            set(_keel_bootstrap_bridge_command COMMAND "${CMAKE_COMMAND}" -E copy
+                "${_keel_bootstrap_bridge}" "${_keel_bootstrap_bridge_output}")
+            set(_keel_bootstrap_bridge_dep "${_keel_bootstrap_bridge}")
+        endif()
+        add_custom_command(OUTPUT "${_keel_staged_bootstrap}" ${_keel_bootstrap_bridge_output}
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_bootstrap_bin}"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${KOVA_BOOTSTRAP}" "${_keel_staged_bootstrap}"
+            ${_keel_bootstrap_bridge_command}
+            DEPENDS "${KOVA_BOOTSTRAP}" "${_keel_bootstrap_std_dep}" ${_keel_bootstrap_bridge_dep}
+            VERBATIM
+            COMMENT "Staging the prebuilt compiler with its key-adapter bootstrap sources")
+        set(_keel_stage1_bootstrap_command "${_keel_staged_bootstrap}")
+        list(APPEND _keel_stage1_bootstrap_dep "${_keel_staged_bootstrap}" ${_keel_bootstrap_bridge_output})
+    endif()
 endif()
 set(_keel_bootstrap_std_env
+    "KOVA_SOURCE_ROOT=${_keel_bootstrap_source_root}"
+    "KEEL_SOURCE_ROOT=${_keel_bootstrap_source_root}"
     "KEEL_INSTALLED_ROOT=${_keel_bootstrap_source_root}"
     "KOVA_STD_DIR=${_keel_bootstrap_std_dir}" "KEEL_STD_DIR=${_keel_bootstrap_std_dir}")
+if(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0.5.0")
+    # This seed still reads cached SDK facts with KOVA_NO_CACHE enabled.
+    # Scope those facts to the staged SDK, which is replaced on restaging.
+    list(APPEND _keel_bootstrap_std_env
+        "KOVA_GLOBAL_CACHE_DIR=${_keel_bootstrap_inputs}/cache"
+        "KEEL_GLOBAL_CACHE_DIR=${_keel_bootstrap_inputs}/cache")
+endif()
 set(_kova_bootstrap_compat_deps)
 if(KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     # The checked-in portable bitcode seed predates the libkova_rt rename and
@@ -893,6 +937,9 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         # O2 omits that metadata until the current compiler takes over.
         set(_keel_stage1_debug_opt --opt=2)
     endif()
+    add_library(keel_seed_budget_override OBJECT bootstrap/seed_budget_override.c)
+    set_target_properties(keel_seed_budget_override PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    keel_enable_warnings(keel_seed_budget_override)
     set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
     set(_keel_verified_seed "${_keel_seed_dir}/verified-seed.bc")
     add_custom_command(

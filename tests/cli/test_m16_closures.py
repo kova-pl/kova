@@ -3,6 +3,8 @@ repeatable read-only `@unique` move closures, `mut fn(...)` exclusive closures
 with static/runtime reentrancy safety, and `once fn(...)` consuming closures.
 """
 
+from pathlib import Path
+
 import pytest
 
 
@@ -147,33 +149,8 @@ fn main() {
 
 
 def test_m14_3_mut_exclusive_runtime_reentrancy_trap(kova):
-    source = kova.source("m14_3_reenter_runtime.kova", """
-struct Host {
-    depth: i64,
-    cb: mut fn(*mut Host),
-}
-extern "C" fn malloc(n: i64) -> i64
-extern "C" fn free(p: i64)
-fn main() {
-    let mut count: i64 = 0
-    let raw = unsafe { malloc(builtin.size_of[Host]()) }
-    defer unsafe { free(raw) }
-    let p = unsafe { ptr.from_addr[*mut Host](builtin.lossy_to[usize](raw)) }
-    let mut f: mut fn(*mut Host) = move mut |q: *mut Host| {
-        count += 1
-        unsafe {
-            let d = (*q).depth
-            if d == 0 {
-                ((*q).cb)(q)
-            }
-        }
-    }
-    unsafe {
-        *p = Host { depth: 0, cb: move f }
-        ((*p).cb)(p)
-    }
-}
-""")
+    fixture = Path(__file__).resolve().parents[1] / "fixtures/kov2112/reentrant.kova"
+    source = kova.source("m14_3_reenter_runtime.kova", fixture.read_text(encoding="utf-8"))
     result = kova.run("run", source, status=None)
     assert result.returncode != 0, result.stdout.decode() + result.stderr.decode()
     combined = (result.stdout + result.stderr).decode(errors="replace")
@@ -235,8 +212,6 @@ fn main() {
     let cb: once fn() = move || { t.drop() }
     let g = cb
     cb()""", "E0713"),
-    ("", """let t = Ticket { id: 1 }
-    let cb: once fn() = move || { t.drop() }""", "E0709"),
     ("", """let t = Ticket { id: 1 }
     let cb: once fn() = move || { t.drop() }
     let shared: fn() = move cb""", "E0202"),

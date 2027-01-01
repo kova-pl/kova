@@ -1,0 +1,96 @@
+// Ordinary client library. The adapters infer Token via Source.Item and
+// FilterIter.Item. The return type supplies take's otherwise free T.
+package orchard
+
+import std.iter.generic
+import std.collections.{Vec}
+// The chain runs synchronously. Keep its observables local to the test thread.
+@thread_local
+let mut drop_events: i64 = 0
+@thread_local
+let mut call_events: i64 = 0
+
+pub struct Events { pub drops: bool }
+impl Events {
+    @no_suspend
+    pub fn get(self) -> i64 { return if self.drops { drop_events } else { call_events } }
+    @no_suspend
+    pub fn set(self, n: i64) {
+        if self.drops { drop_events = n } else { call_events = n }
+    }
+}
+
+@unique
+pub struct Token {
+    pub id: i64,
+    drops: Events,
+}
+
+impl Drop for Token {
+    fn drop(move self) {
+        self.drops.set(self.drops.get() * 10 + self.id)
+    }
+}
+
+pub struct Rows { pub drops: Events, pub trace: Events }
+pub struct Source { n: i64, drops: Events, trace: Events }
+pub struct Selected { raw: FilterIter[Token, Source], trace: Events }
+pub struct Mapped { raw: MapIter[Token, i64, FilterIter[Token, Source]], trace: Events }
+pub struct Limited { raw: TakeIter[i64, MapIter[Token, i64, FilterIter[Token, Source]]], trace: Events }
+
+impl Iterator for Source {
+    type Item = Token
+
+    pub fn next(mut self) -> Option[Token] {
+        if self.n == 6 { return None }
+        self.n += 1
+        return Some(Token { id: self.n, drops: self.drops })
+    }
+}
+
+impl Rows {
+    pub fn iter(self) -> Source {
+        self.trace.set(self.trace.get() * 10 + 1)
+        return Source { n: 0, drops: self.drops, trace: self.trace }
+    }
+}
+
+impl Source {
+    pub fn filter(move self, f: @no_suspend fn(Token) -> bool) -> Selected {
+        let trace = self.trace
+        trace.set(trace.get() * 10 + 2)
+        return Selected { raw: filter(move self, f), trace: trace }
+    }
+}
+
+impl Selected {
+    pub fn map(move self, f: @no_suspend fn(Token) -> i64) -> Mapped {
+        let trace = self.trace
+        trace.set(trace.get() * 10 + 3)
+        return Mapped { raw: map(move self.raw, f), trace: trace }
+    }
+}
+
+impl Mapped {
+    pub fn take(move self, n: i64) -> Limited {
+        let trace = self.trace
+        trace.set(trace.get() * 10 + 4)
+        return Limited { raw: take(move self.raw, n), trace: trace }
+    }
+}
+
+impl Limited {
+    pub fn collect(move self) -> Vec[i64] {
+        self.trace.set(self.trace.get() * 10 + 5)
+        return collect(move self.raw)
+    }
+}
+
+// Free-function fallback. Give take an expected type without spelling out
+// type arguments on filter, map or collect.
+pub fn explicit_rows(xs: Rows, keep: @no_suspend fn(Token) -> bool,
+                     project: @no_suspend fn(Token) -> i64) -> Vec[i64] {
+    let limited: TakeIter[i64, MapIter[Token, i64, FilterIter[Token, Source]]] =
+        take(map(filter(Rows.iter(xs), keep), project), 2)
+    return collect(move limited)
+}

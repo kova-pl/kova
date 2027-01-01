@@ -1,0 +1,30 @@
+package tests.g11.limit_destroy
+
+import std.sync.{Channel}
+import std.io.{Reactor}
+import std.task.{LimitMgr, TaskMgr, TaskScope, with_cancel_shield}
+import std.time.{Deadline, Duration}
+
+@test("local limiter destruction drives shielded cleanup through an idle timer")
+fn delayed_cleanup() {
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let lim = LimitMgr.from_scope(move children, 1)
+    assert(lim.spawn(move || {
+        assert(gate.recv().is_err())
+        with_cancel_shield[void](Duration.from_ms(2000), || {
+            let reactor = Reactor.create()
+            defer reactor.destroy()
+            assert(reactor.sleep(Duration.from_ms(20)).is_ok())
+            assert(gate.send(42).is_ok())
+        })
+    }).is_ok())
+    assert_eq(mgr.pump(1), 1)
+    assert_eq(mgr.active(), 1)
+    lim.destroy()
+    assert_eq(gate.recv() catch { -1 }, 42)
+    assert_eq(mgr.active(), 0)
+}

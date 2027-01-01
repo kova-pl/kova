@@ -1,14 +1,29 @@
 #include "carrier_heartbeat.h"
+#include "rt_sched_sysmon.h"
 #include "kova/runtime/rt_internal.h"
 
 /* A native carrier or reactor owns this slot for its entire thread lifetime. */
 static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t carrier_heartbeat;
+static _Atomic bool g_heartbeat_flight_active;
 #if defined(__linux__)
 #include "flight_recorder.h"
 static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t* shared_heartbeat;
 static KEEL_THREAD_LOCAL keel_flight_carrier_state_t* shared_heartbeat_state;
 static KEEL_THREAD_LOCAL unsigned heartbeat_users;
+static _Atomic uint32_t g_active_flight_carriers;
 #endif
+
+void kova_heartbeat_set_flight_active(bool active) {
+    atomic_store_explicit(&g_heartbeat_flight_active, active, memory_order_release);
+}
+
+bool kova_heartbeat_clock_required(void) {
+#if defined(__linux__)
+    if (atomic_load_explicit(&g_active_flight_carriers, memory_order_acquire) > 0u)
+        return true;
+#endif
+    return atomic_load_explicit(&g_heartbeat_flight_active, memory_order_acquire);
+}
 
 keel_carrier_heartbeat_128b_t* keel_carrier_hb128_current(void) {
 #if defined(__linux__)
@@ -19,8 +34,12 @@ keel_carrier_heartbeat_128b_t* keel_carrier_hb128_current(void) {
 
 void keel_heartbeat_attach(void) {
 #if defined(__linux__)
-    if (heartbeat_users++ == 0)
+    if (heartbeat_users++ == 0) {
         shared_heartbeat = keel_obs_flight_attach(&shared_heartbeat_state);
+        if (shared_heartbeat) {
+            atomic_fetch_add_explicit(&g_active_flight_carriers, 1u, memory_order_acq_rel);
+        }
+    }
 #endif
 }
 
@@ -30,6 +49,7 @@ void keel_heartbeat_detach(void) {
         keel_obs_flight_detach(shared_heartbeat_state);
         shared_heartbeat_state = NULL;
         shared_heartbeat = NULL;
+        atomic_fetch_sub_explicit(&g_active_flight_carriers, 1u, memory_order_acq_rel);
     }
 #endif
 }
@@ -153,4 +173,41 @@ int32_t keel_carrier_hb128_record_poll(keel_carrier_heartbeat_128b_t* slot,
         }
     }
     return KEEL_WD_STATE_RUNNING;
+}
+
+/* One writer per physical carrier. Odd generations invalidate a sample
+ * during publication. Idle carriers do not retain a borrowed pool pointer. */
+static KEEL_THREAD_LOCAL kova_carrier_progress_t* progress;
+
+static void publish_progress(kova_carrier_progress_t* p, uint32_t state, uint32_t depth,
+                             bool dispatch) {
+    uint64_t now = keel_monotonic_now_ns();
+    uint64_t gen = atomic_load_explicit(&p->generation, memory_order_relaxed);
+    atomic_store_explicit(&p->generation, gen + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    if (dispatch) atomic_store_explicit(&p->dispatch_started_ns, now, memory_order_relaxed);
+    atomic_store_explicit(&p->last_progress_ns, now, memory_order_relaxed);
+    atomic_store_explicit(&p->blocking_depth, depth, memory_order_relaxed);
+    atomic_store_explicit(&p->execution_state, state, memory_order_relaxed);
+    atomic_store_explicit(&p->generation, gen + 2, memory_order_release);
+}
+
+void kova_sched_sysmon_progress(ws_worker_t* worker, bool running) {
+    kova_carrier_progress_t* p = kova_running_spare ? &kova_running_spare->progress :
+                                  &worker->sched->sysmon->carriers[worker->index];
+    progress = running ? p : NULL;
+    publish_progress(p, running ? KOVA_CARRIER_RUNNING : KOVA_CARRIER_IDLE, 0, running);
+}
+
+void kova_sched_blocking_enter(void) {
+    if (!progress) return;
+    uint32_t depth = atomic_load_explicit(&progress->blocking_depth, memory_order_relaxed);
+    publish_progress(progress, KOVA_CARRIER_BLOCKED, depth + 1, false);
+}
+
+void kova_sched_blocking_leave(void) {
+    if (!progress) return;
+    uint32_t depth = atomic_load_explicit(&progress->blocking_depth, memory_order_relaxed);
+    if (depth) publish_progress(progress, depth == 1 ? KOVA_CARRIER_RUNNING : KOVA_CARRIER_BLOCKED,
+                                depth - 1, false);
 }

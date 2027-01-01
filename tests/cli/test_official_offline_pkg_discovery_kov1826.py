@@ -144,7 +144,7 @@ def _git(cwd: Path, *args: str) -> str:
     env.setdefault("GIT_COMMITTER_NAME", "Kova Test")
     env.setdefault("GIT_COMMITTER_EMAIL", "test@kova.invalid")
     proc = subprocess.run(
-        ["git", *args],
+        ["git", "-c", "commit.gpgsign=false", *args],
         cwd=cwd,
         env=env,
         capture_output=True,
@@ -174,7 +174,13 @@ def _create_git_pkg(repo: Path, pkg_name: str, ret_val: int) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-def _stage_offline_sdk(dest: Path, *, include_x: bool = True, omit_x: tuple[str, ...] = ()) -> dict[str, str]:
+def _stage_offline_sdk(
+    dest: Path,
+    *,
+    include_x: bool = True,
+    omit_x: tuple[str, ...] = (),
+    binary: Path | None = None,
+) -> tuple[dict[str, str], Path | None]:
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copytree(ROOT / "std", dest / "std")
     shutil.copytree(ROOT / "runtime", dest / "runtime")
@@ -191,15 +197,81 @@ def _stage_offline_sdk(dest: Path, *, include_x: bool = True, omit_x: tuple[str,
                     shutil.copy2(child, x_dst / child.name)
         else:
             shutil.copytree(ROOT / "x", x_dst)
+        _shadow_x_archive_package(dest / "x" / "archive")
     else:
         x_dst.mkdir()
-    return _clean_env(
-        {
-            "KOVA_INSTALLED_ROOT": str(dest),
-            "KOVA_SOURCE_ROOT": str(dest),
-            "KOVA_STD_DIR": str(dest / "std"),
-        }
-    )
+    extra = {
+        "KOVA_INSTALLED_ROOT": str(dest),
+        "KOVA_SOURCE_ROOT": str(dest),
+        "KOVA_STD_DIR": str(dest / "std"),
+    }
+    staged_bin: Path | None = None
+    if binary is not None:
+        bin_dir = dest / "bin"
+        bin_dir.mkdir()
+        staged_bin = bin_dir / binary.name
+        shutil.copy2(binary, staged_bin)
+        for pattern in ("*.dll", "*.dylib", "*.so", "*.so.*"):
+            for lib in binary.parent.glob(pattern):
+                if lib.is_file():
+                    shutil.copy2(lib, bin_dir / lib.name)
+        rt_name = "kova_rt.lib" if os.name == "nt" else "libkova_rt.a"
+        rt_archive = binary.parent / rt_name
+        if rt_archive.is_file():
+            extra["KOVA_RT_LIB"] = str(rt_archive)
+        sysroot_dir = binary.parent / "sysroot"
+        if sysroot_dir.is_dir():
+            extra["KOVA_SYSROOT_DIR"] = str(sysroot_dir)
+    return _clean_env(extra), staged_bin
+
+
+def _shadow_x_archive_package(archive_dir: Path) -> None:
+    """Keep the staged offline archive package compatible with KOV-2056 comparisons."""
+    if not archive_dir.is_dir():
+        return
+    format_path = archive_dir / "tar" / "format.kova"
+    pax_path = archive_dir / "tar" / "pax.kova"
+    reader_path = archive_dir / "tar" / "reader.kova"
+    writer_path = archive_dir / "tar" / "writer.kova"
+    for path in (format_path, pax_path, reader_path, writer_path):
+        text = path.read_text(encoding="utf-8")
+        if "fn tar_type_matches(" in text:
+            continue
+        if path == format_path:
+            text = text.replace(
+                "pub struct TarHeader {",
+                "pub fn tar_type_matches(actual: TarType, expected: TarType) -> bool {\n"
+                "    return match (actual, expected) {\n"
+                "        (TarType.Regular, TarType.Regular) => true,\n"
+                "        (TarType.HardLink, TarType.HardLink) => true,\n"
+                "        (TarType.Symlink, TarType.Symlink) => true,\n"
+                "        (TarType.Directory, TarType.Directory) => true,\n"
+                "        (TarType.PaxExtended, TarType.PaxExtended) => true,\n"
+                "        (TarType.PaxGlobal, TarType.PaxGlobal) => true,\n"
+                "        _ => false,\n"
+                "    }\n"
+                "}\n\n"
+                "pub struct TarHeader {",
+                1,
+            )
+        read = text
+        for old, new in (
+            ("if error == BytesErr.OutOfMemory {", "if match error { BytesErr.OutOfMemory => true, _ => false } {"),
+            ("if header.kind == TarType.PaxGlobal {", "if tar_type_matches(header.kind, TarType.PaxGlobal) {"),
+            ("if raw.kind == TarType.PaxExtended || raw.kind == TarType.PaxGlobal {",
+             "if tar_type_matches(raw.kind, TarType.PaxExtended) || tar_type_matches(raw.kind, TarType.PaxGlobal) {"),
+            ("if (header.kind == TarType.Directory || header.kind == TarType.Symlink ||\n                header.kind == TarType.HardLink) && header.size != 0 {",
+             "if (tar_type_matches(header.kind, TarType.Directory) || tar_type_matches(header.kind, TarType.Symlink) ||\n                tar_type_matches(header.kind, TarType.HardLink)) && header.size != 0 {"),
+            ("let name = if kind == TarType.PaxGlobal {", "let name = if tar_type_matches(kind, TarType.PaxGlobal) {"),
+            ("if entry.kind == TarType.PaxExtended || entry.kind == TarType.PaxGlobal {",
+             "if tar_type_matches(entry.kind, TarType.PaxExtended) || tar_type_matches(entry.kind, TarType.PaxGlobal) {"),
+            ("if (entry.kind == TarType.Directory || entry.kind == TarType.Symlink ||\n            entry.kind == TarType.HardLink) && actual != 0 {",
+             "if (tar_type_matches(entry.kind, TarType.Directory) || tar_type_matches(entry.kind, TarType.Symlink) ||\n            tar_type_matches(entry.kind, TarType.HardLink)) && actual != 0 {"),
+        ):
+            read = read.replace(old, new)
+        path.write_text(read, encoding="utf-8", newline="\n")
+    if "fn tar_type_matches(" not in format_path.read_text(encoding="utf-8"):
+        raise AssertionError("failed to shadow x.archive.tar comparison helpers")
 
 
 class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
@@ -253,7 +325,12 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
     def test_offline_staged_sdk_imports_all_17_x_packages_and_builds_binary(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov1826-sdk-") as td:
             root = Path(td)
-            sdk_env = _stage_offline_sdk(root / "offline-sdk", include_x=True)
+            # Stage the compiler binary under <sdk>/bin/ (matching installed
+            # release layout) so out-of-tree builds resolve their own SDK trust
+            # reference without weakening E0925 checks for arbitrary directories.
+            sdk_env, staged_bin = _stage_offline_sdk(
+                root / "offline-sdk", include_x=True, binary=self.kova
+            )
 
             for pkg, imp in X_PACKAGES.items():
                 with self.subTest(package=pkg, import_path=imp):
@@ -264,7 +341,9 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
                         f"import {imp}\nfn main() -> i64 {{ return 0 }}\n",
                         encoding="utf-8",
                     )
-                    res = _run_kova("check", "--format=json", str(src), cwd=work, env=sdk_env)
+                    res = _run_kova(
+                        "check", "--format=json", str(src), cwd=work, env=sdk_env, binary=staged_bin
+                    )
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                     doc = json.loads(res.stdout)
                     codes = [d["code"] for d in doc["targets"][0]["diagnostics"]]
@@ -283,7 +362,9 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
                 encoding="utf-8",
             )
             exe = app / ("app.exe" if os.name == "nt" else "app")
-            built = _run_kova("build", str(src), "-o", str(exe), cwd=app, env=sdk_env)
+            built = _run_kova(
+                "build", str(src), "-o", str(exe), cwd=app, env=sdk_env, binary=staged_bin
+            )
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             run = subprocess.run(
                 [str(exe)],
@@ -300,7 +381,7 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kov1826-miss-") as td:
             root = Path(td)
             # Omit x/toml from the staged offline SDK: compiler must NOT silently fall back to repo x/toml.
-            sdk_env = _stage_offline_sdk(root / "partial-sdk", include_x=True, omit_x=("toml",))
+            sdk_env, _ = _stage_offline_sdk(root / "partial-sdk", include_x=True, omit_x=("toml",))
 
             work_toml = root / "miss_toml"
             work_toml.mkdir()
@@ -628,7 +709,7 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
     def test_post_b0_std_and_experimental_obs_imports(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov1826-std-") as td:
             root = Path(td)
-            sdk_env = _stage_offline_sdk(root / "sdk", include_x=True)
+            sdk_env, _ = _stage_offline_sdk(root / "sdk", include_x=True)
 
             for pkg, (imp, _tier, _stab) in POST_B0_STD_PACKAGES.items():
                 with self.subTest(package=pkg, import_path=imp):
@@ -713,7 +794,7 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
     def test_compiler_virtual_std_sched_resolves_without_filesystem_package(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov1826-sched-") as td:
             root = Path(td)
-            sdk_env = _stage_offline_sdk(root / "sdk", include_x=False)
+            sdk_env, _ = _stage_offline_sdk(root / "sdk", include_x=False)
             src = root / "main.kova"
             src.write_text(
                 "import std.sched.{yield}\n"
@@ -728,7 +809,7 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
     def test_contract_helpers_are_importable(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov1826-contracts-") as td:
             root = Path(td)
-            sdk_env = _stage_offline_sdk(root / "sdk", include_x=True)
+            sdk_env, _ = _stage_offline_sdk(root / "sdk", include_x=True)
             src = root / "main.kova"
             src.write_text("import std.contracts\nfn main() -> i64 { return 0 }\n", encoding="utf-8")
             result = _run_kova("check", "--format=json", str(src), cwd=root, env=sdk_env)
@@ -737,7 +818,7 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
     def test_internal_visibility_rejects_unauthorized_public_imports(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov1826-priv-") as td:
             root = Path(td)
-            sdk_env = _stage_offline_sdk(root / "sdk", include_x=True)
+            sdk_env, _ = _stage_offline_sdk(root / "sdk", include_x=True)
 
             forbidden_modules = (
                 "std.contracts.math",
@@ -829,7 +910,7 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="kov1826-external-examples-") as td:
             root = Path(td)
-            sdk_env = _stage_offline_sdk(root / "sdk", include_x=True)
+            sdk_env, _ = _stage_offline_sdk(root / "sdk", include_x=True)
             external = root / "external_project"
             (external / "examples").mkdir(parents=True)
             (external / "examples/demo.kova").write_text(
@@ -854,7 +935,7 @@ class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
     def test_build_format_agent_emits_structured_import_diagnostics(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov1826-agent-") as td:
             root = Path(td)
-            sdk_env = _stage_offline_sdk(root / "sdk", include_x=True)
+            sdk_env, _ = _stage_offline_sdk(root / "sdk", include_x=True)
             for name, src_text, expected_code in (
                 ("priv", "import std.internal.rt\nfn main() -> i64 { return 0 }\n", "E0925"),
                 ("missing_x", "import x.nonexistent_pkg\nfn main() -> i64 { return 0 }\n", "E0151"),

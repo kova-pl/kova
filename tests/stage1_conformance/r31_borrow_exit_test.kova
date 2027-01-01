@@ -24,16 +24,16 @@ fn assert_no_hir_errors(hir: TypedHir, label: String) {
     }
 }
 
-// ── 1. Early Return & Loop Exit `once fn` Linearity (E0942) ───────────────────
+// ── 1. Early Return & Loop Exit `once fn` Linearity ───────────────────
 
-@test("1. early return without consuming once fn emits E0942 even when normal path consumes it")
-fn test_early_return_unconsumed_once_emits_e0942() {
+@test("1. early return without consuming once fn is valid even when normal path consumes it")
+fn test_early_return_unconsumed_once_is_valid() {
     let empty_exp = PkgExports.empty()
     defer empty_exp.destroy()
 
     // Case A: `once fn` parameter unconsumed on early return, consumed on normal path
     let param_src = "package demo.r31_once_ret_param\n" +
-        "fn bad_early_ret_param(f: once fn() -> i64, early: bool) -> i64 {\n" +
+        "fn bad_early_ret_param(move f: once fn() -> i64, early: bool) -> i64 {\n" +
         "    if early {\n" +
         "        return 0\n" +
         "    }\n" +
@@ -41,7 +41,7 @@ fn test_early_return_unconsumed_once_emits_e0942() {
         "}\n"
     let hir1 = lower_source_to_hir(param_src, "r31_once_ret_param.kova", 1, empty_exp, HirTargetLayout.host_default())
     defer hir1.destroy()
-    assert_msg(hir1.diags.has_code("E0942"), "expected E0942 for unconsumed once fn param on early return")
+    assert_no_hir_errors(hir1, "zero invocations are valid")
 
     // Case B: local `once fn` unconsumed on early return, consumed on normal path
     let local_src = "package demo.r31_once_ret_local\n" +
@@ -58,15 +58,15 @@ fn test_early_return_unconsumed_once_emits_e0942() {
         "}\n"
     let hir2 = lower_source_to_hir(local_src, "r31_once_ret_local.kova", 2, empty_exp, HirTargetLayout.host_default())
     defer hir2.destroy()
-    assert_msg(hir2.diags.has_code("E0942"), "expected E0942 for unconsumed local once fn on early return")
+    assert_no_hir_errors(hir2, "zero invocations are valid")
 }
 
-@test("2. loop-local once fn dropped via break or continue emits E0942; outer once consumed after loop passes")
+@test("2. loop-local once fn dropped via break or continue is valid; outer once consumed after loop passes")
 fn test_loop_once_break_continue_and_outer_once() {
     let empty_exp = PkgExports.empty()
     defer empty_exp.destroy()
 
-    // Case A: loop-local `once fn` followed by `break` -> E0942
+    // Case A: loop-local `once fn` followed by `break` -> valid
     let break_src = "package demo.r31_once_break\n" +
         "@unique\n" +
         "struct Handle { fd: i64 }\n" +
@@ -86,9 +86,9 @@ fn test_loop_once_break_continue_and_outer_once() {
         "}\n"
     let hir_brk = lower_source_to_hir(break_src, "r31_once_break.kova", 3, empty_exp, HirTargetLayout.host_default())
     defer hir_brk.destroy()
-    assert_msg(hir_brk.diags.has_code("E0942"), "expected E0942 when breaking out of loop with unconsumed loop-local once fn")
+    assert_no_hir_errors(hir_brk, "zero invocations are valid")
 
-    // Case B: loop-local `once fn` followed by `continue` -> E0942
+    // Case B: loop-local `once fn` followed by `continue` -> valid
     let cont_src = "package demo.r31_once_cont\n" +
         "@unique\n" +
         "struct Handle { fd: i64 }\n" +
@@ -108,7 +108,7 @@ fn test_loop_once_break_continue_and_outer_once() {
         "}\n"
     let hir_cont = lower_source_to_hir(cont_src, "r31_once_cont.kova", 4, empty_exp, HirTargetLayout.host_default())
     defer hir_cont.destroy()
-    assert_msg(hir_cont.diags.has_code("E0942"), "expected E0942 when continuing loop with unconsumed loop-local once fn")
+    assert_no_hir_errors(hir_cont, "zero invocations are valid")
 
     // Case C: outer `once fn` (param and local) surviving break/continue and consumed after loop -> passes
     let ok_outer_src = "package demo.r31_once_outer_ok\n" +
@@ -158,6 +158,7 @@ fn test_unique_param_exit_drops_and_no_duplicates() {
     let src = "package demo.r31_param_drops\n" +
         "@unique\n" +
         "struct Res { id: i64 }\n" +
+        "fn read_res(r: Res) -> i64 { return r.id }\n" +
         "fn take_res(move r: Res) -> i64 {\n" +
         "    return r.id\n" +
         "}\n" +
@@ -185,6 +186,11 @@ fn test_unique_param_exit_drops_and_no_duplicates() {
     let hir = lower_source_to_hir(src, "r31_param_drops.kova", 6, empty_exp, HirTargetLayout.host_default())
     defer hir.destroy()
     assert_no_hir_errors(hir, "r31_param_drops")
+
+    let read_fid = hir.find_func_by_name("read_res")
+    assert(read_fid != HIR_NONE)
+    let read_fn = hir.funcs.index_get(hir_i64(read_fid))
+    assert_eq(hir_i64(hir.bodies.index_get(hir_i64(read_fn.body_id)).drop_len), 0)
 
     // `early_return_param`: early return path keeps `r` alive (1 unconditional HIR drop site),
     // while the normal path moves `r` into `take_res` (0 drop sites).

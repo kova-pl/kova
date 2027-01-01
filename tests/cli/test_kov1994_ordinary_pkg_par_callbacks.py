@@ -671,7 +671,9 @@ class Kov1994OrdinaryPkgParCallbacksTests(unittest.TestCase):
                     probe = ws / "src" / f"{label}.kova"
                     probe.write_text(code, encoding="utf-8")
                     codes = self.check_diag_codes(probe, cwd=ws, expected_rc=1)
-                    self.assertIn("E0219", codes, f"{label}: expected E0219, got {codes}")
+                    # The reserved std namespace is rejected before borrow checking.
+                    expected = "E0925" if label == "std_par_subpkg_spoof_no_alloc" else "E0219"
+                    self.assertIn(expected, codes, f"{label}: expected {expected}, got {codes}")
                     probe.unlink()
 
             # 3c. Runtime + PIR proof: escaping closures passed to `spoof_par.fork` AND

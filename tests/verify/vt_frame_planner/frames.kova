@@ -1,0 +1,172 @@
+package vt_frames
+
+extern "C" fn keel_coro_yield()
+
+fn leaf(n: i64) -> i64 { return n + 1 }
+
+fn child(n: i64) -> i64 {
+    if n > 0 { unsafe { keel_coro_yield() } }
+    return leaf(n)
+}
+
+fn parent(n: i64) -> i64 {
+    let a = child(n)
+    let b = child(a)
+    return a + b
+}
+
+fn recursive(n: i64) -> i64 {
+    if n == 0 {
+        unsafe { keel_coro_yield() }
+        return 0
+    }
+    return recursive(n - 1) + 1
+}
+
+fn branches(n: i64) -> i64 {
+    if n == 0 {
+        let left: [512]i64 = [13; 512]
+        unsafe { keel_coro_yield() }
+        return left[123]
+    } else {
+        let right: [256]i64 = [27; 256]
+        unsafe { keel_coro_yield() }
+        return right[123]
+    }
+}
+
+fn matched(n: i64) -> i64 {
+    match n {
+        0 => {
+            let a: [256]i64 = [19; 256]
+            unsafe { keel_coro_yield() }
+            return a[123]
+        },
+        _ => {
+            let b: [512]i64 = [41; 512]
+            unsafe { keel_coro_yield() }
+            return b[123]
+        },
+    }
+}
+
+enum Large {
+    Empty,
+    Data([2048]i64),
+}
+
+fn enum_match(value: Large) -> i64 {
+    match value {
+        Large.Data(values) => {
+            unsafe { keel_coro_yield() }
+            return values[2047]
+        },
+        _ => return -1,
+    }
+}
+
+fn largest(n: i64) -> i64 {
+    let live: [512]i64 = [n; 512]
+    unsafe { keel_coro_yield() }
+    return live[123]
+}
+
+fn baseline(n: i64) -> i64 {
+    unsafe { keel_coro_yield() }
+    return n
+}
+
+struct Row {
+    id: i64,
+    values: [4]i64,
+}
+
+fn field_slices(first: bool) {
+    let row = Row { id: 99, values: [11, 22, 33, 44] }
+    let conditional = row.values[(if first { 0 } else { 1 })..3]
+    assert_eq(conditional[0], if first { 11 } else { 22 })
+    assert_eq(conditional[1], if first { 22 } else { 33 })
+
+    // baseline yields before returning the upper bound.
+    let suspended = row.values[1..baseline(3)]
+    assert_eq(suspended[0], 22)
+    assert_eq(suspended[1], 33)
+
+    let combined = row.values[(if first { 1 } else { 2 })..baseline(4)]
+    assert_eq(combined[0], if first { 22 } else { 33 })
+    assert_eq(combined[1], if first { 33 } else { 44 })
+}
+
+fn scratch(n: i64) -> i64 {
+    let temporary: [512]i64 = [n; 512]
+    // Keep the local live across two reads so the single-use array
+    // forwarding optimization cannot elide the planner's scratch slot.
+    assert_eq(temporary[123], n)
+    assert_eq(temporary[321], n)
+    unsafe { keel_coro_yield() }
+    return n
+}
+
+fn oversized(n: i64) -> i64 {
+    if n == 0 {
+        let left: [1024]i64 = [n; 1024]
+        assert_eq(left[123], n)
+    } else {
+        let right: [1024]i64 = [n; 1024]
+        assert_eq(right[123], n)
+    }
+    unsafe { keel_coro_yield() }
+    return n
+}
+
+fn many_scratch(n: i64) -> i64 {
+    let a: [512]i64 = [n; 512]
+    let b: [512]i64 = [n; 512]
+    let c: [512]i64 = [n; 512]
+    assert_eq(a[0] + b[1] + c[2], n * 3)
+    unsafe { keel_coro_yield() }
+    return n
+}
+
+struct PairPart {
+    value: i64,
+}
+
+impl PairPart {
+    fn combine(mut self, other: PairPart) -> i64 {
+        self.value = self.value * 100 + other.value
+        return self.value
+    }
+}
+
+fn make_a() -> PairPart {
+    unsafe { keel_coro_yield() }
+    return PairPart { value: 12 }
+}
+
+fn make_b() -> PairPart {
+    unsafe { keel_coro_yield() }
+    return PairPart { value: 34 }
+}
+
+fn main() -> i64 {
+    assert_eq(make_a().combine(make_b()), 1234)
+    assert_eq(matched(0), 19)
+    assert_eq(matched(1), 41)
+    assert_eq(enum_match(Large.Data([47; 2048])), 47)
+    assert_eq(enum_match(Large.Empty), -1)
+    assert_eq(largest(42), 42)
+    assert_eq(baseline(43), 43)
+    field_slices(true)
+    field_slices(false)
+    assert_eq(scratch(44), 44)
+    assert_eq(oversized(0), 0)
+    assert_eq(oversized(45), 45)
+    assert_eq(many_scratch(46), 46)
+    assert_eq(parent(0), 3)
+    assert_eq(parent(2), 7)
+    assert_eq(recursive(4096), 4096)
+    assert_eq(branches(0), 13)
+    assert_eq(branches(1), 27)
+    return 0
+}

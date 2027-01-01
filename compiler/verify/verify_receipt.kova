@@ -50,7 +50,6 @@ pub struct CachedAxiomUsage {
 
 impl CachedAxiomUsage {
     pub fn destroy(self) -> void {
-        self.targets.destroy()
     }
 }
 
@@ -103,6 +102,8 @@ impl VerifyInvalidation {
 }
 
 pub struct ParsedVerifyReceipt {
+    pub verified_fact_digest: String = "",
+    pub publication_mismatch: bool = false,
     pub schema: String,
     pub verifier_version: String,
     pub verdict: String,
@@ -193,7 +194,6 @@ impl ParsedVerifyReceipt {
             self.used_axioms.index_get(i).destroy()
             i += 1
         }
-        self.used_axioms.destroy()
     }
 }
 
@@ -212,6 +212,13 @@ fn receipt_strip_comments_preserve_lines(src: String) -> String {
     let mut i: i64 = 0
     while i < n {
         let c = byte_at(src, i)
+        // Canonicalize CRLF between tokens without changing literal contents.
+        if c == 13 && i + 1 < n && byte_at(src, i + 1) == 10 {
+            out = out + byte_slice(src, chunk_start, i)
+            i += 1
+            chunk_start = i
+            continue
+        }
         if c == 34 {
             i += 1
             while i < n {
@@ -542,7 +549,6 @@ pub fn receipt_sort_dedup(src: DomainVec[String]) -> DomainVec[String] {
 
 fn receipt_join_lines(prefix: String, items: DomainVec[String]) -> String {
     let sorted = receipt_sort_dedup(items)
-    defer sorted.destroy()
     let mut acc = prefix
     let mut i: i64 = 0
     while i < sorted.len() {
@@ -563,6 +569,7 @@ pub fn verify_compute_invalidation(
     source_file_digests: DomainVec[String],
     target_fn_fingerprints: DomainVec[String],
     dep_digests: DomainVec[String],
+    lock_digests: DomainVec[String],
     cert_entries: DomainVec[String],
     premise_entries: DomainVec[String],
 ) -> VerifyInvalidation {
@@ -574,7 +581,7 @@ pub fn verify_compute_invalidation(
         receipt_join_lines("\n[skipped]", skipped_keys)
     let scope_digest = sha256_hex(scope_payload)
 
-    let mut config_payload = "config:v1\nverifier=" + identity.verifier_version +
+    let mut config_payload = "config:v2\nverifier=" + identity.verifier_version +
         "\nsolver_version=" + identity.solver_version +
         "\ntimeout_ms=" + fmt_i64(identity.timeout_ms) +
         "\nunroll_bound=" + fmt_i64(identity.unroll_bound) +
@@ -582,16 +589,16 @@ pub fn verify_compute_invalidation(
     if identity.rlimit > 0 {
         config_payload = config_payload + "\nrlimit=" + fmt_i64(identity.rlimit)
     }
-    let config_digest = sha256_hex(config_payload)
+    let config_digest = sha256_hex(receipt_join_lines(config_payload + "\n[locks]", lock_digests))
 
-    let source_payload = receipt_join_lines("source:v1\n[files]", source_file_digests) +
+    let source_payload = receipt_join_lines("source:v2\n[files]", source_file_digests) +
         receipt_join_lines("\n[hir_fps]", target_fn_fingerprints)
     let source_digest = sha256_hex(source_payload)
 
-    let dep_payload = receipt_join_lines("deps:v1\n[upstream]", dep_digests)
+    let dep_payload = receipt_join_lines("deps:v2\n[upstream]", dep_digests)
     let dependency_digest = sha256_hex(dep_payload)
 
-    let cert_payload = receipt_join_lines("cert:v1\n[vcs]", cert_entries) +
+    let cert_payload = receipt_join_lines("cert:v2\n[vcs]", cert_entries) +
         receipt_join_lines("\n[premises]", premise_entries)
     let certificate_digest = sha256_hex(cert_payload)
 
@@ -621,11 +628,8 @@ pub fn verify_write_shared_receipt_fields(
     skipped_keys: DomainVec[String],
 ) -> void {
     let sorted_files = receipt_sort_dedup(target_files)
-    defer sorted_files.destroy()
     let sorted_fns = receipt_sort_dedup(target_functions)
-    defer sorted_fns.destroy()
     let sorted_skips = receipt_sort_dedup(skipped_keys)
-    defer sorted_skips.destroy()
 
     jb.begin_field_object("scope")
     jb.begin_field_array("target_files")
@@ -781,6 +785,13 @@ pub fn verify_compute_tcb_evidence_digest(
     return sha256_hex(payload)
 }
 
+// Both projections are emitted from the same table. Bind the complete facts
+// document, allowing JSON whitespace/key ordering to change during transport.
+pub fn projected_fact_digest(text: String) -> String {
+    let canonical = build_canonical_json(text) catch { return "" }
+    return sha256_hex("kova.verified-facts.v1/" + canonical)
+}
+
 pub fn verify_compute_receipt_digest(
     verdict: String,
     status: String,
@@ -821,6 +832,8 @@ pub fn verify_compute_receipt_digest(
 }
 
 struct ParsedReceiptScalars {
+    verified_fact_digest: String = "",
+    publication_mismatch: bool = false,
     schema: String,
     verifier_version: String,
     verdict: String,
@@ -963,6 +976,7 @@ fn parse_receipt_fields(
     dg_lines: DomainVec[String],
     tgt_lines: DomainVec[String],
 ) -> Result[ParsedReceiptScalars, JsonDecodeErr] {
+    let mut publication = ""
     let mut s = ParsedReceiptScalars {
         schema: "",
         verifier_version: "",
@@ -1022,6 +1036,7 @@ fn parse_receipt_fields(
         else if field == "verdict" { s.verdict = cursor.read_string()? }
         else if field == "status" { s.status = cursor.read_string()? }
         else if field == "exit_code" { s.exit_code = cursor.read_i64()? }
+        else if field == "verified_fact_digest" { s.verified_fact_digest = cursor.read_string()? }
         else if field == "receipt_digest" { s.receipt_digest = cursor.read_string()? }
         else if field == "identity" {
             cursor.expect_object_start()?
@@ -1079,7 +1094,6 @@ fn parse_receipt_fields(
                         let atgts = DomainVec[String].with_capacity(2)
                         let entry_res = parse_one_used_axiom(cursor, atgts)
                         if let Err(e) = entry_res {
-                            atgts.destroy()
                             return Err(e)
                         }
                         let (aid, asym, adig) = entry_res catch { ("", "", "") }
@@ -1092,7 +1106,6 @@ fn parse_receipt_fields(
                                 targets: atgts,
                             })
                         } else {
-                            atgts.destroy()
                         }
                     }
                 } else if tk == "trusted_entry_points" {
@@ -1110,6 +1123,10 @@ fn parse_receipt_fields(
                             else if pk == "version" { tep_ver = cursor.read_string()? }
                             else if pk == "used_count" { tep_cnt = cursor.read_i64()? }
                             else { cursor.skip_value()? }
+                        }
+                        if tep_kind == "proof_service" && tep_name == "VerifiedFactTable" {
+                            if publication != "" || tep_ver.len() != 64 { s.publication_mismatch = true }
+                            publication = tep_ver
                         }
                         tcb_tep_lines.push(verify_fmt_tcb_tep_line(tep_kind, tep_name, tep_ver, tep_cnt))
                     }
@@ -1182,8 +1199,6 @@ fn parse_receipt_fields(
                 let t_ax_syms = DomainVec[String].with_capacity(2)
                 let t_teps = DomainVec[String].with_capacity(4)
                 let tres = parse_one_target_entry(cursor, t_ax_syms, t_teps)
-                t_ax_syms.destroy()
-                t_teps.destroy()
                 if let Err(e) = tres {
                     return Err(e)
                 }
@@ -1196,6 +1211,9 @@ fn parse_receipt_fields(
         }
     }
     cursor.expect_eof()?
+    // Existing v2 readers already bind all trusted entry points. Legacy
+    // receipts have neither a publication entry nor a projected digest.
+    if publication != s.verified_fact_digest { s.publication_mismatch = true }
     return Ok(s)
 }
 
@@ -1205,7 +1223,6 @@ fn destroy_cached_axioms_vec(v: DomainVec[CachedAxiomUsage]) -> void {
         v.index_get(i).destroy()
         i += 1
     }
-    v.destroy()
 }
 
 fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeErr] {
@@ -1217,18 +1234,10 @@ fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeEr
     let res = parse_receipt_fields(text, used_axioms, tcb_ax_lines, tcb_tep_lines, dg_lines, tgt_lines)
     if let Err(e) = res {
         destroy_cached_axioms_vec(used_axioms)
-        tcb_ax_lines.destroy()
-        tcb_tep_lines.destroy()
-        dg_lines.destroy()
-        tgt_lines.destroy()
         return Err(e)
     }
     let s = res catch {
         destroy_cached_axioms_vec(used_axioms)
-        tcb_ax_lines.destroy()
-        tcb_tep_lines.destroy()
-        dg_lines.destroy()
-        tgt_lines.destroy()
         return Err(JsonDecodeErr.UnexpectedEof)
     }
     let te_dig = verify_compute_tcb_evidence_digest(
@@ -1239,10 +1248,6 @@ fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeEr
         s.fp_mode_a_targets, s.fp_mode_b_targets, s.fp_unverified_targets,
         dg_lines, tgt_lines,
     )
-    tcb_ax_lines.destroy()
-    tcb_tep_lines.destroy()
-    dg_lines.destroy()
-    tgt_lines.destroy()
     return Ok(ParsedVerifyReceipt {
         schema: s.schema,
         verifier_version: s.verifier_version,
@@ -1251,6 +1256,8 @@ fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeEr
         exit_code: s.exit_code,
         receipt_digest: s.receipt_digest,
         tcb_evidence_digest: te_dig,
+        verified_fact_digest: s.verified_fact_digest,
+        publication_mismatch: s.publication_mismatch,
         has_tcb: s.has_tcb,
         has_evidence: s.has_evidence,
         has_targets: s.has_targets,
@@ -1288,6 +1295,10 @@ fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeEr
 fn verify_parse_receipt_json_impl(text: String, strict_framework: bool) -> Result[ParsedVerifyReceipt, String] {
     let mut rec = parse_receipt_inner(text) catch {
         return Err("malformed verification receipt JSON")
+    }
+    if rec.publication_mismatch && strict_framework {
+        rec.destroy()
+        return Err("verified_fact_digest mismatch")
     }
     if rec.schema != VERIFY_RECEIPT_SCHEMA && rec.schema != "kova.verify.v1" {
         let bad_schema = rec.schema
@@ -1371,6 +1382,15 @@ pub fn verify_check_receipt_freshness(
     affected_targets: DomainVec[String],
 ) -> bool {
     if live.goals_failed > 0 { reasons.push("live counterexample overrides cached verdict") }
+    if cached.solver_version == "" || cached.solver_version == "unknown" {
+        reasons.push("cached receipt has unidentified solver (solver_version=" + cached.solver_version + ")")
+    }
+    if cur_id.solver_version == "" || cur_id.solver_version == "unknown" {
+        reasons.push("solver identification failed (solver_version=" + cur_id.solver_version + "); proof receipts cannot be reused")
+    }
+    if cached.publication_mismatch {
+        reasons.push("verified_fact_digest mismatch: receipt does not bind the fact projection")
+    }
     if cached.framework_digest_mismatch {
         reasons.push("framework_digest mismatch: receipt framework evidence does not match live receipt_digest")
     }
@@ -1591,7 +1611,6 @@ pub fn parse_framework_evidence(raw: String) -> Result[FrameworkEvidence, JsonDe
     c.expect_object_start()?
     let mut f = empty_framework_evidence()
     let seen = DomainVec[String].new()
-    defer seen.destroy()
     while let Some(key) = (c.next_object_key()?) {
         for prior in seen { if key == prior { return Err(JsonDecodeErr.InvalidSyntax) } }
         seen.push(key)

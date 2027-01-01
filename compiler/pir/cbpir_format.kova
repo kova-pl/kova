@@ -1,3 +1,4 @@
+// verify_cmd: bash tests/verify/vt_stackless_spawn/verify.sh
 //! CBPIR v1 — Compact Binary PIR Wire Format, Dense Opcodes, InternPool & Zero-Copy Validator.
 //! Byte-identical to the C++20 POD contract header (`cbpir_wire_contract.h` / `cbpir_wire.h`).
 package stage1.pir.cbpir_format
@@ -9,6 +10,7 @@ import stage1.storage.vec.{DomainVec}
 import std.crypto.{blake3_hex_bytes}
 import std.encoding.{ByteString, hex_decode}
 import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{starts_with, byte_len, byte_slice, find_byte_offset, parse_i64}
 
 // ---------------------------------------------------------------------------
 // Wire Constants
@@ -165,7 +167,7 @@ pub const CBPIR_FN_OPTSIZE: u32 = 0x00800000
 // bridge wire it enables reassociation and contraction, even for strict FP.
 // Reserve the high bit of the wire effect word for CGU ownership metadata.
 // Decode it before exposing the effect set to Kova consumers.
-const CBPIR_LOCAL_SHARED_MONO: u32 = 0x00400000
+pub const CBPIR_LOCAL_SHARED_MONO: u32 = 0x00400000
 const CBPIR_WIRE_SHARED_MONO: u64 = 0x8000000000000000
 
 // Block Flags (CbpirBlock.flags)
@@ -332,6 +334,11 @@ pub const CBPIR_IF_UNSIGNED: u16 = 0x1000
 pub const CBPIR_IF_FP: u16 = 0x2000
 pub const CBPIR_IF_AUX_A: u16 = 0x4000
 pub const CBPIR_IF_HAS_CLEANUPS: u16 = 0x8000
+// CALL and CALL_RESOLVED only. Preserve compiler-generated destructor calls.
+pub const CBPIR_IF_IMPLICIT_DROP: u16 = CBPIR_IF_SCOPED
+// INVOKE uses AUX_A for a known (env, ctx, args..., out) entry.
+// DYN_SYNC selects an ordinary call. Untagged legacy invokes use pool facts.
+pub const CBPIR_IF_INVOKE_STACKLESS: u16 = CBPIR_IF_AUX_A
 
 // Proof facts written by the backend-agnostic range pass.
 pub const CBPIR_FLAG_NO_OVERFLOW: u16 = 0x0200
@@ -714,55 +721,84 @@ fn cbpir_pad8(mut out: DomainBytes) -> Result[void, String] {
     return Ok(void)
 }
 
+fn cbpir_max_cap(v: i64, floor: i64) -> i64 {
+    return if v > floor { v } else { floor }
+}
+
 impl CbpirInternPool {
     pub fn create() -> Result[CbpirInternPool, String] {
-        let strtab = DomainBytes.try_with_capacity(256) catch { return Err("cbpir: oom strtab") }
-        let syms = DomainVec[CbpirSym].try_with_capacity(64) catch { strtab.drop(); return Err("cbpir: oom syms") }
-        let types = DomainVec[CbpirType].try_with_capacity(64) catch {
+        return CbpirInternPool.create_with_capacities(
+            64, 64, 64, 32, 16, 32, 16, 32, 128, 256, 64, 64, 32, 8
+        )
+    }
+
+    pub fn create_with_capacities(
+        syms_cap: i64, types_cap: i64, fields_cap: i64, variants_cap: i64,
+        globals_cap: i64, funcs_cap: i64, pods_cap: i64, blocks_cap: i64,
+        insts_cap: i64, extra_cap: i64, consts_cap: i64, spans_cap: i64,
+        scopes_cap: i64, files_cap: i64,
+    ) -> Result[CbpirInternPool, String] {
+        let c_syms = cbpir_max_cap(syms_cap, 64)
+        let c_types = cbpir_max_cap(types_cap, 64)
+        let c_fields = cbpir_max_cap(fields_cap, 64)
+        let c_variants = cbpir_max_cap(variants_cap, 32)
+        let c_globals = cbpir_max_cap(globals_cap, 16)
+        let c_funcs = cbpir_max_cap(funcs_cap, 32)
+        let c_pods = cbpir_max_cap(pods_cap, 16)
+        let c_blocks = cbpir_max_cap(blocks_cap, 32)
+        let c_insts = cbpir_max_cap(insts_cap, 128)
+        let c_extra = cbpir_max_cap(extra_cap, 256)
+        let c_consts = cbpir_max_cap(consts_cap, 64)
+        let c_spans = cbpir_max_cap(spans_cap, 64)
+        let c_scopes = cbpir_max_cap(scopes_cap, 32)
+        let c_files = cbpir_max_cap(files_cap, 8)
+        let strtab = DomainBytes.owned_with_capacity(cbpir_max_cap(c_syms * 12, 256)) catch { return Err("cbpir: oom strtab") }
+        let syms = DomainVec[CbpirSym].try_with_capacity(c_syms) catch { strtab.drop(); return Err("cbpir: oom syms") }
+        let types = DomainVec[CbpirType].try_with_capacity(c_types) catch {
             syms.drop(); strtab.drop(); return Err("cbpir: oom types")
         }
-        let fields = DomainVec[CbpirField].try_with_capacity(64) catch {
+        let fields = DomainVec[CbpirField].try_with_capacity(c_fields) catch {
             types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom fields")
         }
-        let variants = DomainVec[CbpirVariant].try_with_capacity(32) catch {
+        let variants = DomainVec[CbpirVariant].try_with_capacity(c_variants) catch {
             fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom variants")
         }
-        let globals = DomainVec[CbpirGlobal].try_with_capacity(16) catch {
+        let globals = DomainVec[CbpirGlobal].try_with_capacity(c_globals) catch {
             variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom globals")
         }
-        let funcs = DomainVec[CbpirFuncDecl].try_with_capacity(32) catch {
+        let funcs = DomainVec[CbpirFuncDecl].try_with_capacity(c_funcs) catch {
             globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom funcs")
         }
-        let pods = DomainVec[CbpirPod].try_with_capacity(16) catch {
+        let pods = DomainVec[CbpirPod].try_with_capacity(c_pods) catch {
             funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom pods")
         }
-        let blocks = DomainVec[CbpirBlock].try_with_capacity(32) catch {
+        let blocks = DomainVec[CbpirBlock].try_with_capacity(c_blocks) catch {
             pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom blocks")
         }
-        let insts = DomainVec[CbpirInst].try_with_capacity(128) catch {
+        let insts = DomainVec[CbpirInst].try_with_capacity(c_insts) catch {
             blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom insts")
         }
-        let extra_u32 = DomainVec[u32].try_with_capacity(256) catch {
+        let extra_u32 = DomainVec[u32].try_with_capacity(c_extra) catch {
             insts.drop(); blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom extra_u32")
         }
-        let consts = DomainVec[CbpirConst].try_with_capacity(64) catch {
+        let consts = DomainVec[CbpirConst].try_with_capacity(c_consts) catch {
             extra_u32.drop(); insts.drop(); blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom consts")
         }
-        let spans = DomainVec[CbpirSpan].try_with_capacity(64) catch {
+        let spans = DomainVec[CbpirSpan].try_with_capacity(c_spans) catch {
             consts.drop(); extra_u32.drop(); insts.drop(); blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom spans")
         }
-        let scopes = DomainVec[CbpirScope].try_with_capacity(32) catch {
+        let scopes = DomainVec[CbpirScope].try_with_capacity(c_scopes) catch {
             spans.drop(); consts.drop(); extra_u32.drop(); insts.drop(); blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom scopes")
         }
-        let files = DomainVec[CbpirFile].try_with_capacity(8) catch {
+        let files = DomainVec[CbpirFile].try_with_capacity(c_files) catch {
             scopes.drop(); spans.drop(); consts.drop(); extra_u32.drop(); insts.drop(); blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom files")
         }
         return Ok(CbpirInternPool {
             strtab: strtab,
             syms: syms,
-            sym_index: DomainMap[String, u32].with_capacity(128),
+            sym_index: DomainMap[String, u32].with_capacity(cbpir_max_cap(c_syms * 2, 128)),
             types: types,
-            type_index: DomainMap[String, u32].with_capacity(128),
+            type_index: DomainMap[String, u32].with_capacity(cbpir_max_cap(c_types * 2, 128)),
             fields: fields,
             variants: variants,
             globals: globals,
@@ -772,7 +808,7 @@ impl CbpirInternPool {
             insts: insts,
             extra_u32: extra_u32,
             consts: consts,
-            const_index: DomainMap[String, u32].with_capacity(128),
+            const_index: DomainMap[String, u32].with_capacity(cbpir_max_cap(c_consts * 2, 128)),
             spans: spans,
             scopes: scopes,
             files: files,
@@ -823,6 +859,10 @@ impl CbpirInternPool {
     pub fn intern_sym_opt(self, text: String) -> Result[u32, String] {
         if text == "" { return Ok(CBPIR_NONE) }
         return self.intern_sym(text)
+    }
+
+    pub fn find_type(self, key: String) -> Option[u32] {
+        return self.type_index.get(key)
     }
 
     // O(1) structural type interning -> TypeId (u32).
@@ -944,7 +984,7 @@ impl CbpirInternPool {
         let mut flags = module_flags
         if compute_blake3 { flags = flags | CBPIR_MOD_HAS_BLAKE3 }
 
-        let mut out = DomainBytes.try_with_capacity(total_size) catch { return Err("cbpir: oom output blob") }
+        let mut out = DomainBytes.owned_with_capacity(total_size) catch { return Err("cbpir: oom output blob") }
         self.write_blob(mut out, counts, total_size, flags, pkg_name_sym, entry_fn_id, compute_blake3) catch err {
             out.drop()
             return Err(err)
@@ -1416,9 +1456,19 @@ pub fn cbpir_read_sym_str(bytes: DomainBytes, sym_id: u32) -> Result[String, Str
     let idx = builtin.to[u64](sym_id)
     if idx >= sym_dir.count { return Err("cbpir: sym_id out of range") }
     let at = builtin.bitcast[i64](sym_dir.offset) + builtin.bitcast[i64](idx) * 16
+    return cbpir_decode_sym_str(bytes, base, at, builtin.bitcast[i64](str_dir.offset))
+}
+
+pub fn cbpir_view_sym_str(view: CbpirView, sym_id: u32) -> Result[String, String] {
+    let idx = builtin.to[i64](sym_id)
+    if idx >= view.counts[1] { return Err("cbpir: sym_id out of range") }
+    return cbpir_decode_sym_str(view.blob, cbpir_base_ptr(view.blob)?, view.offsets[1] + idx * 16, view.offsets[0])
+}
+
+fn cbpir_decode_sym_str(bytes: DomainBytes, base: i64, at: i64, strings: i64) -> Result[String, String] {
     let str_off = builtin.to[i64](cbpir_read_u32(base, at))
     let str_len = builtin.to[i64](cbpir_read_u32(base, at + 4))
-    let start = builtin.bitcast[i64](str_dir.offset) + str_off
+    let start = strings + str_off
     let slice = bytes.slice(start, start + str_len) catch { return Err("cbpir: oom sym slice") }
     defer slice.drop()
     let text = slice.to_str_utf8() catch { return Err("cbpir: invalid utf8 sym") }
@@ -1431,6 +1481,16 @@ pub fn cbpir_read_type(bytes: DomainBytes, type_id: u32) -> Result[CbpirType, St
     let idx = builtin.to[u64](type_id)
     if idx >= dir.count { return Err("cbpir: type_id out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 32
+    return cbpir_decode_type(base, at)
+}
+
+pub fn cbpir_view_type(view: CbpirView, id: u32) -> Result[CbpirType, String] {
+    let idx = builtin.to[i64](id)
+    if idx >= view.counts[2] { return Err("cbpir: type_id out of range") }
+    return cbpir_decode_type(cbpir_base_ptr(view.blob)?, view.offsets[2] + idx * 32)
+}
+
+fn cbpir_decode_type(base: i64, at: i64) -> Result[CbpirType, String] {
     return Ok(CbpirType {
         kind: cbpir_read_u8(base, at),
         flags: cbpir_read_u8(base, at + 1),
@@ -1513,6 +1573,16 @@ pub fn cbpir_read_pod(bytes: DomainBytes, pod_id: u32) -> Result[CbpirPod, Strin
     let idx = builtin.to[u64](pod_id)
     if idx >= dir.count { return Err("cbpir: pod_id out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 48
+    return cbpir_decode_pod(base, at)
+}
+
+pub fn cbpir_view_pod(view: CbpirView, id: u32) -> Result[CbpirPod, String] {
+    let idx = builtin.to[i64](id)
+    if idx >= view.counts[7] { return Err("cbpir: pod_id out of range") }
+    return cbpir_decode_pod(cbpir_base_ptr(view.blob)?, view.offsets[7] + idx * 48)
+}
+
+fn cbpir_decode_pod(base: i64, at: i64) -> Result[CbpirPod, String] {
     return Ok(CbpirPod {
         fn_id: cbpir_read_u32(base, at),
         blocks_start: cbpir_read_u32(base, at + 4),
@@ -1535,6 +1605,16 @@ pub fn cbpir_read_block(bytes: DomainBytes, block_id: u32) -> Result[CbpirBlock,
     let idx = builtin.to[u64](block_id)
     if idx >= dir.count { return Err("cbpir: block_id out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 24
+    return cbpir_decode_block(base, at)
+}
+
+pub fn cbpir_view_block(view: CbpirView, id: u32) -> Result[CbpirBlock, String] {
+    let idx = builtin.to[i64](id)
+    if idx >= view.counts[8] { return Err("cbpir: block_id out of range") }
+    return cbpir_decode_block(cbpir_base_ptr(view.blob)?, view.offsets[8] + idx * 24)
+}
+
+fn cbpir_decode_block(base: i64, at: i64) -> Result[CbpirBlock, String] {
     return Ok(CbpirBlock {
         insts_start: cbpir_read_u32(base, at),
         insts_len: cbpir_read_u32(base, at + 4),
@@ -1551,6 +1631,16 @@ pub fn cbpir_read_inst(bytes: DomainBytes, inst_id: u32) -> Result[CbpirInst, St
     let idx = builtin.to[u64](inst_id)
     if idx >= dir.count { return Err("cbpir: inst_id out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 32
+    return cbpir_decode_inst(base, at)
+}
+
+pub fn cbpir_view_inst(view: CbpirView, id: u32) -> Result[CbpirInst, String] {
+    let idx = builtin.to[i64](id)
+    if idx >= view.counts[9] { return Err("cbpir: inst_id out of range") }
+    return cbpir_decode_inst(cbpir_base_ptr(view.blob)?, view.offsets[9] + idx * 32)
+}
+
+fn cbpir_decode_inst(base: i64, at: i64) -> Result[CbpirInst, String] {
     return Ok(CbpirInst {
         opcode: cbpir_read_u16(base, at),
         flags: cbpir_read_u16(base, at + 2),
@@ -1570,6 +1660,16 @@ pub fn cbpir_read_extra_u32(bytes: DomainBytes, idx: u32) -> Result[u32, String]
     let i = builtin.to[u64](idx)
     if i >= dir.count { return Err("cbpir: extra_u32 index out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 4
+    return cbpir_decode_extra_u32(base, at)
+}
+
+pub fn cbpir_view_extra_u32(view: CbpirView, id: u32) -> Result[u32, String] {
+    let idx = builtin.to[i64](id)
+    if idx >= view.counts[10] { return Err("cbpir: extra_u32 index out of range") }
+    return cbpir_decode_extra_u32(cbpir_base_ptr(view.blob)?, view.offsets[10] + idx * 4)
+}
+
+fn cbpir_decode_extra_u32(base: i64, at: i64) -> Result[u32, String] {
     return Ok(cbpir_read_u32(base, at))
 }
 
@@ -1579,6 +1679,16 @@ pub fn cbpir_read_const(bytes: DomainBytes, cid: u32) -> Result[CbpirConst, Stri
     let i = builtin.to[u64](cid)
     if i >= dir.count { return Err("cbpir: const_id out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 16
+    return cbpir_decode_const(base, at)
+}
+
+pub fn cbpir_view_const(view: CbpirView, id: u32) -> Result[CbpirConst, String] {
+    let idx = builtin.to[i64](id)
+    if idx >= view.counts[11] { return Err("cbpir: const_id out of range") }
+    return cbpir_decode_const(cbpir_base_ptr(view.blob)?, view.offsets[11] + idx * 16)
+}
+
+fn cbpir_decode_const(base: i64, at: i64) -> Result[CbpirConst, String] {
     return Ok(CbpirConst {
         bits_or_off: cbpir_read_u64(base, at),
         len_or_hi: cbpir_read_u32(base, at + 8),
@@ -1592,6 +1702,16 @@ pub fn cbpir_read_span(bytes: DomainBytes, idx: u32) -> Result[CbpirSpan, String
     let i = builtin.to[u64](idx)
     if i >= dir.count { return Err("cbpir: span index out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 8
+    return cbpir_decode_span(base, at)
+}
+
+pub fn cbpir_view_span(view: CbpirView, id: u32) -> Result[CbpirSpan, String] {
+    let idx = builtin.to[i64](id)
+    if idx >= view.counts[12] { return Err("cbpir: span index out of range") }
+    return cbpir_decode_span(cbpir_base_ptr(view.blob)?, view.offsets[12] + idx * 8)
+}
+
+fn cbpir_decode_span(base: i64, at: i64) -> Result[CbpirSpan, String] {
     return Ok(CbpirSpan {
         line: cbpir_read_u32(base, at),
         col: cbpir_read_u16(base, at + 4),
@@ -1605,6 +1725,10 @@ pub fn cbpir_read_scope(bytes: DomainBytes, idx: u32) -> Result[CbpirScope, Stri
     let i = builtin.to[u64](idx)
     if i >= dir.count { return Err("cbpir: scope index out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 8
+    return cbpir_decode_scope(base, at)
+}
+
+fn cbpir_decode_scope(base: i64, at: i64) -> Result[CbpirScope, String] {
     return Ok(CbpirScope {
         parent_id: cbpir_read_u32(base, at),
         span_id: cbpir_read_u32(base, at + 4),
@@ -1617,6 +1741,10 @@ pub fn cbpir_read_file(bytes: DomainBytes, idx: u32) -> Result[CbpirFile, String
     let i = builtin.to[u64](idx)
     if i >= dir.count { return Err("cbpir: file index out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 8
+    return cbpir_decode_file(base, at)
+}
+
+fn cbpir_decode_file(base: i64, at: i64) -> Result[CbpirFile, String] {
     return Ok(CbpirFile {
         path_sym: cbpir_read_u32(base, at),
         flags: cbpir_read_u32(base, at + 4),
@@ -1629,6 +1757,16 @@ pub fn cbpir_read_field(bytes: DomainBytes, idx: u32) -> Result[CbpirField, Stri
     let i = builtin.to[u64](idx)
     if i >= dir.count { return Err("cbpir: field index out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 16
+    return cbpir_decode_field(base, at)
+}
+
+pub fn cbpir_view_field(view: CbpirView, id: u32) -> Result[CbpirField, String] {
+    let idx = builtin.to[i64](id)
+    if idx >= view.counts[3] { return Err("cbpir: field index out of range") }
+    return cbpir_decode_field(cbpir_base_ptr(view.blob)?, view.offsets[3] + idx * 16)
+}
+
+fn cbpir_decode_field(base: i64, at: i64) -> Result[CbpirField, String] {
     return Ok(CbpirField {
         name_sym: cbpir_read_u32(base, at),
         type_id: cbpir_read_u32(base, at + 4),
@@ -1643,6 +1781,10 @@ pub fn cbpir_read_variant(bytes: DomainBytes, idx: u32) -> Result[CbpirVariant, 
     let i = builtin.to[u64](idx)
     if i >= dir.count { return Err("cbpir: variant index out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 16
+    return cbpir_decode_variant(base, at)
+}
+
+fn cbpir_decode_variant(base: i64, at: i64) -> Result[CbpirVariant, String] {
     return Ok(CbpirVariant {
         name_sym: cbpir_read_u32(base, at),
         params_start: cbpir_read_u32(base, at + 4),
@@ -1652,28 +1794,19 @@ pub fn cbpir_read_variant(bytes: DomainBytes, idx: u32) -> Result[CbpirVariant, 
 }
 
 pub fn cbpir_decode_to_pool(blob: DomainBytes) -> Result[(CbpirInternPool, CbpirHeader), String] {
-    let hdr = cbpir_validate_blob(blob)?
-    let pool = CbpirInternPool.create()?
-    let base = cbpir_base_ptr(blob) catch err { pool.destroy(); return Err(err) }
+    return cbpir_decode_view_to_pool(cbpir_validate_view(blob)?)
+}
 
-    let d_str = cbpir_read_section_dir(blob, 0) catch err { pool.destroy(); return Err(err) }
-    let d_sym = cbpir_read_section_dir(blob, 1) catch err { pool.destroy(); return Err(err) }
-    let d_ty = cbpir_read_section_dir(blob, 2) catch err { pool.destroy(); return Err(err) }
-    let d_fld = cbpir_read_section_dir(blob, 3) catch err { pool.destroy(); return Err(err) }
-    let d_var = cbpir_read_section_dir(blob, 4) catch err { pool.destroy(); return Err(err) }
-    let d_glb = cbpir_read_section_dir(blob, 5) catch err { pool.destroy(); return Err(err) }
-    let d_fn = cbpir_read_section_dir(blob, 6) catch err { pool.destroy(); return Err(err) }
-    let d_pod = cbpir_read_section_dir(blob, 7) catch err { pool.destroy(); return Err(err) }
-    let d_blk = cbpir_read_section_dir(blob, 8) catch err { pool.destroy(); return Err(err) }
-    let d_ins = cbpir_read_section_dir(blob, 9) catch err { pool.destroy(); return Err(err) }
-    let d_ext = cbpir_read_section_dir(blob, 10) catch err { pool.destroy(); return Err(err) }
-    let d_cst = cbpir_read_section_dir(blob, 11) catch err { pool.destroy(); return Err(err) }
-    let d_spn = cbpir_read_section_dir(blob, 12) catch err { pool.destroy(); return Err(err) }
-    let d_fil = cbpir_read_section_dir(blob, 13) catch err { pool.destroy(); return Err(err) }
+// Reuse the checked directory. Each loop below is bounded by the corresponding
+// validated row count, so decoding never needs another directory or checksum pass.
+pub fn cbpir_decode_view_to_pool(view: CbpirView) -> Result[(CbpirInternPool, CbpirHeader), String] {
+    let blob = view.blob
+    let base = cbpir_base_ptr(blob)?
+    let pool = CbpirInternPool.create()?
 
     // 1. StrTab
-    let str_off = builtin.bitcast[i64](d_str.offset)
-    let str_len = builtin.bitcast[i64](d_str.count)
+    let str_off = view.offsets[0]
+    let str_len = view.counts[0]
     if str_len > 0 {
         let sslice = blob.slice(str_off, str_off + str_len) catch {
             pool.destroy(); return Err("cbpir_decode: oom strtab slice")
@@ -1685,9 +1818,9 @@ pub fn cbpir_decode_to_pool(blob: DomainBytes) -> Result[(CbpirInternPool, Cbpir
     }
 
     // 2. SymTab + sym_index
-    let sym_cnt = builtin.bitcast[i64](d_sym.count)
+    let sym_cnt = view.counts[1]
     for i in 0..sym_cnt {
-        let at = builtin.bitcast[i64](d_sym.offset) + i * 16
+        let at = view.offsets[1] + i * 16
         let row = CbpirSym {
             str_off: cbpir_read_u32(base, at),
             str_len: cbpir_read_u32(base, at + 4),
@@ -1702,52 +1835,52 @@ pub fn cbpir_decode_to_pool(blob: DomainBytes) -> Result[(CbpirInternPool, Cbpir
     }
 
     // 3. TypeTab
-    let ty_cnt = builtin.bitcast[i64](d_ty.count)
+    let ty_cnt = view.counts[2]
     for i in 0..ty_cnt {
-        let row = cbpir_read_type(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_type(base, view.offsets[2] + i * cbpir_section_stride(2)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.types.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom types") }
     }
 
     // 4. FieldTab & 5. VariantTab
-    let fld_cnt = builtin.bitcast[i64](d_fld.count)
+    let fld_cnt = view.counts[3]
     for i in 0..fld_cnt {
-        let row = cbpir_read_field(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_field(base, view.offsets[3] + i * cbpir_section_stride(3)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.fields.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom fields") }
     }
-    let var_cnt = builtin.bitcast[i64](d_var.count)
+    let var_cnt = view.counts[4]
     for i in 0..var_cnt {
-        let row = cbpir_read_variant(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_variant(base, view.offsets[4] + i * cbpir_section_stride(4)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.variants.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom variants") }
     }
 
     // 6. GlobalTab & 7. FuncDeclTab
-    let glb_cnt = builtin.bitcast[i64](d_glb.count)
+    let glb_cnt = view.counts[5]
     for i in 0..glb_cnt {
-        let row = cbpir_read_global(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_global(base, view.offsets[5] + i * cbpir_section_stride(5)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.globals.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom globals") }
     }
-    let fn_cnt = builtin.bitcast[i64](d_fn.count)
+    let fn_cnt = view.counts[6]
     for i in 0..fn_cnt {
-        let row = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_func(base, view.offsets[6] + i * cbpir_section_stride(6)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.funcs.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom funcs") }
     }
 
     // 8. PodTab (also discover Span/Scope split point in section 13)
-    let spn_total = builtin.bitcast[i64](d_spn.count)
+    let spn_total = view.counts[12]
     let mut span_split: i64 = spn_total
-    let pod_cnt = builtin.bitcast[i64](d_pod.count)
+    let pod_cnt = view.counts[7]
     for i in 0..pod_cnt {
-        let row = cbpir_read_pod(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_pod(base, view.offsets[7] + i * cbpir_section_stride(7)) catch err {
             pool.destroy(); return Err(err)
         }
         if row.scopes_len > 0 {
@@ -1758,30 +1891,30 @@ pub fn cbpir_decode_to_pool(blob: DomainBytes) -> Result[(CbpirInternPool, Cbpir
     }
 
     // 9. BlockTab, 10. InstTab, 11. ExtraU32Tab, 12. ConstTab
-    let blk_cnt = builtin.bitcast[i64](d_blk.count)
+    let blk_cnt = view.counts[8]
     for i in 0..blk_cnt {
-        let row = cbpir_read_block(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_block(base, view.offsets[8] + i * cbpir_section_stride(8)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.blocks.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom blocks") }
     }
-    let ins_cnt = builtin.bitcast[i64](d_ins.count)
+    let ins_cnt = view.counts[9]
     for i in 0..ins_cnt {
-        let row = cbpir_read_inst(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_inst(base, view.offsets[9] + i * cbpir_section_stride(9)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.insts.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom insts") }
     }
-    let ext_cnt = builtin.bitcast[i64](d_ext.count)
+    let ext_cnt = view.counts[10]
     for i in 0..ext_cnt {
-        let w = cbpir_read_extra_u32(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let w = cbpir_decode_extra_u32(base, view.offsets[10] + i * cbpir_section_stride(10)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.extra_u32.try_push(w) catch { pool.destroy(); return Err("cbpir_decode: oom extra_u32") }
     }
-    let cst_cnt = builtin.bitcast[i64](d_cst.count)
+    let cst_cnt = view.counts[11]
     for i in 0..cst_cnt {
-        let row = cbpir_read_const(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_const(base, view.offsets[11] + i * cbpir_section_stride(11)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.consts.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom consts") }
@@ -1789,26 +1922,125 @@ pub fn cbpir_decode_to_pool(blob: DomainBytes) -> Result[(CbpirInternPool, Cbpir
 
     // 13. SpanScopeTab (spans 0..span_split, scopes span_split..spn_total)
     for i in 0..span_split {
-        let row = cbpir_read_span(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_span(base, view.offsets[12] + i * cbpir_section_stride(12)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.spans.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom spans") }
     }
     for i in span_split..spn_total {
-        let row = cbpir_read_scope(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_scope(base, view.offsets[12] + i * cbpir_section_stride(12)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.scopes.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom scopes") }
     }
 
     // 14. FileTab
-    let fil_cnt = builtin.bitcast[i64](d_fil.count)
+    let fil_cnt = view.counts[13]
     for i in 0..fil_cnt {
-        let row = cbpir_read_file(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+        let row = cbpir_decode_file(base, view.offsets[13] + i * cbpir_section_stride(13)) catch err {
             pool.destroy(); return Err(err)
         }
         pool.files.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom files") }
     }
 
-    return Ok((pool, hdr))
+    return Ok((pool, view.header))
+}
+
+// A nonzero pod.reserved is a one-based ExtraU32 offset. The header holds
+// magic, record count, then sorted fixed-width rows. Paths are separate
+// vectors of field ordinals, independent of local/temporary spellings.
+// Zero remains the v1 encoding for a producer without cleanup metadata.
+pub const CBPIR_CLEANUP_MAGIC: u32 = 0x314e4c43
+pub const CBPIR_CLEANUP_WORDS: i64 = 8
+pub const CBPIR_BIND_INIT: u32 = 1
+pub const CBPIR_BIND_MOVE: u32 = 2
+pub const CBPIR_BIND_GUARD: u32 = 3
+pub const CBPIR_BIND_WRITE: u32 = 4
+
+// An explicit destructor has its own guard inside the whole-local guard.
+// Both refer to the same owner without a field projection.
+pub const CBPIR_PLACE_ROOT_DROP: u32 = 5
+
+pub struct CbpirCleanupBinding {
+    pub inst: u32,
+    pub role: u32,
+    pub destination: u32,
+    pub root: u32,
+    pub owner: u32,
+    pub kind: u32,
+    pub path_start: u32,
+    pub path_len: u32
+}
+
+pub fn cbpir_emit_cleanup(pool: CbpirInternPool, rows: DomainVec[CbpirCleanupBinding]) -> Result[u32, String] {
+    let at = pool.push_extra(CBPIR_CLEANUP_MAGIC)?
+    let count = cbpir_u32_id(rows.len())?
+    let _ = pool.push_extra(count)?
+    for i in 0..rows.len() {
+        let row = rows.index_get(i)
+        let _ = pool.push_extra(row.inst)?
+        let _ = pool.push_extra(row.role)?
+        let _ = pool.push_extra(row.destination)?
+        let _ = pool.push_extra(row.root)?
+        let _ = pool.push_extra(row.owner)?
+        let _ = pool.push_extra(row.kind)?
+        let _ = pool.push_extra(row.path_start)?
+        let _ = pool.push_extra(row.path_len)?
+    }
+    return Ok(at + 1)
+}
+
+pub fn cbpir_cleanup_count(blob: DomainBytes, handle: u32) -> Result[i64, String] {
+    if handle == 0 { return Ok(0) }
+    if cbpir_read_extra_u32(blob, handle - 1)? != CBPIR_CLEANUP_MAGIC {
+        return Err("cbpir: bad cleanup metadata magic")
+    }
+    let count = builtin.to[i64](cbpir_read_extra_u32(blob, handle)?)
+    let dir = cbpir_read_section_dir(blob, 10)?
+    if builtin.to[i64](handle) + 1 + count * CBPIR_CLEANUP_WORDS > builtin.bitcast[i64](dir.count) {
+        return Err("cbpir: truncated cleanup metadata")
+    }
+    return Ok(count)
+}
+
+pub fn cbpir_cleanup_row(blob: DomainBytes, handle: u32, index: i64) -> Result[CbpirCleanupBinding, String] {
+    let dir = cbpir_read_section_dir(blob, 10)?
+    let word = builtin.to[i64](handle) + 1 + index * CBPIR_CLEANUP_WORDS
+    if handle == 0 || index < 0 || index >= builtin.to[i64](cbpir_read_extra_u32(blob, handle)?) ||
+       word + CBPIR_CLEANUP_WORDS > builtin.bitcast[i64](dir.count) {
+        return Err("cbpir: invalid cleanup record index")
+    }
+    let base = cbpir_base_ptr(blob)?
+    let at = builtin.bitcast[i64](dir.offset) + word * 4
+    return Ok(CbpirCleanupBinding {
+        inst: cbpir_read_u32(base, at), role: cbpir_read_u32(base, at + 4),
+        destination: cbpir_read_u32(base, at + 8), root: cbpir_read_u32(base, at + 12),
+        owner: cbpir_read_u32(base, at + 16), kind: cbpir_read_u32(base, at + 20),
+        path_start: cbpir_read_u32(base, at + 24), path_len: cbpir_read_u32(base, at + 28)
+    })
+}
+
+pub fn cbpir_cleanup_lookup(blob: DomainBytes, handle: u32, inst: u32) -> Option[CbpirCleanupBinding] {
+    if handle == 0 { return None }
+    let mut lo: i64 = 0
+    let mut hi = cbpir_cleanup_count(blob, handle) catch { return None }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = cbpir_cleanup_row(blob, handle, mid) catch { return None }
+        if row.inst == inst { return Some(row) }
+        if row.inst < inst { lo = mid + 1 } else { hi = mid }
+    }
+    return None
+}
+
+// Compatibility for PodBuilder's aggregate registration keys and legacy
+// fixtures. Consumers of a structured pod never decode symbol spellings.
+pub fn cbpir_aggregate_key(key: String) -> Option[(i64, i64)] {
+    if !starts_with(key, "$df_agg_") { return None }
+    let split = find_byte_offset(key, "_", 8) ?? { return None }
+    let end = find_byte_offset(key, "_", split + 1) ?? byte_len(key)
+    let expr = parse_i64(byte_slice(key, 8, split)) ?? { return None }
+    let field = parse_i64(byte_slice(key, split + 1, end)) ?? { return None }
+    if expr < 0 || field < 0 { return None }
+    return Some((expr, field))
 }

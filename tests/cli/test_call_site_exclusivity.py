@@ -17,12 +17,6 @@ fn danger(item: Item, mut cols: Vec[Item]) {}
 fn bad(mut cols: Vec[Item]) { danger(cols[0], mut cols) }
 """, "mutably borrow"),
     ("""
-impl Vec[Large] {
-    fn push_from(mut self, item: Large) {}
-}
-fn bad(mut cols: Vec[Large]) { cols.push_from(cols[0]) }
-""", "mutably borrow"),
-    ("""
 fn take_both(item: Item, move cols: Vec[Item]) {}
 fn bad(move cols: Vec[Item]) { take_both(cols[0], move cols) }
 """, "move"),
@@ -34,11 +28,6 @@ fn bad(move cols: Vec[Item]) { take_both(cols[0], cols) }
 fn take_both_rev(move cols: Vec[Item], item: Item) {}
 fn bad(move cols: Vec[Item]) { take_both_rev(cols, cols[0]) }
 """, "move"),
-    ("""
-struct Batch { cols: Vec[Large] }
-fn danger(mut cols: Vec[Large], item: Large) {}
-fn bad(mut batch: Batch, i: i64) { danger(mut batch.cols, batch.cols[i]) }
-""", "mutably borrow"),
     ("""
 fn grow(mut cols: Vec[Item]) -> i64 {
     cols.push(Item { n: 1 })
@@ -73,11 +62,6 @@ fn bad(mut cols: Vec[Item]) -> i64 {
         1
     })
 }
-""", "mutably borrow"),
-    ("""
-enum Tri[T] { Empty, Full(T, T, T) }
-fn danger(item: Tri[i64], mut cols: Vec[Tri[i64]]) {}
-fn bad(mut cols: Vec[Tri[i64]]) { danger(cols[0], mut cols) }
 """, "mutably borrow"),
     ("""
 fn read_and_write(item: Large, sl: []mut Large) -> i64 {
@@ -295,12 +279,12 @@ fn apply(item: Item, mut cb: mut fn()) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    return apply(cols[0], || { cols.push(Item { n: 1 }) })
+    return apply(cols[0], mut || { cols.push(Item { n: 1 }) })
 }
 """,
     """
 fn bad(mut cols: Vec[Item]) -> i64 {
-    let mut cb = |item: Item| -> i64 {
+    let mut cb = mut |item: Item| -> i64 {
         cols.push(Item { n: 1 })
         return item.n
     }
@@ -323,7 +307,7 @@ fn apply_opt(item: Item, mut opt: Option[mut fn()]) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    return apply_opt(cols[0], Some(|| { cols.push(Item { n: 1 }) }))
+    return apply_opt(cols[0], Some(mut || { cols.push(Item { n: 1 }) }))
 }
 """,
     """
@@ -334,7 +318,7 @@ fn apply_wrap(item: Item, mut w: CbWrap) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    return apply_wrap(cols[0], CbWrap { cb: || { cols.push(Item { n: 1 }) } })
+    return apply_wrap(cols[0], CbWrap { cb: mut || { cols.push(Item { n: 1 }) } })
 }
 """,
     """
@@ -344,7 +328,7 @@ fn apply_tup(item: Item, mut pair: (mut fn(), i64)) -> i64 {
     return item.n + n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    return apply_tup(cols[0], (|| { cols.push(Item { n: 1 }) }, 1))
+    return apply_tup(cols[0], (mut || { cols.push(Item { n: 1 }) }, 1))
 }
 """,
     """
@@ -354,14 +338,14 @@ fn apply_arr(item: Item, mut arr: [1]mut fn()) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    return apply_arr(cols[0], mut [|| { cols.push(Item { n: 1 }) }])
+    return apply_arr(cols[0], mut [mut || { cols.push(Item { n: 1 }) }])
 }
 """,
     """
 fn use_pair(item: Item, n: i64) -> i64 { return item.n + n }
 fn bad(mut cols: Vec[Item]) -> i64 {
     return use_pair(cols[0], {
-        let mut cb: mut fn() = || { cols.push(Item { n: 1 }) }
+        let mut cb: mut fn() = mut || { cols.push(Item { n: 1 }) }
         cb()
         1
     })
@@ -375,7 +359,7 @@ fn apply(item: Item, mut cb: mut fn()) -> i64 {
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
     let mut cb: mut fn() = || {}
-    cb = || { cols.push(Item { n: 1 }) }
+    cb = mut || { cols.push(Item { n: 1 }) }
     return apply(cols[0], mut cb)
 }
 """,
@@ -385,7 +369,7 @@ fn apply(item: Item, mut cb: mut fn()) -> i64 {
     return item.n
 }
 fn bad(cond: bool, mut cols: Vec[Item]) -> i64 {
-    let mut cb: mut fn() = if cond { || {} } else { || { cols.push(Item { n: 1 }) } }
+    let mut cb: mut fn() = if cond { || {} } else { mut || { cols.push(Item { n: 1 }) } }
     return apply(cols[0], mut cb)
 }
 """,
@@ -393,7 +377,7 @@ fn bad(cond: bool, mut cols: Vec[Item]) -> i64 {
 fn use_pair(item: Item, n: i64) -> i64 { return item.n + n }
 fn bad(mut cols: Vec[Item]) -> i64 {
     let mut cb: mut fn() = || {}
-    cb = || { cols.push(Item { n: 1 }) }
+    cb = mut || { cols.push(Item { n: 1 }) }
     return use_pair(cols[0], { cb(); 1 })
 }
 """,
@@ -405,7 +389,7 @@ fn apply_mut(item: Large, mut cb: mut fn()) -> i64 {
     return item.a
 }
 fn bad(h: Holder) -> i64 {
-    return apply_mut(h.buf[0], || { h.buf[0].a = 99 })
+    return apply_mut(h.buf[0], mut || { h.buf[0].a = 99 })
 }
 """,
     """
@@ -415,7 +399,7 @@ fn apply_ro(item: Large, cb: fn()) -> i64 {
     return item.a
 }
 fn bad(h: Holder) -> i64 {
-    return apply_ro(h.buf[0], || { h.buf[0].a = 99 })
+    return apply_ro(h.buf[0], mut || { h.buf[0].a = 99 })
 }
 """,
     # Bug 5: closure capturing struct containing []mut T
@@ -427,7 +411,7 @@ fn apply_ro(item: Large, cb: fn()) -> i64 {
     return item.a
 }
 fn bad(h: Holder) -> i64 {
-    return apply_ro(h.buf[0], || { write_holder(h) })
+    return apply_ro(h.buf[0], mut || { write_holder(h) })
 }
 """,
     # R3 Blocker 2: if let / while let unwrap of closure local
@@ -437,7 +421,7 @@ fn apply(item: Item, mut cb: mut fn()) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    let opt: Option[mut fn()] = Some(|| { cols.push(Item { n: 1 }) })
+    let opt: Option[mut fn()] = Some(mut || { cols.push(Item { n: 1 }) })
     if let Some(mut cb) = opt {
         return apply(cols[0], mut cb)
     }
@@ -450,7 +434,7 @@ fn apply(item: Item, mut cb: mut fn()) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    let opt: Option[mut fn()] = Some(|| { cols.push(Item { n: 1 }) })
+    let opt: Option[mut fn()] = Some(mut || { cols.push(Item { n: 1 }) })
     while let Some(mut cb) = opt {
         return apply(cols[0], mut cb)
     }
@@ -509,6 +493,55 @@ fn main() -> i64 {
     let mut s = Split { a: 20, b: Item { n: 22 } }
     foo(mut s.a, s.b)
     assert_eq(s.a, 42)
+    return 0
+}
+""")
+
+
+@pytest.mark.parametrize("fields", ["a: i64", "a: i64, b: i64, c: i64"])
+def test_copy_snapshot_before_sibling_effect(kova, fields):
+    program = f"struct P {{ {fields} }}\n" + """
+fn change(mut x: P) -> i64 { x.a = 9; return 0 }
+fn observe(before: P, n: i64) -> i64 { return before.a }
+fn probe(mut x: P) -> i64 { return observe(x, change(mut x)) }
+fn disjoint(x: P, mut y: P) -> i64 { return observe(x, change(mut y)) }
+"""
+    kova.run("check", kova.source("copy_snapshot.kova", program))
+
+
+def test_owned_copy_arguments(kova):
+    run_program(kova, """
+struct Batch { cols: Vec[Large] }
+enum Tri[T] { Empty, Full(T, T, T) }
+
+impl Vec[Large] {
+    fn push_from(mut self, item: Large) -> i64 {
+        self[0] = Large { a: 9, b: 0, c: 0 }
+        return item.a
+    }
+}
+fn update(mut cols: Vec[Large], item: Large) -> i64 {
+    cols[0] = Large { a: 11, b: 0, c: 0 }
+    return item.a
+}
+fn project(mut batch: Batch, i: i64) -> i64 {
+    return update(mut batch.cols, batch.cols[i])
+}
+fn replace(item: Tri[i64], mut cols: Vec[Tri[i64]]) -> i64 {
+    cols[0] = Tri[i64].Empty
+    return match item { Tri.Full(a, b, c) => a + b + c, Tri.Empty => 0 }
+}
+fn main() -> i64 {
+    let mut batch = Batch { cols: Vec[Large].new() }
+    defer batch.cols.drop()
+    batch.cols.push(Large { a: 7, b: 0, c: 0 })
+    assert_eq(batch.cols.push_from(batch.cols[0]), 7)
+    assert_eq(project(mut batch, 0), 9)
+    assert_eq(batch.cols[0].a, 11)
+    let mut cols = Vec[Tri[i64]].new()
+    defer cols.drop()
+    cols.push(Tri[i64].Full(10, 12, 20))
+    assert_eq(replace(cols[0], mut cols), 42)
     return 0
 }
 """)

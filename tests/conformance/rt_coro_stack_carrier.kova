@@ -1,12 +1,9 @@
-//! Conformance suite for KOV-631 (`rt.coro` pure-Kovar stackful stack pool, dual-carrier
-//! shared exit state machine, 3-domain quiescence gates, and 4-path $O(1)$-stack trampoline):
-//! 1. Guard-page + SysV / Win64 TIB (`DeallocationStack <= StackLimit < StackBase`) geometry,
-//!    pooled stack cold-page trim span (`MADV_DONTNEED` / `MEM_DECOMMIT`), and anti-ABA epoch check.
-//! 2. Shared 5-phase exit funnel (`Running -> ExitIntent -> DrainingCleanup -> Quiescent -> Destroyed`)
-//!    across both `Stackless` and `Stackful` carriers, duplicate cancel masking + monotonic
+//! KOV-631 stackless exit, quiescence and bounded trampoline conformance.
+//! 1. Shared 5-phase exit funnel (`Running -> ExitIntent -> DrainingCleanup -> Quiescent -> Destroyed`)
+//!    including duplicate cancel masking + monotonic
 //!    `cleanup_cursor`, `T09` child cleanup / partial-move parent write-access blocker, and
 //!    external operation timeout refusing storage reclamation until `ConfirmedOrphaned` / `ConfirmedComplete`.
-//! 3. `10,000`-step chained 4-path (`Start / Resume / Completion / CancelDestroy`) trampoline
+//! 2. `10,000`-step chained 4-path (`Start / Resume / Completion / CancelDestroy`) trampoline
 //!    stepper executing with strictly bounded `max_native_frame_depth == 1` ($O(1)$ native stack).
 
 package tests.conformance.rt_coro_stack_carrier
@@ -18,11 +15,6 @@ import tests.models.rt_coro.carrier.{
     carrier_request_exit, carrier_resolve_external_op, carrier_status_code,
     carrier_try_destroy_storage, carrier_try_reach_quiescent, init_coro_carrier,
 }
-import tests.models.rt_coro.stack_pool.{
-    StackPoolStatus, compute_stack_slot_geometry, init_and_verify_win64_stack_slot_context,
-    init_stack_pool_4, init_sysv_stack_slot_context, pool_acquire_stack_slot,
-    pool_release_stack_slot, stack_pool_status_code,
-}
 import tests.models.rt_coro.{
     TrampolineItem, TrampolinePath, coro_can_reclaim_storage, coro_can_restore_parent_write,
     make_coro_lifecycle_event, run_trampoline_tail_chain, trampoline_path_code,
@@ -32,88 +24,7 @@ import rt.obs.events.{SemanticEventOp, event_op_code}
 @pure
 @no_alloc
 @no_suspend
-fn verify_stack_pool_guard_tib_and_aba() -> bool {
-    let page_sz: usize = builtin.lossy_to[usize](4096)
-    // Unaligned base rejected.
-    let bad_geom = compute_stack_slot_geometry(
-        builtin.lossy_to[usize](0x200100),
-        builtin.lossy_to[usize](1),
-        builtin.lossy_to[usize](65536),
-        page_sz,
-    )
-    if bad_geom.valid {
-        return false
-    }
-
-    // Valid 1-page (4KB) bottom guard + 64KB usable stack = 68KB mapped.
-    let geom = compute_stack_slot_geometry(builtin.lossy_to[usize](0x200000), builtin.lossy_to[usize](1), builtin.lossy_to[usize](65536), page_sz)
-    if !geom.valid ||
-    geom.guard_bytes != (builtin.lossy_to[usize](4096)) ||
-    geom.usable_stack_bottom != (builtin.lossy_to[usize](0x201000)) ||
-    geom.usable_stack_top != (builtin.lossy_to[usize](0x211000)) ||
-    geom.total_mapped_bytes != (builtin.lossy_to[usize](69632)) {
-        return false
-    }
-
-    // SysV `%rsp % 16 == 8` after return PC slot; Win64 TIB bounds verified (`rsp == top - 40`).
-    let sysv_ctx = init_sysv_stack_slot_context(geom, builtin.lossy_to[u64](0x401000), builtin.lossy_to[u64](99), builtin.lossy_to[u64](0x402000))
-    if (sysv_ctx.rsp % (builtin.lossy_to[u64](16))) != (builtin.lossy_to[u64](8)) || sysv_ctx.r12 != (builtin.lossy_to[u64](0x401000)) {
-        return false
-    }
-    let win_ctx = init_and_verify_win64_stack_slot_context(
-        geom,
-        builtin.lossy_to[u64](0x401000),
-        builtin.lossy_to[u64](99),
-        builtin.lossy_to[u64](0x402000),
-    )
-    if win_ctx.rsp == (builtin.lossy_to[u64](0)) ||
-    win_ctx.tib_dealloc_stack != (builtin.lossy_to[u64](0x200000)) ||
-    win_ctx.tib_stack_limit != (builtin.lossy_to[u64](0x201000)) ||
-    win_ctx.tib_stack_base != (builtin.lossy_to[u64](0x211000)) {
-        return false
-    }
-
-    // 4-slot pool: acquire slot 0, touch deep SP (`usable_top - 40KB` with `min_hot_retain = 8KB`)
-    // -> cold trim span advises `32KB` (`8` pages) back to OS and bumps `slot_epoch` to 2!
-    let pool0 = init_stack_pool_4(
-        page_sz,
-        builtin.lossy_to[usize](0x300000),
-        builtin.lossy_to[usize](0x320000),
-        builtin.lossy_to[usize](0),
-        builtin.lossy_to[usize](0),
-        builtin.lossy_to[usize](4096),
-        builtin.lossy_to[usize](65536),
-        builtin.lossy_to[usize](8192),
-    )
-    let acq0 = pool_acquire_stack_slot(pool0)
-    if acq0.status_code != stack_pool_status_code(StackPoolStatus.Ok) ||
-    acq0.handle.slot_epoch != (builtin.lossy_to[u64](1)) {
-        return false
-    }
-    let deep_sp = acq0.handle.usable_top - (builtin.lossy_to[usize](40960))
-    let rel0 = pool_release_stack_slot(acq0.pool, acq0.handle, deep_sp)
-    if rel0.status_code != stack_pool_status_code(StackPoolStatus.Ok) ||
-    !rel0.trim_span.eligible ||
-    rel0.trim_span.trim_len_bytes != (builtin.lossy_to[usize](32768)) {
-        return false
-    }
-
-    // Anti-ABA: re-releasing stale `acq0.handle` (`epoch == 1` vs current `epoch == 2`) is rejected!
-    let stale_rel = pool_release_stack_slot(rel0.pool, acq0.handle, deep_sp)
-    if stale_rel.status_code != stack_pool_status_code(StackPoolStatus.StaleEpochOrAba) {
-        return false
-    }
-    // Re-acquiring slot 0 yields bumped `slot_epoch == 2`.
-    let acq_again = pool_acquire_stack_slot(rel0.pool)
-    return acq_again.status_code == stack_pool_status_code(StackPoolStatus.Ok) &&
-    acq_again.handle.slot_index == (builtin.lossy_to[u32](0)) &&
-    acq_again.handle.slot_epoch == (builtin.lossy_to[u64](2))
-}
-
-@pure
-@no_alloc
-@no_suspend
-fn verify_dual_carrier_exit_t09_and_external_op_quiescence() -> bool {
+fn verify_stackless_carrier_exit_t09_and_external_op_quiescence() -> bool {
     // 1. Stackless carrier with 2 cleanup steps + 1 parent borrow (`T09`) + 1 in-flight external I/O.
     let c0 = carrier_register_external_op_inflight(
         init_coro_carrier(
@@ -209,20 +120,20 @@ fn verify_dual_carrier_exit_t09_and_external_op_quiescence() -> bool {
         return false
     }
 
-    // 2. Stackful carrier withControlledTrap follows the exact same funnel.
-    let sf0 = init_coro_carrier(
+    // 2. ControlledTrap follows the exact same funnel.
+    let trap0 = init_coro_carrier(
         builtin.lossy_to[u64](501),
         builtin.lossy_to[u64](1),
         builtin.lossy_to[u64](900),
-        CarrierKind.Stackful,
+        CarrierKind.Stackless,
         builtin.lossy_to[u32](0),
         builtin.lossy_to[u32](0),
     )
-    let sf_ex = carrier_request_exit(sf0, ExitReason.ControlledTrap)
-    let sf_dr = carrier_begin_cleanup_drain(sf_ex.carrier)
-    let sf_q = carrier_try_reach_quiescent(sf_dr.carrier)
-    let sf_del = carrier_try_destroy_storage(sf_q.carrier)
-    return sf_del.status_code == carrier_status_code(CarrierTransitionStatus.Ok)
+    let trap_ex = carrier_request_exit(trap0, ExitReason.ControlledTrap)
+    let trap_dr = carrier_begin_cleanup_drain(trap_ex.carrier)
+    let trap_q = carrier_try_reach_quiescent(trap_dr.carrier)
+    let trap_del = carrier_try_destroy_storage(trap_q.carrier)
+    return trap_del.status_code == carrier_status_code(CarrierTransitionStatus.Ok)
 }
 
 @pure
@@ -249,19 +160,11 @@ fn verify_ten_thousand_step_four_path_trampoline() -> bool {
     stats.remaining_chain_depth == (builtin.truncate[u32](0))
 }
 
-@test("kov_631_rt_coro_stack_pool_guard_tib_and_anti_aba")
-fn test_kov_631_rt_coro_stack_pool_guard_tib_and_anti_aba() {
+@test("kov_631_rt_coro_stackless_carrier_exit_t09_and_external_op_quiescence")
+fn test_kov_631_rt_coro_stackless_carrier_exit_t09_and_external_op_quiescence() {
     assert_msg(
-        verify_stack_pool_guard_tib_and_aba(),
-        "Stack slot guard geometry, Win64 TIB check, cold trim span, or anti-ABA failed",
-    )
-}
-
-@test("kov_631_rt_coro_dual_carrier_exit_t09_and_external_op_quiescence")
-fn test_kov_631_rt_coro_dual_carrier_exit_t09_and_external_op_quiescence() {
-    assert_msg(
-        verify_dual_carrier_exit_t09_and_external_op_quiescence(),
-        "Dual-carrier exit funnel, T09 write-restore blocker, or external op quiescence failed",
+        verify_stackless_carrier_exit_t09_and_external_op_quiescence(),
+        "Stackless carrier exit funnel, T09 write-restore blocker, or external op quiescence failed",
     )
 }
 

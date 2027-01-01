@@ -1,0 +1,47 @@
+package kov2072_page_bench
+
+import std.io.{ArenaDmaBuffer, PinnedRead, kova_arena_dma_final_completion}
+import std.mem.{ArenaMgr, ByteSize}
+
+extern "C" fn keel_monotonic_now_ns() -> u64
+@cfg(target_os: "windows")
+extern "C" fn _get_osfhandle(fd: i32) -> i64
+@cfg(target_os: "windows")
+fn input_fd() -> i64 { return unsafe { _get_osfhandle(0) } }
+@cfg(target_family: "unix")
+fn input_fd() -> i64 { return 0 }
+
+// stdin is a seekable page file. Exclude allocation, notification and
+// validation from both timings. Every sample must actually fill the page.
+fn batch(prezero: bool) -> u64 {
+    let a = ArenaMgr.new(ByteSize.b(4194304))
+    defer a.destroy()
+    let fd = input_fd()
+    let mut ns: u64 = 0
+    for i in 0..64 {
+        let buffer = ArenaDmaBuffer.allocate(a, 16384) catch { assert(false); return 0 }
+        let start = unsafe { keel_monotonic_now_ns() }
+        let request = PinnedRead.start(move buffer, fd, 0, prezero)
+        let stop = unsafe { keel_monotonic_now_ns() }
+        ns += stop - start
+        let event = unsafe { kova_arena_dma_final_completion(request.operation_id()) }
+        match (move request).complete(event) {
+            Ok(Ok(move bytes)) => {
+                assert_eq(bytes.len(), 16384)
+                assert_eq(bytes.byte_at(0), 75)
+                assert_eq(bytes.byte_at(16383), 17)
+            },
+            _ => { assert(false) },
+        }
+    }
+    return ns
+}
+
+fn main() -> i64 {
+    for i in 0..12 {
+        let first = i % 2 == 0
+        println(batch(first))
+        println(batch(!first))
+    }
+    return 0
+}

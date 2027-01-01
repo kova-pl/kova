@@ -1,0 +1,57 @@
+// verify_cmd: bash tests/verify/perf2_std_hotpaths/verify.sh
+import std.collections.{HashMap}
+import std.testing.{assert, assert_eq, assert_msg}
+
+@test
+fn alternating_remove_and_rank() -> void {
+    let mut m = HashMap[i64, i64].with_capacity(4096)
+    for i in 0..4096 { let _ = m.insert(i, i * 7) }
+    for i in 0..2048 {
+        assert_eq(m.remove(i * 2), Some(i * 14))
+        let rank = (i * 193) % m.len()
+        let expected = if rank <= i { rank * 2 + 1 } else { rank + i + 1 }
+        assert_eq(m.iter_get(rank).key, expected)
+        assert_eq(m.index_of(expected), Some(rank))
+        assert_eq(m.iter_get(0).key, 1)
+    }
+    for i in 0..2048 { assert_eq(m.iter_get(i).key, i * 2 + 1) }
+    assert_msg(m.dense_scan_steps_for_test() <= 4096, "one rank build for the deletion pass")
+    let _ = m.remove(1)
+    assert_eq(m.dense_holes_for_test(), 0)
+    assert_eq(m.iter_get(0).key, 3)
+}
+
+@test
+fn churn_at_capacity() -> void {
+    let mut m = HashMap[i64, i64].with_capacity(1024)
+    for i in 0..1024 { let _ = m.insert(i, i) }
+    for i in 0..4096 {
+        assert_eq(m.remove(i), Some(i))
+        let _ = m.insert(1024 + i, 1024 + i)
+        assert_eq(m.iter_get(500).key, 501 + i)
+        assert_eq(m.index_of(1024 + i), Some(1023))
+        if i == 31 { assert_msg(m.dense_holes_for_test() >= 16, "avoid single-hole compaction") }
+    }
+    assert_msg(m.dense_scan_steps_for_test() <= 16384, "rank rebuilds amortized over churn")
+}
+
+@test
+fn tail_trimming_and_reuse() -> void {
+    let mut m = HashMap[i64, i64].with_capacity(128)
+    for i in 0..64 { let _ = m.insert(i, i) }
+    let _ = m.remove(1)
+    assert_eq(m.iter_get(1).key, 2)
+    let _ = m.remove(62)
+    let _ = m.remove(61)
+    assert_eq(m.swap_remove(3), Some(3))
+    assert_eq(m.index_of(63), Some(2))
+    assert_eq(m.iter_get(2).key, 63)
+    let Some(last) = m.pop_entry() else { assert(false); return }
+    assert_eq(last.key, 60)
+    for i in 64..118 {
+        assert_msg(m.insert_reserved(i, i).is_ok(), "reserved append")
+        assert_eq(m.index_of(i), Some(m.len() - 1))
+        assert_eq(m.iter_get(m.len() - 1).key, i)
+    }
+    assert_msg(m.dense_scan_steps_for_test() == 64, "tail rank scans")
+}
