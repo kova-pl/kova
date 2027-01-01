@@ -215,7 +215,7 @@ import sys
 
 ir = Path(sys.argv[1]).read_text(encoding="utf-8")
 ir = re.sub(r"^target (datalayout|triple) = [^\n]*\n", "", ir, flags=re.M)
-ir = re.sub(r'\s*"(?:target-cpu|target-features|tune-cpu)"(?:="[^"]*")?', "", ir)
+ir = re.sub(r'\s*"(?:target-cpu|target-features|tune-cpu|probe-stack)"(?:="[^"]*")?', "", ir)
 ir = re.sub(r'^[ \t]*(?:tail )?call void asm sideeffect "(?:yield|pause)", ""\(\)[^\n]*\n', "", ir, flags=re.M)
 abi_marker = re.search(r'^(!\d+) = !\{i32 \d+, !"keel\.abi\.fingerprint", [^\n]*\n', ir, re.M)
 if abi_marker:

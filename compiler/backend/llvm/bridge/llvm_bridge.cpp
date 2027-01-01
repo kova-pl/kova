@@ -1259,10 +1259,13 @@ Status kova_llvm_bridge_cgu_load_portable_bitcode(kova_llvm_bridge_cgu* cgu, con
         if (!module->getTargetTriple().str().empty() || !module->getDataLayoutStr().empty())
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, "portable bitcode must omit its triple and data layout");
         module->setDataLayout(cgu->machine->createDataLayout());
+        const bool strip_probe_stack = cgu->machine->getTargetTriple().isOSWindows();
         for (auto& fn : *module) {
             fn.removeFnAttr("target-cpu");
             fn.removeFnAttr("target-features");
             fn.removeFnAttr("tune-cpu");
+            if (strip_probe_stack)
+                fn.removeFnAttr("probe-stack");
         }
         if (auto status = verify_loaded_module(*cgu, *module, error); status != KOVA_LLVM_BRIDGE_OK)
             return status;
