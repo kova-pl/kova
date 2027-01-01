@@ -195,3 +195,135 @@ fn lexer_nul_escapes_in_character_classes() -> void {
 
     assert(reversed_nul_range == "reversed character range in `[...]`")
 }
+
+@test("character class rejects shorthand escapes as range endpoints while preserving valid escapes")
+fn lexer_rejects_shorthand_range_endpoints() -> void {
+    let expected = "shorthand character class cannot be used as range endpoint in [...]"
+    let err_d = comptime match compile_lexer[1](
+        MatchPolicy.Longest,
+        [LexRule { pattern: "[a-\\d]", tag: 1 }],
+    ) {
+        Err(message) => message,
+        Ok(_) => "",
+    }
+    let err_D = comptime match compile_lexer[1](
+        MatchPolicy.Longest,
+        [LexRule { pattern: "[A-\\D]", tag: 1 }],
+    ) {
+        Err(message) => message,
+        Ok(_) => "",
+    }
+    let err_w = comptime match compile_lexer[1](
+        MatchPolicy.Longest,
+        [LexRule { pattern: "[0-\\w]", tag: 1 }],
+    ) {
+        Err(message) => message,
+        Ok(_) => "",
+    }
+    let err_W = comptime match compile_lexer[1](
+        MatchPolicy.Longest,
+        [LexRule { pattern: "[A-\\W]", tag: 1 }],
+    ) {
+        Err(message) => message,
+        Ok(_) => "",
+    }
+    let err_s = comptime match compile_lexer[1](
+        MatchPolicy.Longest,
+        [LexRule { pattern: "[\\t-\\s]", tag: 1 }],
+    ) {
+        Err(message) => message,
+        Ok(_) => "",
+    }
+    let err_S = comptime match compile_lexer[1](
+        MatchPolicy.Longest,
+        [LexRule { pattern: "[A-\\S]", tag: 1 }],
+    ) {
+        Err(message) => message,
+        Ok(_) => "",
+    }
+    assert(err_d == expected)
+    assert(err_D == expected)
+    assert(err_w == expected)
+    assert(err_W == expected)
+    assert(err_s == expected)
+    assert(err_S == expected)
+
+    let valid_controls = comptime compile_lexer[3](
+        MatchPolicy.Longest,
+        [
+            LexRule { pattern: "[\\t-\\r]+", tag: 30 },
+            LexRule { pattern: "[\\da-f]+", tag: 31 },
+            LexRule { pattern: "[\\w-]+", tag: 32 },
+        ],
+    ) catch { assert(false); return }
+    let ws_bytes: [3]u8 = [9, 10, 13]
+    let mut ws_scan = ByteScanner { input: ws_bytes[0..3], cursor: 0 }
+    match valid_controls.next(mut ws_scan) {
+        Ok(Some(span)) => {
+            assert_eq(builtin.lossy_to[i64](span.tag), 30)
+            assert_eq(builtin.lossy_to[i64](span.end), 3)
+        },
+        _ => assert(false),
+    }
+    let hex_bytes: [4]u8 = [48, 57, 97, 102]
+    let mut hex_scan = ByteScanner { input: hex_bytes[0..4], cursor: 0 }
+    match valid_controls.next(mut hex_scan) {
+        Ok(Some(span)) => {
+            assert_eq(builtin.lossy_to[i64](span.tag), 31)
+            assert_eq(builtin.lossy_to[i64](span.end), 4)
+        },
+        _ => assert(false),
+    }
+    let dash_bytes: [3]u8 = [120, 45, 95]
+    let mut dash_scan = ByteScanner { input: dash_bytes[0..3], cursor: 0 }
+    match valid_controls.next(mut dash_scan) {
+        Ok(Some(span)) => {
+            assert_eq(builtin.lossy_to[i64](span.tag), 32)
+            assert_eq(builtin.lossy_to[i64](span.end), 3)
+        },
+        _ => assert(false),
+    }
+}
+
+@test("scanner and lexer guard high-bit usize cursors and out-of-bounds spans without trap")
+fn lexer_high_usize_cursor_and_span_guards() -> void {
+    let lexer = comptime compile_lexer[1](
+        MatchPolicy.Longest,
+        [LexRule { pattern: "[a-z]+", tag: 1 }],
+    ) catch { assert(false); return }
+    let raw: [3]u8 = [97, 98, 99]
+    let one: usize = 1
+    let high: usize = one << 63
+    let zero: usize = 0
+    let max_usize: usize = ~zero
+
+    let mut high_scan = ByteScanner { input: raw[0..3], cursor: high }
+    assert(high_scan.is_eof())
+    assert_eq(high_scan.remaining().len(), 0)
+    match lexer.next(mut high_scan) {
+        Ok(None) => assert(high_scan.cursor == high),
+        _ => assert(false),
+    }
+
+    let mut max_scan = ByteScanner { input: raw[0..3], cursor: max_usize }
+    assert(max_scan.is_eof())
+    assert_eq(max_scan.remaining().len(), 0)
+    match lexer.next(mut max_scan) {
+        Ok(None) => assert(max_scan.cursor == max_usize),
+        _ => assert(false),
+    }
+
+    let scanner = ByteScanner { input: raw[0..3], cursor: 0 }
+    assert_eq(scanner.slice_span(LexSpan { tag: 1, start: high, end: high }).len(), 0)
+    assert_eq(scanner.slice_span(LexSpan { tag: 1, start: 0, end: high }).len(), 0)
+    assert_eq(scanner.slice_span(LexSpan { tag: 1, start: max_usize, end: max_usize }).len(), 0)
+    assert_eq(scanner.slice_span(LexSpan { tag: 1, start: 0, end: max_usize }).len(), 0)
+    assert_eq(scanner.slice_span(LexSpan { tag: 1, start: 3, end: 1 }).len(), 0)
+    assert_eq(scanner.slice_span(LexSpan { tag: 1, start: 0, end: 99 }).len(), 0)
+    assert_eq(scanner.slice_span(LexSpan { tag: 1, start: 2, end: 2 }).len(), 0)
+
+    let empty_scanner = ByteScanner { input: raw[0..0], cursor: 0 }
+    assert_eq(empty_scanner.slice_span(LexSpan { tag: 1, start: 0, end: 0 }).len(), 0)
+    assert_eq(empty_scanner.slice_span(LexSpan { tag: 1, start: high, end: high }).len(), 0)
+    assert_eq(empty_scanner.slice_span(LexSpan { tag: 1, start: 0, end: 1 }).len(), 0)
+}
