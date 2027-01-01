@@ -9,6 +9,7 @@ import stage1.direct_common.direct_cbpir.{
 import stage1.direct_common.direct_obj.{
     ObjUnit,
 }
+import stage1.direct_x86_64.x64_lower_ops.{x64_memcpy_reg, x64_zero_reg}
 import stage1.direct_x86_64.x64_cfg.{x64_place_cold, x64_relax}
 import stage1.direct_common.direct_types.{
     NativePlan,
@@ -23,7 +24,7 @@ import stage1.direct_x86_64.x64_abi.{
 import stage1.direct_x86_64.x64_isa.{
     ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SUB,
     ALU_XOR, SHIFT_SAR, SHIFT_SHL, SHIFT_SHR, X64CodeBuf,
-    X64Cond, X64Reg, reg_r10, reg_r11, reg_rax,
+    X64Cond, X64Reg, reg_r10, reg_rax,
     reg_rbp, reg_rcx, reg_rdx, reg_rsp, xmm_0,
     xmm_1,
 }
@@ -111,28 +112,6 @@ fn alloca_size(cur: CbpirCursor, tid: u32) -> Result[i64, DirectError] {
     return Ok(elem.size)
 }
 
-fn copy_bytes(c: X64CodeBuf, dst: X64Reg, to: i64, src: X64Reg, from: i64, size: i64) {
-    let mut i: i64 = 0
-    while i < size {
-        let left = size - i
-        let n = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
-        c.load_mem(reg_r11(), src, from + i, n, false)
-        c.store_mem(reg_r11(), dst, to + i, n)
-        i += n
-    }
-}
-
-fn zero_bytes(c: X64CodeBuf, dst: X64Reg, to: i64, size: i64) {
-    c.mov_ri64(reg_rax(), 0)
-    let mut i: i64 = 0
-    while i < size {
-        let left = size - i
-        let n = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
-        c.store_mem(reg_rax(), dst, to + i, n)
-        i += n
-    }
-}
-
 fn load(c: X64CodeBuf, dst: X64Reg, v: Win64Slot) {
     c.load_mem(dst, reg_rsp(), v.off, v.size, v.signed)
 }
@@ -158,9 +137,9 @@ fn transfer_text(c: X64CodeBuf, first: i64, base: X64Reg, off: i64, incoming: bo
             if incoming { c.store_mem(r, base, pos, width) }
             else { c.load_mem(r, base, pos, width, false) }
         } else if incoming {
-            copy_bytes(c, base, pos, reg_rbp(), 16 + slot * 8, width)
+            x64_memcpy_reg(c, base, pos, reg_rbp(), 16 + slot * 8, width)
         } else {
-            copy_bytes(c, reg_rsp(), slot * 8, base, pos, width)
+            x64_memcpy_reg(c, reg_rsp(), slot * 8, base, pos, width)
         }
         pos += width
     }
@@ -178,14 +157,14 @@ fn transfer(c: X64CodeBuf, loc: X64ArgLoc, v: Win64Slot, incoming: bool, pointer
             else { load_xmm(c, r, v) }
         },
         X64ArgLoc.IndirectReg(r) => {
-            if incoming { copy_bytes(c, sp, v.off, r, 0, v.size) }
+            if incoming { x64_memcpy_reg(c, sp, v.off, r, 0, v.size) }
             else if pointer_value { c.load_mem(r, sp, v.off, 8, false) }
             else { c.lea_mem(r, sp, v.off) }
         },
         X64ArgLoc.IndirectStack(off) => {
             if incoming {
                 c.load_mem(reg_r10(), reg_rbp(), 16 + off, 8, false)
-                copy_bytes(c, sp, v.off, reg_r10(), 0, v.size)
+                x64_memcpy_reg(c, sp, v.off, reg_r10(), 0, v.size)
             } else {
                 if pointer_value { c.load_mem(reg_r10(), sp, v.off, 8, false) }
                 else { c.lea_mem(reg_r10(), sp, v.off) }
@@ -193,8 +172,8 @@ fn transfer(c: X64CodeBuf, loc: X64ArgLoc, v: Win64Slot, incoming: bool, pointer
             }
         },
         X64ArgLoc.StackByVal(off, _, _) => {
-            if incoming { copy_bytes(c, sp, v.off, reg_rbp(), 16 + off, v.size) }
-            else { copy_bytes(c, sp, off, sp, v.off, v.size) }
+            if incoming { x64_memcpy_reg(c, sp, v.off, reg_rbp(), 16 + off, v.size) }
+            else { x64_memcpy_reg(c, sp, off, sp, v.off, v.size) }
         },
         X64ArgLoc.Void => {},
         _ => { return Err(DirectError.Fallback("unexpected Win64 argument class")) },
@@ -573,7 +552,7 @@ fn float_binary(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slo
 fn wrap(b: Win64Body, dst: Win64Slot, kind: u32, v: Win64Slot) -> Result[void, DirectError] {
     let c = b.code
     let sp = reg_rsp()
-    zero_bytes(c, sp, dst.off, dst.size)
+    x64_zero_reg(c, sp, dst.off, dst.size)
     if kind == CBPIR_WRAP_NONE {
         if b.cur.niche_opt(dst.tid) {
             let t = b.cur.type_row(dst.tid)?
@@ -590,7 +569,7 @@ fn wrap(b: Win64Body, dst: Win64Slot, kind: u32, v: Win64Slot) -> Result[void, D
     }
     let pos = b.cur.sum_offset_for_abi(dst.tid, err, DirectAbi.Win64)?
     if pos + v.size > dst.size { return Err(DirectError.Fallback("sum payload conversion")) }
-    copy_bytes(c, sp, dst.off + pos, sp, v.off, v.size)
+    x64_memcpy_reg(c, sp, dst.off + pos, sp, v.off, v.size)
     return Ok(void)
 }
 
@@ -603,7 +582,7 @@ fn win64_emit_return(b: Win64Body, v: Win64Slot) -> Result[void, DirectError] {
         X64RetLoc.Xmm(r) => { load_xmm(c, r, v) },
         X64RetLoc.Sret(_) => {
             c.load_mem(a, sp, b.hidden, 8, false)
-            copy_bytes(c, a, 0, sp, v.off, v.size)
+            x64_memcpy_reg(c, a, 0, sp, v.off, v.size)
         },
         X64RetLoc.Void => {},
         _ => { return Err(DirectError.Fallback("Win64 return")) },
@@ -724,7 +703,7 @@ fn emit_index(b: Win64Body, ins: CbpirInst, dst: Win64Slot, address: bool) -> Re
     c.imul_rr64(reg_rcx(), reg_rdx())
     c.add_rr64(a, reg_rcx())
     if range || address { c.store_mem(a, sp, dst.off, 8) }
-    else { copy_bytes(c, sp, dst.off, a, 0, dst.size) }
+    else { x64_memcpy_reg(c, sp, dst.off, a, 0, dst.size) }
     return Ok(dst)
 }
 
@@ -790,7 +769,7 @@ fn emit_match(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Dire
         let result = if (arm.flags & CBPIR_IF_AUX_A) != 0 { value(b, arm.op0)? } else { block(b, arm.op0)? }
         if dst.size != 0 {
             if dst.size != result.size { return Err(DirectError.Fallback("match result conversion")) }
-            copy_bytes(c, reg_rsp(), dst.off, reg_rsp(), result.off, dst.size)
+            x64_memcpy_reg(c, reg_rsp(), dst.off, reg_rsp(), result.off, dst.size)
         }
         while b.locals.len() > depth { let _ = b.locals.pop() }
         c.jmp_label(done)
@@ -912,7 +891,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         }
         let t = cur.type_row(dst.tid)?
         let tag = cur.const_row(args.index_get(2).payload)?
-        zero_bytes(c, sp, dst.off, dst.size)
+        x64_zero_reg(c, sp, dst.off, dst.size)
         c.mov_ri64(a, tag.bits_or_off)
         c.store_mem(a, sp, dst.off, enum_tag_size(t.tag_bits))
     } else if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
@@ -928,14 +907,14 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         let yes_val = if op == CBPIR_OP_IF_EXPR && (ins.flags & first_flag) != 0 {
             value(b, layout.first)?
         } else { block(b, layout.first)? }
-        if dst.size > 0 && yes_val.size == dst.size { copy_bytes(c, sp, dst.off, sp, yes_val.off, dst.size) }
+        if dst.size > 0 && yes_val.size == dst.size { x64_memcpy_reg(c, sp, dst.off, sp, yes_val.off, dst.size) }
         c.jmp_label(end)
         c.bind_label(no)
         let start = c.pos()
         let no_val = if op == CBPIR_OP_IF_EXPR && (ins.flags & second_flag) != 0 {
             value(b, layout.second)?
         } else { block(b, layout.second)? }
-        if dst.size > 0 && no_val.size == dst.size { copy_bytes(c, sp, dst.off, sp, no_val.off, dst.size) }
+        if dst.size > 0 && no_val.size == dst.size { x64_memcpy_reg(c, sp, dst.off, sp, no_val.off, dst.size) }
         if layout.cold && c.pos() > start {
             c.jmp_label(end)
             record_cold(b.cold, start, c.pos())
@@ -982,7 +961,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         let y = value(b, args.index_get(pos + 1).payload)?
         if op == CBPIR_OP_SET {
             if x.size != y.size { return Err(DirectError.Fallback("assignment conversion")) }
-            copy_bytes(c, sp, x.off, sp, y.off, x.size)
+            x64_memcpy_reg(c, sp, x.off, sp, y.off, x.size)
         } else {
             let mut update = ins
             update.opcode = match ins.op2 {
@@ -1004,7 +983,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         if base_id != CBPIR_NONE {
             let base = value(b, base_id)?
             if base.tid != dst.tid { return Err(DirectError.InvalidCbpir("spread base type")) }
-            copy_bytes(c, sp, dst.off, sp, base.off, dst.size)
+            x64_memcpy_reg(c, sp, dst.off, sp, base.off, dst.size)
         }
         for i in 0..ids.len() {
             let f = fields.index_get(indices.index_get(i))
@@ -1013,7 +992,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
             if id == CBPIR_NONE { continue }
             let v = value(b, id)?
             if v.size != f.size { return Err(DirectError.Fallback("struct field conversion")) }
-            copy_bytes(c, sp, dst.off + f.offset, sp, v.off, v.size)
+            x64_memcpy_reg(c, sp, dst.off + f.offset, sp, v.off, v.size)
         }
     } else if op == CBPIR_OP_EXTRACT {
         let v = value(b, ins.op0)?
@@ -1033,13 +1012,13 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
                     c.setcc_zx64(X64Cond.Ne, a)
                     c.store_mem(a, sp, dst.off, dst.size)
                 } else {
-                    copy_bytes(c, sp, dst.off, sp, v.off, dst.size)
+                    x64_memcpy_reg(c, sp, dst.off, sp, v.off, dst.size)
                 }
             } else {
                 let pos = cur.sum_offset_for_abi(v.tid, t.kind == CBPIR_TY_RES && ins.op1 == 2,
                     DirectAbi.Win64)?
                 if pos + dst.size > v.size { return Err(DirectError.Fallback("option payload overflow")) }
-                copy_bytes(c, sp, dst.off, sp, v.off + pos, dst.size)
+                x64_memcpy_reg(c, sp, dst.off, sp, v.off + pos, dst.size)
             }
         } else {
             let pointer = t.kind == CBPIR_TY_PTR || t.kind == CBPIR_TY_PTR_MUT || t.kind == CBPIR_TY_REF
@@ -1047,8 +1026,8 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
             if f.size != dst.size { return Err(DirectError.Fallback("field size")) }
             if pointer {
                 load(c, a, v)
-                copy_bytes(c, sp, dst.off, a, f.offset, dst.size)
-            } else { copy_bytes(c, sp, dst.off, sp, v.off + f.offset, dst.size) }
+                x64_memcpy_reg(c, sp, dst.off, a, f.offset, dst.size)
+            } else { x64_memcpy_reg(c, sp, dst.off, sp, v.off + f.offset, dst.size) }
         }
     } else if op == CBPIR_OP_FIELD {
         let v = value(b, ins.op0)?
@@ -1058,8 +1037,8 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         if f.size != dst.size { return Err(DirectError.Fallback("field size")) }
         if pointer {
             load(c, a, v)
-            copy_bytes(c, sp, dst.off, a, f.offset, dst.size)
-        } else { copy_bytes(c, sp, dst.off, sp, v.off + f.offset, dst.size) }
+            x64_memcpy_reg(c, sp, dst.off, a, f.offset, dst.size)
+        } else { x64_memcpy_reg(c, sp, dst.off, sp, v.off + f.offset, dst.size) }
     } else if op == CBPIR_OP_WITH_EXPR {
         let args = DomainVec[TaggedArg].new()
         defer args.drop()
@@ -1087,7 +1066,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
                 c.mov_ri64(reg_rcx(), builtin.bitcast[u64](dst.size / n))
                 let loop = c.new_label()
                 c.bind_label(loop)
-                copy_bytes(c, a, 0, sp, v.off, n)
+                x64_memcpy_reg(c, a, 0, sp, v.off, n)
                 c.add_ri64(a, n)
                 c.sub_ri64(reg_rcx(), 1)
                 c.jcc_label(X64Cond.Ne, loop)
@@ -1108,8 +1087,8 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
                 if v.size != n { return Err(DirectError.Fallback("element size")) }
                 if slice {
                     c.load_mem(a, sp, dst.off, 8, false)
-                    copy_bytes(c, a, i * n, sp, v.off, n)
-                } else { copy_bytes(c, sp, dst.off + i * n, sp, v.off, n) }
+                    x64_memcpy_reg(c, a, i * n, sp, v.off, n)
+                } else { x64_memcpy_reg(c, sp, dst.off + i * n, sp, v.off, n) }
             }
         }
     } else if op == CBPIR_OP_ARRAY_GET || op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_SLICE_LEN ||
@@ -1159,12 +1138,12 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
             let fallback = if handler != CBPIR_NONE { block(b, handler)? }
                 else { value(b, args.index_get(args.len() - 1).payload)? }
             while b.locals.len() > depth { let _ = b.locals.pop() }
-            if fallback.size == dst.size { copy_bytes(c, sp, dst.off, sp, fallback.off, dst.size) }
+            if fallback.size == dst.size { x64_memcpy_reg(c, sp, dst.off, sp, fallback.off, dst.size) }
             c.jmp_label(end)
         }
         c.bind_label(yes)
         let offset = cur.sum_offset_for_abi(v.tid, false, DirectAbi.Win64)?
-        copy_bytes(c, sp, dst.off, sp, v.off + offset, dst.size)
+        x64_memcpy_reg(c, sp, dst.off, sp, v.off + offset, dst.size)
         c.bind_label(end)
     } else if op == CBPIR_OP_CLOSURE || op == CBPIR_OP_FN_ADDR {
         let f = cur.func_row(u32_to_i64(ins.op0))?
@@ -1192,7 +1171,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
             let init = value(b, ins.op0)?
             let size = alloca_size(cur, dst.tid)?
             if init.size != size { return Err(DirectError.Fallback("alloca conversion")) }
-            copy_bytes(c, sp, storage, sp, init.off, size)
+            x64_memcpy_reg(c, sp, storage, sp, init.off, size)
         }
         c.lea_mem(a, sp, storage)
         c.store_mem(a, sp, dst.off, 8)
@@ -1200,11 +1179,11 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         let addr = value(b, ins.op0)?
         let v = value(b, ins.op1)?
         load(c, a, addr)
-        copy_bytes(c, a, 0, sp, v.off, v.size)
+        x64_memcpy_reg(c, a, 0, sp, v.off, v.size)
     } else if op == CBPIR_OP_LOAD || op == CBPIR_OP_DEREF {
         let addr = value(b, ins.op0)?
         load(c, a, addr)
-        copy_bytes(c, sp, dst.off, a, 0, dst.size)
+        x64_memcpy_reg(c, sp, dst.off, a, 0, dst.size)
     } else if op == CBPIR_OP_LET {
         let v = value(b, ins.op1)?
         b.locals.push(Win64Binding { name: ins.op0, slot: v })
@@ -1213,7 +1192,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         if i < 0 { return Err(DirectError.Fallback("unknown variable")) }
         let slot = b.locals.index_get(i).slot
         if slot.size != dst.size { return Err(DirectError.Fallback("variable size")) }
-        copy_bytes(c, sp, dst.off, sp, slot.off, dst.size)
+        x64_memcpy_reg(c, sp, dst.off, sp, slot.off, dst.size)
     } else if op == CBPIR_OP_COPY || op == CBPIR_OP_BRANCH_HINT {
         return value(b, ins.op0)
     } else if op == CBPIR_OP_EXPR_STMT ||
@@ -1380,7 +1359,7 @@ fn text_vtable_method(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, name: S
         for j in 0..count {
             let dst = (slot + WIN64_TEXT_SLOTS - 1) * 8
             if slot >= 4 {
-                copy_bytes(c, reg_rsp(), dst, reg_rbp(), 16 + slot * 8, 8)
+                x64_memcpy_reg(c, reg_rsp(), dst, reg_rbp(), 16 + slot * 8, 8)
             } else if cur.is_float(field.type_id) {
                 let xmm = x64_arg_xmm(DirectAbi.Win64, slot) ?? { return Err(DirectError.Encode("Win64 thunk XMM")) }
                 let arg = home(cur, field.type_id, dst)?

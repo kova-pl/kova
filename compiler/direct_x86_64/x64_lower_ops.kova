@@ -16,7 +16,7 @@ import stage1.direct_common.direct_cbpir.{
     CbpirCursor, StructPhysicalField, enum_tag_size,
 }
 import stage1.direct_common.direct_obj.{ObjSymKind, ObjUnit}
-import stage1.direct_common.direct_types.{DirectAbi, DirectError, u32_to_i64}
+import stage1.direct_common.direct_types.{DIRECT_UNROLL_BYTES, DirectAbi, DirectError, u32_to_i64}
 import stage1.direct_x86_64.x64_cfg.{X64Val, X64ValLoc, x64_void_val}
 import stage1.direct_x86_64.x64_frame.{X64FramePlan}
 import stage1.direct_x86_64.x64_isa.{
@@ -120,33 +120,83 @@ pub fn x64_emit_trap(unit: ObjUnit, code: X64CodeBuf, frame: X64FramePlan,
     return Ok(void)
 }
 
-pub fn x64_memcpy_reg(code: X64CodeBuf, dst_base: X64Reg, dst_off: i64,
-                      src_base: X64Reg, src_off: i64, size: i64) {
-    let mut i: i64 = 0
-    while i < size {
-        let left = size - i
-        let w = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
-        code.load_mem(reg_r11(), src_base, src_off + i, w, false)
-        code.store_mem(reg_r11(), dst_base, dst_off + i, w)
-        i += w
+// R11/R10 are scratch on both ABIs. When a base occupies one, use RAX
+// instead (RCX only if both are bases). Never change RSP, RSI, RDI or DF.
+fn transfer_scratch(dst: X64Reg, src: X64Reg) -> (X64Reg, X64Reg) {
+    let busy11 = dst.eq(reg_r11()) || src.eq(reg_r11())
+    let busy10 = dst.eq(reg_r10()) || src.eq(reg_r10())
+    let spare = if dst.eq(reg_rax()) || src.eq(reg_rax()) { reg_rcx() } else { reg_rax() }
+    if busy11 && busy10 { return (reg_rax(), reg_rcx()) }
+    if busy11 { return (reg_r10(), spare) }
+    if busy10 { return (reg_r11(), spare) }
+    return (reg_r11(), reg_r10())
+}
+
+fn emit_transfer(c: X64CodeBuf, dst: X64Reg, to: i64, src: X64Reg, from: i64,
+                 size: i64, zero: bool, backward: bool, data: X64Reg, index: X64Reg) {
+    let bulk = if size > DIRECT_UNROLL_BYTES { size - size % 8 } else { 0 }
+    if zero { c.mov_ri64(data, 0) }
+    if bulk > 0 {
+        // Backward words cover [size % 8, size), leaving the low tail last.
+        let bias = if backward { size - bulk - 8 } else { 0 }
+        c.mov_ri64(index, if backward { builtin.bitcast[u64](bulk) } else { 0 })
+        let top = c.new_label()
+        c.bind_label(top)
+        if !zero { c.mov_indexed_word(true, data, src, index, from + bias) }
+        c.mov_indexed_word(false, data, dst, index, to + bias)
+        if backward {
+            c.sub_ri64(index, 8)
+        } else {
+            c.add_ri64(index, 8)
+            c.cmp_ri(index, bulk, 64)
+        }
+        c.jcc_label(X64Cond.Ne, top)
     }
+    let mut left = size - bulk
+    while left > 0 {
+        let w = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        let off = if backward { left - w } else { size - left }
+        if !zero { c.load_mem(data, src, from + off, w, false) }
+        c.store_mem(data, dst, to + off, w)
+        left -= w
+    }
+}
+
+pub fn x64_memcpy_reg(c: X64CodeBuf, dst: X64Reg, to: i64,
+                      src: X64Reg, from: i64, size: i64) {
+    if size <= 0 || (dst.eq(src) && to == from) { return }
+    let (data, index) = transfer_scratch(dst, src)
+    if dst.eq(src) || size == 1 || size == 2 || size == 4 || size == 8 {
+        let backward = to > from && to - from < size
+        emit_transfer(c, dst, to, src, from, size, false, backward, data, index)
+        return
+    }
+    // Distinct registers may still address overlapping storage.
+    let forward = c.new_label()
+    let done = c.new_label()
+    c.lea_mem(data, dst, to)
+    c.lea_mem(index, src, from)
+    c.alu_rr(ALU_CMP, data, index, 64)
+    c.jcc_label(X64Cond.Be, forward)
+    emit_transfer(c, dst, to, src, from, size, false, true, data, index)
+    c.jmp_label(done)
+    c.bind_label(forward)
+    emit_transfer(c, dst, to, src, from, size, false, false, data, index)
+    c.bind_label(done)
 }
 
 pub fn x64_memcpy_rbp(code: X64CodeBuf, dst_off: i64, src_off: i64, size: i64) {
-    if dst_off == src_off || size <= 0 { return }
     x64_memcpy_reg(code, reg_rbp(), dst_off, reg_rbp(), src_off, size)
 }
 
-pub fn x64_zero_rbp(code: X64CodeBuf, dst_off: i64, size: i64) {
+pub fn x64_zero_reg(c: X64CodeBuf, dst: X64Reg, to: i64, size: i64) {
     if size <= 0 { return }
-    code.mov_ri64(reg_r11(), 0)
-    let mut i: i64 = 0
-    while i < size {
-        let left = size - i
-        let w = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
-        code.store_mem(reg_r11(), reg_rbp(), dst_off + i, w)
-        i += w
-    }
+    let (data, index) = transfer_scratch(dst, dst)
+    emit_transfer(c, dst, to, dst, to, size, true, false, data, index)
+}
+
+pub fn x64_zero_rbp(code: X64CodeBuf, dst_off: i64, size: i64) {
+    x64_zero_reg(code, reg_rbp(), dst_off, size)
 }
 
 pub fn x64_val_load_gp(code: X64CodeBuf, unit: ObjUnit, abi: DirectAbi,
