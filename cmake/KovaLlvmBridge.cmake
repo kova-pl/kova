@@ -184,6 +184,7 @@ if(_keel_bridge_sdk_inputs)
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/kova_llvm_bridge.exports"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/kova_llvm_bridge.map"
         OPTIONS "${LLVM_PACKAGE_VERSION}" "${LLVM_DIR}" "${LLD_DIR}"
+            "KOVA_LLVM_BRIDGE_JIT=${KOVA_LLVM_BRIDGE_JIT}"
             ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS} ${LLVM_DEFINITIONS_LIST}
             "${LLVM_ENABLE_RTTI}" ${LLVM_TARGETS_TO_BUILD} ${_keel_bridge_libs} ${_keel_bridge_cxx_libs})
     if(_keel_llvm-bridge_cache_hit)

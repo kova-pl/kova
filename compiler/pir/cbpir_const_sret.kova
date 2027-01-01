@@ -7,15 +7,15 @@ import stage1.pir.cbpir_format.{
     CBPIR_CONST_BOOL, CBPIR_CONST_CHAR, CBPIR_CONST_INT,
     CBPIR_FN_ALWAYSINLINE, CBPIR_FN_COLD, CBPIR_FN_EXTERN, CBPIR_FN_HOT,
     CBPIR_FN_IMPORTED, CBPIR_FN_INLINEHINT, CBPIR_FN_NOINLINE,
-    CBPIR_GLOBAL_RODATA, CBPIR_NONE,
+    CBPIR_GLOBAL_RODATA, CBPIR_MOD_HAS_BLAKE3, CBPIR_NONE,
     CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_BLOCK,
     CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_NOP, CBPIR_OP_RETURN,
     CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
     CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_CHAR,
     CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I8, CBPIR_TY_ISIZE,
     CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U8, CBPIR_TY_USIZE,
-    CBPIR_XTAG_BINDING, CBPIR_XTAG_VALUE,
-    CbpirBlock, CbpirGlobal, CbpirInst, CbpirInternPool,
+    CBPIR_XTAG_BINDING, CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
+    CbpirBlock, CbpirGlobal, CbpirInst, CbpirInternPool, CbpirType,
     cbpir_decode_to_pool,
 }
 import stage1.storage.bytes.{DomainBytes}
@@ -24,6 +24,7 @@ import stage1.storage.vec.{DomainVec}
 import std.text.{contains}
 
 const CONST_SRET_MAX_BYTES: i64 = 65536
+const CONST_SRET_MAX_RES_IDS: i64 = 65536
 
 fn cs_i64(v: u32) -> i64 { return builtin.to[i64](v) }
 
@@ -31,6 +32,16 @@ fn cs_u32(v: i64) -> u32 { return builtin.truncate[u32](builtin.bitcast[u64](v))
 
 fn cs_is_const_getter_name(name: String) -> bool {
     return contains(name, "__kova_const_")
+}
+
+fn cs_resolve_array_len(pool: CbpirInternPool, ty: CbpirType) -> i64 {
+    if ty.second == CBPIR_NONE { return 0 }
+    let cid = cs_i64(ty.second)
+    if cid < 0 || cid >= pool.consts.len() { return -1 }
+    let c = pool.consts.index_get(cid)
+    if c.len_or_hi != CBPIR_CONST_INT { return -1 }
+    if c.bits_or_off > builtin.lossy_to[u64](CONST_SRET_MAX_BYTES) { return -1 }
+    return builtin.lossy_to[i64](c.bits_or_off)
 }
 
 fn cs_has_candidate_getter(blob_addr: i64, blob_len: i64) -> Result[bool, String] {
@@ -64,7 +75,7 @@ fn cs_type_size_bytes(pool: CbpirInternPool, tid: u32, ptr_bits: i64, depth: i64
     if ty.kind == CBPIR_TY_ARRAY {
         let elem_sz = cs_type_size_bytes(pool, ty.first, ptr_bits, depth + 1)
         if elem_sz <= 0 { return -1 }
-        let count = cs_i64(ty.second)
+        let count = cs_resolve_array_len(pool, ty)
         if count <= 0 || count > CONST_SRET_MAX_BYTES { return -1 }
         if elem_sz > CONST_SRET_MAX_BYTES / count { return -1 }
         return elem_sz * count
@@ -72,17 +83,36 @@ fn cs_type_size_bytes(pool: CbpirInternPool, tid: u32, ptr_bits: i64, depth: i64
     return -1
 }
 
-fn cs_push_le_bytes(slab: DomainVec[u8], bits: u64, nbytes: i64) -> void {
+fn cs_validate_rodata_global(pool: CbpirInternPool, g: CbpirGlobal, ptr_bits: i64) -> i64 {
+    if g.kind != CBPIR_GLOBAL_RODATA || g.type_id == CBPIR_NONE { return -1 }
+    if g.context_id == 0 || g.context_id > builtin.lossy_to[u64](CONST_SRET_MAX_BYTES) { return -1 }
+    let nbytes = builtin.lossy_to[i64](g.context_id)
+    let need_words = (nbytes + 3) / 4
+    let estart = cs_i64(g.extra_start)
+    let elen = cs_i64(g.extra_len)
+    if elen != need_words || estart < 0 || estart > pool.extra_u32.len() || need_words > pool.extra_u32.len() - estart {
+        return -1
+    }
+    let expected_sz = cs_type_size_bytes(pool, g.type_id, ptr_bits, 0)
+    if expected_sz != nbytes { return -1 }
+    return nbytes
+}
+
+fn cs_push_le_bytes(slab: DomainVec[u8], bits: u64, nbytes: i64) -> bool {
     let mut i: i64 = 0
     while i < nbytes {
         let shift = builtin.truncate[u32](builtin.bitcast[u64](i * 8))
         let b = builtin.truncate[u8]((bits >> shift) & 0xff)
-        slab.push(b)
+        slab.try_push(b) catch { return false }
         i += 1
     }
+    return true
 }
 
 fn cs_copy_raw_to_bytes(blob_addr: i64, blob_len: i64) -> Result[DomainBytes, String] {
+    if blob_len <= 0 {
+        return Err("cbpir_const_sret: empty CBPIR blob")
+    }
     let buf = DomainBytes.owned_with_capacity(blob_len) catch {
         return Err("cbpir_const_sret: oom copying CBPIR blob")
     }
@@ -103,9 +133,25 @@ fn cs_try_eval_pod(pool: CbpirInternPool, rodata_map: DomainMap[u32, i64],
     if pod_idx < 0 || pod_idx >= pool.pods.len() { return false }
     let pod = pool.pods.index_get(pod_idx)
     if pod.blocks_len != 1 { return false }
+    let blk_idx = cs_i64(pod.blocks_start)
+    if blk_idx < 0 || blk_idx >= pool.blocks.len() { return false }
     let pstart = cs_i64(pod.insts_start)
     let plen = cs_i64(pod.insts_len)
-    if plen <= 0 || pstart < 0 || pstart + plen > pool.insts.len() { return false }
+    if plen <= 0 || plen > CONST_SRET_MAX_RES_IDS || pstart < 0 || pstart > pool.insts.len() || plen > pool.insts.len() - pstart {
+        return false
+    }
+
+    // Validate all result_id bounds BEFORE allocating instruction-sized vectors.
+    let mut max_res: i64 = plen
+    for i in 0..plen {
+        let rid = pool.insts.index_get(pstart + i).result_id
+        if rid != CBPIR_NONE {
+            let ri = cs_i64(rid)
+            if ri < 0 || ri >= CONST_SRET_MAX_RES_IDS { return false }
+            if ri + 1 > max_res { max_res = ri + 1 }
+        }
+    }
+    if max_res <= 0 || max_res > CONST_SRET_MAX_RES_IDS { return false }
 
     let slab = DomainVec[u8].with_capacity(ret_size)
     defer slab.drop()
@@ -115,19 +161,11 @@ fn cs_try_eval_pod(pool: CbpirInternPool, rodata_map: DomainMap[u32, i64],
     defer val_len.drop()
     let val_tid = DomainVec[u32].with_capacity(plen)
     defer val_tid.drop()
-
-    // Map result_id -> local instruction index (only for compact pods).
-    let mut max_res: i64 = plen
-    for i in 0..plen {
-        let rid = pool.insts.index_get(pstart + i).result_id
-        if rid != CBPIR_NONE && cs_i64(rid) + 1 > max_res {
-            max_res = cs_i64(rid) + 1
-        }
-    }
-    if max_res > 65536 { return false }
     let res_map = DomainVec[i64].with_capacity(max_res)
     defer res_map.drop()
-    for _ in 0..max_res { res_map.push(-1) }
+    for _ in 0..max_res {
+        res_map.try_push(-1) catch { return false }
+    }
 
     let mut found_ret = false
     let mut ret_off: i64 = -1
@@ -156,7 +194,7 @@ fn cs_try_eval_pod(pool: CbpirInternPool, rodata_map: DomainMap[u32, i64],
             } else {
                 c.bits_or_off
             }
-            cs_push_le_bytes(slab, bits, sz)
+            if !cs_push_le_bytes(slab, bits, sz) { return false }
         } else if ins.opcode == CBPIR_OP_COPY {
             let ri = cs_i64(ins.op0)
             if ri < 0 || ri >= res_map.len() { return false }
@@ -167,47 +205,63 @@ fn cs_try_eval_pod(pool: CbpirInternPool, rodata_map: DomainMap[u32, i64],
             my_tid = val_tid.index_get(src)
         } else if ins.opcode == CBPIR_OP_VAR {
             let Some(gi) = rodata_map.get(ins.op0) else { return false }
+            if gi < 0 || gi >= pool.globals.len() { return false }
             let g = pool.globals.index_get(gi)
-            let nbytes = builtin.lossy_to[i64](g.context_id)
-            if nbytes <= 0 || nbytes > CONST_SRET_MAX_BYTES || slab.len() + nbytes > CONST_SRET_MAX_BYTES * 2 {
-                return false
-            }
+            let nbytes = cs_validate_rodata_global(pool, g, ptr_bits)
+            if nbytes <= 0 || slab.len() + nbytes > CONST_SRET_MAX_BYTES * 2 { return false }
             my_off = slab.len()
             my_len = nbytes
             my_tid = g.type_id
+            let gstart = cs_i64(g.extra_start)
             for bidx in 0..nbytes {
-                let word = pool.extra_u32.index_get(cs_i64(g.extra_start) + bidx / 4)
+                let word = pool.extra_u32.index_get(gstart + bidx / 4)
                 let shift = builtin.truncate[u32](builtin.bitcast[u64]((bidx % 4) * 8))
-                slab.push(builtin.truncate[u8]((word >> shift) & 0xff))
+                slab.try_push(builtin.truncate[u8]((word >> shift) & 0xff)) catch { return false }
             }
         } else if ins.opcode == CBPIR_OP_ARRAY_LIT || ins.opcode == CBPIR_OP_ARRAY_REPEAT {
             let total_sz = cs_type_size_bytes(pool, ins.type_id, ptr_bits, 0)
             if total_sz <= 0 || total_sz > CONST_SRET_MAX_BYTES || slab.len() + total_sz > CONST_SRET_MAX_BYTES * 2 {
                 return false
             }
-            let ty = pool.types.index_get(cs_i64(ins.type_id))
+            let tid_i = cs_i64(ins.type_id)
+            if tid_i < 0 || tid_i >= pool.types.len() { return false }
+            let ty = pool.types.index_get(tid_i)
             if ty.kind != CBPIR_TY_ARRAY { return false }
             let elem_sz = cs_type_size_bytes(pool, ty.first, ptr_bits, 0)
-            let arr_cnt = cs_i64(ty.second)
-            if elem_sz <= 0 || arr_cnt <= 0 || elem_sz * arr_cnt != total_sz { return false }
+            let arr_cnt = cs_resolve_array_len(pool, ty)
+            if elem_sz <= 0 || arr_cnt <= 0 || elem_sz > CONST_SRET_MAX_BYTES / arr_cnt || elem_sz * arr_cnt != total_sz {
+                return false
+            }
             let start = cs_i64(ins.op0)
             let wlen = cs_i64(ins.op1)
-            if start < 0 || start + wlen > pool.extra_u32.len() { return false }
+            if start < 0 || wlen < 2 || start > pool.extra_u32.len() || wlen > pool.extra_u32.len() - start {
+                return false
+            }
+            // Validate leading CBPIR_XTAG_TYPE pair matching ins.type_id.
+            if pool.extra_u32.index_get(start) != CBPIR_XTAG_TYPE ||
+               pool.extra_u32.index_get(start + 1) != ins.type_id {
+                return false
+            }
             if ins.opcode == CBPIR_OP_ARRAY_REPEAT {
                 if wlen != 4 { return false }
                 if pool.extra_u32.index_get(start + 2) != CBPIR_XTAG_VALUE { return false }
                 let erid = cs_i64(pool.extra_u32.index_get(start + 3))
                 if erid < 0 || erid >= res_map.len() { return false }
                 let esrc = res_map.index_get(erid)
-                if esrc < 0 || val_off.index_get(esrc) < 0 || val_len.index_get(esrc) != elem_sz { return false }
+                if esrc < 0 || val_off.index_get(esrc) < 0 ||
+                   val_len.index_get(esrc) != elem_sz || val_tid.index_get(esrc) != ty.first {
+                    return false
+                }
                 let eoff = val_off.index_get(esrc)
                 my_off = slab.len()
                 my_len = total_sz
                 for _ in 0..arr_cnt {
-                    for bi in 0..elem_sz { slab.push(slab.index_get(eoff + bi)) }
+                    for bi in 0..elem_sz {
+                        slab.try_push(slab.index_get(eoff + bi)) catch { return false }
+                    }
                 }
             } else {
-                let mut pos: i64 = 0
+                let mut pos: i64 = 2
                 let mut seen: i64 = 0
                 my_off = slab.len()
                 my_len = total_sz
@@ -218,9 +272,14 @@ fn cs_try_eval_pod(pool: CbpirInternPool, rodata_map: DomainMap[u32, i64],
                     let erid = cs_i64(pool.extra_u32.index_get(start + pos + 1))
                     if erid < 0 || erid >= res_map.len() { return false }
                     let esrc = res_map.index_get(erid)
-                    if esrc < 0 || val_off.index_get(esrc) < 0 || val_len.index_get(esrc) != elem_sz { return false }
+                    if esrc < 0 || val_off.index_get(esrc) < 0 ||
+                       val_len.index_get(esrc) != elem_sz || val_tid.index_get(esrc) != ty.first {
+                        return false
+                    }
                     let eoff = val_off.index_get(esrc)
-                    for bi in 0..elem_sz { slab.push(slab.index_get(eoff + bi)) }
+                    for bi in 0..elem_sz {
+                        slab.try_push(slab.index_get(eoff + bi)) catch { return false }
+                    }
                     seen += 1
                     pos += stride
                 }
@@ -240,12 +299,14 @@ fn cs_try_eval_pod(pool: CbpirInternPool, rodata_map: DomainMap[u32, i64],
             return false
         }
 
-        val_off.push(my_off)
-        val_len.push(my_len)
-        val_tid.push(my_tid)
-        if ins.result_id != CBPIR_NONE && cs_i64(ins.result_id) < res_map.len() {
+        val_off.try_push(my_off) catch { return false }
+        val_len.try_push(my_len) catch { return false }
+        val_tid.try_push(my_tid) catch { return false }
+        if ins.result_id != CBPIR_NONE {
+            let ri = cs_i64(ins.result_id)
+            if ri < 0 || ri >= res_map.len() { return false }
             let mut rref = res_map
-            let _ = rref.set(cs_i64(ins.result_id), i)
+            let _ = rref.set(ri, i)
         }
     }
 
@@ -253,7 +314,7 @@ fn cs_try_eval_pod(pool: CbpirInternPool, rodata_map: DomainMap[u32, i64],
         return false
     }
     for bi in 0..ret_len {
-        out_bytes.push(slab.index_get(ret_off + bi))
+        out_bytes.try_push(slab.index_get(ret_off + bi)) catch { return false }
     }
     return true
 }
@@ -275,7 +336,7 @@ pub fn cbpir_promote_const_sret_blob(blob_addr: i64, blob_len: i64, ptr_bits: i6
     defer rodata_map.drop()
     for gi in 0..pool.globals.len() {
         let g = pool.globals.index_get(gi)
-        if g.kind == CBPIR_GLOBAL_RODATA {
+        if g.kind == CBPIR_GLOBAL_RODATA && cs_validate_rodata_global(pool, g, ptr_bits) > 0 {
             let _ = rodata_map.insert(g.name_sym, gi)
         }
     }
@@ -352,11 +413,17 @@ pub fn cbpir_promote_const_sret_blob(blob_addr: i64, blob_len: i64, ptr_bits: i6
             scope_id: CBPIR_NONE,
         }) catch { return Err("cbpir_const_sret: oom adding rodata return inst") }
 
+        // Append the replacement block's instruction-index list [0, 1] to extra_u32
+        // matching PirLowerer::lower_structured_block's indirect indexing.
+        let blk_extra_start = cs_u32(pool.extra_u32.len())
+        let _ = pool.push_extra(0)?
+        let _ = pool.push_extra(1)?
+
         let blk_idx = cs_i64(pod.blocks_start)
         let mut blk = pool.blocks.index_get(blk_idx)
-        blk.insts_start = 0
-        blk.insts_len = 1
-        blk.tail_inst = 1
+        blk.insts_start = blk_extra_start
+        blk.insts_len = 2
+        blk.tail_inst = CBPIR_NONE
         blk.cleanups_start = 0
         blk.cleanups_len = 0
         let mut b_ref = pool.blocks
@@ -376,6 +443,7 @@ pub fn cbpir_promote_const_sret_blob(blob_addr: i64, blob_len: i64, ptr_bits: i6
     }
 
     if !promoted_any { return Ok(None) }
-    let out = pool.serialize(hdr.module_flags, hdr.pkg_name_sym, hdr.entry_fn_id, false)?
+    let has_blake3 = (hdr.module_flags & CBPIR_MOD_HAS_BLAKE3) != 0
+    let out = pool.serialize(hdr.module_flags, hdr.pkg_name_sym, hdr.entry_fn_id, has_blake3)?
     return Ok(Some(out))
 }
