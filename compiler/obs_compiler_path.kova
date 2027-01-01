@@ -1,0 +1,162 @@
+//! Driver-only OBS v3 path. All intervals use the same monotonic clock.
+//! Parallel work is joined before accounting, never summed across workers.
+package kova_stage1
+
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import kova_query_dag.{DagExecReport}
+import kova_query_graph.{QueryDb}
+import std.fmt.{fmt_i64}
+import runtime_abi.{keel_monotonic_now_ns}
+
+pub struct CompilerSpan {
+    pub phase: String,
+    pub start: i64,
+    pub end: i64,
+}
+
+pub struct CompilerPath {
+    pub origin: i64,
+    pub spans: DomainVec[CompilerSpan],
+    pub slots: DomainVec[Option[CompilerSpan]],
+}
+
+pub fn obs_clock(enabled: bool) -> i64 {
+    if !enabled { return 0 }
+    return unsafe { keel_monotonic_now_ns() }
+}
+
+pub fn obs_finish(path: Option[CompilerPath], phase: String, start: i64) {
+    if let Some(p) = path { p.add(phase, start, obs_clock(true)) }
+}
+
+fn earlier(a: CompilerSpan, b: CompilerSpan) -> bool {
+    if a.start != b.start { return a.start < b.start }
+    return a.end < b.end
+}
+
+impl CompilerPath {
+    pub fn begin() -> CompilerPath {
+        return CompilerPath { origin: obs_clock(true), spans: DomainVec[CompilerSpan].new(),
+            slots: DomainVec[Option[CompilerSpan]].new() }
+    }
+
+    pub fn destroy(self) {
+        self.spans.drop()
+        self.slots.drop()
+    }
+
+    pub fn add(self, phase: String, start: i64, end: i64) {
+        if start >= self.origin && end > start {
+            self.spans.push(CompilerSpan { phase: phase, start: start, end: end })
+        }
+    }
+
+    // Only the driver resizes. Each worker writes its own ticket before
+    // the barrier. A cache hit leaves the slot empty.
+    pub fn prepare(self, count: i64) {
+        self.slots.clear()
+        self.slots.reserve(count)
+        for i in 0..count { self.slots.push(None) }
+    }
+
+    pub fn record_shard(self, ticket: i64, phase: String, start: i64) {
+        let _ = self.slots.set(ticket, Some(CompilerSpan { phase: phase, start: start, end: obs_clock(true) }))
+    }
+
+    pub fn join_shards(self) {
+        let mut latest: i64 = 0
+        let mut ticket: i64 = -1
+        for i in 0..self.slots.len() {
+            if let Some(s) = self.slots.index_get(i) {
+                if s.end > latest { latest = s.end; ticket = i }
+            }
+        }
+        if ticket >= 0 {
+            if let Some(s) = self.slots.index_get(ticket) { self.add(s.phase, s.start, s.end) }
+        }
+    }
+
+    // A package releases its consumers at frontend completion. Backend
+    // completion feeds only the final join. Walk the latest predecessor
+    // backwards from that join, mapping compact reports to database IDs.
+    pub fn join_packages(self, db: QueryDb, report: DagExecReport, emit: bool, inline_lower: bool) {
+        let indices = DomainMap[u32, i64].new()
+        defer indices.drop()
+        let mut latest: i64 = 0
+        let mut index: i64 = -1
+        for i in 0..report.pkgs.len() {
+            let r = report.pkgs.index_get(i)
+            let _ = indices.insert(r.pkg_id, i)
+            if r.frontend_done_ns > latest { latest = r.frontend_done_ns; index = i }
+            if r.backend_done_ns > latest { latest = r.backend_done_ns; index = i }
+        }
+        if index < 0 { return }
+        let tail = report.pkgs.index_get(index)
+        if emit && !tail.was_green && !tail.hydrated_from_disk {
+            if inline_lower {
+                if let Some(s) = self.slots.index_get(builtin.to[i64](tail.pkg_id)) {
+                    self.add(s.phase, s.start, s.end)
+                }
+            } else {
+                self.add("pir", tail.backend_start_ns, tail.backend_done_ns)
+            }
+        }
+        while index >= 0 {
+            let r = report.pkgs.index_get(index)
+            if !r.was_green && !r.hydrated_from_disk {
+                // The frontend exposes a single HIR query interval. There
+                // is no separate parser clock from which to split it.
+                self.add("hir", r.frontend_start_ns, r.frontend_done_ns)
+            }
+            index = -1
+            latest = 0
+            let rec = db.pkgs.index_get(builtin.to[i64](r.pkg_id))
+            for dep in rec.dep_pkg_ids {
+                let j = indices.get(dep) ?? { continue }
+                let done = report.pkgs.index_get(j).frontend_done_ns
+                if done > latest && done <= r.frontend_start_ns { latest = done; index = j }
+            }
+        }
+    }
+
+    // Normalize the chosen path to disjoint half-open [start,end) spans.
+    // Clipping to the cursor counts each nanosecond at most once. Gaps,
+    // including scheduler delays, stay unknown. Omit unobserved keys.
+    pub fn json(self, end: i64) -> Result[String, String] {
+        if end <= self.origin { return Err("obs: unavailable wall clock") }
+        let names = ["parse", "resolve", "hir", "verify", "pir", "llvm", "direct_native", "link", "io", "wait_lock"]
+        let mut totals: [10]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let wall = end - self.origin
+        let mut unknown = wall
+        let mut cursor = self.origin
+        self.spans.sort_by(earlier)
+        for s in self.spans {
+            let lo = if s.start < cursor { cursor } else { s.start }
+            let hi = if s.end > end { end } else { s.end }
+            if hi <= lo { continue }
+            for i in 0..10 {
+                if names[i] == s.phase {
+                    totals[i] += hi - lo
+                    unknown -= hi - lo
+                    cursor = hi
+                    break
+                }
+            }
+        }
+        let mut phases = ""
+        let mut missing = ""
+        for i in 0..10 {
+            if totals[i] > 0 {
+                if phases != "" { phases = phases + "," }
+                phases = phases + "\"" + names[i] + "\":" + fmt_i64(totals[i])
+            } else {
+                if missing != "" { missing = missing + "," }
+                missing = missing + "\"" + names[i] + "\""
+            }
+        }
+        return Ok("{\"schema\":\"kova.compiler.obs.v3\",\"wall_ns\":" + fmt_i64(wall) +
+            ",\"phases\":{" + phases + "},\"unknown\":" + fmt_i64(unknown) +
+            ",\"missing\":[" + missing + "]}\n")
+    }
+}
