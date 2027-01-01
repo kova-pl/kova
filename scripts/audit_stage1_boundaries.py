@@ -527,10 +527,11 @@ def facade_children(module, graph, facts):
         if stem.endswith(marker):
             prefixes.add(stem[:-len(marker)] + "_")
     for prefix in sorted(prefixes, key=lambda value: (-len(value), value)):
+        allowed_parents = (Path(module).parent, Path(module).parent / "driver")
         family = {
             dependency
             for dependency in dependencies
-            if Path(dependency).parent == Path(module).parent
+            if Path(dependency).parent in allowed_parents
             and Path(dependency).stem.startswith(prefix)
         }
         if len(family) >= 2:

@@ -44,9 +44,6 @@ extern "C" fn keel_rt_host_file_size(path: String) -> i64
 extern "C" fn kova_llvm_bridge_default_host_triple(out: *mut u8, capacity: usize) -> i32
 extern "C" fn kova_llvm_bridge_is_host_target(triple: String) -> i32
 extern "C" fn kova_llvm_bridge_gzip_size(data: *const u8, length: i64) -> i64
-extern "C" fn keel_fs_os_open(root: String) -> i64
-extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
-extern "C" fn keel_fs_os_destroy(fs: i64)
 
 fn lil_list_names(path: String, names: DomainVec[String]) -> Result[void, String] {
     let directory = unsafe { keel_rt_host_dir_open(path) }
@@ -158,10 +155,9 @@ pub fn lil_file_exists(path: String) -> bool {
     // filesystem API. The size helper reports zero for missing paths too.
     let real = lil_normal_path(unsafe { keel_rt_host_realpath(path) })
     if real == "" { return false }
-    let fs = unsafe { keel_fs_os_open(host_path_dirname(real)) }
-    if fs == 0 { return false }
-    defer { unsafe { keel_fs_os_destroy(fs) } }
-    return unsafe { keel_fs_os_is_file(fs, host_path_basename(real)) } != 0
+    let fs = BuildCacheFs.open(host_path_dirname(real)) catch { return false }
+    defer fs.destroy()
+    return fs.is_file(host_path_basename(real))
 }
 
 pub fn lil_file_blake3(path: String) -> Result[String, String] {
@@ -1452,34 +1448,58 @@ pub fn kova_obs_clear_index(output: String) {
     kova_obs_record_symbols(output, KovaObsSymHeader { build_id: [0; 32] }, "")
 }
 
+fn lil_obs_real_dir(path: String) -> String {
+    let dir = host_path_dirname(path)
+    let raw = if dir == "" { "." } else { dir }
+    let real = unsafe { keel_rt_host_realpath(raw) }
+    return if real != "" { real } else { raw }
+}
+
+fn lil_obs_warn(path: String, reason: String) {
+    unsafe { keel_eprintln("kova: warning: failed to emit symbol sidecar " + path + ": " + reason) }
+}
+
 // Materialize after cache restoration as well as fresh links. Optional
 // diagnostics must never turn a successful executable link into a failure.
 pub fn kova_obs_emit_symbols(output: String, mode: String) {
     let path = output + ".kova_sym"
     let is_staged = str_starts_with(host_path_basename(host_path_dirname(output)), ".kova-stage-")
     if mode == "off" {
-        let _ = unsafe { keel_remove_file(path) }
-        let _probe = unsafe { keel_remove_file(output + ".kprb") }
-        if !is_staged { kova_obs_clear_index(output) }
+        if lil_file_exists(path) { let _ = unsafe { keel_remove_file(path) } }
+        if lil_file_exists(output + ".kprb") { let _probe = unsafe { keel_remove_file(output + ".kprb") } }
+        if !is_staged && lil_file_exists(kova_obs_index_path()) { kova_obs_clear_index(output) }
         return
     }
-    let mut doc = kova_obs_extract_exe_sym_doc(output, unsafe { keel_rt_host_realpath(".") }) catch { return }
+    let mut doc = kova_obs_extract_exe_sym_doc(output, unsafe { keel_rt_host_realpath(".") }) catch err {
+        lil_obs_warn(path, err)
+        return
+    }
     defer kova_obs_sym_drop(move doc)
-    let mut data = kova_obs_sidecar_encode(mut doc) catch { return }
+    let mut data = kova_obs_sidecar_encode(mut doc) catch err {
+        lil_obs_warn(path, err)
+        return
+    }
     defer data.drop()
-    let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return }
+    let dir = lil_obs_real_dir(path)
+    let fs = BuildCacheFs.open(dir) catch err {
+        lil_obs_warn(path, err)
+        return
+    }
     defer fs.destroy()
-    if unsafe { keel_fs_os_write_bytes_atomic(fs.handle, host_path_basename(path), data.runtime_handle()) } == 0 {
+    let rc = unsafe { keel_fs_os_write_bytes_atomic(fs.handle, host_path_basename(path), data.runtime_handle()) }
+    if rc == 0 {
         if !is_staged {
             kova_obs_record_symbols(output, doc.hdr, if doc.hdr.build_id_kind == 3 { ".pdb" } else { "" })
         }
+    } else {
+        lil_obs_warn(path, f"write failed (status {rc})")
     }
 }
 
 // Reuse the original header after stripping, when the executable no
 // longer has the symbols needed to regenerate a complete table.
 pub fn kova_obs_index_header(output: String, debug_suffix: String) {
-    let fs = BuildCacheFs.open(host_path_dirname(output)) catch { return }
+    let fs = BuildCacheFs.open(lil_obs_real_dir(output)) catch { return }
     defer fs.destroy()
     let bytes = fs.read_range(host_path_basename(output) + ".kova_sym", 0, 80) catch { return }
     defer bytes.drop()
@@ -1604,7 +1624,8 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
                     return lil_bridge_link(cgu, kind, output, arguments, storage)
                 })?
                 lil_verify_order(output, options)?
-                kova_obs_emit_symbols(output, options.obs_mode)
+                if options.obs_mode != "off" { kova_obs_emit_symbols(output, options.obs_mode) }
+                else { kova_obs_emit_symbols(output, "off") }
                 return Ok(void)
             }
         }

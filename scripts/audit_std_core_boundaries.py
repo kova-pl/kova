@@ -703,6 +703,7 @@ def audit(root: Path, manifest_path: Path) -> dict:
             "compiler/direct_x86_64/",
             "compiler/direct_common/",
             "compiler/ct_jit/",
+            "compiler/v2/backend/",
         )
         for path in compiler_files:
             rel_path = relative_posix(path, root)
