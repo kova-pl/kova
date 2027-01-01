@@ -4093,8 +4093,22 @@ pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) 
 
 @allow(W1210, reason: "Zero-KIR query build arena retires immediately after command completion")
 pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, progress: ReplayProgress) -> i64 {
-    let recording = kova_obs_compiler_start()
-    defer kova_obs_compiler_finish(recording)
+    let flight = qbuild_session_path(plan, driver_option(plan, "--obs-flight") ?? { "" })
+    let slow = driver_option(plan, "--obs-slow-ms")
+    let pressure = driver_option(plan, "--obs-pressure-percent")
+    let flight_start = obs_clock(flight != "" || slow.is_some())
+    // A daemon may already own the ring. Never redirect its environment
+    // or shut down its producers for a single client request.
+    let recording = if flight == "" { kova_obs_compiler_start() } else {
+        if !qbuild_ensure_dir(flight) { return qbuild_err("obs: cannot create " + flight) }
+        let own = !kova_obs_recording()
+        if own && unsafe { kova_obs_ring_acquire_worker(0) == 0 } { return qbuild_err("obs: cannot start recorder") }
+        own
+    }
+    defer {
+        if flight == "" { kova_obs_compiler_finish(recording) }
+        else if recording { unsafe { kova_obs_ring_shutdown() } }
+    }
     let prior_opt_remarks = compile_session_config_from_env().opt_remarks
     let opt_remarks_arg = driver_option(plan, "--opt-remarks") ?? { "" }
     let effective_opt_remarks = if opt_remarks_arg != "" {
@@ -4122,7 +4136,7 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
     let result = with (mem: region.mgr()) {
         qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns, progress, path, profile)
     }
-    let end = obs_clock(path.is_some())
+    let end = obs_clock(path.is_some() || slow.is_some())
     let chrome = driver_option(plan, "--timings-chrome") ?? { "" }
     if timings_enabled {
         let wall = (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000
@@ -4136,6 +4150,27 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
         let _ = host_finish_build_timings(timings, chrome, format, wall, whole_build_hit,
             0, 0, 0, host_get_build_timing_metric(timings, 5), hits, misses, rechecked, peak)
     } else { host_close_build_timings(timings) }
+    if flight != "" || slow.is_some() || pressure.is_some() {
+        let mut triggered = slow.is_none() && pressure.is_none()
+        if let Some(raw) = slow {
+            let ms = driver_i64_range(raw, 0, 9223372036854) ?? { return DRIVER_USAGE }
+            if end - flight_start >= ms * 1000000 { triggered = true }
+        }
+        if let Some(raw) = pressure {
+            let percent = driver_i64_range(raw, 1, 100) ?? { return DRIVER_USAGE }
+            let total = unsafe { keel_rt_host_total_memory_bytes() }
+            let avail = unsafe { keel_rt_host_avail_memory_bytes() }
+            if total > 0 && avail >= 0 && avail <= total && (total - avail) * 100 / total >= percent {
+                triggered = true
+            }
+        }
+        if triggered && flight != "" {
+            let file = host_path_join(flight, "compiler-" + i64_text(flight_start) + ".kbnd")
+            if unsafe { !kova_obs_ring_dump_to_file(file) } { return qbuild_err("obs: cannot persist " + file) }
+        } else if triggered {
+            let _ = stage1_stderr("obs: compiler capture threshold reached\n")
+        }
+    }
     if result == 0 {
         if let Some(p) = path {
             let report = p.json(end) catch err { return qbuild_err(err) }
