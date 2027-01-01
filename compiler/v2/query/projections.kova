@@ -1,0 +1,1064 @@
+//! Compiler v2 — Concrete implementation of all 13 early-cutoff projection
+//! queries (SDD-03 §4.2–4.3, §7.1–7.7), 5D Tarjan Effect SCC solver,
+//! deterministic specialization ownership election, and demand-driven
+//! `ProjectionEngine` proving exact early-cutoff boundaries.
+package query
+
+import std.collections.{Vec, HashMap}
+import keys.{
+    DefId,
+    PkgId,
+    EntryId,
+    Digest,
+    Fingerprint128,
+    Revision,
+    StableDefKey,
+    StablePkgKey,
+    ProjectionKind,
+    QueryKind,
+    QueryKey,
+    InstanceKey,
+    PROJECTION_COUNT,
+    digest_zero,
+    digest_eq,
+    digest_cmp,
+    fp128_from_digest,
+    canon_hasher_new,
+    canon_hash_str,
+    projection_index,
+    projection_name,
+    query_key_for_def,
+    query_key_for_pkg,
+    query_key_for_input,
+    instance_key_digest,
+    instance_symbol_name,
+    make_stable_pkg_key,
+    make_stable_def_key,
+    decl_kind_tag,
+    DeclKind,
+}
+import query_db.{
+    QueryDb,
+    ValueStamp,
+    DepEdge,
+    DepEdgeKind,
+    CommitOutcome,
+    dep_value,
+    dep_projected,
+    dep_namespace,
+    dep_negative,
+    absence_stamp,
+    is_state_verified,
+    node_value_stamp,
+    node_projection_stamp,
+    StackFrame,
+}
+
+// ── 5-Dimensional Effect Bits (SDD-03 §5.12 & §7.1) ──────────────────────────
+
+pub const EFF_IO: u8 = 1
+pub const EFF_GLOBAL_MUT: u8 = 2
+pub const EFF_ALLOC: u8 = 4
+pub const EFF_SUSPEND: u8 = 8
+pub const EFF_PANIC: u8 = 16
+pub const EFF_ALL_MASK: u8 = 31
+
+// Diagnostic codes (SDD-03 §7.1)
+pub const DIAG_OK: u32 = 0
+pub const DIAG_PURE_VIOLATION: u32 = 209      // E0209
+pub const DIAG_NO_ALLOC_VIOLATION: u32 = 219  // E0219
+pub const DIAG_NO_IO_VIOLATION: u32 = 238     // E0238
+pub const DIAG_NO_PANIC_VIOLATION: u32 = 239  // E0239
+pub const DIAG_NO_SUSPEND_VIOLATION: u32 = 971 // E0971
+
+// ── Structured inputs for each of the 13 projections (SDD-03 §4.2) ───────────
+
+/// P0: `pkg_exports_index` (NameSetDigest)
+@derive(Clone, Debug)
+pub struct PkgExportInput {
+    pub pkg_key: StablePkgKey,
+    pub export_names_digest: Digest,
+    pub visibility_mask: u64,
+    pub reexport_count: u32,
+    pub shadowing_priority: u32,
+    pub feature_predicate: Digest,
+    pub ambiguous: bool,
+}
+
+/// P1: `def_sig` (SignatureDigest)
+@derive(Clone, Debug)
+pub struct DefSigInput {
+    pub def_key: StableDefKey,
+    pub name_hash: Digest,
+    pub receiver_role: u8,
+    pub param_count: u16,
+    pub param_types_digest: Digest,
+    pub param_modes_mask: u32,
+    pub return_type_digest: Digest,
+    pub calling_conv: u8,
+    pub declared_guarantees: u8,
+    pub declared_positive_effects: u8,
+    pub effects_of_mask: u16,
+    pub visibility: u8,
+}
+
+/// P2: `def_type_layout` (LayoutDigest)
+@derive(Clone, Debug)
+pub struct DefLayoutInput {
+    pub type_key: Digest,
+    pub target_abi: Digest,
+    pub repr_mode: u8,       // 0=native, 1=c, 2=packed, 3=transparent
+    pub size: u64,
+    pub align: u32,
+    pub stride: u64,
+    pub field_count: u32,
+    pub fields_digest: Digest,
+    pub embedded_layout_digest: Digest,
+    pub abi_class: u8,
+}
+
+/// P3: `def_ownership` (OwnershipDigest)
+@derive(Clone, Debug)
+pub struct DefOwnershipInput {
+    pub pkg_key: StablePkgKey,
+    pub symbol_key: StableDefKey,
+    pub copy_cap: u8,
+    pub clone_kind: u8,
+    pub is_unique: bool,
+    pub hidden_non_copy: bool,
+    pub has_top_level_drop: bool,
+    pub must_consume: bool,
+    pub send_cap: bool,
+    pub sync_cap: bool,
+    pub cap_known: u64,
+    pub cap_granted: u64,
+}
+
+/// P4: `def_borrow` (BorrowDigest)
+@derive(Clone, Debug)
+pub struct DefBorrowInput {
+    pub pkg_key: StablePkgKey,
+    pub symbol_key: StableDefKey,
+    pub return_origin: u8,       // 0=owned, 1=param_borrow, 2=external_forwarded
+    pub source_param: u16,       // 0xffff if none
+    pub return_path_digest: Digest,
+    pub invalidation_mask: u8,
+    pub precondition_mask: u8,
+    pub exit_drop_mask: u8,
+    pub cleanup_order_digest: Digest,
+    pub cancel_quiescent: u8,    // 0=unknown, 1=false, 2=true
+    pub requires_pin: bool,
+    pub requires_write_settlement: bool,
+    pub unknown_flags: u16,
+}
+
+/// P5: `def_effects` (EffectDigest)
+@derive(Clone, Debug)
+pub struct EffectSummary {
+    pub may: u8,
+    pub unknown: u8,
+    pub guarantees: u8,
+    pub positive: u8,
+    pub effects_of: u16,
+    pub cb_dep_io: u16,
+    pub cb_dep_mut: u16,
+    pub cb_dep_alloc: u16,
+    pub cb_dep_suspend: u16,
+    pub cb_dep_panic: u16,
+    pub may_block: u8,
+    pub trap_free: u8,
+    pub policy_version: u32,
+}
+
+pub fn effect_summary_pure() -> EffectSummary {
+    return EffectSummary {
+        may: 0,
+        unknown: 0,
+        guarantees: 0,
+        positive: 0,
+        effects_of: 0,
+        cb_dep_io: 0,
+        cb_dep_mut: 0,
+        cb_dep_alloc: 0,
+        cb_dep_suspend: 0,
+        cb_dep_panic: 0,
+        may_block: 1,
+        trap_free: 2,
+        policy_version: 1,
+    }
+}
+
+/// P6: `def_generics` (TemplateDigest)
+@derive(Clone, Debug)
+pub struct DefTemplateInput {
+    pub def_key: StableDefKey,
+    pub sig_digest: Digest,
+    pub generic_arity: u16,
+    pub tree_digest: Digest,
+    pub free_bindings_digest: Digest,
+    pub constraints_digest: Digest,
+    pub spec_version: u32,
+}
+
+/// P7: `def_trait_impls` (ImplSetDigest)
+@derive(Clone, Debug)
+pub struct DefImplSetInput {
+    pub trait_key: StableDefKey,
+    pub receiver_head: Digest,
+    pub visibility_domain: Digest,
+    pub impl_count: u32,
+    pub impl_identities_digest: Digest,
+    pub assoc_bindings_digest: Digest,
+    pub ambiguous: bool,
+    pub has_inherent_override: bool,
+}
+
+/// P8: `def_contract` (ContractDigest)
+@derive(Clone, Debug)
+pub struct DefContractInput {
+    pub subject: StableDefKey,
+    pub requires_digest: Digest,
+    pub ensures_digest: Digest,
+    pub invariant_digest: Digest,
+    pub frame_digest: Digest,
+    pub version: u32,
+}
+
+/// P9: `def_verify_summary` (ProofDigest)
+@derive(Clone, Debug)
+pub struct DefVerifyInput {
+    pub obligation_digest: Digest,
+    pub contract_digest: Digest,
+    pub env_digest: Digest,
+    pub solver_digest: Digest,
+    pub quarantine_digest: Digest,
+    pub verdict: u8,         // 0=missing, 1=rejected, 2=report_only, 3=live_exact
+    pub manager_authorized: bool,
+    pub pco_elided: bool,
+}
+
+/// P10: `def_body_hir` (BodyDigest)
+@derive(Clone, Debug)
+pub struct DefBodyInput {
+    pub def_key: StableDefKey,
+    pub hir_tree_digest: Digest,
+    pub free_refs_digest: Digest,
+    pub ct_results_digest: Digest,
+    pub hygiene_scope_digest: Digest,
+}
+
+/// P11: `def_pir_summary` (CodegenDigest) + ABI & CGU membership
+@derive(Clone, Debug)
+pub struct DefCodegenInput {
+    pub unit_key: Digest,
+    pub body_digest: Digest,
+    pub consumed_abi_digest: Digest,
+    pub consumed_layout_digest: Digest,
+    pub consumed_borrow_digest: Digest,
+    pub consumed_effect_digest: Digest,
+    pub consumed_proof_digest: Digest,
+    pub cgu_owner_pkg: StablePkgKey,
+    pub opt_level: u8,
+    pub target_abi: Digest,
+}
+
+/// P12: `def_debug` (DebugDigest)
+@derive(Clone, Debug)
+pub struct DefDebugInput {
+    pub file_digest: Digest,
+    pub line: u32,
+    pub col: u32,
+    pub remap_digest: Digest,
+    pub debug_format_version: u32,
+}
+
+// ── Concrete Digest Functions for ALL 13 Projections + Standalone Queries ────
+
+/// P0: `pkg_exports_index` (NameSetDigest)
+pub fn compute_pkg_exports_index(inp: PkgExportInput) -> Digest {
+    let mut h = canon_hasher_new("projection/NameSet")
+    h.write_digest(inp.pkg_key.digest)
+    h.write_digest(inp.export_names_digest)
+    h.write_u64(inp.visibility_mask)
+    h.write_u32(inp.reexport_count)
+    h.write_u32(inp.shadowing_priority)
+    h.write_digest(inp.feature_predicate)
+    h.write_bool(inp.ambiguous)
+    return h.finalize()
+}
+
+/// Helper: `def_visibility` (feeds P0 NameSet / access checks)
+pub fn compute_def_visibility(def_key: StableDefKey, vis: u8, access_domain: Digest) -> Digest {
+    let mut h = canon_hasher_new("query/def_visibility")
+    h.write_digest(def_key.digest)
+    h.write_u8(vis)
+    h.write_digest(access_domain)
+    return h.finalize()
+}
+
+/// P1: `def_sig` (SignatureDigest)
+pub fn compute_def_sig(inp: DefSigInput) -> Digest {
+    let mut h = canon_hasher_new("projection/Signature")
+    h.write_digest(inp.def_key.digest)
+    h.write_digest(inp.name_hash)
+    h.write_u8(inp.receiver_role)
+    h.write_u16(inp.param_count)
+    h.write_digest(inp.param_types_digest)
+    h.write_u32(inp.param_modes_mask)
+    h.write_digest(inp.return_type_digest)
+    h.write_u8(inp.calling_conv)
+    h.write_u8(inp.declared_guarantees)
+    h.write_u8(inp.declared_positive_effects)
+    h.write_u16(inp.effects_of_mask)
+    h.write_u8(inp.visibility)
+    return h.finalize()
+}
+
+/// P2: `def_type_layout` (LayoutDigest)
+pub fn compute_def_type_layout(inp: DefLayoutInput) -> Digest {
+    let mut h = canon_hasher_new("projection/Layout")
+    h.write_digest(inp.type_key)
+    h.write_digest(inp.target_abi)
+    h.write_u8(inp.repr_mode)
+    h.write_u64(inp.size)
+    h.write_u32(inp.align)
+    h.write_u64(inp.stride)
+    h.write_u32(inp.field_count)
+    h.write_digest(inp.fields_digest)
+    h.write_digest(inp.embedded_layout_digest)
+    h.write_u8(inp.abi_class)
+    return h.finalize()
+}
+
+/// Helper: `def_abi_plan`
+pub fn compute_def_abi_plan(def_key: StableDefKey, layout_digest: Digest, calling_conv: u8, abi_class: u8) -> Digest {
+    let mut h = canon_hasher_new("query/def_abi_plan")
+    h.write_digest(def_key.digest)
+    h.write_digest(layout_digest)
+    h.write_u8(calling_conv)
+    h.write_u8(abi_class)
+    return h.finalize()
+}
+
+/// P3: `def_ownership` (OwnershipDigest)
+pub fn compute_def_ownership(inp: DefOwnershipInput) -> Digest {
+    let mut h = canon_hasher_new("projection/Ownership")
+    h.write_digest(inp.pkg_key.digest)
+    h.write_digest(inp.symbol_key.digest)
+    h.write_u8(inp.copy_cap)
+    h.write_u8(inp.clone_kind)
+    h.write_bool(inp.is_unique)
+    h.write_bool(inp.hidden_non_copy)
+    h.write_bool(inp.has_top_level_drop)
+    h.write_bool(inp.must_consume)
+    h.write_bool(inp.send_cap)
+    h.write_bool(inp.sync_cap)
+    h.write_u64(inp.cap_known)
+    h.write_u64(inp.cap_granted)
+    return h.finalize()
+}
+
+/// P4: `def_borrow` (BorrowDigest)
+pub fn compute_def_borrow(inp: DefBorrowInput) -> Digest {
+    let mut h = canon_hasher_new("projection/Borrow")
+    h.write_digest(inp.pkg_key.digest)
+    h.write_digest(inp.symbol_key.digest)
+    h.write_u8(inp.return_origin)
+    h.write_u16(inp.source_param)
+    h.write_digest(inp.return_path_digest)
+    h.write_u8(inp.invalidation_mask)
+    h.write_u8(inp.precondition_mask)
+    h.write_u8(inp.exit_drop_mask)
+    h.write_digest(inp.cleanup_order_digest)
+    h.write_u8(inp.cancel_quiescent)
+    h.write_bool(inp.requires_pin)
+    h.write_bool(inp.requires_write_settlement)
+    h.write_u16(inp.unknown_flags)
+    return h.finalize()
+}
+
+/// P5: `def_effects` (EffectDigest)
+pub fn compute_def_effects(owner: Digest, s: EffectSummary) -> Digest {
+    let mut h = canon_hasher_new("projection/Effect")
+    h.write_digest(owner)
+    h.write_u8(s.may & EFF_ALL_MASK)
+    h.write_u8(s.unknown & EFF_ALL_MASK)
+    h.write_u8(s.guarantees & EFF_ALL_MASK)
+    h.write_u8(s.positive & EFF_ALL_MASK)
+    h.write_u16(s.effects_of)
+    h.write_u16(s.cb_dep_io)
+    h.write_u16(s.cb_dep_mut)
+    h.write_u16(s.cb_dep_alloc)
+    h.write_u16(s.cb_dep_suspend)
+    h.write_u16(s.cb_dep_panic)
+    h.write_u8(s.may_block)
+    h.write_u8(s.trap_free)
+    h.write_u32(s.policy_version)
+    return h.finalize()
+}
+
+/// P6: `def_generics` (TemplateDigest)
+pub fn compute_def_generics(inp: DefTemplateInput) -> Digest {
+    let mut h = canon_hasher_new("projection/Template")
+    h.write_digest(inp.def_key.digest)
+    h.write_digest(inp.sig_digest)
+    h.write_u16(inp.generic_arity)
+    h.write_digest(inp.tree_digest)
+    h.write_digest(inp.free_bindings_digest)
+    h.write_digest(inp.constraints_digest)
+    h.write_u32(inp.spec_version)
+    return h.finalize()
+}
+
+/// P7: `def_trait_impls` (ImplSetDigest)
+pub fn compute_def_trait_impls(inp: DefImplSetInput) -> Digest {
+    let mut h = canon_hasher_new("projection/ImplSet")
+    h.write_digest(inp.trait_key.digest)
+    h.write_digest(inp.receiver_head)
+    h.write_digest(inp.visibility_domain)
+    h.write_u32(inp.impl_count)
+    h.write_digest(inp.impl_identities_digest)
+    h.write_digest(inp.assoc_bindings_digest)
+    h.write_bool(inp.ambiguous)
+    h.write_bool(inp.has_inherent_override)
+    return h.finalize()
+}
+
+/// P8: `def_contract` (ContractDigest)
+pub fn compute_def_contract(inp: DefContractInput) -> Digest {
+    let mut h = canon_hasher_new("projection/Contract")
+    h.write_digest(inp.subject.digest)
+    h.write_digest(inp.requires_digest)
+    h.write_digest(inp.ensures_digest)
+    h.write_digest(inp.invariant_digest)
+    h.write_digest(inp.frame_digest)
+    h.write_u32(inp.version)
+    return h.finalize()
+}
+
+/// P9: `def_verify_summary` (ProofDigest)
+pub fn compute_def_verify_summary(inp: DefVerifyInput) -> Digest {
+    let mut h = canon_hasher_new("projection/Proof")
+    h.write_digest(inp.obligation_digest)
+    h.write_digest(inp.contract_digest)
+    h.write_digest(inp.env_digest)
+    h.write_digest(inp.solver_digest)
+    h.write_digest(inp.quarantine_digest)
+    h.write_u8(inp.verdict)
+    h.write_bool(inp.manager_authorized)
+    h.write_bool(inp.pco_elided)
+    return h.finalize()
+}
+
+/// P10: `def_body_hir` (BodyDigest) — excludes whitespace/comments/non-semantic spans!
+pub fn compute_def_body_hir(inp: DefBodyInput) -> Digest {
+    let mut h = canon_hasher_new("projection/Body")
+    h.write_digest(inp.def_key.digest)
+    h.write_digest(inp.hir_tree_digest)
+    h.write_digest(inp.free_refs_digest)
+    h.write_digest(inp.ct_results_digest)
+    h.write_digest(inp.hygiene_scope_digest)
+    return h.finalize()
+}
+
+/// P11: `def_pir_summary` (CodegenDigest)
+pub fn compute_def_pir_summary(inp: DefCodegenInput) -> Digest {
+    let mut h = canon_hasher_new("projection/Codegen")
+    h.write_digest(inp.unit_key)
+    h.write_digest(inp.body_digest)
+    h.write_digest(inp.consumed_abi_digest)
+    h.write_digest(inp.consumed_layout_digest)
+    h.write_digest(inp.consumed_borrow_digest)
+    h.write_digest(inp.consumed_effect_digest)
+    h.write_digest(inp.consumed_proof_digest)
+    h.write_digest(inp.cgu_owner_pkg.digest)
+    h.write_u8(inp.opt_level)
+    h.write_digest(inp.target_abi)
+    return h.finalize()
+}
+
+/// Helper: `def_cgu_membership` (feeds P11 Codegen & CGU ownership)
+pub fn compute_def_cgu_membership(unit_key: Digest, owner_pkg: StablePkgKey, symbol: String) -> Digest {
+    let mut h = canon_hasher_new("query/def_cgu_membership")
+    h.write_digest(unit_key)
+    h.write_digest(owner_pkg.digest)
+    h.write_str(symbol)
+    return h.finalize()
+}
+
+/// P12: `def_debug` (DebugDigest) — observes source positions/comments/remaps only!
+pub fn compute_def_debug(inp: DefDebugInput) -> Digest {
+    let mut h = canon_hasher_new("projection/Debug")
+    h.write_digest(inp.file_digest)
+    h.write_u32(inp.line)
+    h.write_u32(inp.col)
+    h.write_digest(inp.remap_digest)
+    h.write_u32(inp.debug_format_version)
+    return h.finalize()
+}
+
+/// Standalone `def_const_value` (SDD-03 §4.3: ConstValue is independently keyed)
+pub fn compute_def_const_value(def_key: StableDefKey, type_digest: Digest, value_bytes: []u8, kind: u8) -> Digest {
+    let mut h = canon_hasher_new("query/ConstValue")
+    h.write_digest(def_key.digest)
+    h.write_digest(type_digest)
+    h.write_u8(kind)
+    h.write_bytes(value_bytes)
+    return h.finalize()
+}
+
+// ── Guarantee Checking (SDD-03 §7.1) ─────────────────────────────────────────
+
+pub fn check_effect_guarantee_diag(s: EffectSummary) -> u32 {
+    let effective = (s.may | s.unknown) & EFF_ALL_MASK
+    if (s.guarantees & EFF_IO) != 0 && (effective & EFF_IO) != 0 {
+        return DIAG_NO_IO_VIOLATION
+    }
+    if (s.guarantees & EFF_ALLOC) != 0 && (effective & EFF_ALLOC) != 0 {
+        return DIAG_NO_ALLOC_VIOLATION
+    }
+    if (s.guarantees & EFF_SUSPEND) != 0 && (effective & EFF_SUSPEND) != 0 {
+        return DIAG_NO_SUSPEND_VIOLATION
+    }
+    if (s.guarantees & EFF_PANIC) != 0 && (effective & EFF_PANIC) != 0 {
+        return DIAG_NO_PANIC_VIOLATION
+    }
+    // @pure implies no I/O and no global mutation (bits 0 and 1)
+    if (s.guarantees & (EFF_IO | EFF_GLOBAL_MUT)) == (EFF_IO | EFF_GLOBAL_MUT)
+        && (effective & EFF_GLOBAL_MUT) != 0 {
+        return DIAG_PURE_VIOLATION
+    }
+    return DIAG_OK
+}
+
+// ── Fresh-Seed Tarjan Effect SCC Solver (SDD-03 §7.1) ────────────────────────
+
+pub struct EffectCallEdge {
+    pub from: i64,
+    pub to: i64,
+}
+
+pub struct EffectSccSolveResult {
+    pub scc_id: Vec[i64],
+    pub scc_count: i64,
+    pub solved_may: Vec[u8],
+    pub scc_executions: u64,
+    pub members_solved: u64,
+}
+
+/// Deterministic Tarjan SCC decomposition + fresh-seed least fixed-point solve.
+/// Never initializes from a previous inferred effect mask — so removing a sole
+/// effect source or splitting an SCC ALWAYS clears stale bits (M08/M09)!
+pub fn solve_effect_sccs_fresh(
+    node_count: i64,
+    direct_seeds: []u8,
+    edges: []EffectCallEdge
+) -> EffectSccSolveResult {
+    // Build adjacency list using flat CSR-style offsets
+    let mut out_deg = Vec[i64].with_capacity(node_count)
+    defer out_deg.drop()
+    let mut i: i64 = 0
+    while i < node_count {
+        out_deg.push(0)
+        i += 1
+    }
+    let mut ei: i64 = 0
+    while ei < edges.len() {
+        let e = edges[ei]
+        if e.from >= 0 && e.from < node_count && e.to >= 0 && e.to < node_count {
+            let fi = e.from
+            out_deg.set(fi, out_deg.index_get(fi) + 1)
+        }
+        ei += 1
+    }
+    let mut adj_off = Vec[i64].with_capacity(node_count + 1)
+    defer adj_off.drop()
+    adj_off.push(0)
+    i = 0
+    while i < node_count {
+        adj_off.push(adj_off.index_get(i) + out_deg.index_get(i))
+        i += 1
+    }
+    let total_edges = adj_off.index_get(node_count)
+    let mut adj_cur = Vec[i64].with_capacity(node_count)
+    defer adj_cur.drop()
+    let mut adj_to = Vec[i64].with_capacity(total_edges)
+    defer adj_to.drop()
+    i = 0
+    while i < node_count {
+        adj_cur.push(adj_off.index_get(i))
+        i += 1
+    }
+    i = 0
+    while i < total_edges {
+        adj_to.push(0)
+        i += 1
+    }
+    ei = 0
+    while ei < edges.len() {
+        let e = edges[ei]
+        if e.from >= 0 && e.from < node_count && e.to >= 0 && e.to < node_count {
+            let pos = adj_cur.index_get(e.from)
+            adj_to.set(pos, e.to)
+            adj_cur.set(e.from, pos + 1)
+        }
+        ei += 1
+    }
+
+    // Iterative Tarjan's SCC algorithm
+    let mut index_num = Vec[i64].with_capacity(node_count)
+    defer index_num.drop()
+    let mut lowlink = Vec[i64].with_capacity(node_count)
+    defer lowlink.drop()
+    let mut on_stack = Vec[bool].with_capacity(node_count)
+    defer on_stack.drop()
+    let mut scc_id = Vec[i64].with_capacity(node_count)
+    let mut tstack = Vec[i64].with_capacity(node_count)
+    defer tstack.drop()
+    let mut call_node = Vec[i64].with_capacity(node_count)
+    defer call_node.drop()
+    let mut call_edge = Vec[i64].with_capacity(node_count)
+    defer call_edge.drop()
+
+    i = 0
+    while i < node_count {
+        index_num.push(-1)
+        lowlink.push(0)
+        on_stack.push(false)
+        scc_id.push(-1)
+        i += 1
+    }
+
+    let mut next_idx: i64 = 0
+    let mut scc_count: i64 = 0
+    let mut start: i64 = 0
+    while start < node_count {
+        if index_num.index_get(start) == -1 {
+            index_num.set(start, next_idx)
+            lowlink.set(start, next_idx)
+            next_idx += 1
+            tstack.push(start)
+            on_stack.set(start, true)
+            call_node.push(start)
+            call_edge.push(adj_off.index_get(start))
+
+            while call_node.len() > 0 {
+                let top = call_node.len() - 1
+                let u = call_node.index_get(top)
+                let cur_e = call_edge.index_get(top)
+                let end_e = adj_off.index_get(u + 1)
+                if cur_e < end_e {
+                    call_edge.set(top, cur_e + 1)
+                    let v = adj_to.index_get(cur_e)
+                    if index_num.index_get(v) == -1 {
+                        index_num.set(v, next_idx)
+                        lowlink.set(v, next_idx)
+                        next_idx += 1
+                        tstack.push(v)
+                        on_stack.set(v, true)
+                        call_node.push(v)
+                        call_edge.push(adj_off.index_get(v))
+                    } else if on_stack.index_get(v) {
+                        let lu = lowlink.index_get(u)
+                        let iv = index_num.index_get(v)
+                        if iv < lu {
+                            lowlink.set(u, iv)
+                        }
+                    }
+                } else {
+                    let _ = call_node.pop()
+                    let _ = call_edge.pop()
+                    if lowlink.index_get(u) == index_num.index_get(u) {
+                        while true {
+                            let w = tstack.pop() ?? 0
+                            on_stack.set(w, false)
+                            scc_id.set(w, scc_count)
+                            if w == u {
+                                break
+                            }
+                        }
+                        scc_count += 1
+                    }
+                    if call_node.len() > 0 {
+                        let p = call_node.index_get(call_node.len() - 1)
+                        let lp = lowlink.index_get(p)
+                        let lu = lowlink.index_get(u)
+                        if lu < lp {
+                            lowlink.set(p, lu)
+                        }
+                    }
+                }
+            }
+        }
+        start += 1
+    }
+
+    // Tarjan produces SCCs in reverse topological order (callees before callers!).
+    // Fresh-seed least fixed-point join over each SCC:
+    let mut scc_may = Vec[u8].with_capacity(scc_count)
+    defer scc_may.drop()
+    i = 0
+    while i < scc_count {
+        scc_may.push(0)
+        i += 1
+    }
+    i = 0
+    while i < node_count {
+        let s = scc_id.index_get(i)
+        let seed = if i < direct_seeds.len() { direct_seeds[i] & EFF_ALL_MASK } else { 0 }
+        scc_may.set(s, scc_may.index_get(s) | seed)
+        i += 1
+    }
+    // Propagate callee SCC bits into caller SCCs in callee-first order
+    let mut sid: i64 = 0
+    while sid < scc_count {
+        let mut u: i64 = 0
+        while u < node_count {
+            if scc_id.index_get(u) == sid {
+                let mut epos = adj_off.index_get(u)
+                let eend = adj_off.index_get(u + 1)
+                while epos < eend {
+                    let v = adj_to.index_get(epos)
+                    let sv = scc_id.index_get(v)
+                    scc_may.set(sid, scc_may.index_get(sid) | scc_may.index_get(sv))
+                    epos += 1
+                }
+            }
+            u += 1
+        }
+        sid += 1
+    }
+
+    let mut solved_may = Vec[u8].with_capacity(node_count)
+    i = 0
+    while i < node_count {
+        solved_may.push(scc_may.index_get(scc_id.index_get(i)))
+        i += 1
+    }
+
+    return EffectSccSolveResult {
+        scc_id: move scc_id,
+        scc_count: scc_count,
+        solved_may: move solved_may,
+        scc_executions: builtin.lossy_to[u64](scc_count),
+        members_solved: builtin.lossy_to[u64](node_count),
+    }
+}
+
+// ── Deterministic Generic Specialization Ownership (SDD-03 §7.4) ─────────────
+
+/// Choose the unique owning package for a shared monomorphization instance:
+/// - If `defining_pkg` is present and eligible, it always wins.
+/// - Otherwise, select the lexicographically minimum `StablePkgKey` in `requesters`.
+/// Completely independent of worker arrival/completion order!
+pub fn select_specialization_owner(
+    has_defining: bool,
+    defining_pkg: StablePkgKey,
+    requesters: []StablePkgKey
+) -> Option[StablePkgKey] {
+    if has_defining {
+        return Some(defining_pkg)
+    }
+    if requesters.len() == 0 {
+        return None
+    }
+    let mut best = requesters[0]
+    let mut i: i64 = 1
+    while i < requesters.len() {
+        let cur = requesters[i]
+        if digest_cmp(cur.digest, best.digest) < 0 {
+            best = cur
+        }
+        i += 1
+    }
+    return Some(best)
+}
+
+// ── 13-Projection Pipeline Wired Directly to QueryDb v2 ──────────────────────
+
+/// Represents a single definition's projection query entry IDs inside a `QueryDb`.
+@derive(Clone, Debug)
+pub struct DefProjectionHandles {
+    pub def_key: StableDefKey,
+    pub pkg_key: StablePkgKey,
+    pub input_entry: EntryId,
+    pub pkg_exports_entry: EntryId,   // P0
+    pub sig_entry: EntryId,           // P1
+    pub layout_entry: EntryId,        // P2
+    pub ownership_entry: EntryId,     // P3
+    pub borrow_entry: EntryId,        // P4
+    pub effects_entry: EntryId,       // P5
+    pub generics_entry: EntryId,      // P6
+    pub trait_impls_entry: EntryId,   // P7
+    pub contract_entry: EntryId,      // P8
+    pub verify_entry: EntryId,        // P9
+    pub body_entry: EntryId,          // P10
+    pub pir_entry: EntryId,           // P11
+    pub debug_entry: EntryId,         // P12
+}
+
+pub fn register_def_projections(
+    mut db: QueryDb,
+    def_id: DefId,
+    pkg_id: PkgId,
+    def_key: StableDefKey,
+    pkg_key: StablePkgKey
+) -> DefProjectionHandles {
+    let inp_e = db.intern_entry(query_key_for_def(QueryKind.DefBodyInput, def_id, def_key))
+    let p0 = db.intern_entry(query_key_for_pkg(QueryKind.PkgExportIndex, pkg_id, pkg_key))
+    let p1 = db.intern_entry(query_key_for_def(QueryKind.DefSig, def_id, def_key))
+    let p2 = db.intern_entry(query_key_for_def(QueryKind.DefTypeLayout, def_id, def_key))
+    let p3 = db.intern_entry(query_key_for_def(QueryKind.TypeOwnership, def_id, def_key))
+    let p4 = db.intern_entry(query_key_for_def(QueryKind.BorrowProjection, def_id, def_key))
+    let p5 = db.intern_entry(query_key_for_def(QueryKind.DefEffects, def_id, def_key))
+    let p6 = db.intern_entry(query_key_for_def(QueryKind.DefGenerics, def_id, def_key))
+    let p7 = db.intern_entry(query_key_for_def(QueryKind.DefTraitImpls, def_id, def_key))
+    let p8 = db.intern_entry(query_key_for_def(QueryKind.DefContract, def_id, def_key))
+    let p9 = db.intern_entry(query_key_for_def(QueryKind.DefVerifySummary, def_id, def_key))
+    let p10 = db.intern_entry(query_key_for_def(QueryKind.DefBodyHir, def_id, def_key))
+    let p11 = db.intern_entry(query_key_for_def(QueryKind.DefPirSummary, def_id, def_key))
+    let p12 = db.intern_entry(query_key_for_def(QueryKind.DefDebug, def_id, def_key))
+    return DefProjectionHandles {
+        def_key: def_key,
+        pkg_key: pkg_key,
+        input_entry: inp_e,
+        pkg_exports_entry: p0,
+        sig_entry: p1,
+        layout_entry: p2,
+        ownership_entry: p3,
+        borrow_entry: p4,
+        effects_entry: p5,
+        generics_entry: p6,
+        trait_impls_entry: p7,
+        contract_entry: p8,
+        verify_entry: p9,
+        body_entry: p10,
+        pir_entry: p11,
+        debug_entry: p12,
+    }
+}
+
+/// Helper: evaluate a single projection query entry in `db` with exact early-cutoff
+/// backdating and optional dependency list.
+///
+/// If the node's own computed digest changed relative to its previous value
+/// (because its direct source input changed), we re-commit through `begin_compute`
+/// + `commit_execution` so downstream red-green checks observe the real change;
+/// if the digest is unchanged AND all recorded dependencies are green, we take
+/// the green/early-cutoff fast path with zero redundant execution!
+pub fn eval_projection_node(
+    mut db: QueryDb,
+    entry: EntryId,
+    proj: ProjectionKind,
+    digest: Digest,
+    ordered_deps: []DepEdge,
+    payload_val: i64,
+    is_body_check: bool
+) -> CommitOutcome {
+    let pidx = projection_index(proj)
+    let cur = db.get_node(entry)
+    let input_unchanged = is_state_verified(cur.state) && digest_eq(cur.value_digest, digest)
+    if input_unchanged && db.try_mark_green(entry) {
+        db.stats.projection_cutoffs[pidx] += 1
+        return CommitOutcome.EarlyCutoff
+    }
+    let ticket = match db.begin_compute(entry, false) {
+        Ok(t) => t,
+        Err(_) => return CommitOutcome.Superseded,
+    }
+    if is_body_check {
+        db.stats.body_typecheck_executions += 1
+    }
+    let mut pp: [13]bool = [false; 13]
+    let mut pd: [13]Digest = [digest_zero(); 13]
+    pp[pidx] = true
+    pd[pidx] = digest
+    return db.commit_execution(
+        entry, ticket, digest, pp, pd, ordered_deps, payload_val, true, 0
+    )
+}
+
+/// Evaluate ALL 13 projections for a definition into `db`, with accurate
+/// projection-level dependency edges so downstream callers observing only
+/// `Signature` (P1) / `Borrow` (P4) / `Effect` (P5) / `Layout` (P2) / `Ownership` (P3)
+/// cut off with ZERO recomputation when only `Body` (P10) changes!
+pub struct All13Inputs {
+    pub exports: PkgExportInput,
+    pub sig: DefSigInput,
+    pub layout: DefLayoutInput,
+    pub ownership: DefOwnershipInput,
+    pub borrow: DefBorrowInput,
+    pub effects: EffectSummary,
+    pub generics: DefTemplateInput,
+    pub impls: DefImplSetInput,
+    pub contract: DefContractInput,
+    pub verify: DefVerifyInput,
+    pub body: DefBodyInput,
+    pub opt_level: u8,
+    pub debug: DefDebugInput,
+}
+
+pub struct All13Digests {
+    pub digests: [13]Digest,
+}
+
+pub fn eval_all_13_projections(
+    mut db: QueryDb,
+    h: DefProjectionHandles,
+    inp: All13Inputs
+) -> All13Digests {
+    let empty_deps: [0]DepEdge = []
+
+    // Input anchor for body edits
+    let _ = db.set_input(db.get_node(h.input_entry).key, inp.body.hir_tree_digest, 0, true)
+
+    // P0: pkg_exports_index
+    let d0 = compute_pkg_exports_index(inp.exports)
+    let _ = eval_projection_node(mut db, h.pkg_exports_entry, ProjectionKind.NameSet, d0, empty_deps.as_slice(), 0, false)
+
+    // P1: def_sig (depends on P0 namespace, NOT body!)
+    let d1 = compute_def_sig(inp.sig)
+    let sig_deps: [1]DepEdge = [dep_projected(h.pkg_exports_entry, ProjectionKind.NameSet, db.get_node(h.pkg_exports_entry).value_digest)]
+    let _ = eval_projection_node(mut db, h.sig_entry, ProjectionKind.Signature, d1, sig_deps.as_slice(), 1, false)
+
+    // P2: def_type_layout
+    let d2 = compute_def_type_layout(inp.layout)
+    let _ = eval_projection_node(mut db, h.layout_entry, ProjectionKind.Layout, d2, empty_deps.as_slice(), builtin.bitcast[i64](inp.layout.size), false)
+
+    // P3: def_ownership
+    let d3 = compute_def_ownership(inp.ownership)
+    let _ = eval_projection_node(mut db, h.ownership_entry, ProjectionKind.Ownership, d3, empty_deps.as_slice(), 0, false)
+
+    // P4: def_borrow (can change even when P1 sig is unchanged!)
+    let d4 = compute_def_borrow(inp.borrow)
+    let b_deps: [1]DepEdge = [dep_value(h.input_entry, inp.body.hir_tree_digest)]
+    let _ = eval_projection_node(mut db, h.borrow_entry, ProjectionKind.Borrow, d4, b_deps.as_slice(), builtin.to[i64](inp.borrow.source_param), false)
+
+    // P5: def_effects
+    let d5 = compute_def_effects(h.def_key.digest, inp.effects)
+    let e_deps: [1]DepEdge = [dep_value(h.input_entry, inp.body.hir_tree_digest)]
+    let _ = eval_projection_node(mut db, h.effects_entry, ProjectionKind.Effect, d5, e_deps.as_slice(), builtin.to[i64](inp.effects.may), false)
+
+    // P6: def_generics (Finding #2: propagate freshly computed d1 into template sig_digest!)
+    let mut ginp = inp.generics
+    ginp.sig_digest = d1
+    let d6 = compute_def_generics(ginp)
+    let g_deps: [1]DepEdge = [dep_projected(h.sig_entry, ProjectionKind.Signature, d1)]
+    let _ = eval_projection_node(mut db, h.generics_entry, ProjectionKind.Template, d6, g_deps.as_slice(), builtin.to[i64](ginp.generic_arity), false)
+
+    // P7: def_trait_impls
+    let d7 = compute_def_trait_impls(inp.impls)
+    let _ = eval_projection_node(mut db, h.trait_impls_entry, ProjectionKind.ImplSet, d7, empty_deps.as_slice(), builtin.to[i64](inp.impls.impl_count), false)
+
+    // P8: def_contract
+    let d8 = compute_def_contract(inp.contract)
+    let _ = eval_projection_node(mut db, h.contract_entry, ProjectionKind.Contract, d8, empty_deps.as_slice(), 0, false)
+
+    // P9: def_verify_summary (depends on contract P8)
+    let mut vinp = inp.verify
+    vinp.contract_digest = d8
+    let d9 = compute_def_verify_summary(vinp)
+    let v_deps: [1]DepEdge = [dep_projected(h.contract_entry, ProjectionKind.Contract, d8)]
+    let _ = eval_projection_node(mut db, h.verify_entry, ProjectionKind.Proof, d9, v_deps.as_slice(), builtin.to[i64](vinp.verdict), false)
+
+    // P10: def_body_hir (the ONLY projection incremented as body_typecheck_executions on leaf body edit!)
+    let d10 = compute_def_body_hir(inp.body)
+    let body_deps: [2]DepEdge = [
+        dep_value(h.input_entry, inp.body.hir_tree_digest),
+        dep_projected(h.sig_entry, ProjectionKind.Signature, d1),
+    ]
+    let _ = eval_projection_node(mut db, h.body_entry, ProjectionKind.Body, d10, body_deps.as_slice(), 10, true)
+
+    // P11: def_pir_summary (depends on body P10 + layout P2 + borrow P4 + effects P5 + verify P9)
+    let cg_inp = DefCodegenInput {
+        unit_key: h.def_key.digest,
+        body_digest: d10,
+        consumed_abi_digest: compute_def_abi_plan(h.def_key, d2, inp.sig.calling_conv, inp.layout.abi_class),
+        consumed_layout_digest: d2,
+        consumed_borrow_digest: d4,
+        consumed_effect_digest: d5,
+        consumed_proof_digest: d9,
+        cgu_owner_pkg: h.pkg_key,
+        opt_level: inp.opt_level,
+        target_abi: inp.layout.target_abi,
+    }
+    let d11 = compute_def_pir_summary(cg_inp)
+    let pir_deps: [5]DepEdge = [
+        dep_projected(h.body_entry, ProjectionKind.Body, d10),
+        dep_projected(h.layout_entry, ProjectionKind.Layout, d2),
+        dep_projected(h.borrow_entry, ProjectionKind.Borrow, d4),
+        dep_projected(h.effects_entry, ProjectionKind.Effect, d5),
+        dep_projected(h.verify_entry, ProjectionKind.Proof, d9),
+    ]
+    let _ = eval_projection_node(mut db, h.pir_entry, ProjectionKind.Codegen, d11, pir_deps.as_slice(), 11, false)
+
+    // P12: def_debug (isolated from semantic projections!)
+    let d12 = compute_def_debug(inp.debug)
+    let _ = eval_projection_node(mut db, h.debug_entry, ProjectionKind.Debug, d12, empty_deps.as_slice(), builtin.to[i64](inp.debug.line), false)
+
+    return All13Digests {
+        digests: [d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12],
+    }
+}
+
+/// Evaluate a downstream caller that consumes its own `caller_body_digest` input
+/// AND only the semantic interface projections (`Signature`, `Layout`, `Ownership`,
+/// `Borrow`, `Effect`, `ImplSet`, `Contract`) of `callee` — NOT `callee`'s private
+/// `Body` or `Debug`!
+///
+/// Finding #1: `caller_body_digest` is recorded as an explicit input dependency
+/// and updated BEFORE `try_mark_green(caller_entry)`, so editing the caller's own
+/// body ALWAYS invalidates the caller and NEVER stays green.
+pub fn eval_caller_semantic_check(
+    mut db: QueryDb,
+    caller_entry: EntryId,
+    callee: DefProjectionHandles,
+    caller_body_digest: Digest
+) -> bool {
+    let caller_key = db.get_node(caller_entry).key
+    let caller_inp_key = query_key_for_def(
+        QueryKind.DefBodyInput,
+        caller_key.unit_id,
+        StableDefKey { digest: caller_key.stable }
+    )
+    let caller_inp_entry = db.set_input(caller_inp_key, caller_body_digest, 0, true)
+
+    // Try red-green first; if green, ZERO recomputation!
+    if db.try_mark_green(caller_entry) {
+        return false // green hit (no body typecheck!)
+    }
+    let ticket = match db.begin_compute(caller_entry, false) {
+        Ok(t) => t,
+        Err(_) => return false,
+    }
+    db.stats.body_typecheck_executions += 1
+    let d1 = db.get_node(callee.sig_entry).value_digest
+    let d2 = db.get_node(callee.layout_entry).value_digest
+    let d3 = db.get_node(callee.ownership_entry).value_digest
+    let d4 = db.get_node(callee.borrow_entry).value_digest
+    let d5 = db.get_node(callee.effects_entry).value_digest
+    let d7 = db.get_node(callee.trait_impls_entry).value_digest
+    let d8 = db.get_node(callee.contract_entry).value_digest
+    let deps: [8]DepEdge = [
+        dep_value(caller_inp_entry, caller_body_digest),
+        dep_projected(callee.sig_entry, ProjectionKind.Signature, d1),
+        dep_projected(callee.layout_entry, ProjectionKind.Layout, d2),
+        dep_projected(callee.ownership_entry, ProjectionKind.Ownership, d3),
+        dep_projected(callee.borrow_entry, ProjectionKind.Borrow, d4),
+        dep_projected(callee.effects_entry, ProjectionKind.Effect, d5),
+        dep_projected(callee.trait_impls_entry, ProjectionKind.ImplSet, d7),
+        dep_projected(callee.contract_entry, ProjectionKind.Contract, d8),
+    ]
+    let mut h = canon_hasher_new("caller-sema")
+    h.write_digest(caller_body_digest)
+    h.write_digest(d1)
+    h.write_digest(d2)
+    h.write_digest(d3)
+    h.write_digest(d4)
+    h.write_digest(d5)
+    h.write_digest(d7)
+    h.write_digest(d8)
+    let out_d = h.finalize()
+    let _ = db.commit_value(caller_entry, ticket, out_d, deps.as_slice(), 1, true)
+    return true // recomputed
+}
