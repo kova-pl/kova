@@ -1259,6 +1259,20 @@ fn hir_pat_binds_linear(hir: TypedHir, pat_id: PatId) -> bool {
     return false
 }
 
+fn const_int_fits_target_kind(kind: u8, v: i64) -> bool {
+    if kind == HIR_TY_I8 { return v >= -128 && v <= 127 }
+    if kind == HIR_TY_I16 { return v >= -32768 && v <= 32767 }
+    if kind == HIR_TY_I32 { return v >= -2147483648 && v <= 2147483647 }
+    if kind == HIR_TY_I64 || kind == HIR_TY_I128 { return true }
+    if kind == HIR_TY_U8 { return v >= 0 && v <= 255 }
+    if kind == HIR_TY_U16 { return v >= 0 && v <= 65535 }
+    if kind == HIR_TY_U32 { return v >= 0 && v <= 4294967295 }
+    if kind == HIR_TY_U64 || kind == HIR_TY_U128 { return v >= 0 }
+    if kind == HIR_TY_ISIZE { return v >= -2147483648 && v <= 2147483647 }
+    if kind == HIR_TY_USIZE { return v >= 0 && v <= 2147483647 }
+    return false
+}
+
 pub fn extract_const_int_expr(hir: TypedHir, expr_id: ExprId) -> (bool, i64) {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return (false, 0) }
     let e = hir.exprs.index_get(hir_i64(expr_id))
@@ -1278,14 +1292,30 @@ pub fn extract_const_int_expr(hir: TypedHir, expr_id: ExprId) -> (bool, i64) {
         return (false, 0)
     }
     if e.kind == HIR_EXPR_CAST {
-        if hir.pool.is_int(e.type_id) {
-            return extract_const_int_expr(hir, e.data0)
+        if hir.pool.is_int(e.type_id) && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+            let inner = hir.exprs.index_get(hir_i64(e.data0))
+            if hir.pool.is_int(inner.type_id) {
+                let (ok, v) = extract_const_int_expr(hir, e.data0)
+                if ok {
+                    let inner_kind = hir.pool.type_row(inner.type_id).kind
+                    let inner_unsigned = (inner_kind >= HIR_TY_U8 && inner_kind <= HIR_TY_U128) || inner_kind == HIR_TY_USIZE
+                    if inner_unsigned && v < 0 { return (false, 0) }
+                    if const_int_fits_target_kind(hir.pool.type_row(e.type_id).kind, v) {
+                        return (true, v)
+                    }
+                }
+            }
         }
         return (false, 0)
     }
     if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_MINUS {
         let (ok, v) = extract_const_int_expr(hir, e.data1)
-        if ok { return (true, -v) }
+        if ok {
+            if let Some(neg) = hir_checked_neg_i64(v) {
+                return (true, neg)
+            }
+        }
+        return (false, 0)
     }
     if e.kind == HIR_EXPR_BINARY {
         let op = hir_i64(e.data0)
@@ -1294,9 +1324,12 @@ pub fn extract_const_int_expr(hir: TypedHir, expr_id: ExprId) -> (bool, i64) {
             if ok1 {
                 let (ok2, v2) = extract_const_int_expr(hir, e.data2)
                 if ok2 {
-                    if op == TOK_PLUS { return (true, v1 + v2) }
-                    if op == TOK_MINUS { return (true, v1 - v2) }
-                    return (true, v1 * v2)
+                    let res = if op == TOK_PLUS { hir_checked_add_i64(v1, v2) }
+                        else if op == TOK_MINUS { hir_checked_sub_i64(v1, v2) }
+                        else { hir_checked_mul_i64(v1, v2) }
+                    if let Some(v) = res {
+                        return (true, v)
+                    }
                 }
             }
         }
@@ -1357,9 +1390,16 @@ pub fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[H
             if e.data2 != HIR_NONE {
                 let (ok_e, ve) = extract_const_int_expr(hir, e.data2)
                 if ok_e {
-                    has_e = true
                     let is_incl = (e.data3 & hir_u32(builtin.to[i64](AST_FLAG_INCLUSIVE))) != 0
-                    e_val = if is_incl { ve + 1 } else { ve }
+                    if is_incl {
+                        if let Some(end_v) = hir_checked_add_i64(ve, 1) {
+                            has_e = true
+                            e_val = end_v
+                        }
+                    } else {
+                        has_e = true
+                        e_val = ve
+                    }
                 }
             }
             steps_out.push(HirPlaceStep {
