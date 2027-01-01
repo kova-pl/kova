@@ -429,6 +429,15 @@ class KpgoQualificationGatesTest(unittest.TestCase):
         r0_bad = _make_full_variant_data(d_digests=["diff", "same", "same"])
         self.assertFalse(self._eval(r0_bad)["gates"]["functional_parity"]["passed"])
 
+        # Variant B missing H5 must fail cleanly without KeyError!
+        b_missing = _make_full_variant_data()
+        del b_missing["B"]["workloads"]["H5"]
+        dec_b = self._eval(b_missing)
+        self.assertFalse(dec_b["promote"])
+        self.assertFalse(dec_b["gates"]["workload_matrix_complete"]["passed"])
+        self.assertFalse(dec_b["gates"]["rss_geomean_ratio"]["passed"])
+        self.assertIn("B:H5", dec_b["gates"]["rss_geomean_ratio"]["detail"])
+
         # Missing per-process RSS
         no_rss = _make_full_variant_data(a_rss=None, d_rss=None)
         self.assertFalse(self._eval(no_rss)["gates"]["rss_geomean_ratio"]["passed"])

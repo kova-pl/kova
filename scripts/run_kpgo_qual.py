@@ -418,7 +418,10 @@ def evaluate_promotion(
                 if vid not in variant_data:
                     rss_incomplete_workloads.append(f"{vid}:MISSING")
                     continue
-                winfo = variant_data[vid]["workloads"][wid]
+                winfo = variant_data[vid].get("workloads", {}).get(wid)
+                if not isinstance(winfo, Mapping):
+                    rss_incomplete_workloads.append(f"{vid}:{wid}")
+                    continue
                 wrss = winfo.get("median_rss_kb")
                 if winfo.get("rss_complete") is False or wrss is None or float(wrss) <= 0.0:
                     rss_incomplete_workloads.append(f"{vid}:{wid}")
