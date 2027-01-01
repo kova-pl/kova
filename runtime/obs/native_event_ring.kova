@@ -161,14 +161,15 @@ fn emit_to_ring(stub: i64, worker: i64, id: u32, mut event: NativeEvent) -> u32 
     let head = builtin.truncate[u32](published)
     let tail = atomic_load_u32(builtin.lossy_to[usize](worker + TAIL), .Acquire)
     let capacity = unsafe { ptr_load[u32](stub + RING_CAPACITY, 0) }
-    if head - tail == capacity {
+    if head.wrapping_sub(tail) == capacity {
         atomic_store_u64(publication, published + ((1 as u64) << 32), .Release)
         return DROPPED
     }
     event.worker_id = id
     event.event_kind = builtin.truncate[u16](event.site_id)
     unsafe { ptr_store[NativeEvent](ring_slot(stub, capacity, id, head), 0, event) }
-    atomic_store_u64(publication, published + 1, .Release)
+    let next_head = builtin.to[u64](head.wrapping_add(1))
+    atomic_store_u64(publication, (published & 0xffffffff00000000) | next_head, .Release)
     return RECORDED
 }
 
@@ -217,7 +218,7 @@ pub fn read_native_ring(stub: i64, id: u32, limit: u32, records: i64) -> NativeR
         state: READ_BUDGET_EXHAUSTED, count: 0 }
     let units = worker_page_units(worker)
     if units == 0 { return window }
-    let available = head - tail
+    let available = head.wrapping_sub(tail)
     let requested = if available < limit { available } else { limit }
     let count = if requested < units - 1 { requested } else { units - 1 }
     let remaining = units - 1 - count
@@ -225,10 +226,11 @@ pub fn read_native_ring(stub: i64, id: u32, limit: u32, records: i64) -> NativeR
     let capacity = unsafe { ptr_load[u32](stub + RING_CAPACITY, 0) }
     for i in 0..builtin.to[i64](count) {
         // The extended wire prefix is 28 bytes, so the destination may be unaligned.
-        native_copy(records + i * 64, ring_slot(stub, capacity, id, tail + builtin.lossy_to[u32](i)), 64)
+        native_copy(records + i * 64, ring_slot(stub, capacity, id, tail.wrapping_add(builtin.lossy_to[u32](i))), 64)
     }
-    atomic_store_u32(builtin.lossy_to[usize](worker + TAIL), tail + count, .Release)
-    if tail + count == head { window.state = READ_DONE }
+    let next_tail = tail.wrapping_add(count)
+    atomic_store_u32(builtin.lossy_to[usize](worker + TAIL), next_tail, .Release)
+    if next_tail == head { window.state = READ_DONE }
     else if remaining >= 2 { window.state = READ_MORE }
     window.count = count
     return window
