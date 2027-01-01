@@ -32,7 +32,7 @@ fn mcp_cli_file(path: String, limit: ByteSize) -> Result[String, String] {
     return Ok(text)
 }
 
-fn mcp_cli_read(buffer: Bytes, continuation: Bytes) -> Result[Option[String], String] {
+fn mcp_cli_read(mut buffer: Bytes, mut continuation: Bytes) -> Result[Option[String], String] {
     let count = unsafe { keel_rt_host_read(0, buffer.as_mut_ptr(), 4096) }
     if count < 0 { return Err("cannot read MCP stdin") }
     if count == 0 { return Ok(None) }
@@ -76,17 +76,17 @@ fn mcp_cli_write(text: String) -> Result[void, String] {
     return Ok(void)
 }
 
-fn mcp_cli_step(session: McpRepl, framing: McpFraming, buffer: Bytes, continuation: Bytes,
+fn mcp_cli_step(workspace: McpHir, mut session: McpRepl, framing: McpFraming, mut buffer: Bytes, mut continuation: Bytes,
     pending: String) -> Result[Option[String], String] {
-    if let Some(frame) = (try mcp_decode_frame(framing, pending)) {
+    if let Some(frame) = mcp_decode_frame(framing, pending)? {
         if frame.consumed > MCP_INPUT_LIMIT { return Err("MCP stdin frame exceeds 1 MiB") }
-        let exchange = try mcp_repl_exchange_frame(session, framing, frame)
-        if let Some(response) = exchange.response { try mcp_cli_write(response) }
+        let exchange = mcp_repl_exchange_frame(workspace, mut session, framing, frame)?
+        if let Some(response) = exchange.response { mcp_cli_write(response)? }
         if exchange.stop { return Ok(None) }
         return Ok(Some(byte_slice(pending, exchange.consumed, byte_len(pending))))
     }
     if byte_len(pending) >= MCP_INPUT_LIMIT { return Err("MCP stdin frame exceeds 1 MiB") }
-    let Some(chunk) = (try mcp_cli_read(buffer, continuation)) else {
+    let Some(chunk) = mcp_cli_read(mut buffer, mut continuation)? else {
         if pending != "" { return Err("truncated MCP stdin frame") }
         return Ok(None)
     }
@@ -94,8 +94,8 @@ fn mcp_cli_step(session: McpRepl, framing: McpFraming, buffer: Bytes, continuati
 }
 
 fn mcp_cli_copy(session: McpRepl) -> McpRepl {
-    let fresh = mcp_repl_open(session.workspace)
-    for binding in session.bindings {
+    let mut fresh = mcp_repl_open()
+    for binding in session.bindings.as_slice() {
         fresh.bindings.push(McpBinding { name: binding.name + "", value: binding.value + "" })
     }
     return fresh
@@ -103,19 +103,17 @@ fn mcp_cli_copy(session: McpRepl) -> McpRepl {
 
 fn mcp_cli_serve(workspace: McpHir, framing: McpFraming) -> Result[void, String] {
     unsafe { keel_rt_host_binary_stdio() }
-    let buffer = Bytes.with_capacity(4099) catch { return Err("cannot allocate MCP input buffer") }
-    defer buffer.destroy()
-    let continuation = Bytes.with_capacity(1) catch { return Err("cannot allocate MCP input buffer") }
-    defer continuation.destroy()
+    let mut buffer = Bytes.with_capacity(4099)
+    let mut continuation = Bytes.with_capacity(1)
     continuation.set_len(1)
     let mut arena = ArenaMgr.create(ByteSize.b(268435456))
-    let mut session = with (mem: arena) { mcp_repl_open(workspace) }
+    let mut session = with (mem: arena) { mcp_repl_open() }
     let mut pending = ""
     while true {
-        let result = with (mem: arena) { mcp_cli_step(session, framing, buffer, continuation, pending) }
+        let result = with (mem: arena) { mcp_cli_step(workspace, mut session, framing, mut buffer, mut continuation, pending) }
         let next = result catch message {
             let escaped = message + ""
-            mcp_repl_close(session)
+            mcp_repl_close(move session)
             arena.destroy()
             return Err(escaped)
         }
@@ -124,14 +122,13 @@ fn mcp_cli_serve(workspace: McpHir, framing: McpFraming) -> Result[void, String]
         if arena.used() > 8388608 {
             let fresh = ArenaMgr.create(ByteSize.b(268435456))
             let (copy, tail) = with (mem: fresh) { (mcp_cli_copy(session), pending + "") }
-            mcp_repl_close(session)
+            session = copy
             arena.destroy()
             arena = fresh
-            session = copy
             pending = tail
         }
     }
-    mcp_repl_close(session)
+    mcp_repl_close(move session)
     arena.destroy()
     return Ok(void)
 }
@@ -145,8 +142,7 @@ fn mcp_cli_run(args: Vec[String]) -> Result[void, String] {
     let mut snapshot_path = ""
     let mut eval: Option[String] = None
     let mut framing = McpFraming.ContentLength
-    let sources = Vec[McpSourceArg].new()
-    defer sources.destroy()
+    let mut sources = Vec[McpSourceArg].new()
     let mut i = 1
     while i < args.len() {
         let arg = args.index_get(i)
@@ -159,27 +155,27 @@ fn mcp_cli_run(args: Vec[String]) -> Result[void, String] {
             framing = McpFraming.LineJson
             continue
         }
-        let Some(value) = args.get(i) else { return Err(MCP_USAGE) }
+        if i >= args.len() { return Err(MCP_USAGE) }
+        let value = args.index_get(i)
         i += 1
         if arg == "--snapshot" { snapshot_path = value }
         else if arg == "--eval" { eval = Some(value) }
         else if arg == "--source" {
-            let Some(path) = args.get(i) else { return Err(MCP_USAGE) }
+            if i >= args.len() { return Err(MCP_USAGE) }
+            let path = args.index_get(i)
             sources.push(McpSourceArg { name: value, path: path })
             i += 1
         } else { return Err("unknown MCP option: " + arg) }
     }
     if snapshot_path == "" { return Err(MCP_USAGE) }
-    let snapshot = try mcp_cli_file(snapshot_path, ByteSize.b(67108864))
-    let workspace = try mcp_hir_open(snapshot)
-    defer mcp_hir_close(workspace)
-    for source in sources {
-        mcp_hir_add_source(workspace, source.name, try mcp_cli_file(source.path, ByteSize.b(16777216)))
+    let snapshot = mcp_cli_file(snapshot_path, ByteSize.b(67108864))?
+    let mut workspace = mcp_hir_open(snapshot)?
+    for source in sources.as_slice() {
+        mcp_hir_add_source(mut workspace, source.name, mcp_cli_file(source.path, ByteSize.b(16777216))?)
     }
     if let Some(code) = eval {
-        let session = mcp_repl_open(workspace)
-        defer mcp_repl_close(session)
-        println(try mcp_repl_eval(session, code, None, None))
+        let mut session = mcp_repl_open()
+        println(mcp_repl_eval(workspace, mut session, code, None, None)?)
         return Ok(void)
     }
     return mcp_cli_serve(workspace, framing)
@@ -187,7 +183,6 @@ fn mcp_cli_run(args: Vec[String]) -> Result[void, String] {
 
 fn main() -> i64 {
     let args = current_args()
-    defer args.destroy()
     mcp_cli_run(args) catch message {
         eprintln(message)
         return 1

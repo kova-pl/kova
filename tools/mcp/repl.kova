@@ -14,7 +14,6 @@ struct McpBinding {
 }
 
 pub struct McpRepl {
-    workspace: McpHir,
     bindings: Vec[McpBinding],
 }
 
@@ -33,12 +32,11 @@ const HIR_HELP: String = "k.hir.refs(target, {access?: string[]}), k.hir.impls(t
 const REPL_HELP: String = "Use one k.hir call with JSON arguments per cell. Bind results with let name = k.hir... or const name = k.hir..., and read them by name. Session functions are k.info(), k.help(), k.vars(), and k.clear(name?)."
 
 // The caller owns the workspace and keeps it alive through the session.
-pub fn mcp_repl_open(workspace: McpHir) -> McpRepl {
-    return McpRepl { workspace: workspace, bindings: Vec[McpBinding].new() }
+pub fn mcp_repl_open() -> McpRepl {
+    return McpRepl { bindings: Vec[McpBinding].new() }
 }
 
-pub fn mcp_repl_close(session: McpRepl) -> void {
-    session.bindings.destroy()
+pub fn mcp_repl_close(move session: McpRepl) -> void {
 }
 
 fn repl_identifier(name: String) -> bool {
@@ -58,20 +56,19 @@ fn repl_binding(session: McpRepl, name: String) -> Option[i64] {
     return None
 }
 
-fn repl_store(session: McpRepl, name: String, value: String) -> Result[void, String] {
+fn repl_store(mut session: McpRepl, name: String, value: String) -> Result[void, String] {
     if byte_len(value) > MAX_BOUND_BYTES { return Err("result exceeds the binding size limit") }
-    let mut bindings = session.bindings
     let binding = McpBinding { name: name, value: value }
     if let Some(index) = repl_binding(session, name) {
-        bindings.index_set(index, binding)
+        session.bindings.index_set(index, binding)
         return Ok(void)
     }
-    if bindings.len() >= MAX_BINDINGS { return Err("session binding limit reached") }
-    bindings.push(binding)
+    if session.bindings.len() >= MAX_BINDINGS { return Err("session binding limit reached") }
+    session.bindings.push(binding)
     return Ok(void)
 }
 
-fn repl_arguments(text: String, args: Vec[String]) -> Result[void, String] {
+fn repl_arguments(text: String, mut args: Vec[String]) -> Result[void, String] {
     let cursor = JsonCursor.create("[" + text + "]")
     cursor.expect_array_start() catch { return Err("expected JSON arguments") }
     while (cursor.next_array_elem() catch { return Err("expected JSON arguments") }) {
@@ -94,7 +91,7 @@ fn repl_quote(text: String) -> String {
     return out.finish()
 }
 
-fn repl_access_filter(raw: String, filter: Vec[String]) -> Result[void, String] {
+fn repl_access_filter(raw: String, mut filter: Vec[String]) -> Result[void, String] {
     let cursor = JsonCursor.create(raw)
     cursor.expect_object_start() catch { return Err("expected a refs options object") }
     let key = cursor.next_object_field() catch { return Err("invalid refs options") }
@@ -116,16 +113,15 @@ fn repl_access_filter(raw: String, filter: Vec[String]) -> Result[void, String] 
 
 fn repl_hir_call(workspace: McpHir, method: String, args: Vec[String]) -> Result[String, String] {
     if args.is_empty() { return Err("expected a symbol argument") }
-    let target = try repl_string(args.index_get(0))
+    let target = repl_string(args.index_get(0))?
     if method == "k.hir.refs" {
         if args.len() > 2 { return Err("refs expects one or two arguments") }
-        let filter = Vec[String].new()
-        defer filter.destroy()
-        if args.len() == 2 { try repl_access_filter(args.index_get(1), filter) }
+        let mut filter = Vec[String].new()
+        if args.len() == 2 { repl_access_filter(args.index_get(1), mut filter)? }
         return mcp_hir_refs(workspace, target, filter)
     }
     if method == "k.hir.callGraph" {
-        let direction = if args.len() >= 2 { try repl_string(args.index_get(1)) } else { "callees" }
+        let direction = if args.len() >= 2 { repl_string(args.index_get(1))? } else { "callees" }
         let mut depth = 1
         if args.len() == 3 {
             depth = JsonCursor.create(args.index_get(2)).read_i64() catch { return Err("expected an integer depth") }
@@ -134,7 +130,7 @@ fn repl_hir_call(workspace: McpHir, method: String, args: Vec[String]) -> Result
     }
     if method == "k.hir.fieldImpact" {
         if args.len() > 2 { return Err("fieldImpact expects one or two arguments") }
-        let member = if args.len() == 2 { try repl_string(args.index_get(1)) } else { "" }
+        let member = if args.len() == 2 { repl_string(args.index_get(1))? } else { "" }
         return mcp_hir_field_impact(workspace, target, member)
     }
     if args.len() != 1 { return Err("expected exactly one symbol argument") }
@@ -146,12 +142,12 @@ fn repl_hir_call(workspace: McpHir, method: String, args: Vec[String]) -> Result
     return Err("unknown HIR primitive: " + method)
 }
 
-fn repl_call(session: McpRepl, method: String, args: Vec[String]) -> Result[String, String] {
-    if starts_with(method, "k.hir.") { return repl_hir_call(session.workspace, method, args) }
+fn repl_call(workspace: McpHir, mut session: McpRepl, method: String, args: Vec[String]) -> Result[String, String] {
+    if starts_with(method, "k.hir.") { return repl_hir_call(workspace, method, args) }
     if method == "k.info" || method == "k.help" {
         if args.is_empty() { return Ok(repl_quote(REPL_HELP + "\n" + HIR_HELP)) }
         if args.len() == 1 {
-            let topic = try repl_string(args.index_get(0))
+            let topic = repl_string(args.index_get(0))?
             if topic == "hir" { return Ok(repl_quote(HIR_HELP)) }
         }
         return Err("available help topic: hir")
@@ -160,14 +156,14 @@ fn repl_call(session: McpRepl, method: String, args: Vec[String]) -> Result[Stri
         let mut out = JsonBuilder.create()
         defer out.close()
         out.begin_array()
-        for binding in session.bindings { out.elem_str(binding.name) }
+        for binding in session.bindings.as_slice() { out.elem_str(binding.name) }
         out.end_array()
         return Ok(out.finish())
     }
     if method == "k.clear" && args.len() <= 1 {
         if args.is_empty() { session.bindings.clear() }
         else {
-            let name = try repl_string(args.index_get(0))
+            let name = repl_string(args.index_get(0))?
             if let Some(index) = repl_binding(session, name) { let _removed = session.bindings.remove(index) }
         }
         return Ok("null")
@@ -175,7 +171,7 @@ fn repl_call(session: McpRepl, method: String, args: Vec[String]) -> Result[Stri
     return Err("unknown REPL primitive or invalid arguments: " + method)
 }
 
-fn repl_expression(session: McpRepl, expr: String) -> Result[String, String] {
+fn repl_expression(workspace: McpHir, mut session: McpRepl, expr: String) -> Result[String, String] {
     if repl_identifier(expr) {
         let Some(index) = repl_binding(session, expr) else { return Err("unknown binding: " + expr) }
         return Ok(session.bindings.index_get(index).value)
@@ -183,10 +179,9 @@ fn repl_expression(session: McpRepl, expr: String) -> Result[String, String] {
     let Some(open) = find_byte_offset(expr, "(", 0) else { return Err("expected a primitive call or binding name") }
     if !ends_with(expr, ")") { return Err("expected a single primitive call") }
     let method = trim_ascii(byte_slice(expr, 0, open))
-    let args = Vec[String].new()
-    defer args.destroy()
-    try repl_arguments(byte_slice(expr, open + 1, byte_len(expr) - 1), args)
-    return repl_call(session, method, args)
+    let mut args = Vec[String].new()
+    repl_arguments(byte_slice(expr, open + 1, byte_len(expr) - 1), mut args)?
+    return repl_call(workspace, mut session, method, args)
 }
 
 fn repl_limit(value: String, limit: i64) -> String {
@@ -225,7 +220,7 @@ fn repl_limit(value: String, limit: i64) -> String {
 
 // Each cell evaluates at most one primitive. Fuel accounts for input bytes
 // and the dispatch step. Result previews count Unicode scalar values.
-pub fn mcp_repl_eval(session: McpRepl, code: String, fuel: Option[i64], max_chars: Option[i64]) -> Result[String, String] {
+pub fn mcp_repl_eval(workspace: McpHir, mut session: McpRepl, code: String, fuel: Option[i64], max_chars: Option[i64]) -> Result[String, String] {
     let size = byte_len(code)
     if size > MAX_CELL_BYTES { return Err("REPL cell exceeds the input size limit") }
     if (fuel ?? { MAX_CELL_BYTES + 1 }) <= size { return Err("REPL fuel exhausted") }
@@ -242,16 +237,16 @@ pub fn mcp_repl_eval(session: McpRepl, code: String, fuel: Option[i64], max_char
         if !repl_identifier(binding) { return Err("invalid binding name") }
         expr = trim_ascii(byte_slice(expr, eq + 1, byte_len(expr)))
     }
-    let value = try repl_expression(session, expr)
-    if binding != "" { try repl_store(session, binding, value) }
+    let value = repl_expression(workspace, mut session, expr)?
+    if binding != "" { repl_store(mut session, binding, value)? }
     return Ok(repl_limit(value, limit))
 }
 
-fn mcp_repl_exchange_frame(session: McpRepl, framing: McpFraming, frame: McpFrame) -> Result[McpExchange, String] {
+pub fn mcp_repl_exchange_frame(workspace: McpHir, mut session: McpRepl, framing: McpFraming, frame: McpFrame) -> Result[McpExchange, String] {
     let mut stop = false
     let reply: Option[String] = match mcp_dispatch(frame.body) {
         McpAction.Reply(response) => Some(response),
-        McpAction.Call(call) => Some(mcp_tool_result(call, mcp_repl_eval(session, call.code, call.fuel, call.max_chars))),
+        McpAction.Call(call) => Some(mcp_tool_result(call, mcp_repl_eval(workspace, mut session, call.code, call.fuel, call.max_chars))),
         McpAction.Ignore => None,
         McpAction.Stop(response) => {
             stop = true
@@ -259,11 +254,11 @@ fn mcp_repl_exchange_frame(session: McpRepl, framing: McpFraming, frame: McpFram
         },
     }
     let mut framed: Option[String] = None
-    if let Some(response) = reply { framed = Some(try mcp_encode_frame(framing, response)) }
+    if let Some(response) = reply { framed = Some(mcp_encode_frame(framing, response)?) }
     return Ok(McpExchange { consumed: frame.consumed, response: framed, stop: stop })
 }
 
-pub fn mcp_repl_exchange(session: McpRepl, framing: McpFraming, input: String) -> Result[Option[McpExchange], String] {
-    let Some(frame) = (try mcp_decode_frame(framing, input)) else { return Ok(None) }
-    return Ok(Some(try mcp_repl_exchange_frame(session, framing, frame)))
+pub fn mcp_repl_exchange(workspace: McpHir, mut session: McpRepl, framing: McpFraming, input: String) -> Result[Option[McpExchange], String] {
+    let Some(frame) = mcp_decode_frame(framing, input)? else { return Ok(None) }
+    return Ok(Some(mcp_repl_exchange_frame(workspace, mut session, framing, frame)?))
 }

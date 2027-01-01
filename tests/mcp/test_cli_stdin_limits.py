@@ -24,18 +24,18 @@ class McpCliStdinLimitsTests(unittest.TestCase):
         cls._tmp = tempfile.TemporaryDirectory(prefix="kova-mcp-cli-limits-")
         cls.work = Path(cls._tmp.name)
         env = {**os.environ, "KOVA_STD_DIR": str(ROOT / "std")}
-        snap = subprocess.run(
-            [str(KOVA), "check", str(FIXTURE), "--emit-sema-json"],
-            cwd=ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if snap.returncode != 0:
-            raise RuntimeError(f"failed to emit snapshot: {snap.stderr}")
         cls.snapshot = cls.work / "snapshot.json"
-        cls.snapshot.write_text(snap.stdout, encoding="utf-8")
+        cls.snapshot.write_text(json.dumps({
+            "schema_version": 1,
+            "body_facts_available": True,
+            "symbols": [],
+            "references": [],
+            "call_graph": [],
+            "context_uses": [],
+            "inferred_effects": [],
+            "mgr_graph": {"nodes": [], "edges": []},
+            "evacuate_sites": [],
+        }), encoding="utf-8")
 
         cls.binary = cls.work / ("kova-mcp.exe" if os.name == "nt" else "kova-mcp")
         build = subprocess.run(

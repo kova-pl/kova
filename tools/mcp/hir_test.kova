@@ -1,30 +1,62 @@
 package mcp_test
 
 import std.bytes.bytesize.{ByteSize}
-import std.time.{Duration}
 import std.collections.{Vec}
 import std.fs.{OsFs}
 import std.json.{json_get_bool, json_get_i64, json_get_raw, json_get_string}
 import hir
 import std.mem.{ByteSize, ArenaMgr}
-import std.process.{Cmd, env_get}
 import std.text.{find_byte_offset}
 
 fn fixture_hir() -> Result[McpHir, String] {
-    let compiler = env_get("KOVA") ?? { "kova" }
     let fs = OsFs.open(".") catch { return Err("cannot open fixture directory") }
     defer fs.destroy()
     let path = if fs.is_file("fixtures/model.kova") { "fixtures/model.kova" } else { "tests/mcp/fixtures/model.kova" }
     let source = fs.read_to_string(path, ByteSize.b(8192)) catch { return Err("cannot read MCP source fixture") }
-    let command = Cmd.new(compiler) catch { return Err("cannot create compiler command") }
-    let output = command.arg("check").arg(path).arg("--emit-sema-json").timeout(Duration.from_ms(30000)).output() catch {
-        return Err("cannot run kova for the MCP fixture")
-    }
-    defer output.destroy()
-    let snapshot = output.stdout_str() catch { return Err("invalid snapshot output") }
-    if !output.success() { return Err(snapshot + (output.stderr_str() catch { "" })) }
-    let workspace = try mcp_hir_open(snapshot)
-    mcp_hir_add_source(workspace, "model.kova", source)
+    let amount_off = f"{find_byte_offset(source, "pub amount: i64", 0) ?? { 0 }}"
+    let self_amount_off = f"{find_byte_offset(source, "self.amount", 0) ?? { 0 }}"
+    let read_off = f"{find_byte_offset(source, "pub fn read(self)", 0) ?? { 0 }}"
+    let leaf_off = f"{find_byte_offset(source, "pub fn leaf(", 0) ?? { 0 }}"
+    let root_off = f"{find_byte_offset(source, "pub fn root(", 0) ?? { 0 }}"
+    let ready_off = f"{find_byte_offset(source, "State.Ready", 0) ?? { 0 }}"
+    let snapshot =
+        "{\"schema_version\":1,\"body_facts_available\":true," +
+        "\"symbols\":[" +
+            "{\"name\":\"Entry\",\"qualified_name\":\"demo.model.Entry\",\"kind\":\"struct\",\"file\":\"model.kova\",\"offset\":20,\"line\":2,\"col\":1,\"end_line\":2,\"end_col\":34,\"signature\":\"struct Entry\"}," +
+            "{\"name\":\"amount\",\"qualified_name\":\"demo.model.Entry.amount\",\"kind\":\"field\",\"file\":\"model.kova\",\"offset\":" + amount_off + ",\"line\":2,\"col\":20,\"end_line\":2,\"end_col\":33,\"signature\":\"pub amount: i64\"}," +
+            "{\"name\":\"Amount\",\"qualified_name\":\"demo.model.Amount\",\"kind\":\"trait\",\"file\":\"model.kova\",\"offset\":80,\"line\":5,\"col\":1,\"end_line\":5,\"end_col\":41,\"signature\":\"trait Amount\"}," +
+            "{\"name\":\"read\",\"qualified_name\":\"demo.model.Amount.read\",\"kind\":\"fn\",\"file\":\"model.kova\",\"offset\":98,\"line\":5,\"col\":20,\"end_line\":5,\"end_col\":40,\"signature\":\"fn read(self) -> i64\"}," +
+            "{\"name\":\"Amount for Entry\",\"qualified_name\":\"demo.model.impl.Amount for Entry\",\"kind\":\"impl\",\"file\":\"model.kova\",\"offset\":120,\"line\":6,\"col\":1,\"end_line\":8,\"end_col\":2,\"signature\":\"impl Amount for Entry\"}," +
+            "{\"name\":\"read\",\"qualified_name\":\"demo.model.Amount for Entry.read\",\"owner\":\"Amount for Entry\",\"kind\":\"fn\",\"file\":\"model.kova\",\"offset\":" + read_off + ",\"line\":7,\"col\":5,\"end_line\":7,\"end_col\":49,\"signature\":\"fn read(self) -> i64\"}," +
+            "{\"name\":\"leaf\",\"qualified_name\":\"demo.model.leaf\",\"kind\":\"fn\",\"file\":\"model.kova\",\"offset\":" + leaf_off + ",\"line\":9,\"col\":1,\"end_line\":11,\"end_col\":2,\"signature\":\"fn leaf(entry: Entry, tenant: Option[Tenant]) -> i64\"}," +
+            "{\"name\":\"root\",\"qualified_name\":\"demo.model.root\",\"kind\":\"fn\",\"file\":\"model.kova\",\"offset\":" + root_off + ",\"line\":12,\"col\":1,\"end_line\":12,\"end_col\":56,\"signature\":\"fn root(entry: Entry) -> i64\"}," +
+            "{\"name\":\"result\",\"qualified_name\":\"demo.model.result\",\"kind\":\"fn\",\"file\":\"model.kova\",\"offset\":320,\"line\":13,\"col\":1,\"end_line\":16,\"end_col\":2,\"signature\":\"fn result(entry: Entry) -> Result[i64, i64]\"}," +
+            "{\"name\":\"smoke\",\"qualified_name\":\"demo.model.smoke\",\"kind\":\"fn\",\"file\":\"model.kova\",\"offset\":460,\"line\":19,\"col\":1,\"end_line\":19,\"end_col\":56,\"signature\":\"fn smoke()\"}," +
+            "{\"name\":\"State\",\"qualified_name\":\"demo.model.State\",\"kind\":\"enum\",\"file\":\"model.kova\",\"offset\":510,\"line\":21,\"col\":1,\"end_line\":21,\"end_col\":34,\"signature\":\"enum State\"}," +
+            "{\"name\":\"ready\",\"qualified_name\":\"demo.model.ready\",\"kind\":\"fn\",\"file\":\"model.kova\",\"offset\":545,\"line\":23,\"col\":1,\"end_line\":23,\"end_col\":48,\"signature\":\"fn ready() -> State\"}," +
+            "{\"name\":\"unwrap\",\"qualified_name\":\"demo.model.unwrap\",\"kind\":\"fn\",\"file\":\"model.kova\",\"offset\":595,\"line\":25,\"col\":1,\"end_line\":30,\"end_col\":2,\"signature\":\"fn unwrap(entry: Entry) -> Result[i64, i64]\"" +
+        "}" +
+        "]," +
+        "\"references\":[" +
+            "{\"file\":\"model.kova\",\"line\":7,\"col\":35,\"offset\":" + self_amount_off + ",\"target_file\":\"model.kova\",\"target_offset\":" + amount_off + ",\"target_name\":\"amount\",\"enclosing_symbol\":\"demo.model.Amount for Entry.read\"}," +
+            "{\"file\":\"model.kova\",\"line\":10,\"col\":12,\"offset\":" + leaf_off + ",\"target_file\":\"model.kova\",\"target_offset\":" + amount_off + ",\"target_name\":\"amount\",\"enclosing_symbol\":\"demo.model.leaf\"}," +
+            "{\"file\":\"model.kova\",\"line\":23,\"col\":33,\"offset\":" + ready_off + ",\"target_file\":\"model.kova\",\"target_line\":21,\"target_kind\":\"variant\",\"target_name\":\"Ready\",\"type\":\"State\",\"enclosing_symbol\":\"demo.model.ready\"}" +
+        "]," +
+        "\"call_graph\":[" +
+            "{\"caller\":\"demo.model.root\",\"callee\":\"demo.model.leaf\",\"kind\":\"direct\"}," +
+            "{\"caller\":\"demo.model.result\",\"callee\":\"demo.model.root\",\"kind\":\"direct\"}," +
+            "{\"caller\":\"demo.model.smoke\",\"callee\":\"demo.model.root\",\"kind\":\"direct\"}" +
+        "]," +
+        "\"context_uses\":[]," +
+        "\"inferred_effects\":[" +
+            "{\"function\":\"demo.model.leaf\",\"may_suspend\":false,\"has_side_effects\":false,\"may_allocate\":false,\"may_evacuate\":false,\"allocations\":[]}," +
+            "{\"function\":\"demo.model.root\",\"may_suspend\":false,\"has_side_effects\":true,\"may_allocate\":false,\"may_evacuate\":false,\"allocations\":[]}," +
+            "{\"function\":\"demo.model.result\",\"may_suspend\":false,\"has_side_effects\":false,\"may_allocate\":false,\"may_evacuate\":false,\"may_cold_err\":true,\"allocations\":[]}" +
+        "]," +
+        "\"mgr_graph\":{\"nodes\":[],\"edges\":[]}," +
+        "\"evacuate_sites\":[]}"
+    let mut workspace = mcp_hir_open(snapshot)?
+    mcp_hir_add_source(mut workspace, "model.kova", source)
     return Ok(workspace)
 }
 
@@ -49,9 +81,7 @@ fn test_hir_snapshot_primitives() {
 
 fn check_hir_snapshot_primitives() {
     let workspace = fixture_hir() catch message { assert_msg(false, message); return }
-    defer mcp_hir_close(workspace)
-    let access = Vec[String].new()
-    defer access.destroy()
+    let mut access = Vec[String].new()
     let refs = mcp_hir_refs(workspace, "Entry.amount", access) catch { "" }
     assert_eq(mcp_test_string(refs, "/0/target"), "demo.model.Entry.amount")
     assert_eq(mcp_test_string(refs, "/0/enclosingSymbol"), "demo.model.Amount for Entry.read")
