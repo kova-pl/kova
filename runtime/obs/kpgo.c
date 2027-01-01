@@ -167,7 +167,8 @@ void kpgo_detach(void) {
     kpgo_unlock();
 }
 
-// Legacy v1 entry points for modules emitted by kpgo_ir.
+#if !defined(KOVA_KPGO_DISABLE_V1_COMPAT)
+// Legacy v1 entry points for bootstrap seeds and modules emitted by kpgo_ir.
 
 typedef struct sample {
     const char *key;
@@ -278,6 +279,8 @@ void kova_train_register(const char *path, const char *target, const char *build
         abort();
     }
 }
+
+#endif // !defined(KOVA_KPGO_DISABLE_V1_COMPAT)
 
 // One v2 image per process. Start and finish are domain lifecycle calls,
 // serialized by the owner. Worker entry is concurrent with collection.

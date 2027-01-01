@@ -482,10 +482,16 @@ pub fn tv_validate_artifact(expected: DomainBytes, plan: String, facts: i64,
 // Layer-3 validator: checks exact permitted profile/training deltas against
 // the verified reference LLVM IR without importing Layer-4 PGO codecs or
 // stripping arbitrary metadata/instructions.
+// The typed bridge emits v2. Only legacy kpgo_ir callers may select v1.
+// Keep the schema in the receipt mode so a replay cannot cross schemas.
 pub enum PgoReplayMode {
     AnnotationOnly,
     TrainingInstrumented,
+    LegacyV1Annotation,
+    LegacyV1Training,
 }
+
+enum PgoSchema { V1, V2 }
 
 pub struct PgoReplayReceiptV1 {
     pub mode: PgoReplayMode,
@@ -882,8 +888,8 @@ fn tv_validate_pgo_training_v2(reference: String, profiled: String) -> Result[i6
     return Ok(probes)
 }
 
-fn tv_validate_pgo_annotations(reference: String, profiled: String) -> Result[i64, String] {
-    if contains(profiled, "!\"ProfileSummary\"") || contains(profiled, "!\"function_entry_count\"") {
+fn tv_validate_pgo_annotations(reference: String, profiled: String, schema: PgoSchema) -> Result[i64, String] {
+    if schema == PgoSchema.V2 {
         return tv_validate_pgo_annotations_v2(reference, profiled)
     }
     let ref_lines = domain_split(reference, "\n")
@@ -911,8 +917,8 @@ fn tv_validate_pgo_annotations(reference: String, profiled: String) -> Result[i6
     return Ok(bindings)
 }
 
-fn tv_validate_pgo_training(reference: String, profiled: String) -> Result[i64, String] {
-    if contains(profiled, "@kpgo_tls = external thread_local global") || contains(profiled, "@kova_kpgo_") {
+fn tv_validate_pgo_training(reference: String, profiled: String, schema: PgoSchema) -> Result[i64, String] {
+    if schema == PgoSchema.V2 {
         return tv_validate_pgo_training_v2(reference, profiled)
     }
     let ref_lines = domain_split(reference, "\n")
@@ -1114,10 +1120,16 @@ pub fn tv_validate_pgo_replay(expected: DomainBytes, pco_plan: String, facts: i6
     let mut probes: i64 = 0
     match mode {
         PgoReplayMode.AnnotationOnly => {
-            bindings = tv_validate_pgo_annotations(reference, profiled)?
+            bindings = tv_validate_pgo_annotations(reference, profiled, PgoSchema.V2)?
         },
         PgoReplayMode.TrainingInstrumented => {
-            probes = tv_validate_pgo_training(reference, profiled)?
+            probes = tv_validate_pgo_training(reference, profiled, PgoSchema.V2)?
+        },
+        PgoReplayMode.LegacyV1Annotation => {
+            bindings = tv_validate_pgo_annotations(reference, profiled, PgoSchema.V1)?
+        },
+        PgoReplayMode.LegacyV1Training => {
+            probes = tv_validate_pgo_training(reference, profiled, PgoSchema.V1)?
         },
     }
     return Ok(PgoReplayReceiptV1 {
