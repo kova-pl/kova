@@ -198,10 +198,11 @@ fn build_coro_def_pir(state_count: u32, frame_bytes: u64, embedded_bytes: u32) -
     edges.push(CoroStateEdge { from_state: 0, to_state: 1, has_resume_path: true, has_destroy_cleanup: true, aliased_slot_conflict: false })
     edges.push(CoroStateEdge { from_state: 1, to_state: 2, has_resume_path: true, has_destroy_cleanup: true, aliased_slot_conflict: false })
 
+    // [R3 #3] Bind certificate strictly to acyclic pre_cert_ir_digest (excludes summary.cert_digest).
     let mut cert = CoroCert {
         version: 1,
         original: inst_key,
-        original_ir: pre.ir_digest,
+        original_ir: pre.pre_cert_ir_digest,
         suspend_digest: make_digest("coro:suspend"),
         live_digest: make_digest("coro:live"),
         layout_digest: make_digest("coro:layout"),
@@ -219,7 +220,20 @@ fn build_coro_def_pir(state_count: u32, frame_bytes: u64, embedded_bytes: u32) -
         digest: Digest256.zero(),
     }
     let sealed = cert.seal()
-    return Ok((move pre, move sealed))
+
+    // Now attach PirCoroSummary with cert_digest and freeze final integrity-valid DefPir!
+    b.coroutine = Some(PirCoroSummary {
+        state_count: state_count,
+        frame_bytes: frame_bytes,
+        header_bytes: CORO_HEADER_BYTES_64,
+        embedded_bytes: embedded_bytes,
+        cert_digest: sealed.digest,
+    })
+    let final_pir = b.freeze()?
+    assert(final_pir.pre_cert_ir_digest.equals(pre.pre_cert_ir_digest))
+    assert(final_pir.code_digest.equals(pre.code_digest))
+    assert(final_pir.coroutine.is_some())
+    return Ok((move final_pir, move sealed))
 }
 
 fn unwrap_coro(state_count: u32, frame_bytes: u64, embedded_bytes: u32) -> Result[(DefPir, CoroCert), DefPirError] {
@@ -431,17 +445,21 @@ fn test_pass_contracts_and_coro_cert() -> void {
     }
     assert(verify_pipeline(weakened.as_slice(), PirPhase.Hir, 0).is_err())
 
-    // Step-by-step execution with valid CoroCert bound to actual emitted DefPir succeeds across all 13 passes.
+    // Step-by-step execution with valid CoroCert + coroutine: Some(summary) DefPir succeeds across all 13 passes.
     let mut state = PassPipelineState.new(PirPhase.Hir, 0, make_digest("ir:hir"))
     let ref_r = build_coro_def_pir(2, 128, 64)
     assert(ref_r.is_ok())
     let (coro_pir_ref, valid_cert_ref) = match move ref_r { Ok(move pair) => move pair, Err(_) => return }
+    // [R3 #3] End-to-end positive check with coroutine: Some(summary) on final_pir!
+    assert(coro_pir_ref.verify_integrity().is_ok())
+    assert(coro_pir_ref.coroutine.is_some())
     assert(verify_coro_cert(valid_cert_ref, coro_pir_ref).is_ok())
+    let target_ir_digest = coro_pir_ref.ir_digest
 
     for i in 0..contracts.len() {
         let c = contracts[i]
         let need_coro = c.id == PassId.PostSplitVerify || c.id == PassId.Freeze
-        let after = make_digest("ir:step")
+        let after = if i >= 9 { target_ir_digest } else { make_digest("ir:step") }
         let deps = make_digest("deps:step")
         let evid = make_digest("evid:step")
         if need_coro {
@@ -455,6 +473,27 @@ fn test_pass_contracts_and_coro_cert() -> void {
     }
     assert_eq(state.receipts.len(), 13)
     assert(state.phase == PirPhase.Encoded)
+
+    // [R3 #4] Forged Lower contract injecting extra FACT_PROOFS_VALID MUST be rejected!
+    let mut forged_inject_state = PassPipelineState.new(PirPhase.Hir, 0, make_digest("p0"))
+    let mut forged_inject = contracts[0]
+    forged_inject.provided_invariants = forged_inject.provided_invariants | FACT_PROOFS_VALID
+    assert(apply_pass(forged_inject_state, forged_inject, make_digest("p1"), make_digest("d"), make_digest("e"), None, None).is_err())
+
+    // [R3 #1] Function B's pass MUST reject function A's valid (cert, pir) pair when state.current_digest differs!
+    let no_cert_facts_r3: u64 = FACT_TABLES_VALID | FACT_TYPES_VALID | FACT_CFG_SSA_VALID | FACT_OWNERSHIP_CLEANUP_VALID | FACT_EFFECTS_VALID | FACT_ORIGINS_VALID | FACT_ABI_FINALIZED | FACT_CORO_PLAN_VALID
+    let mut fn_b_state = PassPipelineState.new(PirPhase.CoroutineSplit, no_cert_facts_r3, make_digest("fn_b:different_ir"))
+    let fn_a_r = build_coro_def_pir(2, 128, 64)
+    assert(fn_a_r.is_ok())
+    let (fn_a_pir, fn_a_cert) = match move fn_a_r { Ok(move pair) => move pair, Err(_) => return }
+    assert(apply_pass(fn_b_state, contracts[10], fn_a_pir.ir_digest, make_digest("d"), make_digest("e"), Some(move fn_a_cert), Some(move fn_a_pir)).is_err())
+
+    // [R3 #2] Tampered expected_pir (corrupted def_pir_fp) MUST be rejected by verify_coro_cert()!
+    let tamp_r = build_coro_def_pir(2, 128, 64)
+    assert(tamp_r.is_ok())
+    let (mut tamp_pir, tamp_cert) = match move tamp_r { Ok(move pair) => move pair, Err(_) => return }
+    tamp_pir.def_pir_fp = make_digest("tampered:fp")
+    assert(verify_coro_cert(tamp_cert, tamp_pir).is_err())
 
     // [R2 Finding #3] apply_pass() MUST reject forged non-canonical contract jumping Hir -> Frozen!
     let mut forged_state = PassPipelineState.new(PirPhase.Hir, 0, make_digest("p0"))

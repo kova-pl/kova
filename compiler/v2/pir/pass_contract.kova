@@ -207,6 +207,8 @@ pub enum PassContractError {
     NonDeterministicPass,
     MissingCoroutineCertificate,
     MissingExpectedDefPir,
+    ExpectedPirInvalid,
+    ExpectedPirDigestMismatch,
     CoroCertNotVerified,
     CoroCertDigestMismatch,
     CoroCertFunctionMismatch,
@@ -235,6 +237,11 @@ pub enum PassContractError {
 // ---------------------------------------------------------------------------
 
 pub fn verify_coro_cert(cert: CoroCert, expected_pir: DefPir) -> Result[void, PassContractError] {
+    // [R3 #2] Verify expected_pir structural & digest integrity BEFORE trusting any field.
+    match expected_pir.verify_integrity() {
+        Ok(_) => {},
+        Err(_) => return Err(PassContractError.ExpectedPirInvalid),
+    }
     if !cert.verified {
         return Err(PassContractError.CoroCertNotVerified)
     }
@@ -250,11 +257,11 @@ pub fn verify_coro_cert(cert: CoroCert, expected_pir: DefPir) -> Result[void, Pa
     {
         return Err(PassContractError.CoroCertMissingSubDigest)
     }
-    // Bind certificate strictly to the actual emitted DefPir function identity & CFG.
+    // [R3 #3] Bind certificate against the acyclic pre_cert_ir_digest (excludes cert_digest).
     if !cert.original.digest.equals(expected_pir.key.digest) {
         return Err(PassContractError.CoroCertFunctionMismatch)
     }
-    if !cert.original_ir.equals(expected_pir.ir_digest) {
+    if !cert.original_ir.equals(expected_pir.pre_cert_ir_digest) {
         return Err(PassContractError.CoroCertIrMismatch)
     }
     if !cert.emitted_cfg_digest.equals(expected_pir.code_digest) {
@@ -380,16 +387,24 @@ pub fn validate_against_canonical(contract: PassContract) -> Result[void, PassCo
     for i in 0..canon.len() {
         let expected = canon[i].clone()
         if contract.id == expected.id {
+            // [R3 #4] Require exact canonical equality for phases, invariant masks, authority, and flags.
             if contract.input != expected.input || contract.output != expected.output {
                 return Err(PassContractError.NonCanonicalPassContract)
             }
-            if (contract.required_invariants & expected.required_invariants) != expected.required_invariants {
+            if contract.required_invariants != expected.required_invariants
+                || contract.provided_invariants != expected.provided_invariants
+                || contract.preserved_invariants != expected.preserved_invariants
+                || contract.invalidated_invariants != expected.invalidated_invariants
+            {
                 return Err(PassContractError.NonCanonicalPassContract)
             }
-            if (contract.provided_invariants & expected.provided_invariants) != expected.provided_invariants {
-                return Err(PassContractError.NonCanonicalPassContract)
-            }
-            if (contract.invalidated_invariants & expected.invalidated_invariants) != expected.invalidated_invariants {
+            if contract.authority_mask != expected.authority_mask
+                || contract.may_change_cfg != expected.may_change_cfg
+                || contract.may_change_abi != expected.may_change_abi
+                || contract.may_create_defs != expected.may_create_defs
+                || contract.may_elide_checks != expected.may_elide_checks
+                || contract.deterministic != expected.deterministic
+            {
                 return Err(PassContractError.NonCanonicalPassContract)
             }
             return Ok(void)
@@ -407,7 +422,7 @@ pub fn apply_pass(
     coro_cert: Option[CoroCert],
     expected_pir: Option[DefPir],
 ) -> Result[void, PassContractError] {
-    // Enforce canonical (pass_id, input, output, invariant masks) directly here.
+    // Enforce exact canonical contract directly here.
     validate_against_canonical(contract.clone())?
 
     if state.phase != contract.input {
@@ -418,14 +433,21 @@ pub fn apply_pass(
         return Err(PassContractError.MissingRequiredInvariant(missing))
     }
 
-    // Enforce CoroCert bound to actual emitted DefPir when required or provided.
+    // Enforce CoroCert bound to actual emitted DefPir AND active pass digest.
     if ((contract.required_invariants & FACT_CORO_CERT_VALID) != 0)
         || ((contract.provided_invariants & FACT_CORO_CERT_VALID) != 0)
     {
         match coro_cert {
             Some(cert) => {
                 match expected_pir {
-                    Some(pir) => verify_coro_cert(cert, pir)?,
+                    Some(pir) => {
+                        // [R3 #1] Bind expected_pir to state.current_digest / after_digest so
+                        // function B's pass cannot certify using function A's (cert, pir) pair.
+                        if !pir.ir_digest.equals(state.current_digest) || !pir.ir_digest.equals(after_digest) {
+                            return Err(PassContractError.ExpectedPirDigestMismatch)
+                        }
+                        verify_coro_cert(cert, pir)?
+                    },
                     None => return Err(PassContractError.MissingExpectedDefPir),
                 }
             },
