@@ -3,9 +3,31 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { NICE_0_WEIGHT = 1024, SLEEPER_BONUS_VNS = 50000, IDLE_NATIVE_GROUPS = 64 };
+enum {
+    NICE_0_WEIGHT = 1024,
+    SLEEPER_BONUS_VNS = 50000,
+    IDLE_NATIVE_GROUPS = 64,
+    COLLECT_REGISTERED_BUDGET = 8,
+    PRUNE_DEBT_BUDGET = 8
+};
 
 typedef struct group group_t;
+typedef struct debt debt_t;
+
+struct debt {
+    debt_t *parent_next, *parent_prev;
+    debt_t *bucket_next;
+    group_t* parent;
+    uintptr_t address;
+    uint64_t id;
+    uint64_t generation;
+    uint64_t committed;
+    uint64_t parent_rebase;
+};
+
+typedef struct {
+    debt_t *first, *last;
+} debt_list_t;
 
 /* One intrusive node per index. A zero slot means absent. Reserve space
  * at publication so that settlement and native rollback cannot fail. */
@@ -119,6 +141,7 @@ struct group {
     entity_t self, aggregate;
     uint64_t minimum_vruntime, rebased, parent_rebase;
     heap_t children;
+    debt_list_t debts;
     size_t child_count;
     node_t active_child, refill;
     route_t movable;
@@ -173,6 +196,10 @@ struct fair_pool {
     size_t group_count, capacity, local_count;
     group_t* root;
     idle_list_t native, registered;
+    uint64_t collected_epoch;
+    size_t registered_scan_remaining;
+    debt_t** debt_buckets;
+    size_t debt_capacity, debt_count;
     heap_t refills;
     uint64_t order;
     _Atomic size_t pending;
@@ -243,13 +270,18 @@ static void free_group(group_t* g) {
     keel_task_aligned_free(g);
 }
 
+static void free_debts(fair_pool_t* p, group_t* parent);
+
 void kova_fair_destroy(fair_pool_t* p) {
     if (!p) return;
     while (p->groups) {
         group_t* g = p->groups;
         p->groups = g->next;
+        free_debts(p, g);
         free_group(g);
     }
+    free_debts(p, p->root);
+    free(p->debt_buckets);
     free(p->table);
     free(p->refills.items);
     free_routes(p->root);
@@ -312,6 +344,138 @@ static bool grow_table(fair_pool_t* p) {
 
 extern kova_resource_group_t* kova_rg_get(uint64_t id, uint64_t generation);
 extern void kova_rg_put(uint64_t id, uint64_t generation);
+extern uint64_t kova_rg_retire_epoch(void);
+
+static size_t debt_hash(uintptr_t address, size_t capacity) {
+    uint64_t key = address >> 6;
+    key = (key ^ (key >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    return (key ^ (key >> 27)) & (capacity - 1);
+}
+
+static uint64_t debt_adjusted(group_t* parent, const debt_t* d) {
+    uint64_t delta = parent->rebased - d->parent_rebase;
+    return d->committed > delta ? d->committed - delta : 0;
+}
+
+static void remove_debt(fair_pool_t* p, debt_t* d) {
+    group_t* parent = d->parent;
+    if (d->parent_prev) d->parent_prev->parent_next = d->parent_next;
+    else parent->debts.first = d->parent_next;
+    if (d->parent_next) d->parent_next->parent_prev = d->parent_prev;
+    else parent->debts.last = d->parent_prev;
+    size_t b = debt_hash(d->address, p->debt_capacity);
+    debt_t** cur = &p->debt_buckets[b];
+    while (*cur) {
+        if (*cur == d) {
+            *cur = d->bucket_next;
+            break;
+        }
+        cur = &(*cur)->bucket_next;
+    }
+    --p->debt_count;
+    free(d);
+}
+
+static void free_debts(fair_pool_t* p, group_t* parent) {
+    while (parent->debts.first)
+        remove_debt(p, parent->debts.first);
+}
+
+static void grow_debt_buckets(fair_pool_t* p) {
+    if (p->debt_count < p->debt_capacity / 2) return;
+    size_t capacity = p->debt_capacity ? 2 * p->debt_capacity : 32;
+    debt_t** buckets = calloc(capacity, sizeof(*buckets));
+    if (!buckets) return;
+    for (size_t i = 0; i < p->debt_capacity; ++i) {
+        debt_t* d = p->debt_buckets[i];
+        while (d) {
+            debt_t* next = d->bucket_next;
+            size_t b = debt_hash(d->address, capacity);
+            d->bucket_next = buckets[b];
+            buckets[b] = d;
+            d = next;
+        }
+    }
+    free(p->debt_buckets);
+    p->debt_buckets = buckets;
+    p->debt_capacity = capacity;
+}
+
+static bool save_debt(fair_pool_t* p, group_t* g, uint64_t adj) {
+    grow_debt_buckets(p);
+    if (!p->debt_capacity) return false;
+    size_t b = debt_hash(g->address, p->debt_capacity);
+    debt_t* d = p->debt_buckets[b];
+    while (d) {
+        debt_t* next = d->bucket_next;
+        if (d->address == g->address) {
+            if (d->parent == g->parent && d->id == g->id && d->generation == g->generation) {
+                d->committed = adj;
+                d->parent_rebase = g->parent->rebased;
+                return true;
+            }
+            remove_debt(p, d);
+        }
+        d = next;
+    }
+    d = calloc(1, sizeof(*d));
+    if (!d) return false;
+    d->parent = g->parent;
+    d->address = g->address;
+    d->id = g->id;
+    d->generation = g->generation;
+    d->committed = adj;
+    d->parent_rebase = g->parent->rebased;
+    d->parent_prev = g->parent->debts.last;
+    if (g->parent->debts.last) g->parent->debts.last->parent_next = d;
+    else g->parent->debts.first = d;
+    g->parent->debts.last = d;
+    b = debt_hash(g->address, p->debt_capacity);
+    d->bucket_next = p->debt_buckets[b];
+    p->debt_buckets[b] = d;
+    ++p->debt_count;
+    return true;
+}
+
+static void take_debt(fair_pool_t* p, group_t* g) {
+    if (!p->debt_capacity) return;
+    size_t b = debt_hash(g->address, p->debt_capacity);
+    debt_t* d = p->debt_buckets[b];
+    while (d) {
+        debt_t* next = d->bucket_next;
+        if (d->address == g->address) {
+            if (!g->policy.shared && d->parent == g->parent &&
+                d->id == g->id && d->generation == g->generation) {
+                uint64_t adj = debt_adjusted(g->parent, d);
+                if (adj > g->parent->minimum_vruntime) {
+                    g->aggregate.committed = adj;
+                    g->aggregate.started = true;
+                    g->parent_rebase = g->parent->rebased;
+                }
+            }
+            remove_debt(p, d);
+        }
+        d = next;
+    }
+}
+
+static void prune_debts(fair_pool_t* p, group_t* parent, size_t budget) {
+    for (size_t i = 0; i < budget && parent->debts.first; ++i) {
+        debt_t* d = parent->debts.first;
+        if (debt_adjusted(parent, d) <= parent->minimum_vruntime) {
+            remove_debt(p, d);
+        } else if (d->parent_next) {
+            parent->debts.first = d->parent_next;
+            d->parent_next->parent_prev = NULL;
+            d->parent_prev = parent->debts.last;
+            d->parent_next = NULL;
+            parent->debts.last->parent_next = d;
+            parent->debts.last = d;
+        } else {
+            break;
+        }
+    }
+}
 
 static void leave_idle(fair_pool_t* p, group_t* g) {
     idle_list_t* list = g->policy.shared ? &p->registered : &p->native;
@@ -326,7 +490,7 @@ static void leave_idle(fair_pool_t* p, group_t* g) {
 
 /* A native claim holds an aggregate running slot until rollback or
  * completion. The aggregate also covers all descendant reservations. */
-static void note_idle(fair_pool_t* p, group_t* g) {
+static void note_idle_internal(fair_pool_t* p, group_t* g, bool mark_scan) {
     if (!g->parent || g->publishers || g->child_count || g->aggregate.runnable ||
         g->aggregate.running || g->aggregate.reserved || g->refill.slot ||
         (g->policy.shared && atomic_load(&g->policy.refs) != 1)) return;
@@ -337,9 +501,24 @@ static void note_idle(fair_pool_t* p, group_t* g) {
     else list->first = g;
     list->last = g;
     ++list->count;
+    if (mark_scan && g->policy.shared)
+        p->registered_scan_remaining = list->count;
 }
 
-static void retire_idle(fair_pool_t* p, group_t* g) {
+static void note_idle(fair_pool_t* p, group_t* g) {
+    note_idle_internal(p, g, true);
+}
+
+static bool retire_idle(fair_pool_t* p, group_t* g) {
+    group_t* parent = g->parent;
+    /* Preserve weighted scheduling debt for live native generations across
+     * sparse storage eviction until the parent catches up or the owner dies. */
+    if (!g->policy.shared && g->aggregate.started) {
+        uint64_t delta = parent->rebased - g->parent_rebase;
+        uint64_t adj = g->aggregate.committed > delta ? g->aggregate.committed - delta : 0;
+        if (adj > parent->minimum_vruntime && !save_debt(p, g, adj))
+            return false;
+    }
     leave_idle(p, g);
     size_t i = slot(p, g->address, g->id, g->generation);
     p->table[i] = NULL;
@@ -353,28 +532,44 @@ static void retire_idle(fair_pool_t* p, group_t* g) {
     if (g->next) g->next->prev = g->prev;
     --p->group_count;
     p->local_count -= g->locals;
-    group_t* parent = g->parent;
     --parent->child_count;
+    free_debts(p, g);
     free_group(g);
     note_idle(p, parent);
+    return true;
 }
 
 /* Native credit lives in the caller. Keep recently sleeping entities for
  * vruntime continuity, but never dereference a dormant caller address.
  * Registry credit lives here and must survive as long as its generation.
- * Probe dormant handles outside the arbiter, bounded by publication depth. */
-static void collect_idle(fair_pool_t* p) {
-    group_t* g = p->registered.first;
-    if (!g) return;
-    leave_idle(p, g);
-    ++g->publishers;
-    keel_lightlock_unlock(&p->gate);
-    bool live = kova_rg_get(g->id, g->generation) != NULL;
-    if (live) kova_rg_put(g->id, g->generation);
-    keel_lightlock_lock(&p->gate);
-    --g->publishers;
-    note_idle(p, g);
-    if (!live && (g->idle_prev || p->registered.first == g)) retire_idle(p, g);
+ * Probe dormant handles outside the arbiter in bounded O(1) batches whenever
+ * a generation is newly parked or the global retirement epoch advances. */
+static void collect_idle(fair_pool_t* p, unsigned budget) {
+    if (!p->registered.first) {
+        p->registered_scan_remaining = 0;
+        return;
+    }
+    uint64_t epoch = kova_rg_retire_epoch();
+    if (epoch != p->collected_epoch) {
+        p->collected_epoch = epoch;
+        p->registered_scan_remaining = p->registered.count;
+    }
+    size_t n = p->registered_scan_remaining;
+    if (!n) return;
+    if (n > budget) n = budget;
+    for (size_t i = 0; i < n && p->registered.first; ++i) {
+        group_t* g = p->registered.first;
+        if (p->registered_scan_remaining) --p->registered_scan_remaining;
+        leave_idle(p, g);
+        ++g->publishers;
+        keel_lightlock_unlock(&p->gate);
+        bool live = kova_rg_get(g->id, g->generation) != NULL;
+        if (live) kova_rg_put(g->id, g->generation);
+        keel_lightlock_lock(&p->gate);
+        --g->publishers;
+        note_idle_internal(p, g, false);
+        if (!live && (g->idle_prev || p->registered.first == g)) retire_idle(p, g);
+    }
 }
 
 /* Enter and return locked. A publisher pins the path while the gate
@@ -435,6 +630,7 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
         reserve_heap(&parent->movable.children, parent->child_count + 1)) {
         fresh->order = ++p->order;
         fresh->movable.parent = &parent->movable;
+        take_debt(p, fresh);
         ++parent->child_count;
         p->table[slot(p, fresh->address, fresh->id, fresh->generation)] = fresh;
         ++p->group_count;
@@ -920,9 +1116,11 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
     fair_pool_t* p = ensure_pool(w);
     if (!p || w->index >= p->workers) return false;
     keel_lightlock_lock(&p->gate);
-    if (p->registered.first && !lookup(p, owner)) {
-        for (unsigned i = 0; i < owner->depth && p->registered.first; ++i)
-            collect_idle(p);
+    if (p->registered.first) {
+        unsigned budget = owner->depth > COLLECT_REGISTERED_BUDGET
+                              ? owner->depth
+                              : COLLECT_REGISTERED_BUDGET;
+        collect_idle(p, budget);
     }
     group_t* g = ensure_group(p, owner, now);
     if (!g) {
@@ -1079,6 +1277,7 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
         p->worker[w->index].claim = c;
         if (out) *out = c.lease;
         restore_skipped(skipped, w->index);
+        if (p->registered.first) collect_idle(p, COLLECT_REGISTERED_BUDGET);
         keel_lightlock_unlock(&p->gate);
         return item;
     }
@@ -1142,8 +1341,12 @@ static void account(fair_pool_t* p, claim_t c, uint64_t actual) {
     for (group_t* a = g; a != p->root; a = a->parent)
         settle_entity(a, true, c.lease.reserved_cpu_ns, actual);
     refresh(g, c.source ? c.source->worker : 0, true);
+    prune_debts(p, g->parent, PRUNE_DEBT_BUDGET);
     note_idle(p, g);
-    while (p->native.count > IDLE_NATIVE_GROUPS) retire_idle(p, p->native.first);
+    while (p->native.count > IDLE_NATIVE_GROUPS) {
+        if (!retire_idle(p, p->native.first)) break;
+    }
+    if (p->registered.first) collect_idle(p, COLLECT_REGISTERED_BUDGET);
     keel_lightlock_unlock(&p->gate);
 }
 
