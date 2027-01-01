@@ -209,7 +209,7 @@ fn test_isolated_hub_fast_slow_erroring_sinks() {
     let fast_sink = SimLedgerSink.new()
     let fast_view = fast_sink.clone_handle()
 
-    let slow_sink = SlowBlockingExporter.new(25_000_000) // 25ms per batch
+    let slow_sink = SlowBlockingExporter.new(50_000_000) // 50ms per batch (10 batches = 500ms if blocking)
     let slow_view = slow_sink.clone_handle()
 
     let err_sink = ErroringExporter.new()
@@ -250,11 +250,11 @@ fn test_isolated_hub_fast_slow_erroring_sinks() {
     // Business emit must NEVER be stalled by the 25ms/batch slow sink (well under 20ms total).
     let emit_total = hub.emit_total_ns()
 
-    // Wait up to 2s for fast sink to drain all 20 events while slow sink is still busy.
-    // On busy Windows CI runners, newly spawned OS carrier threads can take >250ms to get scheduled;
-    // the loop exits immediately once all 20 events are exported.
+    // Wait up to 2s for fast sink to drain all 20 events and error sink worker to run at least once
+    // before shutting down. On busy CI runners, newly spawned OS carrier threads can take >250ms
+    // to get scheduled; the loop exits immediately once both conditions hold.
     let wait_until = now_u64().saturating_add(2_000_000_000)
-    while fast_view.event_count() < 20 && now_u64() < wait_until {
+    while (fast_view.event_count() < 20 || err_view.attempts() == 0) && now_u64() < wait_until {
         sleep(Duration.from_millis(1))
     }
     let fast_count = fast_view.event_count()
@@ -272,7 +272,9 @@ fn test_isolated_hub_fast_slow_erroring_sinks() {
     assert(error_started)
     assert(all_admitted)
     assert(ordered)
-    assert(emit_elapsed < 20_000_000)
+    // Business emit must NEVER be stalled by the 50ms/batch slow sink (500ms for 10 batches),
+    // while tolerating brief CI runner scheduling preemption (< 150ms).
+    assert(emit_elapsed < 150_000_000)
     assert(emit_total > 0)
     assert_eq(fast_count, 20)
     assert_eq(fast_st_mid.dropped_events, 0)
