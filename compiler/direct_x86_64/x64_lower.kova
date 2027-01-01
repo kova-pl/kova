@@ -3,7 +3,7 @@
 package stage1.direct_x86_64.x64_lower
 
 import stage1.direct_x86_64.win64_body.{win64_lower}
-import stage1.direct_common.direct_cbpir.{CbpirCursor, direct_shard_contains}
+import stage1.direct_common.direct_cbpir.{CbpirCursor, direct_expand_coro_shard, direct_shard_contains}
 import stage1.direct_common.direct_obj.{ObjSymKind, ObjUnit}
 import stage1.direct_common.direct_types.{DirectAbi, DirectError, DirectLowerOptions, DirectTarget, u32_to_i64}
 import stage1.direct_x86_64.x64_abi.{
@@ -27,7 +27,7 @@ import stage1.opt.coff_x86_64_writer.{CoffWeakExternal}
 import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_ALWAYSINLINE, CBPIR_FN_BORROW_MUT_SELF,
     CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB,
-    CBPIR_FN_PACKAGE_ABI, CBPIR_FN_SL_ENTRY, CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_VTABLE,
+    CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_VTABLE,
     CBPIR_NONE,
 }
 import stage1.runtime_abi.{host_env_get}
@@ -105,26 +105,25 @@ fn x64_lower_unit_with_abi(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOpt
         unit.debug_files.push(src_name)
     }
 
-    let single_entry = opts.emit_entry && !opts.export_only && opts.shard_fns.is_none()
+    let eff_shard = direct_expand_coro_shard(cur, opts.shard_fns)?
+    defer { if let Some(sv) = eff_shard { sv.drop() } }
 
     // Pre-register all shard-defined function symbols before lowering bodies so
     // forward same-shard `FN_ADDR` / `ADDRESS_OF` uses local `PC32` instead of `@GOTPCREL`.
     for i in 0..cur.pod_count {
         let pod = cur.pod_row(i)?
         let id = u32_to_i64(pod.fn_id)
-        if !direct_shard_contains(opts.shard_fns, id) { continue }
+        if !direct_shard_contains(eff_shard, id) { continue }
         let f = cur.func_row(id)?
         if (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
         let name = x64_func_link_name(cur, f)?
-        let inline_body = (f.flags & CBPIR_FN_ALWAYSINLINE) != 0
-        let internal_weak = (single_entry || (f.flags & (CBPIR_FN_SL_ENTRY | CBPIR_FN_ALWAYSINLINE)) != 0) &&
-            (f.flags & CBPIR_FN_WEAK_ODR) != 0
-        let is_internal = (inline_body || internal_weak) && pod.fn_id != cur.entry_fn_id &&
-            (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
-            f.export_sym == CBPIR_NONE
-        let is_replica = !defines_vtables && (f.flags & CBPIR_FN_WEAK_ODR) != 0
-        let is_weak = !is_internal && !is_replica && (f.flags & CBPIR_FN_WEAK_ODR) != 0
-        let is_global = !is_internal && !is_replica
+        let is_internal = opts.export_only ||
+            ((f.flags & CBPIR_FN_ALWAYSINLINE) != 0 &&
+             (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_WEAK_ODR | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
+             pod.fn_id != cur.entry_fn_id &&
+             f.export_sym == CBPIR_NONE)
+        let is_weak = !is_internal && (f.flags & CBPIR_FN_WEAK_ODR) != 0
+        let is_global = !is_internal
         let sid = unit.define_func(name, is_global || is_weak, 0, 0)
         if is_weak {
             unit.mark_weak(sid, true)
@@ -163,19 +162,17 @@ fn x64_lower_unit_with_abi(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOpt
     for i in 0..cur.pod_count {
         let pod = cur.pod_row(i)?
         let id = u32_to_i64(pod.fn_id)
-        if !direct_shard_contains(opts.shard_fns, id) { continue }
+        if !direct_shard_contains(eff_shard, id) { continue }
         let f = cur.func_row(id)?
         if (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
         let name = x64_func_link_name(cur, f)?
-        let inline_body = (f.flags & CBPIR_FN_ALWAYSINLINE) != 0
-        let internal_weak = (single_entry || (f.flags & (CBPIR_FN_SL_ENTRY | CBPIR_FN_ALWAYSINLINE)) != 0) &&
-            (f.flags & CBPIR_FN_WEAK_ODR) != 0
-        let is_internal = (inline_body || internal_weak) && pod.fn_id != cur.entry_fn_id &&
-            (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
-            f.export_sym == CBPIR_NONE
-        let is_replica = !defines_vtables && (f.flags & CBPIR_FN_WEAK_ODR) != 0
-        let is_weak = !is_internal && !is_replica && (f.flags & CBPIR_FN_WEAK_ODR) != 0
-        let is_global = !is_internal && !is_replica
+        let is_internal = opts.export_only ||
+            ((f.flags & CBPIR_FN_ALWAYSINLINE) != 0 &&
+             (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_WEAK_ODR | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
+             pod.fn_id != cur.entry_fn_id &&
+             f.export_sym == CBPIR_NONE)
+        let is_weak = !is_internal && (f.flags & CBPIR_FN_WEAK_ODR) != 0
+        let is_global = !is_internal
 
         if f.export_sym != CBPIR_NONE {
             if !(x64_export_abi_matches_fca(cur, abi, f)?) {

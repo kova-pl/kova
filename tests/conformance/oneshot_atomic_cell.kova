@@ -8,7 +8,7 @@ import std.collections.{Vec}
 import std.sync.{Mutex, Oneshot, OneshotReceiver, OneshotSender, SyncErr, oneshot}
 import std.sync.atomic.{Ordering, SyncAtomicI64, SyncMemoryOrder}
 import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns, with_cancel_shield}
-import std.time.{Deadline, Duration}
+import std.time.{Deadline, Duration, sleep}
 
 @unique
 struct DropProbe {
@@ -225,11 +225,15 @@ fn receiver_cancellation() {
     let mgr = TaskMgr.isolated(2, 16)
     defer mgr.destroy()
     let saw_canceled = SyncAtomicI64.new(0)
+    let entered = SyncAtomicI64.new(0)
     let (tx, rx) = oneshot[i64]()
     let flag = saw_canceled.retain()
+    let entered_w1 = entered.retain()
+    let entered_w2 = entered.retain()
     let s = TaskScope.new(mgr, Deadline.none())
     let h = s.handle()
     assert(s.spawn(move || {
+        let _ = entered_w1.fetch_add(1, SyncMemoryOrder.AcqRel)
         let r = rx.recv()
         if is_canceled_i64(r) {
             with_cancel_shield(Duration.from_ms(100), || {
@@ -238,6 +242,10 @@ fn receiver_cancellation() {
         }
     }).is_ok())
     assert(s.spawn(move || {
+        while (entered_w2.load(SyncMemoryOrder.Acquire) catch { 0 }) == 0 {
+            let _ = sleep(Duration.from_ms(1))
+        }
+        let _ = sleep(Duration.from_ms(5))
         h.cancel()
     }).is_ok())
     let _ = s.join()

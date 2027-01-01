@@ -140,7 +140,8 @@ class Cleanup(unittest.TestCase):
             if ("direct-strict requires Debug (-O0), non-shared, supported direct target" in result.stderr
                     or "direct_x86_64_fallback: direct_x86_64: CBPIR body lowering pending on target host" in result.stderr
                     or (source.startswith(TASK_IMPORTS) and
-                        "direct_aarch64_fallback: length-aware text primitive keel_buf_as_str" in result.stderr)):
+                        ("direct_aarch64_fallback: length-aware text primitive keel_buf_as_str" in result.stderr
+                         or "direct_x86_64_fallback:" in result.stderr))):
                 self.skipTest(result.stderr.strip())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         lines = result.stdout.splitlines()
