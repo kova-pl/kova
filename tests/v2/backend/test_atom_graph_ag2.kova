@@ -1,0 +1,279 @@
+package tests.v2.backend.atom_graph_ag2
+
+import stage1.v2.backend.atom_graph.{
+    AG2_DIGEST_OFFSET, AG2_HEADER_BYTES, AG2_HEADER_LEN, AG2_MAGIC,
+    AG2_TARGET_LINUX_ARM64, AG2_TARGET_LINUX_X86_64, AG2_TARGET_MACOS_ARM64,
+    AG2_TARGET_WINDOWS_X86_64, AG2_VERSION, Ag2Error, AtomGraph, AtomId,
+    AtomKind, Digest256, ID_NONE, RelocKind, SymbolBinding, SymbolVisibility,
+    ag2_target_id_from_isa, ag2_target_id_to_isa, blake3_digest, decode_ag2,
+    encode_ag2, read_u16_le, read_u32_le, write_u32_le,
+}
+import std.collections.{Vec}
+import x.isa.{RelocationKind, Target}
+
+fn test_digest(seed: u8) -> Digest256 {
+    let mut b: [32]u8 = [0; 32]
+    for i in 0..32 {
+        b[i] = seed + (i as u8)
+    }
+    return Digest256.from_bytes(b)
+}
+
+fn push_u32(mut v: Vec[u8], w: u32) -> void {
+    v.push((w & 0xff) as u8)
+    v.push(((w >> 8) & 0xff) as u8)
+    v.push(((w >> 16) & 0xff) as u8)
+    v.push(((w >> 24) & 0xff) as u8)
+}
+
+fn build_sample_graph(reversed: bool) -> Result[AtomGraph, Ag2Error] {
+    let mut g = AtomGraph.new(
+        AG2_TARGET_MACOS_ARM64,
+        test_digest(1),
+        test_digest(2),
+        test_digest(3),
+    )
+
+    let mut code_bytes: Vec[u8] = Vec.new()
+    push_u32(code_bytes, 0x90000000) // adrp x0, #0
+    push_u32(code_bytes, 0x91000000) // add x0, x0, #0
+    push_u32(code_bytes, 0x94000000) // bl #0
+    push_u32(code_bytes, 0xd65f03c0) // ret
+
+    let mut ro_bytes: Vec[u8] = Vec.new()
+    ro_bytes.push(0x4b)
+    ro_bytes.push(0x4f)
+    ro_bytes.push(0x56)
+    ro_bytes.push(0x41)
+    ro_bytes.push(0x00)
+    ro_bytes.push(0x00)
+    ro_bytes.push(0x00)
+    ro_bytes.push(0x00)
+
+    let mut data_bytes: Vec[u8] = Vec.new()
+    for i in 0..8 { data_bytes.push(0x11 + (i as u8)) }
+
+    let mut got_bytes: Vec[u8] = Vec.new()
+    for _ in 0..8 { got_bytes.push(0) }
+
+    let mut stub_bytes: Vec[u8] = Vec.new()
+    push_u32(stub_bytes, 0x58000050)
+    push_u32(stub_bytes, 0xd61f0200)
+    for _ in 0..8 { stub_bytes.push(0) }
+
+    if !reversed {
+        let _ = g.add_atom_bytes(AtomId { raw: 10 }, AtomKind.Code, 16, 1, code_bytes.as_slice())?
+        let _ = g.add_atom_bytes(AtomId { raw: 20 }, AtomKind.Rodata, 8, 0, ro_bytes.as_slice())?
+        let _ = g.add_atom_bytes(AtomId { raw: 30 }, AtomKind.Data, 8, 0, data_bytes.as_slice())?
+        let _ = g.add_bss_atom(AtomId { raw: 40 }, 16, 0, 128)?
+        let _ = g.add_atom_bytes(AtomId { raw: 50 }, AtomKind.GotSlot, 8, 0, got_bytes.as_slice())?
+        let _ = g.add_atom_bytes(AtomId { raw: 60 }, AtomKind.StubIsland, 16, 2, stub_bytes.as_slice())?
+
+        let _ = g.add_symbol(100, "main", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 10 }, 0, 16, test_digest(10), 0)?
+        let _ = g.add_symbol(200, "ro_str", SymbolBinding.Local, SymbolVisibility.Hidden, AtomId { raw: 20 }, 0, 8, test_digest(11), 1)?
+        let _ = g.add_symbol(300, "g_val", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 30 }, 0, 8, test_digest(12), 0)?
+        let _ = g.add_symbol(400, "g_bss", SymbolBinding.Weak, SymbolVisibility.Protected, AtomId { raw: 40 }, 0, 128, test_digest(13), 0)?
+        let _ = g.add_symbol(500, "ext_fn", SymbolBinding.External, SymbolVisibility.Default, AtomId.none(), 0, 0, test_digest(14), 0)?
+
+        g.add_relocation(AtomId { raw: 10 }, 0, 200, RelocKind.AdrpPage21, 0, 1)?
+        g.add_relocation(AtomId { raw: 10 }, 4, 200, RelocKind.AddPageOff12, 0, 1)?
+        g.add_relocation(AtomId { raw: 10 }, 8, 500, RelocKind.Call26, 0, 0)?
+        g.add_relocation(AtomId { raw: 30 }, 0, 500, RelocKind.Abs64, 4, 0)?
+    } else {
+        // Insert everything in reverse order; canonical AG2 output MUST be bit-identical.
+        let _ = g.add_atom_bytes(AtomId { raw: 60 }, AtomKind.StubIsland, 16, 2, stub_bytes.as_slice())?
+        let _ = g.add_atom_bytes(AtomId { raw: 50 }, AtomKind.GotSlot, 8, 0, got_bytes.as_slice())?
+        let _ = g.add_bss_atom(AtomId { raw: 40 }, 16, 0, 128)?
+        let _ = g.add_atom_bytes(AtomId { raw: 30 }, AtomKind.Data, 8, 0, data_bytes.as_slice())?
+        let _ = g.add_atom_bytes(AtomId { raw: 20 }, AtomKind.Rodata, 8, 0, ro_bytes.as_slice())?
+        let _ = g.add_atom_bytes(AtomId { raw: 10 }, AtomKind.Code, 16, 1, code_bytes.as_slice())?
+
+        let _ = g.add_symbol(500, "ext_fn", SymbolBinding.External, SymbolVisibility.Default, AtomId.none(), 0, 0, test_digest(14), 0)?
+        let _ = g.add_symbol(400, "g_bss", SymbolBinding.Weak, SymbolVisibility.Protected, AtomId { raw: 40 }, 0, 128, test_digest(13), 0)?
+        let _ = g.add_symbol(300, "g_val", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 30 }, 0, 8, test_digest(12), 0)?
+        let _ = g.add_symbol(200, "ro_str", SymbolBinding.Local, SymbolVisibility.Hidden, AtomId { raw: 20 }, 0, 8, test_digest(11), 1)?
+        let _ = g.add_symbol(100, "main", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 10 }, 0, 16, test_digest(10), 0)?
+
+        g.add_relocation(AtomId { raw: 30 }, 0, 500, RelocKind.Abs64, 4, 0)?
+        g.add_relocation(AtomId { raw: 10 }, 8, 500, RelocKind.Call26, 0, 0)?
+        g.add_relocation(AtomId { raw: 10 }, 4, 200, RelocKind.AddPageOff12, 0, 1)?
+        g.add_relocation(AtomId { raw: 10 }, 0, 200, RelocKind.AdrpPage21, 0, 1)?
+    }
+
+    g.entry_symbol_id = 100
+    g.pc_metadata.push(0xaa)
+    g.pc_metadata.push(0xbb)
+    g.unwind_metadata.push(0xcc)
+    g.unwind_metadata.push(0xdd)
+    g.unwind_metadata.push(0xee)
+    return Ok(g)
+}
+
+@test("AG2 canonical encode/decode round-trip and bit-exact determinism")
+fn test_ag2_roundtrip_and_determinism() -> void {
+    let g_fwd = build_sample_graph(false) catch e { assert_msg(false, e.message()); return }
+    let g_rev = build_sample_graph(true) catch e { assert_msg(false, e.message()); return }
+
+    let w_fwd = encode_ag2(g_fwd) catch e { assert_msg(false, e.message()); return }
+    let w_rev = encode_ag2(g_rev) catch e { assert_msg(false, e.message()); return }
+
+    // Wire header check ("KAG2", v2, 160 bytes)
+    let magic = read_u32_le(w_fwd.as_slice(), 0) catch { assert_msg(false, "magic"); return }
+    assert_eq(magic, AG2_MAGIC)
+    let ver = read_u16_le(w_fwd.as_slice(), 4) catch { assert_msg(false, "ver"); return }
+    assert_eq(ver, AG2_VERSION)
+    let hlen = read_u16_le(w_fwd.as_slice(), 6) catch { assert_msg(false, "hlen"); return }
+    assert_eq(hlen, AG2_HEADER_BYTES)
+
+    // Determinism across completely reversed insertion orders!
+    assert_eq(w_fwd.len(), w_rev.len())
+    for i in 0..w_fwd.len() {
+        assert_eq(w_fwd[i], w_rev[i])
+    }
+
+    // Decode & verify every field round-tripped faithfully
+    let dec = decode_ag2(w_fwd.as_slice()) catch e { assert_msg(false, e.message()); return }
+    assert_eq(dec.target_id, AG2_TARGET_MACOS_ARM64)
+    assert_eq(dec.entry_symbol_id, 100)
+    assert_eq(dec.atoms.len(), 6)
+    assert_eq(dec.symbols.len(), 5)
+    assert_eq(dec.relocations.len(), 4)
+    assert_eq(dec.pc_metadata.len(), 2)
+    assert_eq(dec.pc_metadata[0], 0xaa)
+    assert_eq(dec.unwind_metadata.len(), 3)
+    assert_eq(dec.unwind_metadata[2], 0xee)
+
+    // Re-encode decoded graph -> bit-exact match
+    let w_re = encode_ag2(dec) catch e { assert_msg(false, e.message()); return }
+    assert_eq(w_re.len(), w_fwd.len())
+    for i in 0..w_re.len() {
+        assert_eq(w_re[i], w_fwd[i])
+    }
+
+    // Verify symbol names round-trip bit-exactly
+    let main_idx = dec.find_symbol_index(100)
+    assert(main_idx >= 0)
+    assert(dec.symbols[main_idx].name == "main")
+    let ext_idx = dec.find_symbol_index(500)
+    assert(ext_idx >= 0)
+    assert(dec.symbols[ext_idx].name == "ext_fn")
+    assert(dec.symbols[ext_idx].binding == SymbolBinding.External)
+}
+
+@test("AG2 fail-closed rejects corrupt, truncated, trailing, and invalid inputs")
+fn test_ag2_fail_closed() -> void {
+    let g = build_sample_graph(false) catch e { assert_msg(false, e.message()); return }
+    let wire = encode_ag2(g) catch e { assert_msg(false, e.message()); return }
+
+    // 1. Truncated header
+    let trunc_hdr = wire.as_slice()[0..64]
+    match decode_ag2(trunc_hdr) {
+        Err(e) => assert(e == Ag2Error.Truncated),
+        Ok(_) => assert_msg(false, "expected Truncated"),
+    }
+
+    // 2. Truncated body
+    let trunc_body = wire.as_slice()[0..(wire.len() - 1)]
+    match decode_ag2(trunc_body) {
+        Err(e) => assert(e == Ag2Error.DigestMismatch || e == Ag2Error.Truncated),
+        Ok(_) => assert_msg(false, "expected error on truncated body"),
+    }
+
+    // 3. Bad magic
+    let mut bad_magic: Vec[u8] = Vec.new()
+    for i in 0..wire.len() { bad_magic.push(wire[i]) }
+    bad_magic[0] = 0x58
+    match decode_ag2(bad_magic.as_slice()) {
+        Err(e) => assert(e == Ag2Error.BadMagic),
+        Ok(_) => assert_msg(false, "expected BadMagic"),
+    }
+
+    // 4. Unsupported version
+    let mut bad_ver: Vec[u8] = Vec.new()
+    for i in 0..wire.len() { bad_ver.push(wire[i]) }
+    bad_ver[4] = 99
+    match decode_ag2(bad_ver.as_slice()) {
+        Err(e) => assert(e == Ag2Error.UnsupportedVersion),
+        Ok(_) => assert_msg(false, "expected UnsupportedVersion"),
+    }
+
+    // 5. Unsupported target
+    let mut bad_tgt: Vec[u8] = Vec.new()
+    for i in 0..wire.len() { bad_tgt.push(wire[i]) }
+    bad_tgt[8] = 99
+    bad_tgt[9] = 0
+    bad_tgt[10] = 0
+    bad_tgt[11] = 0
+    match decode_ag2(bad_tgt.as_slice()) {
+        Err(e) => assert(e == Ag2Error.UnsupportedTarget),
+        Ok(_) => assert_msg(false, "expected UnsupportedTarget"),
+    }
+
+    // 6. Single bit-flip in payload -> DigestMismatch
+    let mut flipped: Vec[u8] = Vec.new()
+    for i in 0..wire.len() { flipped.push(wire[i]) }
+    flipped[AG2_HEADER_LEN + 20] = flipped[AG2_HEADER_LEN + 20] ^ 0x01
+    match decode_ag2(flipped.as_slice()) {
+        Err(e) => assert(e == Ag2Error.DigestMismatch),
+        Ok(_) => assert_msg(false, "expected DigestMismatch"),
+    }
+
+    // 7. Trailing byte (with recomputed digest so we actually hit TrailingBytes!)
+    let mut trailing: Vec[u8] = Vec.new()
+    for i in 0..wire.len() { trailing.push(wire[i]) }
+    trailing.push(0x42)
+    let mut copy_zero: Vec[u8] = Vec.new()
+    for i in 0..trailing.len() {
+        if i >= AG2_DIGEST_OFFSET && i < AG2_DIGEST_OFFSET + 32 {
+            copy_zero.push(0)
+        } else {
+            copy_zero.push(trailing[i])
+        }
+    }
+    let d = blake3_digest(copy_zero.as_slice())
+    for i in 0..32 { trailing[AG2_DIGEST_OFFSET + i] = d.bytes[i] }
+    match decode_ag2(trailing.as_slice()) {
+        Err(e) => assert(e == Ag2Error.TrailingBytes),
+        Ok(_) => assert_msg(false, "expected TrailingBytes"),
+    }
+
+    // 8. Overlapping relocations rejected on encode
+    let mut ov = AtomGraph.new(AG2_TARGET_LINUX_X86_64, test_digest(1), test_digest(2), test_digest(3))
+    let code: [16]u8 = [0; 16]
+    let _ = ov.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, code.as_slice()) catch { assert_msg(false, "atom"); return }
+    let _ = ov.add_symbol(1, "f", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 16, test_digest(4), 0) catch { assert_msg(false, "sym"); return }
+    let _ = ov.add_relocation(AtomId { raw: 1 }, 2, 1, RelocKind.Rel32, 0, 0)
+    let _ = ov.add_relocation(AtomId { raw: 1 }, 4, 1, RelocKind.Rel32, 0, 0)
+    match encode_ag2(ov) {
+        Err(e) => assert(e == Ag2Error.OverlappingReloc),
+        Ok(_) => assert_msg(false, "expected OverlappingReloc"),
+    }
+
+    // 9. Non-power-of-two alignment rejected
+    let mut bad_al = AtomGraph.new(AG2_TARGET_LINUX_X86_64, test_digest(1), test_digest(2), test_digest(3))
+    assert(bad_al.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 12, 0, code.as_slice()).is_err())
+
+    // 10. Unaligned ARM64 relocation offset rejected
+    let mut ua = AtomGraph.new(AG2_TARGET_MACOS_ARM64, test_digest(1), test_digest(2), test_digest(3))
+    let _ = ua.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, code.as_slice())
+    let _ = ua.add_symbol(1, "f", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 16, test_digest(4), 0)
+    let _ = ua.add_relocation(AtomId { raw: 1 }, 2, 1, RelocKind.Call26, 0, 0)
+    match encode_ag2(ua) {
+        Err(e) => assert(e == Ag2Error.InvalidAlignment),
+        Ok(_) => assert_msg(false, "expected InvalidAlignment"),
+    }
+}
+
+@test("AG2 target and reloc alignment with x.isa L1")
+fn test_ag2_isa_alignment() -> void {
+    assert_eq(ag2_target_id_from_isa(Target.AArch64Darwin), AG2_TARGET_MACOS_ARM64)
+    assert_eq(ag2_target_id_from_isa(Target.AArch64Linux), AG2_TARGET_LINUX_ARM64)
+    assert_eq(ag2_target_id_from_isa(Target.X86_64Linux), AG2_TARGET_LINUX_X86_64)
+    assert_eq(ag2_target_id_from_isa(Target.X86_64Windows), AG2_TARGET_WINDOWS_X86_64)
+    assert((ag2_target_id_to_isa(AG2_TARGET_WINDOWS_X86_64) catch { Target.AArch64Darwin }) == Target.X86_64Windows)
+    assert((RelocKind.Call26.to_isa_reloc_kind() catch { RelocationKind.Abs8 }) == RelocationKind.B26)
+    assert((RelocKind.AdrpPage21.to_isa_reloc_kind() catch { RelocationKind.Abs8 }) == RelocationKind.ADRP21)
+    assert((RelocKind.AddPageOff12.to_isa_reloc_kind() catch { RelocationKind.Abs8 }) == RelocationKind.PageOff12)
+    assert((RelocKind.Rel32.to_isa_reloc_kind() catch { RelocationKind.Abs8 }) == RelocationKind.Rel32)
+    assert((RelocKind.Abs64.to_isa_reloc_kind() catch { RelocationKind.Abs8 }) == RelocationKind.Abs64)
+}
