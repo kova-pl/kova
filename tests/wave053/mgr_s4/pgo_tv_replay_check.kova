@@ -248,6 +248,23 @@ fn check_pgo_tv_replay() -> i32 {
     let good_v2_receipt = tv_validate_pgo_replay(ptr_blob, ptr_plan, ptr_count, ptr_blob, opts, ptr_ir,
         pgo_plan, PgoReplayMode.TrainingInstrumented, good_v2_probe, None) catch { return 79 }
     if !good_v2_receipt.passed || good_v2_receipt.training_probes != 1 { return 80 }
+    // [P0/R2] Reject cross-probe atomic store (value loaded/incremented from addr1 stored to addr2).
+    let cross_probe_store = replace_all(ptr_ir, "entry:\n",
+        "entry:\n  %kpgo.base = load ptr, ptr @kpgo_tls, align 8\n" +
+        "  %kpgo.d = alloca i64, align 8\n" +
+        "  store i64 0, ptr %kpgo.d, align 8\n" +
+        "  %kpgo.s1 = getelementptr i64, ptr %kpgo.base, i64 0\n" +
+        "  %kpgo.n1 = icmp eq ptr %kpgo.base, null\n" +
+        "  %kpgo.a1 = select i1 %kpgo.n1, ptr %kpgo.d, ptr %kpgo.s1\n" +
+        "  %kpgo.o1 = load atomic i64, ptr %kpgo.a1 monotonic, align 8\n" +
+        "  %kpgo.v1 = add i64 %kpgo.o1, 1\n" +
+        "  %kpgo.s2 = getelementptr i64, ptr %kpgo.base, i64 1\n" +
+        "  %kpgo.n2 = icmp eq ptr %kpgo.base, null\n" +
+        "  %kpgo.a2 = select i1 %kpgo.n2, ptr %kpgo.d, ptr %kpgo.s2\n" +
+        "  store atomic i64 %kpgo.v1, ptr %kpgo.a2 release, align 8\n") +
+        "@kpgo_tls = external thread_local global [6 x ptr]\n"
+    if let Ok(_) = tv_validate_pgo_replay(ptr_blob, ptr_plan, ptr_count, ptr_blob, opts, ptr_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, cross_probe_store, None) { return 81 }
 
     // 3. Reject legacy bogus temperatures (1 / 2) and unapproved metadata/instructions.
     let old_temp_1 = replace_all(ref_ir, " {\nentry:", " !kova.pgo !{i32 1} {\nentry:")
