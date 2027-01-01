@@ -1,0 +1,81 @@
+//! verify_cmd: "${KOVA_BIN:-./build/kova}" test --sanitize=mem tests/std_units/ffi/cstr_to_string_or_test.kova
+
+import std.bytes.bytesize.{ByteSize}
+import std.ffi.{CStr, c_null, try_from_raw_bytes}
+import std.mem.{ArenaMgr}
+
+@test("CStr.to_string_or returns fallback on invalid UTF-8 while preserving to_string compatibility")
+fn test_cstr_to_string_or_invalid_utf8() -> void {
+    let invalid_bytes: [3]u8 = [255, 254, 0]
+    let addr1 = builtin.lossy_to[i64](builtin.addr(invalid_bytes[..].as_ptr()))
+    let cstr1 = CStr.from_ptr(addr1)
+    assert_eq(cstr1.byte_len(), 2)
+    assert_eq(cstr1.to_string_or("fallback"), "fallback")
+    assert_eq(cstr1.to_string(), "")
+    assert(try_from_raw_bytes(addr1, 2).is_err())
+
+    // Truncated 3-byte UTF-8 sequence (0xE2 0x82 without trailing continuation byte).
+    let truncated: [3]u8 = [226, 130, 0]
+    let addr2 = builtin.lossy_to[i64](builtin.addr(truncated[..].as_ptr()))
+    let cstr2 = CStr.from_ptr(addr2)
+    assert_eq(cstr2.byte_len(), 2)
+    assert_eq(cstr2.to_string_or("fallback"), "fallback")
+    assert_eq(cstr2.to_string(), "")
+    assert(try_from_raw_bytes(addr2, 2).is_err())
+}
+
+@test("CStr.to_string_or distinguishes valid empty C string from null and invalid UTF-8")
+fn test_cstr_to_string_or_empty_and_null() -> void {
+    // Null pointer returns fallback.
+    assert_eq(CStr.from_ptr(c_null()).to_string_or("fallback"), "fallback")
+    assert_eq(CStr.from_ptr(c_null()).to_string(), "")
+
+    // Valid empty NUL-terminated C string returns "" rather than fallback.
+    let empty_cstr: [1]u8 = [0]
+    let empty_addr = builtin.lossy_to[i64](builtin.addr(empty_cstr[..].as_ptr()))
+    let cstr = CStr.from_ptr(empty_addr)
+    assert(!cstr.is_null())
+    assert_eq(cstr.byte_len(), 0)
+    assert_eq(cstr.to_string_or("fallback"), "")
+    assert_eq(cstr.to_string(), "")
+}
+
+@test("CStr.to_string_or decodes valid ASCII and multibyte UTF-8 C strings")
+fn test_cstr_to_string_or_valid_utf8() -> void {
+    // "hello-世界\0": "hello-" (6 bytes) + 世 (E4 B8 96) + 界 (E7 95 8C) + NUL
+    let utf8_bytes: [13]u8 = [
+        104, 101, 108, 108, 111, 45,
+        228, 184, 150,
+        231, 149, 140,
+        0,
+    ]
+    let addr = builtin.lossy_to[i64](builtin.addr(utf8_bytes[..].as_ptr()))
+    let cstr = CStr.from_ptr(addr)
+    assert_eq(cstr.byte_len(), 12)
+    assert_eq(cstr.to_string_or("fallback"), "hello-世界")
+    assert_eq(cstr.to_string(), "hello-世界")
+}
+
+@test("CStr.to_string_or returns fallback on ArenaMgr OutOfMemory while empty C string still returns empty")
+fn test_cstr_to_string_or_oom() -> void {
+    // 128-byte ASCII payload + NUL exceeds a 32-byte ArenaMgr quota.
+    let mut big: [129]u8 = [65; 129]
+    big[128] = 0
+    let big_addr = builtin.lossy_to[i64](builtin.addr(big[..].as_ptr()))
+    let big_cstr = CStr.from_ptr(big_addr)
+
+    let empty_cstr_buf: [1]u8 = [0]
+    let empty_addr = builtin.lossy_to[i64](builtin.addr(empty_cstr_buf[..].as_ptr()))
+    let empty_cstr = CStr.from_ptr(empty_addr)
+
+    let arena = ArenaMgr.create(ByteSize.b(32))
+    defer arena.destroy()
+    let mut got_big = ""
+    let mut got_empty = "unset"
+    with (mem: arena) {
+        got_big = big_cstr.to_string_or("fallback")
+        got_empty = empty_cstr.to_string_or("fallback")
+    }
+    assert_eq(got_big, "fallback")
+    assert_eq(got_empty, "")
+}

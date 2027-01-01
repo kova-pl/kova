@@ -2,6 +2,7 @@
 import std.bytes.{Bytes}
 import std.bytes.bytesize.{ByteSize}
 import std.io.{BufReader, IoErr, MemoryReader, Reader}
+import std.mem.{ArenaMgr}
 
 extern "C" fn keel_rt_audit_alloc_total() -> i64
 extern "C" fn keel_coro_yield()
@@ -862,4 +863,164 @@ fn test_read_all_probe_error_and_read_exact_invariant() -> void {
     read_byte_expect(mut r_exact, 101) // 'e'
     read_byte_expect(mut r_exact, 102) // 'f'
     read_byte_eof(mut r_exact)
+}
+
+fn assert_read_exact_unexpected_eof(move res: Result[Bytes, IoErr]) -> void {
+    match res {
+        Err(IoErr.UnexpectedEof) => {},
+        Ok(move bytes) => {
+            bytes.drop()
+            assert_msg(false, "expected IoErr.UnexpectedEof from read_exact, got Ok")
+        },
+        Err(_) => assert_msg(false, "expected IoErr.UnexpectedEof from read_exact, got different IoErr"),
+    }
+}
+
+fn assert_read_exact_invalid_input(move res: Result[Bytes, IoErr]) -> void {
+    match res {
+        Err(IoErr.InvalidInput) => {},
+        Ok(move bytes) => {
+            bytes.drop()
+            assert_msg(false, "expected IoErr.InvalidInput from read_exact, got Ok")
+        },
+        Err(_) => assert_msg(false, "expected IoErr.InvalidInput from read_exact, got different IoErr"),
+    }
+}
+
+fn assert_read_exact_oom(move res: Result[Bytes, IoErr]) -> void {
+    match res {
+        Err(IoErr.OutOfMemory) => {},
+        Ok(move bytes) => {
+            bytes.drop()
+            assert_msg(false, "expected IoErr.OutOfMemory from read_exact, got Ok")
+        },
+        Err(_) => assert_msg(false, "expected IoErr.OutOfMemory from read_exact, got different IoErr"),
+    }
+}
+
+@test("BufReader read_exact on short stream with huge length returns UnexpectedEof without trapping or amplification")
+fn test_read_exact_huge_length_short_stream() -> void {
+    let short = "abc"
+
+    // 1 PiB request on a 3-byte stream must return UnexpectedEof without trapping.
+    let mut r1 = BufReader[MemoryReader].new(MemoryReader.new(short.as_bytes()), 8)
+    defer r1.drop()
+    assert_read_exact_unexpected_eof(r1.read_exact(1125899906842624))
+    read_byte_eof(mut r1)
+
+    // 1 GiB request on a 3-byte stream must return UnexpectedEof without memory amplification.
+    let mut r2 = BufReader[MemoryReader].new(MemoryReader.new(short.as_bytes()), 8)
+    defer r2.drop()
+    assert_read_exact_unexpected_eof(r2.read_exact(1073741824))
+    read_byte_eof(mut r2)
+}
+
+@test("BufReader read_exact handles zero and negative lengths without consuming input")
+fn test_read_exact_zero_and_negative() -> void {
+    let empty = ""
+    let mut r_empty = BufReader[MemoryReader].new(MemoryReader.new(empty.as_bytes()), 8)
+    defer r_empty.drop()
+    let z1 = r_empty.read_exact(0) catch {
+        assert_msg(false, "read_exact(0) on empty stream failed")
+        return
+    }
+    defer z1.drop()
+    assert_eq(z1.len(), 0)
+    read_byte_eof(mut r_empty)
+
+    let non_empty = "xy"
+    let mut r_non_empty = BufReader[MemoryReader].new(MemoryReader.new(non_empty.as_bytes()), 8)
+    defer r_non_empty.drop()
+    assert_read_exact_invalid_input(r_non_empty.read_exact(-1))
+    let z2 = r_non_empty.read_exact(0) catch {
+        assert_msg(false, "read_exact(0) on non-empty stream failed")
+        return
+    }
+    defer z2.drop()
+    assert_eq(z2.len(), 0)
+    read_byte_expect(mut r_non_empty, 120) // 'x'
+    read_byte_expect(mut r_non_empty, 121) // 'y'
+    read_byte_eof(mut r_non_empty)
+}
+
+@test("BufReader read_exact reads 8192 bytes across initial 1024B and 4096B chunk boundaries with exact equality")
+fn test_read_exact_large_valid_crosses_chunk_boundaries() -> void {
+    let mut payload = Bytes.with_capacity(8200)
+    defer payload.drop()
+    let mut i = 0
+    while i < 8192 {
+        payload.push_byte(builtin.lossy_to[u8]((i * 31 + 7) & 255)) catch {
+            assert_msg(false, "payload push failed")
+        }
+        i += 1
+    }
+    payload.append_str("TAIL") catch { assert_msg(false, "payload tail append failed") }
+
+    let mut reader = BufReader[MemoryReader].new(MemoryReader.new(payload.as_slice()), 512)
+    defer reader.drop()
+
+    let out = reader.read_exact(8192) catch {
+        assert_msg(false, "read_exact(8192) failed")
+        return
+    }
+    defer out.drop()
+    assert_eq(out.len(), 8192)
+
+    let mut j = 0
+    while j < 8192 {
+        let expected = builtin.lossy_to[u8]((j * 31 + 7) & 255)
+        assert_eq(out.at(j) ?? 0, expected)
+        j += 1
+    }
+
+    // Remaining trailing bytes must be intact.
+    assert_read_all_ok(reader.read_all(ByteSize.b(16)), "TAIL")
+    read_byte_eof(mut reader)
+}
+
+@test("BufReader read_exact, read_until, and read_all return OutOfMemory under tight ArenaMgr while read_exact(0) succeeds")
+fn test_bufreader_tight_arena_oom() -> void {
+    let data = "hello world\n"
+
+    let mut r_exact = BufReader[MemoryReader].new(MemoryReader.new(data.as_bytes()), 8)
+    defer r_exact.drop()
+    let mut r_until = BufReader[MemoryReader].new(MemoryReader.new(data.as_bytes()), 8)
+    defer r_until.drop()
+    let mut r_all = BufReader[MemoryReader].new(MemoryReader.new(data.as_bytes()), 8)
+    defer r_all.drop()
+    let mut r_zero = BufReader[MemoryReader].new(MemoryReader.new(data.as_bytes()), 8)
+    defer r_zero.drop()
+
+    let arena = ArenaMgr.create(ByteSize.b(32))
+    defer arena.destroy()
+    with (mem: arena) {
+        assert_read_exact_oom(r_exact.read_exact(4096))
+
+        match r_until.read_until(10, 4096) {
+            Err(IoErr.OutOfMemory) => {},
+            Ok(Some(move bytes)) => {
+                bytes.drop()
+                assert_msg(false, "expected IoErr.OutOfMemory from read_until, got Ok(Some)")
+            },
+            Ok(None) => assert_msg(false, "expected IoErr.OutOfMemory from read_until, got Ok(None)"),
+            Err(_) => assert_msg(false, "expected IoErr.OutOfMemory from read_until, got different IoErr"),
+        }
+
+        match r_all.read_all(ByteSize.b(4096)) {
+            Err(IoErr.OutOfMemory) => {},
+            Ok(move bytes) => {
+                bytes.drop()
+                assert_msg(false, "expected IoErr.OutOfMemory from read_all, got Ok")
+            },
+            Err(_) => assert_msg(false, "expected IoErr.OutOfMemory from read_all, got different IoErr"),
+        }
+
+        // Zero-length read_exact must perform zero allocation and succeed even in a tight arena.
+        let zero_bytes = r_zero.read_exact(0) catch {
+            assert_msg(false, "read_exact(0) must succeed under tight ArenaMgr")
+            return
+        }
+        defer zero_bytes.drop()
+        assert_eq(zero_bytes.len(), 0)
+    }
 }
