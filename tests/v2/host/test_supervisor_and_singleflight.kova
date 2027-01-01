@@ -648,6 +648,38 @@ fn test_compiler_host_e2e_and_isolation() {
     assert(h1.workers.is_quiescent())
     assert(h1.governor.is_quiescent())
 
+    // R4: Faulting a flight-owned slot with an active borrower immediately faults the flight,
+    // closes follower admission so new followers get a fresh generation, notifies/detaches
+    // subscribers, and retains draining slot + budget until borrower exits.
+    let fsub1 = RequestId { host: 1, sequence: 951 }
+    let fsub2 = RequestId { host: 1, sequence: 952 }
+    let fsub3 = RequestId { host: 1, sequence: 953 }
+    assert(h1.submit_daemon_flight(fkey, fsub1, 10, 0, BudgetSpec.standard(1024, 1, 0, 0), true, 310) == Ok(FlightJoinOutcome.StartedLeader(2)))
+    assert(h1.submit_daemon_flight(fkey, fsub2, 11, 0, BudgetSpec.standard(1024, 1, 0, 0), true, 311) == Ok(FlightJoinOutcome.JoinedFollower(2)))
+    let f2_idx = match h1.flights.find_by_gen(2) { Some(idx) => idx, None => { assert(false); return } }
+    let f2_host_req = h1.flights.entries[f2_idx].host_request
+    let f2_slot = match h1.flights.entries[f2_idx].host_slot { Some(sk) => sk, None => { assert(false); return } }
+    assert(h1.record_borrower_enter(f2_slot).is_ok())
+    let ff_res = h1.mark_request_slot_faulted(f2_slot, f2_host_req, 312)
+    assert(match ff_res { Ok(s) => s == SlotState.Draining, _ => false })
+    assert(h1.flights.entries[f2_idx].state == FlightState.Faulted)
+    assert(!h1.flights.entries[f2_idx].accepting_followers)
+    assert_eq(h1.flights.entries[f2_idx].live_subscribers, 0)
+    assert_eq(h1.active_draining_slots.len(), 1)
+    assert_eq(h1.governor.memory_draining, 1024)
+    assert(!h1.flights.is_quiescent())
+    // New follower MUST NOT join faulted flight 2 — receives fresh flight generation 3!
+    assert(h1.submit_daemon_flight(fkey, fsub3, 12, 0, BudgetSpec.standard(1024, 1, 0, 0), true, 313) == Ok(FlightJoinOutcome.StartedLeader(3)))
+    assert(h1.cancel_request(fsub3, CancelReason.ClientDisconnected, 314) == CancelOutcome.Accepted)
+    // Exiting borrower on faulted flight 2 releases draining slot & budget cleanly.
+    assert(h1.record_borrower_exit(f2_slot, 315).is_ok())
+    assert(h1.flights.entries[f2_idx].host_slot.is_none())
+    assert(h1.flights.entries[f2_idx].host_budget.is_none())
+    assert_eq(h1.active_draining_slots.len(), 0)
+    assert(h1.workers.is_quiescent())
+    assert(h1.flights.is_quiescent())
+    assert(h1.governor.is_quiescent())
+
     // Independent host h2 is completely unaffected.
     assert_eq(h2.next_request_seq, 1)
     assert(h2.governor.is_quiescent())

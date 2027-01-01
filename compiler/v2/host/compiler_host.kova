@@ -18,6 +18,7 @@ pub enum FlightState {
     Completed,
     Cancelling,
     Draining,
+    Faulted,
 }
 
 @derive(PartialEq, Eq, Hash)
@@ -89,7 +90,8 @@ impl FlightRegistry {
         let mut count: u32 = 0
         for i in 0..self.entries.len() {
             let st = self.entries[i].state
-            if st != FlightState.Completed && st != FlightState.Draining {
+            let holds_resources = self.entries[i].host_slot.is_some() || self.entries[i].host_budget.is_some()
+            if (st != FlightState.Completed && st != FlightState.Draining && st != FlightState.Faulted) || holds_resources {
                 count += 1
             }
         }
@@ -213,7 +215,7 @@ impl FlightRegistry {
             return FlightCancelOutcome.UnknownFlight
         }
         let st = self.entries[idx].state
-        if st == FlightState.Publishing || st == FlightState.Completed {
+        if st == FlightState.Publishing || st == FlightState.Completed || st == FlightState.Faulted {
             return FlightCancelOutcome.TooLate
         }
         let mut found_idx: i64 = -1
@@ -269,6 +271,23 @@ impl FlightRegistry {
         }
         self.entries.as_mut_slice()[idx].state = FlightState.Completed
         return Ok(delivered)
+    }
+
+    /// Immediately fault a shared flight, closing follower admission and
+    /// detaching/notifying all remaining attached subscribers (Terra R4).
+    pub fn fail_flight(mut self, fidx: i64) -> u32 {
+        self.entries.as_mut_slice()[fidx].accepting_followers = false
+        self.entries.as_mut_slice()[fidx].state = FlightState.Faulted
+        let mut notified: u32 = 0
+        let sub_len = self.entries[fidx].subscribers.len()
+        for j in 0..sub_len {
+            if self.entries[fidx].subscribers[j].attached {
+                self.entries.as_mut_slice()[fidx].subscribers.as_mut_slice()[j].attached = false
+                notified += 1
+            }
+        }
+        self.entries.as_mut_slice()[fidx].live_subscribers = 0
+        return notified
     }
 
     pub fn drain_flight(mut self, flight_gen: u64) -> bool {
@@ -1053,6 +1072,18 @@ impl CompilerHost {
             Some(draining) => {
                 let _ = self.take_draining_slot_for(key)
                 self.active_draining_slots.push(draining)
+                if let Some(fidx) = self.flights.find_flight_by_host_request(request) {
+                    // Terra R4: immediately fault the flight, close follower admission,
+                    // notify/detach subscribers, and retain draining slot + budget until quiescence.
+                    let _ = self.flights.fail_flight(fidx)
+                    if let Some(mut budget) = self.flights.entries[fidx].host_budget {
+                        if budget.state == GrantState.Active {
+                            let _ = self.governor.move_to_draining(mut budget)
+                            self.flights.entries.as_mut_slice()[fidx].host_budget = Some(budget)
+                        }
+                    }
+                    return Ok(SlotState.Draining)
+                }
                 if let Some(ridx) = self.find_request_idx(request) {
                     if !self.requests[ridx].is_terminal() {
                         let _ = self.requests.as_mut_slice()[ridx].fail(RequestError.Worker(WorkerError.StorageCorrupt), now_ns)
@@ -1084,6 +1115,16 @@ impl CompilerHost {
             },
             None => {
                 let _ = self.take_draining_slot_for(key)
+                if let Some(fidx) = self.flights.find_flight_by_host_request(request) {
+                    let _ = self.flights.fail_flight(fidx)
+                    self.flights.entries.as_mut_slice()[fidx].host_slot = None
+                    match self.release_flight_resources(fidx, SlotExit.StorageResetFailed, now_ns) {
+                        Ok(_) => {},
+                        Err(RequestError.Worker(we)) => return Err(we),
+                        Err(_) => return Err(WorkerError.UnresolvedCleanup),
+                    }
+                    return Ok(SlotState.Faulted)
+                }
                 if let Some(ridx) = self.find_request_idx(request) {
                     if !self.requests[ridx].is_terminal() {
                         let _ = self.requests.as_mut_slice()[ridx].fail(RequestError.Worker(WorkerError.StorageCorrupt), now_ns)
@@ -1457,8 +1498,9 @@ impl CompilerHost {
         }
         let fl_len = self.flights.entries.len()
         for i in 0..fl_len {
-            if self.flights.entries[i].host_slot.is_some() &&
-               (self.flights.entries[i].state == FlightState.Draining || self.flights.entries[i].state == FlightState.Completed) {
+            let st = self.flights.entries[i].state
+            if (self.flights.entries[i].host_slot.is_some() || self.flights.entries[i].host_budget.is_some()) &&
+               (st == FlightState.Draining || st == FlightState.Completed || st == FlightState.Faulted) {
                 let _ = self.release_flight_resources(i, SlotExit.CancelRunning, now_ns)
             }
         }
