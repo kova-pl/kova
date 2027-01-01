@@ -283,6 +283,28 @@ fn main() {
             self.assertEqual(filetype, 2)
             self.assertEqual(ncmds, 6)  # +LC_CODE_SIGNATURE
             self.assertGreater(sizeofcmds, 0)
+            # [R2 #3] Independently verify big-endian CS_CodeDirectory 0x20100 header (48 bytes)
+            lc_off = 32
+            sig_off = 0
+            for _ in range(ncmds):
+                cmd, cmdsize = struct.unpack_from("<II", macho, lc_off)
+                if cmd == 0x1D:
+                    sig_off, _sig_sz = struct.unpack_from("<II", macho, lc_off + 8)
+                lc_off += cmdsize
+            self.assertGreater(sig_off, 0)
+            sb_magic, _sb_len, sb_count = struct.unpack_from(">III", macho, sig_off)
+            self.assertEqual(sb_magic, 0xFADE0CC0)
+            self.assertEqual(sb_count, 1)
+            _slot_ty, cd_rel = struct.unpack_from(">II", macho, sig_off + 12)
+            cd_off = sig_off + cd_rel
+            cd_magic, _cd_len, cd_ver, cd_flags, hash_off, ident_off = struct.unpack_from(">IIIIII", macho, cd_off)
+            self.assertEqual(cd_magic, 0xFADE0C02)
+            self.assertEqual(cd_ver, 0x20100)
+            self.assertNotEqual(cd_flags & 0x2, 0)
+            self.assertGreaterEqual(ident_off, 48)
+            self.assertGreater(hash_off, ident_off)
+            (scatter_off,) = struct.unpack_from(">I", macho, cd_off + 44)
+            self.assertEqual(scatter_off, 0)
 
             elf = elf_path.read_bytes()
             self.assertEqual(elf[:4], b"\x7fELF")

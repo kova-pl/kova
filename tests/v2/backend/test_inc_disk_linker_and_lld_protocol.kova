@@ -174,6 +174,25 @@ fn test_incremental_and_correctness_regressions() -> void {
     bad_sig_img[16384] = bad_sig_img[16384] ^ 0xff
     assert(verify_macho_codesign(bad_sig_img.as_slice()).is_err())
 
+    // [R2 #3] Corrupt scatterOffset (0x20100 header bytes 44..48) -> verify_macho_codesign MUST fail!
+    let mut bad_scatter: Vec[u8] = Vec.new()
+    for i in 0..r2.image_bytes.len() { bad_scatter.push(r2.image_bytes[i]) }
+    let ncmds_s = read_u32_le(bad_scatter.as_slice(), 16) catch { 0 }
+    let mut lc_off: i64 = 32
+    let mut sig_off: i64 = 0
+    for _ in 0..ncmds_s {
+        let cmd = read_u32_le(bad_scatter.as_slice(), lc_off) catch { 0 }
+        let csz = (read_u32_le(bad_scatter.as_slice(), lc_off + 4) catch { 0 }) as i64
+        if cmd == 0x1d {
+            sig_off = (read_u32_le(bad_scatter.as_slice(), lc_off + 8) catch { 0 }) as i64
+        }
+        lc_off = lc_off + csz
+    }
+    assert(sig_off > 0)
+    // SuperBlob header + BlobIndex = 20 bytes -> cd_off = sig_off + 20, scatterOffset = cd_off + 44
+    bad_scatter[sig_off + 20 + 47] = 1
+    assert(verify_macho_codesign(bad_scatter.as_slice()).is_err())
+
     // [R1 #4] Corrupt prev.image_digest -> falls back to full rebuild with BaseIdentityMismatch!
     let r_tamper_base = link_full_from_graph(g2, exts.as_slice(), m_opts, 0x100000000) catch { assert_msg(false, "base"); return }
     let mut corrupt_state = r_tamper_base.state
@@ -243,6 +262,32 @@ fn test_incremental_and_correctness_regressions() -> void {
         Err(DiskLinkError.FallbackRequired(r)) => assert(r == FallbackReason.UnsupportedRelocation),
         _ => assert_msg(false, "expected UnsupportedRelocation for GotPcRel in COFF"),
     }
+
+    // 4. [R2 #1] Changing a symbol's offset inside an otherwise unchanged atom MUST trigger full rebuild!
+    let mut g_sym_shift = build_arm64_graph(0xd2800540, 256, true)
+    assert(g_sym_shift.symbols[1].id == 2)
+    g_sym_shift.symbols[1].offset = 4
+    g_sym_shift.symbols[1].size = 4
+    let r_sym_shift = link_incremental_from_graph(g_sym_shift, exts2.as_slice(), r_bad_slot.state, m_opts) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(r_sym_shift.full_rebuild)
+    assert(r_sym_shift.fallback_reason == FallbackReason.PublicAbiChanged)
+
+    // 5. [R2 #2] Retargeting a COFF relocation (same count & image size!) MUST fall back to full rebuild!
+    let mut gc_retarget = build_x64_graph(AG2_TARGET_WINDOWS_X86_64, RelocKind.Rel32, 0)
+    let mut r0 = gc_retarget.relocations[0]
+    r0.target_symbol = 1 // retarget from callee (sym 2) to _start (sym 1)
+    gc_retarget.relocations[0] = r0
+    let rc_retarget = link_incremental_from_graph(gc_retarget, empty_exts.as_slice(), rc_pc.state, LinkOptions.debug_coff_obj()) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(rc_retarget.full_rebuild)
+    assert(rc_retarget.fallback_reason == FallbackReason.PublicAbiChanged)
+    // Verify the retargeted COFF relocation entry in .text actually references sym_idx 0 (_start)!
+    let text_rel_ptr = (read_u32_le(rc_retarget.image_bytes.as_slice(), 20 + 24) catch { 0 }) as i64
+    let rel_sym_idx = read_u32_le(rc_retarget.image_bytes.as_slice(), text_rel_ptr + 4) catch { 99 }
+    assert_eq(rel_sym_idx, 0)
 }
 
 @test("Persistent LLD KLW1 strict status, boolean flags, and request correlation")

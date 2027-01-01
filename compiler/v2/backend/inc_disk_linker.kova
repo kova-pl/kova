@@ -19,7 +19,7 @@ package stage1.v2.backend.inc_disk_linker
 import stage1.v2.backend.atom_graph.{
     AG2_TARGET_LINUX_ARM64, AG2_TARGET_LINUX_X86_64, AG2_TARGET_MACOS_ARM64,
     AG2_TARGET_WINDOWS_X86_64, Ag2Error, AtomGraph, AtomId, AtomKind,
-    Digest256, ID_NONE, RelocKind, Relocation, SymbolBinding,
+    Digest256, ID_NONE, RelocKind, Relocation, SymbolBinding, SymbolVisibility,
     align_up_u64, checked_add_u64, push_digest, push_u16_le, push_u32_be,
     push_u32_le, push_u64_le, read_digest, read_u16_le, read_u32_be,
     read_u32_le, read_u64_le, sha256_digest, validate_atom_graph,
@@ -51,11 +51,12 @@ pub const LINK_OUT_RELOCATABLE: u32 = 5
 const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade0cc0
 const CSMAGIC_CODEDIRECTORY: u32 = 0xfade0c02
 const CSSLOT_CODEDIRECTORY: u32 = 0
+const CS_VERSION_BASE: u32 = 0x20001
 const CS_SUPPORTSSCATTER: u32 = 0x20100
 const CS_ADHOC: u32 = 0x00000002
 const CS_HASHTYPE_SHA256: u8 = 2
 const CS_HASH_SIZE_SHA256: u8 = 32
-const CS_HEADER_BYTES: u32 = 44 // through hashOffset..nCodeSlots..hashSize..hashType..pageSize..spare2
+const CS_HEADER_BYTES: u32 = 48 // 0x20100: 44-byte base header + 4-byte scatterOffset (0)
 
 @derive(BitwiseCopy)
 pub struct MachoSigningGeometry {
@@ -376,6 +377,17 @@ pub struct IncrementalAtomSlot {
     pub memory_size: u64,
 }
 
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct IncrementalSymbolSnap {
+    pub sym_id: u32,
+    pub atom_id: AtomId,
+    pub binding: SymbolBinding,
+    pub visibility: SymbolVisibility,
+    pub offset: u64,
+    pub size: u64,
+    pub resolved_va: u64,
+}
+
 pub struct IncrementalImageState {
     pub generation: u64,
     pub target_id: u32,
@@ -386,6 +398,7 @@ pub struct IncrementalImageState {
     pub entry_symbol_id: u32,
     pub mode: LinkMode,
     pub atom_slots: Vec[IncrementalAtomSlot],
+    pub prev_symbols: Vec[IncrementalSymbolSnap],
     pub prev_relocs: Vec[Relocation],
     pub prev_externals: Vec[ExternalSymAddr],
     pub prev_island_count: u32,
@@ -479,7 +492,7 @@ fn build_macho_codesig_blob(image_prefix: []u8, page_shift: u8) -> Result[Vec[u8
     push_u32_be(sig, CSSLOT_CODEDIRECTORY)
     push_u32_be(sig, sb_hdr_len)
 
-    // CS_CodeDirectory (big-endian, 44 bytes header)
+    // CS_CodeDirectory (big-endian, 48 bytes header for version 0x20100)
     push_u32_be(sig, CSMAGIC_CODEDIRECTORY)
     push_u32_be(sig, cd_len)
     push_u32_be(sig, CS_SUPPORTSSCATTER)
@@ -494,6 +507,7 @@ fn build_macho_codesig_blob(image_prefix: []u8, page_shift: u8) -> Result[Vec[u8
     sig.push(0) // platform
     sig.push(page_shift)
     push_u32_be(sig, 0) // spare2
+    push_u32_be(sig, 0) // scatterOffset (required by version 0x20100)
 
     // Identifier string + NUL
     for i in 0..ident_bytes.len() { sig.push(ident_bytes[i]) }
@@ -551,9 +565,29 @@ pub fn verify_macho_codesign(image: []u8) -> Result[u32, DiskLinkError] {
 
     let cd_magic = read_u32_be(image, cd_off) catch { return Err(DiskLinkError.SigningVerificationFailed) }
     if cd_magic != CSMAGIC_CODEDIRECTORY { return Err(DiskLinkError.SigningVerificationFailed) }
+    let cd_len = read_u32_be(image, cd_off + 4) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let cd_ver = read_u32_be(image, cd_off + 8) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let min_hdr: u32 = if cd_ver == CS_VERSION_BASE {
+        44
+    } else if cd_ver == CS_SUPPORTSSCATTER {
+        48
+    } else {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
+    if cd_len < min_hdr || cd_off + (cd_len as i64) > dataoff + datasize {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
+    if cd_ver >= CS_SUPPORTSSCATTER {
+        let scatter_off = read_u32_be(image, cd_off + 44) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+        if scatter_off != 0 { return Err(DiskLinkError.SigningVerificationFailed) }
+    }
     let flags = read_u32_be(image, cd_off + 12) catch { return Err(DiskLinkError.SigningVerificationFailed) }
     if (flags & CS_ADHOC) == 0 { return Err(DiskLinkError.SigningVerificationFailed) }
     let hash_off = read_u32_be(image, cd_off + 16) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let ident_off = read_u32_be(image, cd_off + 20) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    if ident_off < min_hdr || hash_off < ident_off || hash_off > cd_len {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
     let n_slots = read_u32_be(image, cd_off + 28) catch { return Err(DiskLinkError.SigningVerificationFailed) }
     let code_limit = read_u32_be(image, cd_off + 32) catch { return Err(DiskLinkError.SigningVerificationFailed) }
     let hash_size = image[cd_off + 36]
@@ -1635,6 +1669,64 @@ fn copy_externals(src: []ExternalSymAddr) -> Vec[ExternalSymAddr] {
     return out
 }
 
+fn snapshot_symbols_from_plan(graph: AtomGraph, plan: RelocPlan) -> Vec[IncrementalSymbolSnap] {
+    let mut out: Vec[IncrementalSymbolSnap] = Vec.new()
+    for i in 0..graph.symbols.len() {
+        let sid = graph.symbols[i].id
+        let rva = plan.symbol_va(sid) catch { 0 }
+        out.push(IncrementalSymbolSnap {
+            sym_id: sid,
+            atom_id: graph.symbols[i].atom_id,
+            binding: graph.symbols[i].binding,
+            visibility: graph.symbols[i].visibility,
+            offset: graph.symbols[i].offset,
+            size: graph.symbols[i].size,
+            resolved_va: rva,
+        })
+    }
+    return out
+}
+
+fn snapshot_symbols_coff(graph: AtomGraph) -> Vec[IncrementalSymbolSnap] {
+    let mut out: Vec[IncrementalSymbolSnap] = Vec.new()
+    for i in 0..graph.symbols.len() {
+        out.push(IncrementalSymbolSnap {
+            sym_id: graph.symbols[i].id,
+            atom_id: graph.symbols[i].atom_id,
+            binding: graph.symbols[i].binding,
+            visibility: graph.symbols[i].visibility,
+            offset: graph.symbols[i].offset,
+            size: graph.symbols[i].size,
+            resolved_va: 0,
+        })
+    }
+    return out
+}
+
+fn symbol_defs_equal(prev: []IncrementalSymbolSnap, graph: AtomGraph) -> bool {
+    if prev.len() != graph.symbols.len() { return false }
+    for i in 0..prev.len() {
+        let p = prev[i]
+        if p.sym_id != graph.symbols[i].id ||
+           p.atom_id.raw != graph.symbols[i].atom_id.raw ||
+           p.binding != graph.symbols[i].binding ||
+           p.visibility != graph.symbols[i].visibility ||
+           p.offset != graph.symbols[i].offset ||
+           p.size != graph.symbols[i].size {
+            return false
+        }
+    }
+    return true
+}
+
+fn all_relocs_equal(a: []Relocation, b: []Relocation) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
 fn extract_island_targets(plan: RelocPlan) -> Vec[u64] {
     let mut out: Vec[u64] = Vec.new()
     for i in 0..plan.islands.len() { out.push(plan.islands[i].target_va) }
@@ -1662,6 +1754,7 @@ fn link_full_internal(
 
     let mut img: Vec[u8] = Vec.new()
     let mut slots: Vec[IncrementalAtomSlot] = Vec.new()
+    let mut sym_snaps: Vec[IncrementalSymbolSnap] = Vec.new()
     let mut patched_relocs: u32 = 0
     let mut island_count: u32 = 0
     let mut island_targets: Vec[u64] = Vec.new()
@@ -1671,6 +1764,7 @@ fn link_full_internal(
             let (m_img, m_slots, m_plan) = emit_macho_arm64_image(graph, externals, image_base, opts.signing)?
             img = m_img
             slots = m_slots
+            sym_snaps = snapshot_symbols_from_plan(graph, m_plan)
             patched_relocs = m_plan.patches.len() as u32
             island_count = m_plan.islands.len() as u32
             island_targets = extract_island_targets(m_plan)
@@ -1679,6 +1773,7 @@ fn link_full_internal(
             let (e_img, e_slots, e_plan) = emit_elf64_image(graph, externals, image_base)?
             img = e_img
             slots = e_slots
+            sym_snaps = snapshot_symbols_from_plan(graph, e_plan)
             patched_relocs = e_plan.patches.len() as u32
             island_count = e_plan.islands.len() as u32
             island_targets = extract_island_targets(e_plan)
@@ -1687,6 +1782,7 @@ fn link_full_internal(
             let (c_img, c_slots) = emit_coff_x86_64_object(graph)?
             img = c_img
             slots = c_slots
+            sym_snaps = snapshot_symbols_coff(graph)
             patched_relocs = graph.relocations.len() as u32
         },
         LinkMode.PersistentLldFallback => {
@@ -1707,6 +1803,7 @@ fn link_full_internal(
         entry_symbol_id: graph.entry_symbol_id,
         mode: decision.mode,
         atom_slots: slots,
+        prev_symbols: sym_snaps,
         prev_relocs: copy_relocs(graph.relocations.as_slice()),
         prev_externals: copy_externals(externals),
         prev_island_count: island_count,
@@ -1774,6 +1871,9 @@ pub fn link_incremental_from_graph(
     if !externals_equal(prev.prev_externals.as_slice(), externals) {
         return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.ImportSetChanged)
     }
+    if !symbol_defs_equal(prev.prev_symbols.as_slice(), graph) {
+        return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.PublicAbiChanged)
+    }
 
     // 3. Identify dirty atoms (content digest OR outgoing relocations changed).
     let mut dirty_flags: Vec[bool] = Vec.new()
@@ -1799,9 +1899,12 @@ pub fn link_incremental_from_graph(
         }
     }
 
-    // 4. For COFF relocatable objects, refresh dirty unpatched atoms safely via fresh emission
-    //    check; for Mach-O / ELF executables, verify exact VAs & island set before patching.
+    // 4. For COFF relocatable objects, ANY relocation or symbol change triggers full rebuild
+    //    so retargeted COFF relocation records and symbol table entries are never stale.
     if decision.mode == LinkMode.DirectCoff {
+        if !all_relocs_equal(prev.prev_relocs.as_slice(), graph.relocations.as_slice()) {
+            return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.PublicAbiChanged)
+        }
         let (fresh_img, fresh_slots) = emit_coff_x86_64_object(graph)?
         let mut patched_img: Vec[u8] = Vec.new()
         copy_bytes(patched_img, prev.image_bytes.as_slice())
@@ -1838,6 +1941,7 @@ pub fn link_incremental_from_graph(
             entry_symbol_id: prev.entry_symbol_id,
             mode: prev.mode,
             atom_slots: fresh_slots,
+            prev_symbols: snapshot_symbols_coff(graph),
             prev_relocs: copy_relocs(graph.relocations.as_slice()),
             prev_externals: copy_externals(externals),
             prev_island_count: 0,
@@ -1858,7 +1962,7 @@ pub fn link_incremental_from_graph(
         })
     }
 
-    // Re-emit through exact two-phase emitter to verify layout, VAs, and island closure.
+    // Re-emit through exact two-phase emitter to verify layout, VAs, symbols, and island closure.
     let (fresh_img, fresh_slots, fresh_plan) = match decision.mode {
         LinkMode.DirectMachO => emit_macho_arm64_image(graph, externals, prev.image_base, opts.signing)?,
         LinkMode.DirectElf => emit_elf64_image(graph, externals, prev.image_base)?,
@@ -1870,6 +1974,12 @@ pub fn link_incremental_from_graph(
     for i in 0..fresh_plan.islands.len() {
         if fresh_plan.islands[i].target_va != prev.prev_island_targets[i] {
             return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.BaseIdentityMismatch)
+        }
+    }
+    let fresh_syms = snapshot_symbols_from_plan(graph, fresh_plan)
+    for i in 0..fresh_syms.len() {
+        if fresh_syms[i] != prev.prev_symbols[i] {
+            return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.PublicAbiChanged)
         }
     }
     for i in 0..graph.atoms.len() {
@@ -1922,6 +2032,7 @@ pub fn link_incremental_from_graph(
         entry_symbol_id: prev.entry_symbol_id,
         mode: prev.mode,
         atom_slots: fresh_slots,
+        prev_symbols: fresh_syms,
         prev_relocs: copy_relocs(graph.relocations.as_slice()),
         prev_externals: copy_externals(externals),
         prev_island_count: fresh_plan.islands.len() as u32,
