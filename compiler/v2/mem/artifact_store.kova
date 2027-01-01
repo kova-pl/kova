@@ -1,24 +1,30 @@
 //! SDD-02 Compiler v2 Unified `ArtifactStore` & Lazy `KSYS1` Envelope Reader/Writer.
 //!
-//! Features:
+//! Hardened guarantees:
 //!   - Content-addressed BLAKE3-256 blob storage (`std.hash.blake3.blake3`)
-//!   - Atomic temp-file + `fdatasync` + `rename` publication (unique temp seq per write)
-//!   - Fail-closed corruption/truncation verification (re-hashes BLAKE3 on read)
-//!   - Bounded in-memory mirror charged to `T2_QuerySnapshot` ledger
-//!   - Lazy `KSYS1` v2 envelope reader: opens ONLY the 152-byte header, lazily loads
-//!     ONLY manifest tables `[152 .. exports_sec_off]` with cryptographic BLAKE3 check,
-//!     and `pread`s individual module exports/CBPIR payloads on demand.
+//!   - Atomic temp-file + `fdatasync` + `close` error propagation + `rename` +
+//!     parent directory `fsync` (staging cleanup on every failure path)
+//!   - Zero-copy bounded in-memory mirror storing immutable `PublishedSlice[u8]`
+//!     charged to `T2_QuerySnapshot` (returns retained lease with zero payload copy)
+//!   - Canonical `KSYS1` v2 wire-checksum compatibility with `compiler/kova_std_sysroot.kova`
+//!     and `compiler/kova_query_model.kova`:
+//!       * `manifest_digest` at `[24..32]`: FNV64 of `total_len` + `[0..24]` + `[32..total]`
+//!       * `blake3_bytes` at `[120..152]`: BLAKE3-256 over `[152 .. exports_sec_off]`
+//!       * `cbpir_digest` / `exports_digest`: length-prefixed non-zero FNV64
+//!   - Full Stage C directory validation in BOTH writer and reader (rejects self-deps,
+//!     empty payloads, duplicate/empty/NUL module names, zero digests, overlapping or
+//!     unaligned ranges, invalid experimental flag, and bundles > 256 MiB using checked `u64`).
 
 package compiler.v2.mem.artifact_store
 
 import std.bytes.{Bytes}
 import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
-import std.fs.{OsFs, File, OpenOptions}
+import std.fs.{OsFs, File, OpenOptions, path_dirname}
 import std.hash.blake3.{blake3}
 import std.internal.rt.{keel_resource_next_incarnation}
 import std.mem.ledger.{MemLedger}
-import std.mem.pinned_buffer.{PinnedBuffer}
+import compiler.v2.mem.publication.{PublishedSlice}
 
 // ── KSYS1 Wire Format Constants (Exact match with compiler/kova_std_sysroot.kova) ──
 
@@ -36,10 +42,7 @@ pub const DEFAULT_MIRROR_HARD_BYTES: i64 = 16777216
 pub const DEFAULT_MAX_MIRROR_ENTRY_BYTES: i64 = 4194304
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325
-const FNV_PRIME: u64 = 0x100000001b3
-
-// Unique atomic sequence comes from `keel_resource_next_incarnation()` so
-// concurrent atomic temp writes never collide.
+const FNV_PRIME: u64 = 0x00000100000001b3
 
 // ── Types & Errors ────────────────────────────────────────────────────────────
 
@@ -130,13 +133,14 @@ pub struct StoreStats {
     pub corrupt_rejects: u64,
 }
 
-// ── Binary / Digest Helpers ───────────────────────────────────────────────────
+// ── Binary / Canonical Digest Helpers ─────────────────────────────────────────
 
 @pure
 @no_alloc
 @no_suspend
-fn align8(v: i64) -> i64 {
-    return (v + 7) & (-8)
+fn align8_u64(v: u64) -> Result[u64, StoreErr] {
+    let Some(s) = v.checked_add(7) else { return Err(StoreErr.InvalidRange) }
+    return Ok(s & (~7))
 }
 
 @pure
@@ -179,31 +183,62 @@ pub fn digest_shard_prefix(d: ContentDigest) -> String {
     return out.to_str() catch { "" }
 }
 
+/// Exact match with `compiler/kova_query_model.kova:qdb_fnv_mix_u64`.
 @pure
 @no_alloc
 @no_suspend
-pub fn fnv64_slice(data: []u8) -> u64 {
-    let mut h = FNV_OFFSET_BASIS
-    let n = data.len()
-    let mut i: i64 = 0
-    while i < n {
-        h = (h ^ builtin.to[u64](data[i])).wrapping_mul(FNV_PRIME)
-        i += 1
-    }
-    return h
+pub fn ksys_fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let mut acc = h
+    acc = (acc ^ (v & 0xff)).wrapping_mul(FNV_PRIME)
+    acc = (acc ^ ((v >> 8) & 0xff)).wrapping_mul(FNV_PRIME)
+    acc = (acc ^ ((v >> 16) & 0xff)).wrapping_mul(FNV_PRIME)
+    acc = (acc ^ ((v >> 24) & 0xff)).wrapping_mul(FNV_PRIME)
+    acc = (acc ^ ((v >> 32) & 0xff)).wrapping_mul(FNV_PRIME)
+    acc = (acc ^ ((v >> 40) & 0xff)).wrapping_mul(FNV_PRIME)
+    acc = (acc ^ ((v >> 48) & 0xff)).wrapping_mul(FNV_PRIME)
+    acc = (acc ^ ((v >> 56) & 0xff)).wrapping_mul(FNV_PRIME)
+    return acc
 }
 
 @pure
 @no_alloc
 @no_suspend
-fn fnv64_mix_u64(mut h: u64, v: u64) -> u64 {
-    let mut i: i64 = 0
-    while i < 8 {
-        let b = builtin.truncate[u8](v >> builtin.lossy_to[u64](i * 8))
-        h = (h ^ builtin.to[u64](b)).wrapping_mul(FNV_PRIME)
+fn ksys_fnv64_mix_range(h: u64, buf: []u8, start: i64, end: i64) -> u64 {
+    let mut acc = h
+    let mut i = start
+    while i < end {
+        acc = (acc ^ builtin.to[u64](buf[i])).wrapping_mul(FNV_PRIME)
         i += 1
     }
-    return h
+    return acc
+}
+
+/// Exact match with `compiler/kova_query_model.kova:query_hash_bytes_fnv64`:
+/// length-prefixed FNV64 over payload bytes, never returning zero.
+@pure
+@no_alloc
+@no_suspend
+pub fn ksys_query_hash_bytes_fnv64(data: []u8) -> u64 {
+    let n = data.len()
+    let mut h = ksys_fnv_mix_u64(FNV_OFFSET_BASIS, builtin.bitcast[u64](n))
+    if n > 0 {
+        h = ksys_fnv64_mix_range(h, data, 0, n)
+    }
+    return if h == 0 { 1 } else { h }
+}
+
+/// Exact match with `compiler/kova_std_sysroot.kova:ksys_compute_manifest_fnv64`:
+/// full-bundle FNV64 covering `total_len` + bytes `[0..24]` + bytes `[32..total]`,
+/// skipping `[24..32]` (`manifest_digest` header field).
+@pure
+@no_alloc
+@no_suspend
+pub fn ksys_compute_manifest_fnv64(bundle: []u8) -> u64 {
+    let total = bundle.len()
+    let mut h = ksys_fnv_mix_u64(FNV_OFFSET_BASIS, builtin.bitcast[u64](total))
+    h = ksys_fnv64_mix_range(h, bundle, 0, 24)
+    h = ksys_fnv64_mix_range(h, bundle, 32, total)
+    return if h == 0 { 1 } else { h }
 }
 
 @pure
@@ -322,10 +357,68 @@ fn next_temp_suffix() -> String {
     return u64_to_decimal(seq)
 }
 
-/// Atomically write `data` to `rel_path` inside `fs` using a unique temp file,
-/// `fdatasync`, and POSIX `rename`. Cleans up temp file on any error.
+extern "C" fn keel_pal_fs_open_root(path: *const u8) -> i64
+extern "C" fn keel_pal_fs_sync(fd: i64, kind: i32) -> i32
+
+@cfg(target_os: "windows")
+extern "C" fn keel_pal_fs_close(fd: i64) -> i32
+@cfg(target_os: "windows")
+fn pal_close_dir(fd: i64) -> i32 {
+    return unsafe { keel_pal_fs_close(fd) }
+}
+
+@cfg(target_os: "macos")
+extern "C" fn close(fd: i32) -> i32
+@cfg(target_os: "macos")
+fn pal_close_dir(fd: i64) -> i32 {
+    return unsafe { close(builtin.lossy_to[i32](fd)) }
+}
+
+@cfg(target_os: "linux")
+extern "C" fn close(fd: i32) -> i32
+@cfg(target_os: "linux")
+fn pal_close_dir(fd: i64) -> i32 {
+    return unsafe { close(builtin.lossy_to[i32](fd)) }
+}
+
+fn sync_dir_path(abs_dir: String) -> Result[void, StoreErr] {
+    let mut cpath = Bytes.try_with_capacity(abs_dir.len() + 1) catch { return Err(StoreErr.Io) }
+    cpath.append_slice(abs_dir.as_bytes()) catch { return Err(StoreErr.Io) }
+    cpath.push_byte(0) catch { return Err(StoreErr.Io) }
+    let fd = unsafe { keel_pal_fs_open_root(cpath.as_mut_ptr()) }
+    if fd < 0 {
+        return Err(StoreErr.Io)
+    }
+    // kind=2 syncs directory entries cross-platform (fsync on POSIX, ReOpenFile+FlushFileBuffers on Windows).
+    let sync_rc = unsafe { keel_pal_fs_sync(fd, 2) }
+    let close_rc = pal_close_dir(fd)
+    if sync_rc != 0 || close_rc != 0 {
+        return Err(StoreErr.Io)
+    }
+    return Ok(void)
+}
+
+fn sync_parent_dir(root_dir: String, rel_path: String) -> Result[void, StoreErr] {
+    let dir_raw = path_dirname(rel_path)
+    let abs_dir = if dir_raw.len() == 0 || dir_raw == "." {
+        root_dir
+    } else {
+        root_dir + "/" + dir_raw
+    }
+    return sync_dir_path(abs_dir)
+}
+
+/// Atomically write `data` to `rel_path` inside `fs`:
+///   1. Exclusively create unique staging file under `tmp_dir_rel`
+///   2. Write full payload + verify written byte count
+///   3. `fdatasync` staging file
+///   4. Close staging file and propagate close errors
+///   5. Atomically `rename` staging file onto `rel_path`
+///   6. `fsync` destination parent directory via PAL (and propagate close error)
+///   7. Remove staging file on ANY failure before rename completes
 pub fn write_atomic_bytes(
     fs: OsFs,
+    root_dir: String,
     tmp_dir_rel: String,
     rel_path: String,
     tag: String,
@@ -335,42 +428,55 @@ pub fn write_atomic_bytes(
     let tmp_path = tmp_dir_rel + "/" + tag + "." + next_temp_suffix() + ".tmp"
     let file = File.open(fs, tmp_path, open_write_new_exclusive())
         catch { return Err(StoreErr.Io) }
-    let buf = bytes_from_slice(data)?
+
+    // Ensure staging file is removed if anything fails before rename succeeds.
+    let mut committed = false
+    defer {
+        if !committed {
+            let _ = fs.remove(tmp_path)
+        }
+    }
+
+    let buf = bytes_from_slice(data) catch |e| {
+        let _ = file.close()
+        return Err(e)
+    }
     let written = file.write_buffer(buf) catch {
         let _ = file.close()
-        let _ = fs.remove(tmp_path)
         return Err(StoreErr.Io)
     }
     if written != data.len() {
         let _ = file.close()
-        let _ = fs.remove(tmp_path)
         return Err(StoreErr.Io)
     }
     let sync_res = file.fdatasync()
-    let _ = file.close()
-    sync_res catch {
-        let _ = fs.remove(tmp_path)
+    let close_res = file.close()
+    sync_res catch { return Err(StoreErr.Io) }
+    close_res catch { return Err(StoreErr.Io) }
+
+    fs.rename(tmp_path, rel_path) catch {
         return Err(StoreErr.Io)
     }
-    fs.rename(tmp_path, rel_path) catch {
-        let _ = fs.remove(tmp_path)
-        return Err(StoreErr.Io)
+    committed = true
+    if root_dir.len() > 0 {
+        sync_parent_dir(root_dir, rel_path)?
     }
     return Ok(void)
 }
 
-// ── Bounded Mirror Entry ──────────────────────────────────────────────────────
+// ── Zero-Copy Bounded Mirror Entry ────────────────────────────────────────────
 
 @unique
 struct MirrorEntry {
     digest: ContentDigest,
-    data: PinnedBuffer[u8],
+    payload: PublishedSlice[u8],
 }
 
 // ── ArtifactStore ─────────────────────────────────────────────────────────────
 
 @unique
 pub struct ArtifactStore {
+    root_dir: String,
     fs: OsFs,
     config: StoreConfig,
     mirror_ledger: MemLedger,
@@ -394,6 +500,7 @@ impl ArtifactStore {
         fs.mkdir_all("blobs") catch { return Err(StoreErr.Io) }
         fs.mkdir_all("tmp") catch { return Err(StoreErr.Io) }
         return Ok(ArtifactStore {
+            root_dir: root_dir,
             fs: move fs,
             config: config,
             mirror_ledger: move mirror_ledger,
@@ -422,7 +529,7 @@ impl ArtifactStore {
         while self.mirror_used_bytes > target_bytes && self.mirror.len() > 0 {
             let removed = self.mirror.remove(0)
             if let Some(move entry) = move removed {
-                self.mirror_used_bytes -= entry.data.len()
+                self.mirror_used_bytes -= entry.payload.charged_bytes()
                 self.mirror_evictions += 1
             } else {
                 break
@@ -430,52 +537,43 @@ impl ArtifactStore {
         }
     }
 
-    fn mirror_insert(mut self, digest: ContentDigest, data: []u8) -> void {
-        let len = data.len()
-        if len <= 0 || len > self.config.max_mirror_entry_bytes {
+    fn mirror_insert_published(mut self, digest: ContentDigest, move payload: PublishedSlice[u8]) -> void {
+        let payload_len = payload.byte_len()
+        let charge = payload.charged_bytes()
+        if payload_len <= 0 || payload_len > self.config.max_mirror_entry_bytes {
             return
         }
-        // Account for PinnedBuffer's 64-byte alignment padding when deciding eviction.
-        let est_charge = len + 64
-        if self.mirror_used_bytes + est_charge > self.config.mirror_hard_bytes {
-            let target = self.config.mirror_soft_bytes - est_charge
+        if charge > self.config.mirror_hard_bytes {
+            return
+        }
+        if self.mirror_used_bytes + charge > self.config.mirror_hard_bytes {
+            let target = self.config.mirror_soft_bytes - charge
             self.evict_mirror_until(if target > 0 { target } else { 0 })
         }
-        while true {
-            let res = PinnedBuffer[u8].with_ledger(self.mirror_ledger.retain(), len, len)
-            match res {
-                Ok(move mut buf) => {
-                    buf.extend_from_slice(data) catch { return }
-                    self.mirror_used_bytes += len
-                    self.mirror.push(MirrorEntry { digest: digest, data: move buf })
-                    return
-                },
-                Err(_) => {
-                    if self.mirror.len() == 0 {
-                        return
-                    }
-                    let removed = self.mirror.remove(0)
-                    if let Some(move entry) = move removed {
-                        self.mirror_used_bytes -= entry.data.len()
-                        self.mirror_evictions += 1
-                    } else {
-                        return
-                    }
-                },
+        while self.mirror_used_bytes + charge > self.config.mirror_hard_bytes && self.mirror.len() > 0 {
+            let removed = self.mirror.remove(0)
+            if let Some(move entry) = move removed {
+                self.mirror_used_bytes -= entry.payload.charged_bytes()
+                self.mirror_evictions += 1
+            } else {
+                break
             }
         }
+        if self.mirror_used_bytes + charge > self.config.mirror_hard_bytes {
+            return
+        }
+        self.mirror_used_bytes += charge
+        self.mirror.push(MirrorEntry { digest: digest, payload: move payload })
     }
 
-    fn mirror_lookup(self, digest: ContentDigest) -> Option[Bytes] {
+    fn mirror_lookup_lease(self, digest: ContentDigest) -> Option[PublishedSlice[u8]] {
         let n = self.mirror.len()
         let mut i: i64 = 0
         while i < n {
             if let Some(view) = self.mirror.get(i) {
                 if digest_eq(view[0].digest, digest) {
-                    let s = view[0].data.as_slice()
-                    let mut out = Bytes.try_with_capacity(s.len()) catch { return None }
-                    out.append_slice(s) catch { return None }
-                    return Some(move out)
+                    // Zero-copy retain of the shared immutable FrozenIsland lease!
+                    return Some(view[0].payload.retain())
                 }
             }
             i += 1
@@ -484,7 +582,7 @@ impl ArtifactStore {
     }
 
     /// Store `data` content-addressed by its BLAKE3-256 digest using atomic
-    /// temp-file + `fdatasync` + `rename`. Idempotent if already present & valid.
+    /// temp-file + `fdatasync` + `close` + `rename` + parent dir `fsync`.
     pub fn put_blob(mut self, data: []u8) -> Result[ContentDigest, StoreErr] {
         let len_u = builtin.lossy_to[u64](data.len())
         if len_u > self.config.max_blob_bytes {
@@ -497,18 +595,29 @@ impl ArtifactStore {
         let rel_path = rel_dir + "/" + hex
 
         self.fs.mkdir_all(rel_dir) catch { return Err(StoreErr.Io) }
-        write_atomic_bytes(self.fs, "tmp", rel_path, hex, data)?
+        write_atomic_bytes(self.fs, self.root_dir, "tmp", rel_path, hex, data)?
         self.puts += 1
-        self.mirror_insert(digest, data)
+
+        // Evict before publishing if mirror is near hard limit so T2 ledger admits cleanly.
+        let est_charge = data.len() + 4160
+        if est_charge <= self.config.mirror_hard_bytes &&
+           self.mirror_used_bytes + est_charge > self.config.mirror_hard_bytes {
+            let target = self.config.mirror_soft_bytes - est_charge
+            self.evict_mirror_until(if target > 0 { target } else { 0 })
+        }
+        if let Ok(move pub_slice) = PublishedSlice[u8].publish(data, self.mirror_ledger.retain(), self.puts) {
+            self.mirror_insert_published(digest, move pub_slice)
+        }
         return Ok(digest)
     }
 
-    /// Retrieve a blob by `digest`, failing closed on corruption or truncation.
-    pub fn get_blob(mut self, digest: ContentDigest) -> Result[Bytes, StoreErr] {
+    /// Zero-copy retrieve: returns a retained immutable `PublishedSlice[u8]` lease
+    /// on mirror hit (ZERO payload copy!), or reads, BLAKE3-verifies, and caches on miss.
+    pub fn get_blob_lease(mut self, digest: ContentDigest) -> Result[PublishedSlice[u8], StoreErr] {
         self.gets += 1
-        if let Some(move cached) = self.mirror_lookup(digest) {
+        if let Some(move lease) = self.mirror_lookup_lease(digest) {
             self.mirror_hits += 1
-            return Ok(move cached)
+            return Ok(move lease)
         }
         self.mirror_misses += 1
         let rel_path = self.blob_rel_path(digest)
@@ -519,8 +628,17 @@ impl ArtifactStore {
             self.corrupt_rejects += 1
             return Err(StoreErr.DigestMismatch)
         }
-        self.mirror_insert(digest, bytes.as_slice())
-        return Ok(move bytes)
+        let pub_slice = PublishedSlice[u8].publish(bytes.as_slice(), self.mirror_ledger.retain(), self.gets)
+            catch { return Err(StoreErr.BudgetExceeded) }
+        let ret = pub_slice.retain()
+        self.mirror_insert_published(digest, move pub_slice)
+        return Ok(move ret)
+    }
+
+    /// Convenience retrieve returning an owned `Bytes` copy (backed by `get_blob_lease`).
+    pub fn get_blob(mut self, digest: ContentDigest) -> Result[Bytes, StoreErr] {
+        let lease = self.get_blob_lease(digest)?
+        return bytes_from_slice(lease.as_slice())
     }
 
     pub fn has_blob(self, digest: ContentDigest) -> bool {
@@ -553,7 +671,7 @@ impl ArtifactStore {
     }
 }
 
-// ── KSYS1 Header Parsing & Section Validation ─────────────────────────────────
+// ── KSYS1 Header Parsing & Stage C Directory Validation ───────────────────────
 
 fn check_section(
     off: u64,
@@ -566,6 +684,30 @@ fn check_section(
     let Some(end) = off.checked_add(len) else { return Err(StoreErr.InvalidRange) }
     if end > total_size { return Err(StoreErr.Truncated) }
     return Ok(end)
+}
+
+fn validate_module_name_bytes(name: []u8) -> Result[void, StoreErr] {
+    if name.len() == 0 {
+        return Err(StoreErr.InvalidHeader)
+    }
+    let mut i: i64 = 0
+    while i < name.len() {
+        if name[i] == 0 {
+            return Err(StoreErr.InvalidHeader)
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn slice_eq(a: []u8, a_off: i64, a_len: i64, b: []u8, b_off: i64, b_len: i64) -> bool {
+    if a_len != b_len { return false }
+    let mut i: i64 = 0
+    while i < a_len {
+        if a[a_off + i] != b[b_off + i] { return false }
+        i += 1
+    }
+    return true
 }
 
 pub fn parse_ksys_header(hdr_bytes: []u8, file_size: u64) -> Result[KsysHeader, StoreErr] {
@@ -594,6 +736,10 @@ pub fn parse_ksys_header(hdr_bytes: []u8, file_size: u64) -> Result[KsysHeader, 
 
     let std_source_digest = read_le_u64(hdr_bytes, 16)
     let manifest_digest = read_le_u64(hdr_bytes, 24)
+    if std_source_digest == 0 || manifest_digest == 0 {
+        return Err(StoreErr.InvalidHeader)
+    }
+
     let module_count = read_le_u32(hdr_bytes, 32)
     let dep_edge_count = read_le_u32(hdr_bytes, 36)
     let strtab_off = read_le_u64(hdr_bytes, 40)
@@ -621,10 +767,13 @@ pub fn parse_ksys_header(hdr_bytes: []u8, file_size: u64) -> Result[KsysHeader, 
     let s4_end = check_section(exports_sec_off, exports_sec_len, s3_end, file_size)?
     let _s5_end = check_section(cbpir_sec_off, cbpir_sec_len, s4_end, file_size)?
 
-    if mod_index_len != builtin.to[u64](module_count) * builtin.bitcast[u64](KSYS_MOD_ENTRY_SIZE) {
-        return Err(StoreErr.InvalidHeader)
+    let Some(expected_mod_len) = builtin.to[u64](module_count).checked_mul(builtin.bitcast[u64](KSYS_MOD_ENTRY_SIZE)) else {
+        return Err(StoreErr.InvalidRange)
     }
-    if dep_edges_len != builtin.to[u64](dep_edge_count) * builtin.bitcast[u64](KSYS_DEP_ENTRY_SIZE) {
+    let Some(expected_dep_len) = builtin.to[u64](dep_edge_count).checked_mul(builtin.bitcast[u64](KSYS_DEP_ENTRY_SIZE)) else {
+        return Err(StoreErr.InvalidRange)
+    }
+    if mod_index_len != expected_mod_len || dep_edges_len != expected_dep_len {
         return Err(StoreErr.InvalidHeader)
     }
 
@@ -664,8 +813,7 @@ pub struct KsysLazyReader {
 
 impl KsysLazyReader {
     /// Lazily open a `KSYS1` v2 bundle.
-    /// Reads **ONLY the 152-byte header** from disk and validates section layout;
-    /// zero manifest tables or module payloads are loaded eagerly.
+    /// Reads **ONLY the 152-byte header** from disk and validates section layout.
     pub fn open(fs: OsFs, rel_path: String) -> Result[KsysLazyReader, StoreErr] {
         let file = File.open(fs, rel_path, open_read_only())
             catch { return Err(StoreErr.NotFound) }
@@ -695,9 +843,23 @@ impl KsysLazyReader {
     pub fn bytes_read(self) -> u64 { return self.bytes_read }
     pub fn is_manifest_loaded(self) -> bool { return self.manifest_loaded }
 
-    /// Lazily read ONLY the manifest tables `[KSYS_HEADER_SIZE .. exports_sec_off]`
-    /// and verify the cryptographic BLAKE3-256 digest and every module row.
-    /// Never reads exports or CBPIR payload sections!
+    /// Stream-verify the canonical full-bundle FNV64 `manifest_digest`
+    /// (`compiler/kova_std_sysroot.kova:ksys_compute_manifest_fnv64`).
+    pub fn verify_full_checksum(self) -> Result[void, StoreErr] {
+        let raw = self.file.pread(0, ByteSize.b(self.file_size))
+            catch { return Err(StoreErr.Io) }
+        if builtin.lossy_to[u64](raw.len()) != self.file_size {
+            return Err(StoreErr.Truncated)
+        }
+        let actual = ksys_compute_manifest_fnv64(raw.as_slice())
+        if actual != self.header.manifest_digest {
+            return Err(StoreErr.DigestMismatch)
+        }
+        return Ok(void)
+    }
+
+    /// Lazily read ONLY the manifest tables `[KSYS_HEADER_SIZE .. exports_sec_off]`,
+    /// verify the BLAKE3-256 digest, and run full Stage C directory validation.
     pub fn load_manifest(mut self) -> Result[void, StoreErr] {
         if self.manifest_loaded { return Ok(void) }
         let start = builtin.bitcast[u64](KSYS_HEADER_SIZE)
@@ -725,14 +887,21 @@ impl KsysLazyReader {
             }
         }
 
-        // Validate every module row's bounds and experimental flag (must be 0 or 1).
+        // Full Stage C directory validation with checked u64 arithmetic.
         let mod_count = builtin.to[i64](self.header.module_count)
+        let dep_total = builtin.to[u64](self.header.dep_edge_count)
+        let str_rel_base = builtin.lossy_to[i64](self.header.strtab_off - start)
         let mod_rel_base = builtin.lossy_to[i64](self.header.mod_index_off - start)
+        let dep_rel_base = builtin.lossy_to[i64](self.header.dep_edges_off - start)
         let str_len = self.header.strtab_len
         let exp_start = self.header.exports_sec_off
-        let exp_end = exp_start + self.header.exports_sec_len
+        let Some(exp_end) = exp_start.checked_add(self.header.exports_sec_len) else {
+            return Err(StoreErr.InvalidRange)
+        }
         let cbpir_start = self.header.cbpir_sec_off
-        let cbpir_end = cbpir_start + self.header.cbpir_sec_len
+        let Some(cbpir_end) = cbpir_start.checked_add(self.header.cbpir_sec_len) else {
+            return Err(StoreErr.InvalidRange)
+        }
         let mslice = mbytes.as_slice()
 
         let mut mi: i64 = 0
@@ -742,27 +911,107 @@ impl KsysLazyReader {
             let name_len = builtin.to[u64](read_le_u32(mslice, row_off + 4))
             let dep_start = builtin.to[u64](read_le_u32(mslice, row_off + 8))
             let dep_count = builtin.to[u64](read_le_u32(mslice, row_off + 12))
+            let exports_digest = read_le_u64(mslice, row_off + 16)
+            let hir_digest = read_le_u64(mslice, row_off + 24)
+            let cbpir_digest = read_le_u64(mslice, row_off + 32)
             let exports_off = read_le_u64(mslice, row_off + 40)
             let exports_len = read_le_u64(mslice, row_off + 48)
             let cbpir_off = read_le_u64(mslice, row_off + 56)
             let cbpir_len = read_le_u64(mslice, row_off + 64)
             let experimental = read_le_u64(mslice, row_off + 72)
 
+            // 1. Experimental flag strictly 0 or 1.
             if experimental != 0 && experimental != 1 {
                 return Err(StoreErr.InvalidHeader)
             }
-            if name_off + name_len > str_len {
+            // 2. Non-zero digests.
+            if exports_digest == 0 || hir_digest == 0 || cbpir_digest == 0 {
+                return Err(StoreErr.InvalidHeader)
+            }
+            // 3. Non-empty, non-NUL, bounded module name.
+            if name_len == 0 {
+                return Err(StoreErr.InvalidHeader)
+            }
+            let Some(name_end) = name_off.checked_add(name_len) else {
                 return Err(StoreErr.InvalidRange)
             }
-            if dep_start + dep_count > builtin.to[u64](self.header.dep_edge_count) {
+            if name_end > str_len {
                 return Err(StoreErr.InvalidRange)
             }
-            if exports_len > 0 && (exports_off < exp_start || exports_off + exports_len > exp_end) {
+            let n_abs = str_rel_base + builtin.lossy_to[i64](name_off)
+            let n_len_i = builtin.lossy_to[i64](name_len)
+            let mut nb: i64 = 0
+            while nb < n_len_i {
+                if mslice[n_abs + nb] == 0 {
+                    return Err(StoreErr.InvalidHeader)
+                }
+                nb += 1
+            }
+            // 4. Reject duplicate module names.
+            let mut prev_i: i64 = 0
+            while prev_i < mi {
+                let pr_off = mod_rel_base + prev_i * KSYS_MOD_ENTRY_SIZE
+                let p_noff = str_rel_base + builtin.to[i64](read_le_u32(mslice, pr_off + 0))
+                let p_nlen = builtin.to[i64](read_le_u32(mslice, pr_off + 4))
+                if slice_eq(mslice, n_abs, n_len_i, mslice, p_noff, p_nlen) {
+                    return Err(StoreErr.InvalidHeader)
+                }
+                prev_i += 1
+            }
+            // 5. Dependency bounds + reject self-dependencies.
+            let Some(dep_end) = dep_start.checked_add(dep_count) else {
                 return Err(StoreErr.InvalidRange)
             }
-            if cbpir_len > 0 && (cbpir_off < cbpir_start || cbpir_off + cbpir_len > cbpir_end) {
+            if dep_end > dep_total {
                 return Err(StoreErr.InvalidRange)
             }
+            let mut di: u64 = 0
+            while di < dep_count {
+                let edge_off = dep_rel_base + builtin.lossy_to[i64]((dep_start + di) * 4)
+                let target = builtin.to[i64](read_le_u32(mslice, edge_off))
+                if target < 0 || target >= mod_count || target == mi {
+                    return Err(StoreErr.InvalidHeader)
+                }
+                di += 1
+            }
+            // 6. Non-empty, 8-byte aligned, in-bounds payload ranges.
+            if exports_len == 0 || cbpir_len == 0 {
+                return Err(StoreErr.InvalidHeader)
+            }
+            if (exports_off & 7) != 0 || (cbpir_off & 7) != 0 {
+                return Err(StoreErr.InvalidHeader)
+            }
+            let Some(mod_exp_end) = exports_off.checked_add(exports_len) else {
+                return Err(StoreErr.InvalidRange)
+            }
+            let Some(mod_cbp_end) = cbpir_off.checked_add(cbpir_len) else {
+                return Err(StoreErr.InvalidRange)
+            }
+            if exports_off < exp_start || mod_exp_end > exp_end {
+                return Err(StoreErr.InvalidRange)
+            }
+            if cbpir_off < cbpir_start || mod_cbp_end > cbpir_end {
+                return Err(StoreErr.InvalidRange)
+            }
+            // 7. Reject overlapping payload ranges against all prior modules.
+            let mut pi: i64 = 0
+            while pi < mi {
+                let pr_off = mod_rel_base + pi * KSYS_MOD_ENTRY_SIZE
+                let p_eo = read_le_u64(mslice, pr_off + 40)
+                let p_el = read_le_u64(mslice, pr_off + 48)
+                let p_co = read_le_u64(mslice, pr_off + 56)
+                let p_cl = read_le_u64(mslice, pr_off + 64)
+                let Some(p_ee) = p_eo.checked_add(p_el) else { return Err(StoreErr.InvalidRange) }
+                let Some(p_ce) = p_co.checked_add(p_cl) else { return Err(StoreErr.InvalidRange) }
+                if exports_off < p_ee && p_eo < mod_exp_end {
+                    return Err(StoreErr.InvalidRange)
+                }
+                if cbpir_off < p_ce && p_co < mod_cbp_end {
+                    return Err(StoreErr.InvalidRange)
+                }
+                pi += 1
+            }
+
             mi += 1
         }
 
@@ -812,45 +1061,39 @@ impl KsysLazyReader {
     }
 
     /// Lazily read ONLY the requested module's exports payload via `pread`
-    /// and verify its FNV64 digest (fail closed on tamper/truncation).
+    /// and verify its canonical length-prefixed FNV64 digest.
     pub fn read_module_exports(mut self, mod_idx: u32) -> Result[Bytes, StoreErr] {
         let row = self.read_module_row(mod_idx)?
-        if row.exports_length == 0 {
-            return Ok(Bytes.new())
-        }
         let data = self.file.pread(row.exports_offset, ByteSize.b(row.exports_length))
             catch { return Err(StoreErr.Io) }
         if builtin.lossy_to[u64](data.len()) != row.exports_length {
             return Err(StoreErr.Truncated)
         }
         self.bytes_read += row.exports_length
-        if fnv64_slice(data.as_slice()) != row.exports_digest {
+        if ksys_query_hash_bytes_fnv64(data.as_slice()) != row.exports_digest {
             return Err(StoreErr.DigestMismatch)
         }
         return Ok(move data)
     }
 
     /// Lazily read ONLY the requested module's CBPIR payload via `pread`
-    /// and verify its FNV64 digest (fail closed on tamper/truncation).
+    /// and verify its canonical length-prefixed FNV64 digest.
     pub fn read_module_cbpir(mut self, mod_idx: u32) -> Result[Bytes, StoreErr] {
         let row = self.read_module_row(mod_idx)?
-        if row.cbpir_length == 0 {
-            return Ok(Bytes.new())
-        }
         let data = self.file.pread(row.cbpir_offset, ByteSize.b(row.cbpir_length))
             catch { return Err(StoreErr.Io) }
         if builtin.lossy_to[u64](data.len()) != row.cbpir_length {
             return Err(StoreErr.Truncated)
         }
         self.bytes_read += row.cbpir_length
-        if fnv64_slice(data.as_slice()) != row.cbpir_digest {
+        if ksys_query_hash_bytes_fnv64(data.as_slice()) != row.cbpir_digest {
             return Err(StoreErr.DigestMismatch)
         }
         return Ok(move data)
     }
 }
 
-// ── KSYS1 Writer (Atomic Publication) ─────────────────────────────────────────
+// ── KSYS1 Writer (Stage C Validated + Canonical Checksums) ────────────────────
 
 struct KsysPendingMod {
     name_off: u32,
@@ -905,13 +1148,46 @@ impl KsysBundleBuilder {
         cbpir_payload: []u8,
         experimental: bool,
     ) -> Result[u32, StoreErr] {
-        let name_off = builtin.truncate[u32](self.strtab.len())
         let nb = name.as_bytes()
+        validate_module_name_bytes(nb)?
+        if self.std_source_digest == 0 || hir_digest == 0 {
+            return Err(StoreErr.InvalidHeader)
+        }
+        if exports_payload.len() == 0 || cbpir_payload.len() == 0 {
+            return Err(StoreErr.InvalidHeader)
+        }
+
+        let mod_idx_i64 = self.mods.len()
+        let idx = builtin.truncate[u32](mod_idx_i64)
+
+        // Reject duplicate module names in writer.
+        let stab = self.strtab.as_slice()
+        let mut prev: i64 = 0
+        while prev < mod_idx_i64 {
+            if let Some(mview) = self.mods.get(prev) {
+                let pm = mview[0]
+                if slice_eq(nb, 0, nb.len(), stab, builtin.to[i64](pm.name_off), builtin.to[i64](pm.name_len)) {
+                    return Err(StoreErr.InvalidHeader)
+                }
+            }
+            prev += 1
+        }
+
+        // Reject self-dependencies in writer.
+        let mut di: i64 = 0
+        while di < dep_indices.len() {
+            if dep_indices[di] == idx {
+                return Err(StoreErr.InvalidHeader)
+            }
+            di += 1
+        }
+
+        let name_off = builtin.truncate[u32](self.strtab.len())
         let name_len = builtin.truncate[u32](nb.len())
         self.strtab.append_slice(nb) catch { return Err(StoreErr.Io) }
 
         let dep_start = builtin.truncate[u32](self.deps.len())
-        let mut di: i64 = 0
+        di = 0
         while di < dep_indices.len() {
             self.deps.push(dep_indices[di])
             di += 1
@@ -921,16 +1197,15 @@ impl KsysBundleBuilder {
         KsysBundleBuilder.pad8(self.exports_sec)?
         let exp_rel = builtin.lossy_to[u64](self.exports_sec.len())
         let exp_len = builtin.lossy_to[u64](exports_payload.len())
-        let exp_digest = fnv64_slice(exports_payload)
+        let exp_digest = ksys_query_hash_bytes_fnv64(exports_payload)
         self.exports_sec.append_slice(exports_payload) catch { return Err(StoreErr.Io) }
 
         KsysBundleBuilder.pad8(self.cbpir_sec)?
         let cbpir_rel = builtin.lossy_to[u64](self.cbpir_sec.len())
         let cbpir_len = builtin.lossy_to[u64](cbpir_payload.len())
-        let cbpir_digest = fnv64_slice(cbpir_payload)
+        let cbpir_digest = ksys_query_hash_bytes_fnv64(cbpir_payload)
         self.cbpir_sec.append_slice(cbpir_payload) catch { return Err(StoreErr.Io) }
 
-        let idx = builtin.truncate[u32](self.mods.len())
         self.mods.push(KsysPendingMod {
             name_off: name_off,
             name_len: name_len,
@@ -949,20 +1224,52 @@ impl KsysBundleBuilder {
     }
 
     pub fn build(self) -> Result[Bytes, StoreErr] {
+        if self.std_source_digest == 0 {
+            return Err(StoreErr.InvalidHeader)
+        }
         let mod_count = self.mods.len()
         let dep_count = self.deps.len()
 
-        let strtab_off = KSYS_HEADER_SIZE
-        let strtab_len = self.strtab.len()
-        let mod_index_off = align8(strtab_off + strtab_len)
-        let mod_index_len = mod_count * KSYS_MOD_ENTRY_SIZE
-        let dep_edges_off = align8(mod_index_off + mod_index_len)
-        let dep_edges_len = dep_count * KSYS_DEP_ENTRY_SIZE
-        let exports_sec_off = align8(dep_edges_off + dep_edges_len)
-        let exports_sec_len = self.exports_sec.len()
-        let cbpir_sec_off = align8(exports_sec_off + exports_sec_len)
-        let cbpir_sec_len = self.cbpir_sec.len()
-        let total_len = cbpir_sec_off + cbpir_sec_len
+        // Validate all dependency edge targets exist (checked against final mod_count).
+        let mut dchk: i64 = 0
+        while dchk < dep_count {
+            if let Some(dv) = self.deps.get(dchk) {
+                if builtin.to[i64](dv[0]) >= mod_count {
+                    return Err(StoreErr.InvalidHeader)
+                }
+            }
+            dchk += 1
+        }
+
+        // Checked u64 layout computation + 256 MiB cap.
+        let strtab_off_u = builtin.bitcast[u64](KSYS_HEADER_SIZE)
+        let strtab_len_u = builtin.lossy_to[u64](self.strtab.len())
+        let Some(strtab_end_u) = strtab_off_u.checked_add(strtab_len_u) else { return Err(StoreErr.InvalidRange) }
+        let mod_index_off_u = align8_u64(strtab_end_u)?
+        let Some(mod_index_len_u) = builtin.lossy_to[u64](mod_count).checked_mul(builtin.bitcast[u64](KSYS_MOD_ENTRY_SIZE)) else {
+            return Err(StoreErr.InvalidRange)
+        }
+        let Some(mod_index_end_u) = mod_index_off_u.checked_add(mod_index_len_u) else { return Err(StoreErr.InvalidRange) }
+        let dep_edges_off_u = align8_u64(mod_index_end_u)?
+        let Some(dep_edges_len_u) = builtin.lossy_to[u64](dep_count).checked_mul(builtin.bitcast[u64](KSYS_DEP_ENTRY_SIZE)) else {
+            return Err(StoreErr.InvalidRange)
+        }
+        let Some(dep_edges_end_u) = dep_edges_off_u.checked_add(dep_edges_len_u) else { return Err(StoreErr.InvalidRange) }
+        let exports_sec_off_u = align8_u64(dep_edges_end_u)?
+        let exports_sec_len_u = builtin.lossy_to[u64](self.exports_sec.len())
+        let Some(exports_end_u) = exports_sec_off_u.checked_add(exports_sec_len_u) else { return Err(StoreErr.InvalidRange) }
+        let cbpir_sec_off_u = align8_u64(exports_end_u)?
+        let cbpir_sec_len_u = builtin.lossy_to[u64](self.cbpir_sec.len())
+        let Some(total_len_u) = cbpir_sec_off_u.checked_add(cbpir_sec_len_u) else { return Err(StoreErr.InvalidRange) }
+        if total_len_u > KSYS_MAX_BUNDLE_BYTES {
+            return Err(StoreErr.InvalidLength)
+        }
+
+        let mod_index_off = builtin.lossy_to[i64](mod_index_off_u)
+        let dep_edges_off = builtin.lossy_to[i64](dep_edges_off_u)
+        let exports_sec_off = builtin.lossy_to[i64](exports_sec_off_u)
+        let cbpir_sec_off = builtin.lossy_to[i64](cbpir_sec_off_u)
+        let total_len = builtin.lossy_to[i64](total_len_u)
 
         let mut out = Bytes.try_with_capacity(total_len) catch { return Err(StoreErr.Io) }
         // Reserve 152-byte header placeholder.
@@ -988,9 +1295,9 @@ impl KsysBundleBuilder {
                 push_le_u64(out, m.exports_digest)?
                 push_le_u64(out, m.hir_digest)?
                 push_le_u64(out, m.cbpir_digest)?
-                push_le_u64(out, builtin.lossy_to[u64](exports_sec_off) + m.exports_off_rel)?
+                push_le_u64(out, exports_sec_off_u + m.exports_off_rel)?
                 push_le_u64(out, m.exports_len)?
-                push_le_u64(out, builtin.lossy_to[u64](cbpir_sec_off) + m.cbpir_off_rel)?
+                push_le_u64(out, cbpir_sec_off_u + m.cbpir_off_rel)?
                 push_le_u64(out, m.cbpir_len)?
                 push_le_u64(out, m.experimental)?
             }
@@ -1023,46 +1330,46 @@ impl KsysBundleBuilder {
         while out.len() < cbpir_sec_off { out.push_byte(0) catch { return Err(StoreErr.Io) } }
         out.append_slice(self.cbpir_sec.as_slice()) catch { return Err(StoreErr.Io) }
 
-        // Compute manifest FNV64 digest over full bundle metadata + payloads
-        let mut fnv = FNV_OFFSET_BASIS
-        fnv = fnv64_mix_u64(fnv, self.std_source_digest)
-        fnv = fnv64_mix_u64(fnv, builtin.lossy_to[u64](mod_count))
-        fnv = fnv64_mix_u64(fnv, builtin.lossy_to[u64](dep_count))
-        fnv = fnv64_mix_u64(fnv, fnv64_slice(manifest_only.as_slice()))
-        fnv = fnv64_mix_u64(fnv, fnv64_slice(self.exports_sec.as_slice()))
-        fnv = fnv64_mix_u64(fnv, fnv64_slice(self.cbpir_sec.as_slice()))
-
-        // Back-patch 152-byte header
-        let mut buf = out.as_mut_slice()
-        put_le_u64_at(buf, 0, KSYS_MAGIC_U64)
-        put_le_u32_at(buf, 8, KSYS_VERSION)
-        put_le_u32_at(buf, 12, KSYS_FLAG_HAS_BLAKE3)
-        put_le_u64_at(buf, 16, self.std_source_digest)
-        put_le_u64_at(buf, 24, fnv)
-        put_le_u32_at(buf, 32, builtin.truncate[u32](mod_count))
-        put_le_u32_at(buf, 36, builtin.truncate[u32](dep_count))
-        put_le_u64_at(buf, 40, builtin.lossy_to[u64](strtab_off))
-        put_le_u64_at(buf, 48, builtin.lossy_to[u64](strtab_len))
-        put_le_u64_at(buf, 56, builtin.lossy_to[u64](mod_index_off))
-        put_le_u64_at(buf, 64, builtin.lossy_to[u64](mod_index_len))
-        put_le_u64_at(buf, 72, builtin.lossy_to[u64](dep_edges_off))
-        put_le_u64_at(buf, 80, builtin.lossy_to[u64](dep_edges_len))
-        put_le_u64_at(buf, 88, builtin.lossy_to[u64](exports_sec_off))
-        put_le_u64_at(buf, 96, builtin.lossy_to[u64](exports_sec_len))
-        put_le_u64_at(buf, 104, builtin.lossy_to[u64](cbpir_sec_off))
-        put_le_u64_at(buf, 112, builtin.lossy_to[u64](cbpir_sec_len))
-        let mut bi: i64 = 0
-        while bi < 32 {
-            buf[120 + bi] = b3[bi]
-            bi += 1
+        // Patch header fields (leaving manifest_digest [24..32] = 0 for sealing).
+        {
+            let mut buf = out.as_mut_slice()
+            put_le_u64_at(buf, 0, KSYS_MAGIC_U64)
+            put_le_u32_at(buf, 8, KSYS_VERSION)
+            put_le_u32_at(buf, 12, KSYS_FLAG_HAS_BLAKE3)
+            put_le_u64_at(buf, 16, self.std_source_digest)
+            put_le_u64_at(buf, 24, 0)
+            put_le_u32_at(buf, 32, builtin.truncate[u32](mod_count))
+            put_le_u32_at(buf, 36, builtin.truncate[u32](dep_count))
+            put_le_u64_at(buf, 40, strtab_off_u)
+            put_le_u64_at(buf, 48, strtab_len_u)
+            put_le_u64_at(buf, 56, mod_index_off_u)
+            put_le_u64_at(buf, 64, mod_index_len_u)
+            put_le_u64_at(buf, 72, dep_edges_off_u)
+            put_le_u64_at(buf, 80, dep_edges_len_u)
+            put_le_u64_at(buf, 88, exports_sec_off_u)
+            put_le_u64_at(buf, 96, exports_sec_len_u)
+            put_le_u64_at(buf, 104, cbpir_sec_off_u)
+            put_le_u64_at(buf, 112, cbpir_sec_len_u)
+            let mut bi: i64 = 0
+            while bi < 32 {
+                buf[120 + bi] = b3[bi]
+                bi += 1
+            }
         }
 
+        // Seal canonical full-bundle FNV64 manifest_digest (exact match with kova_std_sysroot.kova).
+        let manifest_digest = ksys_compute_manifest_fnv64(out.as_slice())
+        put_le_u64_at(out.as_mut_slice(), 24, manifest_digest)
         return Ok(move out)
     }
 
-    pub fn write_atomic(self, fs: OsFs, tmp_dir_rel: String, rel_path: String) -> Result[u64, StoreErr] {
+    pub fn write_atomic_with_sync(self, fs: OsFs, root_dir: String, tmp_dir_rel: String, rel_path: String) -> Result[u64, StoreErr] {
         let bundle = self.build()?
-        write_atomic_bytes(fs, tmp_dir_rel, rel_path, "ksys1", bundle.as_slice())?
+        write_atomic_bytes(fs, root_dir, tmp_dir_rel, rel_path, "ksys1", bundle.as_slice())?
         return Ok(builtin.lossy_to[u64](bundle.len()))
+    }
+
+    pub fn write_atomic(self, fs: OsFs, tmp_dir_rel: String, rel_path: String) -> Result[u64, StoreErr] {
+        return self.write_atomic_with_sync(fs, "", tmp_dir_rel, rel_path)
     }
 }

@@ -370,9 +370,9 @@ impl LedgerChargeGuard {
         })
     }
 
-    /// Construct a guard adopting bytes already transferred out via `LedgerQuota.transfer_out`
-    /// without double-charging the ledger.
-    pub fn from_transferred_charge(ledger: MemLedger, bytes: i64) -> Result[LedgerChargeGuard, MemErr] {
+    /// Private constructor adopting bytes already transferred out via `LedgerQuota.transfer_out`
+    /// without double-charging the ledger. External callers cannot forge uncharged guards.
+    fn from_transferred_charge(ledger: MemLedger, bytes: i64) -> Result[LedgerChargeGuard, MemErr] {
         if bytes < 0 {
             return Err(MemErr.InvalidLayout)
         }
@@ -754,6 +754,20 @@ impl MemManager {
         let _ = self.try_charge(tier, bytes)?
         let ledger = self.tier_ledger(tier)
         return LedgerChargeGuard.from_transferred_charge(ledger, bytes)
+    }
+
+    /// Safely adopt `bytes` transferred out of a `LedgerQuota` backed by `tier`
+    /// into an RAII `LedgerChargeGuard` without double-charging.
+    pub fn adopt_quota_charge(
+        self,
+        tier: MemoryTier,
+        mut quota: LedgerQuota,
+        bytes: i64,
+    ) -> Result[LedgerChargeGuard, MemErr] {
+        if self.closed { return Err(MemErr.Closed) }
+        let transferred = quota.transfer_out(bytes) catch |e| { return Err(map_ledger_err(e)) }
+        let ledger = self.tier_ledger(tier)
+        return LedgerChargeGuard.from_transferred_charge(ledger, transferred)
     }
 
     /// Create a worker-local wholesale `LedgerQuota` ticket for `tier`.

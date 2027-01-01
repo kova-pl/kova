@@ -28,7 +28,7 @@ const U64_DEC_ONE: u64 = 18446744073709551615
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325
 const FNV_PRIME: u64 = 0x100000001b3
 
-const ISLAND_META_BUDGET_BYTES: u64 = 4096
+const ISLAND_META_BUDGET_BYTES: i64 = 4096
 
 // Atomic refcounted payload control block (64 bytes, one cache line):
 //   +0  strong_refs: u64
@@ -40,6 +40,8 @@ const ISLAND_META_BUDGET_BYTES: u64 = 4096
 //   +48 ledger_ctrl: i64 (retained MemLedger control pointer)
 //   +56 charged_bytes: i64
 const CTRL_BYTES: i64 = 64
+/// Fixed T2 accounting overhead for the 64-byte control block + 4096-byte native island arena.
+pub const PUBLICATION_OVERHEAD_BYTES: i64 = CTRL_BYTES + ISLAND_META_BUDGET_BYTES
 const OFF_REFS: i64 = 0
 const OFF_DATA: i64 = 8
 const OFF_BYTE_LEN: i64 = 16
@@ -236,7 +238,7 @@ fn create_frozen_publication(
     }
 
     let mut_island = MutIsland[PublishedRoot].try_create_with_budget(
-        ByteSize.b(ISLAND_META_BUDGET_BYTES),
+        ByteSize.b(builtin.lossy_to[u64](ISLAND_META_BUDGET_BYTES)),
         root,
     ) catch {
         ctrl_release(ctrl)
@@ -257,7 +259,8 @@ pub struct PublishedSlice[T] {
 }
 
 impl[T: Copy] PublishedSlice[T] {
-    /// Publish `src` by copying once into an exact-sized T2 buffer and freezing
+    /// Publish `src` by copying once into an exact-sized T2 buffer (charging
+    /// payload + control block + native island backing overhead) and freezing
     /// via `MutIsland -> FrozenIsland`.
     pub fn publish(
         src: []T,
@@ -269,7 +272,10 @@ impl[T: Copy] PublishedSlice[T] {
         let Some(byte_len) = count.checked_mul(elem_size) else {
             return Err(MemErr.Overflow)
         }
-        let guard = LedgerChargeGuard.acquire(t2_ledger, byte_len)?
+        let Some(total_charge) = byte_len.checked_add(PUBLICATION_OVERHEAD_BYTES) else {
+            return Err(MemErr.Overflow)
+        }
+        let guard = LedgerChargeGuard.acquire(t2_ledger, total_charge)?
         let mut data_addr: i64 = 0
         if byte_len > 0 {
             data_addr = __alloc_state(byte_len)
@@ -293,10 +299,52 @@ impl[T: Copy] PublishedSlice[T] {
         return Ok(PublishedSlice[T] { island: move island, ctrl: ctrl })
     }
 
-    /// Publish an already-allocated exact-sized T2 raw buffer (adopting its
-    /// `LedgerChargeGuard` with zero extra copy and zero double-charging).
-    /// Used by `SegmentedBuilder.freeze_into_t2`.
-    pub fn from_raw_owned(
+    /// Safe single-allocation publication API: allocates an exact-sized T2 buffer
+    /// (with full control block + native island overhead pre-admitted), lends a
+    /// scoped mutable slice to `writer`, and freezes into `FrozenIsland`.
+    /// External callers can never alias an existing address or forge a guard.
+    pub fn publish_with_writer(
+        count: i64,
+        t2_ledger: MemLedger,
+        generation: u64,
+        writer: fn([]mut T) -> Result[void, MemErr],
+    ) -> Result[PublishedSlice[T], MemErr] {
+        if count < 0 {
+            return Err(MemErr.InvalidLayout)
+        }
+        let elem_size = builtin.size_of[T]()
+        let Some(byte_len) = count.checked_mul(elem_size) else {
+            return Err(MemErr.Overflow)
+        }
+        let Some(total_charge) = byte_len.checked_add(PUBLICATION_OVERHEAD_BYTES) else {
+            return Err(MemErr.Overflow)
+        }
+        let guard = LedgerChargeGuard.acquire(t2_ledger, total_charge)?
+        let mut data_addr: i64 = 0
+        if byte_len > 0 {
+            data_addr = __alloc_state(byte_len)
+            if data_addr == 0 {
+                return Err(MemErr.OutOfMemory)
+            }
+            let dst_slice: []mut T = __buffer_slice[T](data_addr, count)
+            writer(dst_slice) catch |e| {
+                __free_sized(data_addr, byte_len)
+                return Err(e)
+            }
+        }
+        let (move island, ctrl) = create_frozen_publication(
+            data_addr,
+            byte_len,
+            count,
+            elem_size,
+            generation,
+            move guard,
+        )?
+        return Ok(PublishedSlice[T] { island: move island, ctrl: ctrl })
+    }
+
+    /// Private raw adoption constructor (never callable outside `publication`).
+    fn from_raw_owned(
         data_addr: i64,
         count: i64,
         generation: u64,
@@ -346,6 +394,13 @@ impl[T: Copy] PublishedSlice[T] {
     pub fn byte_len(self) -> i64 {
         if self.ctrl == 0 { return 0 }
         return ctrl_load_i64(self.ctrl, OFF_BYTE_LEN)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn overhead_bytes(self) -> i64 {
+        return PUBLICATION_OVERHEAD_BYTES
     }
 
     @inline(always)
@@ -454,7 +509,10 @@ impl PublishedTable {
             return Err(MemErr.Overflow)
         }
 
-        let guard = LedgerChargeGuard.acquire(t2_ledger, total_bytes)?
+        let Some(total_charge) = total_bytes.checked_add(PUBLICATION_OVERHEAD_BYTES) else {
+            return Err(MemErr.Overflow)
+        }
+        let guard = LedgerChargeGuard.acquire(t2_ledger, total_charge)?
         let buf = __alloc_state(total_bytes)
         if buf == 0 {
             return Err(MemErr.OutOfMemory)
@@ -547,6 +605,13 @@ impl PublishedTable {
     pub fn generation(self) -> u64 {
         if self.ctrl == 0 { return 0 }
         return ctrl_load_u64(self.ctrl, OFF_GEN)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn overhead_bytes(self) -> i64 {
+        return PUBLICATION_OVERHEAD_BYTES
     }
 
     @inline(always)

@@ -2,37 +2,42 @@
 //!
 //! Covers:
 //!   - Content-addressed BLAKE3 put/get + idempotency
-//!   - Bounded T2 mirror hit & eviction
+//!   - Zero-copy bounded T2 mirror (`get_blob_lease` returns identical `data_addr`)
+//!   - Mirror eviction under hard cap (accounting control + island overhead)
 //!   - Corrupt/truncated blob fail-closed rejection (`DigestMismatch`)
-//!   - Atomic temp-file + rename (no leftover temp files)
-//!   - Lazy `KSYS1` open (reads ONLY 152-byte header!)
-//!   - Lazy manifest load (verifies BLAKE3, reads ZERO payload bytes!)
-//!   - On-demand `pread` of single module exports/cbpir
-//!   - Fail-closed rejection on bad magic, wrong version, truncated header,
-//!     corrupt manifest BLAKE3, corrupt payload FNV64, and invalid experimental flag.
+//!   - Atomic temp-file + rename + parent dir sync (zero leftover temp files)
+//!   - Canonical KSYS1 v2 wire checksums (`manifest_digest` + length-prefixed FNV64)
+//!   - Lazy `KSYS1` open (reads ONLY 152-byte header!) & manifest load (0 payload bytes)
+//!   - Full Stage C directory validation in BOTH writer and reader (self-deps, empty
+//!     payloads, duplicate/empty/NUL names, zero digests, invalid experimental flag)
+//!   - Cross-platform concurrent-safe temp dir via `KOVA_TEST_TMPDIR`.
 
 package test_artifact_store_ksys1
 
-import compiler.v2.mem.ledger.{MemManager, MemoryTier, TierBudgetConfig, TierLimit, default_budget_config}
+import compiler.v2.mem.ledger.{MemManager, MemoryTier, default_budget_config}
 import compiler.v2.mem.artifact_store.{
     ArtifactStore,
     StoreConfig,
     KsysBundleBuilder,
     KsysLazyReader,
     KSYS_HEADER_SIZE,
-    digest_compute,
-    digest_eq,
+    ksys_compute_manifest_fnv64,
+    ksys_query_hash_bytes_fnv64,
 }
 import std.bytes.{Bytes}
 import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs}
+import std.process.{env_get}
 
 fn check_ok(cond: bool, msg: String) -> void {
     assert_msg(cond, msg)
 }
 
-fn make_temp_root(tag: String) -> String {
-    return "/private/tmp/kova_sw1_test_" + tag
+fn test_base_dir() -> String {
+    if let Some(d) = env_get("KOVA_TEST_TMPDIR") {
+        if d.len() > 0 { return d }
+    }
+    return "/private/tmp"
 }
 
 fn slices_equal(a: []u8, b: []u8) -> bool {
@@ -46,30 +51,33 @@ fn slices_equal(a: []u8, b: []u8) -> bool {
 }
 
 @test
-fn test_artifact_store_put_get_mirror_and_corruption() -> void {
-    let root = make_temp_root("cas")
-    let tmpfs = OsFs.open("/private/tmp") catch {
-        check_ok(false, "open /private/tmp failed")
+fn test_artifact_store_zerocopy_mirror_and_corruption() -> void {
+    let base = test_base_dir()
+    let sub = "kova_sw1_cas"
+    let root = base + "/" + sub
+    let tmpfs = OsFs.open(base) catch {
+        check_ok(false, "open base tmp dir failed")
         return
     }
-    let _ = tmpfs.remove_all("kova_sw1_test_cas")
-    tmpfs.mkdir_all("kova_sw1_test_cas") catch {
+    let _ = tmpfs.remove_all(sub)
+    tmpfs.mkdir_all(sub) catch {
         check_ok(false, "mkdir root failed")
         return
     }
 
+    // Mirror holds ~2 PublishedSlice[u8] entries (4160 overhead + payload each).
     let mut cfg = default_budget_config()
-    cfg.mirror_soft_bytes = 256
-    cfg.mirror_hard_bytes = 512
+    cfg.mirror_soft_bytes = 5000
+    cfg.mirror_hard_bytes = 10000
     let mgr = MemManager.create(cfg) catch {
         check_ok(false, "MemManager failed")
         return
     }
     let scfg = StoreConfig {
         max_blob_bytes: 1048576,
-        mirror_soft_bytes: 256,
-        mirror_hard_bytes: 512,
-        max_mirror_entry_bytes: 256,
+        mirror_soft_bytes: 5000,
+        mirror_hard_bytes: 10000,
+        max_mirror_entry_bytes: 4096,
     }
     let mut store = ArtifactStore.open(root, scfg, mgr.mirror_ledger()) catch {
         check_ok(false, "ArtifactStore.open failed")
@@ -82,19 +90,29 @@ fn test_artifact_store_put_get_mirror_and_corruption() -> void {
         return
     }
     check_ok(store.has_blob(digest_a), "blob A exists")
-    let got_a = store.get_blob(digest_a) catch {
-        check_ok(false, "get_blob A failed")
-        return
-    }
-    check_ok(slices_equal(got_a.as_slice(), payload_a), "blob A matches exact")
-    check_ok(store.stats().mirror_hits == 1, "first get served from mirror")
 
-    // Verify zero leftover tmp files after atomic rename.
+    // Zero-copy mirror hit: two leases MUST share the exact same payload data_addr!
+    {
+        let lease1 = store.get_blob_lease(digest_a) catch {
+            check_ok(false, "get_blob_lease 1 failed")
+            return
+        }
+        let lease2 = store.get_blob_lease(digest_a) catch {
+            check_ok(false, "get_blob_lease 2 failed")
+            return
+        }
+        check_ok(lease1.data_addr() == lease2.data_addr(), "zero-copy mirror hit shares exact address")
+        check_ok(lease1.strong_count() >= 3, "1 mirror + 2 live leases share ownership")
+        check_ok(slices_equal(lease1.as_slice(), payload_a), "lease payload exact")
+        check_ok(store.stats().mirror_hits == 2, "both gets served from mirror")
+    }
+
+    // Verify zero leftover tmp files after atomic rename + parent sync.
     let fs = OsFs.open(root) catch { check_ok(false, "open root"); return }
     let tmp_entries = fs.walk_dir("tmp") catch { check_ok(false, "walk tmp"); return }
     check_ok(tmp_entries.len() == 0, "no leftover temp files after atomic write")
 
-    // Trigger mirror eviction by inserting several 200-byte blobs (hard cap = 512).
+    // Trigger mirror eviction by inserting several 200-byte blobs (~4360 charged each, hard = 10000).
     let mut big1: [200]u8 = [1; 200]
     let mut big2: [200]u8 = [2; 200]
     let mut big3: [200]u8 = [3; 200]
@@ -102,7 +120,7 @@ fn test_artifact_store_put_get_mirror_and_corruption() -> void {
     let d2 = store.put_blob(big2) catch { check_ok(false, "put big2"); return }
     let d3 = store.put_blob(big3) catch { check_ok(false, "put big3"); return }
     check_ok(store.stats().mirror_evictions >= 1, "mirror evicted under hard cap")
-    check_ok(store.stats().mirror_used_bytes <= 512, "mirror stays within hard cap")
+    check_ok(store.stats().mirror_used_bytes <= 10000, "mirror stays within hard cap")
     check_ok(store.has_blob(d1) && store.has_blob(d2) && store.has_blob(d3), "all evicted blobs durable on disk")
 
     // Corrupt blob A on disk and clear mirror -> get_blob must FAIL CLOSED!
@@ -115,22 +133,40 @@ fn test_artifact_store_put_get_mirror_and_corruption() -> void {
     check_ok(store.get_blob(digest_a).is_err(), "corrupted blob rejected fail-closed")
     check_ok(store.stats().corrupt_rejects == 1, "corrupt_rejects incremented")
 
-    // Clean up test directory.
-    let _ = tmpfs.remove_all("kova_sw1_test_cas")
+    let _ = tmpfs.remove_all(sub)
 }
 
 @test
-fn test_ksys1_lazy_open_and_fail_closed_corruption() -> void {
-    let root = make_temp_root("ksys1")
-    let tmpfs = OsFs.open("/private/tmp") catch { check_ok(false, "open /private/tmp failed"); return }
-    let _ = tmpfs.remove_all("kova_sw1_test_ksys1")
-    tmpfs.mkdir_all("kova_sw1_test_ksys1") catch {
+fn test_ksys1_canonical_checksums_stage_c_and_lazy_open() -> void {
+    let base = test_base_dir()
+    let sub = "kova_sw1_ksys1"
+    let root = base + "/" + sub
+    let tmpfs = OsFs.open(base) catch {
+        check_ok(false, "open base tmp dir failed")
+        return
+    }
+    let _ = tmpfs.remove_all(sub)
+    tmpfs.mkdir_all(sub) catch {
         check_ok(false, "mkdir root failed")
         return
     }
     let fs = OsFs.open(root) catch { check_ok(false, "open root"); return }
 
-    // Build a 3-module KSYS1 bundle with non-trivial payloads.
+    // Writer Stage C validation checks.
+    let mut wb = KsysBundleBuilder.new(0xdeadbeef12345678)
+    let empty_pay: [0]u8 = []
+    let small_pay: [8]u8 = [1; 8]
+    let deps_empty: [0]u32 = []
+    let self_dep: [1]u32 = [0]
+    check_ok(wb.add_module("", deps_empty, 11, small_pay, small_pay, false).is_err(), "reject empty name")
+    check_ok(wb.add_module("a", deps_empty, 0, small_pay, small_pay, false).is_err(), "reject zero hir_digest")
+    check_ok(wb.add_module("a", deps_empty, 11, empty_pay, small_pay, false).is_err(), "reject empty exports")
+    check_ok(wb.add_module("a", deps_empty, 11, small_pay, empty_pay, false).is_err(), "reject empty cbpir")
+    check_ok(wb.add_module("a", self_dep, 11, small_pay, small_pay, false).is_err(), "reject self dependency")
+    check_ok(wb.add_module("dup", deps_empty, 11, small_pay, small_pay, false).is_ok(), "first dup ok")
+    check_ok(wb.add_module("dup", deps_empty, 12, small_pay, small_pay, false).is_err(), "reject duplicate name")
+
+    // Build a valid 3-module KSYS1 bundle with non-trivial payloads.
     let mut b = KsysBundleBuilder.new(0xdeadbeef12345678)
     let mut exp0: [4096]u8 = [0x41; 4096]
     let mut cbp0: [4096]u8 = [0x51; 4096]
@@ -138,7 +174,6 @@ fn test_ksys1_lazy_open_and_fail_closed_corruption() -> void {
     let mut cbp1: [4096]u8 = [0x52; 4096]
     let mut exp2: [4096]u8 = [0x43; 4096]
     let mut cbp2: [4096]u8 = [0x53; 4096]
-    let deps_empty: [0]u32 = []
     let deps_1: [1]u32 = [0]
     let deps_2: [2]u32 = [0, 1]
 
@@ -147,7 +182,7 @@ fn test_ksys1_lazy_open_and_fail_closed_corruption() -> void {
     let m2 = b.add_module("std.exp", deps_2, 333, exp2, cbp2, true) catch { check_ok(false, "add m2"); return }
     check_ok(m0 == 0 && m1 == 1 && m2 == 2, "sequential module indices")
 
-    let bundle_bytes = b.write_atomic(fs, "tmp", "std.sysroot") catch {
+    let bundle_bytes = b.write_atomic_with_sync(fs, root, "tmp", "std.sysroot") catch {
         check_ok(false, "write_atomic sysroot failed")
         return
     }
@@ -161,6 +196,7 @@ fn test_ksys1_lazy_open_and_fail_closed_corruption() -> void {
     check_ok(reader.bytes_read() == builtin.bitcast[u64](KSYS_HEADER_SIZE), "open read ONLY 152-byte header")
     check_ok(!reader.is_manifest_loaded(), "manifest not loaded on open")
     check_ok(reader.header().module_count == 3, "header module_count == 3")
+    check_ok(reader.verify_full_checksum().is_ok(), "canonical full-bundle manifest FNV64 verified")
 
     // Load manifest tables ONLY — zero payload bytes read!
     reader.load_manifest() catch {
@@ -177,7 +213,7 @@ fn test_ksys1_lazy_open_and_fail_closed_corruption() -> void {
     check_ok(n2 == "std.exp", "module 2 name exact")
     let r2 = reader.read_module_row(2) catch { check_ok(false, "row 2"); return }
     check_ok(r2.experimental == 1, "module 2 experimental flag == 1")
-    // Still zero payload bytes read!
+    check_ok(r2.cbpir_digest == ksys_query_hash_bytes_fnv64(cbp2), "canonical length-prefixed CBPIR digest")
     check_ok(reader.bytes_read() == after_manifest, "metadata queries read zero payload bytes")
 
     // Lazily read ONLY module 1 exports!
@@ -194,6 +230,7 @@ fn test_ksys1_lazy_open_and_fail_closed_corruption() -> void {
         check_ok(false, "read raw sysroot")
         return
     }
+    check_ok(reader.header().manifest_digest == ksys_compute_manifest_fnv64(raw.as_slice()), "canonical manifest_digest matches")
 
     // 1. Truncated file (< 152 bytes)
     let mut trunc = Bytes.with_capacity(64)
@@ -216,24 +253,33 @@ fn test_ksys1_lazy_open_and_fail_closed_corruption() -> void {
     fs.write_bytes_atomic("bad_ver.sysroot", bad_ver) catch { check_ok(false, "write bad_ver"); return }
     check_ok(KsysLazyReader.open(fs, "bad_ver.sysroot").is_err(), "bad version rejected")
 
-    // 4. Corrupt manifest byte (BLAKE3 mismatch)
+    // 4. Corrupt manifest byte (BLAKE3 + manifest_digest mismatch)
     let mut bad_man = Bytes.with_capacity(raw.len())
     let _ = bad_man.append_slice(raw.as_slice())
     bad_man.as_mut_slice()[KSYS_HEADER_SIZE + 1] = bad_man.as_slice()[KSYS_HEADER_SIZE + 1] ^ 0x55
     fs.write_bytes_atomic("bad_man.sysroot", bad_man) catch { check_ok(false, "write bad_man"); return }
     let mut r_bad_man = KsysLazyReader.open(fs, "bad_man.sysroot") catch { check_ok(false, "open bad_man"); return }
+    check_ok(r_bad_man.verify_full_checksum().is_err(), "corrupt manifest FNV64 rejected")
     check_ok(r_bad_man.load_manifest().is_err(), "corrupt manifest BLAKE3 rejected")
 
-    // 5. Corrupt payload byte (FNV64 mismatch on lazy read)
+    // 5. Corrupt payload byte (full-bundle FNV64 + lazy read FNV64 both reject!)
     let mut bad_pay = Bytes.with_capacity(raw.len())
     let _ = bad_pay.append_slice(raw.as_slice())
     let pay_idx = builtin.lossy_to[i64](reader.header().exports_sec_off) + 10
     bad_pay.as_mut_slice()[pay_idx] = bad_pay.as_slice()[pay_idx] ^ 0xaa
     fs.write_bytes_atomic("bad_pay.sysroot", bad_pay) catch { check_ok(false, "write bad_pay"); return }
     let mut r_bad_pay = KsysLazyReader.open(fs, "bad_pay.sysroot") catch { check_ok(false, "open bad_pay"); return }
-    check_ok(r_bad_pay.load_manifest().is_ok(), "manifest still valid when only payload corrupt")
+    check_ok(r_bad_pay.verify_full_checksum().is_err(), "corrupt payload fails canonical manifest_digest")
+    check_ok(r_bad_pay.load_manifest().is_ok(), "manifest tables still valid when only payload corrupt")
     check_ok(r_bad_pay.read_module_exports(0).is_err(), "corrupt payload FNV64 rejected")
 
-    // Clean up test directory.
-    let _ = tmpfs.remove_all("kova_sw1_test_ksys1")
+    // 6. Zero manifest_digest rejected fail-closed at open()
+    let mut bad_zero = Bytes.with_capacity(raw.len())
+    let _ = bad_zero.append_slice(raw.as_slice())
+    let mut zi: i64 = 24
+    while zi < 32 { bad_zero.as_mut_slice()[zi] = 0; zi += 1 }
+    fs.write_bytes_atomic("bad_zero.sysroot", bad_zero) catch { check_ok(false, "write bad_zero"); return }
+    check_ok(KsysLazyReader.open(fs, "bad_zero.sysroot").is_err(), "zero manifest_digest rejected")
+
+    let _ = tmpfs.remove_all(sub)
 }

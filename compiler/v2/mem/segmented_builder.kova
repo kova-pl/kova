@@ -5,19 +5,26 @@
 //! freeze into a single exact-sized immutable buffer in `T2_QuerySnapshot`
 //! (`PublishedSlice[u8]` / `[u32]` / `[u64]`).
 //!
-//! Guarantees:
-//!   - Growth relocation bytes = `0` (eliminates `Vec` doubling RSS spikes!)
-//!   - Freeze destination allocations = `1` (exact size == `len * elem_size`)
-//!   - No per-chunk heap allocation (chunk headers live inside `BoundedArena`)
-//!   - Stale-arena guard via captured `BoundedArena.generation_id()`
+//! Hardened invariants:
+//!   - Growth relocation bytes = `0` (eliminates `Vec` doubling RSS spikes)
+//!   - Freeze destination allocations = `1` (exact size == `len * elem_size`,
+//!     published safely via `PublishedSlice.publish_with_writer`)
+//!   - Cross-arena UAF protection: every builder binds to `(arena_base, arena_cap,
+//!     arena_gen, nonce_off, arena_nonce)` where `arena_nonce` is a unique monotonic
+//!     incarnation token written directly into the owning arena. Dropping Arena A
+//!     and passing newly allocated Arena B (even at the same address & gen 1!)
+//!     is rejected fail-closed.
+//!   - Partial append failure poisoning: any failed `push`/`append` marks the
+//!     builder `poisoned`, rejecting all subsequent mutations and `freeze()`.
 
 package compiler.v2.mem.segmented_builder
 
-import std.mem.{__alloc_state, __free_sized, __buffer_copy}
+import std.internal.rt.{keel_resource_next_incarnation}
+import std.mem.{__buffer_copy}
 import std.mem.bounded_arena.{BoundedArena}
 import std.mem.ledger.{MemLedger}
 import std.mem.pinned_buffer.{PinnedBuffer}
-import compiler.v2.mem.ledger.{MemErr, LedgerChargeGuard}
+import compiler.v2.mem.ledger.{MemErr}
 import compiler.v2.mem.publication.{PublishedSlice}
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -25,6 +32,10 @@ import compiler.v2.mem.publication.{PublishedSlice}
 pub const DEFAULT_SEG_BYTE_CHUNK: i64 = 16384  // 16 KiB
 pub const DEFAULT_SEG_U32_CHUNK: i64 = 4096    // 4096 * 4 = 16 KiB
 pub const DEFAULT_SEG_U64_CHUNK: i64 = 2048    // 2048 * 8 = 16 KiB
+
+// Unique sentinel tag mixed with `keel_resource_next_incarnation()` so even
+// stale zeroed or reused memory at the same base address never matches.
+const NONCE_MIX_TAG: u64 = 0x5345474255494c44 // "SEGBUILD"
 
 // Linked chunk header layout (24 bytes, 8-byte aligned):
 //   +0  next_addr: i64 (0 for tail)
@@ -78,6 +89,17 @@ fn chunk_set_cap(chunk: i64, cap: i64) -> void {
     unsafe { ptr_store[i64](chunk + CHUNK_OFF_CAP, 0, cap) }
 }
 
+@no_alloc
+@no_suspend
+fn make_arena_nonce() -> u64 {
+    let raw = unsafe { keel_resource_next_incarnation() }
+    let mut x = raw ^ NONCE_MIX_TAG
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    let out = x ^ (x >> 31)
+    return if out == 0 { NONCE_MIX_TAG } else { out }
+}
+
 fn alloc_chunk(mut scratch: BoundedArena, cap_elems: i64, elem_size: i64) -> Result[i64, MemErr] {
     if cap_elems <= 0 || elem_size <= 0 {
         return Err(MemErr.InvalidLayout)
@@ -97,11 +119,56 @@ fn alloc_chunk(mut scratch: BoundedArena, cap_elems: i64, elem_size: i64) -> Res
     return Ok(addr)
 }
 
-fn check_arena_gen(expected_gen: u64, scratch: BoundedArena) -> Result[void, MemErr] {
+/// Bind a builder to a specific `BoundedArena` instance + generation via an
+/// in-arena unique 8-byte incarnation nonce (prevents same-address ABA / cross-arena UAF).
+struct ArenaBinding {
+    base: i64,
+    cap: i64,
+    gen: u64,
+    nonce_off: i64,
+    nonce: u64,
+}
+
+fn unbound_arena() -> ArenaBinding {
+    return ArenaBinding { base: 0, cap: 0, gen: 0, nonce_off: 0, nonce: 0 }
+}
+
+fn bind_arena(mut scratch: BoundedArena) -> Result[ArenaBinding, MemErr] {
     if !scratch.is_alive() {
         return Err(MemErr.StaleHandle)
     }
-    if expected_gen != 0 && scratch.generation_id() != expected_gen {
+    let off = scratch.try_alloc_offset(8, 8) catch {
+        return Err(MemErr.BudgetExceeded)
+    }
+    let nonce = make_arena_nonce()
+    let base = scratch.base_addr()
+    unsafe { ptr_store[u64](base + off, 0, nonce) }
+    return Ok(ArenaBinding {
+        base: base,
+        cap: scratch.capacity_bytes(),
+        gen: scratch.generation_id(),
+        nonce_off: off,
+        nonce: nonce,
+    })
+}
+
+fn verify_binding(binding: ArenaBinding, scratch: BoundedArena) -> Result[void, MemErr] {
+    if !scratch.is_alive() {
+        return Err(MemErr.StaleHandle)
+    }
+    if binding.gen == 0 {
+        return Ok(void)
+    }
+    if scratch.base_addr() != binding.base ||
+       scratch.capacity_bytes() != binding.cap ||
+       scratch.generation_id() != binding.gen {
+        return Err(MemErr.GenerationMismatch)
+    }
+    if !scratch.is_allocated_range(binding.nonce_off, 8) {
+        return Err(MemErr.GenerationMismatch)
+    }
+    let observed = unsafe { ptr_load[u64](binding.base + binding.nonce_off, 0) }
+    if observed != binding.nonce {
         return Err(MemErr.GenerationMismatch)
     }
     return Ok(void)
@@ -115,7 +182,8 @@ pub struct SegByteBuilder {
     total_len: i64,
     chunk_cap_elems: i64,
     chunk_count: i64,
-    arena_gen: u64,
+    binding: ArenaBinding,
+    poisoned: bool,
 }
 
 impl SegByteBuilder {
@@ -129,7 +197,8 @@ impl SegByteBuilder {
             total_len: 0,
             chunk_cap_elems: chunk_cap_bytes,
             chunk_count: 0,
-            arena_gen: 0,
+            binding: unbound_arena(),
+            poisoned: false,
         })
     }
 
@@ -140,7 +209,8 @@ impl SegByteBuilder {
             total_len: 0,
             chunk_cap_elems: DEFAULT_SEG_BYTE_CHUNK,
             chunk_count: 0,
-            arena_gen: 0,
+            binding: unbound_arena(),
+            poisoned: false,
         }
     }
 
@@ -148,18 +218,32 @@ impl SegByteBuilder {
     @inline(always) pub fn is_empty(self) -> bool { return self.total_len == 0 }
     @inline(always) pub fn chunk_count(self) -> i64 { return self.chunk_count }
     @inline(always) pub fn relocation_bytes(self) -> i64 { return 0 }
+    @inline(always) pub fn is_poisoned(self) -> bool { return self.poisoned }
 
     fn ensure_tail(mut self, mut scratch: BoundedArena) -> Result[i64, MemErr] {
-        check_arena_gen(self.arena_gen, scratch)?
-        if self.arena_gen == 0 {
-            self.arena_gen = scratch.generation_id()
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
+        if self.binding.gen == 0 {
+            let b = bind_arena(scratch) catch |e| {
+                self.poisoned = true
+                return Err(e)
+            }
+            self.binding = b
         }
         if self.tail != 0 {
             if chunk_used(self.tail) < chunk_cap(self.tail) {
                 return Ok(self.tail)
             }
         }
-        let next = alloc_chunk(scratch, self.chunk_cap_elems, 1)?
+        let next = alloc_chunk(scratch, self.chunk_cap_elems, 1) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
         if self.head == 0 {
             self.head = next
         } else {
@@ -180,6 +264,9 @@ impl SegByteBuilder {
     }
 
     pub fn append(mut self, mut scratch: BoundedArena, data: []u8) -> Result[void, MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
         let n = data.len()
         if n <= 0 { return Ok(void) }
         let mut copied: i64 = 0
@@ -210,36 +297,46 @@ impl SegByteBuilder {
         t2_ledger: MemLedger,
         generation: u64,
     ) -> Result[PublishedSlice[u8], MemErr] {
-        check_arena_gen(self.arena_gen, scratch)?
-        let total = self.total_len
-        let guard = LedgerChargeGuard.acquire(t2_ledger, total)?
-        let mut dst: i64 = 0
-        if total > 0 {
-            dst = __alloc_state(total)
-            if dst == 0 {
-                return Err(MemErr.OutOfMemory)
-            }
-            let mut cursor: i64 = 0
-            let mut cur = self.head
-            while cur != 0 {
-                let used = chunk_used(cur)
-                if used > 0 {
-                    __buffer_copy(dst + cursor, cur + CHUNK_HDR_BYTES, used)
-                    cursor += used
-                }
-                cur = chunk_next(cur)
-            }
-            if cursor != total {
-                __free_sized(dst, total)
-                return Err(MemErr.InvalidPublication)
-            }
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
         }
-        return PublishedSlice[u8].from_raw_owned(dst, total, generation, move guard)
+        verify_binding(self.binding, scratch)?
+        let head = self.head
+        let total = self.total_len
+        return PublishedSlice[u8].publish_with_writer(
+            total,
+            t2_ledger,
+            generation,
+            |dst: []mut u8| -> Result[void, MemErr] {
+                let mut cursor: i64 = 0
+                let mut cur = head
+                while cur != 0 {
+                    let used = chunk_used(cur)
+                    let mut i: i64 = 0
+                    while i < used {
+                        if cursor >= total {
+                            return Err(MemErr.InvalidPublication)
+                        }
+                        dst[cursor] = unsafe { ptr_load[u8](cur + CHUNK_HDR_BYTES + i, 0) }
+                        cursor += 1
+                        i += 1
+                    }
+                    cur = chunk_next(cur)
+                }
+                if cursor != total {
+                    return Err(MemErr.InvalidPublication)
+                }
+                return Ok(void)
+            },
+        )
     }
 
     /// Freeze into one exact-sized `PinnedBuffer[u8]` (capacity == len, zero doubling).
     pub fn freeze_into_buffer(move self, scratch: BoundedArena) -> Result[PinnedBuffer[u8], MemErr] {
-        check_arena_gen(self.arena_gen, scratch)?
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch)?
         let total = self.total_len
         let mut out = PinnedBuffer[u8].try_zeroed(total, total) catch {
             return Err(MemErr.OutOfMemory)
@@ -269,7 +366,8 @@ pub struct SegU32Builder {
     total_len: i64,
     chunk_cap_elems: i64,
     chunk_count: i64,
-    arena_gen: u64,
+    binding: ArenaBinding,
+    poisoned: bool,
 }
 
 impl SegU32Builder {
@@ -283,7 +381,8 @@ impl SegU32Builder {
             total_len: 0,
             chunk_cap_elems: chunk_cap_elems,
             chunk_count: 0,
-            arena_gen: 0,
+            binding: unbound_arena(),
+            poisoned: false,
         })
     }
 
@@ -294,7 +393,8 @@ impl SegU32Builder {
             total_len: 0,
             chunk_cap_elems: DEFAULT_SEG_U32_CHUNK,
             chunk_count: 0,
-            arena_gen: 0,
+            binding: unbound_arena(),
+            poisoned: false,
         }
     }
 
@@ -302,18 +402,32 @@ impl SegU32Builder {
     @inline(always) pub fn is_empty(self) -> bool { return self.total_len == 0 }
     @inline(always) pub fn chunk_count(self) -> i64 { return self.chunk_count }
     @inline(always) pub fn relocation_bytes(self) -> i64 { return 0 }
+    @inline(always) pub fn is_poisoned(self) -> bool { return self.poisoned }
 
     fn ensure_tail(mut self, mut scratch: BoundedArena) -> Result[i64, MemErr] {
-        check_arena_gen(self.arena_gen, scratch)?
-        if self.arena_gen == 0 {
-            self.arena_gen = scratch.generation_id()
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
+        if self.binding.gen == 0 {
+            let b = bind_arena(scratch) catch |e| {
+                self.poisoned = true
+                return Err(e)
+            }
+            self.binding = b
         }
         if self.tail != 0 {
             if chunk_used(self.tail) < chunk_cap(self.tail) {
                 return Ok(self.tail)
             }
         }
-        let next = alloc_chunk(scratch, self.chunk_cap_elems, 4)?
+        let next = alloc_chunk(scratch, self.chunk_cap_elems, 4) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
         if self.head == 0 {
             self.head = next
         } else {
@@ -334,6 +448,9 @@ impl SegU32Builder {
     }
 
     pub fn append(mut self, mut scratch: BoundedArena, data: []u32) -> Result[void, MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
         let n = data.len()
         if n <= 0 { return Ok(void) }
         let mut copied: i64 = 0
@@ -363,37 +480,45 @@ impl SegU32Builder {
         t2_ledger: MemLedger,
         generation: u64,
     ) -> Result[PublishedSlice[u32], MemErr] {
-        check_arena_gen(self.arena_gen, scratch)?
-        let total = self.total_len
-        let Some(byte_len) = total.checked_mul(4) else { return Err(MemErr.Overflow) }
-        let guard = LedgerChargeGuard.acquire(t2_ledger, byte_len)?
-        let mut dst: i64 = 0
-        if byte_len > 0 {
-            dst = __alloc_state(byte_len)
-            if dst == 0 {
-                return Err(MemErr.OutOfMemory)
-            }
-            let mut cursor: i64 = 0
-            let mut cur = self.head
-            while cur != 0 {
-                let used = chunk_used(cur)
-                if used > 0 {
-                    let bytes = used * 4
-                    __buffer_copy(dst + cursor, cur + CHUNK_HDR_BYTES, bytes)
-                    cursor += bytes
-                }
-                cur = chunk_next(cur)
-            }
-            if cursor != byte_len {
-                __free_sized(dst, byte_len)
-                return Err(MemErr.InvalidPublication)
-            }
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
         }
-        return PublishedSlice[u32].from_raw_owned(dst, total, generation, move guard)
+        verify_binding(self.binding, scratch)?
+        let head = self.head
+        let total = self.total_len
+        return PublishedSlice[u32].publish_with_writer(
+            total,
+            t2_ledger,
+            generation,
+            |dst: []mut u32| -> Result[void, MemErr] {
+                let mut cursor: i64 = 0
+                let mut cur = head
+                while cur != 0 {
+                    let used = chunk_used(cur)
+                    let mut i: i64 = 0
+                    while i < used {
+                        if cursor >= total {
+                            return Err(MemErr.InvalidPublication)
+                        }
+                        dst[cursor] = unsafe { ptr_load[u32](cur + CHUNK_HDR_BYTES + i * 4, 0) }
+                        cursor += 1
+                        i += 1
+                    }
+                    cur = chunk_next(cur)
+                }
+                if cursor != total {
+                    return Err(MemErr.InvalidPublication)
+                }
+                return Ok(void)
+            },
+        )
     }
 
     pub fn freeze_into_buffer(move self, scratch: BoundedArena) -> Result[PinnedBuffer[u32], MemErr] {
-        check_arena_gen(self.arena_gen, scratch)?
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch)?
         let total = self.total_len
         let mut out = PinnedBuffer[u32].try_zeroed(total, total) catch {
             return Err(MemErr.OutOfMemory)
@@ -424,7 +549,8 @@ pub struct SegU64Builder {
     total_len: i64,
     chunk_cap_elems: i64,
     chunk_count: i64,
-    arena_gen: u64,
+    binding: ArenaBinding,
+    poisoned: bool,
 }
 
 impl SegU64Builder {
@@ -438,7 +564,8 @@ impl SegU64Builder {
             total_len: 0,
             chunk_cap_elems: chunk_cap_elems,
             chunk_count: 0,
-            arena_gen: 0,
+            binding: unbound_arena(),
+            poisoned: false,
         })
     }
 
@@ -449,7 +576,8 @@ impl SegU64Builder {
             total_len: 0,
             chunk_cap_elems: DEFAULT_SEG_U64_CHUNK,
             chunk_count: 0,
-            arena_gen: 0,
+            binding: unbound_arena(),
+            poisoned: false,
         }
     }
 
@@ -457,18 +585,32 @@ impl SegU64Builder {
     @inline(always) pub fn is_empty(self) -> bool { return self.total_len == 0 }
     @inline(always) pub fn chunk_count(self) -> i64 { return self.chunk_count }
     @inline(always) pub fn relocation_bytes(self) -> i64 { return 0 }
+    @inline(always) pub fn is_poisoned(self) -> bool { return self.poisoned }
 
     fn ensure_tail(mut self, mut scratch: BoundedArena) -> Result[i64, MemErr] {
-        check_arena_gen(self.arena_gen, scratch)?
-        if self.arena_gen == 0 {
-            self.arena_gen = scratch.generation_id()
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
+        if self.binding.gen == 0 {
+            let b = bind_arena(scratch) catch |e| {
+                self.poisoned = true
+                return Err(e)
+            }
+            self.binding = b
         }
         if self.tail != 0 {
             if chunk_used(self.tail) < chunk_cap(self.tail) {
                 return Ok(self.tail)
             }
         }
-        let next = alloc_chunk(scratch, self.chunk_cap_elems, 8)?
+        let next = alloc_chunk(scratch, self.chunk_cap_elems, 8) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
         if self.head == 0 {
             self.head = next
         } else {
@@ -489,6 +631,9 @@ impl SegU64Builder {
     }
 
     pub fn append(mut self, mut scratch: BoundedArena, data: []u64) -> Result[void, MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
         let n = data.len()
         if n <= 0 { return Ok(void) }
         let mut copied: i64 = 0
@@ -518,37 +663,45 @@ impl SegU64Builder {
         t2_ledger: MemLedger,
         generation: u64,
     ) -> Result[PublishedSlice[u64], MemErr] {
-        check_arena_gen(self.arena_gen, scratch)?
-        let total = self.total_len
-        let Some(byte_len) = total.checked_mul(8) else { return Err(MemErr.Overflow) }
-        let guard = LedgerChargeGuard.acquire(t2_ledger, byte_len)?
-        let mut dst: i64 = 0
-        if byte_len > 0 {
-            dst = __alloc_state(byte_len)
-            if dst == 0 {
-                return Err(MemErr.OutOfMemory)
-            }
-            let mut cursor: i64 = 0
-            let mut cur = self.head
-            while cur != 0 {
-                let used = chunk_used(cur)
-                if used > 0 {
-                    let bytes = used * 8
-                    __buffer_copy(dst + cursor, cur + CHUNK_HDR_BYTES, bytes)
-                    cursor += bytes
-                }
-                cur = chunk_next(cur)
-            }
-            if cursor != byte_len {
-                __free_sized(dst, byte_len)
-                return Err(MemErr.InvalidPublication)
-            }
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
         }
-        return PublishedSlice[u64].from_raw_owned(dst, total, generation, move guard)
+        verify_binding(self.binding, scratch)?
+        let head = self.head
+        let total = self.total_len
+        return PublishedSlice[u64].publish_with_writer(
+            total,
+            t2_ledger,
+            generation,
+            |dst: []mut u64| -> Result[void, MemErr] {
+                let mut cursor: i64 = 0
+                let mut cur = head
+                while cur != 0 {
+                    let used = chunk_used(cur)
+                    let mut i: i64 = 0
+                    while i < used {
+                        if cursor >= total {
+                            return Err(MemErr.InvalidPublication)
+                        }
+                        dst[cursor] = unsafe { ptr_load[u64](cur + CHUNK_HDR_BYTES + i * 8, 0) }
+                        cursor += 1
+                        i += 1
+                    }
+                    cur = chunk_next(cur)
+                }
+                if cursor != total {
+                    return Err(MemErr.InvalidPublication)
+                }
+                return Ok(void)
+            },
+        )
     }
 
     pub fn freeze_into_buffer(move self, scratch: BoundedArena) -> Result[PinnedBuffer[u64], MemErr] {
-        check_arena_gen(self.arena_gen, scratch)?
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch)?
         let total = self.total_len
         let mut out = PinnedBuffer[u64].try_zeroed(total, total) catch {
             return Err(MemErr.OutOfMemory)

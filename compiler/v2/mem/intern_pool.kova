@@ -373,6 +373,33 @@ impl InternPool {
         return None
     }
 
+    fn rollback_slab(
+        mut self,
+        prev_seg_count: i64,
+        prev_seg_used: i64,
+        prev_total_used: i64,
+        prev_total_cap: i64,
+    ) -> void {
+        let cur_count = self.seg_addrs.len()
+        if cur_count > prev_seg_count {
+            let mut idx = cur_count - 1
+            while idx >= prev_seg_count {
+                let addr = self.seg_addrs.get(idx) ?? 0
+                let cap = self.seg_caps.get(idx) ?? 0
+                if addr != 0 && cap > 0 {
+                    __free_sized(addr, cap)
+                    self.ledger.uncharge(cap)
+                }
+                idx -= 1
+            }
+            let _ = self.seg_addrs.resize(prev_seg_count, 0)
+            let _ = self.seg_caps.resize(prev_seg_count, 0)
+        }
+        self.cur_seg_used = prev_seg_used
+        self.total_slab_used = prev_total_used
+        self.total_slab_cap = prev_total_cap
+    }
+
     fn intern_tagged(mut self, tag: u8, data: []u8) -> Result[u32, InternErr] {
         let len = data.len()
         if len > 0x7fffffff { return Err(InternErr.CapacityExceeded) }
@@ -384,16 +411,27 @@ impl InternPool {
             return Ok(existing_id)
         }
 
-        // Grow hash table before exceeding 0.7 load factor.
-        let next_count = self.entries.len() + 1
+        // 1. Check capacity bounds before mutating any state.
+        let global_idx = self.entries.len()
+        let next_count = global_idx + 1
+        if global_idx >= builtin.to[i64](INVALID_INTERN_ID) {
+            return Err(InternErr.CapacityExceeded)
+        }
+
+        // 2. Grow hash table before exceeding 0.7 load factor.
         if next_count * 10 > self.hash_cap * 7 {
             self.rehash(self.hash_cap * 2)?
         }
 
-        let global_idx = self.entries.len()
-        if global_idx >= builtin.to[i64](INVALID_INTERN_ID) {
-            return Err(InternErr.CapacityExceeded)
+        // 3. Reserve entry & namespace-map capacity BEFORE allocating slab bytes.
+        self.entries.try_reserve(1) catch { return Err(InternErr.BudgetExceeded) }
+        let reserve_map_res = match tag {
+            TAG_STR => self.str_map.try_reserve(1),
+            TAG_PATH => self.path_map.try_reserve(1),
+            TAG_TYPE_KEY => self.type_key_map.try_reserve(1),
+            _ => self.bytes_map.try_reserve(1),
         }
+        reserve_map_res catch { return Err(InternErr.BudgetExceeded) }
 
         // Determine deterministic local ID for this namespace.
         let local_i64 = match tag {
@@ -405,10 +443,17 @@ impl InternPool {
         let local_id = builtin.truncate[u32](local_i64)
         let global_u32 = builtin.truncate[u32](global_idx)
 
-        // Allocate immutable payload bytes inside append-only T1 slab segment.
+        // Snapshot slab state for rollback on any post-slab failure.
+        let prev_seg_count = self.seg_addrs.len()
+        let prev_seg_used = self.cur_seg_used
+        let prev_total_used = self.total_slab_used
+        let prev_total_cap = self.total_slab_cap
+
+        // 4. Allocate immutable payload bytes inside append-only T1 slab segment.
         let dst_addr = self.alloc_slab(len)?
         copy_bytes_to_addr(dst_addr, data)
 
+        // 5. Commit entry metadata; roll back slab on failure.
         let entry = InternEntry {
             data_addr: dst_addr,
             len: builtin.truncate[u32](len),
@@ -417,17 +462,28 @@ impl InternPool {
             reserved: 0,
             hash: hash,
         }
-        self.entries.try_push(entry) catch { return Err(InternErr.OutOfMemory) }
+        let dummy_entry = InternEntry {
+            data_addr: 0, len: 0, local_id: 0, tag: 0, reserved: 0, hash: 0,
+        }
+        self.entries.try_push(entry) catch {
+            self.rollback_slab(prev_seg_count, prev_seg_used, prev_total_used, prev_total_cap)
+            return Err(InternErr.OutOfMemory)
+        }
 
+        // 6. Commit namespace map; roll back BOTH entry and slab on failure.
         let push_res = match tag {
             TAG_STR => self.str_map.try_push(global_u32),
             TAG_PATH => self.path_map.try_push(global_u32),
             TAG_TYPE_KEY => self.type_key_map.try_push(global_u32),
             _ => self.bytes_map.try_push(global_u32),
         }
-        push_res catch { return Err(InternErr.OutOfMemory) }
+        push_res catch {
+            let _ = self.entries.resize(global_idx, dummy_entry)
+            self.rollback_slab(prev_seg_count, prev_seg_used, prev_total_used, prev_total_cap)
+            return Err(InternErr.OutOfMemory)
+        }
 
-        // Insert into open-addressing hash table.
+        // 7. LAST & INFALLIBLE: publish hash slot only after slab, entry, and map committed.
         let cap_m1 = self.hash_cap - 1
         let mask = builtin.lossy_to[u64](cap_m1)
         let mut idx = builtin.lossy_to[i64](hash & mask)

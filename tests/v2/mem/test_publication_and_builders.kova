@@ -5,7 +5,7 @@
 package test_publication_and_builders
 
 import compiler.v2.mem.ledger.{MemManager, MemoryTier}
-import compiler.v2.mem.publication.{PublishedSlice, PublishedTable, SnapshotLease}
+import compiler.v2.mem.publication.{PublishedSlice, PublishedTable, SnapshotLease, PUBLICATION_OVERHEAD_BYTES}
 import compiler.v2.mem.segmented_builder.{SegByteBuilder, SegU32Builder, SegU64Builder}
 import std.mem.{__alloc_state, __free_sized}
 import std.mem.bounded_arena.{BoundedArena}
@@ -59,7 +59,8 @@ fn test_segmented_builders_zero_relocation_and_exact_freeze() -> void {
         check_ok(false, "bb.freeze_into_t2")
         return
     }
-    check_ok(frozen_b.charged_bytes() == 1000, "exact T2 byte charge == 1000")
+    check_ok(frozen_b.byte_len() == 1000, "exact payload byte len == 1000")
+    check_ok(frozen_b.charged_bytes() == 1000 + PUBLICATION_OVERHEAD_BYTES, "T2 charge includes control + island overhead")
 
     // SegU32Builder across multiple chunks.
     let mut b32 = SegU32Builder.new(64) catch { check_ok(false, "SegU32Builder.new"); return }
@@ -76,7 +77,8 @@ fn test_segmented_builders_zero_relocation_and_exact_freeze() -> void {
         check_ok(false, "b32.freeze_into_t2")
         return
     }
-    check_ok(frozen_32.charged_bytes() == 2000, "exact T2 charge == 500 * 4")
+    check_ok(frozen_32.byte_len() == 2000, "exact payload byte len == 500 * 4")
+    check_ok(frozen_32.charged_bytes() == 2000 + PUBLICATION_OVERHEAD_BYTES, "T2 charge includes control + island overhead")
 
     // SegU64Builder across multiple chunks.
     let mut b64 = SegU64Builder.new(32) catch { check_ok(false, "SegU64Builder.new"); return }
@@ -93,7 +95,8 @@ fn test_segmented_builders_zero_relocation_and_exact_freeze() -> void {
         check_ok(false, "b64.freeze_into_t2")
         return
     }
-    check_ok(frozen_64.charged_bytes() == 2400, "exact T2 charge == 300 * 8")
+    check_ok(frozen_64.byte_len() == 2400, "exact payload byte len == 300 * 8")
+    check_ok(frozen_64.charged_bytes() == 2400 + PUBLICATION_OVERHEAD_BYTES, "T2 charge includes control + island overhead")
 
     // Wipe T4 scratch completely with zero-scrub!
     scratch.reset(true)
@@ -221,8 +224,8 @@ fn test_1000_publish_reset_cycles_flat_rss() -> void {
         check_ok(s.len() == 8192, "8192 bytes published")
         check_ok(s[0] == payload[0] && s[4096] == payload[4096] && s[8191] == payload[8191], "bit-exact after T4 scrub")
         check_ok(pub_slice.verify_digest(), "digest valid across cycles")
-        // Verify single live 8192-byte publication in T2.
-        check_ok(mgr.tier_stats(MemoryTier.T2_QuerySnapshot).used_bytes == 8192, "only 1 live T2 publication")
+        // Verify single live 8192-byte publication + overhead in T2.
+        check_ok(mgr.tier_stats(MemoryTier.T2_QuerySnapshot).used_bytes == 8192 + PUBLICATION_OVERHEAD_BYTES, "only 1 live T2 publication")
 
         if cycle == 50 {
             rss_after_warmup = current_max_rss_bytes()
@@ -245,4 +248,68 @@ fn test_1000_publish_reset_cycles_flat_rss() -> void {
     println(delta)
     // Allow generous 4 MiB headroom for allocator page retention; a leak would be >= 8 MiB.
     check_ok(delta < 4194304, "steady-state RSS stayed flat across 1,000 cycles")
+}
+
+@test
+fn test_cross_arena_uaf_poison_and_empty_overhead() -> void {
+    let mgr = MemManager.default() catch {
+        check_ok(false, "MemManager failed")
+        return
+    }
+    let t2 = mgr.tier_ledger(MemoryTier.T2_QuerySnapshot)
+
+    // 1. Empty slice MUST still account native island + control block overhead in T2!
+    {
+        let empty_src: [0]u8 = []
+        let pub_empty = PublishedSlice[u8].publish(empty_src, t2.retain(), 1) catch {
+            check_ok(false, "empty publish failed")
+            return
+        }
+        check_ok(pub_empty.byte_len() == 0, "empty payload == 0")
+        check_ok(pub_empty.charged_bytes() == PUBLICATION_OVERHEAD_BYTES, "empty slice charges overhead")
+        check_ok(mgr.tier_stats(MemoryTier.T2_QuerySnapshot).used_bytes == PUBLICATION_OVERHEAD_BYTES, "T2 reflects overhead")
+    }
+    check_ok(mgr.tier_stats(MemoryTier.T2_QuerySnapshot).used_bytes == 0, "empty slice uncharges cleanly")
+
+    // 2. Cross-arena UAF guard: bind builder to Arena A, drop A, create Arena B (also gen 1!).
+    let mut arena_a = BoundedArena.try_new(4096) catch { check_ok(false, "arena A"); return }
+    let mut b_uaf = SegByteBuilder.new(64) catch { check_ok(false, "b_uaf"); return }
+    b_uaf.push(arena_a, 77) catch { check_ok(false, "b_uaf push A"); return }
+    arena_a.drop()
+
+    let mut arena_b = BoundedArena.try_new(4096) catch { check_ok(false, "arena B"); return }
+    check_ok(arena_b.generation_id() == 1, "fresh arena B also gen 1")
+    // Must reject Arena B fail-closed AND poison builder!
+    check_ok(b_uaf.push(arena_b, 88).is_err(), "cross-arena push rejected")
+    check_ok(b_uaf.is_poisoned(), "builder poisoned on cross-arena mismatch")
+    check_ok(b_uaf.freeze_into_t2(arena_b, t2.retain(), 1).is_err(), "cross-arena freeze rejected")
+    arena_b.drop()
+
+    // 3. Partial append failure poisons ALL 3 builder variants fail-closed.
+    let mut tiny_b = BoundedArena.try_new(160) catch { check_ok(false, "tiny_b"); return }
+    let mut sb = SegByteBuilder.new(64) catch { check_ok(false, "sb"); return }
+    let mut big_b: [256]u8 = [1; 256]
+    check_ok(sb.append(tiny_b, big_b).is_err(), "SegByteBuilder partial append fails")
+    check_ok(sb.is_poisoned(), "SegByteBuilder poisoned after partial append")
+    check_ok(sb.push(tiny_b, 9).is_err(), "poisoned SegByteBuilder rejects push")
+    check_ok(sb.freeze_into_t2(tiny_b, t2.retain(), 2).is_err(), "poisoned SegByteBuilder rejects freeze")
+    tiny_b.drop()
+
+    let mut tiny_32 = BoundedArena.try_new(160) catch { check_ok(false, "tiny_32"); return }
+    let mut s32 = SegU32Builder.new(16) catch { check_ok(false, "s32"); return }
+    let mut big_32: [64]u32 = [2; 64]
+    check_ok(s32.append(tiny_32, big_32).is_err(), "SegU32Builder partial append fails")
+    check_ok(s32.is_poisoned(), "SegU32Builder poisoned")
+    check_ok(s32.freeze_into_t2(tiny_32, t2.retain(), 2).is_err(), "poisoned SegU32Builder rejects freeze")
+    tiny_32.drop()
+
+    let mut tiny_64 = BoundedArena.try_new(160) catch { check_ok(false, "tiny_64"); return }
+    let mut s64 = SegU64Builder.new(8) catch { check_ok(false, "s64"); return }
+    let mut big_64: [32]u64 = [3; 32]
+    check_ok(s64.append(tiny_64, big_64).is_err(), "SegU64Builder partial append fails")
+    check_ok(s64.is_poisoned(), "SegU64Builder poisoned")
+    check_ok(s64.freeze_into_t2(tiny_64, t2.retain(), 2).is_err(), "poisoned SegU64Builder rejects freeze")
+    tiny_64.drop()
+
+    check_ok(mgr.tier_stats(MemoryTier.T2_QuerySnapshot).used_bytes == 0, "T2 exact zero at end")
 }

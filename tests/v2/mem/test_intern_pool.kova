@@ -4,7 +4,7 @@
 
 package test_intern_pool
 
-import compiler.v2.mem.ledger.{MemManager, MemoryTier}
+import compiler.v2.mem.ledger.{MemManager, MemoryTier, TierBudgetConfig, TierLimit, default_budget_config}
 import compiler.v2.mem.intern_pool.{InternPool, StrId, PathId, TypeKeyId, BytesId}
 import std.bytes.{Bytes}
 import std.mem.bounded_arena.{BoundedArena}
@@ -165,4 +165,43 @@ fn test_intern_pool_50000_keys_and_scratch_reset() -> void {
     scratch.drop()
     // After InternPool drops, T1 ledger must return to EXACT zero!
     check_ok(mgr.tier_stats(MemoryTier.T1_SessionIntern).used_bytes == 0, "T1 zero leak after InternPool drop")
+}
+
+@test
+fn test_intern_pool_atomic_rollback_on_budget_exceeded() -> void {
+    // Tight T1 budget: allow initial tables + first 4 KiB segment, reject second segment.
+    let mut cfg = default_budget_config()
+    cfg.t1 = TierLimit { soft: 8192, high: 10240, hard: 12288 }
+    let mgr = MemManager.create(cfg) catch {
+        check_ok(false, "MemManager.create tight T1 failed")
+        return
+    }
+    {
+        let mut pool = InternPool.new(mgr.tier_ledger(MemoryTier.T1_SessionIntern), 4096) catch {
+            check_ok(false, "InternPool.new tight failed")
+            return
+        }
+        let s0 = pool.intern_str("first-ok-entry") catch {
+            check_ok(false, "first intern should fit")
+            return
+        }
+        let before = pool.stats()
+        let before_t1 = mgr.tier_stats(MemoryTier.T1_SessionIntern).used_bytes
+
+        // Oversized entry triggers slab BudgetExceeded -> must roll back atomically!
+        let mut huge: [16384]u8 = [0x5a; 16384]
+        let fail_res = pool.intern_bytes(huge)
+        check_ok(fail_res.is_err(), "oversized intern rejected by T1 budget")
+
+        let after = pool.stats()
+        let after_t1 = mgr.tier_stats(MemoryTier.T1_SessionIntern).used_bytes
+        check_ok(after.total_entries == before.total_entries, "no orphan entry on rollback")
+        check_ok(after.bytes_count == before.bytes_count, "no orphan namespace map entry")
+        check_ok(after.slab_bytes_used == before.slab_bytes_used, "no leaked slab bytes on rollback")
+        check_ok(after_t1 == before_t1, "no leaked T1 ledger charge on rollback")
+        check_ok(pool.lookup_bytes(huge).is_none(), "failed key not published in hash index")
+        check_ok(pool.lookup_str("first-ok-entry").is_some(), "existing entry unaffected")
+        check_ok((pool.lookup_str("first-ok-entry") ?? StrId.invalid()).raw == s0.raw, "existing StrId exact")
+    }
+    check_ok(mgr.tier_stats(MemoryTier.T1_SessionIntern).used_bytes == 0, "T1 exact zero after drop")
 }
