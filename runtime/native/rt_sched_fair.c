@@ -96,6 +96,16 @@ typedef struct {
     bool started;
 } entity_t;
 
+/* Each parent schedules eligible subtrees, never individual descendants.
+ * A movable path is shared by all workers. A pin path exists only where
+ * that worker has published a physical pin in the subtree. */
+typedef struct route {
+    heap_t children;
+    node_t link;
+    struct route *parent, *next, **prev;
+    size_t slots;
+} route_t;
+
 struct group {
     group_t *parent, *next;
     kova_resource_group_t *owner;
@@ -108,7 +118,11 @@ struct group {
     heap_t children;
     size_t child_count;
     node_t active_child, refill;
-    uint64_t blocked_turn, next_refill, native_retry;
+    route_t movable;
+    route_t **pins, *active_pins;
+    group_t* skipped;
+    bool blocked;
+    uint64_t order, next_refill, native_retry;
     unsigned cursor, cleanup_bps;
     size_t backlog[NONE];
     uint64_t sequence;
@@ -137,8 +151,6 @@ typedef struct {
 } claim_t;
 
 typedef struct {
-    local_t** heap;
-    size_t count, capacity;
     _Atomic size_t published_groups;
     claim_t claim;
     unsigned streak;
@@ -152,7 +164,7 @@ struct fair_pool {
     size_t group_count, capacity, local_count;
     group_t* root;
     heap_t refills;
-    uint64_t turn;
+    uint64_t order;
     _Atomic size_t pending;
     worker_t worker[];
 };
@@ -191,7 +203,21 @@ static fair_pool_t* pool(ws_worker_t* w) {
     return atomic_load_explicit(kova_fair_cell(w), memory_order_acquire);
 }
 
+static void free_routes(fair_pool_t* p, group_t* g) {
+    free(g->movable.children.items);
+    if (!g->pins) return;
+    for (size_t i = 0; i < p->workers; ++i) {
+        route_t* r = g->pins[i];
+        if (!r) continue;
+        if (r->parent) --r->parent->slots;
+        free(r->children.items);
+        free(r);
+    }
+    free(g->pins);
+}
+
 static void free_group(fair_pool_t* p, group_t* g) {
+    free_routes(p, g);
     for (size_t i = 0; i < p->workers; ++i) {
         local_t* l = g->local[i];
         if (!l) continue;
@@ -210,7 +236,6 @@ static void free_group(fair_pool_t* p, group_t* g) {
 
 void kova_fair_destroy(fair_pool_t* p) {
     if (!p) return;
-    for (size_t i = 0; i < p->workers; ++i) free(p->worker[i].heap);
     while (p->groups) {
         group_t* g = p->groups;
         p->groups = g->next;
@@ -218,6 +243,7 @@ void kova_fair_destroy(fair_pool_t* p) {
     }
     free(p->table);
     free(p->refills.items);
+    free_routes(p, p->root);
     free(p->root->children.items);
     keel_task_aligned_free(p->root);
     keel_lightlock_destroy(&p->gate);
@@ -325,7 +351,10 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
     --parent->publishers;
     g = lookup(p, owner);
     if (!g && grow_table(p) && reserve_heap(&p->refills, p->group_count + 1) &&
-        reserve_heap(&parent->children, parent->child_count + 1)) {
+        reserve_heap(&parent->children, parent->child_count + 1) &&
+        reserve_heap(&parent->movable.children, parent->child_count + 1)) {
+        fresh->order = ++p->order;
+        fresh->movable.parent = &parent->movable;
         ++parent->child_count;
         p->table[slot(p, owner, fresh->generation)] = fresh;
         ++p->group_count;
@@ -422,6 +451,8 @@ static void update_min(group_t* parent, entity_t* last) {
     parent->rebased += baseline;
     for (size_t i = 1; i <= children->count; ++i) {
         group_t* g = children->items[i]->owner;
+        if (g->movable.link.slot) g->movable.link.key -= baseline;
+        for (route_t* r = g->active_pins; r; r = r->next) r->link.key -= baseline;
         rebase(&g->aggregate, baseline);
         g->parent_rebase = parent->rebased;
     }
@@ -648,7 +679,7 @@ static uint64_t next_grant(kova_resource_group_t* g, unsigned lane, uint64_t now
  * worker unless an earlier deadline or an overdue head takes precedence. */
 static bool select_lane(fair_pool_t* p, ws_worker_t* w, local_t** src, uint64_t now,
                         bool direct, claim_t* c) {
-    group_t* g = (*src)->group;
+    group_t* g = c->group;
     local_t* source[NONE] = {0};
     queue_t* selected[NONE] = {0};
     unsigned mask = 0;
@@ -738,6 +769,56 @@ static bool select_lane(fair_pool_t* p, ws_worker_t* w, local_t** src, uint64_t 
     return false;
 }
 
+static route_t* ensure_pin(fair_pool_t* p, group_t* g, size_t dest) {
+    if (!g->pins) {
+        g->pins = calloc(p->workers, sizeof(*g->pins));
+        if (!g->pins) return NULL;
+    }
+    if (g->pins[dest]) return g->pins[dest];
+    route_t* parent = NULL;
+    if (g->parent) {
+        parent = ensure_pin(p, g->parent, dest);
+        if (!parent || !reserve_heap(&parent->children, parent->slots + 1)) return NULL;
+    }
+    route_t* r = calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    if (parent) ++parent->slots;
+    r->parent = parent;
+    return g->pins[dest] = r;
+}
+
+static void route_link(group_t* g, route_t* r, bool visible) {
+    index_node(&r->parent->children, &r->link, visible ? g : NULL,
+               effective(&g->aggregate), g->order);
+}
+
+/* Update just the path whose queue visibility changed. A reservation
+ * changes the shared sibling key in every active pin index on that path. */
+static void refresh(group_t* g, size_t dest, bool keys_changed) {
+    for (; g->parent; g = g->parent) {
+        bool movable = g->bits[(MOVABLE+1)*g->stride-1] && !g->blocked;
+        route_link(g, &g->movable, movable || g->movable.children.count);
+        route_t* pin = g->pins ? g->pins[dest] : NULL;
+        if (pin) {
+            bool visible = pin->children.count || (!g->blocked && has_worker(g, PINNED, dest));
+            if (visible && !pin->prev) {
+                pin->next = g->active_pins;
+                if (pin->next) pin->next->prev = &pin->next;
+                pin->prev = &g->active_pins;
+                g->active_pins = pin;
+            } else if (!visible && pin->prev) {
+                *pin->prev = pin->next;
+                if (pin->next) pin->next->prev = pin->prev;
+                pin->prev = NULL;
+            }
+            route_link(g, pin, visible);
+        }
+        if (keys_changed)
+            for (route_t* r = g->active_pins; r; r = r->next)
+                if (r != pin) route_link(g, r, true);
+    }
+}
+
 static KEEL_THREAD_LOCAL claim_t* executing;
 
 bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
@@ -758,37 +839,17 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
     worker_t* worker = &p->worker[w->index];
     local_t* l = ensure_local(p, g, w->index);
     if (!l) goto failed;
-    queue_t* q = &l->queue[sl ? !!sl->run.pin : item->owner_only];
+    bool pinned = sl ? !!sl->run.pin : item->owner_only;
+    if (pinned && !ensure_pin(p, g, w->index)) goto failed;
+    queue_t* q = &l->queue[pinned];
     bool cleanup = sl ? atomic_load(&sl->run.destroying) != 0 : item->admission_lane != 0;
     unsigned lane = cleanup ? CLEAN : sl && sl->sched_deadline_ns ? EDF :
                     sl && sl->sched_priority <= BG ? sl->sched_priority : NORMAL;
-    for (;;) {
-        if (lane == EDF && q->deadlines == q->page_count * PAGE_SIZE) {
-            if (!reserve_page(p, q)) goto failed;
-            continue;
-        }
-        if (worker->count < worker->capacity) break;
-        size_t cap = worker->capacity ? worker->capacity * 2 : 8;
-        keel_lightlock_unlock(&p->gate);
-        local_t** heap = calloc(cap, sizeof(*heap));
-        keel_lightlock_lock(&p->gate);
-        if (!heap) goto failed;
-        if (worker->capacity < cap) {
-            if (worker->count) memcpy(heap, worker->heap, worker->count * sizeof(*heap));
-            local_t** old = worker->heap;
-            worker->heap = heap;
-            worker->capacity = cap;
-            heap = old;
-        }
-        keel_lightlock_unlock(&p->gate);
-        free(heap);
-        keel_lightlock_lock(&p->gate);
-    }
+    while (lane == EDF && q->deadlines == q->page_count * PAGE_SIZE)
+        if (!reserve_page(p, q)) goto failed;
     --g->publishers;
-    if (!l->native_claims && !l->queue[0].count && !l->queue[1].count) {
-        worker->heap[worker->count++] = l;
-        atomic_store_explicit(&worker->published_groups, worker->count, memory_order_relaxed);
-    }
+    if (!l->native_claims && !l->queue[0].count && !l->queue[1].count)
+        atomic_fetch_add_explicit(&worker->published_groups, 1, memory_order_relaxed);
     activate(&g->self, g->minimum_vruntime);
     for (group_t* a = g; a != p->root; a = a->parent) {
         rebase(&a->aggregate, a->parent->rebased - a->parent_rebase);
@@ -819,6 +880,7 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
     }
     ++q->count;
     mark(l, lane);
+    refresh(g, w->index, false);
     atomic_fetch_add_explicit(&p->pending, 1, memory_order_release);
     keel_lightlock_unlock(&p->gate);
     return true;
@@ -828,64 +890,34 @@ failed:
     return false;
 }
 
-/* Compare siblings immediately below the common ancestor. */
-static bool earlier(local_t* x, local_t* y) {
-    group_t *a = x->group, *b = y->group;
-    if (a == b) return false;
-    entity_t *left = &a->self, *right = &b->self;
-    while (a != b) {
-        unsigned da = a->depth, db = b->depth;
-        if (da >= db) { left = &a->aggregate; a = a->parent; }
-        if (db >= da) { right = &b->aggregate; b = b->parent; }
+/* Compare only siblings at each level. Direct work is the parent's
+ * own entity. A child present in both indexes has the same key. */
+static group_t* candidate(fair_pool_t* p, size_t dest) {
+    group_t* g = p->root;
+    for (;;) {
+        heap_t* movable = &g->movable.children;
+        route_t* pin = g->pins ? g->pins[dest] : NULL;
+        node_t* best = movable->count ? movable->items[1] : NULL;
+        if (pin && pin->children.count && (!best || less(pin->children.items[1], best)))
+            best = pin->children.items[1];
+        if (g->parent && !g->blocked && (!best || effective(&g->self) <= best->key) &&
+            (g->bits[(MOVABLE+1)*g->stride-1] || has_worker(g, PINNED, dest))) return g;
+        if (!best) return NULL;
+        g = best->owner;
     }
-    return effective(left) < effective(right);
 }
 
-static unsigned rank_local(local_t* l, size_t dest, uint64_t turn) {
-    group_t* g = l->group;
-    if (g->blocked_turn == turn) return 3;
-    if (l->worker == dest && l->queue[1].count) return 1;
-    return has_worker(g, MOVABLE, l->worker) ? 1 : 3;
-}
-
-static bool before(local_t* a, local_t* b, size_t dest, uint64_t turn) {
-    unsigned x = rank_local(a, dest, turn), y = rank_local(b, dest, turn);
-    return x < y || (x == y && earlier(a, b));
-}
-
-static local_t* candidate(fair_pool_t* p, size_t dest) {
-    local_t* best = NULL;
-    for (size_t k = 0; k < p->workers; ++k) {
-        worker_t* w = &p->worker[(dest + k) % p->workers];
-        if (!w->count) continue;
-        local_t** h = w->heap;
-        /* Eligibility depends on the physical claimant. Repair bottom-up
-         * so an improved stale non-root key is also visible. */
-        for (size_t i = w->count; i--;) {
-            local_t* l = h[i];
-            size_t n = i;
-            while (2*n + 1 < w->count) {
-                size_t child = 2*n + 1;
-                if (child + 1 < w->count && before(h[child+1], h[child], dest, p->turn)) ++child;
-                if (!before(h[child], l, dest, p->turn)) break;
-                h[n] = h[child];
-                n = child;
-            }
-            h[n] = l;
-        }
-        if (rank_local(h[0], dest, p->turn) < 3 &&
-            (!best || before(h[0], best, dest, p->turn))) best = h[0];
+static void restore_skipped(group_t* g, size_t dest) {
+    while (g) {
+        g->blocked = false;
+        refresh(g, dest, false);
+        g = g->skipped;
     }
-    return best;
 }
 
 static void unpublish_empty(fair_pool_t* p, local_t* l) {
     if (l->native_claims || l->queue[0].count || l->queue[1].count) return;
-    worker_t* src = &p->worker[l->worker];
-    size_t i = 0;
-    while (src->heap[i] != l) ++i;
-    src->heap[i] = src->heap[--src->count];
-    atomic_store_explicit(&src->published_groups, src->count, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&p->worker[l->worker].published_groups, 1, memory_order_relaxed);
 }
 
 static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, bool* stolen, bool sample_now) {
@@ -894,14 +926,16 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
     if (p->worker[w->index].claim.item) return NULL;
     if (sample_now) now = kova_sched_sample_wall();
     keel_lightlock_lock(&p->gate);
-    ++p->turn;
-    local_t* l;
-    while ((l = candidate(p, w->index))) {
-        group_t* g = l->group;
+    group_t *skipped = NULL, *g;
+    while ((g = candidate(p, w->index))) {
+        local_t* l;
         claim_t c = {.group = g};
         if (!select_lane(p, w, &l, now, !out, &c)) {
             index_refill(p, g);
-            g->blocked_turn = p->turn;
+            g->blocked = true;
+            g->skipped = skipped;
+            skipped = g;
+            refresh(g, w->index, false);
             continue;
         }
         queue_t* q = &l->queue[c.pinned];
@@ -937,8 +971,8 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
         --q->count;
         link_item(item, NULL);
         mark(l, c.lane);
-        /* Retain the source heap slot through native admission. Rejection
-         * can then restore the exact lane without any fallible allocation. */
+        refresh(g, w->index, true);
+        /* Keep the source published through native admission. */
         if (c.native_dispatch) {
             c.source = l;
             ++l->native_claims;
@@ -950,9 +984,11 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
         atomic_fetch_sub_explicit(&p->pending, 1, memory_order_release);
         p->worker[w->index].claim = c;
         if (out) *out = c.lease;
+        restore_skipped(skipped, w->index);
         keel_lightlock_unlock(&p->gate);
         return item;
     }
+    restore_skipped(skipped, w->index);
     keel_lightlock_unlock(&p->gate);
     return NULL;
 }
@@ -1011,6 +1047,7 @@ static void account(fair_pool_t* p, claim_t c, uint64_t actual) {
     settle_entity(g, false, c.lease.reserved_cpu_ns, actual);
     for (group_t* a = g; a != p->root; a = a->parent)
         settle_entity(a, true, c.lease.reserved_cpu_ns, actual);
+    refresh(g, c.source ? c.source->worker : 0, true);
     keel_lightlock_unlock(&p->gate);
 }
 

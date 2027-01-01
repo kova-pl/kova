@@ -480,6 +480,26 @@ static void promotion(void) {
     teardown(&f);
 }
 
+static void pinned_ancestors(void) {
+    fixture_t f = {0};
+    setup(&f);
+    ready_task_t a = {.group = f.g+3, .owner_only = true};
+    ready_task_t b = {.group = f.g+1, .owner_only = true};
+    ready_task_t peer = {.group = f.g+2};
+    CHECK(kova_fair_ingest(f.w, &a, 1));
+    CHECK(kova_fair_ingest(f.w+1, &b, 1));
+    CHECK(kova_fair_ingest(f.w+2, &peer, 1));
+    kova_run_lease_t held;
+    CHECK(kova_fair_take(f.w, 1, &held) == &a);
+    /* The reservation raises the ancestor's key on the other pin path. */
+    CHECK(turn(f.w+1, 2, 10000) == &peer);
+    CHECK(kova_fair_ingest(f.w+2, &peer, 3));
+    kova_fair_finish(f.w, &held, 4, 3);
+    CHECK(turn(f.w+1, 5, 10000) == &b);
+    CHECK(turn(f.w, 6, 10000) == &peer);
+    teardown(&f);
+}
+
 static void distant_lanes(void) {
     fixture_t f = {0};
     setup(&f);
@@ -784,6 +804,7 @@ int main(void) {
     pinned_deadline_credit();
     refill_order();
     deadline_rate();
+    pinned_ancestors();
     distant_lanes();
     deadline_pages();
     promotion();
