@@ -149,6 +149,20 @@ class Dogfood(unittest.TestCase):
         self.compile("--profile-obs=main.kova", fails=True)
         self.assertTrue(self.src.read_text().startswith("fn main"))
 
+    def test_profile_preserves_import_on_cache_hit(self):
+        (self.work / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n')
+        src = self.work / "src"
+        src.mkdir()
+        self.src = src / "main.kova"
+        self.src.write_text("package app\nimport helper.{answer}\nfn main() { assert(answer() == 42) }\n")
+        helper = src / "helper.kova"
+        contents = "package helper\npub fn answer() -> i64 { return 42 }\n"
+        helper.write_text(contents)
+        self.compile()
+        result = self.compile("--profile-obs=src/helper.kova", fails=True)
+        self.assertIn("profile aliases", result.stderr)
+        self.assertEqual(helper.read_text(), contents)
+
     def test_wire_plan_and_order_files(self):
         self.src.write_text(PGO_FIXTURE)
         self.compile("--opt=0")

@@ -2421,6 +2421,11 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
         let Some(fmt_u) = qnoop_read_u64(base, next_pos + 8, payload_end) else { return None }
         let Some(fhash) = qnoop_read_u64(base, next_pos + 16, payload_end) else { return None }
         pos = next_pos + 24
+        // A manifest hit skips discovery. Fall through to the full source
+        // alias diagnostic before allowing a profile to replace an input.
+        if let Some(path) = cfg.obs_path {
+            if pgo_alias(path.destination, fpath) { return None }
+        }
         src_paths.push(fpath)
         src_sizes.push(builtin.bitcast[i64](fsz_u))
         src_mtimes.push(builtin.bitcast[i64](fmt_u))
@@ -4131,7 +4136,7 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
     let timings = host_begin_build_timings()
     let started_ns = if timings_enabled { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let profile = qbuild_session_path(plan, driver_option(plan, "--profile-obs") ?? { "" })
-    let path: Option[CompilerPath] = if profile != "" { Some(CompilerPath.begin()) } else { None }
+    let path: Option[CompilerPath] = if profile != "" { Some(CompilerPath.begin(profile)) } else { None }
     defer { if let Some(p) = path { p.destroy() } }
     let result = with (mem: region.mgr()) {
         qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns, progress, path, profile)
@@ -5545,8 +5550,24 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     } else {
         str_slice(blake3_hex(i64_text(exe_st_early.size) + ":" + i64_text(exe_st_early.mtime_ns)), 0, 16)
     }
-    if profile != "" && (pgo_alias(profile, input) || pgo_alias(profile, output_early) || pgo_alias(profile, compiler_exe)) {
-        return qbuild_err("obs: profile aliases a compiler input or output")
+    if profile != "" {
+        for file in [input, output_early, compiler_exe, output_early + ".kova_sym", emit_analysis_path, emit_cbpir_path] {
+            if pgo_alias(profile, file) { return qbuild_err("obs: profile aliases a compiler input or output") }
+        }
+        for opt in plan.options {
+            if opt.name == "--pgo-use" || opt.name == "--pgo-profile" || opt.name == "--pgo-report" ||
+                opt.name == "--pgo-map" || opt.name == "--pgo-runtime-catalog" || opt.name == "--link-lib" ||
+                opt.name == "--keep-obj" || opt.name == "--emit-depfile" || opt.name == "--timings-chrome" {
+                if pgo_alias(profile, qbuild_session_path(plan, opt.value)) {
+                    return qbuild_err("obs: profile aliases " + opt.name)
+                }
+            }
+        }
+        if let Some(outputs) = plan.pgo_outputs {
+            for dest in outputs {
+                if pgo_alias(profile, dest) { return qbuild_err("obs: profile aliases PGO output") }
+            }
+        }
     }
     let cfg_early = QbuildBackendConfig {
         obs_path: path,
