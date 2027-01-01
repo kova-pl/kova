@@ -3,6 +3,7 @@
 package stage1.direct_x86_64.x64_lower
 
 import stage1.direct_x86_64.win64_body.{win64_lower}
+import stage1.direct_common.direct_caps.{direct_check_unit_capabilities}
 import stage1.direct_common.direct_cbpir.{CbpirCursor, direct_expand_coro_shard, direct_shard_contains}
 import stage1.direct_common.direct_obj.{ObjSymKind, ObjUnit}
 import stage1.direct_common.direct_types.{DirectAbi, DirectError, DirectLowerOptions, DirectTarget, u32_to_i64}
@@ -73,6 +74,7 @@ pub fn x64_emit_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions,
     if opts.target == DirectTarget.WindowsX86_64 {
         // Opt-out escape hatch to frozen legacy `win64_body.kova` until CatPot G1-G10 retire it.
         if host_env_get("KOVA_DIRECT_WIN64_LEGACY") == "1" {
+            direct_check_unit_capabilities(cur, opts.target.arch(), opts.shard_fns)?
             win64_lower(cur, unit, opts, defines_vtables)?
             return serialize_x64_object(opts.target, unit, opts.source_name)
         }
@@ -106,6 +108,10 @@ pub fn win64_x64_lower_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOp
 fn x64_lower_unit_with_abi(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions,
                            defines_vtables: bool, abi: DirectAbi,
                            tag: String) -> Result[void, DirectError] {
+    let eff_shard = direct_expand_coro_shard(cur, opts.shard_fns)?
+    defer { if let Some(sv) = eff_shard { sv.drop() } }
+    direct_check_unit_capabilities(cur, opts.target.arch(), eff_shard)?
+
     // Populate debug source file table from CBPIR FILETAB (section 14) on SysV ELF64 so
     // `x64_obj.kova` emits DWARF5 (`.debug_info`, `.debug_abbrev`, `.debug_line`) alongside
     // `.eh_frame`, carrying promoted GPR `ObjDebugLoc.DwarfReg(...)` entries and resolved
@@ -122,9 +128,6 @@ fn x64_lower_unit_with_abi(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOpt
             unit.debug_files.push(src_name)
         }
     }
-
-    let eff_shard = direct_expand_coro_shard(cur, opts.shard_fns)?
-    defer { if let Some(sv) = eff_shard { sv.drop() } }
 
     // Pre-register all shard-defined function symbols before lowering bodies so
     // forward same-shard `FN_ADDR` / `ADDRESS_OF` uses local `PC32` instead of `@GOTPCREL`.
