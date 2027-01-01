@@ -26,10 +26,10 @@ import stage1.verify.manager_tcb.{PremiseReceipt, write_receipt}
 import stage1.verify.manager_provider.{MANAGER_SEMANTICS, ManagerEvidence, resolve_managers, prepare_managers, discharge_managers}
 import stage1.verify.proof_encap.{ContextDigest, PROOF_ENCAP_DOMAIN}
 import stage1.verify_cache.{read_proved, publish_proved}
-import stage1.verify.repro.{collection_queries, decode_arguments, ReproSite, repro_site, replay_source, ReproResult}
+import stage1.verify.repro.{decode_arguments, ReproSite, repro_site, replay_source, ReproResult}
 import stage1.verify.proof_api.{VerifiedFactTable, ProofKind, VerificationCoverage, DimensionVerdict}
 import stage1.verify.proof_admission.{ProofSnapshot}
-import stage1.verify.proof_session.{ProofExecution, ProofSession, proof_annotations, proof_frame, proof_key, verify_function, save_function, open_session_pool, close_session_pool, verify_vc_pooled}
+import stage1.verify.proof_session.{ProofExecution, ProofSession, proof_annotations, proof_frame, proof_key, verify_function, save_function, open_session_pool, close_session_pool, VcBatch, solve_vc_batch, commit_vc}
 import stage1.verify.semantic_closure.{SemanticGraph, proof_dependencies, semantic_field}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import stage1.verify.semantic_hir.{theory_diagnostic, proof_expression, proof_symbol}
@@ -58,20 +58,20 @@ import stage1.verify.verify_receipt.{
     verify_fmt_tcb_axiom_line, verify_fmt_tcb_tep_line,
     verify_parse_receipt_json, verify_parse_receipt_json_for_check, verify_write_shared_receipt_fields,
 }
-import stage1.verify.z3_scheduler.{SolverTelemetry, solver_telemetry, budget_for, scheduler_config, script_class}
-import stage1.verify.z3_pool.{z3_smt2_classify}
+import stage1.verify.z3_scheduler.{SolverTelemetry, solver_telemetry}
+import std.process.{env_get}
 import stage1.verify.z3_runner.{
     CounterexampleBinding,
     VERIFY_STATUS_EMITTED, VERIFY_STATUS_FAILED, VERIFY_STATUS_MISSING_SOLVER,
     VERIFY_STATUS_PROVED, VERIFY_STATUS_SOLVER_ERROR, VERIFY_STATUS_TIMEOUT,
     VERIFY_STATUS_UNKNOWN,
-    Z3RunResult, z3_missing_solver_hint, z3_probe_solver_version,
+    z3_missing_solver_hint, z3_probe_solver_version,
     z3_resolve_solver, z3_status_name,
 }
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
-import std.text.{byte_at, byte_len, byte_slice, contains}
+import std.text.{byte_at, byte_len, byte_slice, contains, parse_i64}
 
 pub const VERIFY_EXIT_OK: i64 = 0
 pub const VERIFY_EXIT_USAGE: i64 = 2
@@ -670,6 +670,11 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 report.solver_version = cached_version
             } else {
                 report.solver_version = z3_probe_solver_version(sp)
+                // Retry a transient failed probe before disabling the entire
+                // proof cache. Never bind a receipt to a guessed identity.
+                if report.solver_version == "unknown" {
+                    report.solver_version = z3_probe_solver_version(sp)
+                }
                 if report.solver_version == "" || report.solver_version == "unknown" {
                     report.solver_version = "unknown"
                     report.cache_root = ""
@@ -711,7 +716,9 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
     let manager_context = ContextDigest { toolchain_version: VERIFY_VERIFIER_VERSION + report.compiler_digest,
         proof_format: PROOF_ENCAP_DOMAIN, target_triple: target, semantics_version: MANAGER_SEMANTICS,
         solver_id: report.solver_digest + report.solver_version }
-    let pool = open_session_pool(session, report.solver_version, 1)
+    // Pool configuration clamps the invocation to 1..8 solver lanes.
+    let jobs = parse_i64(env_get("KOVA_VERIFY_JOBS") ?? "4") ?? 4
+    let pool = open_session_pool(session, report.solver_version, jobs)
     defer close_session_pool(pool)
 
     // Collect generic template def_ids that have at least one non-imported concrete instantiation.
@@ -1001,6 +1008,12 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         let mut fn_goals_infra: i64 = 0
         let mut fn_goals_emitted: i64 = 0
         let mut fn_raw_verdict = if bundle.goals.len() == 0 { "no_goals" } else if export_only || receipt_only { "not_run" } else { "unsat" }
+        let batch = VcBatch.new()
+        defer batch.drop()
+        if !receipt_only && !export_only {
+            solve_vc_batch(batch, pool, session, vc_context, proof, hir, f,
+                opts.replay_counterexamples, mut report.telemetry)
+        }
         let result_start = report.results.len()
         let mut gi: i64 = 0
         while gi < bundle.goals.len() {
@@ -1072,8 +1085,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             // A failing safety check traps before any result is returned.
             let premise = g.kind == "premise_consistency"
             let replay = opts.replay_counterexamples && !premise && !restored
-            let definitions = if replay { collection_queries(hir, f, g) } else { "" }
-            let (zres, outcome, vc_hit) = verify_vc_pooled(pool, session, vc_context, mut proof, hir, f, definitions, replay)
+            let (zres, outcome, vc_hit) = commit_vc(batch, session, mut proof, hir, f)
             if vc_hit { report.vc_hits += 1 }
             let ce_copy = if premise { DomainVec[CounterexampleBinding].new() } else { clone_ce(zres.counterexample, g.kind != "safety") }
             let contradictory = premise && zres.status == VERIFY_STATUS_PROVED
@@ -1082,17 +1094,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 else { zres.status }
             statuses.push(goal_dimension(st_code))
             if restored || vc_hit { report.cached_goals += 1 }
-            else if zres.raw_verdict == "rejected" { report.telemetry.rejected += 1 }
             else {
-                let (mode, _) = z3_smt2_classify(g.smt2)
-                let budget = budget_for(scheduler_config(pool.max_workers), script_class(g.smt2))
-                report.telemetry.launched += 1
-                report.telemetry.completed += 1
-                report.telemetry.max_running = 1
-                if budget.memory_mib > report.telemetry.peak_reserved_mib { report.telemetry.peak_reserved_mib = budget.memory_mib }
-                if mode != "pool" { report.telemetry.fallback += 1 }
-                if st_code == VERIFY_STATUS_TIMEOUT { report.telemetry.timed_out += 1 }
-                if st_code == VERIFY_STATUS_SOLVER_ERROR { report.telemetry.poisoned += 1 }
                 report.solver_ms += zres.elapsed_ms
                 if let Some(w) = zres.witness {
                     report.model_ms += w.extraction_ms

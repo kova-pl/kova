@@ -212,6 +212,7 @@ class Z3PoolContractTests(unittest.TestCase):
             data = path.read_bytes()
             self.assertNotIn(b"\r", data, f"CR byte found in {path}")
         pool_src = (REPO_ROOT / "compiler/verify/z3_pool.kova").read_text(encoding="utf-8")
+        scheduler_src = (REPO_ROOT / "compiler/verify/z3_scheduler.kova").read_text(encoding="utf-8")
         for needle in (
             "Z3_POOL_MAX_WORKERS: i64 = 8",
             "Z3_POOL_RECYCLE_OBLIGATIONS: i64 = 128",
@@ -223,37 +224,48 @@ class Z3PoolContractTests(unittest.TestCase):
             "pub fn z3_pool_matches_partition(",
             "pub fn z3_pool_extract_frame(",
             "pub fn z3_pool_run_with_deadline(",
-            "z3_run_with_deadline",
+            "pub fn run_solver_batch(",
+            "dispatch(",
+            "schedule(",
         ):
             self.assertIn(needle, pool_src)
+        self.assertIn("z3_run_with_deadline", scheduler_src)
         session_src = (REPO_ROOT / "compiler/verify/proof_session.kova").read_text(encoding="utf-8")
         for needle in (
             "pub fn open_session_pool(",
             "pub fn close_session_pool(",
-            "pub fn solve_vc_pooled(",
-            "pub fn verify_vc_pooled(",
+            "pub fn solve_vc_batch(",
+            "pub fn commit_vc(",
             "z3_pool_matches(pool, session.solver, session.policy)",
         ):
             self.assertIn(needle, session_src)
-        # Partition check must happen BEFORE cache lookup in solve_vc_pooled.
-        pooled_fn = session_src.split("pub fn solve_vc_pooled(", 1)[1].split("fn solve_vc(", 1)[0]
-        self.assertLess(pooled_fn.index("z3_pool_matches("), pooled_fn.index("read_proved("))
+        # Partition check and per-VC classification must happen BEFORE cache
+        # lookup / miss batching in solve_vc_batch so one rejected VC never
+        # poisons unrelated batch members.
+        batch_fn = session_src.split("pub fn solve_vc_batch(", 1)[1].split("pub fn commit_vc(", 1)[0]
+        self.assertLess(batch_fn.index("z3_pool_matches("), batch_fn.index("read_proved("))
+        self.assertLess(batch_fn.index("z3_smt2_classify("), batch_fn.index("misses.push("))
         # Legacy single-VC solve_vc must NOT construct a fresh Z3Pool per VC.
-        solve_fn = session_src.split("fn solve_vc(", 1)[1].split("fn operation_site(", 1)[0]
+        solve_fn = session_src.split("fn solve_vc(", 1)[1].split("pub fn pco_operation_site(", 1)[0]
         self.assertNotIn("z3_pool_open(", solve_fn)
         self.assertIn("z3_smt2_classify(", solve_fn)
-        # Verify production verify_driver.kova wires invocation-scoped pool ownership.
+        # Verify production verify_driver.kova wires invocation-scoped pool ownership
+        # and ordered batch commit consumption.
         driver_src = (REPO_ROOT / "compiler/verify/verify_driver.kova").read_text(encoding="utf-8")
         self.assertIn("open_session_pool(session,", driver_src)
         self.assertIn("defer close_session_pool(pool)", driver_src)
-        self.assertIn("verify_vc_pooled(pool, session,", driver_src)
+        self.assertIn("solve_vc_batch(batch, pool, session,", driver_src)
+        self.assertIn("commit_vc(batch, session,", driver_src)
         self.assertNotIn("verify_vc(session,", driver_src)
-        # Ensure ProofSession struct fields remain compatible with verify_driver.kova.
+        # Ensure ProofSession retains the required invocation fields.
         struct_block = session_src.split("pub struct ProofSession {", 1)[1].split("}", 1)[0]
-        self.assertEqual(
-            [ln.strip().split(":")[0].replace("pub ", "") for ln in struct_block.splitlines() if ln.strip()],
-            ["root", "solver", "policy", "target", "timeout_ms", "unroll", "rlimit"],
-        )
+        fields = [
+            ln.strip().split(":")[0].replace("pub ", "")
+            for ln in struct_block.splitlines()
+            if ln.strip() and not ln.strip().startswith("//")
+        ]
+        for field in ("root", "solver", "policy", "target", "timeout_ms", "unroll", "rlimit"):
+            self.assertIn(field, fields)
 
 
 @unittest.skipUnless(Z3, "requires real z3 binary")

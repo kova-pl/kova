@@ -1,7 +1,7 @@
 // Standalone release-built verifier for:
 // - Closed external PCO paths (pco_fact_kind_from_str, publish_proof_facts, pco_prepare)
 // - Internal linkage enforcement on verified Manager specializations
-// - Real kpgo_annotate (CBPIR_FN_HOT=2048 / CBPIR_FN_COLD=4096) & kpgo_instrument replay
+// - Legacy v1 annotation and training replay against a newly lowered reference
 // - Strict training global grammar (rejecting multi-construct line smuggling)
 // - 1-to-1 training probe ID & global reconciliation
 // - Complete PgoReplayReceiptV1 matching (mode, object digest, bindings, probes, facts)
@@ -11,9 +11,7 @@ import stage1.driver_build.{build_prove_package, tv_validate_llvm}
 import stage1.kova_hir_pool.{hir_i64}
 import stage1.kova_query_graph.{QueryDb}
 import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_pir_blob_to_ll}
-import stage1.llvm_ir_tv.{PgoReplayMode, tv_pgo_receipt_matches, tv_validate_artifact, tv_validate_pgo_replay}
-import stage1.pgo.kpgo_codec.{KpgoCounts, KpgoIndex}
-import stage1.pgo.kpgo_ir.{kpgo_annotate, kpgo_instrument}
+import stage1.llvm_ir_tv.{PgoReplayMode, pgo_replay_mode_name, tv_pgo_receipt_matches, tv_validate_artifact, tv_validate_pgo_replay}
 import stage1.pir.cbpir_emit.{pco_prepare, pco_prepare_verified}
 import stage1.pir.cbpir_format.{CBPIR_FN_COLD, CBPIR_FN_HOT}
 import stage1.pir.pco_plan.{ManagerProviderAuthority, PcoContext, PcoEvidence, pco_build_site_key}
@@ -24,9 +22,8 @@ import stage1.storage.vec.{DomainVec}
 import stage1.verify.proof_api.{Coverage, FactKind, ManagerGuardIdentity, ProofKind, ProofOutcomeV1, TrustMode, VcDescriptorV1, Verdict, VerifiedFactV1}
 import stage1.verify.z3_runner.{z3_resolve_solver}
 import std.collections.{Vec}
-import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64}
-import std.text.{byte_slice, contains, find_byte_offset, repeat, replace_all, starts_with}
+import std.text.{byte_slice, contains, find_byte_offset, replace_all, starts_with}
 import stage1.storage.text.{domain_split}
 
 fn register(db: QueryDb, path: String, pkg: String, src: String, deps: DomainVec[u32]) -> u32 {
@@ -79,41 +76,46 @@ fn check_closed_external_paths() -> i32 {
     return 0
 }
 
-// Build a real KpgoIndex matching the exact structural hashes of ref_ir so
-// we exercise the compiler's actual kpgo_annotate producer end-to-end.
-fn build_matching_profile(ref_ir: String, pkg: String, sites: DomainMap[String, KpgoCounts]) -> KpgoIndex {
-    let lines = domain_split(ref_ir, "\n")
+// The compiler no longer emits v1. Attach the old deltas to the current
+// reference so this fixture also checks unrelated instructions byte for byte.
+fn legacy_ir(reference: String) -> (String, String) {
+    let lines = domain_split(reference, "\n")
     defer lines.drop()
-    let mut idx: i64 = 0
+    let mut annotated = ""
+    let mut train = ""
+    let mut globals = ""
+    let mut hot = true
+    let mut index: i64 = 0
     for i in 0..lines.len() {
         let line = lines.index_get(i)
-        if !starts_with(line, "define ") { continue }
-        let at = find_byte_offset(line, "@", 0) ?? { continue }
-        let lp = find_byte_offset(line, "(", at) ?? { continue }
-        let rp = find_byte_offset(line, ")", lp) ?? { continue }
-        let mut sig = byte_slice(line, 7, rp + 1)
-        for modifier in ["internal ", "weak_odr ", "dso_local ", "hidden "] {
-            if starts_with(sig, modifier) {
-                sig = byte_slice(sig, modifier.len(), sig.len())
-            }
+        if i == lines.len() - 1 && line == "" { break }
+        let branch = starts_with(line, "  br i1 ")
+        if starts_with(line, "define ") {
+            annotated = annotated + byte_slice(line, 0, line.len() - 1) +
+                (if hot { "!kova.pgo !{i32 2048} {" } else { "!kova.pgo !{i32 4096} {" }) + "\n"
+            hot = false
+        } else {
+            annotated = annotated + line + (if branch { ", !kova.pgo !{i32 90, i32 10}" } else { "" }) + "\n"
         }
-        let mut shape = ""
-        let mut j = i + 1
-        while j < lines.len() && lines.index_get(j) != "}" {
-            let op = lines.index_get(j)
-            let stop = find_byte_offset(op, ", !", 0) ?? { op.len() }
-            shape = shape + byte_slice(op, 0, stop) + "\n"
-            j += 1
+        if !branch { train = train + line + "\n" }
+        if !branch && !starts_with(line, "entry:") { continue }
+        let id = fmt_i64(index)
+        let base = "@.kpgo." + id
+        let mut arg = "1"
+        if branch {
+            let end = find_byte_offset(line, ",", 8) ?? { return ("", "") }
+            arg = "%kpgo.taken." + id
+            train = train + "  " + arg + " = zext i1 " + byte_slice(line, 8, end) + " to i32\n"
         }
-        let body = blake3_hex("kova.pgo.hir.v1:" + shape)
-        let prefix = pkg + "\n" + blake3_hex("kova.pgo.fn.sig.v1:" + pkg + ":" + sig) + body
-        // Mark first function hot (1000 calls) and second cold (1 call).
-        let fn_calls: u64 = if idx == 0 { 1000 } else { 1 }
-        let _ = sites.insert(prefix + "function" + repeat("0", 64), KpgoCounts { calls: fn_calls, taken: fn_calls })
-        let _ = sites.insert(prefix + "generic" + blake3_hex(body + ":branch:1"), KpgoCounts { calls: 100, taken: 90 })
-        idx += 1
+        train = train + "  call void @kova_train_hit(ptr " + base + ".slot, ptr " + base +
+            ".key, ptr " + base + ".site, i32 " + arg + ")\n"
+        if branch { train = train + line + "\n" }
+        globals = globals + base + ".slot = private thread_local global ptr null\n" +
+            base + ".key = private unnamed_addr constant [4 x i8] c\"key\\00\"\n" +
+            base + ".site = private unnamed_addr constant [5 x i8] c\"site\\00\"\n"
+        index += 1
     }
-    return KpgoIndex { sites: sites, peak: 1000 }
+    return (annotated, train + globals + "declare void @kova_train_hit(ptr, ptr, ptr, i32)\n")
 }
 
 fn check_pgo_tv_replay() -> i32 {
@@ -145,11 +147,7 @@ fn check_pgo_tv_replay() -> i32 {
     let fake_weak = ref_ir + "\ndefine weak_odr hidden i1 @\"kova_fn_callee_verified$m$valid_epoch_abc\"(i64 %a, i64 %b) {\nentry:\n  ret i1 true\n}\n"
     if let Ok(_) = tv_validate_artifact(blob, pco_plan, count, blob, opts, fake_weak) { return 26 }
 
-    // 1. Real kpgo_annotate output (CBPIR_FN_HOT=2048, CBPIR_FN_COLD=4096, branch weights) passes replay!
-    let sites = DomainMap[String, KpgoCounts].new()
-    defer sites.drop()
-    let profile = build_matching_profile(ref_ir, "sample", sites)
-    let annotated = kpgo_annotate(ref_ir, "sample", profile, None) catch { return 27 }
+    let (annotated, train_ir) = legacy_ir(ref_ir)
     if !contains(annotated, "!kova.pgo !{i32 " + fmt_i64(builtin.to[i64](CBPIR_FN_HOT)) + "}") ||
        !contains(annotated, "!kova.pgo !{i32 " + fmt_i64(builtin.to[i64](CBPIR_FN_COLD)) + "}") ||
        !contains(annotated, ", !kova.pgo !{i32 90, i32 10}") { return 28 }
@@ -159,59 +157,135 @@ fn check_pgo_tv_replay() -> i32 {
     let other_obj = DomainBytes.from_str("tampered-elf-object-bytes-v2") catch { return 29 }
     defer other_obj.drop()
     let receipt = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.AnnotationOnly, annotated, Some(obj_bytes)) catch { return 30 }
+        pgo_plan, PgoReplayMode.LegacyV1Annotation, annotated, Some(obj_bytes)) catch { return 30 }
     if !receipt.passed || receipt.profile_bindings != 3 || receipt.training_probes != 0 { return 31 }
-    match receipt.mode { PgoReplayMode.AnnotationOnly => {}, _ => { return 31 } }
-    if !tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+    match receipt.mode { PgoReplayMode.LegacyV1Annotation => {}, _ => { return 31 } }
+    if !tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.LegacyV1Annotation,
         receipt.translation.target_abi, ref_ir, annotated, count, 3, 0, Some(obj_bytes)) { return 32 }
 
     // Receipt matching MUST reject tampering with mode, object bytes, bindings, probes, facts, or plans.
-    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.TrainingInstrumented,
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.LegacyV1Training,
         receipt.translation.target_abi, ref_ir, annotated, count, 3, 0, Some(obj_bytes)) { return 33 }
-    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.LegacyV1Annotation,
         receipt.translation.target_abi, ref_ir, annotated, count, 3, 0, Some(other_obj)) { return 34 }
-    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.LegacyV1Annotation,
         receipt.translation.target_abi, ref_ir, annotated, count, 3, 0, None) { return 35 }
-    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.LegacyV1Annotation,
         receipt.translation.target_abi, ref_ir, annotated, count, 2, 0, Some(obj_bytes)) { return 36 }
-    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.LegacyV1Annotation,
         receipt.translation.target_abi, ref_ir, annotated, count, 3, 1, Some(obj_bytes)) { return 37 }
-    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.AnnotationOnly,
+    if tv_pgo_receipt_matches(receipt, blob, pco_plan, pgo_plan, PgoReplayMode.LegacyV1Annotation,
         receipt.translation.target_abi, ref_ir, annotated, 99, 3, 0, Some(obj_bytes)) { return 38 }
     let empty_obj = DomainBytes.from_str("") catch { return 39 }
     defer empty_obj.drop()
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.AnnotationOnly, annotated, Some(empty_obj)) { return 39 }
+        pgo_plan, PgoReplayMode.LegacyV1Annotation, annotated, Some(empty_obj)) { return 39 }
 
-    // 2. Real kpgo_instrument output passes TrainingInstrumented replay with exact 1-to-1 reconciliation!
-    let train_ir = kpgo_instrument(ref_ir, "sample", "/tmp/out.kpgo", db.config().target.triple, "build-1") catch { return 40 }
     let train_receipt = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.TrainingInstrumented, train_ir, None) catch { return 41 }
+        pgo_plan, PgoReplayMode.LegacyV1Training, train_ir, None) catch { return 41 }
     if !train_receipt.passed || train_receipt.profile_bindings != 0 || train_receipt.training_probes != 3 { return 42 }
-    match train_receipt.mode { PgoReplayMode.TrainingInstrumented => {}, _ => { return 42 } }
-    if !tv_pgo_receipt_matches(train_receipt, blob, pco_plan, pgo_plan, PgoReplayMode.TrainingInstrumented,
+    match train_receipt.mode { PgoReplayMode.LegacyV1Training => {}, _ => { return 42 } }
+    if !tv_pgo_receipt_matches(train_receipt, blob, pco_plan, pgo_plan, PgoReplayMode.LegacyV1Training,
         train_receipt.translation.target_abi, ref_ir, train_ir, count, 0, 3, None) { return 43 }
+
+    // The same legacy deltas must fail under the typed bridge's v2 modes.
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.AnnotationOnly, annotated, None) { return 67 }
+    if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, train_ir, None) { return 68 }
+
+    // 2b. [P1] Exact mode serialization for every PgoReplayMode variant.
+    if pgo_replay_mode_name(PgoReplayMode.AnnotationOnly) != "annotation_only" { return 69 }
+    if pgo_replay_mode_name(PgoReplayMode.TrainingInstrumented) != "training_instrumented" { return 70 }
+    if pgo_replay_mode_name(PgoReplayMode.LegacyV1Annotation) != "legacy_v1_annotation" { return 71 }
+    if pgo_replay_mode_name(PgoReplayMode.LegacyV1Training) != "legacy_v1_training" { return 72 }
+
+    // 2c. [P0] v2 training replay must reject unrelated memory writes through pointer params.
+    let ptr_db = QueryDb.new()
+    defer ptr_db.destroy()
+    let ptr_deps = DomainVec[u32].new()
+    defer ptr_deps.drop()
+    let ptr_src = "package ptrsample\npub fn touch(p: *mut i64) -> i64 { return 0 }\n"
+    let ptr_pid = register(ptr_db, "ptrsample.kova", "ptrsample", ptr_src, ptr_deps)
+    let _ = ptr_db.query_pkg_artifact(ptr_pid) catch { return 73 }
+    let ptr_count = build_prove_package(ptr_db, ptr_pid, solver) catch { return 74 }
+    let ptr_blob = ptr_db.pkg_artifacts.index_get(hir_i64(ptr_pid)).cbpir_bytes
+    let ptr_ir = lil_lower_pir_blob_to_ll(ptr_blob, opts).ll
+    let ptr_plan = if let Some(p) = ptr_db.query_pco_plan(ptr_pid) { p.receipt } else { "" }
+    let bad_zero_store = replace_all(ptr_ir, "entry:\n", "entry:\n  store i64 0, ptr %arg0, align 8\n")
+    if bad_zero_store == ptr_ir { return 75 }
+    if let Ok(_) = tv_validate_pgo_replay(ptr_blob, ptr_plan, ptr_count, ptr_blob, opts, ptr_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, bad_zero_store, None) { return 76 }
+    let bad_atomic_store = replace_all(ptr_ir, "entry:\n",
+        "entry:\n  %kpgo.base = load ptr, ptr @kpgo_tls, align 8\n" +
+        "  %kpgo.d = alloca i64, align 8\n" +
+        "  store i64 0, ptr %arg0, align 8\n")
+    if let Ok(_) = tv_validate_pgo_replay(ptr_blob, ptr_plan, ptr_count, ptr_blob, opts, ptr_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, bad_atomic_store, None) { return 77 }
+    let bad_select_param = replace_all(ptr_ir, "entry:\n",
+        "entry:\n  %kpgo.base = load ptr, ptr @kpgo_tls, align 8\n" +
+        "  %kpgo.d = alloca i64, align 8\n" +
+        "  store i64 0, ptr %kpgo.d, align 8\n" +
+        "  %kpgo.s = getelementptr i64, ptr %kpgo.base, i64 0\n" +
+        "  %kpgo.n = icmp eq ptr %kpgo.base, null\n" +
+        "  %kpgo.a = select i1 %kpgo.n, ptr %arg0, ptr %kpgo.s\n" +
+        "  %kpgo.o = load atomic i64, ptr %kpgo.a monotonic, align 8\n" +
+        "  %kpgo.v = add i64 %kpgo.o, 1\n" +
+        "  store atomic i64 %kpgo.v, ptr %kpgo.a release, align 8\n")
+    if let Ok(_) = tv_validate_pgo_replay(ptr_blob, ptr_plan, ptr_count, ptr_blob, opts, ptr_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, bad_select_param, None) { return 78 }
+    let good_v2_probe = replace_all(ptr_ir, "entry:\n",
+        "entry:\n  %kpgo.base = load ptr, ptr @kpgo_tls, align 8\n" +
+        "  %kpgo.d = alloca i64, align 8\n" +
+        "  store i64 0, ptr %kpgo.d, align 8\n" +
+        "  %kpgo.s = getelementptr i64, ptr %kpgo.base, i64 0\n" +
+        "  %kpgo.n = icmp eq ptr %kpgo.base, null\n" +
+        "  %kpgo.a = select i1 %kpgo.n, ptr %kpgo.d, ptr %kpgo.s\n" +
+        "  %kpgo.o = load atomic i64, ptr %kpgo.a monotonic, align 8\n" +
+        "  %kpgo.v = add i64 %kpgo.o, 1\n" +
+        "  store atomic i64 %kpgo.v, ptr %kpgo.a release, align 8\n") +
+        "@kpgo_tls = external thread_local global [6 x ptr]\n"
+    let good_v2_receipt = tv_validate_pgo_replay(ptr_blob, ptr_plan, ptr_count, ptr_blob, opts, ptr_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, good_v2_probe, None) catch { return 79 }
+    if !good_v2_receipt.passed || good_v2_receipt.training_probes != 1 { return 80 }
+    // [P0/R2] Reject cross-probe atomic store (value loaded/incremented from addr1 stored to addr2).
+    let cross_probe_store = replace_all(ptr_ir, "entry:\n",
+        "entry:\n  %kpgo.base = load ptr, ptr @kpgo_tls, align 8\n" +
+        "  %kpgo.d = alloca i64, align 8\n" +
+        "  store i64 0, ptr %kpgo.d, align 8\n" +
+        "  %kpgo.s1 = getelementptr i64, ptr %kpgo.base, i64 0\n" +
+        "  %kpgo.n1 = icmp eq ptr %kpgo.base, null\n" +
+        "  %kpgo.a1 = select i1 %kpgo.n1, ptr %kpgo.d, ptr %kpgo.s1\n" +
+        "  %kpgo.o1 = load atomic i64, ptr %kpgo.a1 monotonic, align 8\n" +
+        "  %kpgo.v1 = add i64 %kpgo.o1, 1\n" +
+        "  %kpgo.s2 = getelementptr i64, ptr %kpgo.base, i64 1\n" +
+        "  %kpgo.n2 = icmp eq ptr %kpgo.base, null\n" +
+        "  %kpgo.a2 = select i1 %kpgo.n2, ptr %kpgo.d, ptr %kpgo.s2\n" +
+        "  store atomic i64 %kpgo.v1, ptr %kpgo.a2 release, align 8\n") +
+        "@kpgo_tls = external thread_local global [6 x ptr]\n"
+    if let Ok(_) = tv_validate_pgo_replay(ptr_blob, ptr_plan, ptr_count, ptr_blob, opts, ptr_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, cross_probe_store, None) { return 81 }
 
     // 3. Reject legacy bogus temperatures (1 / 2) and unapproved metadata/instructions.
     let old_temp_1 = replace_all(ref_ir, " {\nentry:", " !kova.pgo !{i32 1} {\nentry:")
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.AnnotationOnly, old_temp_1, None) { return 50 }
+        pgo_plan, PgoReplayMode.LegacyV1Annotation, old_temp_1, None) { return 50 }
     let old_temp_2 = replace_all(ref_ir, " {\nentry:", " !kova.pgo !{i32 2} {\nentry:")
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.AnnotationOnly, old_temp_2, None) { return 51 }
+        pgo_plan, PgoReplayMode.LegacyV1Annotation, old_temp_2, None) { return 51 }
     let bad_meta = replace_all(ref_ir, " {\nentry:", " !evil.meta !{i32 2048} {\nentry:")
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.AnnotationOnly, bad_meta, None) { return 52 }
+        pgo_plan, PgoReplayMode.LegacyV1Annotation, bad_meta, None) { return 52 }
     let bad_inst = replace_all(ref_ir, "sub nsw i64", "sub nuw i64")
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.AnnotationOnly, bad_inst, None) { return 53 }
+        pgo_plan, PgoReplayMode.LegacyV1Annotation, bad_inst, None) { return 53 }
 
     // 4. [P0] Reject same-line LLVM smuggling inside @.kpgo.* constant globals!
     let smuggled = replace_all(train_ir, "@.kpgo.0.key = private unnamed_addr constant [",
         "@.kpgo.0.key = private unnamed_addr constant [1 x i8] c\"\\00\" define void @evil() { ret void } ; [")
     if smuggled == train_ir { return 54 }
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.TrainingInstrumented, smuggled, None) { return 55 }
+        pgo_plan, PgoReplayMode.LegacyV1Training, smuggled, None) { return 55 }
 
     // 5. [P1] Reject duplicate probe IDs across sites, orphaned globals, and missing globals!
     let dup_probe_body = replace_all(ref_ir, "entry:\n",
@@ -222,35 +296,35 @@ fn check_pgo_tv_replay() -> i32 {
         "@.kpgo.0.site = private unnamed_addr constant [5 x i8] c\"site\\00\"\n" +
         "declare void @kova_train_hit(ptr, ptr, ptr, i32)\n"
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.TrainingInstrumented, dup_probe_ir, None) { return 56 }
+        pgo_plan, PgoReplayMode.LegacyV1Training, dup_probe_ir, None) { return 56 }
 
     let orphan_global = train_ir +
         "@.kpgo.99.slot = private thread_local global ptr null\n" +
         "@.kpgo.99.key = private unnamed_addr constant [4 x i8] c\"key\\00\"\n" +
         "@.kpgo.99.site = private unnamed_addr constant [5 x i8] c\"site\\00\"\n"
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.TrainingInstrumented, orphan_global, None) { return 57 }
+        pgo_plan, PgoReplayMode.LegacyV1Training, orphan_global, None) { return 57 }
 
     let missing_slot = replace_all(train_ir, "@.kpgo.0.slot = private thread_local global ptr null\n", "")
     if missing_slot == train_ir { return 58 }
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.TrainingInstrumented, missing_slot, None) { return 59 }
+        pgo_plan, PgoReplayMode.LegacyV1Training, missing_slot, None) { return 59 }
 
     let bad_len = replace_all(train_ir, "declare void @kova_train_hit(ptr, ptr, ptr, i32)\n", "")
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        pgo_plan, PgoReplayMode.TrainingInstrumented, bad_len, None) { return 60 }
+        pgo_plan, PgoReplayMode.LegacyV1Training, bad_len, None) { return 60 }
 
     // 6. Reject sanitizer, optimized, empty PGO plan, and uncovered operations.
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
-        "", PgoReplayMode.AnnotationOnly, annotated, None) { return 61 }
+        "", PgoReplayMode.LegacyV1Annotation, annotated, None) { return 61 }
     let mut san = opts
     san.sanitizer = 1
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, san, ref_ir,
-        pgo_plan, PgoReplayMode.AnnotationOnly, annotated, None) { return 62 }
+        pgo_plan, PgoReplayMode.LegacyV1Annotation, annotated, None) { return 62 }
     let mut opt_mode = opts
     opt_mode.optimized = true
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opt_mode, ref_ir,
-        pgo_plan, PgoReplayMode.AnnotationOnly, annotated, None) { return 63 }
+        pgo_plan, PgoReplayMode.LegacyV1Annotation, annotated, None) { return 63 }
 
     let udb = QueryDb.new()
     defer udb.destroy()
@@ -263,7 +337,7 @@ fn check_pgo_tv_replay() -> i32 {
     let uir = lil_lower_pir_blob_to_ll(ublob, opts).ll
     let uplan = if let Some(p) = udb.query_pco_plan(upid) { p.receipt } else { "" }
     if let Ok(_) = tv_validate_pgo_replay(ublob, uplan, ucount, ublob, opts, uir,
-        pgo_plan, PgoReplayMode.AnnotationOnly, uir, None) { return 66 }
+        pgo_plan, PgoReplayMode.LegacyV1Annotation, uir, None) { return 66 }
 
     return 0
 }

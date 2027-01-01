@@ -996,6 +996,25 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
                 ${_keel_bootstrap_std_dep} ${_kova_bootstrap_compat_deps} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib})
 else()
+# Compiler-only builds that already link a prebuilt libkova_rt_core.a must not
+# pass the seed compat archives via --link-lib, or their weak fallback stubs
+# (e.g. kova_reactor_sleep_timed returning -1) win ahead of libkova_rt_core.a.
+set(_keel_stage1_has_prebuilt_rt_core OFF)
+if(_keel_compiler_only)
+    foreach(_keel_backend_input IN LISTS _keel_prebuilt_backend_inputs)
+        get_filename_component(_keel_backend_input_name "${_keel_backend_input}" NAME)
+        if(_keel_backend_input_name STREQUAL "libkova_rt_core.a")
+            set(_keel_stage1_has_prebuilt_rt_core ON)
+            break()
+        endif()
+    endforeach()
+endif()
+set(_keel_stage1_compat_options ${_keel_seed_context_option} ${_keel_seed_rt_core_option})
+set(_keel_stage1_compat_deps ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib})
+if(_keel_stage1_has_prebuilt_rt_core)
+    set(_keel_stage1_compat_options)
+    set(_keel_stage1_compat_deps)
+endif()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_stage1_dir}"
@@ -1007,13 +1026,13 @@ add_custom_command(
             ${_keel_stage1_bootstrap_command}
             build "${_keel_bootstrap_entry}"
             -o "${_keel_stage1_exe}"
-            --self-link ${_keel_seed_context_option} ${_keel_seed_rt_core_option}
+            --self-link ${_keel_stage1_compat_options}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
             ${_keel_bootstrap_depfile_arg}
     ${_keel_bootstrap_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_stage1_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
-            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep} ${_kova_bootstrap_compat_deps} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib}
+            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep} ${_kova_bootstrap_compat_deps} ${_keel_stage1_compat_deps}
     ${_keel_bootstrap_depfile_keyword}
     VERBATIM
     COMMENT "${_keel_stage1_bootstrap_message}"
