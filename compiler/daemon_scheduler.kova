@@ -13,15 +13,15 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.json.{JsonBuilder}
 import std.mem.{ArenaMgr}
-import std.text.{copy_string, ends_with, replace_all, starts_with}
+import std.text.{ends_with, replace_all, starts_with}
 
 extern "C" fn keel_rt_host_rss_bytes() -> u64
 
 pub struct Job {
     request: DomainBytes,
-    key: String,
+    key: DomainBytes,
     emitted: bool,
-    workspace: String,
+    workspace: DomainBytes,
     llvm: bool,
     priority: i64,
     client: i32,
@@ -69,6 +69,8 @@ fn scheduler_release(pool: Scheduler, i: i64, response: String) {
     let job = pool.jobs.index_get(i)
     if job.client >= 0 && response != "" { let _ = daemon_send_frame(job.client, response, daemon_deadline_ms(500)) }
     host_uds_close(job.client)
+    job.workspace.drop()
+    job.key.drop()
     job.request.drop()
     let mut j = i + 1
     while j < pool.jobs.len() {
@@ -94,18 +96,41 @@ fn scheduler_rewrite_response(response: String, from_root: String, to_root: Stri
     return daemon_encode_exec_response(decoded.exit_code, stdout, stderr, decoded.elapsed_us)
 }
 
+fn scheduler_rewrite_response_ws(response: String, from_ws: DomainBytes, to_ws: DomainBytes) -> String {
+    if from_ws.is_empty() || from_ws.eq(to_ws) { return response }
+    let Ok(from_root) = from_ws.to_str_raw() else {
+        return daemon_encode_error_response("workspace path conversion failed")
+    }
+    let Ok(to_root) = to_ws.to_str_raw() else {
+        return daemon_encode_error_response("workspace path conversion failed")
+    }
+    return scheduler_rewrite_response(response, from_root, to_root)
+}
+
+fn scheduler_fail_follower(pool: Scheduler, k: i64, msg: String) {
+    let mut other = pool.jobs.index_get(k)
+    if other.client < 0 { return }
+    let err_frame = daemon_encode_error_response(msg)
+    if err_frame != "" {
+        let _ = daemon_send_frame(other.client, err_frame, daemon_deadline_ms(500))
+    }
+    host_uds_close(other.client)
+    other.client = -1
+    pool.jobs.set(k, other)
+}
+
 // Followers keep their own request so path-sensitive output or an error
 // can be produced in their own workspace. A negative pid marks a follower.
 fn scheduler_finish(pool: Scheduler, i: i64, response: String) {
     let job = pool.jobs.index_get(i)
-    if job.key != "" {
+    if !job.key.is_empty() {
         let mut j = pool.jobs.len()
         while j > i + 1 {
             j -= 1
             let mut other = pool.jobs.index_get(j)
-            if other.pid != -1 || other.key != job.key { continue }
+            if other.pid != -1 || !other.key.eq(job.key) { continue }
             let forwarded = if other.client >= 0 && response != "" {
-                scheduler_rewrite_response(response, job.workspace, other.workspace)
+                scheduler_rewrite_response_ws(response, job.workspace, other.workspace)
             } else { "" }
             scheduler_release(pool, j, forwarded)
         }
@@ -139,20 +164,30 @@ pub fn scheduler_enqueue(pool: Scheduler, arena: ArenaMgr, req: DaemonRequest, r
     let path = if starts_with(input, "/") { input } else { host_path_join(cwd, input) }
     let real = hps_real(path)
     let root = if real == "" { cwd } else if ends_with(real, ".kova") { host_path_dirname(real) } else { real }
-    let key = flight_key(req, real)
+    // Only queue capacity belongs to the server. The job owns all three
+    // detached buffers until scheduler_release, including for followers.
+    let bytes = DomainBytes.owned_from_str(raw) catch { return false }
+    let key = DomainBytes.owned_from_str(flight_key(req, real)) catch {
+        bytes.drop()
+        return false
+    }
+    let workspace = DomainBytes.owned_from_str(root) catch {
+        key.drop()
+        bytes.drop()
+        return false
+    }
     let mut follower = false
-    if key != "" {
+    if !key.is_empty() {
         for other in pool.jobs {
-            if other.key == key && other.pid >= 0 { follower = true; break }
+            if other.key.eq(key) && other.pid >= 0 { follower = true; break }
         }
         let mut stats = pool.stats.index_get(0)
         if follower { stats.hits += 1; stats.coalesced_pkgs += 1 } else { stats.misses += 1 }
         pool.stats.set(0, stats)
     }
-    let bytes = DomainBytes.owned_from_str(raw) catch { return false }
     with (mem: arena) {
         pool.jobs.push(Job {
-            request: bytes, key: copy_string(key), emitted: false, workspace: copy_string(root), llvm: llvm,
+            request: bytes, key: key, emitted: false, workspace: workspace, llvm: llvm,
             priority: if req.op == "dev_build" { 0 } else if cmd == "test" { 2 } else { 1 },
             client: fd, slot: -1, pid: if follower { -1 } else { 0 },
             stdout_tail_bits: 0, stdout_tail_len: 0,
@@ -180,7 +215,7 @@ fn scheduler_worker(pool: Scheduler, exe: String, job: Job) -> i64 {
             busy += 1
         } else {
             idle = i
-            if w.workspace == job.workspace && w.llvm == job.llvm { match_index = i }
+            if w.workspace.eq(job.workspace) && w.llvm == job.llvm { match_index = i }
         }
         i += 1
     }
@@ -338,11 +373,11 @@ fn scheduler_clear_and_flush_tail(pool: Scheduler, j: i64, kind: u8, is_stdout: 
 fn scheduler_forward_raw(pool: Scheduler, j: i64, kind: u8, payload: DomainBytes, start: i64, length: i64) -> i64 {
     let job = pool.jobs.index_get(j)
     let mut active_followers: i64 = 0
-    if job.key == "" { return 0 }
+    if job.key.is_empty() { return 0 }
     let mut k: i64 = 0
     while k < pool.jobs.len() {
         let mut other = pool.jobs.index_get(k)
-        if other.key == job.key && other.pid == -1 && other.client >= 0 {
+        if other.key.eq(job.key) && other.pid == -1 && other.client >= 0 {
             if length > 0 {
                 let follower_deadline = daemon_deadline_ms(500)
                 let sent = daemon_send_header(other.client, kind, length, follower_deadline) &&
@@ -365,7 +400,7 @@ fn scheduler_forward_raw(pool: Scheduler, j: i64, kind: u8, payload: DomainBytes
 
 fn scheduler_forward_chunk(pool: Scheduler, j: i64, kind: u8, payload: DomainBytes, complete_len: i64) -> i64 {
     let job = pool.jobs.index_get(j)
-    if job.key == "" { return 0 }
+    if job.key.is_empty() { return 0 }
     if complete_len <= 0 {
         return scheduler_forward_raw(pool, j, kind, payload, 0, 0)
     }
@@ -387,8 +422,8 @@ fn scheduler_forward_chunk(pool: Scheduler, j: i64, kind: u8, payload: DomainByt
     let mut k: i64 = 0
     while k < pool.jobs.len() {
         let mut other = pool.jobs.index_get(k)
-        if other.key == job.key && other.pid == -1 && other.client >= 0 {
-            let need_rewrite = job.workspace != "" && job.workspace != other.workspace
+        if other.key.eq(job.key) && other.pid == -1 && other.client >= 0 {
+            let need_rewrite = !job.workspace.is_empty() && !job.workspace.eq(other.workspace)
             if !need_rewrite {
                 let follower_deadline = daemon_deadline_ms(500)
                 let sent = daemon_send_header(other.client, kind, complete_len, follower_deadline) &&
@@ -401,18 +436,19 @@ fn scheduler_forward_chunk(pool: Scheduler, j: i64, kind: u8, payload: DomainByt
                     active_followers += 1
                 }
             } else {
-                let forwarded = scheduler_replace_root(chunk, job.workspace, other.workspace)
+                let Ok(from_root) = job.workspace.to_str_raw() else {
+                    scheduler_fail_follower(pool, k, "workspace path conversion failed")
+                    k += 1
+                    continue
+                }
+                let Ok(to_root) = other.workspace.to_str_raw() else {
+                    scheduler_fail_follower(pool, k, "workspace path conversion failed")
+                    k += 1
+                    continue
+                }
+                let forwarded = scheduler_replace_root(chunk, from_root, to_root)
                 let forwarded_bytes = DomainBytes.owned_from_str(forwarded) catch {
-                    let follower_deadline = daemon_deadline_ms(500)
-                    let sent = daemon_send_header(other.client, kind, complete_len, follower_deadline) &&
-                        host_uds_transfer(other.client, prefix, 0, complete_len, true, follower_deadline)
-                    if !sent {
-                        host_uds_close(other.client)
-                        other.client = -1
-                        pool.jobs.set(k, other)
-                    } else {
-                        active_followers += 1
-                    }
+                    scheduler_fail_follower(pool, k, "workspace path rewrite failed")
                     k += 1
                     continue
                 }
@@ -456,7 +492,7 @@ fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> 
             }
         }
         let mut active_followers: i64 = 0
-        if job.key != "" {
+        if !job.key.is_empty() {
             let prev_bits = if is_stdout { job.stdout_tail_bits } else { job.stderr_tail_bits }
             let prev_len = if is_stdout { job.stdout_tail_len } else { job.stderr_tail_len }
             if prev_len > 0 {
@@ -498,7 +534,7 @@ fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> 
         let job = pool.jobs.index_get(j)
         let tail_bits = if is_stdout { job.stdout_tail_bits } else { job.stderr_tail_bits }
         let tail_len = if is_stdout { job.stdout_tail_len } else { job.stderr_tail_len }
-        if tail_len > 0 && job.key != "" {
+        if tail_len > 0 && !job.key.is_empty() {
             scheduler_clear_and_flush_tail(pool, j, kind, is_stdout, tail_bits, tail_len)
         }
     }
@@ -517,9 +553,9 @@ pub fn scheduler_service(pool: Scheduler) {
             continue
         }
         let mut followers: i64 = 0
-        if job.pid != -1 && job.key != "" {
+        if job.pid != -1 && !job.key.is_empty() {
             for other in pool.jobs {
-                if other.key == job.key && other.pid == -1 && other.client >= 0 { followers += 1 }
+                if other.key.eq(job.key) && other.pid == -1 && other.client >= 0 { followers += 1 }
             }
         }
         if job.pid >= 0 && followers > 0 {
@@ -537,9 +573,9 @@ pub fn scheduler_service(pool: Scheduler) {
         let job = pool.jobs.index_get(i)
         if job.pid < 0 || job.client >= 0 { continue }
         let mut followers: i64 = 0
-        if job.key != "" {
+        if !job.key.is_empty() {
             for other in pool.jobs {
-                if other.key == job.key && other.pid == -1 && other.client >= 0 { followers += 1 }
+                if other.key.eq(job.key) && other.pid == -1 && other.client >= 0 { followers += 1 }
             }
         }
         if followers == 0 {
@@ -610,7 +646,7 @@ pub fn scheduler_status(pool: Scheduler, base: String) -> String {
     for w in pool.workers {
         json.begin_object()
         json.field_i64("pid", w.pid)
-        json.field_str("workspace", w.workspace)
+        json.field_str("workspace", w.workspace.to_str_raw() catch { "" })
         json.field_str("pool", if w.llvm { "llvm" } else { "clean" })
         json.field_i64("rss_bytes", unsafe { kd_rss_bytes(w.pid) })
         json.field_i64("grant", if w.busy { 1 } else { 0 })

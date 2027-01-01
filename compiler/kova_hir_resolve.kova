@@ -1794,9 +1794,47 @@ fn hir_import_type_key(hir: TypedHir, keys: DomainMap[u32, String], tid: TypeId)
     return key
 }
 
+// Method names (including trait encodings) cannot contain a newline.
+// Build in reverse so the earliest unbound function is at the stack top.
+fn hir_import_methods(hir: TypedHir, keys: DomainMap[u32, String]) -> DomainMap[String, DomainVec[i64]] {
+    let methods = DomainMap[String, DomainVec[i64]].new()
+    let mut fi = hir.funcs.len()
+    while fi > 0 {
+        fi -= 1
+        let f = hir.funcs.index_get(fi)
+        if !f.is_imported || !f.is_method || f.impl_id != HIR_NONE { continue }
+        let owner = hir_import_type_key(hir, keys, f.owner_type_id)
+        let key = owner + "\n" + hir.pool.sym_text(f.name_sym)
+        if let Some(ids) = methods.get(key) {
+            ids.push(fi)
+        } else {
+            let ids = DomainVec[i64].with_capacity(1)
+            ids.push(fi)
+            let _ = methods.insert(key, ids)
+        }
+    }
+    return methods
+}
+
+fn hir_import_candidate(hir: TypedHir, methods: DomainMap[String, DomainVec[i64]], key: String) -> i64 {
+    let Some(ids) = methods.get(key) else { return -1 }
+    while !ids.is_empty() {
+        let fi = ids.index_get(ids.len() - 1)
+        if hir.funcs.index_get(fi).impl_id == HIR_NONE { return fi }
+        let _ = ids.pop()
+    }
+    return -1
+}
+
 fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports, private_only: bool) {
+    if imports.impls.is_empty() { return }
     let type_keys = DomainMap[u32, String].new()
     defer type_keys.drop()
+    let methods = hir_import_methods(hir, type_keys)
+    defer {
+        for bucket in methods { bucket.value.drop() }
+        methods.drop()
+    }
     let mut i: i64 = 0
     while i < imports.impls.len() {
         let eim = imports.impls.index_get(i)
@@ -1908,82 +1946,26 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
         let enc_short_raw_pfx = hir_trait_disamb_prefix(short_tr, raw_targ_tag, inst_tag)
 
         let method_ids = DomainVec[u32].with_capacity(4)
-        if tr_id != HIR_NONE && hir_i64(tr_id) < hir.traits.len() {
-            let tr = hir.traits.index_get(hir_i64(tr_id))
-            let mut mi: i64 = 0
-            while mi < hir_i64(tr.method_len) {
+        let has_trait = tr_id != HIR_NONE && hir_i64(tr_id) < hir.traits.len()
+        let method_count = if has_trait { hir_i64(hir.traits.index_get(hir_i64(tr_id)).method_len) }
+            else if short_tr == "Clone" { 1 } else { 0 }
+        let owner_prefix = owner_key + "\n"
+        for mi in 0..method_count {
+            let mname = if has_trait {
+                let tr = hir.traits.index_get(hir_i64(tr_id))
                 let tm = hir.trait_methods.index_get(hir_i64(tr.method_start) + mi)
-                let mname = hir.pool.sym_text(tm.name_sym)
-                let mut matched_fi: i64 = -1
-                // Pass A: Prefer disambiguated `$tr$<Trait>$[ta$<targs>$][<inst>$]<mname>` imported method
-                let mut fi: i64 = 0
-                while fi < hir.funcs.len() {
-                    let f = hir.funcs.index_get(fi)
-                    if f.is_imported && f.is_method && f.impl_id == HIR_NONE &&
-                       (f.owner_type_id == owner_tid || hir_import_type_key(hir, type_keys, f.owner_type_id) == owner_key) {
-                        let fn_str = hir.pool.sym_text(f.name_sym)
-                        if str_eq(fn_str, enc_exact_pfx + mname) || str_eq(fn_str, enc_raw_pfx + mname) ||
-                           str_eq(fn_str, enc_short_exact_pfx + mname) || str_eq(fn_str, enc_short_raw_pfx + mname) {
-                            matched_fi = fi
-                            break
-                        }
-                    }
-                    fi += 1
-                }
-                // Pass B: Uncollided imported method with exact plain name and unbound impl_id
-                if matched_fi < 0 {
-                    fi = 0
-                    while fi < hir.funcs.len() {
-                        let f = hir.funcs.index_get(fi)
-                        if f.is_imported && f.is_method && f.impl_id == HIR_NONE &&
-                           (f.owner_type_id == owner_tid || hir_import_type_key(hir, type_keys, f.owner_type_id) == owner_key) &&
-                           str_eq(hir.pool.sym_text(f.name_sym), mname) {
-                            matched_fi = fi
-                            break
-                        }
-                        fi += 1
-                    }
-                }
-                if matched_fi >= 0 {
-                    let mut f = hir.funcs.index_get(matched_fi)
-                    f.name_sym = hir.pool.intern_sym(mname)
-                    f.impl_id = impl_id
-                    let mut fs = hir.funcs
-                    fs.index_set(matched_fi, f)
-                    hir.invalidate_method_index()
-                    method_ids.push(f.def_id)
-                }
-                mi += 1
-            }
-        } else if str_eq(short_tr, "Clone") {
-            let mname = "clone"
+                hir.pool.sym_text(tm.name_sym)
+            } else { "clone" }
+            // The four encodings form one priority group. Function order
+            // breaks ties, and plain names are considered only on a miss.
             let mut matched_fi: i64 = -1
-            let mut fi: i64 = 0
-            while fi < hir.funcs.len() {
-                let f = hir.funcs.index_get(fi)
-                if f.is_imported && f.is_method && f.impl_id == HIR_NONE &&
-                   (f.owner_type_id == owner_tid || hir_import_type_key(hir, type_keys, f.owner_type_id) == owner_key) {
-                    let fn_str = hir.pool.sym_text(f.name_sym)
-                    if str_eq(fn_str, enc_exact_pfx + mname) || str_eq(fn_str, enc_raw_pfx + mname) ||
-                       str_eq(fn_str, enc_short_exact_pfx + mname) || str_eq(fn_str, enc_short_raw_pfx + mname) {
-                        matched_fi = fi
-                        break
-                    }
-                }
-                fi += 1
+            for encoded in [enc_exact_pfx + mname, enc_raw_pfx + mname,
+                            enc_short_exact_pfx + mname, enc_short_raw_pfx + mname] {
+                let fi = hir_import_candidate(hir, methods, owner_prefix + encoded)
+                if fi >= 0 && (matched_fi < 0 || fi < matched_fi) { matched_fi = fi }
             }
             if matched_fi < 0 {
-                fi = 0
-                while fi < hir.funcs.len() {
-                    let f = hir.funcs.index_get(fi)
-                    if f.is_imported && f.is_method && f.impl_id == HIR_NONE &&
-                       (f.owner_type_id == owner_tid || hir_import_type_key(hir, type_keys, f.owner_type_id) == owner_key) &&
-                       str_eq(hir.pool.sym_text(f.name_sym), mname) {
-                        matched_fi = fi
-                        break
-                    }
-                    fi += 1
-                }
+                matched_fi = hir_import_candidate(hir, methods, owner_prefix + mname)
             }
             if matched_fi >= 0 {
                 let mut f = hir.funcs.index_get(matched_fi)
