@@ -1,0 +1,1040 @@
+//! KHP2 Transactional Live Hot-Reload wire protocol (revision 3), atomic
+//! dispatch-generation root publication with reader acquire-pin & deferred
+//! reclamation, non-overwritable staging, and bounded journal with mandatory
+//! unacknowledged-record retention (SDD-06 §5.10–§5.11).
+//!
+//! ## Exact C ABI Contract for `runtime/native/rt_hotpatch.c` rev-3 Integration
+//!
+//! ```c
+//! // All wire integers are little-endian. Zero raw addresses cross IPC.
+//! #define KOVA_KHP2_MAGIC         0x3250484Bu  // "KHP2"
+//! #define KOVA_KHP2_REVISION      3u
+//! #define KOVA_KHP2_SLOT_UPD_SIZE 104u
+//!
+//! typedef struct kova_khp2_header_t {
+//!     uint32_t magic;        // KOVA_KHP2_MAGIC
+//!     uint16_t opcode;       // 7=HELLO, 9=COMMIT_BATCH, 10=BEGIN, 11=PUT_GRAPH,
+//!                            // 12=PREPARE, 13=STATUS, 14=ABORT
+//!     uint16_t revision;     // MUST be 3 (rev 0 / address-bearing rejected)
+//!     uint32_t payload_len;
+//! } kova_khp2_header_t;      // 12 bytes
+//!
+//! typedef struct kova_khp2_reply_header_t {
+//!     uint32_t status;       // 0=OK, 1=ERR, 2=UNAUTH, 3=BUDGET_EXCEEDED
+//!     uint32_t payload_len;
+//!     uint64_t active_epoch; // Current committed atomic generation epoch
+//! } kova_khp2_reply_header_t; // 16 bytes
+//!
+//! typedef struct kova_khp2_slot_update_t {
+//!     uint32_t slot_id;
+//!     uint32_t flags;
+//!     uint8_t  graph_digest[32];
+//!     uint8_t  entry_symbol[32];
+//!     uint8_t  abi_digest[32];
+//! } kova_khp2_slot_update_t; // 104 bytes
+//!
+//! // In-process race-free publication (child-only, replaces sequential cell stores):
+//! // Uses exclusive per-thread/per-pin SeqCst hazard slots and a FIXED-CAPACITY
+//! // non-reallocating generation ring (NEVER reallocates while readers hold pins!).
+//! #define KOVA_KHP2_MAX_HAZARD_SLOTS 64u
+//! #define KOVA_KHP2_MAX_GENERATIONS  64u
+//!
+//! enum { KOVA_GEN_EMPTY = 0, KOVA_GEN_ACTIVE = 1, KOVA_GEN_RETIRED = 2, KOVA_GEN_RECLAIMING = 3 };
+//!
+//! typedef struct kova_dispatch_generation_t {
+//!     _Atomic uint32_t        state;      // EMPTY | ACTIVE | RETIRED | RECLAIMING
+//!     uint32_t                slot_count;
+//!     uint64_t                epoch;
+//!     void * const           *slot_table; // Immutable while ACTIVE/RETIRED
+//! } kova_dispatch_generation_t;
+//!
+//! // Packed hazard entry: 0 = free, else (unique_token << 7) | (gen_idx + 1).
+//! // `gen_idx + 1` fits in bits 0..6 (1..=64); `unique_token >= 1` prevents ABA
+//! // so a stale pin can NEVER clear a re-acquired slot on the same generation!
+//! typedef struct kova_dispatch_root_t {
+//!     _Atomic uint64_t active_idx;     // Index in [0, KOVA_KHP2_MAX_GENERATIONS), SeqCst
+//!     _Atomic uint64_t next_pin_token; // Monotonic ownership token generator (>= 1)
+//!     _Atomic uint64_t reclaim_lock;   // Serializes publish + reclaim transitions
+//!     _Atomic uint64_t hazards[KOVA_KHP2_MAX_HAZARD_SLOTS]; // Exclusive packed owner token
+//!     kova_dispatch_generation_t gens[KOVA_KHP2_MAX_GENERATIONS]; // Fixed; never reallocated
+//! } kova_dispatch_root_t;
+//!
+//! // Exclusive hazard-slot ownership: each reader claims a free slot via
+//! // CAS `0 -> (token << 7) | (idx + 1)` (SeqCst); occupied slots return SLOT_BUSY.
+//! // Release uses CAS `expected_packed -> 0` (SeqCst); stale tokens return INVALID_PIN.
+//! // Root-change retry loops are bounded by KOVA_KHP2_MAX_ACQUIRE_RETRIES (64).
+//! // Reader acquire (bounded retries):
+//! //   for (attempt = 0; attempt < 64; ++attempt) {
+//! //       uint64_t idx = atomic_load_explicit(&root->active_idx, memory_order_seq_cst);
+//! //       uint64_t tok = atomic_fetch_add_explicit(&root->next_pin_token, 1, memory_order_acq_rel);
+//! //       uint64_t packed = (tok << 7) | (idx + 1);
+//! //       uint64_t expect = 0;
+//! //       if (!atomic_compare_exchange_strong_explicit(&root->hazards[slot], &expect, packed,
+//! //               memory_order_seq_cst, memory_order_seq_cst))
+//! //           return KOVA_KHP2_SLOT_BUSY;
+//! //       if (atomic_load_explicit(&root->active_idx, memory_order_seq_cst) == idx)
+//! //           return &root->gens[idx]; // Protected: writer's SeqCst scan MUST see idx+1!
+//! //       atomic_compare_exchange_strong_explicit(&root->hazards[slot], &packed, 0,
+//! //               memory_order_seq_cst, memory_order_seq_cst);
+//! //   }
+//! //   return KOVA_KHP2_ACQUIRE_CONTENTION;
+//! // Writer publish & reclaim (serialized under `reclaim_lock`):
+//! //   1. Claim each RETIRED slot `i != active_idx` via CAS `RETIRED -> RECLAIMING`.
+//! //   2. Verify `(hazards[h] & 0x7F) != (i + 1)` across ALL 64 hazards (SeqCst);
+//! //      if protected, revert `RECLAIMING -> RETIRED`. Else clear & release-store EMPTY.
+//! //   3. Pick an EMPTY slot `next_idx` (fail with GEN_TABLE_FULL if none).
+//! //   4. Populate `gens[next_idx]`, store ACTIVE, SeqCst-store `active_idx = next_idx`.
+//! //   5. Store `gens[old_idx].state = RETIRED`, run step 1-2, unlock `reclaim_lock`.
+//! ```
+package v2_jit
+
+import std.collections.{Vec}
+import std.sync.atomic.{SyncAtomicU64, SyncMemoryOrder}
+
+pub const KHP2_MAGIC: u32 = 0x3250484B // little-endian "KHP2"
+pub const KHP2_REVISION: u16 = 3
+
+pub const KHP2_OP_HELLO: u16 = 7
+pub const KHP2_OP_COMMIT_BATCH: u16 = 9
+pub const KHP2_OP_BEGIN: u16 = 10
+pub const KHP2_OP_PUT_GRAPH: u16 = 11
+pub const KHP2_OP_PREPARE: u16 = 12
+pub const KHP2_OP_STATUS: u16 = 13
+pub const KHP2_OP_ABORT: u16 = 14
+
+pub const KHP2_SLOT_UPDATE_BYTES: i64 = 104
+pub const KHP2_JOURNAL_MAX_ENTRIES: i64 = 1024
+pub const KHP2_MAX_HAZARD_SLOTS: i64 = 64
+pub const KHP2_MAX_GENERATIONS: i64 = 64
+pub const KHP2_MAX_ACQUIRE_RETRIES: i64 = 64
+pub const KHP2_MAX_PIN_TOKEN: u64 = 0x01FFFFFFFFFFFFFF // (1 << 57) - 1
+const KHP2_GEN_INDEX_MASK: u64 = 0x7F // holds gen_idx + 1 in 1..=64
+
+pub const KHP2_GEN_EMPTY: u64 = 0
+pub const KHP2_GEN_ACTIVE: u64 = 1
+pub const KHP2_GEN_RETIRED: u64 = 2
+pub const KHP2_GEN_RECLAIMING: u64 = 3
+
+pub enum Khp2Error {
+    BadMagic,
+    RevisionRejected,
+    UnknownOpcode,
+    Truncated,
+    TrailingBytes,
+    InvalidPayload,
+    DigestConflict,
+    EpochMismatch,
+    InvalidState,
+    StagingBusy,
+    JournalFull,
+    IndeterminateTransaction,
+    InvalidPin,
+    SlotBusy,
+    HazardSlotsFull,
+    GenerationTableFull,
+    AcquireContention,
+    TokenExhausted,
+}
+
+pub enum PatchState {
+    Created,
+    Validating,
+    Prepared,
+    Staged,
+    Committing,
+    Committed,
+    Aborted,
+    Recovering,
+    Indeterminate,
+}
+
+pub fn patch_state_code(st: PatchState) -> u32 {
+    return match st {
+        PatchState.Created => 0,
+        PatchState.Validating => 1,
+        PatchState.Prepared => 2,
+        PatchState.Staged => 3,
+        PatchState.Committing => 4,
+        PatchState.Committed => 5,
+        PatchState.Aborted => 6,
+        PatchState.Recovering => 7,
+        PatchState.Indeterminate => 8,
+    }
+}
+
+pub struct Khp2Header {
+    pub opcode: u16,
+    pub revision: u16,
+    pub payload_len: u32,
+}
+
+pub fn khp2_encode_request(opcode: u16, payload: Vec[u8]) -> Result[Vec[u8], Khp2Error] {
+    if opcode != KHP2_OP_HELLO
+        && opcode != KHP2_OP_BEGIN
+        && opcode != KHP2_OP_PUT_GRAPH
+        && opcode != KHP2_OP_PREPARE
+        && opcode != KHP2_OP_COMMIT_BATCH
+        && opcode != KHP2_OP_STATUS
+        && opcode != KHP2_OP_ABORT {
+        return Err(Khp2Error.UnknownOpcode)
+    }
+    let mut out = Vec[u8].with_capacity(12 + payload.len())
+    le_push_u32(out, KHP2_MAGIC)
+    le_push_u16(out, opcode)
+    le_push_u16(out, KHP2_REVISION)
+    le_push_u32(out, builtin.lossy_to[u32](payload.len()))
+    let mut i: i64 = 0
+    while i < payload.len() { out.push(payload[i]); i += 1 }
+    return Ok(out)
+}
+
+pub fn khp2_decode_request(buf: Vec[u8]) -> Result[(Khp2Header, Vec[u8]), Khp2Error] {
+    if buf.len() < 12 { return Err(Khp2Error.Truncated) }
+    if le_read_u32(buf, 0) != KHP2_MAGIC { return Err(Khp2Error.BadMagic) }
+    let op = le_read_u16(buf, 4)
+    let rev = le_read_u16(buf, 6)
+    // Reject revision 0 and legacy address-bearing payloads (SDD-06 §5.11).
+    if rev != KHP2_REVISION { return Err(Khp2Error.RevisionRejected) }
+    let plen_u32 = le_read_u32(buf, 8)
+    let plen = builtin.to[i64](plen_u32)
+    if 12 + plen < buf.len() { return Err(Khp2Error.TrailingBytes) }
+    if 12 + plen > buf.len() { return Err(Khp2Error.Truncated) }
+    let mut payload = Vec[u8].with_capacity(plen)
+    let mut i: i64 = 0
+    while i < plen { payload.push(buf[12 + i]); i += 1 }
+    return Ok((Khp2Header { opcode: op, revision: rev, payload_len: plen_u32 }, payload))
+}
+
+/// 104-byte address-free SlotUpdate descriptor (SDD-06 §5.11).
+pub struct Khp2SlotUpdate {
+    pub slot_id: u32,
+    pub flags: u32,
+    pub graph_digest: Digest256,
+    pub entry_symbol: Digest256,
+    pub abi_digest: Digest256,
+}
+
+pub fn khp2_encode_slot_update(mut out: Vec[u8], u: Khp2SlotUpdate) -> void {
+    le_push_u32(out, u.slot_id)
+    le_push_u32(out, u.flags)
+    digest256_copy_into(out, u.graph_digest)
+    digest256_copy_into(out, u.entry_symbol)
+    digest256_copy_into(out, u.abi_digest)
+}
+
+pub fn khp2_decode_slot_update(buf: Vec[u8], off: i64) -> Result[Khp2SlotUpdate, Khp2Error] {
+    if off + KHP2_SLOT_UPDATE_BYTES > buf.len() { return Err(Khp2Error.Truncated) }
+    return Ok(Khp2SlotUpdate {
+        slot_id: le_read_u32(buf, off),
+        flags: le_read_u32(buf, off + 4),
+        graph_digest: digest256_read_from(buf, off + 8),
+        entry_symbol: digest256_read_from(buf, off + 40),
+        abi_digest: digest256_read_from(buf, off + 72),
+    })
+}
+
+pub struct Khp2CommitBatch {
+    pub tx_id: u64,
+    pub expected_epoch: u64,
+    pub next_plan: Digest256,
+    pub batch_digest: Digest256,
+}
+
+pub fn khp2_encode_commit_batch(cb: Khp2CommitBatch) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(80)
+    le_push_u64(out, cb.tx_id)
+    le_push_u64(out, cb.expected_epoch)
+    digest256_copy_into(out, cb.next_plan)
+    digest256_copy_into(out, cb.batch_digest)
+    return out
+}
+
+pub fn khp2_decode_commit_batch(buf: Vec[u8]) -> Result[Khp2CommitBatch, Khp2Error] {
+    if buf.len() != 80 { return Err(Khp2Error.InvalidPayload) }
+    return Ok(Khp2CommitBatch {
+        tx_id: le_read_u64(buf, 0),
+        expected_epoch: le_read_u64(buf, 8),
+        next_plan: digest256_read_from(buf, 16),
+        batch_digest: digest256_read_from(buf, 48),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Atomic Dispatch Generation Root with Reader Acquire-Pin & Deferred Reclaim
+// ---------------------------------------------------------------------------
+pub struct DispatchGeneration {
+    pub epoch: u64,
+    pub slot_impls: Vec[u64], // immutable once published
+}
+
+impl DispatchGeneration {
+    pub fn clone_gen(self, new_epoch: u64) -> DispatchGeneration {
+        let mut copy = Vec[u64].with_capacity(self.slot_impls.len())
+        let mut i: i64 = 0
+        while i < self.slot_impls.len() {
+            copy.push(self.slot_impls[i])
+            i += 1
+        }
+        return DispatchGeneration { epoch: new_epoch, slot_impls: copy }
+    }
+
+    pub fn is_homogeneous(self) -> bool {
+        if self.slot_impls.len() == 0 { return true }
+        let first = self.slot_impls[0]
+        let mut i: i64 = 1
+        while i < self.slot_impls.len() {
+            if self.slot_impls[i] != first { return false }
+            i += 1
+        }
+        return true
+    }
+}
+
+pub struct PublishedGeneration {
+    pub state: SyncAtomicU64, // EMPTY | ACTIVE | RETIRED | RECLAIMING
+    pub epoch: u64,
+    pub slot_impls: Vec[u64],
+    pub reclaimed: bool,
+}
+
+pub struct ReaderPin {
+    pub hazard_slot: i64,
+    pub gen_idx: i64,
+    pub epoch: u64,
+    pub token: u64,
+}
+
+fn pack_hazard_entry(token: u64, gen_idx_u64: u64) -> u64 {
+    return (token << 7) | (gen_idx_u64 + 1)
+}
+
+/// Holds a **fixed-capacity, non-reallocating ring** of `KHP2_MAX_GENERATIONS`
+/// (64) generation slots and publishes every batch via ONE atomic
+/// `SyncAtomicU64.store(..., SyncMemoryOrder.SeqCst)`.
+///
+/// Readers protect themselves with **exclusive tokenized SeqCst hazard slots**:
+///   - `acquire_pin_in_slot(slot)` rejects occupied slots with `Err(SlotBusy)`.
+///   - `acquire_pin()` scans all 64 slots once and returns `Err(HazardSlotsFull)`
+///     if every slot is occupied.
+///   - Both bound root-change retries to `KHP2_MAX_ACQUIRE_RETRIES` (64),
+///     returning `Err(AcquireContention)` if exceeded.
+///   - `release_pin(pin)` uses CAS `expected_packed -> 0` so stale pins fail
+///     with `Err(InvalidPin)` without disturbing a new reader on the same slot.
+///   - Publication & reclamation serialize via `reclaim_lock` + atomic CAS
+///     `RETIRED -> RECLAIMING -> EMPTY`.
+pub struct ActiveDispatchRoot {
+    pub active_idx: SyncAtomicU64,
+    pub next_pin_token: SyncAtomicU64,
+    pub reclaim_lock: SyncAtomicU64,
+    pub hazard_slots: Vec[SyncAtomicU64],
+    pub generations: Vec[PublishedGeneration],
+    pub reclaimed_count: u64,
+}
+
+impl ActiveDispatchRoot {
+    pub fn new(slot_count: i64) -> ActiveDispatchRoot {
+        let mut init_slots = Vec[u64].with_capacity(slot_count)
+        let mut i: i64 = 0
+        while i < slot_count { init_slots.push(0); i += 1 }
+        let mut gens = Vec[PublishedGeneration].with_capacity(KHP2_MAX_GENERATIONS)
+        gens.push(PublishedGeneration {
+            state: SyncAtomicU64.new(KHP2_GEN_ACTIVE),
+            epoch: 0,
+            slot_impls: init_slots,
+            reclaimed: false,
+        })
+        let mut g: i64 = 1
+        while g < KHP2_MAX_GENERATIONS {
+            gens.push(PublishedGeneration {
+                state: SyncAtomicU64.new(KHP2_GEN_EMPTY),
+                epoch: 0,
+                slot_impls: Vec[u64].new(),
+                reclaimed: false,
+            })
+            g += 1
+        }
+        let mut hazards = Vec[SyncAtomicU64].with_capacity(KHP2_MAX_HAZARD_SLOTS)
+        let mut h: i64 = 0
+        while h < KHP2_MAX_HAZARD_SLOTS {
+            hazards.push(SyncAtomicU64.new(0))
+            h += 1
+        }
+        return ActiveDispatchRoot {
+            active_idx: SyncAtomicU64.new(0),
+            next_pin_token: SyncAtomicU64.new(1),
+            reclaim_lock: SyncAtomicU64.new(0),
+            hazard_slots: move hazards,
+            generations: move gens,
+            reclaimed_count: 0,
+        }
+    }
+
+    pub fn active_index(self) -> i64 {
+        let v = self.active_idx.load(SyncMemoryOrder.SeqCst) catch { 0 }
+        return builtin.lossy_to[i64](v)
+    }
+
+    pub fn active_epoch(self) -> u64 {
+        let idx = self.active_index()
+        return self.generations[idx].epoch
+    }
+
+    pub fn slot_count(self) -> i64 {
+        let idx = self.active_index()
+        return self.generations[idx].slot_impls.len()
+    }
+
+    pub fn clone_active_gen(self, new_epoch: u64) -> DispatchGeneration {
+        let idx = self.active_index()
+        let len = self.generations[idx].slot_impls.len()
+        let mut copy = Vec[u64].with_capacity(len)
+        let mut i: i64 = 0
+        while i < len {
+            copy.push(self.generations[idx].slot_impls[i])
+            i += 1
+        }
+        return DispatchGeneration { epoch: new_epoch, slot_impls: copy }
+    }
+
+    /// Saturating 57-bit token allocator: never wraps or reuses tokens.
+    /// Returns `Err(TokenExhausted)` once `cur > KHP2_MAX_PIN_TOKEN`.
+    fn alloc_pin_token(self) -> Result[u64, Khp2Error] {
+        let mut attempt: i64 = 0
+        while attempt < KHP2_MAX_ACQUIRE_RETRIES {
+            let cur = self.next_pin_token.load(SyncMemoryOrder.SeqCst) catch {
+                return Err(Khp2Error.InvalidState)
+            }
+            if cur == 0 || cur > KHP2_MAX_PIN_TOKEN {
+                return Err(Khp2Error.TokenExhausted)
+            }
+            let (_, swapped) = self.next_pin_token.compare_exchange(
+                cur,
+                cur + 1,
+                SyncMemoryOrder.AcqRel,
+                SyncMemoryOrder.Relaxed,
+            ) catch { return Err(Khp2Error.InvalidState) }
+            if swapped {
+                return Ok(cur)
+            }
+            attempt += 1
+        }
+        return Err(Khp2Error.AcquireContention)
+    }
+
+    /// Exclusive tokenized hazard-slot acquire on `[0, 64)`.
+    /// Uses CAS `0 -> (token << 7) | (idx + 1)` and returns `Err(SlotBusy)` if
+    /// already owned, or `Err(AcquireContention)` after `KHP2_MAX_ACQUIRE_RETRIES`.
+    pub fn acquire_pin_in_slot(self, hazard_slot: i64) -> Result[ReaderPin, Khp2Error] {
+        if hazard_slot < 0 || hazard_slot >= self.hazard_slots.len() {
+            return Err(Khp2Error.InvalidPin)
+        }
+        let mut attempt: i64 = 0
+        while attempt < KHP2_MAX_ACQUIRE_RETRIES {
+            let idx_u64 = self.active_idx.load(SyncMemoryOrder.SeqCst) catch { return Err(Khp2Error.InvalidState) }
+            let token = self.alloc_pin_token()?
+            let packed = pack_hazard_entry(token, idx_u64)
+            let (_, swapped) = self.hazard_slots[hazard_slot].compare_exchange(
+                0,
+                packed,
+                SyncMemoryOrder.SeqCst,
+                SyncMemoryOrder.SeqCst,
+            ) catch { return Err(Khp2Error.InvalidState) }
+            if !swapped {
+                return Err(Khp2Error.SlotBusy)
+            }
+            let verify_u64 = self.active_idx.load(SyncMemoryOrder.SeqCst) catch {
+                let _ = self.hazard_slots[hazard_slot].compare_exchange(
+                    packed, 0, SyncMemoryOrder.SeqCst, SyncMemoryOrder.SeqCst
+                )
+                return Err(Khp2Error.InvalidState)
+            }
+            if verify_u64 == idx_u64 {
+                let idx = builtin.lossy_to[i64](idx_u64)
+                return Ok(ReaderPin {
+                    hazard_slot: hazard_slot,
+                    gen_idx: idx,
+                    epoch: self.generations[idx].epoch,
+                    token: token,
+                })
+            }
+            // Active root changed concurrently: release our claimed token and retry.
+            let _ = self.hazard_slots[hazard_slot].compare_exchange(
+                packed, 0, SyncMemoryOrder.SeqCst, SyncMemoryOrder.SeqCst
+            )
+            attempt += 1
+        }
+        return Err(Khp2Error.AcquireContention)
+    }
+
+    /// Bounded tokenized auto-slot acquire: returns `Err(HazardSlotsFull)` if all
+    /// 64 slots are occupied, or `Err(AcquireContention)` if root keeps changing
+    /// across `KHP2_MAX_ACQUIRE_RETRIES` attempts.
+    pub fn acquire_pin(mut self) -> Result[ReaderPin, Khp2Error] {
+        let n = self.hazard_slots.len()
+        let mut attempt: i64 = 0
+        while attempt < KHP2_MAX_ACQUIRE_RETRIES {
+            let idx_u64 = self.active_idx.load(SyncMemoryOrder.SeqCst) catch { return Err(Khp2Error.InvalidState) }
+            let token = self.alloc_pin_token()?
+            let packed = pack_hazard_entry(token, idx_u64)
+            let mut claimed_slot: i64 = -1
+            let mut h: i64 = 0
+            while h < n {
+                let (_, swapped) = self.hazard_slots[h].compare_exchange(
+                    0,
+                    packed,
+                    SyncMemoryOrder.SeqCst,
+                    SyncMemoryOrder.SeqCst,
+                ) catch { (0, false) }
+                if swapped {
+                    claimed_slot = h
+                    break
+                }
+                h += 1
+            }
+            if claimed_slot < 0 {
+                return Err(Khp2Error.HazardSlotsFull)
+            }
+            let verify_u64 = self.active_idx.load(SyncMemoryOrder.SeqCst) catch {
+                let _ = self.hazard_slots[claimed_slot].compare_exchange(
+                    packed, 0, SyncMemoryOrder.SeqCst, SyncMemoryOrder.SeqCst
+                )
+                return Err(Khp2Error.InvalidState)
+            }
+            if verify_u64 == idx_u64 {
+                let idx = builtin.lossy_to[i64](idx_u64)
+                return Ok(ReaderPin {
+                    hazard_slot: claimed_slot,
+                    gen_idx: idx,
+                    epoch: self.generations[idx].epoch,
+                    token: token,
+                })
+            }
+            // Root switched concurrently: release our claimed token and retry.
+            let _ = self.hazard_slots[claimed_slot].compare_exchange(
+                packed, 0, SyncMemoryOrder.SeqCst, SyncMemoryOrder.SeqCst
+            )
+            attempt += 1
+        }
+        return Err(Khp2Error.AcquireContention)
+    }
+
+    /// Release strictly via atomic CAS `expected_packed -> 0`.
+    /// Rejects stale pins even if the same slot & generation were re-acquired!
+    pub fn release_pin(mut self, pin: ReaderPin) -> Result[void, Khp2Error] {
+        if pin.hazard_slot < 0 || pin.hazard_slot >= self.hazard_slots.len() {
+            return Err(Khp2Error.InvalidPin)
+        }
+        if pin.token == 0 || pin.gen_idx < 0 || pin.gen_idx >= KHP2_MAX_GENERATIONS {
+            return Err(Khp2Error.InvalidPin)
+        }
+        let expected = pack_hazard_entry(pin.token, builtin.lossy_to[u64](pin.gen_idx))
+        let (_, swapped) = self.hazard_slots[pin.hazard_slot].compare_exchange(
+            expected,
+            0,
+            SyncMemoryOrder.SeqCst,
+            SyncMemoryOrder.SeqCst,
+        ) catch { return Err(Khp2Error.InvalidState) }
+        if !swapped {
+            return Err(Khp2Error.InvalidPin)
+        }
+        self.drain_reclaimable()
+        return Ok(())
+    }
+
+    pub fn is_gen_hazard_protected(self, gen_idx: i64) -> bool {
+        let target = builtin.lossy_to[u64](gen_idx) + 1
+        let mut h: i64 = 0
+        while h < self.hazard_slots.len() {
+            let v = self.hazard_slots[h].load(SyncMemoryOrder.SeqCst) catch { target }
+            if v != 0 && (v & KHP2_GEN_INDEX_MASK) == target {
+                return true
+            }
+            h += 1
+        }
+        return false
+    }
+
+    pub fn read_slot(self, pin: ReaderPin, slot_idx: i64) -> Result[u64, Khp2Error] {
+        if pin.gen_idx < 0 || pin.gen_idx >= self.generations.len() {
+            return Err(Khp2Error.InvalidPin)
+        }
+        let st = self.generations[pin.gen_idx].state.load(SyncMemoryOrder.SeqCst) catch { KHP2_GEN_EMPTY }
+        if st == KHP2_GEN_EMPTY || st == KHP2_GEN_RECLAIMING || self.generations[pin.gen_idx].reclaimed {
+            return Err(Khp2Error.InvalidState)
+        }
+        if slot_idx < 0 || slot_idx >= self.generations[pin.gen_idx].slot_impls.len() {
+            return Err(Khp2Error.InvalidPayload)
+        }
+        return Ok(self.generations[pin.gen_idx].slot_impls[slot_idx])
+    }
+
+    pub fn is_gen_homogeneous(self, pin: ReaderPin) -> bool {
+        if pin.gen_idx < 0 || pin.gen_idx >= self.generations.len() { return false }
+        let len = self.generations[pin.gen_idx].slot_impls.len()
+        if len == 0 { return true }
+        let first = self.generations[pin.gen_idx].slot_impls[0]
+        let mut i: i64 = 1
+        while i < len {
+            if self.generations[pin.gen_idx].slot_impls[i] != first { return false }
+            i += 1
+        }
+        return true
+    }
+
+    pub fn active_is_homogeneous(self) -> bool {
+        let idx = self.active_index()
+        let len = self.generations[idx].slot_impls.len()
+        if len == 0 { return true }
+        let first = self.generations[idx].slot_impls[0]
+        let mut i: i64 = 1
+        while i < len {
+            if self.generations[idx].slot_impls[i] != first { return false }
+            i += 1
+        }
+        return true
+    }
+
+    pub fn is_reclaimed(self, gen_idx: i64) -> bool {
+        if gen_idx < 0 || gen_idx >= self.generations.len() { return false }
+        return self.generations[gen_idx].reclaimed
+    }
+
+    fn find_empty_gen_slot(self, start_after: i64) -> i64 {
+        let cap = self.generations.len()
+        let mut offset: i64 = 1
+        while offset <= cap {
+            let idx = (start_after + offset) % cap
+            let st = self.generations[idx].state.load(SyncMemoryOrder.SeqCst) catch { KHP2_GEN_ACTIVE }
+            if st == KHP2_GEN_EMPTY && !self.is_gen_hazard_protected(idx) {
+                return idx
+            }
+            offset += 1
+        }
+        return -1
+    }
+
+    fn try_lock_reclaim(self) -> bool {
+        let (_, locked) = self.reclaim_lock.compare_exchange(
+            0,
+            1,
+            SyncMemoryOrder.AcqRel,
+            SyncMemoryOrder.Relaxed,
+        ) catch { (1, false) }
+        return locked
+    }
+
+    fn unlock_reclaim(self) -> void {
+        let _ = self.reclaim_lock.store(0, SyncMemoryOrder.Release)
+    }
+
+    fn drain_reclaimable_locked(mut self) -> void {
+        let cur = self.active_index()
+        let mut i: i64 = 0
+        while i < self.generations.len() {
+            if i != cur && !self.is_gen_hazard_protected(i) {
+                let (_, claimed) = self.generations[i].state.compare_exchange(
+                    KHP2_GEN_RETIRED,
+                    KHP2_GEN_RECLAIMING,
+                    SyncMemoryOrder.SeqCst,
+                    SyncMemoryOrder.SeqCst,
+                ) catch { (KHP2_GEN_ACTIVE, false) }
+                if claimed {
+                    // Re-verify under SeqCst before clearing backing storage.
+                    if self.is_gen_hazard_protected(i) {
+                        let _ = self.generations[i].state.store(KHP2_GEN_RETIRED, SyncMemoryOrder.SeqCst)
+                    } else {
+                        self.generations[i].reclaimed = true
+                        self.generations[i].slot_impls.clear()
+                        let _ = self.generations[i].state.store(KHP2_GEN_EMPTY, SyncMemoryOrder.Release)
+                        self.reclaimed_count += 1
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    /// Publish a complete immutable generation into a recycled slot of the
+    /// **fixed-capacity non-reallocating ring** under `reclaim_lock` via ONE
+    /// atomic SeqCst store.
+    pub fn publish_next(mut self, move next_gen: DispatchGeneration) -> Result[u64, Khp2Error] {
+        let mut attempt: i64 = 0
+        let mut locked = false
+        while attempt < KHP2_MAX_ACQUIRE_RETRIES {
+            if self.try_lock_reclaim() {
+                locked = true
+                break
+            }
+            attempt += 1
+        }
+        if !locked {
+            return Err(Khp2Error.AcquireContention)
+        }
+        self.drain_reclaimable_locked()
+        let old_idx = self.active_index()
+        let new_idx = self.find_empty_gen_slot(old_idx)
+        if new_idx < 0 {
+            self.unlock_reclaim()
+            return Err(Khp2Error.GenerationTableFull)
+        }
+        let new_epoch = next_gen.epoch
+        self.generations[new_idx].epoch = new_epoch
+        self.generations[new_idx].slot_impls = move next_gen.slot_impls
+        self.generations[new_idx].reclaimed = false
+        let _ = self.generations[new_idx].state.store(KHP2_GEN_ACTIVE, SyncMemoryOrder.SeqCst)
+        // Single atomic SeqCst store switches all slots simultaneously!
+        let _ = self.active_idx.store(builtin.lossy_to[u64](new_idx), SyncMemoryOrder.SeqCst)
+        let _ = self.generations[old_idx].state.store(KHP2_GEN_RETIRED, SyncMemoryOrder.SeqCst)
+        self.drain_reclaimable_locked()
+        self.unlock_reclaim()
+        return Ok(new_epoch)
+    }
+
+    /// Recycle retired slots serialized by `reclaim_lock` + atomic CAS
+    /// `RETIRED -> RECLAIMING -> EMPTY`.
+    pub fn drain_reclaimable(mut self) -> void {
+        if !self.try_lock_reclaim() {
+            return
+        }
+        self.drain_reclaimable_locked()
+        self.unlock_reclaim()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transactional Journal with Unacknowledged Retention & Host Engine
+// ---------------------------------------------------------------------------
+pub struct Khp2JournalEntry {
+    pub session_id: u64,
+    pub generation_id: u64,
+    pub tx_id: u64,
+    pub batch_digest: Digest256,
+    pub expected_epoch: u64,
+    pub committed_epoch: u64,
+    pub state: PatchState,
+    pub acknowledged: bool,
+}
+
+pub struct Khp2TxUpdate {
+    pub slot_idx: i64,
+    pub new_impl_version: u64,
+}
+
+pub struct Khp2StagedTx {
+    pub tx_id: u64,
+    pub expected_epoch: u64,
+    pub batch_digest: Digest256,
+    pub updates: Vec[Khp2TxUpdate],
+    pub state: PatchState,
+}
+
+pub struct Khp2HostEngine {
+    pub session_id: u64,
+    pub generation_id: u64,
+    pub root: ActiveDispatchRoot,
+    pub staged: Option[Khp2StagedTx],
+    pub journal: Vec[Khp2JournalEntry],
+    pub journal_cap: i64,
+    pub committed_count: u64,
+    pub aborted_count: u64,
+    pub recovered_ack_count: u64,
+}
+
+impl Khp2HostEngine {
+    pub fn new(session_id: u64, generation_id: u64, slot_count: i64) -> Khp2HostEngine {
+        return Khp2HostEngine.new_with_journal_cap(session_id, generation_id, slot_count, KHP2_JOURNAL_MAX_ENTRIES)
+    }
+
+    pub fn new_with_journal_cap(
+        session_id: u64,
+        generation_id: u64,
+        slot_count: i64,
+        journal_cap: i64,
+    ) -> Khp2HostEngine {
+        let cap = if journal_cap > 0 { journal_cap } else { KHP2_JOURNAL_MAX_ENTRIES }
+        return Khp2HostEngine {
+            session_id: session_id,
+            generation_id: generation_id,
+            root: ActiveDispatchRoot.new(slot_count),
+            staged: None,
+            journal: Vec[Khp2JournalEntry].new(),
+            journal_cap: cap,
+            committed_count: 0,
+            aborted_count: 0,
+            recovered_ack_count: 0,
+        }
+    }
+
+    pub fn active_epoch(self) -> u64 {
+        return self.root.active_epoch()
+    }
+
+    pub fn snapshot_active_root(self) -> DispatchGeneration {
+        return self.root.clone_active_gen(self.root.active_epoch())
+    }
+
+    pub fn acquire_reader_pin(mut self) -> Result[ReaderPin, Khp2Error] {
+        return self.root.acquire_pin()
+    }
+
+    pub fn release_reader_pin(mut self, pin: ReaderPin) -> Result[void, Khp2Error] {
+        return self.root.release_pin(pin)
+    }
+
+    fn find_journal_idx(self, tx_id: u64) -> i64 {
+        let mut i: i64 = self.journal.len() - 1
+        while i >= 0 {
+            if self.journal[i].session_id == self.session_id
+                && self.journal[i].generation_id == self.generation_id
+                && self.journal[i].tx_id == tx_id {
+                return i
+            }
+            i -= 1
+        }
+        return -1
+    }
+
+    /// Reserve journal capacity BEFORE publication.
+    /// NEVER evicts unacknowledged entries: only the oldest acknowledged entry
+    /// may be evicted; otherwise returns `Err(Khp2Error.JournalFull)`.
+    fn ensure_journal_capacity(mut self) -> Result[void, Khp2Error] {
+        if self.journal.len() < self.journal_cap {
+            return Ok(())
+        }
+        let mut evict_idx: i64 = -1
+        let mut i: i64 = 0
+        while i < self.journal.len() {
+            if self.journal[i].acknowledged {
+                evict_idx = i
+                break
+            }
+            i += 1
+        }
+        if evict_idx < 0 {
+            return Err(Khp2Error.JournalFull)
+        }
+        let _ = self.journal.remove(evict_idx)
+        return Ok(())
+    }
+
+    fn record_journal_pre_reserved(mut self, entry: Khp2JournalEntry) -> void {
+        let existing = self.find_journal_idx(entry.tx_id)
+        if existing >= 0 {
+            self.journal.set(existing, entry)
+            return
+        }
+        self.journal.push(entry)
+    }
+
+    /// Explicit broker acknowledgement allowing terminal journal compaction.
+    pub fn ack_tx(mut self, tx_id: u64, batch_digest: Digest256) -> Result[void, Khp2Error] {
+        let jidx = self.find_journal_idx(tx_id)
+        if jidx < 0 {
+            return Err(Khp2Error.InvalidState)
+        }
+        if !digest256_eq(self.journal[jidx].batch_digest, batch_digest) {
+            return Err(Khp2Error.DigestConflict)
+        }
+        let mut e = self.journal[jidx]
+        e.acknowledged = true
+        self.journal.set(jidx, e)
+        return Ok(())
+    }
+
+    /// Stage a multi-function atomic patch without mutating `active_root`.
+    /// Rejects overwriting an existing staged transaction for another `tx_id`
+    /// (`StagingBusy`) and rejects journal exhaustion (`JournalFull`).
+    pub fn begin_and_stage(
+        mut self,
+        tx_id: u64,
+        expected_epoch: u64,
+        batch_digest: Digest256,
+        move updates: Vec[Khp2TxUpdate],
+    ) -> Result[void, Khp2Error] {
+        // 1. Check terminal journal first (idempotent replay vs digest conflict).
+        let jidx = self.find_journal_idx(tx_id)
+        if jidx >= 0 {
+            if !digest256_eq(self.journal[jidx].batch_digest, batch_digest) {
+                return Err(Khp2Error.DigestConflict)
+            }
+            return Ok(())
+        }
+        // 2. Check existing `self.staged` BEFORE mutating anything!
+        let mut staged_hit = false
+        let mut staged_same_tx = false
+        let mut staged_same_digest = false
+        match self.staged {
+            Some(s) => {
+                staged_hit = true
+                staged_same_tx = s.tx_id == tx_id
+                staged_same_digest = digest256_eq(s.batch_digest, batch_digest)
+            },
+            None => {},
+        }
+        if staged_hit {
+            if staged_same_tx {
+                if !staged_same_digest {
+                    return Err(Khp2Error.DigestConflict)
+                }
+                return Ok(())
+            }
+            return Err(Khp2Error.StagingBusy)
+        }
+        // 3. Reserve journal capacity BEFORE staging/publication.
+        self.ensure_journal_capacity()?
+        // 4. Validate epoch & updates.
+        if expected_epoch != self.root.active_epoch() {
+            return Err(Khp2Error.EpochMismatch)
+        }
+        if updates.len() == 0 {
+            return Err(Khp2Error.InvalidPayload)
+        }
+        let scount = self.root.slot_count()
+        let mut i: i64 = 0
+        while i < updates.len() {
+            if updates[i].slot_idx < 0 || updates[i].slot_idx >= scount {
+                return Err(Khp2Error.InvalidPayload)
+            }
+            i += 1
+        }
+        self.staged = Some(Khp2StagedTx {
+            tx_id: tx_id,
+            expected_epoch: expected_epoch,
+            batch_digest: batch_digest,
+            updates: move updates,
+            state: PatchState.Staged,
+        })
+        return Ok(())
+    }
+
+    /// Commit staged batch via ONE atomic release-store root swap.
+    /// Pre-reserves journal capacity BEFORE the atomic switch so no fallible
+    /// operation remains between publication and journal recording.
+    pub fn commit_batch(
+        mut self,
+        tx_id: u64,
+        expected_epoch: u64,
+        batch_digest: Digest256,
+    ) -> Result[u64, Khp2Error] {
+        let jidx = self.find_journal_idx(tx_id)
+        if jidx >= 0 {
+            let je = self.journal[jidx]
+            if !digest256_eq(je.batch_digest, batch_digest) {
+                return Err(Khp2Error.DigestConflict)
+            }
+            match je.state {
+                PatchState.Committed => return Ok(je.committed_epoch),
+                PatchState.Aborted => return Err(Khp2Error.InvalidState),
+                _ => return Err(Khp2Error.IndeterminateTransaction),
+            }
+        }
+        // Pre-reserve journal slot BEFORE the atomic generation switch.
+        self.ensure_journal_capacity()?
+
+        let cur_epoch = self.root.active_epoch()
+        let next_epoch = cur_epoch + 1
+        let mut next_gen = self.root.clone_active_gen(next_epoch)
+        let mut have_staged = false
+        let mut digest_ok = false
+        let mut epoch_ok = false
+        match self.staged {
+            Some(s) => {
+                have_staged = true
+                digest_ok = s.tx_id == tx_id && digest256_eq(s.batch_digest, batch_digest)
+                epoch_ok = s.expected_epoch == expected_epoch && expected_epoch == cur_epoch
+                if digest_ok && epoch_ok {
+                    let mut i: i64 = 0
+                    while i < s.updates.len() {
+                        let u = s.updates[i]
+                        next_gen.slot_impls.set(u.slot_idx, u.new_impl_version)
+                        i += 1
+                    }
+                }
+            },
+            None => {},
+        }
+        if !have_staged { return Err(Khp2Error.InvalidState) }
+        if !digest_ok { return Err(Khp2Error.DigestConflict) }
+        if !epoch_ok { return Err(Khp2Error.EpochMismatch) }
+
+        // Infallible atomic SeqCst switch + pre-reserved unacked journal record.
+        let published_epoch = self.root.publish_next(move next_gen)?
+        self.staged = None
+        self.record_journal_pre_reserved(Khp2JournalEntry {
+            session_id: self.session_id,
+            generation_id: self.generation_id,
+            tx_id: tx_id,
+            batch_digest: batch_digest,
+            expected_epoch: expected_epoch,
+            committed_epoch: published_epoch,
+            state: PatchState.Committed,
+            acknowledged: false,
+        })
+        self.committed_count += 1
+        return Ok(published_epoch)
+    }
+
+    /// Abort and roll back a staged (uncommitted) transaction. Leaves `active_root` untouched.
+    pub fn abort_staged(mut self, tx_id: u64, batch_digest: Digest256) -> Result[void, Khp2Error] {
+        let jidx = self.find_journal_idx(tx_id)
+        if jidx >= 0 {
+            let je = self.journal[jidx]
+            if !digest256_eq(je.batch_digest, batch_digest) {
+                return Err(Khp2Error.DigestConflict)
+            }
+            return Ok(())
+        }
+        self.ensure_journal_capacity()?
+        let mut have_staged = false
+        let mut digest_ok = false
+        let mut exp_epoch: u64 = 0
+        match self.staged {
+            Some(s) => {
+                have_staged = true
+                digest_ok = s.tx_id == tx_id && digest256_eq(s.batch_digest, batch_digest)
+                exp_epoch = s.expected_epoch
+            },
+            None => {},
+        }
+        if !have_staged { return Err(Khp2Error.InvalidState) }
+        if !digest_ok { return Err(Khp2Error.DigestConflict) }
+        self.staged = None
+        self.record_journal_pre_reserved(Khp2JournalEntry {
+            session_id: self.session_id,
+            generation_id: self.generation_id,
+            tx_id: tx_id,
+            batch_digest: batch_digest,
+            expected_epoch: exp_epoch,
+            committed_epoch: self.root.active_epoch(),
+            state: PatchState.Aborted,
+            acknowledged: false,
+        })
+        self.aborted_count += 1
+        return Ok(())
+    }
+
+    /// Explicit `STATUS(tx, batch_digest)` query for ACK-loss recovery.
+    pub fn query_status(mut self, tx_id: u64, batch_digest: Digest256) -> Result[(PatchState, u64), Khp2Error] {
+        let jidx = self.find_journal_idx(tx_id)
+        if jidx >= 0 {
+            let je = self.journal[jidx]
+            if !digest256_eq(je.batch_digest, batch_digest) {
+                return Err(Khp2Error.DigestConflict)
+            }
+            self.recovered_ack_count += 1
+            return Ok((je.state, je.committed_epoch))
+        }
+        match self.staged {
+            Some(s) => {
+                if s.tx_id == tx_id {
+                    if !digest256_eq(s.batch_digest, batch_digest) {
+                        return Err(Khp2Error.DigestConflict)
+                    }
+                    return Ok((PatchState.Staged, self.root.active_epoch()))
+                }
+            },
+            None => {},
+        }
+        return Ok((PatchState.Indeterminate, self.root.active_epoch()))
+    }
+}

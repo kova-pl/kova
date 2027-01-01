@@ -48,7 +48,7 @@ pub fn sandbox_probe_host() -> SandboxCapabilities {
             supports_seccomp_bpf: true,
             supports_job_object: false,
             confinement_denied_by_host: false,
-            detail: "Linux setrlimit + PR_SET_NO_NEW_PRIVS available (seccomp-bpf profile hook ready)",
+            detail: "Linux setrlimit + PR_SET_NO_NEW_PRIVS + seccomp-bpf filter available",
         }
     }
     if os_name == "windows" {
@@ -91,14 +91,30 @@ pub fn sandbox_select_backend(
     if caps.supports_seccomp_bpf && !caps.confinement_denied_by_host {
         return Ok(SandboxBackend.LinuxSeccomp)
     }
-    if caps.supports_no_new_privs && !caps.confinement_denied_by_host {
-        return Ok(SandboxBackend.LinuxPrctlRlimit)
-    }
     if caps.supports_job_object && !caps.confinement_denied_by_host {
         return Ok(SandboxBackend.WindowsJobObject)
     }
+    // SDD-06 §4.11: `LinuxPrctlRlimit` is ineligible for strict / T3 / T4 confinement.
     if strict {
         return Err(SandboxError.ConfinementUnavailable(caps.detail))
     }
+    if caps.supports_no_new_privs && !caps.confinement_denied_by_host {
+        return Ok(SandboxBackend.LinuxPrctlRlimit)
+    }
     return Ok(SandboxBackend.None)
+}
+
+/// Strict backend selector for T3 CT-JIT and T4 plugin workers.
+/// Always fails closed if `policy.require_os_confinement` is false or no strong
+/// OS confinement backend (Seatbelt / seccomp-bpf / Windows JobObject+AppContainer)
+/// is available. `LinuxPrctlRlimit` and `None` are rejected unconditionally.
+pub fn sandbox_select_ct_backend(
+    policy: SandboxPolicy,
+    caps: SandboxCapabilities,
+) -> Result[SandboxBackend, SandboxError] {
+    policy_validate(policy)?
+    if !policy.require_os_confinement {
+        return Err(SandboxError.InvalidPolicy("CT-JIT worker requires require_os_confinement == true"))
+    }
+    return sandbox_select_backend(policy, caps, true)
 }

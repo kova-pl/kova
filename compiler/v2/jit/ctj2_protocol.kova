@@ -1,0 +1,1131 @@
+//! CTJ2 binary framed IPC wire protocol (SDD-06 §4.1–§4.7).
+//!
+//! Frame layout (all integers little-endian, zero raw pointers):
+//!   [0..4]               magic       = ASCII "CTJ2" (43 54 4A 32)
+//!   [4..6]               major       = 2
+//!   [6]                  opcode      (0x01..0x0D)
+//!   [7]                  flags       (bit 0 = reply, bit 1 = final; bits 2..7 MUST be 0)
+//!   [8..12]              payload_len (0..=CTJ2_MAX_PAYLOAD_BYTES)
+//!   [12..16]             sequence    (monotonic nonzero per endpoint)
+//!   [16..24]             session_id  (nonzero broker-created nonce)
+//!   [24..32]             generation  (nonzero worker generation)
+//!   [32..40]             invocation  (0 for connection-level ops)
+//!   [40..40+payload_len] payload
+//!   [end-4..end]         crc32_le    (IEEE CRC32 over header + payload)
+package v2_jit
+
+import std.collections.{Vec}
+import std.bytes.{from_utf8}
+
+pub const CTJ2_VERSION_MAJOR: u16 = 2
+pub const CTJ2_HEADER_BYTES: i64 = 40
+pub const CTJ2_TRAILER_BYTES: i64 = 4
+pub const CTJ2_MAX_FRAME_BYTES: i64 = 4194304
+pub const CTJ2_MAX_PAYLOAD_BYTES: i64 = 4194260 // 4 MiB - 40B header - 4B CRC32
+pub const CTJ2_MAX_IMAGE_BYTES: i64 = 16777216  // 16 MiB total image cap
+pub const CTJ2_MAX_CHUNK_BYTES: i64 = 4193896
+
+pub const CTJ2_FLAG_REPLY: u8 = 0x01
+pub const CTJ2_FLAG_FINAL: u8 = 0x02
+pub const CTJ2_FLAG_VALID_MASK: u8 = 0x03
+
+// Opcode registry (SDD-06 §4.1 + PING/RESET).
+pub const CTJ2_OP_HELLO: u8 = 0x01
+pub const CTJ2_OP_INSTALL_IMAGE: u8 = 0x02
+pub const CTJ2_OP_INVOKE_REQ: u8 = 0x03
+pub const CTJ2_OP_HOST_QUERY_REQ: u8 = 0x04
+pub const CTJ2_OP_HOST_QUERY_RESP: u8 = 0x05
+pub const CTJ2_OP_INVOKE_RESP: u8 = 0x06
+pub const CTJ2_OP_CANCEL: u8 = 0x07
+pub const CTJ2_OP_STATS: u8 = 0x08
+pub const CTJ2_OP_SHUTDOWN: u8 = 0x09
+pub const CTJ2_OP_EVICT: u8 = 0x0A
+pub const CTJ2_OP_READY: u8 = 0x0B
+pub const CTJ2_OP_PING: u8 = 0x0C
+pub const CTJ2_OP_RESET: u8 = 0x0D
+
+// Required confinement feature bits (SDD-06 §4.2).
+pub const CTJ2_FEAT_FS: u64 = 1 << 0
+pub const CTJ2_FEAT_NET: u64 = 1 << 1
+pub const CTJ2_FEAT_PROC: u64 = 1 << 2
+pub const CTJ2_FEAT_HANDLE_SANITIZE: u64 = 1 << 3
+pub const CTJ2_FEAT_CPU_CAP: u64 = 1 << 4
+pub const CTJ2_FEAT_MEM_CAP: u64 = 1 << 5
+pub const CTJ2_FEAT_WX: u64 = 1 << 6
+pub const CTJ2_FEAT_CANCEL_EP: u64 = 1 << 7
+pub const CTJ2_FEAT_LINUX_FILTERED_EXEC: u64 = 1 << 8
+pub const CTJ2_FEAT_PLUGIN_POLICY: u64 = 1 << 9
+pub const CTJ2_COMPULSORY_FEATURES: u64 = 0xFF
+
+pub const CTJ2_BACKEND_MACOS_SEATBELT: u32 = 1
+pub const CTJ2_BACKEND_LINUX_SECCOMP_LANDLOCK: u32 = 2
+pub const CTJ2_BACKEND_WINDOWS_RESTRICTED: u32 = 3
+
+pub enum Ctj2Error {
+    Truncated,
+    TrailingBytes,
+    BadMagic,
+    VersionMismatch,
+    UnknownOpcode,
+    ReservedFlags,
+    PayloadTooLarge,
+    ChecksumMismatch,
+    InvalidHeaderId,
+    UnexpectedOpcode,
+    InvalidPayload,
+    AuthorityLeak,
+    InvalidUtf8,
+    LimitExceeded,
+    InvalidScopeOrder,
+}
+
+pub fn ctj2_opcode_valid(op: u8) -> bool {
+    return op >= CTJ2_OP_HELLO && op <= CTJ2_OP_RESET
+}
+
+pub struct Ctj2Header {
+    pub major: u16,
+    pub opcode: u8,
+    pub flags: u8,
+    pub payload_len: u32,
+    pub sequence: u32,
+    pub session_id: u64,
+    pub generation: u64,
+    pub invocation_id: u64,
+}
+
+pub struct Ctj2Frame {
+    pub header: Ctj2Header,
+    pub payload: Vec[u8],
+}
+
+pub fn ctj2_encode_frame(header: Ctj2Header, payload: Vec[u8]) -> Result[Vec[u8], Ctj2Error] {
+    if header.major != CTJ2_VERSION_MAJOR {
+        return Err(Ctj2Error.VersionMismatch)
+    }
+    if !ctj2_opcode_valid(header.opcode) {
+        return Err(Ctj2Error.UnknownOpcode)
+    }
+    if (header.flags & (0xFF ^ CTJ2_FLAG_VALID_MASK)) != 0 {
+        return Err(Ctj2Error.ReservedFlags)
+    }
+    if header.sequence == 0 || header.session_id == 0 || header.generation == 0 {
+        return Err(Ctj2Error.InvalidHeaderId)
+    }
+    let plen = payload.len()
+    if plen > CTJ2_MAX_PAYLOAD_BYTES {
+        return Err(Ctj2Error.PayloadTooLarge)
+    }
+    let mut out = Vec[u8].with_capacity(CTJ2_HEADER_BYTES + plen + CTJ2_TRAILER_BYTES)
+    // Exact ASCII magic "CTJ2" = [0x43, 0x54, 0x4A, 0x32]
+    out.push(0x43)
+    out.push(0x54)
+    out.push(0x4A)
+    out.push(0x32)
+    le_push_u16(out, header.major)
+    out.push(header.opcode)
+    out.push(header.flags)
+    le_push_u32(out, builtin.lossy_to[u32](plen))
+    le_push_u32(out, header.sequence)
+    le_push_u64(out, header.session_id)
+    le_push_u64(out, header.generation)
+    le_push_u64(out, header.invocation_id)
+    let mut i: i64 = 0
+    while i < plen {
+        out.push(payload[i])
+        i += 1
+    }
+    let sum = crc32_ieee(out.as_slice())
+    le_push_u32(out, sum)
+    return Ok(out)
+}
+
+pub fn ctj2_decode_frame(buf: Vec[u8]) -> Result[Ctj2Frame, Ctj2Error] {
+    let total = buf.len()
+    if total < CTJ2_HEADER_BYTES + CTJ2_TRAILER_BYTES {
+        return Err(Ctj2Error.Truncated)
+    }
+    if total > CTJ2_MAX_FRAME_BYTES {
+        return Err(Ctj2Error.PayloadTooLarge)
+    }
+    if buf[0] != 0x43 || buf[1] != 0x54 || buf[2] != 0x4A || buf[3] != 0x32 {
+        return Err(Ctj2Error.BadMagic)
+    }
+    let major = le_read_u16(buf, 4)
+    if major != CTJ2_VERSION_MAJOR {
+        return Err(Ctj2Error.VersionMismatch)
+    }
+    let opcode = buf[6]
+    if !ctj2_opcode_valid(opcode) {
+        return Err(Ctj2Error.UnknownOpcode)
+    }
+    let flags = buf[7]
+    if (flags & (0xFF ^ CTJ2_FLAG_VALID_MASK)) != 0 {
+        return Err(Ctj2Error.ReservedFlags)
+    }
+    let plen_u32 = le_read_u32(buf, 8)
+    let plen = builtin.to[i64](plen_u32)
+    if plen > CTJ2_MAX_PAYLOAD_BYTES {
+        return Err(Ctj2Error.PayloadTooLarge)
+    }
+    let expected_total = CTJ2_HEADER_BYTES + plen + CTJ2_TRAILER_BYTES
+    if total < expected_total {
+        return Err(Ctj2Error.Truncated)
+    }
+    if total > expected_total {
+        return Err(Ctj2Error.TrailingBytes)
+    }
+    let seq = le_read_u32(buf, 12)
+    let session_id = le_read_u64(buf, 16)
+    let generation = le_read_u64(buf, 24)
+    let invocation_id = le_read_u64(buf, 32)
+    if seq == 0 || session_id == 0 || generation == 0 {
+        return Err(Ctj2Error.InvalidHeaderId)
+    }
+    let body_end = CTJ2_HEADER_BYTES + plen
+    let expected_crc = le_read_u32(buf, body_end)
+    let actual_crc = crc32_ieee(buf.as_slice()[0..body_end])
+    if expected_crc != actual_crc {
+        return Err(Ctj2Error.ChecksumMismatch)
+    }
+    let mut payload = Vec[u8].with_capacity(plen)
+    let mut i: i64 = 0
+    while i < plen {
+        payload.push(buf[CTJ2_HEADER_BYTES + i])
+        i += 1
+    }
+    return Ok(Ctj2Frame {
+        header: Ctj2Header {
+            major: major,
+            opcode: opcode,
+            flags: flags,
+            payload_len: plen_u32,
+            sequence: seq,
+            session_id: session_id,
+            generation: generation,
+            invocation_id: invocation_id,
+        },
+        payload: payload,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HELLO (req 160B, resp 192B) — SDD-06 §4.2
+// ---------------------------------------------------------------------------
+pub struct Ctj2HelloReq {
+    pub nonce: [16]u8,
+    pub compiler_build: Digest256,
+    pub host_isa_abi: Digest256,
+    pub expected_policy: Digest256,
+    pub host_abi_fuel: Digest256,
+    pub max_frame_bytes: u32,
+    pub scratch_bytes: u32,
+    pub code_cache_bytes: u32,
+    pub required_features: u32,
+}
+
+pub const CTJ2_HELLO_REQ_BYTES: i64 = 160
+pub const CTJ2_HELLO_RESP_BYTES: i64 = 192
+
+pub fn ctj2_encode_hello_req(req: Ctj2HelloReq) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(CTJ2_HELLO_REQ_BYTES)
+    let mut i: i64 = 0
+    while i < 16 { out.push(req.nonce[i]); i += 1 }
+    digest256_copy_into(out, req.compiler_build)
+    digest256_copy_into(out, req.host_isa_abi)
+    digest256_copy_into(out, req.expected_policy)
+    digest256_copy_into(out, req.host_abi_fuel)
+    le_push_u32(out, req.max_frame_bytes)
+    le_push_u32(out, req.scratch_bytes)
+    le_push_u32(out, req.code_cache_bytes)
+    le_push_u32(out, req.required_features)
+    return out
+}
+
+pub fn ctj2_decode_hello_req(buf: Vec[u8]) -> Result[Ctj2HelloReq, Ctj2Error] {
+    if buf.len() != CTJ2_HELLO_REQ_BYTES {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    let mut nonce: [16]u8 = [0; 16]
+    let mut i: i64 = 0
+    while i < 16 { nonce[i] = buf[i]; i += 1 }
+    return Ok(Ctj2HelloReq {
+        nonce: nonce,
+        compiler_build: digest256_read_from(buf, 16),
+        host_isa_abi: digest256_read_from(buf, 48),
+        expected_policy: digest256_read_from(buf, 80),
+        host_abi_fuel: digest256_read_from(buf, 112),
+        max_frame_bytes: le_read_u32(buf, 144),
+        scratch_bytes: le_read_u32(buf, 148),
+        code_cache_bytes: le_read_u32(buf, 152),
+        required_features: le_read_u32(buf, 156),
+    })
+}
+
+pub struct Ctj2HelloResp {
+    pub negotiated: Ctj2HelloReq,
+    pub status: u32,
+    pub backend_id: u32,
+    pub effective_features: u64,
+    pub os_page_size: u32,
+    pub worker_abi_version: u32,
+    pub cpu_used_us: u64,
+}
+
+pub fn ctj2_encode_hello_resp(resp: Ctj2HelloResp) -> Vec[u8] {
+    let mut out = ctj2_encode_hello_req(resp.negotiated)
+    le_push_u32(out, resp.status)
+    le_push_u32(out, resp.backend_id)
+    le_push_u64(out, resp.effective_features)
+    le_push_u32(out, resp.os_page_size)
+    le_push_u32(out, resp.worker_abi_version)
+    le_push_u64(out, resp.cpu_used_us)
+    return out
+}
+
+pub fn ctj2_decode_hello_resp(buf: Vec[u8]) -> Result[Ctj2HelloResp, Ctj2Error] {
+    if buf.len() != CTJ2_HELLO_RESP_BYTES {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    let mut prefix = Vec[u8].with_capacity(CTJ2_HELLO_REQ_BYTES)
+    let mut i: i64 = 0
+    while i < CTJ2_HELLO_REQ_BYTES { prefix.push(buf[i]); i += 1 }
+    let neg = ctj2_decode_hello_req(prefix)?
+    let ver = le_read_u32(buf, 180)
+    if ver != 2 {
+        return Err(Ctj2Error.VersionMismatch)
+    }
+    return Ok(Ctj2HelloResp {
+        negotiated: neg,
+        status: le_read_u32(buf, 160),
+        backend_id: le_read_u32(buf, 164),
+        effective_features: le_read_u64(buf, 168),
+        os_page_size: le_read_u32(buf, 176),
+        worker_abi_version: ver,
+        cpu_used_us: le_read_u64(buf, 184),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// INSTALL_IMAGE (SDD-06 §4.3)
+// ---------------------------------------------------------------------------
+pub struct Ctj2InstallImageReq {
+    pub def_digest: Digest256,
+    pub body_digest: Digest256,
+    pub instance_digest: Digest256,
+    pub closure_digest: Digest256,
+    pub host_isa_digest: Digest256,
+    pub target_sem_digest: Digest256,
+    pub compiler_build_digest: Digest256,
+    pub host_abi_digest: Digest256,
+    pub fuel_digest: Digest256,
+    pub policy_digest: Digest256,
+    pub image_digest: Digest256,
+    pub total_image_bytes: u32,
+    pub chunk_offset: u32,
+    pub encoding: u32, // 1 = AG2
+    pub chunk_bytes: Vec[u8],
+}
+
+pub fn ctj2_encode_install_image_req(req: Ctj2InstallImageReq) -> Result[Vec[u8], Ctj2Error] {
+    if builtin.to[i64](req.total_image_bytes) > CTJ2_MAX_IMAGE_BYTES {
+        return Err(Ctj2Error.PayloadTooLarge)
+    }
+    if req.chunk_bytes.len() > CTJ2_MAX_CHUNK_BYTES {
+        return Err(Ctj2Error.PayloadTooLarge)
+    }
+    if req.encoding != 1 {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    if builtin.to[i64](req.chunk_offset) + req.chunk_bytes.len() > builtin.to[i64](req.total_image_bytes) {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    let mut out = Vec[u8].with_capacity(368 + req.chunk_bytes.len())
+    digest256_copy_into(out, req.def_digest)
+    digest256_copy_into(out, req.body_digest)
+    digest256_copy_into(out, req.instance_digest)
+    digest256_copy_into(out, req.closure_digest)
+    digest256_copy_into(out, req.host_isa_digest)
+    digest256_copy_into(out, req.target_sem_digest)
+    digest256_copy_into(out, req.compiler_build_digest)
+    digest256_copy_into(out, req.host_abi_digest)
+    digest256_copy_into(out, req.fuel_digest)
+    digest256_copy_into(out, req.policy_digest)
+    digest256_copy_into(out, req.image_digest)
+    le_push_u32(out, req.total_image_bytes)
+    le_push_u32(out, req.chunk_offset)
+    le_push_u32(out, req.encoding)
+    push_bytes_lp(out, req.chunk_bytes)
+    return Ok(out)
+}
+
+pub fn ctj2_decode_install_image_req(buf: Vec[u8]) -> Result[Ctj2InstallImageReq, Ctj2Error] {
+    if buf.len() < 368 {
+        return Err(Ctj2Error.Truncated)
+    }
+    let total_bytes = le_read_u32(buf, 352)
+    let offset = le_read_u32(buf, 356)
+    let enc = le_read_u32(buf, 360)
+    let chunk_len = builtin.to[i64](le_read_u32(buf, 364))
+    if enc != 1 || builtin.to[i64](total_bytes) > CTJ2_MAX_IMAGE_BYTES || chunk_len > CTJ2_MAX_CHUNK_BYTES {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    if 368 + chunk_len != buf.len() {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    if builtin.to[i64](offset) + chunk_len > builtin.to[i64](total_bytes) {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    let mut chunk = Vec[u8].with_capacity(chunk_len)
+    let mut i: i64 = 0
+    while i < chunk_len { chunk.push(buf[368 + i]); i += 1 }
+    return Ok(Ctj2InstallImageReq {
+        def_digest: digest256_read_from(buf, 0),
+        body_digest: digest256_read_from(buf, 32),
+        instance_digest: digest256_read_from(buf, 64),
+        closure_digest: digest256_read_from(buf, 96),
+        host_isa_digest: digest256_read_from(buf, 128),
+        target_sem_digest: digest256_read_from(buf, 160),
+        compiler_build_digest: digest256_read_from(buf, 192),
+        host_abi_digest: digest256_read_from(buf, 224),
+        fuel_digest: digest256_read_from(buf, 256),
+        policy_digest: digest256_read_from(buf, 288),
+        image_digest: digest256_read_from(buf, 320),
+        total_image_bytes: total_bytes,
+        chunk_offset: offset,
+        encoding: enc,
+        chunk_bytes: chunk,
+    })
+}
+
+pub struct Ctj2InstallImageResp {
+    pub status: u32,
+    pub accepted_bytes: u32,
+    pub image_id: u64,
+    pub installed_exec_bytes: u64,
+    pub verified_digest: Digest256,
+}
+
+pub const CTJ2_INSTALL_RESP_BYTES: i64 = 56
+
+pub fn ctj2_encode_install_image_resp(resp: Ctj2InstallImageResp) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(CTJ2_INSTALL_RESP_BYTES)
+    le_push_u32(out, resp.status)
+    le_push_u32(out, resp.accepted_bytes)
+    le_push_u64(out, resp.image_id)
+    le_push_u64(out, resp.installed_exec_bytes)
+    digest256_copy_into(out, resp.verified_digest)
+    return out
+}
+
+pub fn ctj2_decode_install_image_resp(buf: Vec[u8]) -> Result[Ctj2InstallImageResp, Ctj2Error] {
+    if buf.len() != CTJ2_INSTALL_RESP_BYTES {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    return Ok(Ctj2InstallImageResp {
+        status: le_read_u32(buf, 0),
+        accepted_bytes: le_read_u32(buf, 4),
+        image_id: le_read_u64(buf, 8),
+        installed_exec_bytes: le_read_u64(buf, 16),
+        verified_digest: digest256_read_from(buf, 24),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// INVOKE_REQ (192B fixed prefix + raw canonical arg bytes) — SDD-06 §4.4
+// ---------------------------------------------------------------------------
+pub struct Ctj2InvokeReq {
+    pub image_id: u64,
+    pub revision_id: u64,
+    pub invocation_kind: u32,
+    pub fuel_schedule_version: u32,
+    pub granted_caps: u64,
+    pub fuel_limit: u64,
+    pub max_depth: u32,
+    pub scratch_limit: u32,
+    pub wall_deadline_ms: u32,
+    pub max_host_queries: u32,
+    pub compiled_key_digest: Digest256,
+    pub authority_digest: Digest256,
+    pub args_digest: Digest256,
+    pub call_span: CtSourceSpan,
+    pub args_blob: Vec[u8],
+}
+
+pub const CTJ2_INVOKE_REQ_PREFIX_BYTES: i64 = 192
+
+pub fn ctj2_encode_invoke_req(req: Ctj2InvokeReq) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(CTJ2_INVOKE_REQ_PREFIX_BYTES + 4 + req.args_blob.len())
+    le_push_u64(out, req.image_id)
+    le_push_u64(out, req.revision_id)
+    le_push_u32(out, req.invocation_kind)
+    le_push_u32(out, req.fuel_schedule_version)
+    le_push_u64(out, req.granted_caps)
+    le_push_u64(out, req.fuel_limit)
+    le_push_u32(out, req.max_depth)
+    le_push_u32(out, req.scratch_limit)
+    le_push_u32(out, req.wall_deadline_ms)
+    le_push_u32(out, req.max_host_queries)
+    digest256_copy_into(out, req.compiled_key_digest)
+    digest256_copy_into(out, req.authority_digest)
+    digest256_copy_into(out, req.args_digest)
+    digest256_copy_into(out, req.call_span.source_digest)
+    le_push_u32(out, req.call_span.byte_start)
+    le_push_u32(out, req.call_span.byte_length)
+    push_bytes_lp(out, req.args_blob)
+    return out
+}
+
+pub fn ctj2_decode_invoke_req(buf: Vec[u8]) -> Result[Ctj2InvokeReq, Ctj2Error] {
+    if buf.len() < CTJ2_INVOKE_REQ_PREFIX_BYTES + 4 {
+        return Err(Ctj2Error.Truncated)
+    }
+    let blob_len = builtin.to[i64](le_read_u32(buf, CTJ2_INVOKE_REQ_PREFIX_BYTES))
+    if CTJ2_INVOKE_REQ_PREFIX_BYTES + 4 + blob_len != buf.len() {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    let mut blob = Vec[u8].with_capacity(blob_len)
+    let mut i: i64 = 0
+    while i < blob_len { blob.push(buf[CTJ2_INVOKE_REQ_PREFIX_BYTES + 4 + i]); i += 1 }
+    return Ok(Ctj2InvokeReq {
+        image_id: le_read_u64(buf, 0),
+        revision_id: le_read_u64(buf, 8),
+        invocation_kind: le_read_u32(buf, 16),
+        fuel_schedule_version: le_read_u32(buf, 20),
+        granted_caps: le_read_u64(buf, 24),
+        fuel_limit: le_read_u64(buf, 32),
+        max_depth: le_read_u32(buf, 40),
+        scratch_limit: le_read_u32(buf, 44),
+        wall_deadline_ms: le_read_u32(buf, 48),
+        max_host_queries: le_read_u32(buf, 52),
+        compiled_key_digest: digest256_read_from(buf, 56),
+        authority_digest: digest256_read_from(buf, 88),
+        args_digest: digest256_read_from(buf, 120),
+        call_span: CtSourceSpan {
+            source_digest: digest256_read_from(buf, 152),
+            byte_start: le_read_u32(buf, 184),
+            byte_length: le_read_u32(buf, 188),
+        },
+        args_blob: blob,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HOST_QUERY_REQ (80B fixed prefix + args) / HOST_QUERY_RESP — SDD-06 §4.5
+// ---------------------------------------------------------------------------
+pub struct Ctj2HostQueryReq {
+    pub query_seq: u32,
+    pub query_kind: u16,
+    pub authority_id: u32,
+    pub projection: u16,
+    pub subject: Digest256,
+    pub qualifier: Digest256,
+    pub arguments: Vec[u8],
+}
+
+pub const CTJ2_HOST_QUERY_PREFIX_BYTES: i64 = 80
+
+pub fn ctj2_encode_host_query_req(req: Ctj2HostQueryReq) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(CTJ2_HOST_QUERY_PREFIX_BYTES + 4 + req.arguments.len())
+    le_push_u32(out, req.query_seq)
+    le_push_u16(out, req.query_kind)
+    le_push_u16(out, 0)
+    le_push_u32(out, req.authority_id)
+    le_push_u16(out, req.projection)
+    le_push_u16(out, 0)
+    digest256_copy_into(out, req.subject)
+    digest256_copy_into(out, req.qualifier)
+    push_bytes_lp(out, req.arguments)
+    return out
+}
+
+pub fn ctj2_decode_host_query_req(buf: Vec[u8]) -> Result[Ctj2HostQueryReq, Ctj2Error] {
+    if buf.len() < CTJ2_HOST_QUERY_PREFIX_BYTES + 4 {
+        return Err(Ctj2Error.Truncated)
+    }
+    let arg_len = builtin.to[i64](le_read_u32(buf, CTJ2_HOST_QUERY_PREFIX_BYTES))
+    if CTJ2_HOST_QUERY_PREFIX_BYTES + 4 + arg_len != buf.len() {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    let mut args = Vec[u8].with_capacity(arg_len)
+    let mut i: i64 = 0
+    while i < arg_len { args.push(buf[CTJ2_HOST_QUERY_PREFIX_BYTES + 4 + i]); i += 1 }
+    return Ok(Ctj2HostQueryReq {
+        query_seq: le_read_u32(buf, 0),
+        query_kind: le_read_u16(buf, 4),
+        authority_id: le_read_u32(buf, 8),
+        projection: le_read_u16(buf, 12),
+        subject: digest256_read_from(buf, 16),
+        qualifier: digest256_read_from(buf, 48),
+        arguments: args,
+    })
+}
+
+pub fn encode_read_dep(mut out: Vec[u8], dep: CtReadDep) -> void {
+    le_push_u16(out, dep.dependency_kind)
+    le_push_u16(out, dep.subkind)
+    digest256_copy_into(out, dep.subject)
+    digest256_copy_into(out, dep.qualifier)
+    out.push(dep.present)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    digest256_copy_into(out, dep.observed_digest)
+}
+
+pub fn decode_read_dep(buf: Vec[u8], off: i64) -> Result[CtReadDep, Ctj2Error] {
+    if off + CT_READ_DEP_WIRE_BYTES > buf.len() {
+        return Err(Ctj2Error.Truncated)
+    }
+    let present = buf[off + 68]
+    if present > 1 {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    return Ok(CtReadDep {
+        dependency_kind: le_read_u16(buf, off),
+        subkind: le_read_u16(buf, off + 2),
+        subject: digest256_read_from(buf, off + 4),
+        qualifier: digest256_read_from(buf, off + 36),
+        present: present,
+        observed_digest: digest256_read_from(buf, off + 72),
+    })
+}
+
+pub fn encode_wire_value(mut out: Vec[u8], v: CtWireValue) -> void {
+    out.push(v.tag)
+    out.push(v.flags)
+    le_push_u16(out, 0)
+    push_bytes_lp(out, v.payload)
+}
+
+pub fn decode_wire_value(buf: Vec[u8], off: i64) -> Result[(CtWireValue, i64), Ctj2Error] {
+    if off + 8 > buf.len() {
+        return Err(Ctj2Error.Truncated)
+    }
+    let tag = buf[off]
+    if tag > CT_VAL_ENUM {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    let flags = buf[off + 1]
+    let plen = builtin.to[i64](le_read_u32(buf, off + 4))
+    if off + 8 + plen > buf.len() {
+        return Err(Ctj2Error.Truncated)
+    }
+    let mut p = Vec[u8].with_capacity(plen)
+    let mut i: i64 = 0
+    while i < plen { p.push(buf[off + 8 + i]); i += 1 }
+    return Ok((CtWireValue { tag: tag, flags: flags, payload: p }, off + 8 + plen))
+}
+
+pub struct Ctj2HostQueryResp {
+    pub query_seq: u32,
+    pub status: u32,
+    pub present: u8,
+    pub observed_digest: Digest256,
+    pub observation: CtReadDep,
+    pub result: CtWireValue,
+}
+
+pub fn ctj2_encode_host_query_resp(resp: Ctj2HostQueryResp) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(160 + resp.result.payload.len())
+    le_push_u32(out, resp.query_seq)
+    le_push_u32(out, resp.status)
+    out.push(resp.present)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    digest256_copy_into(out, resp.observed_digest)
+    encode_read_dep(out, resp.observation)
+    encode_wire_value(out, resp.result)
+    return out
+}
+
+pub fn ctj2_decode_host_query_resp(buf: Vec[u8]) -> Result[Ctj2HostQueryResp, Ctj2Error] {
+    if buf.len() < 44 + CT_READ_DEP_WIRE_BYTES + 8 {
+        return Err(Ctj2Error.Truncated)
+    }
+    let present = buf[8]
+    if present > 1 {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    let obs = decode_read_dep(buf, 44)?
+    let (val, next_off) = decode_wire_value(buf, 44 + CT_READ_DEP_WIRE_BYTES)?
+    if next_off != buf.len() {
+        return Err(Ctj2Error.TrailingBytes)
+    }
+    return Ok(Ctj2HostQueryResp {
+        query_seq: le_read_u32(buf, 0),
+        status: le_read_u32(buf, 4),
+        present: present,
+        observed_digest: digest256_read_from(buf, 12),
+        observation: obs,
+        result: val,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// INVOKE_RESP (104B fixed prefix + result + 4 variable vectors) — SDD-06 §4.6
+// Order: result:Value, hygiene:V<HygieneScope>, tokens:V<Token>,
+//        diagnostics:V<Diagnostic>, reads:V<ReadDep>
+// ---------------------------------------------------------------------------
+pub const CTJ2_MAX_HYGIENE_SCOPES: i64 = 4096
+pub const CTJ2_MAX_TOKENS: i64 = 65536
+pub const CTJ2_MAX_TOKEN_SPELLING_BYTES: i64 = 1048576 // 1 MiB
+pub const CTJ2_MAX_DIAGNOSTICS: i64 = 256
+pub const CTJ2_MAX_LABELS_PER_DIAG: i64 = 32
+pub const CTJ2_MAX_DIAG_MSG_BYTES: i64 = 8192
+pub const CTJ2_MAX_READ_DEPS: i64 = 4096
+pub const CTJ2_HYGIENE_SCOPE_BYTES: i64 = 56 // 4 + 4 + 1 + 3 + 40 + 4
+
+pub struct Ctj2HygieneScope {
+    pub scope_id: u32,
+    pub parent_id: u32,
+    pub flavor: u8, // 0=input, 1=call_site, 2=def_site, 3=fresh_generated
+    pub definition_site: CtSourceSpan,
+    pub expansion_ordinal: u32,
+}
+
+pub struct Ctj2Token {
+    pub kind: u16,
+    pub flags: u16,
+    pub scope_id: u32,
+    pub origin: CtSourceSpan,
+    pub spelling: String,
+}
+
+pub struct Ctj2DiagLabel {
+    pub span: CtSourceSpan,
+    pub text: String,
+}
+
+pub struct Ctj2Diagnostic {
+    pub severity: u8,
+    pub code: u32,
+    pub primary: CtSourceSpan,
+    pub message: String,
+    pub labels: Vec[Ctj2DiagLabel],
+    pub notes: Vec[String],
+}
+
+fn encode_span(mut out: Vec[u8], sp: CtSourceSpan) -> void {
+    digest256_copy_into(out, sp.source_digest)
+    le_push_u32(out, sp.byte_start)
+    le_push_u32(out, sp.byte_length)
+}
+
+fn decode_span(buf: Vec[u8], off: i64) -> Result[(CtSourceSpan, i64), Ctj2Error] {
+    if off + 40 > buf.len() {
+        return Err(Ctj2Error.Truncated)
+    }
+    return Ok((CtSourceSpan {
+        source_digest: digest256_read_from(buf, off),
+        byte_start: le_read_u32(buf, off + 32),
+        byte_length: le_read_u32(buf, off + 36),
+    }, off + 40))
+}
+
+fn decode_utf8_lp(buf: Vec[u8], off: i64, max_bytes: i64) -> Result[(String, i64), Ctj2Error] {
+    if off + 4 > buf.len() {
+        return Err(Ctj2Error.Truncated)
+    }
+    let slen = builtin.to[i64](le_read_u32(buf, off))
+    if max_bytes > 0 && slen > max_bytes {
+        return Err(Ctj2Error.LimitExceeded)
+    }
+    let start = off + 4
+    if start + slen > buf.len() {
+        return Err(Ctj2Error.Truncated)
+    }
+    let s = from_utf8(buf.as_slice()[start..(start + slen)]) catch {
+        return Err(Ctj2Error.InvalidUtf8)
+    }
+    return Ok((s, start + slen))
+}
+
+pub struct Ctj2InvokeResp {
+    pub status: CtTerminalStatus,
+    pub peak_depth: u32,
+    pub fuel_used: u64,
+    pub peak_scratch_bytes: u32,
+    pub trap_code: u32,
+    pub primary_span: CtSourceSpan,
+    pub read_set_digest: Digest256,
+    pub revision_id: u64,
+    pub result: CtWireValue,
+    pub hygiene: Vec[Ctj2HygieneScope],
+    pub tokens: Vec[Ctj2Token],
+    pub diagnostics: Vec[Ctj2Diagnostic],
+    pub reads: Vec[CtReadDep],
+}
+
+pub const CTJ2_INVOKE_RESP_PREFIX_BYTES: i64 = 104
+
+pub fn ctj2_encode_invoke_resp(resp: Ctj2InvokeResp) -> Result[Vec[u8], Ctj2Error] {
+    // SDD-06 §4.4: An invocation result cannot export a tag-7 authority reference.
+    if resp.result.tag == CT_VAL_AUTHORITY_REF {
+        return Err(Ctj2Error.AuthorityLeak)
+    }
+    if resp.hygiene.len() > CTJ2_MAX_HYGIENE_SCOPES {
+        return Err(Ctj2Error.LimitExceeded)
+    }
+    if resp.tokens.len() > CTJ2_MAX_TOKENS {
+        return Err(Ctj2Error.LimitExceeded)
+    }
+    if resp.diagnostics.len() > CTJ2_MAX_DIAGNOSTICS {
+        return Err(Ctj2Error.LimitExceeded)
+    }
+    if resp.reads.len() > CTJ2_MAX_READ_DEPS {
+        return Err(Ctj2Error.LimitExceeded)
+    }
+    let mut out = Vec[u8].with_capacity(CTJ2_INVOKE_RESP_PREFIX_BYTES + 64 + resp.result.payload.len() + resp.reads.len() * CT_READ_DEP_WIRE_BYTES)
+    le_push_u32(out, ct_status_code(resp.status))
+    le_push_u32(out, resp.peak_depth)
+    le_push_u64(out, resp.fuel_used)
+    le_push_u32(out, resp.peak_scratch_bytes)
+    le_push_u32(out, resp.trap_code)
+    encode_span(out, resp.primary_span)
+    digest256_copy_into(out, resp.read_set_digest)
+    le_push_u64(out, resp.revision_id)
+    encode_wire_value(out, resp.result)
+
+    // 1. hygiene: V<HygieneScope>
+    le_push_u32(out, builtin.lossy_to[u32](resp.hygiene.len()))
+    let mut hi: i64 = 0
+    while hi < resp.hygiene.len() {
+        let hs = resp.hygiene[hi]
+        if hs.flavor > 3 {
+            return Err(Ctj2Error.InvalidPayload)
+        }
+        if hs.flavor == 3 && hs.parent_id >= hs.scope_id && hs.scope_id != 0 {
+            return Err(Ctj2Error.InvalidScopeOrder)
+        }
+        le_push_u32(out, hs.scope_id)
+        le_push_u32(out, hs.parent_id)
+        out.push(hs.flavor)
+        out.push(0)
+        out.push(0)
+        out.push(0)
+        encode_span(out, hs.definition_site)
+        le_push_u32(out, hs.expansion_ordinal)
+        hi += 1
+    }
+
+    // 2. tokens: V<Token>
+    le_push_u32(out, builtin.lossy_to[u32](resp.tokens.len()))
+    let mut spelling_total: i64 = 0
+    let mut ti: i64 = 0
+    while ti < resp.tokens.len() {
+        let sp_len = resp.tokens[ti].spelling.as_bytes().len()
+        spelling_total += sp_len
+        if spelling_total > CTJ2_MAX_TOKEN_SPELLING_BYTES {
+            return Err(Ctj2Error.LimitExceeded)
+        }
+        le_push_u16(out, resp.tokens[ti].kind)
+        le_push_u16(out, resp.tokens[ti].flags)
+        le_push_u32(out, resp.tokens[ti].scope_id)
+        encode_span(out, resp.tokens[ti].origin)
+        push_string_lp(out, resp.tokens[ti].spelling)
+        ti += 1
+    }
+
+    // 3. diagnostics: V<Diagnostic>
+    le_push_u32(out, builtin.lossy_to[u32](resp.diagnostics.len()))
+    let mut di: i64 = 0
+    while di < resp.diagnostics.len() {
+        let msg_len = resp.diagnostics[di].message.as_bytes().len()
+        if msg_len > CTJ2_MAX_DIAG_MSG_BYTES {
+            return Err(Ctj2Error.LimitExceeded)
+        }
+        if resp.diagnostics[di].labels.len() > CTJ2_MAX_LABELS_PER_DIAG {
+            return Err(Ctj2Error.LimitExceeded)
+        }
+        if resp.diagnostics[di].notes.len() > CTJ2_MAX_LABELS_PER_DIAG {
+            return Err(Ctj2Error.LimitExceeded)
+        }
+        out.push(resp.diagnostics[di].severity)
+        out.push(0)
+        out.push(0)
+        out.push(0)
+        le_push_u32(out, resp.diagnostics[di].code)
+        encode_span(out, resp.diagnostics[di].primary)
+        push_string_lp(out, resp.diagnostics[di].message)
+        le_push_u32(out, builtin.lossy_to[u32](resp.diagnostics[di].labels.len()))
+        let mut li: i64 = 0
+        while li < resp.diagnostics[di].labels.len() {
+            if resp.diagnostics[di].labels[li].text.as_bytes().len() > CTJ2_MAX_DIAG_MSG_BYTES {
+                return Err(Ctj2Error.LimitExceeded)
+            }
+            encode_span(out, resp.diagnostics[di].labels[li].span)
+            push_string_lp(out, resp.diagnostics[di].labels[li].text)
+            li += 1
+        }
+        le_push_u32(out, builtin.lossy_to[u32](resp.diagnostics[di].notes.len()))
+        let mut ni: i64 = 0
+        while ni < resp.diagnostics[di].notes.len() {
+            if resp.diagnostics[di].notes[ni].as_bytes().len() > CTJ2_MAX_DIAG_MSG_BYTES {
+                return Err(Ctj2Error.LimitExceeded)
+            }
+            push_string_lp(out, resp.diagnostics[di].notes[ni])
+            ni += 1
+        }
+        di += 1
+    }
+
+    // 4. reads: V<ReadDep>
+    le_push_u32(out, builtin.lossy_to[u32](resp.reads.len()))
+    let mut i: i64 = 0
+    while i < resp.reads.len() {
+        encode_read_dep(out, resp.reads[i])
+        i += 1
+    }
+
+    if out.len() > CTJ2_MAX_PAYLOAD_BYTES {
+        return Err(Ctj2Error.PayloadTooLarge)
+    }
+    return Ok(out)
+}
+
+pub fn ctj2_decode_invoke_resp(buf: Vec[u8]) -> Result[Ctj2InvokeResp, Ctj2Error] {
+    if buf.len() > CTJ2_MAX_PAYLOAD_BYTES {
+        return Err(Ctj2Error.PayloadTooLarge)
+    }
+    if buf.len() < CTJ2_INVOKE_RESP_PREFIX_BYTES + 24 {
+        return Err(Ctj2Error.Truncated)
+    }
+    let status_code = le_read_u32(buf, 0)
+    if status_code > 9 {
+        return Err(Ctj2Error.InvalidPayload)
+    }
+    let (primary_span, _) = decode_span(buf, 24)?
+    let (val, mut off) = decode_wire_value(buf, CTJ2_INVOKE_RESP_PREFIX_BYTES)?
+    if val.tag == CT_VAL_AUTHORITY_REF {
+        return Err(Ctj2Error.AuthorityLeak)
+    }
+
+    // 1. hygiene: V<HygieneScope>
+    if off + 4 > buf.len() { return Err(Ctj2Error.Truncated) }
+    let hygiene_count = builtin.to[i64](le_read_u32(buf, off))
+    off += 4
+    if hygiene_count > CTJ2_MAX_HYGIENE_SCOPES {
+        return Err(Ctj2Error.LimitExceeded)
+    }
+    if hygiene_count > (buf.len() - off) / CTJ2_HYGIENE_SCOPE_BYTES {
+        return Err(Ctj2Error.Truncated)
+    }
+    let mut hygiene = Vec[Ctj2HygieneScope].with_capacity(hygiene_count)
+    let mut hi: i64 = 0
+    while hi < hygiene_count {
+        let sid = le_read_u32(buf, off)
+        let pid = le_read_u32(buf, off + 4)
+        let flavor = buf[off + 8]
+        if flavor > 3 { return Err(Ctj2Error.InvalidPayload) }
+        if flavor == 3 && pid >= sid && sid != 0 {
+            return Err(Ctj2Error.InvalidScopeOrder)
+        }
+        let (def_site, _) = decode_span(buf, off + 12)?
+        let ord = le_read_u32(buf, off + 52)
+        hygiene.push(Ctj2HygieneScope {
+            scope_id: sid,
+            parent_id: pid,
+            flavor: flavor,
+            definition_site: def_site,
+            expansion_ordinal: ord,
+        })
+        off += CTJ2_HYGIENE_SCOPE_BYTES
+        hi += 1
+    }
+
+    // 2. tokens: V<Token>
+    if off + 4 > buf.len() { return Err(Ctj2Error.Truncated) }
+    let token_count = builtin.to[i64](le_read_u32(buf, off))
+    off += 4
+    if token_count > CTJ2_MAX_TOKENS {
+        return Err(Ctj2Error.LimitExceeded)
+    }
+    let mut tokens = Vec[Ctj2Token].with_capacity(token_count)
+    let mut spelling_total: i64 = 0
+    let mut ti: i64 = 0
+    while ti < token_count {
+        if off + 48 > buf.len() { return Err(Ctj2Error.Truncated) }
+        let kind = le_read_u16(buf, off)
+        let flags = le_read_u16(buf, off + 2)
+        let scope_id = le_read_u32(buf, off + 4)
+        let (origin, off_sp) = decode_span(buf, off + 8)?
+        let (spelling, off_next) = decode_utf8_lp(buf, off_sp, CTJ2_MAX_TOKEN_SPELLING_BYTES)?
+        spelling_total += spelling.as_bytes().len()
+        if spelling_total > CTJ2_MAX_TOKEN_SPELLING_BYTES {
+            return Err(Ctj2Error.LimitExceeded)
+        }
+        tokens.push(Ctj2Token {
+            kind: kind,
+            flags: flags,
+            scope_id: scope_id,
+            origin: origin,
+            spelling: spelling,
+        })
+        off = off_next
+        ti += 1
+    }
+
+    // 3. diagnostics: V<Diagnostic>
+    if off + 4 > buf.len() { return Err(Ctj2Error.Truncated) }
+    let diag_count = builtin.to[i64](le_read_u32(buf, off))
+    off += 4
+    if diag_count > CTJ2_MAX_DIAGNOSTICS {
+        return Err(Ctj2Error.LimitExceeded)
+    }
+    let mut diagnostics = Vec[Ctj2Diagnostic].with_capacity(diag_count)
+    let mut di: i64 = 0
+    while di < diag_count {
+        if off + 48 > buf.len() { return Err(Ctj2Error.Truncated) }
+        let sev = buf[off]
+        let code = le_read_u32(buf, off + 4)
+        let (primary, off_p) = decode_span(buf, off + 8)?
+        let (msg, off_m) = decode_utf8_lp(buf, off_p, CTJ2_MAX_DIAG_MSG_BYTES)?
+        off = off_m
+        if off + 4 > buf.len() { return Err(Ctj2Error.Truncated) }
+        let label_count = builtin.to[i64](le_read_u32(buf, off))
+        off += 4
+        if label_count > CTJ2_MAX_LABELS_PER_DIAG {
+            return Err(Ctj2Error.LimitExceeded)
+        }
+        let mut labels = Vec[Ctj2DiagLabel].with_capacity(label_count)
+        let mut li: i64 = 0
+        while li < label_count {
+            let (lspan, off_ls) = decode_span(buf, off)?
+            let (ltext, off_lt) = decode_utf8_lp(buf, off_ls, CTJ2_MAX_DIAG_MSG_BYTES)?
+            labels.push(Ctj2DiagLabel { span: lspan, text: ltext })
+            off = off_lt
+            li += 1
+        }
+        if off + 4 > buf.len() { return Err(Ctj2Error.Truncated) }
+        let note_count = builtin.to[i64](le_read_u32(buf, off))
+        off += 4
+        if note_count > CTJ2_MAX_LABELS_PER_DIAG {
+            return Err(Ctj2Error.LimitExceeded)
+        }
+        let mut notes = Vec[String].with_capacity(note_count)
+        let mut ni: i64 = 0
+        while ni < note_count {
+            let (ntext, off_nt) = decode_utf8_lp(buf, off, CTJ2_MAX_DIAG_MSG_BYTES)?
+            notes.push(ntext)
+            off = off_nt
+            ni += 1
+        }
+        diagnostics.push(Ctj2Diagnostic {
+            severity: sev,
+            code: code,
+            primary: primary,
+            message: msg,
+            labels: move labels,
+            notes: move notes,
+        })
+        di += 1
+    }
+
+    // 4. reads: V<ReadDep>
+    if off + 4 > buf.len() { return Err(Ctj2Error.Truncated) }
+    let read_count = builtin.to[i64](le_read_u32(buf, off))
+    off += 4
+    if read_count > CTJ2_MAX_READ_DEPS {
+        return Err(Ctj2Error.LimitExceeded)
+    }
+    if read_count > (buf.len() - off) / CT_READ_DEP_WIRE_BYTES {
+        return Err(Ctj2Error.Truncated)
+    }
+    let mut reads = Vec[CtReadDep].with_capacity(read_count)
+    let mut ri: i64 = 0
+    while ri < read_count {
+        let dep = decode_read_dep(buf, off)?
+        reads.push(dep)
+        off += CT_READ_DEP_WIRE_BYTES
+        ri += 1
+    }
+
+    // Strict exact payload exhaustion: no trailing bytes allowed!
+    if off != buf.len() {
+        return Err(Ctj2Error.TrailingBytes)
+    }
+
+    return Ok(Ctj2InvokeResp {
+        status: ct_status_from_code(status_code),
+        peak_depth: le_read_u32(buf, 4),
+        fuel_used: le_read_u64(buf, 8),
+        peak_scratch_bytes: le_read_u32(buf, 16),
+        trap_code: le_read_u32(buf, 20),
+        primary_span: primary_span,
+        read_set_digest: digest256_read_from(buf, 64),
+        revision_id: le_read_u64(buf, 96),
+        result: val,
+        hygiene: move hygiene,
+        tokens: move tokens,
+        diagnostics: move diagnostics,
+        reads: move reads,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Control messages: PING / RESET / SHUTDOWN (16B each)
+// ---------------------------------------------------------------------------
+pub struct Ctj2PingPayload {
+    pub nonce: u64,
+    pub timestamp_ns: u64,
+}
+
+pub fn ctj2_encode_ping(p: Ctj2PingPayload) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(16)
+    le_push_u64(out, p.nonce)
+    le_push_u64(out, p.timestamp_ns)
+    return out
+}
+
+pub fn ctj2_decode_ping(buf: Vec[u8]) -> Result[Ctj2PingPayload, Ctj2Error] {
+    if buf.len() != 16 { return Err(Ctj2Error.InvalidPayload) }
+    return Ok(Ctj2PingPayload { nonce: le_read_u64(buf, 0), timestamp_ns: le_read_u64(buf, 8) })
+}
+
+pub struct Ctj2ResetPayload {
+    pub expected_generation: u64,
+    pub reason: u32,
+    pub scrub_code_cache: u32,
+}
+
+pub fn ctj2_encode_reset(p: Ctj2ResetPayload) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(16)
+    le_push_u64(out, p.expected_generation)
+    le_push_u32(out, p.reason)
+    le_push_u32(out, p.scrub_code_cache)
+    return out
+}
+
+pub fn ctj2_decode_reset(buf: Vec[u8]) -> Result[Ctj2ResetPayload, Ctj2Error] {
+    if buf.len() != 16 { return Err(Ctj2Error.InvalidPayload) }
+    return Ok(Ctj2ResetPayload {
+        expected_generation: le_read_u64(buf, 0),
+        reason: le_read_u32(buf, 8),
+        scrub_code_cache: le_read_u32(buf, 12),
+    })
+}
+
+pub struct Ctj2ShutdownPayload {
+    pub reason: u32,
+    pub grace_ms: u32,
+    pub completed_calls: u64,
+}
+
+pub fn ctj2_encode_shutdown(p: Ctj2ShutdownPayload) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(16)
+    le_push_u32(out, p.reason)
+    le_push_u32(out, p.grace_ms)
+    le_push_u64(out, p.completed_calls)
+    return out
+}
+
+pub fn ctj2_decode_shutdown(buf: Vec[u8]) -> Result[Ctj2ShutdownPayload, Ctj2Error] {
+    if buf.len() != 16 { return Err(Ctj2Error.InvalidPayload) }
+    return Ok(Ctj2ShutdownPayload {
+        reason: le_read_u32(buf, 0),
+        grace_ms: le_read_u32(buf, 4),
+        completed_calls: le_read_u64(buf, 8),
+    })
+}

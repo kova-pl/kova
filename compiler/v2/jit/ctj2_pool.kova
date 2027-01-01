@@ -1,0 +1,580 @@
+//! Separate Semantic Result Cache vs Native Code Cache, and CT-JIT worker pool
+//! state machine (`Spawning -> Handshaking -> Idle -> Executing -> Poisoned -> Reaped`).
+//! (SDD-06 §3.2, §3.3, §4.8).
+package v2_jit
+
+import std.collections.{Vec}
+
+pub const CT_POOL_MAX_CODE_BYTES_PER_WORKER: u64 = 33554432 // 32 MiB
+pub const CT_POOL_MAX_CALLS_PER_WORKER: u64 = 10000
+
+// ---------------------------------------------------------------------------
+// 1. Semantic Result Cache (argument-sensitive, deterministic successes only)
+// ---------------------------------------------------------------------------
+pub struct SemanticKeyInput {
+    pub semantics_version: u32,
+    pub def_key: Digest256,
+    pub body_digest: Digest256,
+    pub instance_key: Digest256,
+    pub canonical_args: Vec[u8],
+    pub target_digest: Digest256,
+    pub invocation_kind: u32,
+    pub effective_caps: u64,
+    pub authority_domain: Digest256,
+    pub expansion_context: Digest256,
+    pub fuel_schedule_digest: Digest256,
+}
+
+pub fn compute_semantic_key(inp: SemanticKeyInput) -> Digest256 {
+    let mut buf = Vec[u8].with_capacity(280 + inp.canonical_args.len())
+    le_push_u32(buf, inp.semantics_version)
+    digest256_copy_into(buf, inp.def_key)
+    digest256_copy_into(buf, inp.body_digest)
+    digest256_copy_into(buf, inp.instance_key)
+    push_bytes_lp(buf, inp.canonical_args)
+    digest256_copy_into(buf, inp.target_digest)
+    le_push_u32(buf, inp.invocation_kind)
+    le_push_u64(buf, inp.effective_caps)
+    digest256_copy_into(buf, inp.authority_domain)
+    digest256_copy_into(buf, inp.expansion_context)
+    digest256_copy_into(buf, inp.fuel_schedule_digest)
+    return sha256_tagged("kova.ct.semantic.v2", buf.as_slice())
+}
+
+pub struct SemanticCacheEntry {
+    pub key: Digest256,
+    pub value: CtWireValue,
+    pub fuel_used: u64,
+    pub peak_depth: u32,
+    pub output_bytes: u64,
+    pub read_set_digest: Digest256,
+    pub reads: Vec[CtReadDep],
+}
+
+pub struct SemanticResultCache {
+    pub entries: Vec[SemanticCacheEntry],
+    pub max_entries: i64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl SemanticResultCache {
+    pub fn new(max_entries: i64) -> SemanticResultCache {
+        return SemanticResultCache {
+            entries: Vec[SemanticCacheEntry].new(),
+            max_entries: if max_entries > 0 { max_entries } else { 256 },
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Only deterministic `Success` outcomes enter the semantic cache (SDD-06 §4.8).
+    pub fn insert_if_cacheable(
+        mut self,
+        status: CtTerminalStatus,
+        move entry: SemanticCacheEntry,
+    ) -> bool {
+        if ct_status_code(status) != 0 {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if digest256_eq(self.entries[i].key, entry.key) {
+                self.entries.set(i, move entry)
+                return true
+            }
+            i += 1
+        }
+        if self.entries.len() >= self.max_entries {
+            self.entries.remove(0)
+        }
+        self.entries.push(move entry)
+        return true
+    }
+
+    /// Revalidate read-set digest and normalized fuel/depth/output limits before
+    /// returning a cached semantic result. `0` for fuel/depth normalizes to the
+    /// default schedule cap (`1_000_000` / `128`), NEVER unlimited.
+    pub fn lookup(
+        mut self,
+        key: Digest256,
+        expected_read_set_digest: Digest256,
+        fuel_budget: u64,
+        depth_budget: u32,
+        max_output_bytes: u64,
+    ) -> Option[CtWireValue] {
+        let eff_fuel = normalize_fuel_budget(fuel_budget)
+        let eff_depth = normalize_depth_budget(depth_budget)
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if digest256_eq(self.entries[i].key, key) {
+                if !digest256_eq(self.entries[i].read_set_digest, expected_read_set_digest) {
+                    self.misses += 1
+                    return None
+                }
+                if self.entries[i].fuel_used > eff_fuel {
+                    self.misses += 1
+                    return None
+                }
+                if self.entries[i].peak_depth > eff_depth {
+                    self.misses += 1
+                    return None
+                }
+                if max_output_bytes > 0 && self.entries[i].output_bytes > max_output_bytes {
+                    self.misses += 1
+                    return None
+                }
+                self.hits += 1
+                return Some(CtWireValue {
+                    tag: self.entries[i].value.tag,
+                    flags: self.entries[i].value.flags,
+                    payload: clone_bytes(self.entries[i].value.payload),
+                })
+            }
+            i += 1
+        }
+        self.misses += 1
+        return None
+    }
+
+    pub fn clear(mut self) -> void {
+        self.entries.clear()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Native Code Cache (argument-independent, per-worker generation)
+// ---------------------------------------------------------------------------
+pub struct CompiledKeyInput {
+    pub def_key: Digest256,
+    pub body_digest: Digest256,
+    pub instance_key: Digest256,
+    pub closure_digest: Digest256,
+    pub host_isa_digest: Digest256,
+    pub target_sem_digest: Digest256,
+    pub compiler_build_digest: Digest256,
+    pub host_abi_digest: Digest256,
+    pub fuel_digest: Digest256,
+    pub policy_digest: Digest256,
+}
+
+/// Excludes runtime invocation arguments (SDD-06 §4.8).
+pub fn compute_compiled_key(inp: CompiledKeyInput) -> Digest256 {
+    let mut buf = Vec[u8].with_capacity(320)
+    digest256_copy_into(buf, inp.def_key)
+    digest256_copy_into(buf, inp.body_digest)
+    digest256_copy_into(buf, inp.instance_key)
+    digest256_copy_into(buf, inp.closure_digest)
+    digest256_copy_into(buf, inp.host_isa_digest)
+    digest256_copy_into(buf, inp.target_sem_digest)
+    digest256_copy_into(buf, inp.compiler_build_digest)
+    digest256_copy_into(buf, inp.host_abi_digest)
+    digest256_copy_into(buf, inp.fuel_digest)
+    digest256_copy_into(buf, inp.policy_digest)
+    return sha256_tagged("kova.ct.native.v2", buf.as_slice())
+}
+
+pub struct NativeCodeEntry {
+    pub key: Digest256,
+    pub worker_generation: u64,
+    pub image_id: u64,
+    pub code_bytes: u64,
+    pub last_used_tick: u64,
+    pub pin_count: u32,
+}
+
+pub struct NativeCodeCache {
+    pub entries: Vec[NativeCodeEntry],
+    pub max_code_bytes: u64,
+    pub used_code_bytes: u64,
+    pub tick: u64,
+    pub evictions: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl NativeCodeCache {
+    pub fn new(max_code_bytes: u64) -> NativeCodeCache {
+        return NativeCodeCache {
+            entries: Vec[NativeCodeEntry].new(),
+            max_code_bytes: if max_code_bytes > 0 { max_code_bytes } else { CT_POOL_MAX_CODE_BYTES_PER_WORKER },
+            used_code_bytes: 0,
+            tick: 1,
+            evictions: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn lookup(mut self, worker_gen: u64, key: Digest256) -> Option[u64] {
+        self.tick += 1
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let mut e = self.entries[i]
+            if e.worker_generation == worker_gen && digest256_eq(e.key, key) {
+                e.last_used_tick = self.tick
+                self.entries.set(i, e)
+                self.hits += 1
+                return Some(e.image_id)
+            }
+            i += 1
+        }
+        self.misses += 1
+        return None
+    }
+
+    pub fn contains_image(self, worker_gen: u64, image_id: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries[i].worker_generation == worker_gen && self.entries[i].image_id == image_id {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn pin_image(mut self, worker_gen: u64, image_id: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries[i].worker_generation == worker_gen && self.entries[i].image_id == image_id {
+                let mut e = self.entries[i]
+                e.pin_count += 1
+                self.entries.set(i, e)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn unpin_image(mut self, worker_gen: u64, image_id: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries[i].worker_generation == worker_gen && self.entries[i].image_id == image_id {
+                let mut e = self.entries[i]
+                if e.pin_count > 0 {
+                    e.pin_count -= 1
+                }
+                self.entries.set(i, e)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn image_pin_count(self, worker_gen: u64, image_id: u64) -> u32 {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries[i].worker_generation == worker_gen && self.entries[i].image_id == image_id {
+                return self.entries[i].pin_count
+            }
+            i += 1
+        }
+        return 0
+    }
+
+    pub fn evict_lru_one(mut self) -> bool {
+        let mut best: i64 = -1
+        let mut best_tick: u64 = 0xFFFFFFFFFFFFFFFF
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            // NEVER evict any pinned / actively executing image.
+            if self.entries[i].pin_count == 0 && self.entries[i].last_used_tick < best_tick {
+                best_tick = self.entries[i].last_used_tick
+                best = i
+            }
+            i += 1
+        }
+        if best < 0 {
+            return false
+        }
+        let evicted_bytes = self.entries[best].code_bytes
+        let _ = self.entries.remove(best)
+        self.used_code_bytes -= evicted_bytes
+        self.evictions += 1
+        return true
+    }
+
+    pub fn insert(mut self, worker_gen: u64, key: Digest256, image_id: u64, code_bytes: u64) -> bool {
+        if code_bytes > self.max_code_bytes {
+            return false
+        }
+        while self.used_code_bytes + code_bytes > self.max_code_bytes {
+            if !self.evict_lru_one() {
+                return false
+            }
+        }
+        self.tick += 1
+        self.entries.push(NativeCodeEntry {
+            key: key,
+            worker_generation: worker_gen,
+            image_id: image_id,
+            code_bytes: code_bytes,
+            last_used_tick: self.tick,
+            pin_count: 0,
+        })
+        self.used_code_bytes += code_bytes
+        return true
+    }
+
+    pub fn purge_generation(mut self, worker_gen: u64) -> u64 {
+        let mut reclaimed: u64 = 0
+        let mut i: i64 = self.entries.len() - 1
+        while i >= 0 {
+            if self.entries[i].worker_generation == worker_gen {
+                let rem_bytes = self.entries[i].code_bytes
+                let _ = self.entries.remove(i)
+                reclaimed += rem_bytes
+            }
+            i -= 1
+        }
+        self.used_code_bytes -= reclaimed
+        return reclaimed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. CT Worker Pool state machine:
+//    Spawning -> Handshaking -> Idle -> Executing -> Poisoned -> Reaped
+// ---------------------------------------------------------------------------
+pub enum CtPoolError {
+    InvalidTransition,
+    SlotOutOfRange,
+    PoolFull,
+    ConfinementNotVerified,
+    WorkerPoisoned,
+    WorkerReaped,
+    ImageRejected,
+    GenerationMismatch,
+}
+
+pub struct CtWorkerSlot {
+    pub slot_id: u32,
+    pub generation: u64,
+    pub state: CtWorkerState,
+    pub confinement_verified: bool,
+    pub active_invocation: u64,
+    pub active_image_id: u64,
+    pub completed_calls: u64,
+    pub poison_code: u32,
+    pub policy_digest: Digest256,
+    pub next_image_id: u64,
+}
+
+pub struct CtWorkerPool {
+    pub slots: Vec[CtWorkerSlot],
+    pub max_workers: i64,
+    pub next_generation: u64,
+    pub next_invocation: u64,
+    pub native_cache: NativeCodeCache,
+    pub semantic_cache: SemanticResultCache,
+}
+
+impl CtWorkerPool {
+    pub fn new(max_workers: i64, max_code_bytes: u64, max_semantic_entries: i64) -> CtWorkerPool {
+        return CtWorkerPool {
+            slots: Vec[CtWorkerSlot].new(),
+            max_workers: if max_workers > 0 { max_workers } else { 2 },
+            next_generation: 1,
+            next_invocation: 1,
+            native_cache: NativeCodeCache.new(max_code_bytes),
+            semantic_cache: SemanticResultCache.new(max_semantic_entries),
+        }
+    }
+
+    pub fn spawn_slot(mut self, policy_digest: Digest256) -> Result[i64, CtPoolError] {
+        if self.slots.len() >= self.max_workers {
+            return Err(CtPoolError.PoolFull)
+        }
+        let idx = self.slots.len()
+        let gen = self.next_generation
+        self.next_generation += 1
+        self.slots.push(CtWorkerSlot {
+            slot_id: builtin.lossy_to[u32](idx),
+            generation: gen,
+            state: CtWorkerState.Spawning,
+            confinement_verified: false,
+            active_invocation: 0,
+            active_image_id: 0,
+            completed_calls: 0,
+            poison_code: 0,
+            policy_digest: policy_digest,
+            next_image_id: 1,
+        })
+        return Ok(idx)
+    }
+
+    pub fn begin_handshake(mut self, idx: i64) -> Result[void, CtPoolError] {
+        if idx < 0 || idx >= self.slots.len() { return Err(CtPoolError.SlotOutOfRange) }
+        let mut s = self.slots[idx]
+        match s.state {
+            CtWorkerState.Spawning => {},
+            _ => return Err(CtPoolError.InvalidTransition),
+        }
+        s.state = CtWorkerState.Handshaking
+        self.slots.set(idx, s)
+        return Ok(())
+    }
+
+    /// Fail-closed: refuses transition to `Idle` unless OS confinement was verified.
+    pub fn complete_handshake(
+        mut self,
+        idx: i64,
+        confinement_verified: bool,
+        required_features: u64,
+    ) -> Result[void, CtPoolError] {
+        if idx < 0 || idx >= self.slots.len() { return Err(CtPoolError.SlotOutOfRange) }
+        let mut s = self.slots[idx]
+        match s.state {
+            CtWorkerState.Handshaking => {},
+            _ => return Err(CtPoolError.InvalidTransition),
+        }
+        if !confinement_verified || (required_features & CTJ2_COMPULSORY_FEATURES) != CTJ2_COMPULSORY_FEATURES {
+            s.state = CtWorkerState.Poisoned
+            s.poison_code = 1 // confinement verification failed during HELLO
+            self.slots.set(idx, s)
+            return Err(CtPoolError.ConfinementNotVerified)
+        }
+        s.confinement_verified = true
+        s.state = CtWorkerState.Idle
+        self.slots.set(idx, s)
+        return Ok(())
+    }
+
+    pub fn install_image(mut self, idx: i64, compiled_key: Digest256, code_bytes: u64) -> Result[u64, CtPoolError] {
+        if idx < 0 || idx >= self.slots.len() { return Err(CtPoolError.SlotOutOfRange) }
+        let mut s = self.slots[idx]
+        match s.state {
+            CtWorkerState.Idle => {},
+            _ => return Err(CtPoolError.InvalidTransition),
+        }
+        if !s.confinement_verified {
+            return Err(CtPoolError.ConfinementNotVerified)
+        }
+        match self.native_cache.lookup(s.generation, compiled_key) {
+            Some(existing_id) => return Ok(existing_id),
+            None => {},
+        }
+        let img_id = s.next_image_id
+        s.next_image_id += 1
+        if !self.native_cache.insert(s.generation, compiled_key, img_id, code_bytes) {
+            return Err(CtPoolError.ImageRejected)
+        }
+        self.slots.set(idx, s)
+        return Ok(img_id)
+    }
+
+    /// Transition `Idle -> Executing`, pinning `(generation, image_id)` against
+    /// LRU eviction for the full execution + scrub window.
+    pub fn begin_execute(mut self, idx: i64, image_id: u64) -> Result[u64, CtPoolError] {
+        if idx < 0 || idx >= self.slots.len() { return Err(CtPoolError.SlotOutOfRange) }
+        let mut s = self.slots[idx]
+        match s.state {
+            CtWorkerState.Idle => {},
+            CtWorkerState.Poisoned => return Err(CtPoolError.WorkerPoisoned),
+            CtWorkerState.Reaped => return Err(CtPoolError.WorkerReaped),
+            _ => return Err(CtPoolError.InvalidTransition),
+        }
+        if !s.confinement_verified {
+            return Err(CtPoolError.ConfinementNotVerified)
+        }
+        if !self.native_cache.pin_image(s.generation, image_id) {
+            return Err(CtPoolError.ImageRejected)
+        }
+        let inv = self.next_invocation
+        self.next_invocation += 1
+        s.active_invocation = inv
+        s.active_image_id = image_id
+        s.state = CtWorkerState.Executing
+        self.slots.set(idx, s)
+        return Ok(inv)
+    }
+
+    pub fn complete_execute(mut self, idx: i64, invocation_id: u64, scrub_ok: bool) -> Result[void, CtPoolError] {
+        if idx < 0 || idx >= self.slots.len() { return Err(CtPoolError.SlotOutOfRange) }
+        let mut s = self.slots[idx]
+        match s.state {
+            CtWorkerState.Executing => {},
+            _ => return Err(CtPoolError.InvalidTransition),
+        }
+        if s.active_invocation != invocation_id {
+            s.state = CtWorkerState.Poisoned
+            s.poison_code = 2 // invocation_id mismatch
+            self.slots.set(idx, s)
+            return Err(CtPoolError.GenerationMismatch)
+        }
+        if s.active_image_id != 0 {
+            let _ = self.native_cache.unpin_image(s.generation, s.active_image_id)
+            s.active_image_id = 0
+        }
+        s.active_invocation = 0
+        s.completed_calls += 1
+        if !scrub_ok {
+            s.state = CtWorkerState.Poisoned
+            s.poison_code = 3 // scrub failed after execution
+            self.slots.set(idx, s)
+            return Err(CtPoolError.WorkerPoisoned)
+        }
+        s.state = CtWorkerState.Idle
+        self.slots.set(idx, s)
+        return Ok(())
+    }
+
+    pub fn poison_slot(mut self, idx: i64, reason: String) -> Result[void, CtPoolError] {
+        if idx < 0 || idx >= self.slots.len() { return Err(CtPoolError.SlotOutOfRange) }
+        let mut s = self.slots[idx]
+        match s.state {
+            CtWorkerState.Reaped => return Err(CtPoolError.WorkerReaped),
+            _ => {},
+        }
+        s.state = CtWorkerState.Poisoned
+        s.active_invocation = 0
+        let _ = reason
+        s.poison_code = 4 // external poison
+        self.slots.set(idx, s)
+        return Ok(())
+    }
+
+    /// Reap a poisoned or idle slot, purging all worker-local native code cache entries.
+    pub fn reap_slot(mut self, idx: i64) -> Result[u64, CtPoolError] {
+        if idx < 0 || idx >= self.slots.len() { return Err(CtPoolError.SlotOutOfRange) }
+        let mut s = self.slots[idx]
+        match s.state {
+            CtWorkerState.Poisoned => {},
+            CtWorkerState.Idle => {},
+            _ => return Err(CtPoolError.InvalidTransition),
+        }
+        let reclaimed = self.native_cache.purge_generation(s.generation)
+        s.state = CtWorkerState.Reaped
+        s.confinement_verified = false
+        s.active_invocation = 0
+        s.active_image_id = 0
+        self.slots.set(idx, s)
+        return Ok(reclaimed)
+    }
+
+    /// Respawn a reaped slot with a strictly new worker generation.
+    pub fn respawn_slot(mut self, idx: i64, policy_digest: Digest256) -> Result[u64, CtPoolError] {
+        if idx < 0 || idx >= self.slots.len() { return Err(CtPoolError.SlotOutOfRange) }
+        let mut s = self.slots[idx]
+        match s.state {
+            CtWorkerState.Reaped => {},
+            _ => return Err(CtPoolError.InvalidTransition),
+        }
+        let gen = self.next_generation
+        self.next_generation += 1
+        s.generation = gen
+        s.state = CtWorkerState.Spawning
+        s.confinement_verified = false
+        s.active_invocation = 0
+        s.active_image_id = 0
+        s.completed_calls = 0
+        s.poison_code = 0
+        s.policy_digest = policy_digest
+        s.next_image_id = 1
+        self.slots.set(idx, s)
+        return Ok(gen)
+    }
+}

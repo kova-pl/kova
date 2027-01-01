@@ -30,7 +30,368 @@ extern "C" fn sandbox_init(profile: String, flags: u64, errorbuf: *mut i64) -> i
 @cfg(target_os: "macos")
 extern "C" fn sandbox_free_error(errorbuf: i64) -> void
 
+@cfg(target_os: "macos")
+extern "C" fn open(path: String, oflag: i32, mode: i32) -> i32
+
+@cfg(target_os: "macos")
+extern "C" fn close(fd: i32) -> i32
+
+@cfg(target_os: "macos")
+extern "C" fn __error() -> *const i32
+
+@cfg(target_os: "linux")
+extern "C" fn syscall(num: i64, arg1: i64, arg2: i64, arg3: i64) -> i64
+
+@cfg(target_os: "linux")
+extern "C" fn open(path: String, oflag: i32, mode: i32) -> i32
+
+@cfg(target_os: "linux")
+extern "C" fn close(fd: i32) -> i32
+
+@cfg(target_os: "linux")
+extern "C" fn __errno_location() -> *const i32
+
 const MIB_BYTES: u64 = 1048576
+
+// POSIX error codes for negative confinement probes.
+pub const PROBE_ERRNO_EPERM: i32 = 1
+pub const PROBE_ERRNO_EACCES: i32 = 13
+
+// Linux seccomp-bpf constants (uapi/linux/bpf_common.h, uapi/linux/seccomp.h, uapi/linux/audit.h).
+pub const AUDIT_ARCH_X86_64: u32 = 0xC000003E
+pub const AUDIT_ARCH_AARCH64: u32 = 0xC00000B7
+pub const SECCOMP_SET_MODE_FILTER: i64 = 1
+pub const PR_SET_NO_NEW_PRIVS: i32 = 38
+pub const PR_SET_SECCOMP: i32 = 22
+pub const SECCOMP_MODE_FILTER: u64 = 2
+pub const SYS_SECCOMP_X86_64: i64 = 317
+pub const SYS_SECCOMP_AARCH64: i64 = 277
+
+pub const BPF_LD_W_ABS: u16 = 0x20
+pub const BPF_JMP_JEQ_K: u16 = 0x15
+pub const BPF_JMP_JGE_K: u16 = 0x35
+pub const BPF_JMP_JGT_K: u16 = 0x25
+pub const BPF_JMP_JSET_K: u16 = 0x45
+pub const BPF_RET_K: u16 = 0x06
+
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x80000000
+pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF0000
+
+// struct seccomp_data offsets:
+//   nr:   u32 at 0
+//   arch: u32 at 4
+//   args: [6]u64 at 16 (arg0 lo=16, hi=20; arg1 lo=24, hi=28; arg2 lo=32, hi=36)
+const SECCOMP_DATA_NR_OFFSET: u32 = 0
+const SECCOMP_DATA_ARCH_OFFSET: u32 = 4
+const SECCOMP_DATA_ARG0_LO: u32 = 16
+const SECCOMP_DATA_ARG0_HI: u32 = 20
+const SECCOMP_DATA_ARG1_LO: u32 = 24
+const SECCOMP_DATA_ARG2_LO: u32 = 32
+const SECCOMP_DATA_ARG2_HI: u32 = 36
+
+// Windows Job Object limit flags (winnt.h).
+pub const JOB_OBJECT_LIMIT_PROCESS_TIME: u32 = 0x00000002
+pub const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x00000100
+pub const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x00000008
+pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x00002000
+
+@repr(.c)
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+@repr(.c)
+pub struct SockFprog {
+    pub len: u16,
+    pub filter: *const SockFilter,
+}
+
+/// Platform-independent description of a Windows Job Object + restricted token/AppContainer guard.
+pub struct WindowsJobLimits {
+    pub active_process_limit: u32,
+    pub kill_on_job_close: bool,
+    pub disallow_breakaway: bool,
+    pub memory_limit_bytes: u64,
+    pub cpu_limit_100ns: u64,
+    pub limit_flags: u32,
+    pub restricted_token: bool,
+    pub low_integrity: bool,
+    pub app_container: bool,
+    pub handle_list_explicit: bool,
+}
+
+pub fn windows_job_limits_for_policy(policy: SandboxPolicy) -> WindowsJobLimits {
+    let mem_bytes = if policy.memory_limit_mib > 0 {
+        builtin.lossy_to[u64](policy.memory_limit_mib) * MIB_BYTES
+    } else {
+        0
+    }
+    let cpu_100ns = if policy.cpu_limit_ms > 0 {
+        builtin.lossy_to[u64](policy.cpu_limit_ms) * 10000
+    } else {
+        0
+    }
+    let mut flags: u32 = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if mem_bytes > 0 {
+        flags = flags | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    }
+    if cpu_100ns > 0 {
+        flags = flags | JOB_OBJECT_LIMIT_PROCESS_TIME
+    }
+    return WindowsJobLimits {
+        active_process_limit: 1,
+        kill_on_job_close: true,
+        disallow_breakaway: true,
+        memory_limit_bytes: mem_bytes,
+        cpu_limit_100ns: cpu_100ns,
+        limit_flags: flags,
+        restricted_token: true,
+        low_integrity: true,
+        app_container: true,
+        handle_list_explicit: true,
+    }
+}
+
+fn bpf_stmt(code: u16, k: u32) -> SockFilter {
+    return SockFilter { code: code, jt: 0, jf: 0, k: k }
+}
+
+fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
+    return SockFilter { code: code, jt: jt, jf: jf, k: k }
+}
+
+/// Build a Linux seccomp-bpf allowlist for pure compute + IPC pipe syscalls
+/// (`read`, `write`, `exit`, `exit_group`, `brk`, `mmap`, `mprotect`,
+/// `clock_gettime`, `rt_sigreturn`). All other syscalls and wrong-arch calls
+/// (including x32 ABI on x86-64) terminate with `SECCOMP_RET_KILL_PROCESS`.
+pub fn build_linux_seccomp_bpf(arch: u32) -> Vec[SockFilter] {
+    let mut out = Vec[SockFilter].new()
+    // 0: load seccomp_data.arch
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFFSET))
+    // 1: if arch == expected, skip kill
+    out.push(bpf_jump(BPF_JMP_JEQ_K, arch, 1, 0))
+    // 2: kill wrong arch
+    out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS))
+    // 3: load seccomp_data.nr
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET))
+
+    let mut allowed = Vec[u32].new()
+    if arch == AUDIT_ARCH_AARCH64 {
+        allowed.push(63)  // read
+        allowed.push(64)  // write
+        allowed.push(93)  // exit
+        allowed.push(94)  // exit_group
+        allowed.push(113) // clock_gettime
+        allowed.push(139) // rt_sigreturn
+        allowed.push(214) // brk
+        allowed.push(222) // mmap
+        allowed.push(226) // mprotect
+    } else if arch == AUDIT_ARCH_X86_64 {
+        // Reject x32 ABI syscalls (bit 30 set)
+        out.push(bpf_jump(BPF_JMP_JGE_K, 0x40000000, 0, 1))
+        out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS))
+        allowed.push(0)   // read
+        allowed.push(1)   // write
+        allowed.push(9)   // mmap
+        allowed.push(10)  // mprotect
+        allowed.push(12)  // brk
+        allowed.push(15)  // rt_sigreturn
+        allowed.push(60)  // exit
+        allowed.push(228) // clock_gettime
+        allowed.push(231) // exit_group
+    } else {
+        // Unknown architecture: fail closed with unconditional KILL.
+        out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS))
+        return out
+    }
+
+    let n = allowed.len()
+    let mut i: i64 = 0
+    while i < n {
+        // Allow instruction sits at index `cur + 1`, default kill sits at end.
+        let remaining_to_kill = n - i
+        out.push(bpf_jump(BPF_JMP_JEQ_K, allowed[i], 0, 1))
+        out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW))
+        let _ = remaining_to_kill
+        i += 1
+    }
+    // Default deny: kill process.
+    out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS))
+    return out
+}
+
+/// Build the strict SDD-06 §4.11.2 post-confinement CT worker seccomp-bpf filter:
+/// - `read` restricted to FD 3 (command) or FD 5 (cancellation), max 4 MiB
+/// - `write` restricted to FD 4 (reply), max 4 MiB
+/// - `clock_gettime`, `rt_sigreturn`, `exit`, `exit_group`
+/// - `mprotect` restricted to `PROT_READ | PROT_EXEC` (5) inside `[exec_lo, exec_hi)` when non-empty
+pub fn build_linux_strict_ct_seccomp_bpf(arch: u32, exec_lo: u64, exec_hi: u64) -> Vec[SockFilter] {
+    let mut out = Vec[SockFilter].new()
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFFSET))
+    out.push(bpf_jump(BPF_JMP_JEQ_K, arch, 1, 0))
+    out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS))
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET))
+
+    let nr_read: u32 = if arch == AUDIT_ARCH_AARCH64 {
+        63
+    } else if arch == AUDIT_ARCH_X86_64 {
+        out.push(bpf_jump(BPF_JMP_JGE_K, 0x40000000, 0, 1))
+        out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS))
+        0
+    } else {
+        out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS))
+        return out
+    }
+    let nr_write: u32 = if arch == AUDIT_ARCH_AARCH64 { 64 } else { 1 }
+    let nr_exit: u32 = if arch == AUDIT_ARCH_AARCH64 { 93 } else { 60 }
+    let nr_exit_group: u32 = if arch == AUDIT_ARCH_AARCH64 { 94 } else { 231 }
+    let nr_clock_gettime: u32 = if arch == AUDIT_ARCH_AARCH64 { 113 } else { 228 }
+    let nr_rt_sigreturn: u32 = if arch == AUDIT_ARCH_AARCH64 { 139 } else { 15 }
+    let nr_mprotect: u32 = if arch == AUDIT_ARCH_AARCH64 { 226 } else { 10 }
+
+    // Unconditional safe lifecycle syscalls
+    let mut simple = Vec[u32].new()
+    simple.push(nr_exit)
+    simple.push(nr_exit_group)
+    simple.push(nr_clock_gettime)
+    simple.push(nr_rt_sigreturn)
+    let mut i: i64 = 0
+    while i < simple.len() {
+        out.push(bpf_jump(BPF_JMP_JEQ_K, simple[i], 0, 1))
+        out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW))
+        i += 1
+    }
+
+    // read(fd, buf, count): allow only fd == 3 or fd == 5, count_hi == 0, count_lo <= 4 MiB
+    // +0: JEQ nr_read, jt=0 (+1), jf=11 (+12 = write block)
+    out.push(bpf_jump(BPF_JMP_JEQ_K, nr_read, 0, 11))
+    // +1: LD ARG0_HI
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_HI))
+    // +2: JEQ 0, jt=0 (+3), jf=8 (+11 = kill)
+    out.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 8))
+    // +3: LD ARG0_LO
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_LO))
+    // +4: JEQ 3, jt=1 (+6), jf=0 (+5)
+    out.push(bpf_jump(BPF_JMP_JEQ_K, 3, 1, 0))
+    // +5: JEQ 5, jt=0 (+6), jf=5 (+11 = kill)
+    out.push(bpf_jump(BPF_JMP_JEQ_K, 5, 0, 5))
+    // +6: LD ARG2_HI
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG2_HI))
+    // +7: JEQ 0, jt=0 (+8), jf=3 (+11 = kill)
+    out.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 3))
+    // +8: LD ARG2_LO
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG2_LO))
+    // +9: JGT 4194304, jt=1 (+11 = kill), jf=0 (+10 = allow)
+    out.push(bpf_jump(BPF_JMP_JGT_K, 4194304, 1, 0))
+    // +10: RET ALLOW
+    out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW))
+    // +11: RET KILL
+    out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS))
+
+    // +12: Reload nr for write check
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET))
+    // write(fd, buf, count): allow only fd == 4, count_hi == 0, count_lo <= 4 MiB
+    // +0: JEQ nr_write, jt=0 (+1), jf=10 (+11 = next block)
+    out.push(bpf_jump(BPF_JMP_JEQ_K, nr_write, 0, 10))
+    // +1: LD ARG0_HI
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_HI))
+    // +2: JEQ 0, jt=0 (+3), jf=7 (+10 = kill)
+    out.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 7))
+    // +3: LD ARG0_LO
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_LO))
+    // +4: JEQ 4, jt=0 (+5), jf=5 (+10 = kill)
+    out.push(bpf_jump(BPF_JMP_JEQ_K, 4, 0, 5))
+    // +5: LD ARG2_HI
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG2_HI))
+    // +6: JEQ 0, jt=0 (+7), jf=3 (+10 = kill)
+    out.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 3))
+    // +7: LD ARG2_LO
+    out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG2_LO))
+    // +8: JGT 4194304, jt=1 (+10 = kill), jf=0 (+9 = allow)
+    out.push(bpf_jump(BPF_JMP_JGT_K, 4194304, 1, 0))
+    // +9: RET ALLOW
+    out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW))
+    // +10: RET KILL
+    out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS))
+
+    // Optional bounded mprotect(addr, len, PROT_READ | PROT_EXEC) inside [exec_lo, exec_hi)
+    if exec_hi > exec_lo && exec_lo != 0 {
+        let lo_word = builtin.lossy_to[u32](exec_lo & 0xFFFFFFFF)
+        let lo_hi = builtin.lossy_to[u32](exec_lo >> 32)
+        let hi_word = builtin.lossy_to[u32](exec_hi & 0xFFFFFFFF)
+        let hi_hi = builtin.lossy_to[u32](exec_hi >> 32)
+        // +0: LD nr
+        out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET))
+        // +1: JEQ nr_mprotect, jt=0 (+2), jf=12 (+14 = final kill)
+        out.push(bpf_jump(BPF_JMP_JEQ_K, nr_mprotect, 0, 12))
+        // +2: LD ARG2_LO (prot == PROT_READ|PROT_EXEC == 5)
+        out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG2_LO))
+        // +3: JEQ 5, jt=0 (+4), jf=10 (+14 = kill)
+        out.push(bpf_jump(BPF_JMP_JEQ_K, 5, 0, 10))
+        // +4: LD ARG1_LO (len <= 65536 OS page)
+        out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG1_LO))
+        // +5: JGT 65536, jt=8 (+14 = kill), jf=0 (+6)
+        out.push(bpf_jump(BPF_JMP_JGT_K, 65536, 8, 0))
+        // +6: LD ARG0_HI
+        out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_HI))
+        // +7: JEQ lo_hi, jt=0 (+8), jf=6 (+14 = kill)
+        out.push(bpf_jump(BPF_JMP_JEQ_K, lo_hi, 0, 6))
+        // +8: LD ARG0_HI
+        out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_HI))
+        // +9: JEQ hi_hi, jt=0 (+10), jf=4 (+14 = kill)
+        out.push(bpf_jump(BPF_JMP_JEQ_K, hi_hi, 0, 4))
+        // +10: LD ARG0_LO
+        out.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_LO))
+        // +11: JGE lo_word, jt=0 (+12), jf=2 (+14 = kill)
+        out.push(bpf_jump(BPF_JMP_JGE_K, lo_word, 0, 2))
+        // +12: JGT hi_word, jt=1 (+14 = kill), jf=0 (+13 = allow)
+        out.push(bpf_jump(BPF_JMP_JGT_K, hi_word, 1, 0))
+        // +13: RET ALLOW
+        out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW))
+    }
+
+    // Final default deny: kill process.
+    out.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS))
+    return out
+}
+
+/// Sanity-check a generated Linux seccomp-bpf program before installation or in tests.
+pub fn validate_linux_seccomp_bpf(prog: []SockFilter) -> bool {
+    let n = prog.len()
+    if n < 4 || n > 4096 {
+        return false
+    }
+    // Must load seccomp_data.arch first
+    if prog[0].code != BPF_LD_W_ABS || prog[0].k != SECCOMP_DATA_ARCH_OFFSET {
+        return false
+    }
+    // Must guard arch mismatch with a KILL branch
+    if prog[1].code != BPF_JMP_JEQ_K || prog[2].code != BPF_RET_K || prog[2].k != SECCOMP_RET_KILL_PROCESS {
+        return false
+    }
+    // Must terminate with default-kill
+    if prog[n - 1].code != BPF_RET_K || prog[n - 1].k != SECCOMP_RET_KILL_PROCESS {
+        return false
+    }
+    // Verify all forward jumps stay strictly inside program bounds.
+    let mut i: i64 = 0
+    while i < n {
+        let insn = prog[i]
+        let is_jmp = insn.code == BPF_JMP_JEQ_K || insn.code == BPF_JMP_JGE_K || insn.code == BPF_JMP_JGT_K || insn.code == BPF_JMP_JSET_K
+        if is_jmp {
+            let t = i + 1 + builtin.to[i64](insn.jt)
+            let f = i + 1 + builtin.to[i64](insn.jf)
+            if t >= n || f >= n {
+                return false
+            }
+        }
+        i += 1
+    }
+    return true
+}
 
 /// Result of launching a confined child command through `kova_sandbox`.
 pub struct ConfinedOutcome {
@@ -152,7 +513,57 @@ pub fn apply_rlimits(policy: SandboxPolicy) -> Result[void, SandboxError] {
     return Err(SandboxError.Unsupported)
 }
 
+/// Result of negative OS confinement probe (`open("/etc/hosts", 0)`).
+pub struct NegativeProbeResult {
+    pub denied: bool,
+    pub fd: i32,
+    pub errno_code: i32,
+}
+
+/// Run the negative filesystem probe (`open("/etc/hosts", O_RDONLY)`) inside the
+/// current process. Under a confined CT worker this MUST fail with EPERM or EACCES.
+@cfg(target_os: "macos")
+pub fn run_fs_negative_probe() -> NegativeProbeResult {
+    let fd = unsafe { open("/etc/hosts", 0, 0) }
+    if fd >= 0 {
+        let _ = unsafe { close(fd) }
+        return NegativeProbeResult { denied: false, fd: fd, errno_code: 0 }
+    }
+    let errp = unsafe { __error() }
+    let err = unsafe { *errp }
+    let is_denied = err == PROBE_ERRNO_EPERM || err == PROBE_ERRNO_EACCES
+    return NegativeProbeResult { denied: is_denied, fd: fd, errno_code: err }
+}
+
+@cfg(target_os: "linux")
+pub fn run_fs_negative_probe() -> NegativeProbeResult {
+    let fd = unsafe { open("/etc/hosts", 0, 0) }
+    if fd >= 0 {
+        let _ = unsafe { close(fd) }
+        return NegativeProbeResult { denied: false, fd: fd, errno_code: 0 }
+    }
+    let errp = unsafe { __errno_location() }
+    let err = unsafe { *errp }
+    let is_denied = err == PROBE_ERRNO_EPERM || err == PROBE_ERRNO_EACCES
+    return NegativeProbeResult { denied: is_denied, fd: fd, errno_code: err }
+}
+
+@cfg(target_os: "windows")
+pub fn run_fs_negative_probe() -> NegativeProbeResult {
+    return NegativeProbeResult { denied: false, fd: -1, errno_code: 0 }
+}
+
+/// Fail-closed wrapper asserting the negative filesystem probe was denied.
+pub fn verify_confinement_negative_probe() -> Result[NegativeProbeResult, SandboxError] {
+    let res = run_fs_negative_probe()
+    if !res.denied {
+        return Err(SandboxError.ApplyFailed("negative probe failed: /etc/hosts was not denied with EPERM/EACCES"))
+    }
+    return Ok(res)
+}
+
 /// Apply irreversible OS confinement to the current worker process.
+/// On macOS: `setrlimit` + Seatbelt deny-default profile + mandatory negative probe.
 @cfg(target_os: "macos")
 pub fn apply_self_confinement(policy: SandboxPolicy) -> Result[SandboxBackend, SandboxError] {
     apply_rlimits(policy)?
@@ -166,24 +577,64 @@ pub fn apply_self_confinement(policy: SandboxPolicy) -> Result[SandboxBackend, S
         }
         return Err(SandboxError.ApplyFailed("macOS sandbox_init failed"))
     }
+    if policy.deny_fs_read {
+        let _ = verify_confinement_negative_probe()?
+    }
     return Ok(SandboxBackend.MacosSeatbelt)
 }
 
 @cfg(target_os: "linux")
-pub fn apply_self_confinement(policy: SandboxPolicy) -> Result[SandboxBackend, SandboxError] {
-    apply_rlimits(policy)?
-    // PR_SET_NO_NEW_PRIVS = 38
-    let rc = unsafe { prctl(38, 1, 0, 0, 0) }
-    if rc != 0 {
-        return Err(SandboxError.ApplyFailed("prctl(PR_SET_NO_NEW_PRIVS) failed"))
-    }
-    return Ok(SandboxBackend.LinuxPrctlRlimit)
+@cfg(target_arch: "aarch64")
+fn linux_audit_arch() -> u32 {
+    return AUDIT_ARCH_AARCH64
 }
 
+@cfg(target_os: "linux")
+@cfg(target_arch: "x86_64")
+fn linux_audit_arch() -> u32 {
+    return AUDIT_ARCH_X86_64
+}
+
+/// On Linux: `setrlimit` + `prctl(PR_SET_NO_NEW_PRIVS)` + real `seccomp-bpf` allowlist.
+/// Fails closed if `seccomp` filter installation is rejected by the kernel.
+@cfg(target_os: "linux")
+pub fn apply_self_confinement(policy: SandboxPolicy) -> Result[SandboxBackend, SandboxError] {
+    apply_rlimits(policy)?
+    let rc_nnp = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }
+    if rc_nnp != 0 {
+        return Err(SandboxError.ApplyFailed("prctl(PR_SET_NO_NEW_PRIVS) failed"))
+    }
+    let arch = linux_audit_arch()
+    let mut filter = build_linux_seccomp_bpf(arch)
+    if !validate_linux_seccomp_bpf(filter.as_slice()) {
+        return Err(SandboxError.ApplyFailed("invalid Linux seccomp-bpf program"))
+    }
+    let prog = SockFprog {
+        len: builtin.lossy_to[u16](filter.len()),
+        filter: filter.as_ptr(),
+    }
+    let sys_nr: i64 = if arch == AUDIT_ARCH_AARCH64 { SYS_SECCOMP_AARCH64 } else { SYS_SECCOMP_X86_64 }
+    let rc_sc = unsafe { syscall(sys_nr, SECCOMP_SET_MODE_FILTER, 0, builtin.lossy_to[i64](builtin.stack_addr(prog))) }
+    if rc_sc != 0 {
+        let rc_prctl = unsafe { prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, builtin.lossy_to[u64](builtin.stack_addr(prog)), 0, 0) }
+        if rc_prctl != 0 {
+            return Err(SandboxError.ApplyFailed("seccomp-bpf filter install failed"))
+        }
+    }
+    return Ok(SandboxBackend.LinuxSeccomp)
+}
+
+/// On Windows: constructs Job Object + restricted token/AppContainer guard limits;
+/// fails closed with `ConfinementUnavailable` until Win32 PAL token/AppContainer
+/// attestation is linked and verified.
 @cfg(target_os: "windows")
 pub fn apply_self_confinement(policy: SandboxPolicy) -> Result[SandboxBackend, SandboxError] {
-    let _ = policy
-    return Err(SandboxError.Unsupported)
+    policy_validate(policy)?
+    let limits = windows_job_limits_for_policy(policy)
+    if limits.active_process_limit != 1 || !limits.kill_on_job_close || !limits.restricted_token || !limits.app_container {
+        return Err(SandboxError.InvalidPolicy("Windows JobObject/AppContainer invariants unsatisfied"))
+    }
+    return Err(SandboxError.ConfinementUnavailable("Windows JobObject + restricted token/AppContainer PAL guard not active on this host"))
 }
 
 /// Execute `program` with `args` under host OS confinement and wall-clock watchdog.
