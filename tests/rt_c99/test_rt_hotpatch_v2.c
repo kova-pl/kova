@@ -10,6 +10,92 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <time.h>
+#include <pthread.h>
+
+/* KHP2 rev-3 runtime exports implemented in runtime/native/rt_hotpatch.c */
+#define KOVA_KHP2_REVISION 3u
+#define KOVA_KHP2_OP_HELLO 7u
+#define KOVA_KHP2_OP_COMMIT_BATCH 9u
+#define KOVA_KHP2_OP_BEGIN 10u
+#define KOVA_KHP2_OP_PUT_GRAPH 11u
+#define KOVA_KHP2_OP_PREPARE 12u
+#define KOVA_KHP2_OP_STATUS 13u
+#define KOVA_KHP2_OP_ABORT 14u
+#define KOVA_KHP2_MAX_HAZARD_SLOTS 64u
+#define KOVA_KHP2_MAX_GENERATIONS 64u
+#define KOVA_KHP2_MAX_PIN_TOKEN 0x01FFFFFFFFFFFFFFULL
+
+enum {
+    KOVA_KHP2_OK = 0u,
+    KOVA_KHP2_ERR = 1u,
+    KOVA_KHP2_UNAUTH = 2u,
+    KOVA_KHP2_BUDGET_EXCEEDED = 3u,
+    KOVA_KHP2_SLOT_BUSY = 4u,
+    KOVA_KHP2_HAZARD_SLOTS_FULL = 5u,
+    KOVA_KHP2_GEN_TABLE_FULL = 6u,
+    KOVA_KHP2_ACQUIRE_CONTENTION = 7u,
+    KOVA_KHP2_INVALID_PIN = 8u,
+    KOVA_KHP2_TOKEN_EXHAUSTED = 9u
+};
+
+typedef struct {
+    uint32_t status, payload_len;
+    uint64_t active_epoch;
+} khp2_r3_reply_t;
+typedef struct {
+    uint32_t slot_id, flags;
+    uint8_t graph_digest[32];
+    uint8_t entry_symbol[32];
+    uint8_t abi_digest[32];
+} khp2_r3_slot_upd_t;
+typedef struct {
+    uint64_t tx_id, expected_epoch;
+} khp2_r3_begin_t;
+typedef struct {
+    uint64_t tx_id;
+    uint32_t update_count, flags;
+} khp2_r3_put_hdr_t;
+typedef struct {
+    uint64_t tx_id;
+    uint8_t batch_digest[32];
+} khp2_r3_tx_digest_t;
+typedef struct {
+    uint64_t tx_id, expected_epoch;
+    uint8_t next_plan[32];
+    uint8_t batch_digest[32];
+} khp2_r3_commit_t;
+typedef struct {
+    uint32_t state, flags;
+    uint64_t epoch, count_or_tx;
+} khp2_r3_status_t;
+typedef struct {
+    uint32_t hazard_slot, gen_idx;
+    uint64_t epoch, token;
+} khp2_r3_pin_t;
+typedef struct kova_dispatch_root kova_dispatch_root_t;
+
+extern int kova_khp2_ctx_init_rev3(keel_dev_ctx_t *ctx, uint32_t slot_count);
+extern kova_dispatch_root_t *kova_khp2_ctx_get_root(keel_dev_ctx_t *ctx);
+extern int kova_khp2_ctx_ack_tx(keel_dev_ctx_t *ctx, uint64_t tx_id, const uint8_t digest[32]);
+extern int kova_khp2_root_acquire_pin(kova_dispatch_root_t *root, khp2_r3_pin_t *out_pin);
+extern int kova_khp2_root_acquire_pin_in_slot(kova_dispatch_root_t *root, uint32_t slot, khp2_r3_pin_t *out_pin);
+extern int kova_khp2_root_release_pin(kova_dispatch_root_t *root, const khp2_r3_pin_t *pin);
+extern int kova_khp2_root_read_slot(const kova_dispatch_root_t *root, const khp2_r3_pin_t *pin,
+                                    uint32_t slot_idx, void **out_ptr);
+extern int kova_khp2_root_publish_next(kova_dispatch_root_t *root, uint64_t new_epoch,
+                                       void **owned_slot_table, uint32_t slot_count);
+extern uint64_t kova_khp2_root_active_idx(const kova_dispatch_root_t *root);
+extern uint64_t kova_khp2_root_active_epoch(const kova_dispatch_root_t *root);
+extern uint64_t kova_khp2_root_reclaimed_count(const kova_dispatch_root_t *root);
+extern bool kova_khp2_root_is_gen_protected(const kova_dispatch_root_t *root, uint32_t gen_idx);
+extern void kova_khp2_root_drain_reclaimable(kova_dispatch_root_t *root);
+typedef void (*khp2_r3_reclaim_fn)(void **slot_table, uint32_t slot_count, void *user_ctx);
+extern int kova_khp2_root_init(kova_dispatch_root_t *root, uint32_t slot_count, void *const *initial_slots,
+                               khp2_r3_reclaim_fn reclaim_fn, void *reclaim_ctx);
+extern void kova_khp2_root_destroy(kova_dispatch_root_t *root);
+/* Mirror layout only for token exhaustion test via offset check isn't needed;
+ * expose a clean helper symbol test directly on real server root and isolated root. */
+extern void *malloc(size_t);
 
 static keel_dev_ctx_t ctx;
 static char path[96];
@@ -185,6 +271,240 @@ static void cleanup(void) {
     strcat(path, ".lock");
     unlink(path);
 }
+
+static void send_r3(uint16_t op, uint16_t rev, const void *body, size_t n) {
+    keel_hp_msg_hdr_t h = {KEEL_HP_MAGIC_V2, op, rev, (uint32_t)n};
+    assert(write(fd, &h, sizeof h) == (ssize_t)sizeof h);
+    for (size_t i = 0; i < n;) {
+        ssize_t m = write(fd, (const char *)body + i, n - i);
+        assert(m > 0);
+        i += (size_t)m;
+    }
+}
+static khp2_r3_reply_t recv_r3(void *out, size_t capacity) {
+    khp2_r3_reply_t r;
+    assert(recv(fd, &r, sizeof r, MSG_WAITALL) == (ssize_t)sizeof r);
+    assert(r.payload_len <= capacity);
+    if (r.payload_len) assert(recv(fd, out, r.payload_len, MSG_WAITALL) == (ssize_t)r.payload_len);
+    return r;
+}
+static keel_dev_ctx_t *r3_ctx_ptr;
+
+static khp2_r3_reply_t rpc_r3(uint16_t op, const void *body, size_t n, void *out, size_t capacity) {
+    send_r3(op, KOVA_KHP2_REVISION, body, n);
+    assert(keel_hp_poll_once(r3_ctx_ptr, 1000) != 0);
+    return recv_r3(out, capacity);
+}
+
+struct r3_reader_arg {
+    kova_dispatch_root_t *root;
+    _Atomic(bool) stop;
+    _Atomic(uint64_t) checks;
+    _Atomic(uint64_t) torn_reads;
+};
+
+static void *r3_reader_thread(void *vp) {
+    struct r3_reader_arg *a = vp;
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        khp2_r3_pin_t pin;
+        int rc = kova_khp2_root_acquire_pin(a->root, &pin);
+        if (rc != (int)KOVA_KHP2_OK) {
+            sched_yield();
+            continue;
+        }
+        void *first = NULL;
+        assert(kova_khp2_root_read_slot(a->root, &pin, 0, &first) == (int)KOVA_KHP2_OK);
+        for (uint32_t s = 1; s < 16; ++s) {
+            void *cur = NULL;
+            assert(kova_khp2_root_read_slot(a->root, &pin, s, &cur) == (int)KOVA_KHP2_OK);
+            if (cur != first) {
+                atomic_fetch_add_explicit(&a->torn_reads, 1u, memory_order_relaxed);
+            }
+        }
+        assert(kova_khp2_root_release_pin(a->root, &pin) == (int)KOVA_KHP2_OK);
+        atomic_fetch_add_explicit(&a->checks, 1u, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static void fill_batch_upds(uint8_t *buf, uint64_t tx_id, uint64_t gen_seed) {
+    khp2_r3_put_hdr_t ph = {tx_id, 16u, 0u};
+    memcpy(buf, &ph, sizeof ph);
+    khp2_r3_slot_upd_t *u = (khp2_r3_slot_upd_t *)(buf + sizeof ph);
+    for (uint32_t i = 0; i < 16u; ++i) {
+        memset(&u[i], 0, sizeof u[i]);
+        u[i].slot_id = i;
+        memcpy(u[i].graph_digest, &gen_seed, 8u);
+        memcpy(u[i].entry_symbol, &gen_seed, 8u);
+        memcpy(u[i].abi_digest, &gen_seed, 8u);
+    }
+}
+
+static void test_rev3_and_hazard_dispatch(void) {
+    char r3_path[96];
+    snprintf(r3_path, sizeof r3_path, "/tmp/kova-hp3-%d.sock", getpid());
+    keel_dev_ctx_t r3_ctx;
+    assert(!keel_hp_init_v2(&r3_ctx, r3_path, cookie, NULL));
+    assert(kova_khp2_ctx_init_rev3(&r3_ctx, 16u) == (int)KOVA_KHP2_OK);
+    kova_dispatch_root_t *root = kova_khp2_ctx_get_root(&r3_ctx);
+    assert(root != NULL);
+    r3_ctx_ptr = &r3_ctx;
+
+    /* Temporarily redirect global path so dial() connects to r3_path */
+    char saved_path[96];
+    memcpy(saved_path, path, sizeof path);
+    memcpy(path, r3_path, sizeof path);
+
+    /* 1. Invalid revision (e.g. 2) must be rejected fail-closed */
+    fd = dial();
+    keel_hp_poll_once(r3_ctx_ptr, 1000);
+    send_r3(KOVA_KHP2_OP_HELLO, 2u, cookie, 16u);
+    assert(keel_hp_poll_once(r3_ctx_ptr, 1000) == -1);
+    assert(r3_ctx_ptr->client_fd == -1);
+    close(fd);
+
+    /* 2. Unauthenticated non-HELLO rev-3 frame must return UNAUTH and drop */
+    fd = dial();
+    keel_hp_poll_once(r3_ctx_ptr, 1000);
+    khp2_r3_reply_t ur = rpc_r3(KOVA_KHP2_OP_STATUS, NULL, 0u, NULL, 0u);
+    assert(ur.status == KOVA_KHP2_UNAUTH);
+    assert(r3_ctx_ptr->client_fd == -1);
+    close(fd);
+
+    /* 3. Authenticated HELLO rev-3 */
+    fd = dial();
+    keel_hp_poll_once(r3_ctx_ptr, 1000);
+    keel_hp_hello_t hello;
+    khp2_r3_reply_t hr = rpc_r3(KOVA_KHP2_OP_HELLO, cookie, 16u, &hello, sizeof hello);
+    assert(hr.status == KOVA_KHP2_OK && hr.payload_len == sizeof hello && hr.active_epoch == 0u);
+    assert(hello.page_size == page && hello.wx_mode == KEEL_HP_ANON_WX);
+
+    /* 4. Exclusive hazard-slot ownership, SLOT_BUSY, stale ABA pin rejection */
+    khp2_r3_pin_t pin0, pin0_dup;
+    assert(kova_khp2_root_acquire_pin_in_slot(root, 0u, &pin0) == (int)KOVA_KHP2_OK);
+    assert(kova_khp2_root_acquire_pin_in_slot(root, 0u, &pin0_dup) == (int)KOVA_KHP2_SLOT_BUSY);
+    uint64_t rec_before = kova_khp2_root_reclaimed_count(root);
+
+    /* 5. Commit tx=1 over real UDS while gen 0 is hazard-pinned -> gen 0 MUST NOT reclaim! */
+    uint8_t digest1[32] = {0x11};
+    khp2_r3_begin_t beg1 = {1u, 0u};
+    assert(rpc_r3(KOVA_KHP2_OP_BEGIN, &beg1, sizeof beg1, NULL, 0u).status == KOVA_KHP2_OK);
+    uint8_t put_buf[sizeof(khp2_r3_put_hdr_t) + 16u * sizeof(khp2_r3_slot_upd_t)];
+    fill_batch_upds(put_buf, 1u, 0xA001u);
+    assert(rpc_r3(KOVA_KHP2_OP_PUT_GRAPH, put_buf, sizeof put_buf, NULL, 0u).status == KOVA_KHP2_OK);
+    khp2_r3_tx_digest_t prep1 = {1u};
+    memcpy(prep1.batch_digest, digest1, 32u);
+    assert(rpc_r3(KOVA_KHP2_OP_PREPARE, &prep1, sizeof prep1, NULL, 0u).status == KOVA_KHP2_OK);
+    khp2_r3_commit_t com1 = {1u, 0u};
+    memcpy(com1.batch_digest, digest1, 32u);
+    khp2_r3_reply_t cr1 = rpc_r3(KOVA_KHP2_OP_COMMIT_BATCH, &com1, sizeof com1, NULL, 0u);
+    assert(cr1.status == KOVA_KHP2_OK && cr1.active_epoch == 1u);
+    assert(kova_khp2_root_is_gen_protected(root, pin0.gen_idx));
+    assert(kova_khp2_root_reclaimed_count(root) == rec_before);
+
+    /* Idempotent replay returns epoch 1; conflicting digest returns ERR */
+    assert(rpc_r3(KOVA_KHP2_OP_COMMIT_BATCH, &com1, sizeof com1, NULL, 0u).active_epoch == 1u);
+    khp2_r3_commit_t bad_com1 = com1;
+    bad_com1.batch_digest[0] ^= 0xFF;
+    assert(rpc_r3(KOVA_KHP2_OP_COMMIT_BATCH, &bad_com1, sizeof bad_com1, NULL, 0u).status == KOVA_KHP2_ERR);
+
+    /* STATUS recovery reports COMMITTED (5) and epoch 1 */
+    khp2_r3_status_t srep;
+    khp2_r3_reply_t sr = rpc_r3(KOVA_KHP2_OP_STATUS, &prep1, sizeof prep1, &srep, sizeof srep);
+    assert(sr.status == KOVA_KHP2_OK && sr.payload_len == sizeof srep);
+    assert(srep.state == 5u && srep.epoch == 1u && srep.flags == 0u);
+    assert(kova_khp2_ctx_ack_tx(r3_ctx_ptr, 1u, digest1) == (int)KOVA_KHP2_OK);
+    sr = rpc_r3(KOVA_KHP2_OP_STATUS, &prep1, sizeof prep1, &srep, sizeof srep);
+    assert(sr.status == KOVA_KHP2_OK && srep.flags == 1u);
+
+    /* Releasing pin0 triggers deferred reclamation of gen 0! */
+    assert(kova_khp2_root_release_pin(root, &pin0) == (int)KOVA_KHP2_OK);
+    assert(kova_khp2_root_reclaimed_count(root) == rec_before + 1u);
+    /* Re-acquire slot 0, then verify stale pin0 CANNOT clear the new owner (ABA guard)! */
+    khp2_r3_pin_t pin0_new;
+    assert(kova_khp2_root_acquire_pin_in_slot(root, 0u, &pin0_new) == (int)KOVA_KHP2_OK);
+    assert(kova_khp2_root_release_pin(root, &pin0) == (int)KOVA_KHP2_INVALID_PIN);
+    assert(kova_khp2_root_release_pin(root, &pin0_new) == (int)KOVA_KHP2_OK);
+
+    /* 6. ABORT leaves active epoch untouched */
+    uint8_t digest2[32] = {0x22};
+    khp2_r3_begin_t beg2 = {2u, 1u};
+    assert(rpc_r3(KOVA_KHP2_OP_BEGIN, &beg2, sizeof beg2, NULL, 0u).status == KOVA_KHP2_OK);
+    fill_batch_upds(put_buf, 2u, 0xB002u);
+    assert(rpc_r3(KOVA_KHP2_OP_PUT_GRAPH, put_buf, sizeof put_buf, NULL, 0u).status == KOVA_KHP2_OK);
+    khp2_r3_tx_digest_t ab2 = {2u};
+    memcpy(ab2.batch_digest, digest2, 32u);
+    khp2_r3_reply_t ar = rpc_r3(KOVA_KHP2_OP_ABORT, &ab2, sizeof ab2, NULL, 0u);
+    assert(ar.status == KOVA_KHP2_OK && ar.active_epoch == 1u);
+    assert(kova_khp2_root_active_epoch(root) == 1u);
+
+    /* 7. Concurrent reader stress: 100 multi-slot rev-3 commits over UDS with ZERO torn reads! */
+    struct r3_reader_arg rarg = {.root = root};
+    atomic_init(&rarg.stop, false);
+    atomic_init(&rarg.checks, 0u);
+    atomic_init(&rarg.torn_reads, 0u);
+    pthread_t rthr;
+    assert(pthread_create(&rthr, NULL, r3_reader_thread, &rarg) == 0);
+    for (uint64_t step = 0; step < 100u; ++step) {
+        uint64_t tx_id = 10u + step;
+        uint64_t expected_ep = 1u + step;
+        uint8_t d[32] = {0};
+        memcpy(d, &tx_id, 8u);
+        khp2_r3_begin_t b = {tx_id, expected_ep};
+        assert(rpc_r3(KOVA_KHP2_OP_BEGIN, &b, sizeof b, NULL, 0u).status == KOVA_KHP2_OK);
+        fill_batch_upds(put_buf, tx_id, 0xC000u + step);
+        assert(rpc_r3(KOVA_KHP2_OP_PUT_GRAPH, put_buf, sizeof put_buf, NULL, 0u).status == KOVA_KHP2_OK);
+        khp2_r3_tx_digest_t p = {tx_id};
+        memcpy(p.batch_digest, d, 32u);
+        assert(rpc_r3(KOVA_KHP2_OP_PREPARE, &p, sizeof p, NULL, 0u).status == KOVA_KHP2_OK);
+        khp2_r3_commit_t c = {tx_id, expected_ep};
+        memcpy(c.batch_digest, d, 32u);
+        khp2_r3_reply_t cr = rpc_r3(KOVA_KHP2_OP_COMMIT_BATCH, &c, sizeof c, NULL, 0u);
+        assert(cr.status == KOVA_KHP2_OK && cr.active_epoch == expected_ep + 1u);
+    }
+    atomic_store_explicit(&rarg.stop, true, memory_order_release);
+    pthread_join(rthr, NULL);
+    assert(atomic_load(&rarg.torn_reads) == 0u);
+    assert(atomic_load(&rarg.checks) > 0u);
+
+    /* 8. HAZARD_SLOTS_FULL & GEN_TABLE_FULL bounds */
+    khp2_r3_pin_t all_pins[KOVA_KHP2_MAX_HAZARD_SLOTS];
+    for (uint32_t i = 0; i < KOVA_KHP2_MAX_HAZARD_SLOTS; ++i) {
+        assert(kova_khp2_root_acquire_pin(root, &all_pins[i]) == (int)KOVA_KHP2_OK);
+    }
+    khp2_r3_pin_t overflow_pin;
+    assert(kova_khp2_root_acquire_pin(root, &overflow_pin) == (int)KOVA_KHP2_HAZARD_SLOTS_FULL);
+    for (uint32_t i = 0; i < KOVA_KHP2_MAX_HAZARD_SLOTS; ++i) {
+        assert(kova_khp2_root_release_pin(root, &all_pins[i]) == (int)KOVA_KHP2_OK);
+    }
+
+    /* Pin 63 distinct generations and verify 64th -> GEN_TABLE_FULL */
+    khp2_r3_pin_t gen_pins[KOVA_KHP2_MAX_GENERATIONS - 1u];
+    uint64_t base_ep = kova_khp2_root_active_epoch(root);
+    for (uint32_t i = 0; i < KOVA_KHP2_MAX_GENERATIONS - 1u; ++i) {
+        assert(kova_khp2_root_acquire_pin_in_slot(root, i, &gen_pins[i]) == (int)KOVA_KHP2_OK);
+        void **tbl = calloc(16u, sizeof(void *));
+        assert(tbl != NULL);
+        assert(kova_khp2_root_publish_next(root, base_ep + 1u + i, tbl, 16u) == (int)KOVA_KHP2_OK);
+    }
+    void **extra_tbl = calloc(16u, sizeof(void *));
+    assert(extra_tbl != NULL);
+    assert(kova_khp2_root_publish_next(root, base_ep + 100u, extra_tbl, 16u) == (int)KOVA_KHP2_GEN_TABLE_FULL);
+    free(extra_tbl);
+    for (uint32_t i = 0; i < KOVA_KHP2_MAX_GENERATIONS - 1u; ++i) {
+        assert(kova_khp2_root_release_pin(root, &gen_pins[i]) == (int)KOVA_KHP2_OK);
+    }
+
+    close(fd);
+    keel_hp_shutdown(r3_ctx_ptr, r3_path);
+    char lock_p[128];
+    snprintf(lock_p, sizeof lock_p, "%s.lock", r3_path);
+    unlink(lock_p);
+
+    memcpy(path, saved_path, sizeof path);
+    printf("KHP2-rev3 hazards=64 gens=64 commits=100 reader_checks=%llu torn=0 OK\n",
+           (unsigned long long)atomic_load(&rarg.checks));
+}
 int main(void) {
     alarm(20);
     page = sysconf(_SC_PAGESIZE);
@@ -241,5 +561,6 @@ int main(void) {
     keel_hp_shutdown(&ctx, path);
     assert(!atexit(cleanup));
     bootstrap();
+    test_rev3_and_hazard_dispatch();
     printf("KHP2 page=%zu slots=4097 batch=128 epochs=1024 replay/auth/events/budget OK\n", page);
 }

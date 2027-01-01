@@ -3,7 +3,7 @@
 //!
 //! Speaks framed `KSBX` messages over stdin (fd 0) / stdout (fd 1):
 //!   - `CT_IPC_HELLO` -> `CT_IPC_HELLO_ACK`
-//!   - `CT_IPC_EVAL_REQUEST` -> `CT_IPC_EVAL_RESULT` (carrying CTJ1 response +
+//!   - `CT_IPC_EVAL_REQUEST` -> `CT_IPC_EVAL_RESULT` (carrying CTJ2 response +
 //!     materialized diagnostics, token bytes, hygiene scopes, and peak arena)
 //!   - `CT_IPC_RETIRE_REVISION` -> `CT_IPC_RETIRE_ACK`
 //!   - `CT_IPC_SHUTDOWN` -> `CT_IPC_SHUTDOWN_ACK` (exit 0)
@@ -29,18 +29,9 @@ import stage1.ct_jit.worker.ct_worker.{
 import stage1.dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
 import stage1.storage.vec.{DomainVec}
 
-@cfg(target_os: "macos")
-extern "C" fn read(fd: i32, buf: *mut u8, n: usize) -> isize
-@cfg(target_os: "macos")
-extern "C" fn write(fd: i32, buf: *const u8, n: usize) -> isize
-@cfg(target_os: "macos")
-extern "C" fn open(path: String, oflag: i32) -> i32
-@cfg(target_os: "macos")
-extern "C" fn close(fd: i32) -> i32
-@cfg(target_os: "linux")
-extern "C" fn read(fd: i32, buf: *mut u8, n: usize) -> isize
-@cfg(target_os: "linux")
-extern "C" fn write(fd: i32, buf: *const u8, n: usize) -> isize
+extern "C" fn kova_ct_pal_read(fd: i32, buf: *mut u8, n: u64) -> i64
+extern "C" fn kova_ct_pal_write(fd: i32, buf: *const u8, n: u64) -> i64
+extern "C" fn kova_ct_pal_probe_open_ro(path: *const u8, path_len: u64) -> i32
 
 fn worker_read_exact(fd: i32, n: i64) -> Result[Vec[u8], String] {
     let mut out = Vec[u8].with_capacity(n)
@@ -48,12 +39,11 @@ fn worker_read_exact(fd: i32, n: i64) -> Result[Vec[u8], String] {
     let mut got: i64 = 0
     while got < n {
         let want: i64 = if n - got > 4096 { 4096 } else { n - got }
-        let r = unsafe { read(fd, ptr.from_addr[*mut u8](builtin.addr(&tmp[0])), builtin.lossy_to[usize](want)) }
+        let r = unsafe { kova_ct_pal_read(fd, ptr.from_addr[*mut u8](builtin.addr(&tmp[0])), builtin.lossy_to[u64](want)) }
         if r <= 0 { return Err("EOF") }
-        let rn = builtin.lossy_to[i64](r)
         let mut i: i64 = 0
-        while i < rn { out.push(tmp[i]); i += 1 }
-        got += rn
+        while i < r { out.push(tmp[i]); i += 1 }
+        got += r
     }
     return Ok(out)
 }
@@ -63,9 +53,9 @@ fn worker_write_all(fd: i32, buf: Vec[u8]) -> Result[void, String] {
     let mut sent: i64 = 0
     while sent < total {
         let p = unsafe { ptr.from_addr[*const u8](builtin.addr(&buf[sent])) }
-        let w = unsafe { write(fd, p, builtin.lossy_to[usize](total - sent)) }
+        let w = unsafe { kova_ct_pal_write(fd, p, builtin.lossy_to[u64](total - sent)) }
         if w <= 0 { return Err("write failed") }
-        sent += builtin.lossy_to[i64](w)
+        sent += w
     }
     return Ok(())
 }
@@ -113,9 +103,13 @@ fn worker_apply_and_verify_confinement() -> bool {
     pol.require_os_confinement = true
     let _ = apply_self_confinement(pol) catch { return false }
     // Verify Seatbelt (deny default) actually blocks forbidden filesystem reads.
-    let probe_fd = unsafe { open("/etc/hosts", 0) }
-    if probe_fd >= 0 {
-        let _ = unsafe { close(probe_fd) }
+    let probe_path = "/etc/hosts".as_bytes()
+    if unsafe {
+        kova_ct_pal_probe_open_ro(
+            ptr.from_addr[*const u8](builtin.addr(&probe_path[0])),
+            builtin.lossy_to[u64](probe_path.len()),
+        )
+    } != 0 {
         return false
     }
     return true

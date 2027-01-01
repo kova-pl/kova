@@ -723,7 +723,7 @@ fn main() -> i32 {
     let _ = ms.handles.remove(h_ast) catch { return 14 }
     assert(!ms.handles.is_valid(h_ast))
 
-    // 7. Pointer-free wire protocol round-trip, exact ASCII magic bytes "CTJ1", & corruption rejection
+    // 7. Pointer-free wire protocol round-trip, exact ASCII magic bytes "CTJ2", legacy CTJ1 rejection, & corruption rejection
     let req = CtWireInvokeRequest {
         invocation_id: 42,
         revision_id: 3,
@@ -739,7 +739,7 @@ fn main() -> i32 {
     assert_eq(req_bytes[0], 0x43)
     assert_eq(req_bytes[1], 0x54)
     assert_eq(req_bytes[2], 0x4A)
-    assert_eq(req_bytes[3], 0x31)
+    assert_eq(req_bytes[3], 0x32)
     let req_dec = ct_wire_decode_invoke_req(req_bytes) catch { return 20 }
     assert_eq(req_dec.invocation_id, 42)
     assert_eq(req_dec.fn_logic_digest, 0x1122334455667788)
@@ -757,7 +757,7 @@ fn main() -> i32 {
     assert_eq(resp_bytes[0], 0x43)
     assert_eq(resp_bytes[1], 0x54)
     assert_eq(resp_bytes[2], 0x4A)
-    assert_eq(resp_bytes[3], 0x31)
+    assert_eq(resp_bytes[3], 0x32)
     let resp_dec = ct_wire_decode_invoke_resp(resp_bytes) catch { return 21 }
     assert_eq(resp_dec.status.code, CT_STATUS_SEMANTIC_TRAP)
     assert_eq(resp_dec.emitted_tokens, 7)
@@ -765,6 +765,11 @@ fn main() -> i32 {
     assert_eq(resp_dec.fuel_used, 99)
 
     let mut corrupt = req_bytes
+    corrupt.set(3, 0x31)
+    assert(ct_wire_decode_invoke_req(corrupt).is_err())
+    corrupt.set(3, 0x32)
+    corrupt.set(4, 1)
+    assert(ct_wire_decode_invoke_req(corrupt).is_err())
     corrupt.set(0, 0x00)
     assert(ct_wire_decode_invoke_req(corrupt).is_err())
 
