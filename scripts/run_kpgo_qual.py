@@ -29,6 +29,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Mapping, Sequence
 
@@ -204,8 +205,23 @@ def validate_variant_receipt(
         errors.append(f"variant {variant_id} receipt missing valid binary_sha256")
     elif actual_binary_sha and bin_sha != actual_binary_sha.lower():
         errors.append(f"variant {variant_id} binary_sha256 mismatch: receipt={bin_sha} actual={actual_binary_sha}")
-    if "build_log_sha256" in receipt and receipt["build_log_sha256"] and not corpus.is_hex64(receipt["build_log_sha256"]):
-        errors.append(f"variant {variant_id} receipt has invalid build_log_sha256")
+    if "build_log_sha256" in receipt or "build_log_path" in receipt or "build_log" in receipt:
+        log_sha = str(receipt.get("build_log_sha256", "")).lower()
+        log_raw = receipt.get("build_log_path") or receipt.get("build_log") or ""
+        if not log_raw or not corpus.is_hex64(log_sha):
+            errors.append(f"variant {variant_id} receipt requires both build_log_path and valid build_log_sha256")
+        else:
+            log_path = Path(str(log_raw))
+            if not log_path.is_file():
+                errors.append(f"variant {variant_id} build log missing on disk: {log_path}")
+            else:
+                actual_log_sha = corpus.sha256_file(log_path)
+                if actual_log_sha != log_sha:
+                    errors.append(
+                        f"variant {variant_id} build_log_sha256 mismatch: receipt={log_sha} disk={actual_log_sha}"
+                    )
+    else:
+        errors.append(f"variant {variant_id} receipt missing required build_log_path and build_log_sha256")
     spec = VARIANT_SPECS[variant_id]
     if spec["uses_thinlto"]:
         if receipt.get("thinlto") is not True:
@@ -814,41 +830,59 @@ def _run_daemon_holdout(
         if not ready:
             return (time.perf_counter_ns() - t_start) / 1_000_000.0, None, False, corpus.sha256_text("daemon_not_ready")
 
-        def sample_daemon_rss() -> None:
-            nonlocal peak_rss
-            drss = _sample_process_rss_kb(daemon_proc.pid)
-            if drss is not None:
-                peak_rss = max(peak_rss or 0, drss)
+        peak_daemon_rss = 0
+        stop_sampler = threading.Event()
 
-        sample_daemon_rss()
-        c_env = dict(d_env)
-        c_env["KOVA_DAEMON"] = "1"
-        c_env["KOVA_DAEMON_STRICT"] = "1"
-        c_env["KOVA_DAEMON_ALLOW_REPLACE"] = "0"
-        for f in files:
-            rc, out, err, ems, rss = _run_with_process_rss([str(compiler), "check", str(f)], env=c_env, cwd=workload_dir)
-            total_ms += ems
-            if rss is not None:
-                peak_rss = max(peak_rss or 0, rss)
-            sample_daemon_rss()
-            ok = ok and (rc == 0)
-            outputs.append(f"{f.name}:{rc}:{corpus.sha256_text(out)}:{corpus.sha256_text(err)}")
+        def _poll_daemon() -> None:
+            nonlocal peak_daemon_rss
+            while not stop_sampler.is_set():
+                drss = _sample_process_rss_kb(daemon_proc.pid)
+                if drss is not None and drss > peak_daemon_rss:
+                    peak_daemon_rss = drss
+                stop_sampler.wait(0.02)
 
-        if mutate_between:
-            target = files[0]
-            orig = target.read_text(encoding="utf-8")
-            target.write_text(orig + "\n// holdout edit pulse\n", encoding="utf-8")
-            try:
-                rc, out, err, ems, rss = _run_with_process_rss([str(compiler), "check", str(target)], env=c_env, cwd=workload_dir)
+        initial_drss = _sample_process_rss_kb(daemon_proc.pid)
+        if initial_drss is not None:
+            peak_daemon_rss = initial_drss
+        sampler = threading.Thread(target=_poll_daemon, daemon=True)
+        sampler.start()
+        try:
+            c_env = dict(d_env)
+            c_env["KOVA_DAEMON"] = "1"
+            c_env["KOVA_DAEMON_STRICT"] = "1"
+            c_env["KOVA_DAEMON_ALLOW_REPLACE"] = "0"
+            for f in files:
+                rc, out, err, ems, crss = _run_with_process_rss([str(compiler), "check", str(f)], env=c_env, cwd=workload_dir)
                 total_ms += ems
-                if rss is not None:
-                    peak_rss = max(peak_rss or 0, rss)
-                sample_daemon_rss()
+                drss_now = _sample_process_rss_kb(daemon_proc.pid)
+                if drss_now is not None and drss_now > peak_daemon_rss:
+                    peak_daemon_rss = drss_now
+                combined = (crss or 0) + peak_daemon_rss
+                if combined > 0:
+                    peak_rss = max(peak_rss or 0, combined)
                 ok = ok and (rc == 0)
-                outputs.append(f"edit:{rc}:{corpus.sha256_text(out)}:{corpus.sha256_text(err)}")
-            finally:
-                target.write_text(orig, encoding="utf-8")
-        sample_daemon_rss()
+                outputs.append(f"{f.name}:{rc}:{corpus.sha256_text(out)}:{corpus.sha256_text(err)}")
+
+            if mutate_between:
+                target = files[0]
+                orig = target.read_text(encoding="utf-8")
+                target.write_text(orig + "\n// holdout edit pulse\n", encoding="utf-8")
+                try:
+                    rc, out, err, ems, crss = _run_with_process_rss([str(compiler), "check", str(target)], env=c_env, cwd=workload_dir)
+                    total_ms += ems
+                    drss_now = _sample_process_rss_kb(daemon_proc.pid)
+                    if drss_now is not None and drss_now > peak_daemon_rss:
+                        peak_daemon_rss = drss_now
+                    combined = (crss or 0) + peak_daemon_rss
+                    if combined > 0:
+                        peak_rss = max(peak_rss or 0, combined)
+                    ok = ok and (rc == 0)
+                    outputs.append(f"edit:{rc}:{corpus.sha256_text(out)}:{corpus.sha256_text(err)}")
+                finally:
+                    target.write_text(orig, encoding="utf-8")
+        finally:
+            stop_sampler.set()
+            sampler.join(timeout=2.0)
 
         subprocess.run(
             [str(compiler), "daemon", "stop", "--socket", str(sock_path), "--json"],
@@ -917,7 +951,8 @@ def _run_holdout_once(
         if rc == 0 and out_bin.is_file():
             run_rc, run_out, run_err, _, _ = _run_with_process_rss([str(out_bin)], env=env, cwd=work_tmp)
         ok = (rc == 0 and run_rc == 0 and out_bin.is_file())
-        return ms, rss, ok, corpus.sha256_text(f"H2:{rc}:{run_rc}:{out}:{err}:{run_out}:{run_err}")
+        bin_sha = corpus.sha256_file(out_bin) if out_bin.is_file() else "MISSING"
+        return ms, rss, ok, corpus.sha256_text(f"H2:{rc}:{run_rc}:{bin_sha}:{out}:{err}:{run_out}:{run_err}")
 
     if workload_id in ("H3", "H4"):
         # Incremental leaf edit (H3) vs root interface edit (H4).
@@ -967,7 +1002,8 @@ def _run_holdout_once(
         ms_r = 0.0
         if rc_b == 0 and out_bin.is_file():
             rc_r, out_r, _, ms_r, _ = _run_with_process_rss([str(out_bin)], env=env, cwd=work_tmp)
-        return ms_b + ms_r, rss_b, (rc_b == 0 and rc_r == 0), corpus.sha256_text(f"H7:{rc_b}:{rc_r}:{out_b}:{err_b}:{out_r}")
+        bin_sha = corpus.sha256_file(out_bin) if out_bin.is_file() else "MISSING"
+        return ms_b + ms_r, rss_b, (rc_b == 0 and rc_r == 0), corpus.sha256_text(f"H7:{rc_b}:{rc_r}:{bin_sha}:{out_b}:{err_b}:{out_r}")
 
     if workload_id == "H8":
         # Generics check + formal verify --emit-only --emit-smt2.
@@ -1202,22 +1238,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     holdout_disjoint_ok = False
     disk_holdout_digests, disk_holdout_paths = corpus.collect_manifest_disk_digests(holdout_m, holdout_root)
-    if provenance is not None and isinstance(provenance.get("training_content_digests"), list):
-        train_digests = {str(d).lower() for d in provenance["training_content_digests"] if corpus.is_hex64(d)}
-        train_paths = {
-            os.path.realpath(str(item.get("realpath", "")))
-            for item in provenance.get("training_files", ())
-            if isinstance(item, Mapping) and item.get("realpath")
-        }
-        if train_digests:
-            holdout_disjoint_ok = (
-                len(train_digests & disk_holdout_digests) == 0
-                and len(train_paths & disk_holdout_paths) == 0
-            )
-    elif (build_root / "corpus" / "train_manifest.json").is_file():
-        tm = json.loads((build_root / "corpus" / "train_manifest.json").read_text(encoding="utf-8"))
-        corpus.verify_disjointness(tm, holdout_m, train_root=build_root / "corpus", holdout_root=holdout_root)
-        holdout_disjoint_ok = bool(tm.get("content_digests"))
+    if provenance is not None:
+        tm_raw = str(provenance.get("training_manifest_path", "")).strip()
+        if tm_raw:
+            tm_path = Path(os.path.realpath(tm_raw))
+            if tm_path.is_file():
+                tm = json.loads(tm_path.read_text(encoding="utf-8"))
+                train_root = tm_path.parent
+                disk_train_digests, disk_train_paths = corpus.collect_manifest_disk_digests(tm, train_root)
+                prov_digests = {str(d).lower() for d in provenance.get("training_content_digests", ()) if corpus.is_hex64(d)}
+                if disk_train_digests and disk_train_digests == prov_digests:
+                    holdout_disjoint_ok = (
+                        len(disk_train_digests & disk_holdout_digests) == 0
+                        and len(disk_train_paths & disk_holdout_paths) == 0
+                    )
 
     fp_receipt: dict[str, Any] | None = None
     fp_path = out_dir / "fixed_point_receipt.json"

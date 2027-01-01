@@ -1120,8 +1120,10 @@ def parse_kpgo_v2_stats(path: Path) -> dict[str, int]:
 def _inspect_profile_entry_mass(kova: Path, profile_path: Path) -> int:
     """Extract exact total instrumented entry mass from a `.kpgo` v2 file.
 
-    Prefers direct binary parsing (exact, untruncated). Falls back to parsing
-    `kova pgo inspect --format=json` `top[].entries` (`kova.kpgo-inspect.v2`).
+    Prefers direct binary parsing (exact, untruncated). Falls back to
+    `kova pgo inspect --format=json` ONLY when an explicit aggregate field
+    (`total_entry_mass`) is present or when `top[]` is provably untruncated
+    (`len(top) >= functions`). Truncated `top[]` lists are rejected fail-closed.
     """
     try:
         stats = parse_kpgo_v2_stats(profile_path)
@@ -1140,8 +1142,12 @@ def _inspect_profile_entry_mass(kova: Path, profile_path: Path) -> int:
         if proc.returncode != 0:
             return 0
         payload = json.loads(proc.stdout)
+        explicit = payload.get("total_entry_mass")
+        if _is_strict_int(explicit) and explicit > 0:
+            return int(explicit)
         top = payload.get("top")
-        if isinstance(top, list):
+        total_fns = payload.get("functions")
+        if isinstance(top, list) and _is_strict_int(total_fns) and len(top) >= total_fns:
             total = sum(
                 row["entries"]
                 for row in top
@@ -1163,7 +1169,12 @@ def apply_match_report_to_provenance(
     target_triple: str | None = None,
     llvm_major: str | None = None,
 ) -> dict[str, Any]:
-    """Populate real match counters & exact `.kpgo` binary stats into kpgo_provenance.json."""
+    """Populate real match counters & exact `.kpgo` binary stats into kpgo_provenance.json.
+
+    Requires exact integer `matched_edges` and either exact integer
+    `hot_mass_matched`/`hot_mass_total` or fails closed (never estimates
+    counts from rounded percentages).
+    """
     profile_path = merged_dir / "compiler.kpgo"
     if not profile_path.is_file():
         raise FileNotFoundError(f"canonical merged profile missing: {profile_path}")
@@ -1178,18 +1189,31 @@ def apply_match_report_to_provenance(
     total_mass = stats["total_entry_mass"]
     lost_mass = stats["lost_entry_mass"]
     partial = bool(stats["profile_partial"])
-    matched_fns = int(overall.get("matched_fns", 0) or 0)
-    matched_entries = int(overall.get("matched_entries", 0) or 0)
-    edge_pct = overall.get("edge_match_pct")
-    hot_pct = overall.get("hot_coverage_pct")
-    if total_mass <= 0 or hot_pct is None:
-        raise ValueError(f"match report/profile lacks hot mass coverage: total={total_mass} hot_pct={hot_pct!r}")
-    # Round DOWN so floating percentage conversion can never overstate matched mass.
-    hot_mass_matched = int((float(hot_pct) * total_mass) // 100.0)
-    hot_mass_matched = max(0, min(total_mass, hot_mass_matched))
-    matched_edges = int(overall["matched_edges"]) if _is_strict_int(overall.get("matched_edges")) else (
-        int((float(edge_pct) * max(1, stats["sites"])) // 100.0) if edge_pct is not None else 0
-    )
+    matched_fns = overall.get("matched_fns")
+    matched_entries = overall.get("matched_entries")
+    matched_edges = overall.get("matched_edges")
+    exact_matched_mass = overall.get("hot_mass_matched")
+    exact_total_mass = overall.get("hot_mass_total")
+
+    if not _is_strict_int(matched_fns) or not _is_strict_int(matched_entries):
+        raise ValueError("match report missing exact integer matched_fns/matched_entries")
+    if not _is_strict_int(matched_edges):
+        raise ValueError(
+            "match report missing exact integer overall.matched_edges (refusing to estimate from percentage)"
+        )
+    if _is_strict_int(exact_matched_mass) and _is_strict_int(exact_total_mass):
+        if exact_total_mass != total_mass:
+            raise ValueError(
+                f"match report hot_mass_total ({exact_total_mass}) != binary entry mass ({total_mass})"
+            )
+        hot_mass_matched = exact_matched_mass
+    else:
+        raise ValueError(
+            "match report missing exact integer overall.hot_mass_matched/hot_mass_total "
+            "(refusing to derive integer counters from rounded percentage)"
+        )
+    if total_mass <= 0 or hot_mass_matched < 0 or hot_mass_matched > total_mass:
+        raise ValueError(f"invalid hot mass counters: matched={hot_mass_matched} total={total_mass}")
 
     prov_path = merged_dir / "kpgo_provenance.json"
     prov: dict[str, Any] = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.is_file() else {
