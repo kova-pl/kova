@@ -1,0 +1,88 @@
+//! Regression tests for RFC 8878 Offset_Code == 31 boundary handling in
+//! `std/compress/zstd_block.kova`.
+
+package tests.std_compress.w61_zstd_offset_code_31_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.compress
+
+fn push_u8(mut b: Bytes, v: i64) -> void {
+    b.push_byte(builtin.lossy_to[u8](v & 255)) catch { assert(false) }
+}
+
+fn push_le24(mut b: Bytes, v: i64) -> void {
+    push_u8(mut b, v & 255)
+    push_u8(mut b, (v >> 8) & 255)
+    push_u8(mut b, (v >> 16) & 255)
+}
+
+fn is_malformed[T](move res: Result[T, CompressErr]) -> bool {
+    return match res {
+        Err(CompressErr.Malformed) => true,
+        _ => false,
+    }
+}
+
+// Builds a single-block compressed Zstd frame declaring a 2 GiB window (exp == 31),
+// 0 raw literals, 1 sequence using RLE tables (LL=0, OF=of_symbol, ML=0), and
+// a 4-byte reverse bitstream carrying 31 extra bits + sentinel `1` bit.
+fn build_rle_offset_frame(of_symbol: i64, bits_b0: i64, bits_b1: i64, bits_b2: i64, bits_b3: i64) -> Bytes {
+    let mut frame = Bytes.new()
+    // Zstd frame magic (LE 0xfd2fb528)
+    push_u8(mut frame, 0x28)
+    push_u8(mut frame, 0xb5)
+    push_u8(mut frame, 0x2f)
+    push_u8(mut frame, 0xfd)
+    // Frame_Header_Descriptor: Single_Segment_Flag=0, FCS=0, no checksum, no dict
+    push_u8(mut frame, 0x00)
+    // Window_Descriptor: 0xa8 => exp = 10 + (0xa8 >> 3) = 31 => window = 1 << 31
+    push_u8(mut frame, 0xa8)
+
+    // Compressed block body (10 bytes):
+    // [0] Raw literals header (type=0, size_format=0, size=0)
+    // [1] Number_of_Sequences = 1
+    // [2] Symbol_Compression_Modes = 0x54 (LL=RLE, OF=RLE, ML=RLE, reserved=0)
+    // [3] LL RLE symbol = 0
+    // [4] OF RLE symbol = of_symbol
+    // [5] ML RLE symbol = 0
+    // [6..10] 4-byte reverse bitstream
+    let block_size = 10
+    // Block header: last_block=1, block_type=2 (Compressed)
+    push_le24(mut frame, (block_size << 3) | (2 << 1) | 1)
+    push_u8(mut frame, 0x00)
+    push_u8(mut frame, 0x01)
+    push_u8(mut frame, 0x54)
+    push_u8(mut frame, 0x00)
+    push_u8(mut frame, of_symbol)
+    push_u8(mut frame, 0x00)
+    push_u8(mut frame, bits_b0)
+    push_u8(mut frame, bits_b1)
+    push_u8(mut frame, bits_b2)
+    push_u8(mut frame, bits_b3)
+    return frame
+}
+
+@test("Offset_Code == 31 with 31-bit extra bits and exp == 31 window rejects cleanly without overflow")
+fn zstd_offset_code_31_no_overflow() -> void {
+    // Allow 4 GiB declared window so frame header parsing passes and sequence decoding runs.
+    let limits = DecompressLimits.strict(ByteSize.b(1024), 0, ByteSize.b(4294967296))
+
+    // Minimum 31-bit extra value (0) -> offset_value = 1 << 31, rejected cleanly by history guard.
+    let frame_min = build_rle_offset_frame(31, 0x00, 0x00, 0x00, 0x80)
+    defer frame_min.drop()
+    assert(is_malformed(zstd_decompress_bytes(frame_min.as_slice(), limits)))
+
+    // Maximum 31-bit extra value (0x7fffffff) -> offset_value = 0xffffffff, no i64 overflow.
+    let frame_max = build_rle_offset_frame(31, 0xff, 0xff, 0xff, 0xff)
+    defer frame_max.drop()
+    assert(is_malformed(zstd_decompress_bytes(frame_max.as_slice(), limits)))
+}
+
+@test("Offset_Code == 32 is rejected during RLE sequence table build")
+fn zstd_offset_code_32_rejected() -> void {
+    let limits = DecompressLimits.strict(ByteSize.b(1024), 0, ByteSize.b(4294967296))
+    let frame_oob = build_rle_offset_frame(32, 0x00, 0x00, 0x00, 0x80)
+    defer frame_oob.drop()
+    assert(is_malformed(zstd_decompress_bytes(frame_oob.as_slice(), limits)))
+}
