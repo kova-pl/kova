@@ -1,0 +1,194 @@
+//! Driver-only OBS v3 path. All intervals use the same monotonic clock.
+//! Parallel work is joined before accounting, never summed across workers.
+package kova_stage1
+
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import kova_query_dag.{DagExecReport}
+import kova_query_graph.{QueryDb}
+import std.fmt.{fmt_i64}
+import runtime_abi.{keel_monotonic_now_ns}
+
+pub struct CompilerSpan {
+    pub phase: String,
+    pub start: i64,
+    pub end: i64,
+}
+
+struct CompilerJob {
+    index: i64,
+    backend: bool,
+    worker: i64,
+    start: i64,
+    end: i64,
+}
+
+pub struct CompilerPath {
+    pub destination: String,
+    pub origin: i64,
+    pub spans: DomainVec[CompilerSpan],
+    pub slots: DomainVec[DomainVec[CompilerSpan]],
+}
+
+pub fn obs_clock(enabled: bool) -> i64 {
+    if !enabled { return 0 }
+    return unsafe { keel_monotonic_now_ns() }
+}
+
+pub fn obs_finish(path: Option[CompilerPath], phase: String, start: i64) {
+    if let Some(p) = path { p.add(phase, start, obs_clock(true)) }
+}
+
+fn earlier(a: CompilerSpan, b: CompilerSpan) -> bool {
+    if a.start != b.start { return a.start < b.start }
+    return a.end < b.end
+}
+
+impl CompilerPath {
+    pub fn begin(destination: String) -> CompilerPath {
+        return CompilerPath { destination: destination, origin: obs_clock(true), spans: DomainVec[CompilerSpan].new(),
+            slots: DomainVec[DomainVec[CompilerSpan]].new() }
+    }
+
+    pub fn destroy(self) {
+        self.spans.drop()
+        self.clear_slots()
+        self.slots.drop()
+    }
+
+    pub fn add(self, phase: String, start: i64, end: i64) {
+        if start >= self.origin && end > start {
+            self.spans.push(CompilerSpan { phase: phase, start: start, end: end })
+        }
+    }
+
+    fn clear_slots(self) {
+        for chain in self.slots { chain.drop() }
+        self.slots.clear()
+    }
+
+    // The driver creates one chain per worker (or per inline package).
+    // Each chain has a single writer until the barrier.
+    pub fn prepare(self, count: i64) {
+        self.clear_slots()
+        self.slots.reserve(count)
+        for i in 0..count { self.slots.push(DomainVec[CompilerSpan].new()) }
+    }
+
+    pub fn record_shard(self, ticket: i64, phase: String, start: i64) {
+        let end = obs_clock(true)
+        self.slots.index_get(ticket).push(CompilerSpan { phase: phase, start: start, end: end })
+    }
+
+    fn append_chain(self, ticket: i64) {
+        for s in self.slots.index_get(ticket) { self.add(s.phase, s.start, s.end) }
+    }
+
+    pub fn join_shards(self) {
+        let mut latest: i64 = 0
+        let mut ticket: i64 = -1
+        for i in 0..self.slots.len() {
+            let chain = self.slots.index_get(i)
+            if chain.is_empty() { continue }
+            let end = chain.index_get(chain.len() - 1).end
+            if end > latest { latest = end; ticket = i }
+        }
+        if ticket >= 0 { self.append_chain(ticket) }
+    }
+
+    // Each job waits for both its worker and its inputs. In completion
+    // order, the largest predecessor index is the last one to finish.
+    pub fn join_packages(self, db: QueryDb, report: DagExecReport, emit: bool, inline_lower: bool) {
+        let jobs = DomainVec[CompilerJob].new()
+        defer jobs.drop()
+        for i in 0..report.pkgs.len() {
+            let r = report.pkgs.index_get(i)
+            if r.frontend_done_ns > r.frontend_start_ns {
+                jobs.push(CompilerJob { index: i, backend: false, worker: r.frontend_worker,
+                    start: r.frontend_start_ns, end: r.frontend_done_ns })
+            }
+            if emit && r.backend_done_ns > r.backend_start_ns {
+                jobs.push(CompilerJob { index: i, backend: true, worker: r.backend_worker,
+                    start: r.backend_start_ns, end: r.backend_done_ns })
+            }
+        }
+        jobs.sort_by(|a: CompilerJob, b: CompilerJob| { return a.end < b.end })
+        let frontend = DomainMap[u32, i64].new()
+        defer frontend.drop()
+        let worker = DomainMap[i64, i64].new()
+        defer worker.drop()
+        let previous = DomainVec[i64].new()
+        defer previous.drop()
+        for i in 0..jobs.len() {
+            let job = jobs.index_get(i)
+            let r = report.pkgs.index_get(job.index)
+            let mut pred = worker.insert(job.worker, i) ?? { -1 }
+            if job.backend {
+                let j = frontend.get(r.pkg_id) ?? { -1 }
+                if j > pred { pred = j }
+            } else {
+                let rec = db.pkgs.index_get(builtin.to[i64](r.pkg_id))
+                for dep in rec.dep_pkg_ids {
+                    let j = frontend.get(dep) ?? { continue }
+                    if j > pred && jobs.index_get(j).end <= job.start { pred = j }
+                }
+                let _ = frontend.insert(r.pkg_id, i)
+            }
+            previous.push(pred)
+        }
+        let mut index = jobs.len() - 1
+        while index >= 0 {
+            let job = jobs.index_get(index)
+            let r = report.pkgs.index_get(job.index)
+            index = previous.index_get(index)
+            if job.backend && inline_lower {
+                self.append_chain(builtin.to[i64](r.pkg_id))
+            } else if !r.was_green && !r.hydrated_from_disk {
+                self.add(if job.backend { "pir" } else { "hir" }, job.start, job.end)
+            }
+        }
+    }
+
+    // Normalize the chosen path to disjoint half-open [start,end) spans.
+    // Clipping to the cursor counts each nanosecond at most once. Gaps,
+    // including scheduler delays, stay unknown. Omit unobserved keys.
+    pub fn json(self, end: i64) -> Result[String, String] {
+        if end <= self.origin { return Err("obs: unavailable wall clock") }
+        let names = ["parse", "resolve", "hir", "verify", "pir", "llvm", "direct_native", "link", "io", "wait_lock"]
+        let mut totals: [10]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let wall = end - self.origin
+        let mut unknown = wall
+        let mut codegen_spans: i64 = 0
+        let mut cursor = self.origin
+        self.spans.sort_by(earlier)
+        for s in self.spans {
+            let lo = if s.start < cursor { cursor } else { s.start }
+            let hi = if s.end > end { end } else { s.end }
+            if hi <= lo { continue }
+            for i in 0..10 {
+                if names[i] == s.phase {
+                    if s.phase == "llvm" || s.phase == "direct_native" { codegen_spans += 1 }
+                    totals[i] += hi - lo
+                    unknown -= hi - lo
+                    cursor = hi
+                    break
+                }
+            }
+        }
+        let mut phases = ""
+        let mut missing = ""
+        for i in 0..10 {
+            if totals[i] > 0 {
+                if phases != "" { phases = phases + "," }
+                phases = phases + "\"" + names[i] + "\":" + fmt_i64(totals[i])
+            } else {
+                if missing != "" { missing = missing + "," }
+                missing = missing + "\"" + names[i] + "\""
+            }
+        }
+        return Ok("{\"schema\":\"kova.compiler.obs.v3\",\"wall_ns\":" + fmt_i64(wall) +
+            ",\"codegen_spans\":" + fmt_i64(codegen_spans) +
+            ",\"phases\":{" + phases + "},\"unknown\":" + fmt_i64(unknown) +
+            ",\"missing\":[" + missing + "]}\n")
+    }
+}

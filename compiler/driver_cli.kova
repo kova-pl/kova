@@ -74,7 +74,8 @@ pub fn driver_option_schema() -> DomainVec[DriverOptionSchema] {
     for name in ["-o", "-p", "--package", "--format", "--emit-c-header", "--check", "--global-cache-dir", "--backend", "--target", "--ndk",
         "--keep-obj", "--emit-depfile", "--hotpatch-sock", "--emit-analysis", "--analysis-filter", "--link-lib", "--seed", "--replay", "--track-alloc", "--filter",
         "--release-symbols", "--obs-anchors", "--probe", "--wasm-chunks", "--wasm-bridge", "--wasm-split-plan",
-        "--wasm-static-manifest", "--wasm-base-url", "--coro-mode", "--obs", "--pgo-profile", "--pgo-use",
+        "--wasm-static-manifest", "--wasm-base-url", "--coro-mode", "--obs",
+        "--profile-obs", "--obs-flight", "--obs-slow-ms", "--obs-pressure-percent", "--pgo-profile", "--pgo-use",
         "--pgo-report", "--pgo-runtime-catalog", "--pgo-min-match", "--pgo-layout", "--pgo-feedback", "--pgo-map",
         "--use-verified-facts", "--quarantine-store", "--obs-check-mode", "--emit-op-dict", "--sanitize", "--timings-chrome", "--watch-cycles",
         "--compiler", "--base-ref", "--governance-base", "--governance-evidence", "--internal-agent-test-diagnostics",
@@ -336,6 +337,10 @@ fn driver_flag_option(name: String) -> bool {
     return kind == DriverOptionKind.Flag
 }
 
+fn driver_compiler_obs(name: String) -> bool {
+    return name == "--profile-obs" || name == "--obs-flight" || name == "--obs-slow-ms" || name == "--obs-pressure-percent"
+}
+
 fn driver_option_allowed(command: String, name: String) -> bool {
     if starts_with(name, "--pgo-") && name != "--pgo-use" && name != "--pgo-profile" { return command == "build" }
     if name == "--cpu" { return driver_compile_command(command) || command == "bench" }
@@ -356,7 +361,7 @@ fn driver_option_allowed(command: String, name: String) -> bool {
     if name == "--release-symbols" || name == "--obs-anchors" || name == "--verify-perf-lock" ||
         name == "--timings-chrome" || name == "--emit-c-header" || name == "--eject-build" || name == "--hotpatch" || name == "--hotpatch-sock" { return command == "build" }
     if name == "--probe" { return command == "run" || command == "test" }
-    if name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--use-verified-facts" || name == "--quarantine-store" || name == "--obs-check-mode" || name == "--emit-op-dict" || name == "--sanitize" || name == "--opt-remarks" ||
+    if driver_compiler_obs(name) || name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--use-verified-facts" || name == "--quarantine-store" || name == "--obs-check-mode" || name == "--emit-op-dict" || name == "--sanitize" || name == "--opt-remarks" ||
         name == "--size" || name == "--strip-diagnostics" || name == "--compact-rt" || name == "--crt" || name == "--allocator" { return driver_compile_command(command) }
     if name == "--freestanding-archive" { return command == "build" || command == "check" }
     if name == "--top-unknowns" { return command == "diff" }
@@ -368,7 +373,7 @@ fn driver_option_allowed(command: String, name: String) -> bool {
 
 fn driver_option_schema_cmd_mask(name: String) -> u64 {
     if starts_with(name, "--pgo-") && name != "--pgo-use" && name != "--pgo-profile" { return CMD_BUILD }
-    if name == "--backend" || name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--use-verified-facts" || name == "--quarantine-store" || name == "--obs-check-mode" || name == "--emit-op-dict" || name == "--sanitize" ||
+    if name == "--backend" || driver_compiler_obs(name) || name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--use-verified-facts" || name == "--quarantine-store" || name == "--obs-check-mode" || name == "--emit-op-dict" || name == "--sanitize" ||
         name == "--opt-remarks" || name == "--size" || name == "--strip-diagnostics" || name == "--compact-rt" || name == "--crt" || name == "--allocator" { return CMD_COMPILE }
     if name == "--daemon" || name == "--prove-stats" { return CMD_COMPILE }
     if name == "--internal-agent-test-diagnostics" || name == "--seed" || name == "--replay" || name == "--filter" || name == "--sim" { return CMD_TEST }
@@ -490,6 +495,9 @@ fn driver_valid_value(command: String, name: String, value: String) -> bool {
     }
     if name == "--pgo-layout" { return value == "auto" || value == "off" || value == "required" }
     if name == "--pgo-feedback" { return value == "safe" || value == "off" || value == "experimental" }
+    if name == "--profile-obs" || name == "--obs-flight" { return value != "" }
+    if name == "--obs-slow-ms" { return driver_i64_range(value, 0, 9223372036854).is_some() }
+    if name == "--obs-pressure-percent" { return driver_i64_range(value, 1, 100).is_some() }
     if name == "--obs" { return value == "off" || value == "lite" || value == "train" }
     if name == "--obs-anchors" { return value == "explicit" }
     if name == "--wasm-chunks" { return value == "single" || value == "layered" }
@@ -703,12 +711,12 @@ fn driver_parse_tool(mut plan: DriverCommandPlan, argv: DomainVec[String]) -> Dr
             name == "--update-baseline" || name == "--show-acked" || name == "--ai-hints" || name == "--strict-ai" || name == "--ack-all" || name == "--changed" || name == "--experimental-doc-diag")
         let link_args = plan.command == "print-link-args"
         let valued = lint_value || name == "--format" || (name == "-o" && plan.command == "doc") ||
-            (link_args && (name == "--target" || name == "--crt" || name == "--allocator" || name == "--link-lib"))
+            (link_args && (name == "--target" || name == "--crt" || name == "--allocator" || name == "--pgo-order-file" || name == "--link-lib"))
         let allowed = lint_host || name == "--help" || name == "-h" ||
             (plan.command == "fmt" && (name == "--check" || name == "--diff" || name == "--stdin")) ||
             (plan.command == "lint" && (name == "--deny-warnings" || name == "--format" || name == "--json" || name == "--perf-hints")) ||
             (plan.command == "doc" && (name == "--html" || name == "-o" || name == "--format" || name == "--json")) ||
-            (link_args && (name == "--target" || name == "--crt" || name == "--allocator" || name == "--link-lib" || name == "--emit-obj-runtime" || name == "--size" || name == "--strip-diagnostics" || name == "--compact-rt" || name == "--json"))
+            (link_args && (name == "--target" || name == "--crt" || name == "--allocator" || name == "--pgo-order-file" || name == "--link-lib" || name == "--emit-obj-runtime" || name == "--size" || name == "--strip-diagnostics" || name == "--compact-rt" || name == "--json"))
         if !allowed || (!valued && equal >= 0) { driver_bad(plan, at, "unknown option: " + arg); break }
         if valued && equal < 0 {
             let allow_dash = link_args && name == "--link-lib"
@@ -880,7 +888,7 @@ pub fn driver_parse_cli(argv: DomainVec[String]) -> DriverCommandPlan {
                 driver_bad(plan, at, message)
             }
         }
-        if starts_with(name, "--pgo-") && driver_has_option(plan, name) {
+        if (driver_compiler_obs(name) || starts_with(name, "--pgo-")) && driver_has_option(plan, name) {
             driver_bad(plan, at, "duplicate option " + name)
             break
         }

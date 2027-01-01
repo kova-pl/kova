@@ -1,0 +1,85 @@
+//! KPGO v2 wire contract shared by both backends.
+package stage1.pir.pgo_catalog
+
+import stage1.pir.cbpir_pgo.{PGO_FN_ENTRY, PGO_COND_BRANCH, PGO_SWITCH_CASE,
+    PGO_INDIRECT_CALL, PGO_LOOP_HEADER, PGO_ALLOC_SIZE}
+
+import stage1.pir.cbpir_pgo_hash.{Frame}
+import std.internal.rt.{byte_slice_raw}
+import std.text.{byte_at}
+
+pub const PGO_HEADER_BYTES: i64 = 160
+
+pub fn pgo_known_site(kind: u8) -> bool {
+    return kind == PGO_FN_ENTRY || kind == PGO_COND_BRANCH || kind == PGO_SWITCH_CASE ||
+        kind == PGO_INDIRECT_CALL || kind == PGO_LOOP_HEADER || kind == PGO_ALLOC_SIZE
+}
+
+// Fixed header only. Keep the three digests as opaque binary strings.
+// The driver codec owns payload bounds, checksum and target validation.
+pub struct PgoHeader {
+    pub flags: i64,
+    pub pointer_bytes: i64,
+    pub size: i64,
+    pub functions: i64,
+    pub sites: i64,
+    pub runs: i64,
+    pub slow: i64,
+    pub triple_bytes: i64,
+    pub abi_bytes: i64,
+    pub compatibility: String,
+    pub checksum: String,
+    pub builds: String,
+    pub dropped: u64,
+}
+
+fn field(s: String, pos: i64, width: i64) -> i64 {
+    let mut n: u64 = 0
+    for i in 0..width {
+        n = (n << 8) | builtin.bitcast[u64](byte_at(s, pos + width - i - 1))
+    }
+    return builtin.bitcast[i64](n)
+}
+
+pub fn pgo_read_header(s: String) -> Result[PgoHeader, String] {
+    if s.len() < PGO_HEADER_BYTES || byte_slice_raw(s, 0, 4) != "KPGO" ||
+        field(s, 4, 2) != 2 || field(s, 6, 2) != PGO_HEADER_BYTES || field(s, 8, 4) >= 128 ||
+        field(s, 12, 2) != 2 || byte_at(s, 14) != 1 || (byte_at(s, 15) != 4 && byte_at(s, 15) != 8) ||
+        field(s, 16, 8) < PGO_HEADER_BYTES || field(s, 44, 4) != 1 || field(s, 152, 8) != 0 {
+        return Err("kpgo: invalid v2 header")
+    }
+    return Ok(PgoHeader { flags: field(s, 8, 4), pointer_bytes: byte_at(s, 15), size: field(s, 16, 8),
+        functions: field(s, 24, 4), sites: field(s, 28, 4), runs: field(s, 32, 4), slow: field(s, 36, 4),
+        triple_bytes: field(s, 40, 2), abi_bytes: field(s, 42, 2), compatibility: byte_slice_raw(s, 48, 80),
+        checksum: byte_slice_raw(s, 80, 112), builds: byte_slice_raw(s, 112, 144),
+        dropped: builtin.bitcast[u64](field(s, 144, 8)) })
+}
+
+pub fn pgo_write_header(h: PgoHeader) -> Result[String, String] {
+    if h.compatibility.len() != 32 || h.checksum.len() != 32 || h.builds.len() != 32 ||
+        h.flags < 0 || h.flags >= 128 || (h.pointer_bytes != 4 && h.pointer_bytes != 8) ||
+        h.size < PGO_HEADER_BYTES || h.triple_bytes < 0 || h.triple_bytes > 65535 ||
+        h.abi_bytes < 0 || h.abi_bytes > 65535 { return Err("kpgo: invalid v2 fields") }
+    let f = Frame.start("KPGO")
+    defer f.drop()
+    f.number(2, 2)
+    f.number(builtin.bitcast[u64](PGO_HEADER_BYTES), 2)
+    f.number(builtin.bitcast[u64](h.flags), 4)
+    f.number(2, 2)
+    f.number(1, 1)
+    f.number(builtin.bitcast[u64](h.pointer_bytes), 1)
+    f.number(builtin.bitcast[u64](h.size), 8)
+    for n in [h.functions, h.sites, h.runs, h.slow] {
+        if n < 0 || n > 4294967295 { return Err("kpgo: invalid v2 count") }
+        f.number(builtin.bitcast[u64](n), 4)
+    }
+    f.number(builtin.bitcast[u64](h.triple_bytes), 2)
+    f.number(builtin.bitcast[u64](h.abi_bytes), 2)
+    f.number(1, 4)
+    f.raw(h.compatibility)
+    f.raw(h.checksum)
+    f.raw(h.builds)
+    f.number(h.dropped, 8)
+    f.number(0, 8)
+    return Ok(f.snapshot())
+}
