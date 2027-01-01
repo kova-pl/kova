@@ -95,7 +95,7 @@ pub fn plan_compiler_pgo_layout(linker: PgoLinker, profile: Option[String]) -> R
     })
 }
 
-pub enum NativePgoLinker { LldElf, LldMachO, AppleLd64, LldCoff, Unsupported }
+pub enum NativePgoLinker { LldElf, LldMachO, AppleLd64, LldCoff, Msvc, Unsupported }
 
 pub struct NativePgoLayout {
     pub ordered_symbols: DomainVec[String],
@@ -111,7 +111,9 @@ pub fn native_linker(target: String, external: bool) -> NativePgoLinker {
         return if external { NativePgoLinker.AppleLd64 } else { NativePgoLinker.LldMachO }
     }
     if contains(target, "linux") { return NativePgoLinker.LldElf }
-    if contains(target, "windows") { return NativePgoLinker.LldCoff }
+    if contains(target, "windows") || contains(target, "msvc") {
+        return if external { NativePgoLinker.Msvc } else { NativePgoLinker.LldCoff }
+    }
     return NativePgoLinker.Unsupported
 }
 
@@ -140,6 +142,7 @@ pub fn native_pgo_order(cat: PgoCatalog, placements: DomainVec[PgoPlacement], ta
         NativePgoLinker.LldMachO => "macho",
         NativePgoLinker.AppleLd64 => "ld64",
         NativePgoLinker.LldCoff => "coff",
+        NativePgoLinker.Msvc => "msvc",
         _ => "",
     }
     let symbols = DomainVec[String].new()
@@ -152,6 +155,9 @@ pub fn native_pgo_order(cat: PgoCatalog, placements: DomainVec[PgoPlacement], ta
         let f = cat.functions.get(builtin.to[i64](row.id)) ?? { continue }
         if f.id != row.id { continue }
         if !unique.index_get(f.symbol) || !safe_order_symbol(f.symbol) { continue }
+        // Emit at most one record per symbol, even for repeated placements.
+        // Keep the directed chain order from PIR on every linker.
+        let _ = unique.insert(f.symbol, false)
         let name = if kind == "macho" || kind == "ld64" { "_" + f.symbol } else { f.symbol }
         if row.tier == 0 { hot += 1 }
         if row.tier == 3 { cold += 1 }
@@ -167,7 +173,7 @@ pub fn native_pgo_order(cat: PgoCatalog, placements: DomainVec[PgoPlacement], ta
 
 pub fn native_order_args(args: DomainVec[String], linker: NativePgoLinker, path: String, driver: bool) {
     if path == "" || linker == NativePgoLinker.Unsupported { return }
-    if linker == NativePgoLinker.LldCoff { args.push("/ORDER:@" + path); return }
+    if linker == NativePgoLinker.LldCoff || linker == NativePgoLinker.Msvc { args.push("/ORDER:@" + path); return }
     if driver { args.push("-Xlinker") }
     if linker == NativePgoLinker.LldElf { args.push("--symbol-ordering-file=" + path); return }
     args.push("-order_file")
