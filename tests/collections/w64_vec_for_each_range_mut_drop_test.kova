@@ -1,0 +1,87 @@
+package main
+
+import std.collections.{Vec, CollectionErrorKind}
+import std.mem.{__alloc_state, __free_state}
+
+@unique
+struct DropTracker {
+    id: i64,
+    counter_addr: i64,
+}
+
+impl Drop for DropTracker {
+    fn drop(move self) -> void {
+        if self.counter_addr != 0 {
+            let cur = unsafe { ptr_load[i64](self.counter_addr, 0) }
+            unsafe { ptr_store[i64](self.counter_addr, 0, cur + 1) }
+        }
+    }
+}
+
+fn read_count(addr: i64) -> i64 {
+    return unsafe { ptr_load[i64](addr, 0) }
+}
+
+fn main() -> void {
+    let counter = __alloc_state(8)
+    assert(counter != 0)
+    defer __free_state(counter)
+    unsafe { ptr_store[i64](counter, 0, 0) }
+
+    {
+        let mut items = Vec[DropTracker].new()
+        items.push(DropTracker { id: 10, counter_addr: counter })
+        items.push(DropTracker { id: 20, counter_addr: counter })
+        items.push(DropTracker { id: 30, counter_addr: counter })
+        items.push(DropTracker { id: 40, counter_addr: counter })
+
+        // Borrowed for_each_range must not drop @unique elements while visiting.
+        let r_visit = items.for_each_range(0, 4, |item: DropTracker| -> void {
+            assert(item.id >= 10)
+        })
+        assert(r_visit.is_ok())
+        assert_eq(read_count(counter), 0)
+
+        // Empty range is a no-op and drops nothing.
+        let r_empty = items.for_each_range_mut(2, 2, |old: DropTracker| -> DropTracker {
+            return DropTracker { id: old.id + 1, counter_addr: old.counter_addr }
+        })
+        assert(r_empty.is_ok())
+        assert_eq(read_count(counter), 0)
+
+        // Out-of-bounds ranges return Err(CollectionErrorKind.IndexOutOfRange).
+        let r_oob1 = items.for_each_range_mut(2, 5, |old: DropTracker| -> DropTracker {
+            return DropTracker { id: old.id, counter_addr: old.counter_addr }
+        })
+        match r_oob1 {
+            Ok(_) => assert_msg(false, "expected IndexOutOfRange"),
+            Err(kind) => assert(kind == CollectionErrorKind.IndexOutOfRange),
+        }
+        let r_oob2 = items.for_each_range_mut(-1, 1, |old: DropTracker| -> DropTracker {
+            return DropTracker { id: old.id, counter_addr: old.counter_addr }
+        })
+        match r_oob2 {
+            Ok(_) => assert_msg(false, "expected IndexOutOfRange"),
+            Err(kind) => assert(kind == CollectionErrorKind.IndexOutOfRange),
+        }
+        assert_eq(read_count(counter), 0)
+
+        // Replace [1, 3): 2 old elements must be dropped immediately.
+        let r_ok = items.for_each_range_mut(1, 3, |old: DropTracker| -> DropTracker {
+            return DropTracker { id: old.id + 100, counter_addr: old.counter_addr }
+        })
+        assert(r_ok.is_ok())
+        assert_eq(read_count(counter), 2)
+
+        // Verify updated ids via borrowed slice view.
+        let s = items.as_slice()
+        assert_eq(s[0].id, 10)
+        assert_eq(s[1].id, 120)
+        assert_eq(s[2].id, 130)
+        assert_eq(s[3].id, 40)
+    }
+
+    // After Vec drops all 4 live elements: 2 replaced + 4 live = 6 total drops (0 leak, 0 double-free).
+    assert_eq(read_count(counter), 6)
+    println("w64_vec_for_each_range_mut_drop_test PASS")
+}
