@@ -347,8 +347,36 @@ static ready_task_t* turn(ws_worker_t* w, uint64_t now, uint64_t cpu) {
     return item;
 }
 
+enum { GROUPS = 1024 };
+
+typedef struct {
+    ws_worker_t* worker;
+    kova_resource_group_t* groups;
+    atomic_uint* published;
+} group_race_t;
+
+static void publish_and_drain(void* arg) {
+    group_race_t* race = arg;
+    ws_worker_t* w = race->worker;
+    ready_task_t* tasks = calloc(GROUPS, sizeof(*tasks));
+    CHECK(tasks);
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        tasks[i].group = race->groups+i;
+        tasks[i].owner_only = true;
+        CHECK(kova_fair_ingest(w, tasks+i, 1));
+    }
+    ++*race->published;
+    while (*race->published != 3) keel_wait_spin_yield();
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        ready_task_t* t = turn(w, i+2, 10000);
+        CHECK(t == &tasks[t->group->id-100] && !t->phase);
+        t->phase = 1;
+    }
+    CHECK(!kova_fair_load(w));
+    free(tasks);
+}
+
 static void sparse_groups(void) {
-    enum { GROUPS = 1024 };
     fixture_t f = {0};
     setup(&f);
     kova_resource_group_t* groups = keel_task_aligned_alloc(GROUPS * sizeof(*groups));
@@ -380,7 +408,29 @@ static void sparse_groups(void) {
     CHECK(kova_fair_storage(f.w, &locals) <= 65);
     CHECK(locals <= 64);
 #endif
-    for (unsigned i = 0; i < GROUPS; ++i) kova_credit_destroy(groups+i);
+    /* Reuse the owner addresses with fresh generations. Race first
+     * publication, shared ancestor updates and the last settlement. */
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        CHECK(groups[i].refs == 1);
+        kova_credit_destroy(groups+i);
+        ++groups[i].generation;
+        CHECK(kova_credit_init(groups+i, credits+i, 0));
+    }
+    atomic_uint published = 0;
+    group_race_t race[3];
+    keel_os_thread_t threads[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        race[i] = (group_race_t){f.w+i, groups, &published};
+        CHECK(keel_os_thread_start(threads+i, publish_and_drain, race+i));
+    }
+    for (unsigned i = 0; i < 3; ++i) keel_os_thread_join(threads[i]);
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        CHECK(groups[i].refs == 1 && credits[i].next_lease_id == 3);
+        kova_credit_destroy(groups+i);
+    }
+#ifdef KOVA_RT_TEST_HOOKS
+    CHECK(kova_fair_storage(f.w, &locals) <= 65 && locals <= 3*64);
+#endif
     free(tasks);
     keel_task_aligned_free(credits);
     keel_task_aligned_free(groups);
