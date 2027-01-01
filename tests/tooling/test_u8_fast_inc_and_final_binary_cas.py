@@ -314,9 +314,75 @@ class TestU8FastIncAndFinalBinaryCas(unittest.TestCase):
             out2 = base / "app2"
             t2 = run_build(self.kova, src, out2, env, ["--backend=direct"])
             self.assertEqual(t2.get("cgu_misses"), 0)
+            self.assertEqual(t2.get("frontend_whole_hits"), 0)
             self.assertEqual(t2.get("noop_restored"), True)
             self.assertEqual(t2.get("lld_link_us"), 0)
             self.assertEqual(sha256_file(out1), sha256_file(out2))
+
+    def test_stale_sidecars_removed_on_final_binary_restore(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="u8-sidecar-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            _, _, ws, expected_orig, _ = self._make_b10(base, "wt1")
+
+            out1 = base / "app1"
+            run_build(self.kova, ws.root, out1, env, ["--backend=direct"])
+            wt2 = shutil.copytree(
+                ws.root, base / "wt2", ignore=shutil.ignore_patterns(".kova-cache"),
+            )
+            out2 = base / "app2"
+            stale_ev = Path(str(out2) + ".kova.opt-evidence.json")
+            stale_sym = Path(str(out2) + ".kova_sym")
+            stale_kprb = Path(str(out2) + ".kprb")
+            stale_ev.write_text('{"stale":true}\n', encoding="utf-8")
+            stale_sym.write_bytes(b"STALE_SYM_DATA")
+            stale_kprb.write_bytes(b"STALE_PROBE_DATA")
+
+            t2 = run_build(self.kova, wt2, out2, env, ["--backend=direct"])
+            self.assertEqual(t2.get("noop_restored"), True)
+            self.assertEqual(int(run_exe(out2, wt2, env)), expected_orig)
+            self.assertFalse(stale_ev.exists(), "stale .kova.opt-evidence.json must be removed on restore")
+            self.assertFalse(stale_kprb.exists(), "stale .kprb must be removed on restore")
+            if stale_sym.exists():
+                self.assertNotEqual(stale_sym.read_bytes(), b"STALE_SYM_DATA")
+
+    def test_self_link_and_compiler_digest_malformed_sidecar_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="u8-p0-r1-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            src_dir = base / "pkg"
+            src_dir.mkdir()
+            src = src_dir / "main.kova"
+            src.write_text("fn main() -> i64 { return 11 }\n", encoding="utf-8")
+
+            # Seed normal build + corrupt compiler-id sidecar to non-hex
+            out1 = base / "app1"
+            run_build(self.kova, src, out1, env, ["--backend=direct"])
+            arch_dir = cache / "m22-arch-dig"
+            comp_files = list(arch_dir.glob("compiler-*.v1"))
+            self.assertGreaterEqual(len(comp_files), 1)
+            for cf in comp_files:
+                txt = cf.read_text(encoding="utf-8")
+                prefix, _old = txt.rsplit("\t", 1)
+                cf.write_text(prefix + "\t" + ("Z" * 32) + "\n", encoding="utf-8")
+            # Malformed sidecar must NOT be trusted; rebuild must still succeed and heal
+            out2 = base / "app2"
+            t2 = run_build(self.kova, src, out2, env, ["--backend=direct"])
+            self.assertEqual(t2.get("noop_restored"), True)
+            self.assertTrue(all(
+                all(c in "0123456789abcdef" for c in cf.read_text(encoding="utf-8").rsplit("\t", 1)[1].strip())
+                for cf in arch_dir.glob("compiler-*.v1")
+            ))
+
+            # --self-link must be excluded from Final-Binary CAS restore
+            out_sl = base / "app_sl"
+            t_sl = run_build(self.kova, src, out_sl, env, ["--backend=direct", "--self-link"])
+            self.assertEqual(t_sl.get("noop_restored"), False)
+            out_sl2 = base / "app_sl2"
+            t_sl2 = run_build(self.kova, src, out_sl2, env, ["--backend=direct", "--self-link"])
+            self.assertEqual(t_sl2.get("noop_restored"), False)
 
 
 if __name__ == "__main__":

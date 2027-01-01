@@ -1600,20 +1600,67 @@ pub fn qbuild_link_archive_content(path: String) -> Result[(String, String), Str
     return Ok((canonical, qbuild_link_content_digest(bytes)))
 }
 
+fn qbuild_is_lower_hex_n(text: String, expected_len: i64) -> bool {
+    if str_len(text) != expected_len { return false }
+    let mut i: i64 = 0
+    while i < expected_len {
+        let ch = str_at(text, i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn qbuild_env_or_empty(name: String) -> String {
+    return env_get(name) ?? { "" }
+}
+
+fn qbuild_env_file_digest_field(cas_root: String, name: String) -> Option[String] {
+    let val = qbuild_env_or_empty(name)
+    if str_eq(val, "") { return Some(name + "=\n") }
+    if !query_stat_file(val).exists { return None }
+    let (_cp, dig) = qbuild_link_archive_content_cached(cas_root, val) catch { return None }
+    if str_eq(dig, "") { return None }
+    return Some(name + "=" + val + "|" + dig + "\n")
+}
+
+fn qbuild_final_bin_env_key(cas_root: String) -> Option[String] {
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    buf_push_str(b, "sdkroot=" + qbuild_env_or_empty("SDKROOT") + "\n")
+    buf_push_str(b, "macos_dt=" + qbuild_env_or_empty("MACOSX_DEPLOYMENT_TARGET") + "\n")
+    buf_push_str(b, "rt_lib_dir=" + qbuild_env_or_empty("KOVA_RT_LIB_DIR") + "\n")
+    buf_push_str(b, "bridge_path=" + qbuild_env_or_empty("KOVA_LLVM_BRIDGE_PATH") + "\n")
+    let Some(k_rsp) = qbuild_env_file_digest_field(cas_root, "KOVA_BACKEND_RSP") else { return None }
+    let Some(e_rsp) = qbuild_env_file_digest_field(cas_root, "KEEL_BACKEND_RSP") else { return None }
+    buf_push_str(b, k_rsp)
+    buf_push_str(b, e_rsp)
+    return Some(copy_string(buf_as_str(b)))
+}
+
 fn qbuild_compiler_id_cached(cas_root: String, exe_path: String, exe_st: QueryFileStat) -> String {
     let can_cache = !str_eq(cas_root, "") && query_stat_has_trusted_identity(exe_st)
     let rel = if can_cache { "m22-arch-dig/compiler-" + blake3_hex(exe_path) + ".v1" } else { "" }
     let expected_prefix = if can_cache { "v1\t" + query_stat_format_identity(exe_st) + "\t" } else { "" }
     if can_cache {
-        if let Ok(fs) = BuildCacheFs.open(cas_root) {
-            defer fs.destroy()
-            if let Ok(raw) = fs.read_bytes(rel, 256) {
-                defer raw.drop()
-                if let Ok(txt) = raw.to_str() {
-                    let plen = str_len(expected_prefix)
-                    let tlen = str_len(txt)
-                    if tlen == plen + 33 && str_slice(txt, 0, plen) == expected_prefix && str_at(txt, tlen - 1) == 10 {
-                        return str_slice(txt, plen, tlen - 1)
+        let sidecar_full = host_path_join(cas_root, rel)
+        let sidecar_st = query_stat_file(sidecar_full)
+        if sidecar_st.exists && sidecar_st.size == str_len(expected_prefix) + 33 &&
+           sidecar_st.mtime_ns > exe_st.mtime_ns + QBUILD_RACY_CLEAN_NS &&
+           sidecar_st.mtime_ns > exe_st.ctime_ns + QBUILD_RACY_CLEAN_NS {
+            if let Ok(fs) = BuildCacheFs.open(cas_root) {
+                defer fs.destroy()
+                if let Ok(raw) = fs.read_bytes(rel, 256) {
+                    defer raw.drop()
+                    if let Ok(txt) = raw.to_str() {
+                        let plen = str_len(expected_prefix)
+                        let tlen = str_len(txt)
+                        if tlen == plen + 33 && str_slice(txt, 0, plen) == expected_prefix && str_at(txt, tlen - 1) == 10 {
+                            let dig = str_slice(txt, plen, tlen - 1)
+                            if qbuild_is_lower_hex_n(dig, 32) {
+                                return dig
+                            }
+                        }
                     }
                 }
             }
@@ -1622,7 +1669,7 @@ fn qbuild_compiler_id_cached(cas_root: String, exe_path: String, exe_st: QueryFi
     if let Ok(exe_bytes) = qbuild_read_file_bytes(exe_path) {
         let dig = str_slice(qbuild_link_content_digest(exe_bytes), 0, 32)
         exe_bytes.drop()
-        if can_cache && str_len(dig) == 32 {
+        if can_cache && qbuild_is_lower_hex_n(dig, 32) {
             let after = query_stat_file(exe_path)
             if query_stat_same_identity(exe_st, after) {
                 let dir = host_path_join(cas_root, "m22-arch-dig")
@@ -2000,6 +2047,9 @@ fn qbuild_link_fingerprint_reloc(link_kind: u32, backend_opts: LilBackendOptions
     let crt_profile = if host_os == "windows" { unsafe { keel_rt_host_win_crt() } }
         else if cfg.session.static_toolchain || backend_opts.libc_mode == "musl" { "static" }
         else { "system" }
+    let Some(env_key_reloc) = qbuild_final_bin_env_key(if cfg.no_cache { "" } else { cfg.cache_root }) else {
+        return Ok("")
+    }
     let link_flags = "kind=" + i64_text(builtin.to[i64](link_kind)) +
         (if backend_opts.wasm_bridge { ";wasm-bridge=full" } else { "" }) +
         ";opt=" + i64_text(backend_opts.opt_level) +
@@ -2023,7 +2073,8 @@ fn qbuild_link_fingerprint_reloc(link_kind: u32, backend_opts: LilBackendOptions
         ";rt_core=" + (if cfg.session.bootstrap_without_rt_core { "0" } else { "1" }) +
         ";bundled_sysroot=" + (if cfg.session.force_bundled_sysroot { "1" } else { "0" }) +
         ";static_toolchain=" + (if cfg.session.static_toolchain { "1" } else { "0" }) +
-        ";debug_static_rt=" + (if cfg.session.debug_static_rt { "1" } else { "0" })
+        ";debug_static_rt=" + (if cfg.session.debug_static_rt { "1" } else { "0" }) +
+        ";env=" + blake3_hex(env_key_reloc)
     return Ok(qbuild_link_identity_v2(object_digests, archive_digests, backend_opts.target, cfg.codegen_mode, cfg.coro_mode,
         direct_tag, link_flags, QBUILD_LINK_TOOL_VERSION))
 }
@@ -2106,6 +2157,12 @@ fn qbuild_final_bin_graph_key(cas_root: String, db: QueryDb, graph: QbuildGraphI
                               cfg: QbuildBackendConfig, link_kind: u32,
                               libraries_str: String, libc_mode: String) -> Option[String] {
     if str_eq(cas_root, "") || cfg.no_cache || cfg.session.noop_fastpath_disabled { return None }
+    if cfg.self_link || cfg.sanitizer != 0 || cfg.sanitize_mem ||
+       cfg.session.static_toolchain || qbuild_env_or_empty("KOVA_STATIC_TOOLCHAIN_SYSROOT") != "" ||
+       qbuild_want_split_dwarf(cfg) {
+        return None
+    }
+    let Some(env_key) = qbuild_final_bin_env_key(cas_root) else { return None }
     let (all_archives, ext_dirs, runtime_profile, arch_uncacheable) =
         qbuild_resolve_all_link_archives(cfg, link_kind, libraries_str, cfg.session.rt_lib) catch { return None }
     defer { all_archives.drop(); ext_dirs.drop() }
@@ -2159,6 +2216,7 @@ fn qbuild_final_bin_graph_key(cas_root: String, db: QueryDb, graph: QbuildGraphI
     buf_push_str(b, "debug_static_rt=" + (if cfg.session.debug_static_rt { "1" } else { "0" }) + "\n")
     buf_push_str(b, "cgu_count=" + cfg.session.cgu_count + "\ncgu_mode=" + cfg.session.cgu_mode + "\n")
     buf_push_str(b, "prune=" + cfg.session.prune_reachable + "\n")
+    buf_push_str(b, env_key)
     buf_push_str(b, query_semantic_policy_fingerprint(aspect_env, strict_env, query_cleanup_verify_enabled(), cfg.session.share_generics) + "\n")
 
     let arch_cache = DomainMap[String, String].new()
@@ -2206,6 +2264,7 @@ fn qbuild_final_bin_graph_key(cas_root: String, db: QueryDb, graph: QbuildGraphI
 }
 
 fn qbuild_final_bin_try_restore(cas_root: String, key: String, output: String, out_abs: String,
+                                cfg: QbuildBackendConfig, exe_path: String,
                                 link_kind: u32, obs_mode: String, release_symbols: bool,
                                 path: Option[CompilerPath]) -> Option[(QueryFileStat, i64, i64)] {
     if str_eq(cas_root, "") || str_eq(key, "") || str_eq(output, "") { return None }
@@ -2239,22 +2298,10 @@ fn qbuild_final_bin_try_restore(cas_root: String, key: String, output: String, o
     let (stage_dir, tmp_out) = qbuild_make_staged_output(output, key) catch { return None }
     defer qbuild_cleanup_staged_dir(stage_dir)
 
-    let mut verified_dig = ""
     let cloned = unsafe { keel_host_clonefile(bin_full, tmp_out, 0) } == 0
-    if cloned {
-        let tmp_bytes = qbuild_read_file_bytes(tmp_out) catch { return None }
-        if tmp_bytes.len() == expected_sz {
-            verified_dig = qbuild_link_content_digest(tmp_bytes)
-        }
-        tmp_bytes.drop()
-    } else {
+    if !cloned {
         let raw = qbuild_read_file_bytes(bin_full) catch { return None }
         if raw.len() != expected_sz {
-            raw.drop()
-            return None
-        }
-        verified_dig = qbuild_link_content_digest(raw)
-        if !str_eq(verified_dig, expected_dig) {
             raw.drop()
             return None
         }
@@ -2263,15 +2310,29 @@ fn qbuild_final_bin_try_restore(cas_root: String, key: String, output: String, o
             return None
         }
         raw.drop()
-        let _ = unsafe { keel_rt_host_copy_file_mode(bin_full, tmp_out) }
     }
-    if !str_eq(verified_dig, expected_dig) { return None }
+    if unsafe { keel_rt_host_copy_file_mode(bin_full, tmp_out) } != 0 { return None }
     let tmp_st = query_stat_file(tmp_out)
     if !tmp_st.exists || tmp_st.size != expected_sz { return None }
+    // Always verify the staged temp file bytes against .meta BLAKE3 before install.
+    let tmp_bytes = qbuild_read_file_bytes(tmp_out) catch { return None }
+    let mut verified_dig = ""
+    if tmp_bytes.len() == expected_sz {
+        verified_dig = qbuild_link_content_digest(tmp_bytes)
+    }
+    tmp_bytes.drop()
+    if !str_eq(verified_dig, expected_dig) { return None }
 
+    let mut empty_ev = ArtifactEvidence.new()
+    defer empty_ev.drop()
     let pub_lock = qbuild_output_lock_acquire(out_abs, path) catch { return None }
     defer qbuild_output_lock_release(pub_lock)
-    let installed_opt = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch { return None }
+    // Remove any stale symbol/probe sidecars from a prior different executable under the output lock.
+    let _ = unsafe { keel_remove_file(output + ".kova_sym") }
+    let _ = unsafe { keel_remove_file(output + ".kprb") }
+    // Install through qbuild_install_artifact with record=false so any stale .kova.opt-evidence.json is removed.
+    let installed_opt = qbuild_install_artifact(stage_dir, tmp_out, output, empty_ev, cfg, exe_path,
+        false, false, None) catch { return None }
     qbuild_cleanup_staged_dir(stage_dir)
     let Some(installed_st) = installed_opt else { return None }
     if link_kind == 1 {
@@ -2296,11 +2357,21 @@ fn qbuild_final_bin_store(cas_root: String, key: String, src_path: String,
     let meta_rel = base + ".meta"
     let bin_dir = host_path_dirname(host_path_join(cas_root, bin_rel))
     if !qbuild_ensure_dir(bin_dir) { return }
+    let stage_rel = "cas/v2/tmp/stage/fb-" + str_slice(key, 0, 12) + "-" + i64_text(unsafe { keel_monotonic_now_ns() }) + ".tmp"
+    let stage_full = host_path_join(cas_root, stage_rel)
     let fs = BuildCacheFs.open(cas_root) catch { return }
     defer fs.destroy()
-    fs.write_bytes_atomic(bin_rel, bytes) catch { return }
-    let bin_full = host_path_join(cas_root, bin_rel)
-    if unsafe { keel_rt_host_copy_file_mode(src_path, bin_full) } != 0 { return }
+    fs.mkdir_all("cas/v2/tmp/stage") catch { return }
+    fs.write_bytes_atomic(stage_rel, bytes) catch { return }
+    // Apply executable permissions on the staged temp file BEFORE renaming it into .bin.
+    if unsafe { keel_rt_host_copy_file_mode(src_path, stage_full) } != 0 {
+        let _ = unsafe { keel_remove_file(stage_full) }
+        return
+    }
+    fs.rename_file(stage_rel, bin_rel) catch {
+        let _ = unsafe { keel_remove_file(stage_full) }
+        return
+    }
     let meta_str = "v1\t" + i64_text(bytes.len()) + "\t" + dig + "\t" +
         i64_text(total_pkgs) + "\t" + i64_text(total_hits) + "\t" +
         i64_text(builtin.to[i64](link_kind)) + "\n"
@@ -7199,19 +7270,22 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // CGU partitioning, bridge dlopen, lld link, and re-signing.
     let final_bin_eligible = plan.command == "build" && link_kind_early == 1 && !is_wasm_target &&
         !emit_obj && !shared && !export_only && !hot_reload && !wasm_layered &&
+        !self_link && sanitizer == 0 && !sanitize_mem &&
+        !sess.static_toolchain && qbuild_env_or_empty("KOVA_STATIC_TOOLCHAIN_SYSROOT") == "" &&
         !prove_stats && !emit_llvm && str_eq(emit_analysis_path, "") &&
         str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") &&
         !record_evidence && !has_pco_facts && obs_mode != "train" && !validate_tv && !profiling &&
         !(opt_level > 0 && release_symbols) && !no_cache && !str_eq(cas_root, "") &&
         !sess.noop_fastpath_disabled && cache_manifest
-    let graph_bin_key = if final_bin_eligible {
+    let final_bin_tier_a_eligible = final_bin_eligible && !qbuild_want_split_dwarf(cfg)
+    let graph_bin_key = if final_bin_tier_a_eligible {
         qbuild_final_bin_graph_key(cas_root, db, graph, cfg, link_kind_early, libraries_str, libc_mode) ?? { "" }
     } else { "" }
-    if final_bin_eligible && rep.recomputed_pkgs == 0 && !str_eq(graph_bin_key, "") {
+    if final_bin_tier_a_eligible && rep.recomputed_pkgs == 0 && !str_eq(graph_bin_key, "") {
         let out_abs_fb = qbuild_canonical_output_path(output_early)
         if let Some((restored_st, fb_pkgs, fb_hits)) = qbuild_final_bin_try_restore(
             cas_root, graph_bin_key, output_early, out_abs_fb,
-            link_kind_early, obs_mode, release_symbols, path,
+            cfg, exe_path_early, link_kind_early, obs_mode, release_symbols, path,
         ) {
             kova_obs_cache_stat(fb_hits, 0)
             host_set_build_timing_metric(timings, 4, 0)
@@ -7532,12 +7606,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if final_bin_eligible && total_misses == 0 && !str_eq(reloc_link_fp, "") {
         if let Some((restored_st, _fb_pkgs, _fb_hits)) = qbuild_final_bin_try_restore(
             cas_root, reloc_link_fp, output, out_abs,
-            link_kind, obs_mode, release_symbols, path,
+            cfg, exe_path_early, link_kind, obs_mode, release_symbols, path,
         ) {
             host_set_build_timing_metric(timings, 5, 0)
             host_set_build_timing_metric(timings, 7, total_hits)
             host_set_build_timing_metric(timings, 8, 0)
-            host_set_build_timing_metric(timings, 9, 1)
+            if rep.recomputed_pkgs == 0 { host_set_build_timing_metric(timings, 9, 1) }
             host_set_build_timing_metric(timings, 16, 1)
             let out_abs_post_t2 = qbuild_canonical_output_path(output)
             let link_fp_post_t2 = if str_eq(out_abs_post_t2, out_abs) { link_fp } else { reloc_link_fp + ":" + out_abs_post_t2 }
