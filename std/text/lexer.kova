@@ -37,7 +37,8 @@ impl ByteScanner {
     @no_suspend
     @pure
     pub fn is_eof(self) -> bool {
-        return builtin.lossy_to[i64](self.cursor) >= self.input.len()
+        let cur = builtin.lossy_to[i64](self.cursor)
+        return cur < 0 || cur >= self.input.len()
     }
 
     @no_alloc
@@ -46,7 +47,7 @@ impl ByteScanner {
     pub fn remaining(self) -> []u8 {
         let cur = builtin.lossy_to[i64](self.cursor)
         let n = self.input.len()
-        if cur >= n { return self.input[n..n] }
+        if cur < 0 || cur >= n { return self.input[n..n] }
         return self.input[cur..n]
     }
 
@@ -56,6 +57,8 @@ impl ByteScanner {
     pub fn slice_span(self, span: LexSpan) -> []u8 {
         let s = builtin.lossy_to[i64](span.start)
         let e = builtin.lossy_to[i64](span.end)
+        let n = self.input.len()
+        if s < 0 || e < s || e > n { return self.input[0..0] }
         return self.input[s..e]
     }
 
@@ -100,7 +103,7 @@ impl CompiledLexer {
     pub fn next(self, mut scanner: ByteScanner) -> Result[Option[LexSpan], LexErr] {
         let n = scanner.input.len()
         let start = builtin.lossy_to[i64](scanner.cursor)
-        if start >= n {
+        if start < 0 || start >= n {
             return Ok(None)
         }
         let stride = builtin.lossy_to[i64](self.num_classes)
@@ -188,6 +191,10 @@ comptime fn b32_shorthand_lane(esc: i64, lane: i64) -> i64 {
         return b32_bit(lit)
     }
     return 0
+}
+
+comptime fn is_shorthand_escape(esc: i64) -> bool {
+    return esc == 100 || esc == 68 || esc == 119 || esc == 87 || esc == 115 || esc == 83
 }
 
 /// Compile an ordered fixed array of rules, for example
@@ -337,7 +344,7 @@ pub comptime fn compile_lexer[const N: usize](policy: MatchPolicy, rules: [N]Lex
                             i += 1
                             if i >= n { return Err("unterminated escape inside `[...]`") }
                             let esc: i64 = pat[i]
-                            if esc == 100 || esc == 68 || esc == 119 || esc == 87 || esc == 115 || esc == 83 {
+                            if is_shorthand_escape(esc) {
                                 let mut sl: i64 = 0
                                 while sl < 8 {
                                     lanes[sl] = lanes[sl] | b32_shorthand_lane(esc, sl)
@@ -358,6 +365,9 @@ pub comptime fn compile_lexer[const N: usize](policy: MatchPolicy, rules: [N]Lex
                                     i += 1
                                     if i >= n { return Err("unterminated escape in `[...]` range") }
                                     let esc2: i64 = pat[i]
+                                    if is_shorthand_escape(esc2) {
+                                        return Err("shorthand character class cannot be used as range endpoint in [...]")
+                                    }
                                     hi = decode_escape_byte(esc2)
                                 }
                                 i += 1
