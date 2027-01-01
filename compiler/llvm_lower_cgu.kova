@@ -12,7 +12,10 @@ import stage1.pir.abi_table.{abi_target, abi_windows}
 import stage1.direct_common.direct_cbpir.{CbpirCursor}
 import stage1.direct_common.llvm_abi.{lil_check_abi}
 import stage1.pir.cbpir_cgu.{CbpirBackendShard, cbpir_coro_mode_enables_stackless}
+import stage1.storage.region.{REGION_BUDGET_PASS}
 import std.mem.{ArenaMgr}
+import std.process.{env_get}
+import std.bytes.bytesize.{ByteSize}
 import std.alloc.{SystemAllocator, Layout}
 import std.bytes.{BytesErr}
 import stage1.storage.bytes.{DomainBytes}
@@ -658,6 +661,16 @@ fn lil_shard_jobs(sess: CompileSessionConfig) -> i64 {
     return if requested < 1 { 1 } else if requested > 16 { 16 } else { requested }
 }
 
+// One ticket owns at most a pass. Leave half the pass budget for other
+// live data by default. Validate MiB before multiplying to avoid overflow.
+pub fn lil_worker_pass_budget() -> ByteSize {
+    let mib = parse_i64(env_get("KOVA_CGU_ARENA_MIB") ?? "") ?? 0
+    if mib > 0 && mib <= builtin.lossy_to[i64](REGION_BUDGET_PASS / 1048576) {
+        return ByteSize.b(builtin.lossy_to[u64](mib) * 1048576)
+    }
+    return ByteSize.b(REGION_BUDGET_PASS / 2)
+}
+
 struct LilLookupJob {
     shards: DomainVec[CbpirBackendShard],
     cache_root: String,
@@ -672,12 +685,13 @@ fn lil_run_lookups(arg: *mut void) {
     let next = work_next()
     let slot_stride = builtin.size_of[Option[Result[DomainBytes, BytesErr]]]()
     let lookup = job.lookup
+    let budget = lil_worker_pass_budget()
     while true {
         let ticket = unsafe { next(scope.queue) }
         if ticket < 0 { break }
         let shard = job.shards.index_get(ticket)
         if shard.invalidated { continue }
-        let Some(arena) = ArenaMgr.try_unbounded() else { continue }
+        let Some(arena) = ArenaMgr.try_create(budget) else { continue }
         let found: Option[Result[DomainBytes, BytesErr]] = with (mem: arena) {
             if let Some(path) = lookup(job.cache_root, shard.key, job.dwarf) {
                 Some(DomainBytes.owned_from_str(path))
@@ -758,11 +772,12 @@ fn lil_run_shards(arg: *mut void) {
     let next = work_next()
     let cancel = work_cancel()
     let mut job = unsafe { ptr_load[LilShardJob](address, 0) }
+    let budget = lil_worker_pass_budget()
     while true {
         let ticket = unsafe { next(scope.queue) }
         if ticket < 0 { break }
         let work = job.missed.index_get(ticket)
-        let Some(arena) = ArenaMgr.try_unbounded() else {
+        let Some(arena) = ArenaMgr.try_create(budget) else {
             unsafe { cancel(scope.queue) }
             job.failed_ticket = ticket
             break
@@ -863,11 +878,12 @@ fn lil_run_publishes(arg: *mut void) {
     let slot_stride = builtin.size_of[Option[Result[DomainBytes, BytesErr]]]()
     let mut job = unsafe { ptr_load[LilPublishJob](address, 0) }
     let publish_fn = job.publish
+    let budget = lil_worker_pass_budget()
     while true {
         let ticket = unsafe { next(scope.queue) }
         if ticket < 0 { break }
         let work = job.missed.index_get(ticket)
-        let Some(arena) = ArenaMgr.try_unbounded() else {
+        let Some(arena) = ArenaMgr.try_create(budget) else {
             unsafe { cancel(scope.queue) }
             job.failed_ticket = ticket
             break
