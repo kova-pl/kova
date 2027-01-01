@@ -96,6 +96,29 @@ fn scheduler_rewrite_response(response: String, from_root: String, to_root: Stri
     return daemon_encode_exec_response(decoded.exit_code, stdout, stderr, decoded.elapsed_us)
 }
 
+fn scheduler_rewrite_response_ws(response: String, from_ws: DomainBytes, to_ws: DomainBytes) -> String {
+    if from_ws.is_empty() || from_ws.eq(to_ws) { return response }
+    let Ok(from_root) = from_ws.to_str_raw() else {
+        return daemon_encode_error_response("workspace path conversion failed")
+    }
+    let Ok(to_root) = to_ws.to_str_raw() else {
+        return daemon_encode_error_response("workspace path conversion failed")
+    }
+    return scheduler_rewrite_response(response, from_root, to_root)
+}
+
+fn scheduler_fail_follower(pool: Scheduler, k: i64, msg: String) {
+    let mut other = pool.jobs.index_get(k)
+    if other.client < 0 { return }
+    let err_frame = daemon_encode_error_response(msg)
+    if err_frame != "" {
+        let _ = daemon_send_frame(other.client, err_frame, daemon_deadline_ms(500))
+    }
+    host_uds_close(other.client)
+    other.client = -1
+    pool.jobs.set(k, other)
+}
+
 // Followers keep their own request so path-sensitive output or an error
 // can be produced in their own workspace. A negative pid marks a follower.
 fn scheduler_finish(pool: Scheduler, i: i64, response: String) {
@@ -107,8 +130,7 @@ fn scheduler_finish(pool: Scheduler, i: i64, response: String) {
             let mut other = pool.jobs.index_get(j)
             if other.pid != -1 || !other.key.eq(job.key) { continue }
             let forwarded = if other.client >= 0 && response != "" {
-                scheduler_rewrite_response(response, job.workspace.to_str_raw() catch { "" },
-                    other.workspace.to_str_raw() catch { "" })
+                scheduler_rewrite_response_ws(response, job.workspace, other.workspace)
             } else { "" }
             scheduler_release(pool, j, forwarded)
         }
@@ -414,19 +436,19 @@ fn scheduler_forward_chunk(pool: Scheduler, j: i64, kind: u8, payload: DomainByt
                     active_followers += 1
                 }
             } else {
-                let forwarded = scheduler_replace_root(chunk, job.workspace.to_str_raw() catch { "" },
-                    other.workspace.to_str_raw() catch { "" })
+                let Ok(from_root) = job.workspace.to_str_raw() else {
+                    scheduler_fail_follower(pool, k, "workspace path conversion failed")
+                    k += 1
+                    continue
+                }
+                let Ok(to_root) = other.workspace.to_str_raw() else {
+                    scheduler_fail_follower(pool, k, "workspace path conversion failed")
+                    k += 1
+                    continue
+                }
+                let forwarded = scheduler_replace_root(chunk, from_root, to_root)
                 let forwarded_bytes = DomainBytes.owned_from_str(forwarded) catch {
-                    let follower_deadline = daemon_deadline_ms(500)
-                    let sent = daemon_send_header(other.client, kind, complete_len, follower_deadline) &&
-                        host_uds_transfer(other.client, prefix, 0, complete_len, true, follower_deadline)
-                    if !sent {
-                        host_uds_close(other.client)
-                        other.client = -1
-                        pool.jobs.set(k, other)
-                    } else {
-                        active_followers += 1
-                    }
+                    scheduler_fail_follower(pool, k, "workspace path rewrite failed")
                     k += 1
                     continue
                 }
