@@ -275,6 +275,11 @@ static bool validate_c_abi_piece_shape(uint32_t family, const CAbiPieceV1& pc, c
         err = "c_abi_plan: invalid piece kind";
         return false;
     }
+    const bool is_hfa = (pc.kind == KOVA_CABI_PIECE_HFA_F32 || pc.kind == KOVA_CABI_PIECE_HFA_F64);
+    if (!is_hfa && pc.count != 1u) {
+        err = "c_abi_plan: invalid piece width/count/type";
+        return false;
+    }
     bool ok_w = true;
     switch (pc.kind) {
     case KOVA_CABI_PIECE_INT:     ok_w = (pc.width >= 1u && pc.width <= 16u); break;
@@ -423,6 +428,92 @@ llvm::Type* PirLowerer::c_abi_piece_llvm_type(const CAbiArgV1& arg, const CAbiPi
         err = "c_abi_plan: unknown piece kind";
         return nullptr;
     }
+}
+
+bool PirLowerer::c_abi_buf_size(const CAbiArgV1& arg, llvm::Type* orig_ty,
+                                uint64_t& out_sz, std::string& err) {
+    uint64_t sz = std::max<uint64_t>(
+        arg.layout_size, mod_.getDataLayout().getTypeAllocSize(orig_ty).getFixedValue());
+    for (uint32_t k = 0; k < arg.piece_count; ++k) {
+        const auto* pc = cabi_piece(arg, k);
+        uint64_t pbytes = pc->width;
+        if (pc->kind == KOVA_CABI_PIECE_ORIG_TY) {
+            llvm::Type* pty = c_abi_piece_llvm_type(arg, *pc, false, err);
+            if (!pty || !pty->isSized()) return false;
+            const auto ts = mod_.getDataLayout().getTypeAllocSize(pty);
+            if (ts.isScalable()) return false;
+            pbytes = std::max<uint64_t>(pbytes, ts.getFixedValue());
+        }
+        sz = std::max<uint64_t>(sz, uint64_t(pc->offset) + pbytes);
+    }
+    out_sz = sz;
+    return true;
+}
+
+bool PirLowerer::c_abi_pack_arg(FnCtx& fctx, const CAbiArgV1& pa, llvm::Value* val,
+                                llvm::SmallVectorImpl<llvm::Value*>& call_args, std::string& err, bool is_ret) {
+    uint64_t buf_sz = 0;
+    if (!c_abi_buf_size(pa, val->getType(), buf_sz, err)) return false;
+    auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    auto* buf_ty = llvm::ArrayType::get(i8_ty, buf_sz);
+    uint64_t al = std::max<uint64_t>(8u, pa.layout_align);
+    llvm::Value* slot = create_entry_alloca(fctx, buf_ty, al, "cabi.pack");
+    builder_.CreateAlignedStore(llvm::ConstantAggregateZero::get(buf_ty), slot, llvm::Align(al));
+    builder_.CreateAlignedStore(val, slot, llvm::Align(std::max<uint32_t>(1u, pa.layout_align)));
+    for (uint32_t k = 0; k < pa.piece_count; ++k) {
+        const auto* pc = cabi_piece(pa, k);
+        llvm::Type* pty = c_abi_piece_llvm_type(pa, *pc, is_ret, err);
+        if (!pty) return false;
+        llvm::Value* p = pc->offset == 0u ? slot
+            : builder_.CreateInBoundsGEP(i8_ty, slot, llvm::ConstantInt::get(i64_ty, pc->offset));
+        call_args.push_back(builder_.CreateAlignedLoad(pty, p, llvm::Align(1)));
+    }
+    return true;
+}
+
+bool PirLowerer::c_abi_unpack_ret(FnCtx& fctx, const CAbiArgV1& ret_abi, llvm::CallInst* call,
+                                  llvm::Type* orig_ret_ty, llvm::Value*& out_val, std::string& err) {
+    uint64_t buf_sz = 0;
+    if (!c_abi_buf_size(ret_abi, orig_ret_ty, buf_sz, err)) return false;
+    auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    uint64_t al = std::max<uint64_t>(8u, ret_abi.layout_align);
+    llvm::Value* slot = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, buf_sz), al, "cabi.ret");
+    for (uint32_t k = 0; k < ret_abi.piece_count; ++k) {
+        const auto* pc = cabi_piece(ret_abi, k);
+        llvm::Value* pv = ret_abi.piece_count == 1u
+            ? static_cast<llvm::Value*>(call) : builder_.CreateExtractValue(call, {k});
+        llvm::Value* p = pc->offset == 0u ? slot
+            : builder_.CreateInBoundsGEP(i8_ty, slot, llvm::ConstantInt::get(i64_ty, pc->offset));
+        builder_.CreateAlignedStore(pv, p, llvm::Align(1));
+    }
+    out_val = builder_.CreateAlignedLoad(orig_ret_ty, slot, llvm::Align(std::max<uint32_t>(1u, ret_abi.layout_align)));
+    return true;
+}
+
+bool PirLowerer::validate_c_abi_plan_types(std::string& err) {
+    if (!config_.c_abi_plan) return true;
+    const auto& dl = mod_.getDataLayout();
+    for (uint32_t i = 0; i < config_.c_abi_plan->arg_count; ++i) {
+        const auto& a = config_.c_abi_plan->args[i];
+        for (uint32_t k = 0; k < a.piece_count; ++k) {
+            const auto& pc = config_.c_abi_plan->pieces[a.piece_start + k];
+            if (pc.kind != KOVA_CABI_PIECE_ORIG_TY) continue;
+            llvm::Type* pty = c_abi_piece_llvm_type(a, pc, false, err);
+            if (!pty || !pty->isSized()) {
+                err = "c_abi_plan: invalid ORIG_TY piece type";
+                return false;
+            }
+            const auto ts = dl.getTypeAllocSize(pty);
+            if (ts.isScalable() || ts.getFixedValue() == 0u ||
+                uint64_t(pc.offset) + ts.getFixedValue() > a.layout_size) {
+                err = "c_abi_plan: ORIG_TY piece alloc size exceeds arg layout_size";
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool PirLowerer::build_c_abi_fn_type(uint32_t key_id, bool is_fnptr, llvm::FunctionType*& out_ft,
@@ -620,8 +711,6 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
     // Text and tag-only enums need value conversions before crossing the ABI.
     const bool ret_is_text = (ret_abi.flags & KOVA_CABI_FLAG_TEXT) != 0u;
     const bool ret_is_unit_enum = (ret_abi.flags & KOVA_CABI_FLAG_UNIT_ENUM) != 0u;
-    auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
-    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
 
     for (uint32_t i = 0; i < ins.op1 && i < sig.param_count; ++i) {
         PirVal av{};
@@ -662,26 +751,7 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
                    c_abi_piece_llvm_type(pa, *cabi_piece(pa, 0), false, err) == av.v->getType()) {
             call_args.push_back(av.v);
         } else if (pa.piece_count > 0u) {
-            if (!err.empty()) return false;
-            uint64_t buf_sz = std::max<uint64_t>(pa.layout_size, mod_.getDataLayout().getTypeAllocSize(av.v->getType()).getFixedValue());
-            for (uint32_t k = 0; k < pa.piece_count; ++k) {
-                const auto* pc = cabi_piece(pa, k);
-                buf_sz = std::max<uint64_t>(buf_sz, uint64_t(pc->offset) + pc->width);
-            }
-            auto* buf_ty = llvm::ArrayType::get(i8_ty, buf_sz);
-            uint64_t al = std::max<uint64_t>(8u, pa.layout_align);
-            llvm::Value* slot = create_entry_alloca(fctx, buf_ty, al, "cabi.pack");
-            builder_.CreateAlignedStore(llvm::ConstantAggregateZero::get(buf_ty), slot, llvm::Align(al));
-            builder_.CreateAlignedStore(av.v, slot, llvm::Align(std::max<uint32_t>(1u, pa.layout_align)));
-            for (uint32_t k = 0; k < pa.piece_count; ++k) {
-                const auto* pc = cabi_piece(pa, k);
-                llvm::Type* pty = c_abi_piece_llvm_type(pa, *pc, false, err);
-                if (!pty) return false;
-                llvm::Value* p = (pc->offset == 0u)
-                                     ? slot
-                                     : builder_.CreateInBoundsGEP(i8_ty, slot, llvm::ConstantInt::get(i64_ty, pc->offset));
-                call_args.push_back(builder_.CreateAlignedLoad(pty, p, llvm::Align(1)));
-            }
+            if (!err.empty() || !c_abi_pack_arg(fctx, pa, av.v, call_args, err)) return false;
         }
     }
 
@@ -765,24 +835,9 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
         return true;
     }
     // Unpack coerced C ABI return pieces back into original Kova aggregate type.
-    uint64_t buf_sz = std::max<uint64_t>(ret_abi.layout_size, mod_.getDataLayout().getTypeAllocSize(orig_ret_ty).getFixedValue());
-    for (uint32_t k = 0; k < ret_abi.piece_count; ++k) {
-        const auto* pc = cabi_piece(ret_abi, k);
-        buf_sz = std::max<uint64_t>(buf_sz, uint64_t(pc->offset) + pc->width);
-    }
-    uint64_t al = std::max<uint64_t>(8u, ret_abi.layout_align);
-    llvm::Value* slot = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, buf_sz), al, "cabi.ret");
-    for (uint32_t k = 0; k < ret_abi.piece_count; ++k) {
-        const auto* pc = cabi_piece(ret_abi, k);
-        llvm::Value* pv = (ret_abi.piece_count == 1u)
-                              ? static_cast<llvm::Value*>(call)
-                              : builder_.CreateExtractValue(call, {k});
-        llvm::Value* p = (pc->offset == 0u)
-                             ? slot
-                             : builder_.CreateInBoundsGEP(i8_ty, slot, llvm::ConstantInt::get(i64_ty, pc->offset));
-        builder_.CreateAlignedStore(pv, p, llvm::Align(1));
-    }
-    out = {builder_.CreateAlignedLoad(orig_ret_ty, slot, llvm::Align(std::max<uint32_t>(1u, ret_abi.layout_align))), out_tid, 0};
+    llvm::Value* unpacked = nullptr;
+    if (!c_abi_unpack_ret(fctx, ret_abi, call, orig_ret_ty, unpacked, err)) return false;
+    out = {unpacked, out_tid, 0};
     return true;
 }
 

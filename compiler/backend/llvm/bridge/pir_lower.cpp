@@ -1295,11 +1295,8 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
             unpacked = wrapper->getArg(arg_idx++);
         } else {
             if (!err.empty()) return false;
-            uint64_t buf_sz = std::max<uint64_t>(pa.layout_size, mod_.getDataLayout().getTypeAllocSize(orig_ty).getFixedValue());
-            for (uint32_t k = 0; k < pa.piece_count; ++k) {
-                const auto* pc = cabi_piece(pa, k);
-                buf_sz = std::max<uint64_t>(buf_sz, uint64_t(pc->offset) + pc->width);
-            }
+            uint64_t buf_sz = 0;
+            if (!c_abi_buf_size(pa, orig_ty, buf_sz, err)) return false;
             uint64_t al = std::max<uint64_t>(8u, pa.layout_align);
             llvm::Value* slot = create_entry_alloca(wctx, llvm::ArrayType::get(i8_ty, buf_sz), al, "cabi.unpack");
             for (uint32_t k = 0; k < pa.piece_count; ++k) {
@@ -1342,30 +1339,13 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
     } else if (wrapper->getReturnType() == res->getType()) {
         finish_ret(res);
     } else {
-        uint64_t buf_sz = std::max<uint64_t>(ret_abi.layout_size, mod_.getDataLayout().getTypeAllocSize(res->getType()).getFixedValue());
-        for (uint32_t k = 0; k < ret_abi.piece_count; ++k) {
-            const auto* pc = cabi_piece(ret_abi, k);
-            buf_sz = std::max<uint64_t>(buf_sz, uint64_t(pc->offset) + pc->width);
-        }
-        auto* buf_ty = llvm::ArrayType::get(i8_ty, buf_sz);
-        uint64_t al = std::max<uint64_t>(8u, ret_abi.layout_align);
-        llvm::Value* slot = create_entry_alloca(wctx, buf_ty, al, "cabi.retpack");
-        builder_.CreateAlignedStore(llvm::ConstantAggregateZero::get(buf_ty), slot, llvm::Align(al));
-        builder_.CreateAlignedStore(res, slot, llvm::Align(std::max<uint32_t>(1u, ret_abi.layout_align)));
-        if (ret_abi.piece_count == 1u) {
-            const auto* pc = cabi_piece(ret_abi, 0);
-            llvm::Type* pty = c_abi_piece_llvm_type(ret_abi, *pc, true, err);
-            if (!pty) return false;
-            finish_ret(builder_.CreateAlignedLoad(pty, gep_off(slot, pc->offset), llvm::Align(1)));
+        llvm::SmallVector<llvm::Value*, 4> rps;
+        if (!c_abi_pack_arg(wctx, ret_abi, res, rps, err, true)) return false;
+        if (rps.size() == 1u) {
+            finish_ret(rps[0]);
         } else {
             llvm::Value* comb = llvm::Constant::getNullValue(wrapper->getReturnType());
-            for (uint32_t k = 0; k < ret_abi.piece_count; ++k) {
-                const auto* pc = cabi_piece(ret_abi, k);
-                llvm::Type* pty = c_abi_piece_llvm_type(ret_abi, *pc, true, err);
-                if (!pty) return false;
-                llvm::Value* pv = builder_.CreateAlignedLoad(pty, gep_off(slot, pc->offset), llvm::Align(1));
-                comb = builder_.CreateInsertValue(comb, pv, {k});
-            }
+            for (uint32_t k = 0; k < rps.size(); ++k) comb = builder_.CreateInsertValue(comb, rps[k], {k});
             finish_ret(comb);
         }
     }
@@ -2209,6 +2189,7 @@ bool PirLowerer::run(std::string& err) {
     if (config_.pgo && !read_profile()) { err = "invalid kpgo shard rows"; return false; }
     init_memory_metadata();
     if (!types_.define_named_types(err)) return false;
+    if (!validate_c_abi_plan_types(err)) return false;
     if (!predeclare_functions(err)) return false;
     if (!emit_globals(err)) return false;
     if (!types_.emit_debug_type_metadata(err)) return false;

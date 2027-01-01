@@ -2349,6 +2349,35 @@ static void test_pir_malformed_rejection(void)
         CHECK(strstr(error.message, "piece exceeds arg layout_size") != NULL);
         kova_llvm_bridge_cgu_destroy(cgu);
         test_an_free(&co);
+
+        /* R2 #5a: ORIG_TY piece with oversized LLVM type (i64=8B) inside layout_size=1 */
+        co = test_an_build(cblob, csz);
+        co.pieces[0].kind = KOVA_CABI_PIECE_ORIG_TY;
+        co.pieces[0].count = 1;
+        co.pieces[0].width = 1;
+        co.pieces[0].offset = 0;
+        co.pieces[0].type_id = ti64;
+        co.args[0].layout_size = 1;
+        cgu = create(&cgu_opts);
+        STATUS(kova_llvm_bridge_cgu_set_c_abi_plan(cgu, &co.cabi, &error), KOVA_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_lower_pir_analyzed(cgu, cblob, csz, &pir_opts, &co.an, &error),
+               KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "ORIG_TY piece alloc size exceeds arg layout_size") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        test_an_free(&co);
+
+        /* R2 #5b: non-HFA piece with count=2 */
+        co = test_an_build(cblob, csz);
+        co.pieces[0].kind = KOVA_CABI_PIECE_INT;
+        co.pieces[0].count = 2;
+        co.pieces[0].width = 8;
+        co.args[0].layout_size = 8;
+        cgu = create(&cgu_opts);
+        STATUS(kova_llvm_bridge_cgu_set_c_abi_plan(cgu, &co.cabi, &error),
+               KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+        CHECK(strstr(error.message, "invalid piece width/count/type") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        test_an_free(&co);
         free(cblob);
     }
 

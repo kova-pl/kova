@@ -443,6 +443,7 @@ fn main() -> i64 {
             for name, flags in (
                 ("strip_diagnostics", ["--emit-obj", "--strip-diagnostics"]),
                 ("export_only", ["--emit-obj", "--export-only"]),
+                ("wasm_debug", ["--target=wasm32-unknown-unknown", "--emit-obj", "--wasm-debug"]),
             ):
                 with self.subTest(option=name):
                     o_w = td / f"{name}_w.o"

@@ -324,6 +324,13 @@ private:
     }
     bool unwrap_transparent_type(uint32_t& tid, llvm::SmallVectorImpl<unsigned>& path, std::string& err);
     llvm::Type* c_abi_piece_llvm_type(const CAbiArgV1& arg, const CAbiPieceV1& pc, bool is_ret, std::string& err);
+    struct FnCtx;
+    bool c_abi_buf_size(const CAbiArgV1& arg, llvm::Type* orig_ty, uint64_t& out_sz, std::string& err);
+    bool c_abi_pack_arg(FnCtx& fctx, const CAbiArgV1& pa, llvm::Value* val,
+                        llvm::SmallVectorImpl<llvm::Value*>& call_args, std::string& err, bool is_ret = false);
+    bool c_abi_unpack_ret(FnCtx& fctx, const CAbiArgV1& ret_abi, llvm::CallInst* call,
+                          llvm::Type* orig_ret_ty, llvm::Value*& out_val, std::string& err);
+    bool validate_c_abi_plan_types(std::string& err);
     bool build_c_abi_fn_type(uint32_t key_id, bool is_fnptr, llvm::FunctionType*& out_ft,
                              CAbiArgRange& out_sig, std::string& err);
     void apply_c_abi_fn_attrs(llvm::Function* fn, const CAbiArgRange& sig);
@@ -332,7 +339,6 @@ private:
     bool emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper, const CAbiArgRange& sig,
                                  bool guard_ffi_trap, std::string& err);
 
-    struct FnCtx;
     void apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name);
     bool is_non_poison_scalar_type(uint32_t type_id) const noexcept;
     bool is_mut_slice_type(uint32_t type_id) const noexcept;
