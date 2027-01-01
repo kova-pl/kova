@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compare prebuilt Kova compilers using isolated, balanced workload rounds."""
+import argparse
 import concurrent.futures
 import datetime
 import hashlib
@@ -8,13 +9,13 @@ import math
 import os
 import platform
 import re
+import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import argparse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,7 +31,7 @@ def common(parser):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     common(p)
-    p.add_argument("--variants")
+    p.add_argument("--variants", help="CSV of A0..A7 (build/NAME/kova) or explicit names")
     p.add_argument("--variant", action="append", default=[], metavar="NAME=PATH")
     p.add_argument("--order", choices=("abba", "sequential"), default="abba")
     p.add_argument("--workloads", default="all")
@@ -52,7 +53,7 @@ def variants(p, args):
             p.error("expected unique --variant NAME=PATH")
         paths[name] = Path(path).expanduser().absolute()
     defaults = {f"A{i}": ROOT / "build" / f"A{i}" / "kova" for i in range(8)}
-    if args.variants:
+    if args.variants is not None:
         names = select(p, args.variants, {**defaults, **paths})
         if set(paths) - set(names):
             p.error("explicit variant omitted from --variants")
@@ -129,8 +130,20 @@ class Run:
     def call(self, *args, cwd=None, env=None):
         cmd = list(map(str, args))
         entry = dict(argv=cmd, cwd=str(cwd or self.dir), exit_code=None, stderr="")
+        if env:
+            entry["env"] = env
         self.commands.append(entry)
         if self.dry:
+            # Generated files live under the round directory and do not exist yet.
+            missing = []
+            if not cmd[0].startswith(str(self.dir)) and not shutil.which(cmd[0]):
+                missing.append(cmd[0])
+            for arg in cmd[1:]:
+                if arg.endswith((".py", ".kova", ".c", ".a")):
+                    path = Path(cwd or self.dir) / arg
+                    if self.dir not in path.parents and not path.is_file():
+                        missing.append(str(path))
+            entry["missing"] = missing
             return None, None
         start = time.perf_counter()
         try:
@@ -141,6 +154,7 @@ class Run:
             raise
         elapsed = (time.perf_counter() - start) * 1000
         errors = proc.stderr.decode(errors="replace")
+        self.last_stderr = errors
         marker = re.search(r"^.*(?:error\[|error:|fatal:)", errors, re.M)
         excerpt = errors[marker.start():marker.start()+2000] if marker else errors[-2000:]
         entry.update(exit_code=proc.returncode, stderr=excerpt)
@@ -161,7 +175,10 @@ class Run:
         try:
             action(self)
             if self.dry:
-                row.update(status="skipped", reason="dry-run")
+                missing = sorted({path for cmd in self.commands for path in cmd["missing"]})
+                row.update(status="skipped", reason="dry-run", missing=missing)
+                if missing:
+                    row["reason"] += ", missing " + ", ".join(missing)
             elif not self.samples:
                 raise ValueError("no samples returned")
         except Skipped as exc:
@@ -181,6 +198,7 @@ def release(run, selfhost):
     rsp = run.bin.parent / "keel_backend_libs.rsp"
     if selfhost and rsp.is_file():
         run.env.update(KOVA_BACKEND_RSP=str(rsp), KEEL_BACKEND_RSP=str(rsp))
+    run.details["source"] = source
     log = run.dir / "time.txt"
     elapsed, _ = run.call("/usr/bin/time", "-l" if sys.platform == "darwin" else "-v",
                           "-o", log, run.bin, "build", source, *options, "--release",
@@ -218,6 +236,7 @@ def lsp_storm(run):
               "print(json.dumps(sample(sys.argv[1], Path.cwd(), Path(sys.argv[2]), "
               "int(sys.argv[3]), 4)['edits_ms']))")
     edits = 200 if run.full else 20
+    run.details.update(edits=edits, server=[str(run.bin), "lsp"])
     stop = threading.Event()
     started = threading.Event()
 
@@ -268,6 +287,8 @@ def summarize(rows, reference, targets):
         if op and ratio is not None and name != reference:
             passed = ratio <= limit if op == "<=" else ratio >= limit
             verdict = "pass" if passed else "fail"
+        if name == reference:
+            verdict = "reference"
         result.append(dict(workload=work, metric=key, variant=name, samples=values, **stats,
                            statistic=stat, ratio=ratio, target=f"{op}{limit}x" if op else None,
                            verdict=verdict))
@@ -284,7 +305,10 @@ def markdown(report):
     p = report["provenance"]
     lines = [f"# {report['suite']}", "", f"{p['timestamp_utc']} · {p['os']} {p['arch']} · "
              f"`{p['head_sha']}` · {report['mode']}", "",
+             report.get("scope", "Stdlib throughput counts release builds of the compression benchmark."),
              f"Ratios use {report['reference']} as the denominator. Percentiles use nearest rank.",
+             "A warning means the target or comparison is unavailable. Failed runs are excluded.",
+             "", *[f"- {name} — `{info['path']}`" for name, info in p["binaries"].items()],
              "", "| Workload | Variant | Metric | n | Median | p95 | p99 | Ratio | Target | Verdict |",
              "|---|---|---|---:|---:|---:|---:|---:|---|---|"]
     for m in report["metrics"]:
@@ -299,6 +323,8 @@ def markdown(report):
 
 
 def execute(args, title, paths, reference, actions, rounds, targets, adjust=None):
+    if args.out_json and args.out_md and args.out_json.resolve() == args.out_md.resolve():
+        raise SystemExit("--out-json and --out-md need distinct paths")
     report = dict(schema_version=1, suite=title, mode=args.mode, reference=reference,
                   provenance=provenance(paths, reference, args.mode == "dry-run"),
                   order=args.order, rounds=rounds, runs=[])
@@ -308,8 +334,9 @@ def execute(args, title, paths, reference, actions, rounds, targets, adjust=None
                 run = Run(paths[name], Path(tmp), args.mode)
                 row = run.measure(work, name, action)
                 if not report["provenance"]["binaries"][name]["available"] and run.dry:
-                    row["reason"] = "dry-run, compiler unavailable"
+                    row["reason"] += ", compiler unavailable"
                 report["runs"].append(row)
+    report["workloads"] = list(actions)
     report["metrics"] = summarize(report["runs"], reference, targets)
     if adjust:
         adjust(report)
