@@ -21,10 +21,10 @@ import stage1.direct_aarch64.arm64_abi.{
 import stage1.direct_aarch64.arm64_frame.{Arm64FramePlan}
 import stage1.direct_aarch64.arm64_ir.{a64_i64_u32, a64_u32_i64}
 import stage1.direct_aarch64.arm64_isa.{
-    BranchFixup, CodeBuf, Cond, SP, V0, X0, X1, X8, X16, X17, XZR,
+    BranchFixup, CodeBuf, Cond, FReg, Reg, SP, V0, X0, X1, X8, X16, X17, XZR,
 }
 import stage1.direct_aarch64.arm64_lower_body.{
-    closure_thunk_name, eval_val, lower_inst, lower_structured_block, record_line, record_slot, record_slot_reg,
+    closure_thunk_name, eval_val, forwards_scalar_call, lower_inst, lower_structured_block, record_line, record_slot, record_slot_reg,
 }
 import stage1.direct_aarch64.arm64_lower_ops.{
     CleanupEntry, EvalVal, FnLowerCtx, LocalSlot, LoopLabels, PhiIncoming,
@@ -1060,6 +1060,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     record_line(cur, unit, fctx, pod.decl_span_id)
     fctx.code.base_offset = unit.text.len()
     fctx.epilogue_lbl = fctx.code.new_label()
+    fctx.scalar_epilogue_lbl = fctx.code.new_label()
 
     for _ in 0..insts_len { fctx.ssa_ops.push(None) }
     for _ in 0..max_res { fctx.result_to_inst.push(CBPIR_NONE) }
@@ -1089,7 +1090,8 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     let params = DomainVec[AbiLeaf].new()
     defer params.drop()
     let large_sret = large_abi && (is_large_kova_agg(cur, fd.ret_type)?)
-    if !ret_l.is_void {
+    let forwarding = forwards_scalar_call(cur, fctx, fd)
+    if !ret_l.is_void && !forwarding {
         let rs = fctx.ra.alloc_slot(ret_l.size, ret_l.align)
         fctx.ret_slot = Some(rs)
         if !large_sret { abi_value(cur, results, fd.ret_type, rs, false, true)? }
@@ -1114,11 +1116,31 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     defer promo_param_sizes.drop()
     let promo_param_flags = DomainVec[u8].new() // bit0=is_float, bit1=is_signed, bit2=is_bool
     defer promo_param_flags.drop()
+    let mut incoming_gp: u8 = 0
+    let mut incoming_fp: u8 = 0
     let borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     for pi in 0..a64_u32_i64(fd.params_len) {
         let pm = cur.field_row(a64_u32_i64(fd.params_start) + pi)?
         let addr = (pi == 0 && borrowed) || (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
         let pl = cur.type_layout(pm.type_id)?
+        if forwarding {
+            let reg = if pl.is_float { incoming_fp } else { incoming_gp }
+            if pl.is_float { incoming_fp += 1 } else { incoming_gp += 1 }
+            let storage = if pl.is_float { LocalStorage.Fpr(FReg { raw: reg }) }
+                          else { LocalStorage.Gpr(Reg { raw: reg }) }
+            let enc = encode_local_storage(storage)
+            fctx.param_slots.push(enc)
+            fctx.param_types.push(pm.type_id)
+            if pm.name_sym != CBPIR_NONE {
+                let dwarf = builtin.to[i32](reg) + (if pl.is_float { 64 } else { 0 })
+                record_slot_reg(unit, cur.sym_str(pm.name_sym)?, dwarf, true)
+                fctx.locals.push(LocalSlot {
+                    name_sym: pm.name_sym, slot_off: enc, type_id: pm.type_id, size: pl.size,
+                    is_float: pl.is_float, is_signed: pl.is_signed, is_ptr_indirect: false,
+                })
+            }
+            continue
+        }
         let large_param = !addr && large_abi && (kova_copy(cur, pm.type_id, false)?)
         let slot = if addr { fctx.ra.alloc_slot(8, 8) } else { fctx.ra.alloc_slot(pl.size, pl.align) }
         if large_param {
@@ -1238,6 +1260,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
             fctx.ra.emit_memcpy_regs(fctx.code, X16, X17, ret_l.size)
         } else { abi_transfer(fctx.code, results, is_macos, false, 0, true) }
     }
+    fctx.code.bind_label(fctx.scalar_epilogue_lbl)
     let has_probe_stub = fctx.ra.aligned_frame_size() >= 4096
     if has_probe_stub {
         frame_events.push(ObjFrameEvent {

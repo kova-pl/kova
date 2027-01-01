@@ -5,7 +5,7 @@ package stage1.direct_aarch64.arm64_lower_ops
 import stage1.direct_common.direct_pgo.{ColdRange}
 import stage1.direct_common.direct_tv.{direct_registers, direct_needs_check, direct_note_interval}
 import stage1.direct_aarch64.arm64_abi.{
-    AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, indirect_c_struct, is_large_kova_agg, kova_copy,
+    AbiLeaf, abi_parallel_moves, abi_stack, abi_transfer, abi_value, adjust_sp, indirect_c_struct, is_large_kova_agg, kova_copy,
     unwrap_transparent_c_struct,
 }
 import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg}
@@ -58,6 +58,7 @@ pub struct FnLowerCtx {
     pub cold: Option[DomainVec[ColdRange]] = None,
     pub fn_id: i64, pub pod: CbpirPod, pub ret_type: u32, pub is_raw_ssa: bool,
     pub is_macos: bool, pub code: CodeBuf, pub ra: RegAlloc, pub epilogue_lbl: u32,
+    pub scalar_epilogue_lbl: u32 = 0,
     pub cleanups: DomainVec[CleanupEntry], pub shield_cleanup: bool, pub cleanup_cancelled: Option[i32],
     pub ret_slot: Option[i32], pub locals: DomainVec[LocalSlot], pub loops: DomainVec[LoopLabels],
     pub param_slots: DomainVec[i32], pub param_types: DomainVec[u32],
@@ -922,6 +923,58 @@ fn guard_variadic_c_call(unit: ObjUnit, is_extern_c: bool, is_macos: bool,
         return Err(DirectError.Fallback("arm64: variadic Darwin C call " + name))
     }
     return Ok(void)
+}
+
+// Arguments are pure scalar leaves, evaluated before any ABI registers change.
+// Consume register sources first so a constant or slot load cannot hide one.
+pub fn emit_scalar_call(cur: CbpirCursor, mut fctx: FnLowerCtx, args: DomainVec[EvalVal],
+                        sym: u32, ret_tid: u32) -> Result[EvalVal, DirectError] {
+    let mut gp: [8]u8 = [255; 8]
+    let mut fp: [8]u8 = [255; 8]
+    let mut ng: i64 = 0
+    let mut nf: i64 = 0
+    for i in 0..args.len() {
+        let v = args.index_get(i)
+        if (cur.type_layout(v.type_id)?).is_float {
+            if let Operand.FReg(r, _) = v.op { fp[nf] = r.raw }
+            nf += 1
+        } else {
+            if let Operand.Reg(r, _, _) = v.op { gp[ng] = r.raw }
+            ng += 1
+        }
+    }
+    fctx.spill_ssa_temps()
+    abi_parallel_moves(fctx.code, false, gp)
+    abi_parallel_moves(fctx.code, true, fp)
+    ng = 0
+    nf = 0
+    for i in 0..args.len() {
+        let v = args.index_get(i)
+        let l = cur.type_layout(v.type_id)?
+        if l.is_float {
+            let dst = FReg { raw: builtin.truncate[u8](nf) }
+            nf += 1
+            if let Operand.FReg(_, _) = v.op { continue }
+            fctx.ra.load_into_fp(fctx.code, v.op, dst, l.size == 8)
+        } else {
+            let dst = Reg { raw: builtin.truncate[u8](ng) }
+            ng += 1
+            if let Operand.Reg(_, _, _) = v.op {
+                normalize_int_width(fctx.code, dst, l.size, l.is_signed)
+            } else {
+                fctx.ra.load_into_gp(fctx.code, v.op, dst)
+                if let Operand.Imm(_, _, _) = v.op {
+                    normalize_int_width(fctx.code, dst, l.size, l.is_signed)
+                }
+            }
+        }
+    }
+    fctx.code.bl_sym(sym)
+    fctx.ra.invalidate_cache()
+    let rl = cur.type_layout(ret_tid)?
+    if rl.is_float { return Ok(EvalVal { op: Operand.FReg(V0, rl.size == 8), type_id: ret_tid }) }
+    normalize_int_width(fctx.code, X0, rl.size, rl.is_signed)
+    return Ok(EvalVal { op: Operand.Reg(X0, a64_i64_u32(rl.size), rl.is_signed), type_id: ret_tid })
 }
 
 // Marshal evaluated arguments into AAPCS64 registers (`x0..x7` / `v0..v7`), invoke callee
