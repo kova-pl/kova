@@ -498,8 +498,39 @@ static void test_destroy_preserves_batch_wakes(void) {
     }
 }
 
+static void test_deadline_zero_not_empty_sentinel(void) {
+    keel_deadline_queue_t queue = {0};
+    keel_timer_node_t node0 = {0};
+    keel_timer_node_t node10 = {0};
+
+    kova_timer_insert(&queue, &node0, 0);
+    check(kova_timer_next(&queue) == 1);
+    check(kova_timer_pop(&queue, 0) == &node0);
+    check(kova_timer_next(&queue) == 0);
+
+    kova_timer_insert(&queue, &node0, 0);
+    kova_timer_insert(&queue, &node10, 10);
+    check(kova_timer_next(&queue) == 1);
+    check(kova_timer_pop(&queue, 0) == &node0);
+    check(kova_timer_next(&queue) == 10);
+    check(kova_timer_pop(&queue, 10) == &node10);
+    check(kova_timer_next(&queue) == 0);
+
+    kova_timer_insert(&queue, &node0, 0);
+    kova_timer_insert(&queue, &node10, 10);
+    check(kova_timer_remove(&queue, &node0));
+    check(kova_timer_next(&queue) == 10);
+    check(kova_timer_remove(&queue, &node10));
+    check(kova_timer_next(&queue) == 0);
+
+    kova_timer_insert(&queue, &node0, 0);
+    check(kova_timer_remove(&queue, &node0));
+    check(kova_timer_next(&queue) == 0);
+}
+
 int main(void) {
     test_deadline_queue();
+    test_deadline_zero_not_empty_sentinel();
     test_fd_not_starved_under_timer_and_cancel_storm();
     test_default_reactor_timer_sharding();
     test_destroy_preserves_batch_wakes();
