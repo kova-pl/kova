@@ -1309,8 +1309,8 @@ fn lsp_dispatch_ready(mut schedule: LspSchedule, server: LspServer) -> bool {
         return lsp_start(mut schedule.analysis, job)
     }
     if !background { return true }
-    schedule.active_streak = 0
     if workspace >= 0 && (schedule.prefer_workspace || schedule.background_left == 0) {
+        schedule.active_streak = 0
         schedule.prefer_workspace = false
         let Some(job) = schedule.queue.remove(workspace) else { return false }
         return lsp_start(mut schedule.analysis, job)
@@ -1319,7 +1319,6 @@ fn lsp_dispatch_ready(mut schedule: LspSchedule, server: LspServer) -> bool {
     let count = server.documents.len()
     let mut index = schedule.next_background % count
     if index == schedule.active_index { index = (index + 1) % count }
-    schedule.next_background = index + 1
     schedule.background_left -= 1
     let job = lsp_snapshot(server, LSP_BACKGROUND, "", "", index)
     return lsp_start(mut schedule.analysis, job)
@@ -1343,6 +1342,14 @@ fn lsp_step(mut schedule: LspSchedule, mut server: LspServer, event: LspEvent) -
         if event.lane == LSP_INTERACTIVE {
             if !lsp_complete(mut schedule.foreground, server, bytes) { return false }
         } else if event.lane == LSP_BACKGROUND {
+            // A superseded sweep delivered no background work. Keep its
+            // credit and position when retrying with the new overlays.
+            if let Some(job) = schedule.analysis.running {
+                if job.group == LSP_BACKGROUND && job.diagnostic >= 0 && lsp_diagnostic_current(job, server) {
+                    schedule.active_streak = 0
+                    schedule.next_background = job.diagnostic + 1
+                }
+            }
             if !lsp_complete(mut schedule.analysis, server, bytes) { return false }
         } else if !lsp_accept(mut schedule, mut server, bytes) { return false }
     } else {
