@@ -150,6 +150,15 @@ class Dogfood(unittest.TestCase):
         self.compile("--profile-obs=main.kova", fails=True)
         self.assertTrue(self.src.read_text().startswith("fn main"))
 
+    def test_profile_preserves_pgo_input_before_report(self):
+        source = self.work / "input.kpgo"
+        source.write_bytes(b"KPGO sentinel")
+        result = self.compile("--pgo-use=input.kpgo", "--pgo-report=report.json",
+                              f"--profile-obs={source}", fails=True)
+        self.assertIn("profile aliases PGO input", result.stderr)
+        self.assertEqual(source.read_bytes(), b"KPGO sentinel")
+        self.assertFalse((self.work / "report.json").exists())
+
     def test_profile_preserves_running_compiler(self):
         compiler = Path(shutil.copy2(KOVA, self.work / KOVA.name))
         before = compiler.stat()
