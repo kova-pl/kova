@@ -1,0 +1,229 @@
+package main
+
+import std.err.{isolate}
+import std.mem.{LocalHandle, SharedHandle, ObjectPool, HandleError, PoolError}
+
+fn main() -> void {
+    // 1. LocalHandle: with_ref / with_ref_arg / try_with_mut / with_mut_arg trap recovery
+    let lh = LocalHandle[i64].new(10)
+    assert(isolate(|| -> i64 {
+        let _ = lh.with_ref[i64](|_v: i64| -> i64 {
+            assert_msg(false, "local with_ref trap")
+            return 0
+        })
+        return 0
+    }).is_err())
+    assert(lh.try_with_mut[i64](|mut v: i64| -> i64 { v = 20; return v }).is_ok())
+
+    assert(isolate(|| -> i64 {
+        let mut arg: i64 = 5
+        let _ = lh.with_ref_arg[i64, i64](mut arg, |_v: i64, a: i64| -> i64 {
+            assert_msg(false, "local with_ref_arg trap")
+            return a
+        })
+        return 0
+    }).is_err())
+    assert(lh.try_with_mut[i64](|mut v: i64| -> i64 { v = 30; return v }).is_ok())
+
+    assert(isolate(|| -> i64 {
+        let _ = lh.try_with_mut[i64](|mut _v: i64| -> i64 {
+            assert_msg(false, "local try_with_mut trap")
+            return 0
+        })
+        return 0
+    }).is_err())
+    match lh.with_ref[i64](|v: i64| -> i64 { return v }) {
+        Ok(v) => assert_eq(v, 30),
+        Err(_) => assert_msg(false, "expected Ok(30)"),
+    }
+
+    assert(isolate(|| -> i64 {
+        let mut arg: i64 = 7
+        let _ = lh.with_mut_arg[i64, i64](mut arg, |mut _v: i64, a: i64| -> i64 {
+            assert_msg(false, "local with_mut_arg trap")
+            return a
+        })
+        return 0
+    }).is_err())
+
+    // Nested read borrow: inner trap decrements read count by 1 (not reset to 0)
+    match lh.with_ref[bool](|v: i64| -> bool {
+        let inner = isolate(|| -> i64 {
+            let _ = lh.with_ref[i64](|_v2: i64| -> i64 {
+                assert_msg(false, "nested local read trap")
+                return 0
+            })
+            return 0
+        })
+        assert(inner.is_err())
+        // Outer read borrow must still be active -> try_with_mut must return BorrowConflict
+        let conflict = lh.try_with_mut[i64](|mut x: i64| -> i64 { x = 99; return x })
+        match conflict {
+            Ok(_) => assert_msg(false, "expected BorrowConflict while outer read is active"),
+            Err(e) => assert(e == HandleError.BorrowConflict),
+        }
+        return v == 30
+    }) {
+        Ok(ok) => assert(ok),
+        Err(_) => assert_msg(false, "expected Ok(true)"),
+    }
+    // After outer read borrow ends, try_with_mut and close must succeed
+    assert(lh.try_with_mut[i64](|mut v: i64| -> i64 { v = 40; return v }).is_ok())
+    assert(lh.close().is_ok())
+
+    // 2. SharedHandle: with_lock / with_lock_arg / try_with_lock / with / with_arg trap recovery
+    let sh = SharedHandle[i64].new(100)
+    assert(isolate(|| -> i64 {
+        let _ = sh.with_lock[i64](|mut _v: i64| -> i64 {
+            assert_msg(false, "shared with_lock trap")
+            return 0
+        })
+        return 0
+    }).is_err())
+    assert(sh.try_with_lock[i64](|mut v: i64| -> i64 { v = 110; return v }).is_ok())
+
+    assert(isolate(|| -> i64 {
+        let mut arg: i64 = 1
+        let _ = sh.with_lock_arg[i64, i64](mut arg, |mut _v: i64, a: i64| -> i64 {
+            assert_msg(false, "shared with_lock_arg trap")
+            return a
+        })
+        return 0
+    }).is_err())
+
+    assert(isolate(|| -> i64 {
+        let _ = sh.try_with_lock[i64](|mut _v: i64| -> i64 {
+            assert_msg(false, "shared try_with_lock trap")
+            return 0
+        })
+        return 0
+    }).is_err())
+
+    assert(isolate(|| -> i64 {
+        let _ = sh.with[i64](|_v: i64| -> i64 {
+            assert_msg(false, "shared with trap")
+            return 0
+        })
+        return 0
+    }).is_err())
+
+    assert(isolate(|| -> i64 {
+        let mut arg: i64 = 2
+        let _ = sh.with_arg[i64, i64](mut arg, |_v: i64, a: i64| -> i64 {
+            assert_msg(false, "shared with_arg trap")
+            return a
+        })
+        return 0
+    }).is_err())
+
+    match sh.with[i64](|v: i64| -> i64 { return v }) {
+        Ok(v) => assert_eq(v, 110),
+        Err(_) => assert_msg(false, "expected Ok(110)"),
+    }
+    assert(sh.close().is_ok())
+    // Closed early-return path must unlock cleanly without double-unlock
+    match sh.with_lock[i64](|mut v: i64| -> i64 { return v }) {
+        Ok(_) => assert_msg(false, "expected Closed"),
+        Err(e) => assert(e == HandleError.Closed),
+    }
+
+    // 3. ObjectPool: with_ref / with_mut trap recovery + nested read borrow
+    let mut pool = ObjectPool[i64].new()
+    let h = pool.insert(500)
+    let pool_addr = unsafe { builtin.addr(builtin.stack_addr(pool)) }
+
+    assert(isolate(|| -> void {
+        unsafe {
+            let target = ptr.from_addr[*mut ObjectPool[i64]](pool_addr)
+            let _ = (*target).with_ref[i64](h, |_v: i64| -> i64 {
+                assert_msg(false, "pool with_ref trap")
+                return 0
+            })
+        }
+    }).is_err())
+    assert(pool.with_mut[i64](h, |mut v: i64| -> i64 { v = 510; return v }).is_ok())
+
+    assert(isolate(|| -> void {
+        unsafe {
+            let target = ptr.from_addr[*mut ObjectPool[i64]](pool_addr)
+            let _ = (*target).with_mut[i64](h, |mut _v: i64| -> i64 {
+                assert_msg(false, "pool with_mut trap")
+                return 0
+            })
+        }
+    }).is_err())
+    assert(pool.get(h).is_some())
+
+    // Nested pool read borrow: inner trap decrements read count by 1
+    match pool.with_ref[bool](h, |v: i64| -> bool {
+        let inner = isolate(|| -> void {
+            unsafe {
+                let target = ptr.from_addr[*mut ObjectPool[i64]](pool_addr)
+                let _ = (*target).with_ref[i64](h, |_v2: i64| -> i64 {
+                    assert_msg(false, "nested pool read trap")
+                    return 0
+                })
+            }
+        })
+        assert(inner.is_err())
+        // Outer read borrow still active -> with_mut must return BorrowConflict
+        let conflict = unsafe {
+            let target = ptr.from_addr[*mut ObjectPool[i64]](pool_addr)
+            (*target).with_mut[i64](h, |mut x: i64| -> i64 { x = 999; return x })
+        }
+        match conflict {
+            Ok(_) => assert_msg(false, "expected BorrowConflict while outer pool read is active"),
+            Err(e) => assert(e == PoolError.BorrowConflict),
+        }
+        return v == 510
+    }) {
+        Ok(ok) => assert(ok),
+        Err(_) => assert_msg(false, "expected Ok(true) for pool nested"),
+    }
+    match pool.try_remove(h) {
+        Ok(v) => assert_eq(v, 510),
+        Err(_) => assert_msg(false, "expected Ok(510) from try_remove"),
+    }
+
+    // 4. Dual destruction order tests: A-before-B and B-before-A
+    // 4a. LocalHandle dropped before LocalWeak
+    {
+        let a = LocalHandle[i64].new(1)
+        let w = a.downgrade()
+        assert(w.is_alive())
+        drop(move a)
+        assert(!w.is_alive())
+        assert(w.upgrade().is_none())
+    }
+    // 4b. LocalWeak dropped before LocalHandle
+    {
+        let a = LocalHandle[i64].new(2)
+        let w = a.downgrade()
+        drop(move w)
+        match a.with_ref[i64](|v: i64| -> i64 { return v }) {
+            Ok(v) => assert_eq(v, 2),
+            Err(_) => assert_msg(false, "expected Ok(2)"),
+        }
+    }
+    // 4c. SharedHandle dropped before WeakHandle
+    {
+        let a = SharedHandle[i64].new(3)
+        let w = a.downgrade()
+        assert(w.is_alive())
+        drop(move a)
+        assert(!w.is_alive())
+        assert(w.upgrade().is_none())
+    }
+    // 4d. WeakHandle dropped before SharedHandle
+    {
+        let a = SharedHandle[i64].new(4)
+        let w = a.downgrade()
+        drop(move w)
+        match a.with_lock[i64](|mut v: i64| -> i64 { return v }) {
+            Ok(v) => assert_eq(v, 4),
+            Err(_) => assert_msg(false, "expected Ok(4)"),
+        }
+    }
+
+    println("w64_handle_pool_isolate_trap_test PASS")
+}

@@ -5,14 +5,16 @@
 
 package std.mem
 
-import std.mem.{BitwiseCopy}
+import std.mem.{BitwiseCopy, __cleanup_register_owned, __cleanup_remove}
 import std.mem.ledger.{MemLedger, __current_ledger_retain, __free_ledger_sized, __ledger_raw_release, __try_alloc_ledger_sized}
-
-extern "C" fn keel_cleanup_register_owned(node: usize, cleanup: extern "C" fn(usize, i32), owner: usize)
-extern "C" fn keel_cleanup_remove(node: usize)
 
 struct PoolInsertRollback {
     pool_addr: usize,
+    index: u32,
+}
+
+struct PoolBorrowGuard {
+    meta_addr: i64,
     index: u32,
 }
 
@@ -569,9 +571,9 @@ impl[T] ObjectPool[T] {
         let mut guard: [4]u64 = [0; 4]
         let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
         let ctx_addr = unsafe { builtin.addr(builtin.stack_addr(rollback)) }
-        unsafe { keel_cleanup_register_owned(guard_node, rollback_cleanup, ctx_addr) }
+        __cleanup_register_owned(guard_node, rollback_cleanup, ctx_addr)
         let val = f(h)
-        unsafe { keel_cleanup_remove(guard_node) }
+        __cleanup_remove(guard_node)
         let slot = pool_slot_ptr[T](self.data_addr, h.index)
         unsafe { *slot = move val }
         pool_meta_store_flags(self.meta_addr, h.index, POOL_FLAG_OCCUPIED)
@@ -620,7 +622,6 @@ impl[T] ObjectPool[T] {
     }
 
     /// Zero-copy read-only closure access with active borrow tracking.
-    @inline(always)
     @effects_of(f)
     pub fn with_ref[R](self, h: PoolHandle[T], f: fn(T) -> R) -> Result[R, PoolError] {
         self.validate(h)?
@@ -629,7 +630,23 @@ impl[T] ObjectPool[T] {
             return Err(PoolError.BorrowConflict)
         }
         pool_meta_store_flags(self.meta_addr, h.index, flags + (1 << POOL_READ_SHIFT))
+        let mut borrow_ctx = PoolBorrowGuard {
+            meta_addr: self.meta_addr,
+            index: h.index,
+        }
+        let release_read: extern "C" fn(usize, i32) = |ctx_addr: usize, _reason: i32| {
+            unsafe {
+                let ctx = ptr.from_addr[*mut PoolBorrowGuard](ctx_addr)
+                let cur = pool_meta_flags((*ctx).meta_addr, (*ctx).index)
+                pool_meta_store_flags((*ctx).meta_addr, (*ctx).index, cur - (1 << POOL_READ_SHIFT))
+            }
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        let ctx_addr = unsafe { builtin.addr(builtin.stack_addr(borrow_ctx)) }
+        __cleanup_register_owned(guard_node, release_read, ctx_addr)
         defer {
+            __cleanup_remove(guard_node)
             let cur = pool_meta_flags(self.meta_addr, h.index)
             pool_meta_store_flags(self.meta_addr, h.index, cur - (1 << POOL_READ_SHIFT))
         }
@@ -645,7 +662,6 @@ impl[T] ObjectPool[T] {
     }
 
     /// Zero-copy exclusive mutable closure access with reentrancy conflict protection.
-    @inline(always)
     @effects_of(f)
     pub fn with_mut[R](mut self, h: PoolHandle[T], f: fn(mut T) -> R) -> Result[R, PoolError] {
         self.validate(h)?
@@ -654,7 +670,24 @@ impl[T] ObjectPool[T] {
             return Err(PoolError.BorrowConflict)
         }
         pool_meta_store_flags(self.meta_addr, h.index, POOL_FLAG_OCCUPIED | POOL_FLAG_MUT_BORROWED)
-        defer pool_meta_store_flags(self.meta_addr, h.index, POOL_FLAG_OCCUPIED)
+        let mut borrow_ctx = PoolBorrowGuard {
+            meta_addr: self.meta_addr,
+            index: h.index,
+        }
+        let release_mut: extern "C" fn(usize, i32) = |ctx_addr: usize, _reason: i32| {
+            unsafe {
+                let ctx = ptr.from_addr[*mut PoolBorrowGuard](ctx_addr)
+                pool_meta_store_flags((*ctx).meta_addr, (*ctx).index, POOL_FLAG_OCCUPIED)
+            }
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        let ctx_addr = unsafe { builtin.addr(builtin.stack_addr(borrow_ctx)) }
+        __cleanup_register_owned(guard_node, release_mut, ctx_addr)
+        defer {
+            __cleanup_remove(guard_node)
+            pool_meta_store_flags(self.meta_addr, h.index, POOL_FLAG_OCCUPIED)
+        }
         let slot = pool_slot_ptr[T](self.data_addr, h.index)
         return Ok(unsafe { f(mut *slot) })
     }

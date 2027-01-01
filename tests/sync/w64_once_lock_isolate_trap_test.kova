@@ -1,0 +1,113 @@
+package main
+
+import std.err.{isolate}
+import std.sync.once_lock.{OnceLock}
+import std.mem.{__alloc_state, __free_state}
+
+@unique
+struct DropPayload {
+    id: i64,
+    counter_addr: i64,
+}
+
+impl Drop for DropPayload {
+    fn drop(move self) -> void {
+        if self.counter_addr != 0 {
+            let cur = unsafe { ptr_load[i64](self.counter_addr, 0) }
+            unsafe { ptr_store[i64](self.counter_addr, 0, cur + 1) }
+        }
+    }
+}
+
+fn read_count(addr: i64) -> i64 {
+    return unsafe { ptr_load[i64](addr, 0) }
+}
+
+fn main() -> void {
+    // 1. Trap in with_or_init resets INITIALIZING -> UNINIT, allowing subsequent set()
+    let cell1 = OnceLock[i64].new()
+    let trapped1 = isolate(|| -> i64 {
+        return cell1.with_or_init[i64](|| -> i64 {
+            assert_msg(false, "intentional init trap")
+            return 1
+        }, |v: i64| -> i64 { return v })
+    })
+    assert(trapped1.is_err())
+    assert(!cell1.is_initialized())
+    assert(cell1.set(42).is_ok())
+    assert(cell1.is_initialized())
+    match cell1.with_get[i64](|v: i64| -> i64 { return v }) {
+        Some(v) => assert_eq(v, 42),
+        None => assert_msg(false, "expected Some(42)"),
+    }
+
+    // 2. Trap in with_or_init followed by a second with_or_init succeeds immediately
+    let cell2 = OnceLock[i64].new()
+    let trapped2 = isolate(|| -> i64 {
+        return cell2.with_or_init[i64](|| -> i64 {
+            assert_msg(false, "intentional init trap 2")
+            return 2
+        }, |v: i64| -> i64 { return v })
+    })
+    assert(trapped2.is_err())
+    assert(!cell2.is_initialized())
+    let got2 = cell2.with_or_init[i64](|| -> i64 { return 99 }, |v: i64| -> i64 { return v })
+    assert_eq(got2, 99)
+    assert(cell2.is_initialized())
+
+    // 3. @unique DropTracker payload: trap -> init -> read -> Drop drops exactly once
+    let counter = __alloc_state(8)
+    assert(counter != 0)
+    defer __free_state(counter)
+    unsafe { ptr_store[i64](counter, 0, 0) }
+
+    {
+        let cell3 = OnceLock[DropPayload].new()
+        let trapped3 = isolate(|| -> i64 {
+            return cell3.with_or_init[i64](|| -> DropPayload {
+                assert_msg(false, "intentional payload trap")
+                return DropPayload { id: 0, counter_addr: counter }
+            }, |p: DropPayload| -> i64 { return p.id })
+        })
+        assert(trapped3.is_err())
+        assert(!cell3.is_initialized())
+        assert_eq(read_count(counter), 0)
+
+        let id3 = cell3.with_or_init[i64](
+            || -> DropPayload { return DropPayload { id: 77, counter_addr: counter } },
+            |p: DropPayload| -> i64 { return p.id },
+        )
+        assert_eq(id3, 77)
+        assert_eq(read_count(counter), 0)
+    }
+    assert_eq(read_count(counter), 1)
+
+    // 4. Trap in callback f() after init() succeeds and publishes:
+    //    state stays INIT, subsequent with_get sees Some(88), and Drop runs once on scope exit
+    unsafe { ptr_store[i64](counter, 0, 0) }
+    {
+        let cell4 = OnceLock[DropPayload].new()
+        let trapped4 = isolate(|| -> i64 {
+            return cell4.with_or_init[i64](
+                || -> DropPayload { return DropPayload { id: 88, counter_addr: counter } },
+                |p: DropPayload| -> i64 {
+                    assert_eq(p.id, 88)
+                    assert_msg(false, "intentional reader trap")
+                    return p.id
+                },
+            )
+        })
+        assert(trapped4.is_err())
+        assert(cell4.is_initialized())
+        assert_eq(read_count(counter), 0)
+
+        match cell4.with_get[i64](|p: DropPayload| -> i64 { return p.id }) {
+            Some(v) => assert_eq(v, 88),
+            None => assert_msg(false, "expected Some(88)"),
+        }
+        assert_eq(read_count(counter), 0)
+    }
+    assert_eq(read_count(counter), 1)
+
+    println("w64_once_lock_isolate_trap_test PASS")
+}

@@ -2,7 +2,7 @@
 package std.sync.once_lock
 
 import rt.atomic.{atomic_load_i64, atomic_store_i64, atomic_cmpxchg_i64_relaxed_failure}
-import std.mem.{BitwiseCopy, __alloc_state, __free_state}
+import std.mem.{BitwiseCopy, __alloc_state, __free_state, __cleanup_register_owned, __cleanup_remove}
 import std.meta
 
 extern "C" fn kova_carrier_yield_once() -> void
@@ -120,8 +120,15 @@ impl[T] OnceLock[T] {
     /// Requires `R: BitwiseCopy` so payload-derived slices and references cannot escape.
     pub fn with_or_init[R: BitwiseCopy](self, init: fn() -> T, f: fn(T) -> R) -> R {
         if self.claim() {
-            errdefer atomic_store_i64(self.slot.word(), UNINIT, .Release)
-            self.publish(init())
+            let reset_word: extern "C" fn(usize, i32) = |word_addr: usize, _reason: i32| {
+                atomic_store_i64(word_addr, UNINIT, .Release)
+            }
+            let mut guard: [4]u64 = [0; 4]
+            let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+            __cleanup_register_owned(guard_node, reset_word, self.slot.word())
+            let value = init()
+            __cleanup_remove(guard_node)
+            self.publish(move value)
         }
         let storage = self.slot.pointer()
         return unsafe { f(*storage) }
