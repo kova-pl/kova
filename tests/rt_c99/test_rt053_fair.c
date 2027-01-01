@@ -268,9 +268,22 @@ static void run_chain(void* arg) {
     chain->start = keel_monotonic_now_ns();
     CHECK(kova_fair_ingest(w, sl_item(&chain->first.task), chain->start));
     for (unsigned i = 0; i < 2; ++i) {
-        ready_task_t* item = kova_fair_pick(w, chain->start + i*5000, &stolen);
+        /* A nested resume uses the real clock. Do not give the second
+         * claim a timestamp in its future on fast machines. */
+        uint64_t now = chain->start + i*5000;
+        while (keel_monotonic_now_ns() < now) keel_wait_spin_yield();
+        ready_task_t* item = kova_fair_pick(w, now, &stolen);
         CHECK(item && !stolen);
+#ifdef KOVA_RT_TEST_HOOKS
+        kova_sched_clock_counts = (kova_sched_clock_counts_t){0};
+#endif
         kova_fair_dispatch(w, &w->obs, item);
+#ifdef KOVA_RT_TEST_HOOKS
+        if (!i) {
+            CHECK(kova_sched_clock_counts.wall == 2);
+            CHECK(kova_sched_clock_counts.cpu == 2);
+        }
+#endif
         CHECK(!kova_sched_stackless_lease());
     }
 }

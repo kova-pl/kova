@@ -2,6 +2,7 @@
 
 #include "rt_sched_policy.h"
 #include "rt_sched_fair.h"
+#include "rt_sched_credit.h"
 #include "rt_completion.h"
 #include "carrier_heartbeat.h"
 #include "kova/runtime/rt_internal.h"
@@ -14,6 +15,25 @@
 #include "rt_stackless_internal.h"
 #include "task_envelope.h"
 #include "obs_runtime_hooks.h"
+
+#ifdef KOVA_RT_TEST_HOOKS
+typedef struct { unsigned wall, cpu; } kova_sched_clock_counts_t;
+extern KEEL_THREAD_LOCAL kova_sched_clock_counts_t kova_sched_clock_counts;
+#endif
+
+static inline uint64_t kova_sched_sample_wall(void) {
+#ifdef KOVA_RT_TEST_HOOKS
+    ++kova_sched_clock_counts.wall;
+#endif
+    return keel_monotonic_now_ns();
+}
+
+static inline uint64_t kova_sched_sample_cpu(void) {
+#ifdef KOVA_RT_TEST_HOOKS
+    ++kova_sched_clock_counts.cpu;
+#endif
+    return kova_credit_thread_cpu_ns();
+}
 
 typedef struct keel_sched_mail keel_sched_mail_t;
 typedef struct keel_sched_idle keel_sched_idle_t;

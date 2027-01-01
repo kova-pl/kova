@@ -743,7 +743,7 @@ static void account(fair_pool_t* p, claim_t c, uint64_t actual) {
             ++g->self.runnable;
             for (group_t* a = g; a != p->root; a = a->parent) ++a->aggregate.runnable;
             mark(l);
-            uint64_t now = keel_monotonic_now_ns();
+            uint64_t now = kova_sched_sample_wall();
             uint64_t retry = next_grant(g->owner, c.lane, now);
             /* A parallelism denial has no token refill time. */
             g->native_retry = retry == UINT64_MAX ? now + KOVA_CPU_BASE_NS : retry;
@@ -819,15 +819,18 @@ void kova_fair_dispatch(ws_worker_t* w, keel_sched_obs_worker_t* running, ready_
     release_claim(&p->worker[w->index].claim);
     claim_t* previous = executing;
     executing = &c;
-    c.lease.start_wall_ns = keel_monotonic_now_ns();
-    c.lease.start_cpu_ns = kova_credit_thread_cpu_ns();
+    /* Stackless dispatch meters its own suspend/resume segments. */
+    if (c.native_dispatch) {
+        c.lease.start_wall_ns = kova_sched_sample_wall();
+        c.lease.start_cpu_ns = kova_sched_sample_cpu();
+    }
     uint64_t service = 0, reserved = c.lease.reserved_cpu_ns;
     bool ran = kova_sched_dispatch_fair(w->sched, running, item,
                                         c.native_dispatch ? NULL : &c.lease, &service);
-    uint64_t cpu = kova_credit_thread_cpu_ns();
+    uint64_t cpu = c.native_dispatch && ran ? kova_sched_sample_cpu() : UINT64_MAX;
     executing = previous;
     if (!ran) account(p, c, UINT64_MAX);
-    else if (c.native_dispatch) finish(p, c, &c.lease, keel_monotonic_now_ns(), cpu);
+    else if (c.native_dispatch) finish(p, c, &c.lease, kova_sched_sample_wall(), cpu);
     else {
         /* Credit was settled by dispatch. Release the original virtual
          * reservation even if a nested operation obtained a smaller grant. */

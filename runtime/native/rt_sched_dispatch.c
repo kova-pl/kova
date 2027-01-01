@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef KOVA_RT_TEST_HOOKS
+KEEL_THREAD_LOCAL kova_sched_clock_counts_t kova_sched_clock_counts;
+#endif
+
 static KEEL_THREAD_LOCAL ready_task_t* obs_task;
 KEEL_THREAD_LOCAL keel_sched_obs_worker_t* kova_sched_obs_running;
 
@@ -16,7 +20,7 @@ void kova_sched_consume_op(void) {
     if (lease) {
         /* Latch expiry. Only a continuation boundary may suspend a ready
          * operation, after its result has been written. */
-        if (keel_monotonic_now_ns() >= lease->dispatch_limit_ns) {
+        if (kova_sched_sample_wall() >= lease->dispatch_limit_ns) {
             keel_task_ctx_t* ctx = keel_sl_current_ctx();
             keel_sl_task_layout_t* sl = ctx ? ctx->sched_task_view : NULL;
             if (sl) sl->run.budget = 0;
@@ -92,8 +96,8 @@ static suspended_lease_t suspend_lease(void) {
     suspended_lease_t saved = {lease, lease->group, active_run};
     active_run = NULL;
     active_lease = NULL;
-    uint64_t cpu = kova_credit_thread_cpu_ns();
-    uint64_t wall = keel_monotonic_now_ns();
+    uint64_t cpu = kova_sched_sample_cpu();
+    uint64_t wall = kova_sched_sample_wall();
     if (saved.run)
         saved.run->service += cpu != UINT64_MAX && cpu > lease->start_cpu_ns
             ? cpu - lease->start_cpu_ns : wall - lease->start_wall_ns;
@@ -104,7 +108,7 @@ static suspended_lease_t suspend_lease(void) {
 static void wait_unleased(void) {
     uint32_t idle = 0;
     kova_sched_blocking_enter();
-    kova_sched_os_wait(&idle, 0, keel_monotonic_now_ns() + KOVA_CPU_BASE_NS);
+    kova_sched_os_wait(&idle, 0, kova_sched_sample_wall() + KOVA_CPU_BASE_NS);
     kova_sched_blocking_leave();
 }
 
@@ -117,8 +121,8 @@ static void resume_lease(suspended_lease_t saved) {
     if (saved.run) quantum = saved.run->quantum;
     bool emergency = lease->flags & KOVA_CREDIT_EMERGENCY;
     unsigned attempts = 0;
-    while (!(emergency ? kova_credit_emergency(saved.group, keel_monotonic_now_ns(), lease)
-                       : kova_credit_reserve(saved.group, lane, quantum, keel_monotonic_now_ns(), lease))) {
+    while (!(emergency ? kova_credit_emergency(saved.group, kova_sched_sample_wall(), lease)
+                       : kova_credit_reserve(saved.group, lane, quantum, kova_sched_sample_wall(), lease))) {
         /* The suspended frame owns no slot. Help a peer before retrying.
          * A hit may just requeue another throttled task, so bound those
          * probes too when the only source of new credit is the clock. */
@@ -131,12 +135,12 @@ static void resume_lease(suspended_lease_t saved) {
         lease->dispatch_limit_ns = saved.run->deadline;
     active_run = saved.run;
     lease->flags |= flags;
-    lease->start_cpu_ns = kova_credit_thread_cpu_ns();
+    lease->start_cpu_ns = kova_sched_sample_cpu();
     active_lease = lease;
 }
 
 void kova_sched_renew_expired_lease(void) {
-    if (!active_run && active_lease && keel_monotonic_now_ns() >= active_lease->dispatch_limit_ns &&
+    if (!active_run && active_lease && kova_sched_sample_wall() >= active_lease->dispatch_limit_ns &&
         keel_carrier_on_coro_stack() && !keel_trap_policy_active())
         resume_lease(suspend_lease());
 }
@@ -189,7 +193,7 @@ static void dispatch_native(ready_sched_t* sched, keel_sched_obs_worker_t* runni
         keel_sim_chaos_trace(chaos, KEEL_CHAOS_DISPATCH, sim_id, keel_task_exec_canceled(rec));
     }
     keel_sched_obs_worker_t* owner = task->obs_owner;
-    const uint64_t now = keel_monotonic_now_ns();
+    const uint64_t now = kova_sched_sample_wall();
     uint32_t sites[KEEL_OBS_ASYNC_SITES];
     kova_sched_phase_locked(task, KEEL_OBS_WAIT_RUNNING);
     task->progress.since_mono_ns = now;
@@ -208,8 +212,8 @@ static void dispatch_native(ready_sched_t* sched, keel_sched_obs_worker_t* runni
     keel_heartbeat_snapshot_t previous = keel_heartbeat_enter(now, site, sites);
     keel_sched_carrier_hb128_step(keel_carrier_hb128_current(), site);
     if (lease) {
-        lease->start_wall_ns = keel_monotonic_now_ns();
-        lease->start_cpu_ns = kova_credit_thread_cpu_ns();
+        lease->start_wall_ns = kova_sched_sample_wall();
+        lease->start_cpu_ns = kova_sched_sample_cpu();
     }
     bool finished = true;
     if (lease) kova_legacy_dispatch(rec, help_parked);
@@ -263,7 +267,7 @@ static bool dispatch_claim(ready_sched_t* sched, keel_sched_obs_worker_t* runnin
     bool cleanup = task->admission_lane != KEEL_ADMISSION_NORMAL;
     if (!kova_credit_reserve(task->group, cleanup ? KOVA_CPU_CLEANUP : KOVA_CPU_ORDINARY,
                              cleanup ? KOVA_CPU_CLEANUP_NS : KOVA_CPU_BASE_NS,
-                             keel_monotonic_now_ns(), &lease)) {
+                             kova_sched_sample_wall(), &lease)) {
         /* A native helper may be holding a borrowed handoff pointer. End
          * that borrow before returning the unleased item to shared ingress. */
         keel_os_mutex_lock(&sched->admission.gate);
@@ -308,8 +312,8 @@ bool kova_sched_dispatch_fair(ready_sched_t* sched, keel_sched_obs_worker_t* run
     if (lease) {
         run.deadline = lease->dispatch_limit_ns;
         run.quantum = lease->reserved_cpu_ns;
-        lease->start_wall_ns = keel_monotonic_now_ns();
-        lease->start_cpu_ns = kova_credit_thread_cpu_ns();
+        lease->start_wall_ns = kova_sched_sample_wall();
+        lease->start_cpu_ns = kova_sched_sample_cpu();
         active_run = &run;
         active_lease = lease;
     }
