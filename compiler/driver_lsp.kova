@@ -2,7 +2,8 @@ package kova_stage1
 
 import std.sync.{Channel, Mutex}
 import std.task.{TaskMgr}
-import std.time.{Deadline}
+import std.time.{Deadline, Duration}
+import std.process.{exit}
 import driver_cli
 import stage1.diagnostics.repair
 import driver_lsp_query
@@ -1445,7 +1446,10 @@ pub fn driver_lsp_run_stdio() -> i64 {
     analysis.cancel.set(true)
     foreground.inbox.close()
     analysis.inbox.close()
-    let read_ok = reader.join(Deadline.none())
+    // Closing events wakes a sender but cannot wake a blocking host read.
+    // This stdio process owns the transport. On timeout, exit before any
+    // deferred destroy can rejoin the reader or free its live channel.
+    if !reader.join(Deadline.after(Duration.from_millis(500))) { exit(1) }
     let query_ok = queries.join(Deadline.none())
     let diag_ok = diagnostics.join(Deadline.none())
     while let Some(event) = events.try_recv() {
@@ -1453,7 +1457,7 @@ pub fn driver_lsp_run_stdio() -> i64 {
     }
     lsp_server_destroy(server)
     arena.destroy()
-    if !read_ok || !query_ok || !diag_ok { return 1 }
+    if !query_ok || !diag_ok { return 1 }
     return status
 }
 

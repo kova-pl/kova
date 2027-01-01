@@ -54,6 +54,19 @@ def read_frames(stream, messages):
 
 
 class IsolationStorm(unittest.TestCase):
+    def test_output_failure_with_stdin_open(self):
+        # A read-only fd makes write fail without relying on SIGPIPE.
+        with open(__file__, "rb") as sink, subprocess.Popen(
+                [str(KOVA), "lsp"], stdin=subprocess.PIPE, stdout=sink,
+                stderr=subprocess.PIPE) as proc:
+            try:
+                proc.stdin.write(frame("initialize", {"capabilities": {}}, 1))
+                proc.stdin.flush()
+                self.assertEqual(proc.wait(timeout=5), 1)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
     def test_background_burst(self):
         with tempfile.TemporaryDirectory(prefix="d4-lsp-") as workspace:
             root = Path(workspace).resolve()
