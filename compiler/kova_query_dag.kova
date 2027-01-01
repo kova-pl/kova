@@ -2041,30 +2041,21 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
     let computed_bodies = DomainVec[BodyHashMap].with_capacity(n)
     defer computed_bodies.drop()
 
-    // Count unhydrated active downstream consumers per package. When a cached
-    // generic/effects-polymorphic provider feeds many cold downstream packages,
-    // lowering it once avoids repeating per-consumer on-demand template
-    // hydration (which otherwise multiplies HIR memory across every consumer).
-    let cold_consumers = DomainVec[i64].with_capacity(n)
-    defer cold_consumers.drop()
+    // Track packages that are genuinely cold (uncached, declaration-changed, or
+    // body-changed) so private body edits behind cached downstream packages do
+    // not force unrelated cached template providers (e.g. `std.*`) to re-lower.
+    let pkg_has_decl_change = DomainVec[bool].with_capacity(n)
+    defer pkg_has_decl_change.drop()
+    let pkg_has_body_change = DomainVec[bool].with_capacity(n)
+    defer pkg_has_body_change.drop()
     let mut cci: i64 = 0
-    while cci < n { cold_consumers.push(0); cci += 1 }
-    let mut cold_consumers_mut = cold_consumers
-    cci = 0
     while cci < n {
-        if active_mask.index_get(cci) && !db.pkg_artifacts.index_get(cci).has_artifact {
-            let ups = upstream.index_get(cci)
-            let mut ui: i64 = 0
-            while ui < ups.len() {
-                let u_i = qdb_i64(ups.index_get(ui))
-                if u_i >= 0 && u_i < n {
-                    cold_consumers_mut.index_set(u_i, cold_consumers.index_get(u_i) + 1)
-                }
-                ui += 1
-            }
-        }
+        pkg_has_decl_change.push(false)
+        pkg_has_body_change.push(false)
         cci += 1
     }
+    let mut pkg_has_decl_change_mut = pkg_has_decl_change
+    let mut pkg_has_body_change_mut = pkg_has_body_change
 
     i = 0
     while i < n {
@@ -2183,10 +2174,14 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             computed_bodies.push(qualified_bodies)
         }
 
-        let pkg_cold_consumers = cold_consumers.index_get(i)
-        let force_hir = opts.frontend_arenas.is_some() && !opts.retain_hir &&
-            pkg_cold_consumers >= 4 && !he.has_hir && ee.has_exports &&
-            dag_exports_has_templates(ee.exports)
+        if !ae.has_artifact {
+            if previous_decl_index.digest == 0 || current_decl_index != previous_decl_index.digest {
+                pkg_has_decl_change_mut.index_set(i, true)
+            }
+            if body_changed_fns > 0 {
+                pkg_has_body_change_mut.index_set(i, true)
+            }
+        }
 
         unsafe {
             ptr_store[u64](pending_deps_addr + i * 8, 0, builtin.bitcast[u64](rec.dep_pkg_ids.len()))
@@ -2223,8 +2218,8 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 prev_decl_index: previous_decl_index.digest,
                 current_decl_index: current_decl_index,
                 body_changed_fns: body_changed_fns,
-                cold_consumers: pkg_cold_consumers,
-                force_hir: force_hir
+                cold_consumers: 0,
+                force_hir: false
             })
             ptr_store[DagPkgFrontendOutput](pkg_fe_outputs_addr + i * pkg_fe_out_stride, 0, DagPkgFrontendOutput {
                 was_green: false,
@@ -2277,6 +2272,63 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             dag_enqueue_job(fe_slots_addr, dag_hdr_field(hdr_addr, 0), rec.pkg_id)
         }
         i += 1
+    }
+
+    // Count genuinely cold active downstream consumers per package. A cached
+    // consumer whose own files and declarations match its disk identity (and
+    // none of whose upstreams are uncached or declaration-changed) will hit
+    // Red-Green Early Cutoff on disk rather than lowering HIR.
+    if opts.frontend_arenas.is_some() && !opts.retain_hir {
+        let cold_consumers = DomainVec[i64].with_capacity(n)
+        defer cold_consumers.drop()
+        cci = 0
+        while cci < n { cold_consumers.push(0); cci += 1 }
+        let mut cold_consumers_mut = cold_consumers
+        cci = 0
+        while cci < n {
+            if active_mask.index_get(cci) && !db.pkg_artifacts.index_get(cci).has_artifact {
+                let mut likely_cold = pkg_has_decl_change.index_get(cci) || pkg_has_body_change.index_get(cci)
+                let ups = upstream.index_get(cci)
+                if !likely_cold {
+                    let mut ui: i64 = 0
+                    while ui < ups.len() {
+                        let u_i = qdb_i64(ups.index_get(ui))
+                        if u_i >= 0 && u_i < n && pkg_has_decl_change.index_get(u_i) {
+                            likely_cold = true
+                            break
+                        }
+                        ui += 1
+                    }
+                }
+                if likely_cold {
+                    let mut ui: i64 = 0
+                    while ui < ups.len() {
+                        let u_i = qdb_i64(ups.index_get(ui))
+                        if u_i >= 0 && u_i < n {
+                            cold_consumers_mut.index_set(u_i, cold_consumers.index_get(u_i) + 1)
+                        }
+                        ui += 1
+                    }
+                }
+            }
+            cci += 1
+        }
+        cci = 0
+        while cci < n {
+            if active_mask.index_get(cci) {
+                let cc = cold_consumers.index_get(cci)
+                let ee = db.pkg_exports.index_get(cci)
+                let he = db.pkg_hirs.index_get(cci)
+                let fh = cc >= 4 && !he.has_hir && ee.has_exports &&
+                    dag_exports_has_templates(ee.exports)
+                let pin_addr = pkg_inputs_addr + cci * pkg_in_stride
+                let mut pin = unsafe { ptr_load[DagPkgInput](pin_addr, 0) }
+                pin.cold_consumers = cc
+                pin.force_hir = fh
+                unsafe { ptr_store[DagPkgInput](pin_addr, 0, pin) }
+            }
+            cci += 1
+        }
     }
 
     let shared_layout = Layout { size: builtin.size_of[DagSharedContext](), align: builtin.align_of[DagSharedContext]() }
