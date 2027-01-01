@@ -553,6 +553,45 @@ class KpgoQualificationGatesTest(unittest.TestCase):
         for hid in ("H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"):
             self.assertIn(f'"{hid}"', src)
 
+    def test_r4_combine_rss_and_training_files_binding(self):
+        # Missing client or daemon RSS must return None (fail closed, never coerce to 0).
+        self.assertEqual(qual.combine_client_daemon_rss(1000, 2000), 3000)
+        self.assertIsNone(qual.combine_client_daemon_rss(None, 2000))
+        self.assertIsNone(qual.combine_client_daemon_rss(1000, None))
+        self.assertIsNone(qual.combine_client_daemon_rss(0, 2000))
+        self.assertIsNone(qual.combine_client_daemon_rss(1000, 0))
+
+        # Exact (realpath, sha256) binding against provenance["training_files"].
+        t, h, tfx, hfx = corpus.generate_manifests(5301001, 5301999, smoke=True)
+        troot = self.base / "train_r4"
+        hroot = self.base / "hold_r4"
+        corpus._write_fixtures(troot, tfx)
+        corpus._write_fixtures(hroot, hfx)
+        tm_path = troot / "train_manifest.json"
+        tm_path.write_text(json.dumps(t), encoding="utf-8")
+        h_digests, h_paths = corpus.collect_manifest_disk_digests(h, hroot)
+        training_files = [
+            {"realpath": os.path.realpath(str(troot / f["relpath"])), "sha256": f["sha256"]}
+            for w in t["workloads"] for f in w["files"]
+        ]
+        good_prov = {
+            "training_manifest_path": str(tm_path),
+            "training_files": training_files,
+            "training_content_digests": t["content_digests"],
+        }
+        self.assertTrue(qual.verify_training_manifest_binding(good_prov, h_digests, h_paths))
+
+        # Missing training_files -> False
+        self.assertFalse(qual.verify_training_manifest_binding(
+            {k: v for k, v in good_prov.items() if k != "training_files"}, h_digests, h_paths
+        ))
+        # Tampered realpath -> False
+        bad_path = {**good_prov, "training_files": [{**training_files[0], "realpath": "/tmp/wrong.kova"}, *training_files[1:]]}
+        self.assertFalse(qual.verify_training_manifest_binding(bad_path, h_digests, h_paths))
+        # Tampered digest -> False
+        bad_sha = {**good_prov, "training_files": [{**training_files[0], "sha256": "0" * 64}, *training_files[1:]]}
+        self.assertFalse(qual.verify_training_manifest_binding(bad_sha, h_digests, h_paths))
+
 
 class KovaSelfPgoCmakeTest(unittest.TestCase):
     def setUp(self):

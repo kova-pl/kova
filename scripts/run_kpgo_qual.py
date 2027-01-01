@@ -776,6 +776,66 @@ def _hash_files_content(paths: Sequence[Path]) -> str:
     return corpus.sha256_text("\n".join(parts))
 
 
+def combine_client_daemon_rss(client_rss: int | None, daemon_rss: int | None) -> int | None:
+    """Combine live client and daemon RSS only when BOTH samples are valid."""
+    if client_rss is None or daemon_rss is None or client_rss <= 0 or daemon_rss <= 0:
+        return None
+    return int(client_rss) + int(daemon_rss)
+
+
+def verify_training_manifest_binding(
+    provenance: Mapping[str, Any] | None,
+    holdout_digests: set[str],
+    holdout_paths: set[str],
+) -> bool:
+    """Re-load training manifest on disk, verify exact (realpath, sha256) binding, and check holdout disjointness."""
+    if provenance is None:
+        return False
+    tm_raw = str(provenance.get("training_manifest_path", "")).strip()
+    if not tm_raw:
+        return False
+    tm_path = Path(os.path.realpath(tm_raw))
+    if not tm_path.is_file():
+        return False
+    tm = json.loads(tm_path.read_text(encoding="utf-8"))
+    disk_train_digests, disk_train_paths = corpus.collect_manifest_disk_digests(tm, tm_path.parent)
+    if not disk_train_digests:
+        return False
+
+    # Build exact canonical (realpath, sha256) pairs from disk.
+    real_root = Path(os.path.realpath(str(tm_path.parent)))
+    disk_pairs: set[tuple[str, str]] = set()
+    for w in tm.get("workloads", ()):
+        for f in w.get("files", ()):
+            p = Path(os.path.realpath(str(real_root / str(f.get("relpath", "")))))
+            if not p.is_file():
+                return False
+            disk_pairs.add((str(p), corpus.sha256_file(p).lower()))
+
+    raw_prov_files = provenance.get("training_files")
+    if not isinstance(raw_prov_files, list) or not raw_prov_files:
+        return False
+    prov_pairs: set[tuple[str, str]] = set()
+    for item in raw_prov_files:
+        if not isinstance(item, Mapping):
+            return False
+        rp = str(item.get("realpath", "")).strip()
+        sha = str(item.get("sha256", "")).strip().lower()
+        if not rp or not corpus.is_hex64(sha):
+            return False
+        prov_pairs.add((os.path.realpath(rp), sha))
+    if prov_pairs != disk_pairs:
+        return False
+
+    prov_digests = {str(d).lower() for d in provenance.get("training_content_digests", ()) if corpus.is_hex64(d)}
+    if prov_digests != disk_train_digests:
+        return False
+    return (
+        len(disk_train_digests & holdout_digests) == 0
+        and len(disk_train_paths & holdout_paths) == 0
+    )
+
+
 def _run_daemon_holdout(
     compiler: Path,
     workload_dir: Path,
@@ -830,19 +890,20 @@ def _run_daemon_holdout(
         if not ready:
             return (time.perf_counter_ns() - t_start) / 1_000_000.0, None, False, corpus.sha256_text("daemon_not_ready")
 
-        peak_daemon_rss = 0
+        peak_daemon_rss: int | None = None
         stop_sampler = threading.Event()
+        rss_incomplete = False
 
         def _poll_daemon() -> None:
             nonlocal peak_daemon_rss
             while not stop_sampler.is_set():
                 drss = _sample_process_rss_kb(daemon_proc.pid)
-                if drss is not None and drss > peak_daemon_rss:
-                    peak_daemon_rss = drss
+                if drss is not None and drss > 0:
+                    peak_daemon_rss = max(peak_daemon_rss or 0, drss)
                 stop_sampler.wait(0.02)
 
         initial_drss = _sample_process_rss_kb(daemon_proc.pid)
-        if initial_drss is not None:
+        if initial_drss is not None and initial_drss > 0:
             peak_daemon_rss = initial_drss
         sampler = threading.Thread(target=_poll_daemon, daemon=True)
         sampler.start()
@@ -855,10 +916,12 @@ def _run_daemon_holdout(
                 rc, out, err, ems, crss = _run_with_process_rss([str(compiler), "check", str(f)], env=c_env, cwd=workload_dir)
                 total_ms += ems
                 drss_now = _sample_process_rss_kb(daemon_proc.pid)
-                if drss_now is not None and drss_now > peak_daemon_rss:
-                    peak_daemon_rss = drss_now
-                combined = (crss or 0) + peak_daemon_rss
-                if combined > 0:
+                if drss_now is not None and drss_now > 0:
+                    peak_daemon_rss = max(peak_daemon_rss or 0, drss_now)
+                combined = combine_client_daemon_rss(crss, peak_daemon_rss)
+                if combined is None:
+                    rss_incomplete = True
+                else:
                     peak_rss = max(peak_rss or 0, combined)
                 ok = ok and (rc == 0)
                 outputs.append(f"{f.name}:{rc}:{corpus.sha256_text(out)}:{corpus.sha256_text(err)}")
@@ -871,10 +934,12 @@ def _run_daemon_holdout(
                     rc, out, err, ems, crss = _run_with_process_rss([str(compiler), "check", str(target)], env=c_env, cwd=workload_dir)
                     total_ms += ems
                     drss_now = _sample_process_rss_kb(daemon_proc.pid)
-                    if drss_now is not None and drss_now > peak_daemon_rss:
-                        peak_daemon_rss = drss_now
-                    combined = (crss or 0) + peak_daemon_rss
-                    if combined > 0:
+                    if drss_now is not None and drss_now > 0:
+                        peak_daemon_rss = max(peak_daemon_rss or 0, drss_now)
+                    combined = combine_client_daemon_rss(crss, peak_daemon_rss)
+                    if combined is None:
+                        rss_incomplete = True
+                    else:
                         peak_rss = max(peak_rss or 0, combined)
                     ok = ok and (rc == 0)
                     outputs.append(f"edit:{rc}:{corpus.sha256_text(out)}:{corpus.sha256_text(err)}")
@@ -883,6 +948,8 @@ def _run_daemon_holdout(
         finally:
             stop_sampler.set()
             sampler.join(timeout=2.0)
+        if rss_incomplete:
+            peak_rss = None
 
         subprocess.run(
             [str(compiler), "daemon", "stop", "--socket", str(sock_path), "--json"],
@@ -1236,22 +1303,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     corpus._write_fixtures(holdout_root, holdout_fx)
     (holdout_root / "holdout_manifest.json").write_text(json.dumps(holdout_m, indent=2) + "\n", encoding="utf-8")
 
-    holdout_disjoint_ok = False
     disk_holdout_digests, disk_holdout_paths = corpus.collect_manifest_disk_digests(holdout_m, holdout_root)
-    if provenance is not None:
-        tm_raw = str(provenance.get("training_manifest_path", "")).strip()
-        if tm_raw:
-            tm_path = Path(os.path.realpath(tm_raw))
-            if tm_path.is_file():
-                tm = json.loads(tm_path.read_text(encoding="utf-8"))
-                train_root = tm_path.parent
-                disk_train_digests, disk_train_paths = corpus.collect_manifest_disk_digests(tm, train_root)
-                prov_digests = {str(d).lower() for d in provenance.get("training_content_digests", ()) if corpus.is_hex64(d)}
-                if disk_train_digests and disk_train_digests == prov_digests:
-                    holdout_disjoint_ok = (
-                        len(disk_train_digests & disk_holdout_digests) == 0
-                        and len(disk_train_paths & disk_holdout_paths) == 0
-                    )
+    holdout_disjoint_ok = verify_training_manifest_binding(
+        provenance, disk_holdout_digests, disk_holdout_paths
+    )
 
     fp_receipt: dict[str, Any] | None = None
     fp_path = out_dir / "fixed_point_receipt.json"
