@@ -543,12 +543,27 @@ def main():
                         help="apply compatibility transformations for the portable seed")
     parser.add_argument("--seed-key-adapters", action="store_true",
                         help="apply the KOV-2058 key-adapter transforms to the staged sources")
+    parser.add_argument("--stage-direct-l1", action="store_true",
+                        help="stage unmodified sources plus the closed 7-file kova_isa L1 allowlist for direct KOVA_BOOTSTRAP")
     args = parser.parse_args()
-    if args.portable_seed and (args.seed_0_5_0 or args.seed_key_adapters):
-        parser.error("--portable-seed cannot be combined with 0.5.0 seed modes")
+    if args.portable_seed and (args.seed_0_5_0 or args.seed_key_adapters or args.stage_direct_l1):
+        parser.error("--portable-seed cannot be combined with 0.5.0 seed or direct-l1 modes")
     mem = Path("mem") / args.mem_source
     if args.destination.exists():
         shutil.rmtree(args.destination)
+    if args.stage_direct_l1:
+        for name in ("std", "compiler", "runtime"):
+            shutil.copytree(args.source / name, args.destination / name)
+        if (args.source / "x").is_dir():
+            shutil.copytree(args.source / "x", args.destination / "x")
+        if (args.source / "contracts" / "std_core_manifest.json").is_file():
+            (args.destination / "contracts").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(args.source / "contracts" / "std_core_manifest.json",
+                         args.destination / "contracts" / "std_core_manifest.json")
+        if (args.source / "CMakeLists.txt").is_file():
+            shutil.copy2(args.source / "CMakeLists.txt", args.destination / "CMakeLists.txt")
+        stage_kova_isa_l1(args.source, args.destination)
+        return
     if args.seed_key_adapters:
         shutil.copytree(args.source / "std", args.destination / "std")
         stage_seed_distribution(args.source, args.destination)

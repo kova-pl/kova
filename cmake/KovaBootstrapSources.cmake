@@ -884,6 +884,50 @@ elseif(_keel_bootstrap_needs_key_adapters)
         set(_keel_stage1_bootstrap_command "${_keel_staged_bootstrap}")
         list(APPEND _keel_stage1_bootstrap_dep "${_keel_staged_bootstrap}" ${_keel_bootstrap_bridge_output})
     endif()
+elseif(KOVA_BOOTSTRAP)
+    # Direct prebuilt KOVA_BOOTSTRAP compilers (e.g. v0.5.2) predate the
+    # monorepo x.isa L1 fallback in kova_query_scan.kova. Stage unmodified
+    # sources plus ONLY the closed 7-file KOVA_ISA_L1_SOURCES under x/isa so
+    # Stage-1 bootstrap builds succeed cleanly without touching the repo tree.
+    file(REAL_PATH "${CMAKE_CURRENT_BINARY_DIR}" _keel_direct_build_root)
+    set(_keel_bootstrap_inputs "${_keel_direct_build_root}/stage0-direct-l1")
+    set(_keel_bootstrap_source_root "${_keel_bootstrap_inputs}")
+    set(_keel_bootstrap_entry "${_keel_bootstrap_inputs}/${_keel_stage1_entry}")
+    set(_keel_bootstrap_std_dir "${_keel_bootstrap_inputs}/std")
+    set(_keel_bootstrap_std_dep "${_keel_bootstrap_inputs}/x/isa/types.kova")
+    add_custom_command(
+        OUTPUT "${_keel_bootstrap_std_dep}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_bootstrap_inputs}" mem.kova --stage-direct-l1
+        COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${_keel_bootstrap_std_dep}"
+        DEPENDS ${_keel_std_sources} ${_keel_bootstrap_source_deps} ${_kova_rt_sources}
+                cmake/prepare_stage0_std.py cmake/KovaIsaBootstrapSources.cmake
+        VERBATIM
+        COMMENT "Staging bootstrap sources with closed kova_isa L1 allowlist")
+    set(_keel_bootstrap_bin "${_keel_bootstrap_inputs}/bin")
+    set(_keel_staged_bootstrap "${_keel_bootstrap_bin}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+    get_filename_component(_keel_original_bootstrap_dir "${KOVA_BOOTSTRAP}" DIRECTORY)
+    set(_keel_bootstrap_bridge
+        "${_keel_original_bootstrap_dir}/${CMAKE_SHARED_LIBRARY_PREFIX}kova_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(_keel_bootstrap_bridge_command)
+    set(_keel_bootstrap_bridge_output)
+    set(_keel_bootstrap_bridge_dep)
+    if(EXISTS "${_keel_bootstrap_bridge}")
+        get_filename_component(_keel_bootstrap_bridge_name "${_keel_bootstrap_bridge}" NAME)
+        set(_keel_bootstrap_bridge_output "${_keel_bootstrap_bin}/${_keel_bootstrap_bridge_name}")
+        set(_keel_bootstrap_bridge_command COMMAND "${CMAKE_COMMAND}" -E copy
+            "${_keel_bootstrap_bridge}" "${_keel_bootstrap_bridge_output}")
+        set(_keel_bootstrap_bridge_dep "${_keel_bootstrap_bridge}")
+    endif()
+    add_custom_command(OUTPUT "${_keel_staged_bootstrap}" ${_keel_bootstrap_bridge_output}
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_bootstrap_bin}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${KOVA_BOOTSTRAP}" "${_keel_staged_bootstrap}"
+        ${_keel_bootstrap_bridge_command}
+        DEPENDS "${KOVA_BOOTSTRAP}" "${_keel_bootstrap_std_dep}" ${_keel_bootstrap_bridge_dep}
+        VERBATIM
+        COMMENT "Staging direct bootstrap compiler with kova_isa L1 sources")
+    set(_keel_stage1_bootstrap_command "${_keel_staged_bootstrap}")
+    list(APPEND _keel_stage1_bootstrap_dep "${_keel_staged_bootstrap}" ${_keel_bootstrap_bridge_output})
 endif()
 set(_keel_bootstrap_std_env
     "KOVA_SOURCE_ROOT=${_keel_bootstrap_source_root}"
