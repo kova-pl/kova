@@ -694,7 +694,11 @@ fn lil_open_worker_pass(budget: ByteSize, ticket: i64, input_bytes: i64) -> Resu
     // the shared blob to the measured scratch charge.
     let limit = builtin.lossy_to[i64](budget.as_bytes())
     lil_check_worker_budget(limit, input_bytes, ticket)?
-    let capacity = ByteSize.b(budget.as_bytes() + REGION_BUDGET_PASS / 2)
+    // Give infallible collections a bounded ceiling well above a tight soft
+    // limit so an in-flight spike cannot trap before scratch.check().
+    // The runtime charges on allocation, not when creating the arena.
+    let floor_ceiling = if budget.as_bytes() > REGION_BUDGET_PASS { budget.as_bytes() } else { REGION_BUDGET_PASS }
+    let capacity = ByteSize.b(floor_ceiling + REGION_BUDGET_PASS)
     let Some(arena) = ArenaMgr.try_create(capacity) else { return Err("cannot allocate CGU scratch arena") }
     return Ok(LilWorkerPass { arena: arena, limit: limit, ticket: ticket })
 }
@@ -924,7 +928,13 @@ fn lil_run_publishes(arg: *mut void) {
         let ticket = unsafe { next(scope.queue) }
         if ticket < 0 { break }
         let work = job.missed.index_get(ticket)
-        let scratch = lil_open_worker_pass(budget, ticket, 0) catch message {
+        let obj_size = unsafe { keel_rt_host_file_size(work.object) }
+        let dwo_size = if work.options.split_dwarf_output != "" {
+            unsafe { keel_rt_host_file_size(work.options.split_dwarf_output) }
+        } else { 0 }
+        let input_bytes = (if obj_size > 0 { obj_size } else { 0 }) +
+            (if dwo_size > 0 { dwo_size } else { 0 })
+        let scratch = lil_open_worker_pass(budget, ticket, input_bytes) catch message {
             unsafe { cancel(scope.queue) }
             job.failed_ticket = ticket
             job.error = Some(DomainBytes.owned_from_str(message))
@@ -933,13 +943,22 @@ fn lil_run_publishes(arg: *mut void) {
         let arena = scratch.arena
         defer arena.destroy()
         let status: Result[Option[Result[DomainBytes, BytesErr]], String] = with (mem: arena) {
-            match publish_fn(job.cache_root, work.shard.key, work.object,
-                             work.options.split_dwarf_output, work.options.opt_level != 0) {
-                Ok(path) => match scratch.check() {
-                    Ok(_) => Ok(Some(DomainBytes.owned_from_str(path))),
+            match scratch.check() {
+                Err(msg) => Err(msg),
+                Ok(_) => match publish_fn(job.cache_root, work.shard.key, work.object,
+                                          work.options.split_dwarf_output, work.options.opt_level != 0) {
+                    Ok(path) => match scratch.check() {
+                        Ok(_) => Ok(Some(DomainBytes.owned_from_str(path))),
+                        Err(msg) => {
+                            unsafe {
+                                keel_remove_file(path)
+                                if work.options.split_dwarf_output != "" { keel_remove_file(path + ".dwo") }
+                            }
+                            Err(msg)
+                        },
+                    },
                     Err(msg) => Err(msg),
                 },
-                Err(msg) => Err(msg),
             }
         }
         match status {

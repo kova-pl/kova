@@ -28,7 +28,12 @@ class RegionOwnership(unittest.TestCase):
         self.assertIn("REGION_BUDGET_PASS / 1048576", budget)
         open_pass = function(llvm, "lil_open_worker_pass")
         self.assertIn("ArenaMgr.try_create(capacity)", open_pass)
+        self.assertIn("floor_ceiling + REGION_BUDGET_PASS", open_pass)
         self.assertIn("lil_check_worker_budget(limit, input_bytes, ticket)", open_pass)
+        publish = function(llvm, "lil_run_publishes")
+        self.assertIn("keel_rt_host_file_size(work.object)", publish)
+        self.assertIn("keel_remove_file(path)", publish)
+        self.assertLess(publish.index("scratch.check()"), publish.index("publish_fn("))
         for source, worker in (
             (build, "qbuild_run_shard_worker"),
             (llvm, "lil_run_lookups"),
@@ -173,12 +178,20 @@ fn main() -> i64 {
                 with self.subTest(case="admission", backend=backend):
                     cache = root / f"cache-large-{backend}"
                     binary = root / f"app-large-{backend}"
-                    failed = run_build(root, large_project, cache, binary, backend, budget_mib=1)
+                    blob = root / f"large-{backend}.bpir"
+                    failed = run_build(
+                        root, large_project, cache, binary, backend, budget_mib=1, emit_cbpir=blob
+                    )
                     self.assertGreater(failed.returncode, 0, failed.stderr[-2000:])
                     self.assertLess(failed.returncode, 128, failed.stderr[-2000:])
                     self.assertNotEqual(failed.returncode, 101, failed.stderr[-2000:])
-                    self.assertIn("CGU arena budget exceeded", failed.stderr)
-                    self.assertIn("KOVA_CGU_ARENA_MIB", failed.stderr)
+                    self.assertGreater(blob.stat().st_size, 1048576)
+                    match = re.search(
+                        r"CGU arena budget exceeded for worker ticket \d+: (\d+) bytes exceed 1048576 \(KOVA_CGU_ARENA_MIB\)",
+                        failed.stderr,
+                    )
+                    self.assertIsNotNone(match, failed.stderr[-2000:])
+                    self.assertEqual(int(match[1]), blob.stat().st_size)
 
                     recovered = run_build(root, large_project, cache, binary, backend)
                     self.assertEqual(recovered.returncode, 0, recovered.stderr[-3000:])
