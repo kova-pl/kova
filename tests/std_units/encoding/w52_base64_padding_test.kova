@@ -1,0 +1,81 @@
+package tests.std_units.encoding.w52_base64_padding
+
+import std.bytes.Bytes
+import std.encoding.{EncodingErr, base64_decode}
+import std.encoding.bases.{Base, EncodingErr as BasesErr, decode_into}
+
+fn assert_base64_err(input: String, expect_padding: bool) {
+    match base64_decode(input) {
+        Err(EncodingErr.InvalidPadding) => assert_msg(expect_padding, "expected InvalidCharacter, got InvalidPadding"),
+        Err(EncodingErr.InvalidCharacter) => assert_msg(!expect_padding, "expected InvalidPadding, got InvalidCharacter"),
+        Err(_) => assert_msg(false, "base64_decode returned unexpected error variant"),
+        Ok(_) => assert_msg(false, "base64_decode unexpectedly succeeded"),
+    }
+}
+
+fn assert_base64_err_matches_bases(input: String, expect_padding: bool) {
+    assert_base64_err(input, expect_padding)
+    let mut dst = Bytes.with_capacity(64)
+    dst.resize(64) catch { assert_msg(false, "resize failed"); return }
+    match decode_into(Base.Base64Padded, input.as_bytes(), dst.as_mut_slice()) {
+        Err(BasesErr.InvalidPadding) => assert_msg(expect_padding, "bases expected InvalidCharacter, got InvalidPadding"),
+        Err(BasesErr.InvalidCharacter) => assert_msg(!expect_padding, "bases expected InvalidPadding, got InvalidCharacter"),
+        Err(_) => assert_msg(false, "bases.decode_into returned unexpected error variant"),
+        Ok(_) => assert_msg(false, "bases.decode_into unexpectedly succeeded"),
+    }
+}
+
+@test
+fn base64_decode_invalid_padding_positions_sso_and_heap() {
+    // SSO path (<= 20 bytes)
+    assert_base64_err_matches_bases("====", true)
+    assert_base64_err("A===", true)
+    assert_base64_err_matches_bases("=AAA", true)
+    assert_base64_err_matches_bases("=!AA", true)
+    assert_base64_err_matches_bases("AAAA====", true)
+
+    // Heap path (>= 24 bytes)
+    assert_base64_err_matches_bases("AAAAAAAAAAAAAAAAAAAA====", true)
+    assert_base64_err_matches_bases("AAAAAAAAAAAAAAAAAAAA=AAA", true)
+}
+
+@test
+fn base64_decode_leading_invalid_char_precedes_padding() {
+    // SSO path
+    assert_base64_err_matches_bases("!===", false)
+    assert_base64_err_matches_bases("!=AA", false)
+
+    // Heap path (>= 24 bytes)
+    assert_base64_err_matches_bases("AAAAAAAAAAAAAAAAAAAA!===", false)
+}
+
+@test
+fn base64_decode_valid_padded_and_unpadded_sso_and_heap() {
+    // SSO: 0 '=', 1 '=', 2 '='
+    match base64_decode("YWJj") {
+        Ok(bs) => assert_eq(bs.as_text(), Some("abc")),
+        Err(_) => assert_msg(false, "expected Ok for YWJj"),
+    }
+    match base64_decode("YWI=") {
+        Ok(bs) => assert_eq(bs.as_text(), Some("ab")),
+        Err(_) => assert_msg(false, "expected Ok for YWI="),
+    }
+    match base64_decode("YQ==") {
+        Ok(bs) => assert_eq(bs.as_text(), Some("a")),
+        Err(_) => assert_msg(false, "expected Ok for YQ=="),
+    }
+
+    // Heap (>= 24 bytes): 0 '=', 1 '=', 2 '='
+    match base64_decode("MDEyMzQ1Njc4OWFiY2RlZmdo") {
+        Ok(bs) => assert_eq(bs.as_text(), Some("0123456789abcdefgh")),
+        Err(_) => assert_msg(false, "expected Ok for 24B unpadded"),
+    }
+    match base64_decode("MDEyMzQ1Njc4OWFiY2RlZmc=") {
+        Ok(bs) => assert_eq(bs.as_text(), Some("0123456789abcdefg")),
+        Err(_) => assert_msg(false, "expected Ok for 24B 1-pad"),
+    }
+    match base64_decode("MDEyMzQ1Njc4OWFiY2RlZg==") {
+        Ok(bs) => assert_eq(bs.as_text(), Some("0123456789abcdef")),
+        Err(_) => assert_msg(false, "expected Ok for 24B 2-pad"),
+    }
+}

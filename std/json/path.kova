@@ -195,38 +195,47 @@ fn json_path_step(source: String, data: JsonData, name: String, strict_array_ind
 }
 
 fn json_lookup_dot(source: String, root: JsonData, path: String) -> Result[Option[JsonData], JsonDecodeErr] {
-    let size = unsafe { keel_str_byte_len(path) }
+    let size = path.len()
     if size == 0 {
         return Ok(Some(root))
     }
     let mut data = root
     let mut pos = 0
-    if unsafe { keel_str_byte_at(path, 0) } == 36 {
-        pos = 1
-        if pos < size && unsafe { keel_str_byte_at(path, pos) } == 46 {
-            pos += 1
-        }
-        if pos == size {
-            return Ok(Some(root))
-        }
+    if size == 1 && json_byte(path, 0) == 36 {
+        return Ok(Some(root))
     }
+    if size >= 2 && json_byte(path, 0) == 36 && json_byte(path, 1) == 46 {
+        if size == 2 {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        pos = 2
+    }
+    let mut missing = false
     while pos < size {
         let start = pos
-        while pos < size && unsafe { keel_str_byte_at(path, pos) } != 46 {
+        while pos < size && json_byte(path, pos) != 46 {
             pos += 1
         }
         if pos == start {
             return Err(JsonDecodeErr.InvalidSyntax)
         }
-        let segment = unsafe { keel_str_slice_cstr(path, start, pos) }
-        let Some(next) = (json_path_step(source, data, segment, false)?) else { return Ok(None) }
-        data = next
+        if !missing {
+            let segment = json_span_text(path, JsonSpan { start: start, end: pos })
+            let step = json_path_step(source, data, segment, false)?
+            match step {
+                Some(next) => { data = next },
+                None => { missing = true },
+            }
+        }
         if pos < size {
             pos += 1
             if pos == size {
                 return Err(JsonDecodeErr.InvalidSyntax)
             }
         }
+    }
+    if missing {
+        return Ok(None)
     }
     return Ok(Some(data))
 }
@@ -253,25 +262,55 @@ fn json_pointer_segment(path: String, start: i64, end: i64) -> Result[String, Js
     return Ok(unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) })
 }
 
+fn json_validate_pointer_segment(path: String, start: i64, end: i64) -> Result[void, JsonDecodeErr] {
+    let mut pos = start
+    while pos < end {
+        if json_byte(path, pos) == 126 {
+            if pos + 1 >= end {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+            let escaped = json_byte(path, pos + 1)
+            if escaped != 48 && escaped != 49 {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+            pos += 2
+        } else {
+            pos += 1
+        }
+    }
+    return Ok(void)
+}
+
 fn json_lookup_pointer(source: String, root: JsonData, path: String) -> Result[Option[JsonData], JsonDecodeErr] {
-    let size = unsafe { keel_str_byte_len(path) }
+    let size = path.len()
     if size == 0 {
         return Ok(Some(root))
     }
-    if unsafe { keel_str_byte_at(path, 0) } != 47 {
+    if json_byte(path, 0) != 47 {
         return Err(JsonDecodeErr.InvalidSyntax)
     }
     let mut data = root
     let mut pos = 1
+    let mut missing = false
     while true {
         let start = pos
-        while pos < size && unsafe { keel_str_byte_at(path, pos) } != 47 {
+        while pos < size && json_byte(path, pos) != 47 {
             pos += 1
         }
-        let segment = json_pointer_segment(path, start, pos)?
-        let Some(next) = (json_path_step(source, data, segment, true)?) else { return Ok(None) }
-        data = next
+        if !missing {
+            let segment = json_pointer_segment(path, start, pos)?
+            let step = json_path_step(source, data, segment, true)?
+            match step {
+                Some(next) => { data = next },
+                None => { missing = true },
+            }
+        } else {
+            json_validate_pointer_segment(path, start, pos)?
+        }
         if pos == size {
+            if missing {
+                return Ok(None)
+            }
             return Ok(Some(data))
         }
         pos += 1
