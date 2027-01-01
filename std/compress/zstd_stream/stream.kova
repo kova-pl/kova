@@ -710,7 +710,7 @@ impl ZstdDecoder {
         }
         let skippable = (magic & 0xfffffff0) == 0x184d2a50
         if skippable {
-            if self.options.trailing != ZstdTrailingPolicy.Concatenated {
+            if self.frames_completed > 0 && self.options.trailing != ZstdTrailingPolicy.Concatenated {
                 return Err(ZstdErr.TrailingGarbage)
             }
             if remaining < 8 {
@@ -732,7 +732,15 @@ impl ZstdDecoder {
             return Ok(false)
         }
         self.cursor += self.block_size
-        self.phase = DecodePhase.Magic
+        self.frames_completed += 1
+        if self.options.trailing == ZstdTrailingPolicy.Reject {
+            if self.cursor < self.input.len() {
+                return Err(ZstdErr.TrailingGarbage)
+            }
+            self.phase = DecodePhase.Done
+        } else {
+            self.phase = DecodePhase.Magic
+        }
         return Ok(true)
     }
 
@@ -1259,11 +1267,11 @@ impl ZstdDecoder {
         if let Some(error) = self.sticky_error() {
             return Err(error)
         }
-        if self.phase == DecodePhase.Done && data.len() > 0 {
-            return Err(self.record_failure(ZstdErr.TrailingGarbage))
-        }
         if self.finished {
             return Err(self.record_failure(ZstdErr.Finished))
+        }
+        if self.phase == DecodePhase.Done && data.len() > 0 {
+            return Err(self.record_failure(ZstdErr.TrailingGarbage))
         }
         return match self.write_inner(data) {
             Ok(_) => Ok(void),

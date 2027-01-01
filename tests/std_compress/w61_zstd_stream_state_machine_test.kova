@@ -1,0 +1,140 @@
+//! Regression tests for ZstdDecoder skippable frame and post-finish write state machine.
+
+package tests.std_compress.w61_zstd_stream_state_machine_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.compress.zstd_stream.{
+    ZstdDecoder, ZstdErr, ZstdLimits, ZstdOptions, ZstdTrailingPolicy,
+    decode_all, encode_all,
+}
+import std.encoding.{ByteString}
+
+fn fail_bytes() -> Bytes {
+    assert(false)
+    return Bytes.new()
+}
+
+fn make_skippable_frame() -> Bytes {
+    let raw: [12]u8 = [0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 0x4b, 0x4f, 0x56, 0x41]
+    let mut b = Bytes.try_with_capacity(12) catch { fail_bytes() }
+    let mut i = 0
+    while i < raw.len() {
+        b.push_byte(raw[i]) catch { assert(false) }
+        i += 1
+    }
+    return b
+}
+
+fn is_trailing_garbage[T](move res: Result[T, ZstdErr]) -> bool {
+    return match res {
+        Err(ZstdErr.TrailingGarbage) => true,
+        _ => false,
+    }
+}
+
+fn is_finished[T](move res: Result[T, ZstdErr]) -> bool {
+    return match res {
+        Err(ZstdErr.Finished) => true,
+        _ => false,
+    }
+}
+
+@test("Concatenated policy accepts pure single and multi skippable frames with empty output")
+fn concatenated_pure_skippable_frames() -> void {
+    let limits = ZstdLimits.defaults()
+    let concat = ZstdOptions.create(true, ByteSize.b(4), ZstdTrailingPolicy.Concatenated) catch {
+        assert(false)
+        return
+    }
+    let skip = make_skippable_frame()
+    defer skip.drop()
+
+    let out1 = decode_all(ByteString.from_slice(skip.as_slice()), limits, concat) catch { fail_bytes() }
+    defer out1.drop()
+    assert_eq(out1.len(), 0)
+
+    let mut two_skips = Bytes.try_with_capacity(24) catch { fail_bytes() }
+    defer two_skips.drop()
+    two_skips.append_bytes(skip.as_slice()) catch { assert(false) }
+    two_skips.append_bytes(skip.as_slice()) catch { assert(false) }
+
+    let out2 = decode_all(ByteString.from_slice(two_skips.as_slice()), limits, concat) catch { fail_bytes() }
+    defer out2.drop()
+    assert_eq(out2.len(), 0)
+}
+
+@test("Reject policy accepts single skippable frame and rejects skippable followed by data frame")
+fn reject_single_skippable_and_double_frame() -> void {
+    let limits = ZstdLimits.defaults()
+    let reject = ZstdOptions.create(true, ByteSize.b(4), ZstdTrailingPolicy.Reject) catch {
+        assert(false)
+        return
+    }
+    let skip = make_skippable_frame()
+    defer skip.drop()
+
+    let out1 = decode_all(ByteString.from_slice(skip.as_slice()), limits, reject) catch { fail_bytes() }
+    defer out1.drop()
+    assert_eq(out1.len(), 0)
+
+    let data_frame = encode_all(ByteString.from_str("hello-zstd"), limits, reject) catch { fail_bytes() }
+    defer data_frame.drop()
+
+    let mut combined = Bytes.try_with_capacity(skip.len() + data_frame.len()) catch { fail_bytes() }
+    defer combined.drop()
+    combined.append_bytes(skip.as_slice()) catch { assert(false) }
+    combined.append_bytes(data_frame.as_slice()) catch { assert(false) }
+
+    assert(is_trailing_garbage(decode_all(ByteString.from_slice(combined.as_slice()), limits, reject)))
+
+    // Split writes: first write completes skippable frame -> Done, second write must return TrailingGarbage.
+    let mut dec = ZstdDecoder.create(limits, reject) catch {
+        assert(false)
+        return
+    }
+    defer dec.close()
+    dec.write(ByteString.from_slice(skip.as_slice())) catch { assert(false) }
+    assert(is_trailing_garbage(dec.write(ByteString.from_slice(data_frame.as_slice()))))
+}
+
+@test("Reject policy returns Finished on writes after finish() and TrailingGarbage before finish()")
+fn reject_write_before_and_after_finish() -> void {
+    let limits = ZstdLimits.defaults()
+    let reject = ZstdOptions.create(true, ByteSize.b(4), ZstdTrailingPolicy.Reject) catch {
+        assert(false)
+        return
+    }
+    let data_frame = encode_all(ByteString.from_str("hello-zstd"), limits, reject) catch { fail_bytes() }
+    defer data_frame.drop()
+
+    // Before finish(): trailing non-empty write returns TrailingGarbage.
+    let mut dec_before = ZstdDecoder.create(limits, reject) catch {
+        assert(false)
+        return
+    }
+    defer dec_before.close()
+    dec_before.write(ByteString.from_slice(data_frame.as_slice())) catch { assert(false) }
+    dec_before.write(ByteString.from_str("")) catch { assert(false) }
+    assert(is_trailing_garbage(dec_before.write(ByteString.from_str("JUNK"))))
+
+    // After finish(): non-empty write returns Finished.
+    let mut dec_nonempty = ZstdDecoder.create(limits, reject) catch {
+        assert(false)
+        return
+    }
+    defer dec_nonempty.close()
+    dec_nonempty.write(ByteString.from_slice(data_frame.as_slice())) catch { assert(false) }
+    dec_nonempty.finish() catch { assert(false) }
+    assert(is_finished(dec_nonempty.write(ByteString.from_str("x"))))
+
+    // After finish(): empty write also returns Finished.
+    let mut dec_empty = ZstdDecoder.create(limits, reject) catch {
+        assert(false)
+        return
+    }
+    defer dec_empty.close()
+    dec_empty.write(ByteString.from_slice(data_frame.as_slice())) catch { assert(false) }
+    dec_empty.finish() catch { assert(false) }
+    assert(is_finished(dec_empty.write(ByteString.from_str(""))))
+}

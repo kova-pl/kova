@@ -1458,6 +1458,117 @@ fn test_early_expansion_ratio_checks() -> i64 {
     return 0
 }
 
+fn test_skippable_and_post_finish_state_machine() -> i64 {
+    let limits = ZstdLimits.defaults()
+    let concat = ZstdOptions.create(true, ByteSize.b(4), ZstdTrailingPolicy.Concatenated) catch { return 1 }
+    let reject = ZstdOptions.create(true, ByteSize.b(4), ZstdTrailingPolicy.Reject) catch { return 2 }
+
+    let skippable_raw: [12]u8 = [0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 0x4b, 0x4f, 0x56, 0x41]
+    let mut single_skip = Bytes.try_with_capacity(12) catch { return 3 }
+    defer single_skip.drop()
+    let mut i = 0
+    while i < skippable_raw.len() {
+        single_skip.push_byte(skippable_raw[i]) catch { return 4 }
+        i += 1
+    }
+
+    // 1. Concatenated + single pure skippable frame -> Ok, exact empty output.
+    let decoded_concat_one = decode_all(ByteString.from_slice(single_skip.as_slice()), limits, concat) catch {
+        return fail("concatenated single skippable frame failed")
+    }
+    defer decoded_concat_one.drop()
+    if decoded_concat_one.len() != 0 {
+        return fail("concatenated single skippable frame produced non-empty output")
+    }
+
+    // 2. Concatenated + multi-frame pure skippable stream -> Ok, exact empty output.
+    let mut double_skip = Bytes.try_with_capacity(24) catch { return 5 }
+    defer double_skip.drop()
+    if append_buffer(mut double_skip, single_skip.as_slice()) != 0 ||
+        append_buffer(mut double_skip, single_skip.as_slice()) != 0 {
+        return 6
+    }
+    let decoded_concat_two = decode_all(ByteString.from_slice(double_skip.as_slice()), limits, concat) catch {
+        return fail("concatenated multi skippable frames failed")
+    }
+    defer decoded_concat_two.drop()
+    if decoded_concat_two.len() != 0 {
+        return fail("concatenated multi skippable frames produced non-empty output")
+    }
+
+    // 3. Reject + single valid skippable frame -> Ok, exact empty output.
+    let decoded_reject_one = decode_all(ByteString.from_slice(single_skip.as_slice()), limits, reject) catch {
+        return fail("reject single skippable frame failed")
+    }
+    defer decoded_reject_one.drop()
+    if decoded_reject_one.len() != 0 {
+        return fail("reject single skippable frame produced non-empty output")
+    }
+
+    // 4. Reject + [skippable][valid_data_frame] (single buffer and split writes) -> Err(TrailingGarbage).
+    let data_frame = fixture_bytes("hello_checksum.zst.hex") catch { return 7 }
+    let mut skip_then_data = Bytes.try_with_capacity(single_skip.len() + data_frame.len()) catch { return 8 }
+    defer skip_then_data.drop()
+    if append_buffer(mut skip_then_data, single_skip.as_slice()) != 0 {
+        return 9
+    }
+    let mut k = 0
+    while k < data_frame.len() {
+        skip_then_data.push_byte(data_frame.at(k) ?? 0) catch { return 10 }
+        k += 1
+    }
+    if expect_decode_error(
+        ByteString.from_slice(skip_then_data.as_slice()),
+        limits,
+        reject,
+        ZstdErr.TrailingGarbage,
+        "reject skippable followed by data frame in single buffer",
+    ) != 0 {
+        return 11
+    }
+    let mut split_dec = ZstdDecoder.create(limits, reject) catch { return 12 }
+    defer split_dec.close()
+    split_dec.write(ByteString.from_slice(single_skip.as_slice())) catch { return 13 }
+    match split_dec.write(data_frame) {
+        Ok(_) => { return fail("reject accepted data frame in second write after skippable frame") },
+        Err(error) => {
+            if expect_err("reject split write after skippable frame", error, ZstdErr.TrailingGarbage) != 0 {
+                return 14
+            }
+        },
+    }
+
+    // 5. Reject + [valid_data_frame] -> finish() -> write("x") returns Err(Finished).
+    let mut dec_nonempty = ZstdDecoder.create(limits, reject) catch { return 15 }
+    defer dec_nonempty.close()
+    dec_nonempty.write(data_frame) catch { return 16 }
+    dec_nonempty.finish() catch { return 17 }
+    match dec_nonempty.write(ByteString.from_str("x")) {
+        Ok(_) => { return fail("write non-empty after finish accepted") },
+        Err(error) => {
+            if expect_err("write non-empty after finish", error, ZstdErr.Finished) != 0 {
+                return 18
+            }
+        },
+    }
+
+    // 6. Reject + [valid_data_frame] -> finish() -> write("") returns Err(Finished).
+    let mut dec_empty = ZstdDecoder.create(limits, reject) catch { return 19 }
+    defer dec_empty.close()
+    dec_empty.write(data_frame) catch { return 20 }
+    dec_empty.finish() catch { return 21 }
+    match dec_empty.write(ByteString.from_str("")) {
+        Ok(_) => { return fail("write empty after finish accepted") },
+        Err(error) => {
+            if expect_err("write empty after finish", error, ZstdErr.Finished) != 0 {
+                return 22
+            }
+        },
+    }
+
+    return 0
+}
+
 fn main() -> i64 {
     let vectors = test_vectors()
     if vectors != 0 {
@@ -1506,6 +1617,10 @@ fn main() -> i64 {
     let early_ratio = test_early_expansion_ratio_checks()
     if early_ratio != 0 {
         return 220 + early_ratio
+    }
+    let skip_finish = test_skippable_and_post_finish_state_machine()
+    if skip_finish != 0 {
+        return 240 + skip_finish
     }
     println("zstd_stream DWU 036 PASS")
     return 0
