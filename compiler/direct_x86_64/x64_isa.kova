@@ -1,8 +1,6 @@
-//! Strongly-typed x86_64 ISA encoder & fast `X64CodeBuf` on `direct_common` types.
-//! Supports GPR/ALU/shifts/div/cmovcc/setcc, RIP-relative LEA/MOV/CALL (incl. Win64 `__imp_`
-//! indirect calls), SSE2 scalar floating-point (`XMM0..XMM15`), `i128` multi-precision
-//! (`add/adc/sub/sbb/mul/imul/shld/shrd`), atomics (`lock cmpxchg`/`lock xadd`/`mfence`),
-//! and Win64 `__chkstk` stack-probe emission.
+//! Thin Direct Native x86-64 `X64CodeBuf` adapter over canonical `x.isa` L1 encoders.
+//! Zero duplicate REX/ModRM/SIB/opcode bitfield encoding lives here; every instruction
+//! delegates to allocation-free `x.isa` L1 (`x86_64_enc.kova` / `x86_64_types.kova` / `fixup.kova`).
 
 package stage1.direct_x86_64.x64_isa
 
@@ -11,6 +9,40 @@ import stage1.direct_common.direct_types.{DirectError, i64_to_u32, u32_to_i64}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
+import x.isa.{
+    EncBytes, EncError, Gpr32, Gpr64, Mem, X64Cond as L1X64Cond, Xmm,
+    fixup_x64_rel32,
+    x64_enc_adc_rr64, x64_enc_add, x64_enc_addsd, x64_enc_addss,
+    x64_enc_alu_imm_modrm64, x64_enc_alu_rr_bits, x64_enc_and_rsp_16,
+    x64_enc_bsf_r64, x64_enc_call_mem, x64_enc_call_r,
+    x64_enc_call_rel32_placeholder, x64_enc_call_rip_indirect_placeholder,
+    x64_enc_cdq, x64_enc_cmovcc, x64_enc_cmp_ri_bits, x64_enc_cqo,
+    x64_enc_cvtsd2ss, x64_enc_cvtsi2sd, x64_enc_cvtsi2ss, x64_enc_cvtss2sd,
+    x64_enc_cvttsd2si, x64_enc_cvttss2si, x64_enc_div_raw, x64_enc_divsd,
+    x64_enc_divss, x64_enc_extend, x64_enc_idiv_raw, x64_enc_imul,
+    x64_enc_imul_r64, x64_enc_int3, x64_enc_jcc_rel32_placeholder,
+    x64_enc_jmp_r, x64_enc_jmp_rel32_placeholder, x64_enc_lea,
+    x64_enc_lea_rip_placeholder, x64_enc_leave, x64_enc_lfence,
+    x64_enc_load_mem, x64_enc_lock_cmpxchg, x64_enc_lock_xadd,
+    x64_enc_mem_modrm, x64_enc_mfence, x64_enc_mov_mr,
+    x64_enc_mov_mr_rip_placeholder, x64_enc_mov_ri32, x64_enc_mov_ri64,
+    x64_enc_mov_rm, x64_enc_mov_rm_rip_placeholder, x64_enc_mov_rr,
+    x64_enc_movaps_load, x64_enc_movaps_store, x64_enc_movd_r32_xmm,
+    x64_enc_movd_xmm_r32, x64_enc_movdqu_load, x64_enc_movdqu_store,
+    x64_enc_movq_r64_xmm, x64_enc_movq_xmm_r64, x64_enc_movsd_load,
+    x64_enc_movsd_rr, x64_enc_movsd_store, x64_enc_movss_load,
+    x64_enc_movss_rr, x64_enc_movss_store, x64_enc_mul_r64, x64_enc_mulsd,
+    x64_enc_mulss, x64_enc_neg, x64_enc_nop, x64_enc_not, x64_enc_pause,
+    x64_enc_pop, x64_enc_push, x64_enc_rep_movsb, x64_enc_rep_stosb,
+    x64_enc_ret, x64_enc_rot_cl, x64_enc_sbb_rr64, x64_enc_setcc,
+    x64_enc_sfence, x64_enc_shift_cl_bits, x64_enc_shift_imm_bits,
+    x64_enc_shld_cl64, x64_enc_shld_imm64, x64_enc_shrd_cl64,
+    x64_enc_shrd_imm64, x64_enc_store_mem, x64_enc_sub, x64_enc_subsd,
+    x64_enc_subss, x64_enc_ucomisd, x64_enc_ucomiss, x64_enc_ud2,
+    x64_enc_xchg_mem, x64_enc_xorpd, x64_enc_xorps,
+    x64_enc_zero_reg_clobber_flags, x64_fits_i8 as l1_x64_fits_i8,
+    x64_fits_i32 as l1_x64_fits_i32, x64_modrm_byte, x64_rex_byte, x64_sib_byte,
+}
 
 // Strongly-typed x86_64 General Purpose Register (0..15)
 pub struct X64Reg {
@@ -23,6 +55,9 @@ impl X64Reg {
     pub fn is_ext(self) -> bool { return (self.raw & 8) != 0 }
     pub fn eq(self, other: X64Reg) -> bool { return self.raw == other.raw }
 }
+
+fn l1_g64(reg: X64Reg) -> Gpr64 { return Gpr64 { raw: reg.raw & 15 } }
+fn l1_g32(reg: X64Reg) -> Gpr32 { return Gpr32 { raw: reg.raw & 15 } }
 
 pub const REG_RAX: u8 = 0
 pub const REG_RCX: u8 = 1
@@ -71,6 +106,8 @@ impl X64Xmm {
     pub fn eq(self, other: X64Xmm) -> bool { return self.raw == other.raw }
 }
 
+fn l1_xmm(reg: X64Xmm) -> Xmm { return Xmm { raw: reg.raw & 15 } }
+
 pub fn x64_xmm(raw: u8) -> X64Xmm { return X64Xmm { raw: raw & 15 } }
 pub fn xmm_0() -> X64Xmm { return X64Xmm { raw: 0 } }
 pub fn xmm_1() -> X64Xmm { return X64Xmm { raw: 1 } }
@@ -94,48 +131,51 @@ pub enum X64Cond {
     O, No, B, Ae, E, Ne, Be, A, S, Ns, P, Np, L, Ge, Le, G,
 }
 
-impl X64Cond {
-    pub fn code(self) -> u8 {
-        return match self {
-            X64Cond.O => 0,
-            X64Cond.No => 1,
-            X64Cond.B => 2,
-            X64Cond.Ae => 3,
-            X64Cond.E => 4,
-            X64Cond.Ne => 5,
-            X64Cond.Be => 6,
-            X64Cond.A => 7,
-            X64Cond.S => 8,
-            X64Cond.Ns => 9,
-            X64Cond.P => 10,
-            X64Cond.Np => 11,
-            X64Cond.L => 12,
-            X64Cond.Ge => 13,
-            X64Cond.Le => 14,
-            X64Cond.G => 15,
-        }
+fn l1_cond(cc: X64Cond) -> L1X64Cond {
+    return match cc {
+        X64Cond.O => L1X64Cond.O,
+        X64Cond.No => L1X64Cond.No,
+        X64Cond.B => L1X64Cond.B,
+        X64Cond.Ae => L1X64Cond.Ae,
+        X64Cond.E => L1X64Cond.E,
+        X64Cond.Ne => L1X64Cond.Ne,
+        X64Cond.Be => L1X64Cond.Be,
+        X64Cond.A => L1X64Cond.A,
+        X64Cond.S => L1X64Cond.S,
+        X64Cond.Ns => L1X64Cond.Ns,
+        X64Cond.P => L1X64Cond.P,
+        X64Cond.Np => L1X64Cond.Np,
+        X64Cond.L => L1X64Cond.L,
+        X64Cond.Ge => L1X64Cond.Ge,
+        X64Cond.Le => L1X64Cond.Le,
+        X64Cond.G => L1X64Cond.G,
     }
+}
 
-    pub fn invert(self) -> X64Cond {
-        return match self {
-            X64Cond.O => X64Cond.No,
-            X64Cond.No => X64Cond.O,
-            X64Cond.B => X64Cond.Ae,
-            X64Cond.Ae => X64Cond.B,
-            X64Cond.E => X64Cond.Ne,
-            X64Cond.Ne => X64Cond.E,
-            X64Cond.Be => X64Cond.A,
-            X64Cond.A => X64Cond.Be,
-            X64Cond.S => X64Cond.Ns,
-            X64Cond.Ns => X64Cond.S,
-            X64Cond.P => X64Cond.Np,
-            X64Cond.Np => X64Cond.P,
-            X64Cond.L => X64Cond.Ge,
-            X64Cond.Ge => X64Cond.L,
-            X64Cond.Le => X64Cond.G,
-            X64Cond.G => X64Cond.Le,
-        }
+fn from_l1_cond(cc: L1X64Cond) -> X64Cond {
+    return match cc {
+        L1X64Cond.O => X64Cond.O,
+        L1X64Cond.No => X64Cond.No,
+        L1X64Cond.B => X64Cond.B,
+        L1X64Cond.Ae => X64Cond.Ae,
+        L1X64Cond.E => X64Cond.E,
+        L1X64Cond.Ne => X64Cond.Ne,
+        L1X64Cond.Be => X64Cond.Be,
+        L1X64Cond.A => X64Cond.A,
+        L1X64Cond.S => X64Cond.S,
+        L1X64Cond.Ns => X64Cond.Ns,
+        L1X64Cond.P => X64Cond.P,
+        L1X64Cond.Np => X64Cond.Np,
+        L1X64Cond.L => X64Cond.L,
+        L1X64Cond.Ge => X64Cond.Ge,
+        L1X64Cond.Le => X64Cond.Le,
+        L1X64Cond.G => X64Cond.G,
     }
+}
+
+impl X64Cond {
+    pub fn code(self) -> u8 { return l1_cond(self).code() }
+    pub fn invert(self) -> X64Cond { return from_l1_cond(l1_cond(self).invert()) }
 }
 
 pub const ALU_ADD: u8 = 0
@@ -165,12 +205,12 @@ pub struct X64CodeBuf {
     pub base_offset: i64,
 }
 
-pub fn x64_fits_i8(v: i64) -> bool {
-    return v >= -128 && v <= 127
-}
+pub fn x64_fits_i8(v: i64) -> bool { return l1_x64_fits_i8(v) }
+pub fn x64_fits_i32(v: i64) -> bool { return l1_x64_fits_i32(v) }
 
-pub fn x64_fits_i32(v: i64) -> bool {
-    return v >= -2147483648 && v <= 2147483647
+fn norm_mem_size(size_bytes: i64) -> i64 {
+    if size_bytes == 1 || size_bytes == 2 || size_bytes == 4 { return size_bytes }
+    return 8
 }
 
 impl X64CodeBuf {
@@ -237,6 +277,22 @@ impl X64CodeBuf {
         }
     }
 
+    fn emit_enc(self, enc: EncBytes) {
+        let n = enc.len_u8()
+        let mut i: u8 = 0
+        while i < n {
+            self.emit_u8(enc.byte_at(i))
+            i += 1
+        }
+    }
+
+    fn emit_enc_res(self, res: Result[EncBytes, EncError]) {
+        match res {
+            Ok(enc) => self.emit_enc(enc),
+            Err(_) => self.emit_enc(x64_enc_ud2()),
+        }
+    }
+
     pub fn patch_i32(self, offset: i64, v: i64) {
         let u = builtin.bitcast[u64](v)
         self.buf.set(offset, builtin.truncate[u8](u)) catch {}
@@ -267,930 +323,335 @@ impl X64CodeBuf {
             let Some(target_i32) = self.labels.index_get(lidx) else {
                 return Err(DirectError.Encode("unbound x64 branch label " + fmt_i64(lidx)))
             }
-            let rel = builtin.to[i64](target_i32) - fx.next_ip
-            if !x64_fits_i32(rel) {
+            let rel_u32 = fixup_x64_rel32(
+                builtin.bitcast[u64](fx.next_ip - 4),
+                builtin.bitcast[u64](builtin.to[i64](target_i32)),
+            ) catch {
                 return Err(DirectError.Fallback("x64 branch displacement exceeds 32-bit range"))
             }
-            self.patch_i32(fx.patch_offset, rel)
+            self.patch_i32(fx.patch_offset, builtin.to[i64](rel_u32))
         }
         self.fixups.clear()
         return Ok(void)
     }
 
-    // --- REX / ModRM / SIB Primitives ---
+    // --- REX / ModRM / SIB Primitives (delegated to `x.isa` L1) ---
     pub fn rex(self, w: bool, r: u8, x: u8, b: u8, force_byte: bool) {
-        let mut bits: u8 = 0
-        if w { bits = bits | 8 }
-        if (r & 8) != 0 { bits = bits | 4 }
-        if (x & 8) != 0 { bits = bits | 2 }
-        if (b & 8) != 0 { bits = bits | 1 }
-        if bits != 0 || force_byte {
-            self.emit_u8(0x40 | bits)
-        }
+        let out = x64_rex_byte(w, r, x, b, force_byte)
+        if out != 0 { self.emit_u8(out) }
     }
 
     pub fn modrm(self, md: u8, reg: u8, rm: u8) {
-        self.emit_u8(((md & 3) << 6) | ((reg & 7) << 3) | (rm & 7))
+        self.emit_u8(x64_modrm_byte(md, reg, rm))
     }
 
     pub fn sib(self, scale_bits: u8, index: u8, base: u8) {
-        self.emit_u8(((scale_bits & 3) << 6) | ((index & 7) << 3) | (base & 7))
+        self.emit_u8(x64_sib_byte(scale_bits, index, base))
     }
 
     pub fn mem_modrm(self, reg_field: u8, base: X64Reg, disp: i64) {
-        let low = base.low3()
-        let need_sib = low == 4
-        if disp == 0 && low != 5 {
-            self.modrm(0, reg_field, low)
-            if need_sib { self.emit_u8(0x24) }
-        } else if x64_fits_i8(disp) {
-            self.modrm(1, reg_field, low)
-            if need_sib { self.emit_u8(0x24) }
-            self.emit_b(disp & 255)
-        } else {
-            self.modrm(2, reg_field, low)
-            if need_sib { self.emit_u8(0x24) }
-            self.emit_i32(disp)
-        }
+        self.emit_enc_res(x64_enc_mem_modrm(reg_field, Mem.at(l1_g64(base), disp)))
     }
 
     pub fn mem_sib_modrm(self, reg_field: u8, base: X64Reg, index: X64Reg, scale_bits: u8, disp: i64) {
-        let blow = base.low3()
-        if disp == 0 && blow != 5 {
-            self.modrm(0, reg_field, 4)
-            self.sib(scale_bits, index.low3(), blow)
-        } else if x64_fits_i8(disp) {
-            self.modrm(1, reg_field, 4)
-            self.sib(scale_bits, index.low3(), blow)
-            self.emit_b(disp & 255)
-        } else {
-            self.modrm(2, reg_field, 4)
-            self.sib(scale_bits, index.low3(), blow)
-            self.emit_i32(disp)
+        let mem = Mem.indexed_raw(l1_g64(base), l1_g64(index), scale_bits, disp) catch {
+            self.emit_enc(x64_enc_ud2())
+            return
         }
+        self.emit_enc_res(x64_enc_mem_modrm(reg_field, mem))
     }
 
     // --- Stack & Control Flow ---
-    pub fn push(self, reg: X64Reg) {
-        if reg.is_ext() { self.emit_u8(0x41) }
-        self.emit_u8(0x50 + reg.low3())
-    }
-
-    pub fn pop(self, reg: X64Reg) {
-        if reg.is_ext() { self.emit_u8(0x41) }
-        self.emit_u8(0x58 + reg.low3())
-    }
-
-    pub fn ret(self) { self.emit_u8(0xC3) }
-    pub fn nop(self) { self.emit_u8(0x90) }
-    pub fn int3(self) { self.emit_u8(0xCC) }
-    pub fn leave(self) { self.emit_u8(0xC9) }
-    pub fn ud2(self) { self.emit_u8(0x0F); self.emit_u8(0x0B) }
+    pub fn push(self, reg: X64Reg) { self.emit_enc_res(x64_enc_push(l1_g64(reg))) }
+    pub fn pop(self, reg: X64Reg) { self.emit_enc_res(x64_enc_pop(l1_g64(reg))) }
+    pub fn ret(self) { self.emit_enc(x64_enc_ret()) }
+    pub fn nop(self) { self.emit_enc(x64_enc_nop()) }
+    pub fn int3(self) { self.emit_enc(x64_enc_int3()) }
+    pub fn leave(self) { self.emit_enc(x64_enc_leave()) }
+    pub fn ud2(self) { self.emit_enc(x64_enc_ud2()) }
 
     pub fn jmp_label(self, label_id: u32) {
-        self.emit_u8(0xE9)
-        let patch = self.buf.len()
-        self.emit_i32(0)
-        self.fixups.push(X64Fixup { patch_offset: patch, next_ip: self.buf.len(), label_id: label_id })
+        self.emit_enc_res(x64_enc_jmp_rel32_placeholder())
+        let end = self.buf.len()
+        self.fixups.push(X64Fixup { patch_offset: end - 4, next_ip: end, label_id: label_id })
     }
 
     pub fn jcc_label(self, cc: X64Cond, label_id: u32) {
-        self.emit_u8(0x0F)
-        self.emit_u8(0x80 + cc.code())
-        let patch = self.buf.len()
-        self.emit_i32(0)
-        self.fixups.push(X64Fixup { patch_offset: patch, next_ip: self.buf.len(), label_id: label_id })
+        self.emit_enc_res(x64_enc_jcc_rel32_placeholder(l1_cond(cc)))
+        let end = self.buf.len()
+        self.fixups.push(X64Fixup { patch_offset: end - 4, next_ip: end, label_id: label_id })
     }
 
     pub fn call_sym(self, sym_id: u32) {
-        self.emit_u8(0xE8)
-        let rel_off = self.base_offset + self.buf.len()
-        self.emit_i32(0)
+        self.emit_enc_res(x64_enc_call_rel32_placeholder())
         self.relocs.push(ObjRelocEntry {
-            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Plt32, addend: -4,
+            offset: self.base_offset + self.buf.len() - 4, sym_id: sym_id, kind: ObjRelocKind.X64Plt32, addend: -4,
         })
     }
 
-    // `call qword ptr [rip + sym]` (used for Win64 `__imp_<dll_fn>` indirect IAT calls).
+    // `call qword ptr [rip + sym]` (Win64 `__imp_<dll_fn>` indirect IAT calls).
     pub fn call_rip_indirect_sym(self, sym_id: u32) {
-        self.emit_u8(0xFF)
-        self.emit_u8(0x15)
-        let rel_off = self.base_offset + self.buf.len()
-        self.emit_i32(0)
+        self.emit_enc_res(x64_enc_call_rip_indirect_placeholder())
         self.relocs.push(ObjRelocEntry {
-            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: -4,
+            offset: self.base_offset + self.buf.len() - 4, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: -4,
         })
     }
 
     pub fn jmp_sym(self, sym_id: u32) {
-        self.emit_u8(0xE9)
-        let rel_off = self.base_offset + self.buf.len()
-        self.emit_i32(0)
+        self.emit_enc_res(x64_enc_jmp_rel32_placeholder())
         self.relocs.push(ObjRelocEntry {
-            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Plt32, addend: -4,
+            offset: self.base_offset + self.buf.len() - 4, sym_id: sym_id, kind: ObjRelocKind.X64Plt32, addend: -4,
         })
     }
 
-    pub fn call_reg(self, reg: X64Reg) {
-        if reg.is_ext() { self.emit_u8(0x41) }
-        self.emit_u8(0xFF)
-        self.modrm(3, 2, reg.low3())
-    }
+    pub fn call_reg(self, reg: X64Reg) { self.emit_enc_res(x64_enc_call_r(l1_g64(reg))) }
+    pub fn call_mem(self, base: X64Reg, disp: i64) { self.emit_enc_res(x64_enc_call_mem(Mem.at(l1_g64(base), disp))) }
+    pub fn and_rsp_16(self) { self.emit_enc_res(x64_enc_and_rsp_16()) }
+    pub fn cqo(self) { self.emit_enc(x64_enc_cqo()) }
+    pub fn cdq(self) { self.emit_enc(x64_enc_cdq()) }
+    pub fn jmp_reg(self, reg: X64Reg) { self.emit_enc_res(x64_enc_jmp_r(l1_g64(reg))) }
 
-    pub fn call_mem(self, base: X64Reg, disp: i64) {
-        self.rex(false, 0, 0, base.code(), false)
-        self.emit_u8(0xFF)
-        self.mem_modrm(2, base, disp)
-    }
-
-    pub fn and_rsp_16(self) {
-        self.emit_u8(0x48)
-        self.emit_u8(0x83)
-        self.emit_u8(0xE4)
-        self.emit_u8(0xF0)
-    }
-
-    pub fn cqo(self) {
-        self.emit_u8(0x48)
-        self.emit_u8(0x99)
-    }
-
-    pub fn cdq(self) {
-        self.emit_u8(0x99)
-    }
-
-    pub fn jmp_reg(self, reg: X64Reg) {
-        if reg.is_ext() { self.emit_u8(0x41) }
-        self.emit_u8(0xFF)
-        self.modrm(3, 4, reg.low3())
-    }
-
-    // Win64 stack probe call sequence for frames >= 4096 bytes:
-    //   mov eax, <frame_bytes>   (5B: B8 <u32>)
-    //   call __chkstk            (5B: E8 <rel32>)
-    //   sub rsp, rax             (3B: 48 29 C4)
+    // Win64 stack probe call sequence for frames >= 4096 bytes.
     pub fn emit_win64_chkstk_probe(self, frame_bytes: i64, chkstk_sym: u32) {
-        self.emit_u8(0xB8)
-        self.emit_i32(frame_bytes)
+        self.emit_enc_res(x64_enc_mov_ri32(Gpr32 { raw: REG_RAX }, frame_bytes))
         self.call_sym(chkstk_sym)
         self.sub_rr64(reg_rsp(), reg_rax())
     }
 
     // --- Moves & RIP-Relative Addressing ---
     pub fn mov_rr64(self, dst: X64Reg, src: X64Reg) {
-        if dst.eq(src) { return }
-        self.rex(true, src.code(), 0, dst.code(), false)
-        self.emit_u8(0x89)
-        self.modrm(3, src.low3(), dst.low3())
+        self.emit_enc_res(x64_enc_mov_rr(l1_g64(dst), l1_g64(src)))
     }
 
     pub fn mov_rr32(self, dst: X64Reg, src: X64Reg) {
-        self.rex(false, src.code(), 0, dst.code(), false)
-        self.emit_u8(0x89)
-        self.modrm(3, src.low3(), dst.low3())
+        self.emit_enc_res(x64_enc_mov_rr(l1_g32(dst), l1_g32(src)))
     }
 
     pub fn mov_ri64(self, dst: X64Reg, bits: u64) {
         if bits == 0 {
-            self.rex(false, dst.code(), 0, dst.code(), false)
-            self.emit_u8(0x31)
-            self.modrm(3, dst.low3(), dst.low3())
+            self.emit_enc_res(x64_enc_zero_reg_clobber_flags(l1_g64(dst)))
             return
         }
-        if bits <= 0x7FFFFFFF {
-            if dst.is_ext() { self.emit_u8(0x41) }
-            self.emit_u8(0xB8 + dst.low3())
-            self.emit_i32(builtin.bitcast[i64](bits))
-            return
-        }
-        let signed = builtin.bitcast[i64](bits)
-        if signed >= -2147483648 && signed < 0 {
-            self.rex(true, 0, 0, dst.code(), false)
-            self.emit_u8(0xC7)
-            self.modrm(3, 0, dst.low3())
-            self.emit_i32(signed)
-            return
-        }
-        self.rex(true, 0, 0, dst.code(), false)
-        self.emit_u8(0xB8 + dst.low3())
-        self.emit_u64(bits)
+        self.emit_enc_res(x64_enc_mov_ri64(l1_g64(dst), builtin.bitcast[i64](bits)))
     }
 
     pub fn lea_mem(self, dst: X64Reg, base: X64Reg, disp: i64) {
-        self.rex(true, dst.code(), 0, base.code(), false)
-        self.emit_u8(0x8D)
-        self.mem_modrm(dst.code(), base, disp)
+        self.emit_enc_res(x64_enc_lea(l1_g64(dst), Mem.at(l1_g64(base), disp)))
     }
 
     pub fn lea_indexed(self, dst: X64Reg, base: X64Reg, index: X64Reg, scale_bits: u8, disp: i64) {
-        self.rex(true, dst.code(), index.code(), base.code(), false)
-        self.emit_u8(0x8D)
-        self.mem_sib_modrm(dst.code(), base, index, scale_bits, disp)
+        let mem = Mem.indexed_raw(l1_g64(base), l1_g64(index), scale_bits, disp) catch {
+            self.emit_enc(x64_enc_ud2())
+            return
+        }
+        self.emit_enc_res(x64_enc_lea(l1_g64(dst), mem))
     }
 
-    // `lea dst, [rip + sym + addend]`
     pub fn lea_rip_sym(self, dst: X64Reg, sym_id: u32, addend: i64) {
-        self.rex(true, dst.code(), 0, 0, false)
-        self.emit_u8(0x8D)
-        self.modrm(0, dst.low3(), 5)
-        let rel_off = self.base_offset + self.buf.len()
-        self.emit_i32(0)
+        self.emit_enc_res(x64_enc_lea_rip_placeholder(l1_g64(dst)))
         self.relocs.push(ObjRelocEntry {
-            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: addend - 4,
+            offset: self.base_offset + self.buf.len() - 4, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: addend - 4,
         })
     }
 
-    // `mov dst, qword ptr [rip + sym + addend]`
     pub fn mov_load_rip_sym(self, dst: X64Reg, sym_id: u32, addend: i64) {
-        self.rex(true, dst.code(), 0, 0, false)
-        self.emit_u8(0x8B)
-        self.modrm(0, dst.low3(), 5)
-        let rel_off = self.base_offset + self.buf.len()
-        self.emit_i32(0)
+        self.emit_enc_res(x64_enc_mov_rm_rip_placeholder(l1_g64(dst)))
         self.relocs.push(ObjRelocEntry {
-            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: addend - 4,
+            offset: self.base_offset + self.buf.len() - 4, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: addend - 4,
         })
     }
 
-    // `mov qword ptr [rip + sym + addend], src`
     pub fn mov_store_rip_sym(self, src: X64Reg, sym_id: u32, addend: i64) {
-        self.rex(true, src.code(), 0, 0, false)
-        self.emit_u8(0x89)
-        self.modrm(0, src.low3(), 5)
-        let rel_off = self.base_offset + self.buf.len()
-        self.emit_i32(0)
+        self.emit_enc_res(x64_enc_mov_mr_rip_placeholder(l1_g64(src)))
         self.relocs.push(ObjRelocEntry {
-            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: addend - 4,
+            offset: self.base_offset + self.buf.len() - 4, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: addend - 4,
         })
     }
 
-    // `mov dst, qword ptr [rip + sym@GOTPCREL]` (Linux x86_64 PIE/PIC external address load).
     pub fn mov_r64_rip_got_sym(self, dst: X64Reg, sym_id: u32) {
-        self.rex(true, dst.code(), 0, 0, false)
-        self.emit_u8(0x8B)
-        self.modrm(0, dst.low3(), 5)
-        let rel_off = self.base_offset + self.buf.len()
-        self.emit_i32(0)
+        self.emit_enc_res(x64_enc_mov_rm_rip_placeholder(l1_g64(dst)))
         self.relocs.push(ObjRelocEntry {
-            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64GotPcRel, addend: -4,
+            offset: self.base_offset + self.buf.len() - 4, sym_id: sym_id, kind: ObjRelocKind.X64GotPcRel, addend: -4,
         })
     }
 
     // --- Memory Loads & Stores ---
-    // MOV r64 <-> [base + index + displacement]. Unaligned words are valid.
     pub fn mov_indexed_word(self, load: bool, data: X64Reg, base: X64Reg, index: X64Reg, disp: i64) {
-        self.rex(true, data.code(), index.code(), base.code(), false)
-        self.emit_u8(if load { 0x8B } else { 0x89 })
-        self.mem_sib_modrm(data.code(), base, index, 0, disp)
+        let mem = Mem.indexed_raw(l1_g64(base), l1_g64(index), 0, disp) catch {
+            self.emit_enc(x64_enc_ud2())
+            return
+        }
+        if load {
+            self.emit_enc_res(x64_enc_mov_rm(l1_g64(data), mem))
+        } else {
+            self.emit_enc_res(x64_enc_mov_mr(mem, l1_g64(data)))
+        }
     }
 
     pub fn load_mem(self, dst: X64Reg, base: X64Reg, disp: i64, size_bytes: i64, signed: bool) {
-        if size_bytes == 1 {
-            self.rex(signed, dst.code(), 0, base.code(), false)
-            self.emit_u8(0x0F)
-            self.emit_u8(if signed { 0xBE } else { 0xB6 })
-            self.mem_modrm(dst.code(), base, disp)
-        } else if size_bytes == 2 {
-            self.rex(signed, dst.code(), 0, base.code(), false)
-            self.emit_u8(0x0F)
-            self.emit_u8(if signed { 0xBF } else { 0xB7 })
-            self.mem_modrm(dst.code(), base, disp)
-        } else if size_bytes == 4 {
-            if signed {
-                self.rex(true, dst.code(), 0, base.code(), false)
-                self.emit_u8(0x63)
-                self.mem_modrm(dst.code(), base, disp)
-            } else {
-                self.rex(false, dst.code(), 0, base.code(), false)
-                self.emit_u8(0x8B)
-                self.mem_modrm(dst.code(), base, disp)
-            }
-        } else {
-            self.rex(true, dst.code(), 0, base.code(), false)
-            self.emit_u8(0x8B)
-            self.mem_modrm(dst.code(), base, disp)
-        }
+        self.emit_enc_res(x64_enc_load_mem(l1_g64(dst), Mem.at(l1_g64(base), disp), norm_mem_size(size_bytes), signed))
     }
 
     pub fn store_mem(self, src: X64Reg, base: X64Reg, disp: i64, size_bytes: i64) {
-        if size_bytes == 1 {
-            self.rex(false, src.code(), 0, base.code(), src.code() >= 4)
-            self.emit_u8(0x88)
-            self.mem_modrm(src.code(), base, disp)
-        } else if size_bytes == 2 {
-            self.emit_u8(0x66)
-            self.rex(false, src.code(), 0, base.code(), false)
-            self.emit_u8(0x89)
-            self.mem_modrm(src.code(), base, disp)
-        } else if size_bytes == 4 {
-            self.rex(false, src.code(), 0, base.code(), false)
-            self.emit_u8(0x89)
-            self.mem_modrm(src.code(), base, disp)
-        } else {
-            self.rex(true, src.code(), 0, base.code(), false)
-            self.emit_u8(0x89)
-            self.mem_modrm(src.code(), base, disp)
-        }
+        self.emit_enc_res(x64_enc_store_mem(Mem.at(l1_g64(base), disp), l1_g64(src), norm_mem_size(size_bytes)))
     }
 
     // --- Stack Pointer & Immediate Arithmetic ---
-    pub fn sub_rsp(self, bytes: i64) {
-        if bytes == 0 { return }
-        self.sub_ri64(reg_rsp(), bytes)
-    }
-
-    pub fn add_rsp(self, bytes: i64) {
-        if bytes == 0 { return }
-        self.add_ri64(reg_rsp(), bytes)
-    }
+    pub fn sub_rsp(self, bytes: i64) { if bytes != 0 { self.sub_ri64(reg_rsp(), bytes) } }
+    pub fn add_rsp(self, bytes: i64) { if bytes != 0 { self.add_ri64(reg_rsp(), bytes) } }
 
     pub fn add_ri64(self, reg: X64Reg, imm: i64) {
         if imm == 0 { return }
-        self.rex(true, 0, 0, reg.code(), false)
-        if x64_fits_i8(imm) {
-            self.emit_u8(0x83)
-            self.modrm(3, 0, reg.low3())
-            self.emit_b(imm & 255)
-        } else {
-            self.emit_u8(0x81)
-            self.modrm(3, 0, reg.low3())
-            self.emit_i32(imm)
-        }
+        self.emit_enc_res(x64_enc_alu_imm_modrm64(0, l1_g64(reg), imm))
     }
 
     pub fn sub_ri64(self, reg: X64Reg, imm: i64) {
         if imm == 0 { return }
-        self.rex(true, 0, 0, reg.code(), false)
-        if x64_fits_i8(imm) {
-            self.emit_u8(0x83)
-            self.modrm(3, 5, reg.low3())
-            self.emit_b(imm & 255)
-        } else {
-            self.emit_u8(0x81)
-            self.modrm(3, 5, reg.low3())
-            self.emit_i32(imm)
-        }
+        self.emit_enc_res(x64_enc_alu_imm_modrm64(5, l1_g64(reg), imm))
     }
 
-    // Immediate 64-bit ALU op (`ALU_ADD`, `ALU_OR`, `ALU_AND`, `ALU_SUB`, `ALU_XOR`, `ALU_CMP`).
     pub fn alu_ri64(self, op: u8, reg: X64Reg, imm: i64) {
-        self.rex(true, 0, 0, reg.code(), false)
-        if x64_fits_i8(imm) {
-            self.emit_u8(0x83)
-            self.modrm(3, op & 7, reg.low3())
-            self.emit_b(imm & 255)
-        } else {
-            self.emit_u8(0x81)
-            self.modrm(3, op & 7, reg.low3())
-            self.emit_i32(imm)
-        }
+        self.emit_enc_res(x64_enc_alu_imm_modrm64(op & 7, l1_g64(reg), imm))
     }
 
-    // Bit Scan Forward (64-bit): writes index of least-significant set bit of `src` into `dst`.
     pub fn bsf_r64(self, dst: X64Reg, src: X64Reg) {
-        self.rex(true, dst.code(), 0, src.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0xBC)
-        self.modrm(3, dst.low3(), src.low3())
+        self.emit_enc_res(x64_enc_bsf_r64(l1_g64(dst), l1_g64(src)))
     }
 
     pub fn cmp_ri(self, reg: X64Reg, imm: i64, bits: i64) {
-        let w = bits == 64
-        if bits == 16 { self.emit_u8(0x66) }
-        self.rex(w, 0, 0, reg.code(), bits == 8 && reg.code() >= 4)
-        if bits == 8 {
-            self.emit_u8(0x80)
-            self.modrm(3, 7, reg.low3())
-            self.emit_b(imm & 255)
-        } else if x64_fits_i8(imm) {
-            self.emit_u8(0x83)
-            self.modrm(3, 7, reg.low3())
-            self.emit_b(imm & 255)
-        } else if bits == 16 {
-            self.emit_u8(0x81)
-            self.modrm(3, 7, reg.low3())
-            self.emit_u16(builtin.truncate[u16](builtin.bitcast[u64](imm)))
-        } else {
-            self.emit_u8(0x81)
-            self.modrm(3, 7, reg.low3())
-            self.emit_i32(imm)
-        }
+        let norm = if bits == 8 && (imm < -128 || imm > 255) { imm & 255 }
+            else if bits == 16 && (imm < -32768 || imm > 65535) { imm & 65535 }
+            else { imm }
+        self.emit_enc_res(x64_enc_cmp_ri_bits(l1_g64(reg), norm, bits))
     }
 
     // --- Core ALU, Shifts, Div/Rem, Extend ---
     pub fn alu_rr(self, op: u8, dst: X64Reg, src: X64Reg, bits: i64) {
-        let w = bits == 64
-        if op == ALU_IMUL {
-            if bits == 16 { self.emit_u8(0x66) }
-            self.rex(w, dst.code(), 0, src.code(), false)
-            self.emit_u8(0x0F)
-            self.emit_u8(0xAF)
-            self.modrm(3, dst.low3(), src.low3())
-            return
-        }
-        if op == ALU_TEST {
-            if bits == 8 {
-                self.rex(false, src.code(), 0, dst.code(), src.code() >= 4 || dst.code() >= 4)
-                self.emit_u8(0x84)
-                self.modrm(3, src.low3(), dst.low3())
-            } else {
-                if bits == 16 { self.emit_u8(0x66) }
-                self.rex(w, src.code(), 0, dst.code(), false)
-                self.emit_u8(0x85)
-                self.modrm(3, src.low3(), dst.low3())
-            }
-            return
-        }
-        let base_opc: u8 = if op == ALU_ADD { 0x00 }
-            else if op == ALU_OR { 0x08 }
-            else if op == ALU_AND { 0x20 }
-            else if op == ALU_SUB { 0x28 }
-            else if op == ALU_XOR { 0x30 }
-            else { 0x38 }
-        if bits == 8 {
-            self.rex(false, src.code(), 0, dst.code(), src.code() >= 4 || dst.code() >= 4)
-            self.emit_u8(base_opc)
-            self.modrm(3, src.low3(), dst.low3())
-        } else {
-            if bits == 16 { self.emit_u8(0x66) }
-            self.rex(w, src.code(), 0, dst.code(), false)
-            self.emit_u8(base_opc + 1)
-            self.modrm(3, src.low3(), dst.low3())
-        }
+        self.emit_enc_res(x64_enc_alu_rr_bits(op, l1_g64(dst), l1_g64(src), bits))
     }
 
-    pub fn neg(self, reg: X64Reg, bits: i64) {
-        if bits == 16 { self.emit_u8(0x66) }
-        self.rex(bits == 64, 0, 0, reg.code(), bits == 8 && reg.code() >= 4)
-        self.emit_u8(if bits == 8 { 0xF6 } else { 0xF7 })
-        self.modrm(3, 3, reg.low3())
-    }
-
-    pub fn not_reg(self, reg: X64Reg, bits: i64) {
-        if bits == 16 { self.emit_u8(0x66) }
-        self.rex(bits == 64, 0, 0, reg.code(), bits == 8 && reg.code() >= 4)
-        self.emit_u8(if bits == 8 { 0xF6 } else { 0xF7 })
-        self.modrm(3, 2, reg.low3())
-    }
+    pub fn neg(self, reg: X64Reg, bits: i64) { self.emit_enc_res(x64_enc_neg(l1_g64(reg), bits)) }
+    pub fn not_reg(self, reg: X64Reg, bits: i64) { self.emit_enc_res(x64_enc_not(l1_g64(reg), bits)) }
 
     pub fn shift_cl(self, subop: u8, dst: X64Reg, bits: i64) {
-        if bits == 16 { self.emit_u8(0x66) }
-        self.rex(bits == 64, 0, 0, dst.code(), bits == 8 && dst.code() >= 4)
-        self.emit_u8(if bits == 8 { 0xD2 } else { 0xD3 })
-        self.modrm(3, subop, dst.low3())
+        self.emit_enc_res(x64_enc_shift_cl_bits(subop, l1_g64(dst), bits))
     }
 
     pub fn shift_imm(self, subop: u8, dst: X64Reg, imm8: u8, bits: i64) {
-        if bits == 16 { self.emit_u8(0x66) }
-        self.rex(bits == 64, 0, 0, dst.code(), bits == 8 && dst.code() >= 4)
-        self.emit_u8(if bits == 8 { 0xC0 } else { 0xC1 })
-        self.modrm(3, subop, dst.low3())
-        self.emit_u8(imm8)
+        self.emit_enc_res(x64_enc_shift_imm_bits(subop, l1_g64(dst), imm8, bits))
     }
 
     pub fn rot_cl(self, left: bool, dst: X64Reg, bits: i64) {
-        self.rex(bits == 64, 0, 0, dst.code(), false)
-        self.emit_u8(0xD3)
-        self.modrm(3, if left { 0 } else { 1 }, dst.low3())
+        if bits == 64 {
+            self.emit_enc_res(x64_enc_rot_cl(left, l1_g64(dst)))
+        } else {
+            self.emit_enc_res(x64_enc_rot_cl(left, l1_g32(dst)))
+        }
     }
 
     pub fn div_rem(self, divisor: X64Reg, bits: i64, signed: bool) {
         if signed {
-            if bits == 64 {
-                self.emit_u8(0x48)
-                self.emit_u8(0x99) // cqo
-            } else {
-                self.emit_u8(0x99) // cdq
-            }
+            if bits == 64 { self.emit_enc(x64_enc_cqo()) } else { self.emit_enc(x64_enc_cdq()) }
         } else {
             self.mov_ri64(reg_rdx(), 0)
         }
-        let eff64 = bits == 64
-        self.rex(eff64, 0, 0, divisor.code(), false)
-        self.emit_u8(0xF7)
-        self.modrm(3, if signed { 7 } else { 6 }, divisor.low3())
+        if bits == 64 {
+            let r = l1_g64(divisor)
+            self.emit_enc_res(if signed { x64_enc_idiv_raw(r) } else { x64_enc_div_raw(r) })
+        } else {
+            let r = l1_g32(divisor)
+            self.emit_enc_res(if signed { x64_enc_idiv_raw(r) } else { x64_enc_div_raw(r) })
+        }
     }
 
     pub fn sign_or_zero_extend(self, reg: X64Reg, bits: i64, signed: bool) {
-        if bits == 64 { return }
-        if bits == 1 {
-            self.rex(false, 0, 0, reg.code(), false)
-            self.emit_u8(0x83)
-            self.modrm(3, 4, reg.low3())
-            self.emit_u8(1)
-            return
-        }
-        if bits == 8 {
-            self.rex(signed, reg.code(), 0, reg.code(), reg.code() >= 4)
-            self.emit_u8(0x0F)
-            self.emit_u8(if signed { 0xBE } else { 0xB6 })
-            self.modrm(3, reg.low3(), reg.low3())
-            return
-        }
-        if bits == 16 {
-            self.rex(signed, reg.code(), 0, reg.code(), false)
-            self.emit_u8(0x0F)
-            self.emit_u8(if signed { 0xBF } else { 0xB7 })
-            self.modrm(3, reg.low3(), reg.low3())
-            return
-        }
-        if bits == 32 {
-            if signed {
-                self.rex(true, reg.code(), 0, reg.code(), false)
-                self.emit_u8(0x63)
-                self.modrm(3, reg.low3(), reg.low3())
-            } else {
-                self.mov_rr32(reg, reg)
-            }
-        }
+        self.emit_enc_res(x64_enc_extend(l1_g64(reg), bits, signed))
     }
 
     // --- Conditional Moves & Flag Materialization (`cmovcc` / `setcc`) ---
     pub fn setcc(self, cc: X64Cond, dst: X64Reg) {
-        self.rex(false, 0, 0, dst.code(), dst.code() >= 4)
-        self.emit_u8(0x0F)
-        self.emit_u8(0x90 + cc.code())
-        self.modrm(3, 0, dst.low3())
+        self.emit_enc_res(x64_enc_setcc(l1_cond(cc), l1_g64(dst)))
     }
 
     pub fn setcc_zx64(self, cc: X64Cond, dst: X64Reg) {
         self.setcc(cc, dst)
-        self.rex(false, dst.code(), 0, dst.code(), dst.code() >= 4)
-        self.emit_u8(0x0F)
-        self.emit_u8(0xB6)
-        self.modrm(3, dst.low3(), dst.low3())
+        self.sign_or_zero_extend(dst, 8, false)
     }
 
     pub fn cmovcc64(self, cc: X64Cond, dst: X64Reg, src: X64Reg) {
-        self.rex(true, dst.code(), 0, src.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0x40 + cc.code())
-        self.modrm(3, dst.low3(), src.low3())
+        self.emit_enc_res(x64_enc_cmovcc(l1_cond(cc), l1_g64(dst), l1_g64(src)))
     }
 
     pub fn cmovcc32(self, cc: X64Cond, dst: X64Reg, src: X64Reg) {
-        self.rex(false, dst.code(), 0, src.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0x40 + cc.code())
-        self.modrm(3, dst.low3(), src.low3())
+        self.emit_enc_res(x64_enc_cmovcc(l1_cond(cc), l1_g32(dst), l1_g32(src)))
     }
 
-    // --- Multi-Precision `i128` / `u128` Operations (`add/adc/sub/sbb/mul/imul/shld/shrd`) ---
-    pub fn add_rr64(self, dst: X64Reg, src: X64Reg) {
-        self.rex(true, src.code(), 0, dst.code(), false)
-        self.emit_u8(0x01)
-        self.modrm(3, src.low3(), dst.low3())
-    }
+    // --- Multi-Precision `i128` / `u128` Operations ---
+    pub fn add_rr64(self, dst: X64Reg, src: X64Reg) { self.emit_enc_res(x64_enc_add(l1_g64(dst), l1_g64(src))) }
+    pub fn adc_rr64(self, dst: X64Reg, src: X64Reg) { self.emit_enc_res(x64_enc_adc_rr64(l1_g64(dst), l1_g64(src))) }
+    pub fn adc_ri64(self, dst: X64Reg, imm: i64) { self.emit_enc_res(x64_enc_alu_imm_modrm64(2, l1_g64(dst), imm)) }
+    pub fn sub_rr64(self, dst: X64Reg, src: X64Reg) { self.emit_enc_res(x64_enc_sub(l1_g64(dst), l1_g64(src))) }
+    pub fn sbb_rr64(self, dst: X64Reg, src: X64Reg) { self.emit_enc_res(x64_enc_sbb_rr64(l1_g64(dst), l1_g64(src))) }
+    pub fn sbb_ri64(self, dst: X64Reg, imm: i64) { self.emit_enc_res(x64_enc_alu_imm_modrm64(3, l1_g64(dst), imm)) }
+    pub fn mul_r64(self, src: X64Reg) { self.emit_enc_res(x64_enc_mul_r64(l1_g64(src))) }
+    pub fn imul_r64(self, src: X64Reg) { self.emit_enc_res(x64_enc_imul_r64(l1_g64(src))) }
+    pub fn imul_rr64(self, dst: X64Reg, src: X64Reg) { self.emit_enc_res(x64_enc_imul(l1_g64(dst), l1_g64(src))) }
+    pub fn shld_cl64(self, dst: X64Reg, src: X64Reg) { self.emit_enc_res(x64_enc_shld_cl64(l1_g64(dst), l1_g64(src))) }
+    pub fn shrd_cl64(self, dst: X64Reg, src: X64Reg) { self.emit_enc_res(x64_enc_shrd_cl64(l1_g64(dst), l1_g64(src))) }
+    pub fn shld_imm64(self, dst: X64Reg, src: X64Reg, imm8: u8) { self.emit_enc_res(x64_enc_shld_imm64(l1_g64(dst), l1_g64(src), imm8)) }
+    pub fn shrd_imm64(self, dst: X64Reg, src: X64Reg, imm8: u8) { self.emit_enc_res(x64_enc_shrd_imm64(l1_g64(dst), l1_g64(src), imm8)) }
 
-    pub fn adc_rr64(self, dst: X64Reg, src: X64Reg) {
-        self.rex(true, src.code(), 0, dst.code(), false)
-        self.emit_u8(0x11)
-        self.modrm(3, src.low3(), dst.low3())
-    }
-
-    pub fn adc_ri64(self, dst: X64Reg, imm: i64) {
-        self.rex(true, 0, 0, dst.code(), false)
-        if x64_fits_i8(imm) {
-            self.emit_u8(0x83)
-            self.modrm(3, 2, dst.low3())
-            self.emit_b(imm & 255)
-        } else {
-            self.emit_u8(0x81)
-            self.modrm(3, 2, dst.low3())
-            self.emit_i32(imm)
-        }
-    }
-
-    pub fn sub_rr64(self, dst: X64Reg, src: X64Reg) {
-        self.rex(true, src.code(), 0, dst.code(), false)
-        self.emit_u8(0x29)
-        self.modrm(3, src.low3(), dst.low3())
-    }
-
-    pub fn sbb_rr64(self, dst: X64Reg, src: X64Reg) {
-        self.rex(true, src.code(), 0, dst.code(), false)
-        self.emit_u8(0x19)
-        self.modrm(3, src.low3(), dst.low3())
-    }
-
-    pub fn sbb_ri64(self, dst: X64Reg, imm: i64) {
-        self.rex(true, 0, 0, dst.code(), false)
-        if x64_fits_i8(imm) {
-            self.emit_u8(0x83)
-            self.modrm(3, 3, dst.low3())
-            self.emit_b(imm & 255)
-        } else {
-            self.emit_u8(0x81)
-            self.modrm(3, 3, dst.low3())
-            self.emit_i32(imm)
-        }
-    }
-
-    // Unsigned widening multiply: `RDX:RAX = RAX * src`
-    pub fn mul_r64(self, src: X64Reg) {
-        self.rex(true, 0, 0, src.code(), false)
-        self.emit_u8(0xF7)
-        self.modrm(3, 4, src.low3())
-    }
-
-    // Signed widening multiply: `RDX:RAX = RAX * src`
-    pub fn imul_r64(self, src: X64Reg) {
-        self.rex(true, 0, 0, src.code(), false)
-        self.emit_u8(0xF7)
-        self.modrm(3, 5, src.low3())
-    }
-
-    // Two-operand 64-bit signed/truncating multiply: `dst *= src`
-    pub fn imul_rr64(self, dst: X64Reg, src: X64Reg) {
-        self.rex(true, dst.code(), 0, src.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0xAF)
-        self.modrm(3, dst.low3(), src.low3())
-    }
-
-    pub fn shld_cl64(self, dst: X64Reg, src: X64Reg) {
-        self.rex(true, src.code(), 0, dst.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0xA5)
-        self.modrm(3, src.low3(), dst.low3())
-    }
-
-    pub fn shrd_cl64(self, dst: X64Reg, src: X64Reg) {
-        self.rex(true, src.code(), 0, dst.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0xAD)
-        self.modrm(3, src.low3(), dst.low3())
-    }
-
-    pub fn shld_imm64(self, dst: X64Reg, src: X64Reg, imm8: u8) {
-        self.rex(true, src.code(), 0, dst.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0xA4)
-        self.modrm(3, src.low3(), dst.low3())
-        self.emit_u8(imm8)
-    }
-
-    pub fn shrd_imm64(self, dst: X64Reg, src: X64Reg, imm8: u8) {
-        self.rex(true, src.code(), 0, dst.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0xAC)
-        self.modrm(3, src.low3(), dst.low3())
-        self.emit_u8(imm8)
-    }
-
-    // --- Atomic Instructions (`lock cmpxchg`, `lock xadd`, `xchg`, `mfence`, `pause`) ---
-    // Compares `RAX`/`EAX`/`AX`/`AL` with `[base + disp]`; if equal stores `src`, else loads into `RAX`.
+    // --- Atomic Instructions & Bulk Copy/Zero ---
     pub fn lock_cmpxchg(self, base: X64Reg, disp: i64, src: X64Reg, size_bytes: i64) {
-        self.emit_u8(0xF0) // LOCK
-        if size_bytes == 1 {
-            self.rex(false, src.code(), 0, base.code(), src.code() >= 4)
-            self.emit_u8(0x0F)
-            self.emit_u8(0xB0)
-            self.mem_modrm(src.code(), base, disp)
-        } else if size_bytes == 2 {
-            self.emit_u8(0x66)
-            self.rex(false, src.code(), 0, base.code(), false)
-            self.emit_u8(0x0F)
-            self.emit_u8(0xB1)
-            self.mem_modrm(src.code(), base, disp)
-        } else if size_bytes == 4 {
-            self.rex(false, src.code(), 0, base.code(), false)
-            self.emit_u8(0x0F)
-            self.emit_u8(0xB1)
-            self.mem_modrm(src.code(), base, disp)
-        } else {
-            self.rex(true, src.code(), 0, base.code(), false)
-            self.emit_u8(0x0F)
-            self.emit_u8(0xB1)
-            self.mem_modrm(src.code(), base, disp)
-        }
+        self.emit_enc_res(x64_enc_lock_cmpxchg(Mem.at(l1_g64(base), disp), l1_g64(src), norm_mem_size(size_bytes)))
     }
 
-    // Atomically exchanges and adds `src` to `[base + disp]`, returning old value in `src`.
     pub fn lock_xadd(self, base: X64Reg, disp: i64, src: X64Reg, size_bytes: i64) {
-        self.emit_u8(0xF0) // LOCK
-        if size_bytes == 1 {
-            self.rex(false, src.code(), 0, base.code(), src.code() >= 4)
-            self.emit_u8(0x0F)
-            self.emit_u8(0xC0)
-            self.mem_modrm(src.code(), base, disp)
-        } else if size_bytes == 2 {
-            self.emit_u8(0x66)
-            self.rex(false, src.code(), 0, base.code(), false)
-            self.emit_u8(0x0F)
-            self.emit_u8(0xC1)
-            self.mem_modrm(src.code(), base, disp)
-        } else if size_bytes == 4 {
-            self.rex(false, src.code(), 0, base.code(), false)
-            self.emit_u8(0x0F)
-            self.emit_u8(0xC1)
-            self.mem_modrm(src.code(), base, disp)
-        } else {
-            self.rex(true, src.code(), 0, base.code(), false)
-            self.emit_u8(0x0F)
-            self.emit_u8(0xC1)
-            self.mem_modrm(src.code(), base, disp)
-        }
+        self.emit_enc_res(x64_enc_lock_xadd(Mem.at(l1_g64(base), disp), l1_g64(src), norm_mem_size(size_bytes)))
     }
 
-    // Memory `xchg [base + disp], reg` (implicit LOCK semantics on x86_64).
     pub fn xchg_mem(self, base: X64Reg, disp: i64, reg: X64Reg, size_bytes: i64) {
-        if size_bytes == 1 {
-            self.rex(false, reg.code(), 0, base.code(), reg.code() >= 4)
-            self.emit_u8(0x86)
-            self.mem_modrm(reg.code(), base, disp)
-        } else if size_bytes == 2 {
-            self.emit_u8(0x66)
-            self.rex(false, reg.code(), 0, base.code(), false)
-            self.emit_u8(0x87)
-            self.mem_modrm(reg.code(), base, disp)
-        } else if size_bytes == 4 {
-            self.rex(false, reg.code(), 0, base.code(), false)
-            self.emit_u8(0x87)
-            self.mem_modrm(reg.code(), base, disp)
-        } else {
-            self.rex(true, reg.code(), 0, base.code(), false)
-            self.emit_u8(0x87)
-            self.mem_modrm(reg.code(), base, disp)
-        }
+        self.emit_enc_res(x64_enc_xchg_mem(Mem.at(l1_g64(base), disp), l1_g64(reg), norm_mem_size(size_bytes)))
     }
 
-    pub fn mfence(self) {
-        self.emit_u8(0x0F)
-        self.emit_u8(0xAE)
-        self.emit_u8(0xF0)
-    }
+    pub fn mfence(self) { self.emit_enc(x64_enc_mfence()) }
+    pub fn lfence(self) { self.emit_enc(x64_enc_lfence()) }
+    pub fn sfence(self) { self.emit_enc(x64_enc_sfence()) }
+    pub fn pause(self) { self.emit_enc(x64_enc_pause()) }
+    pub fn rep_movsb(self) { self.emit_enc(x64_enc_rep_movsb()) }
+    pub fn rep_stosb(self) { self.emit_enc(x64_enc_rep_stosb()) }
 
-    pub fn lfence(self) {
-        self.emit_u8(0x0F)
-        self.emit_u8(0xAE)
-        self.emit_u8(0xE8)
-    }
-
-    pub fn sfence(self) {
-        self.emit_u8(0x0F)
-        self.emit_u8(0xAE)
-        self.emit_u8(0xF8)
-    }
-
-    pub fn pause(self) {
-        self.emit_u8(0xF3)
-        self.emit_u8(0x90)
-    }
-
-    // --- Bulk Copy / Zero ---
-    pub fn rep_movsb(self) {
-        self.emit_u8(0xFC)
-        self.emit_u8(0xF3)
-        self.emit_u8(0xA4)
-    }
-
-    pub fn rep_stosb(self) {
-        self.emit_u8(0xFC)
-        self.emit_u8(0xF3)
-        self.emit_u8(0xAA)
-    }
-
-    // --- SSE2 Scalar & XMM Save/Restore Encodings (`XMM0..XMM15`) ---
-    fn sse_rr(self, prefix: u8, opc: u8, dst: X64Xmm, src: X64Xmm) {
-        if prefix != 0 { self.emit_u8(prefix) }
-        self.rex(false, dst.code(), 0, src.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(opc)
-        self.modrm(3, dst.low3(), src.low3())
-    }
-
-    fn sse_mem(self, prefix: u8, opc: u8, xmm: X64Xmm, base: X64Reg, disp: i64) {
-        if prefix != 0 { self.emit_u8(prefix) }
-        self.rex(false, xmm.code(), 0, base.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(opc)
-        self.mem_modrm(xmm.code(), base, disp)
-    }
-
-    pub fn movss_rr(self, dst: X64Xmm, src: X64Xmm) {
-        if dst.eq(src) { return }
-        self.sse_rr(0xF3, 0x10, dst, src)
-    }
-
-    pub fn movsd_rr(self, dst: X64Xmm, src: X64Xmm) {
-        if dst.eq(src) { return }
-        self.sse_rr(0xF2, 0x10, dst, src)
-    }
-
-    pub fn movss_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
-        self.sse_mem(0xF3, 0x10, xmm, base, disp)
-    }
-
-    pub fn movss_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
-        self.sse_mem(0xF3, 0x11, xmm, base, disp)
-    }
-
-    pub fn movsd_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
-        self.sse_mem(0xF2, 0x10, xmm, base, disp)
-    }
-
-    pub fn movsd_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
-        self.sse_mem(0xF2, 0x11, xmm, base, disp)
-    }
-
-    // 16-byte aligned XMM load/store (used for Win64 callee-saved XMM6..XMM15 in prologue/epilogue)
-    pub fn movaps_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
-        self.sse_mem(0, 0x28, xmm, base, disp)
-    }
-
-    pub fn movaps_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
-        self.sse_mem(0, 0x29, xmm, base, disp)
-    }
-
-    pub fn movdqu_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
-        self.sse_mem(0xF3, 0x6F, xmm, base, disp)
-    }
-
-    pub fn movdqu_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
-        self.sse_mem(0xF3, 0x7F, xmm, base, disp)
-    }
-
-    pub fn addss(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF3, 0x58, dst, src) }
-    pub fn subss(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF3, 0x5C, dst, src) }
-    pub fn mulss(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF3, 0x59, dst, src) }
-    pub fn divss(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF3, 0x5E, dst, src) }
-
-    pub fn addsd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF2, 0x58, dst, src) }
-    pub fn subsd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF2, 0x5C, dst, src) }
-    pub fn mulsd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF2, 0x59, dst, src) }
-    pub fn divsd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF2, 0x5E, dst, src) }
-
-    pub fn ucomiss(self, lhs: X64Xmm, rhs: X64Xmm) { self.sse_rr(0, 0x2E, lhs, rhs) }
-    pub fn ucomisd(self, lhs: X64Xmm, rhs: X64Xmm) { self.sse_rr(0x66, 0x2E, lhs, rhs) }
-
-    pub fn xorps(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0, 0x57, dst, src) }
-    pub fn xorpd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0x66, 0x57, dst, src) }
-
-    pub fn cvtsi2ss(self, xmm: X64Xmm, gpr64: X64Reg) {
-        self.emit_u8(0xF3)
-        self.rex(true, xmm.code(), 0, gpr64.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0x2A)
-        self.modrm(3, xmm.low3(), gpr64.low3())
-    }
-
-    pub fn cvtsi2sd(self, xmm: X64Xmm, gpr64: X64Reg) {
-        self.emit_u8(0xF2)
-        self.rex(true, xmm.code(), 0, gpr64.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0x2A)
-        self.modrm(3, xmm.low3(), gpr64.low3())
-    }
-
-    pub fn cvttss2si(self, gpr64: X64Reg, xmm: X64Xmm) {
-        self.emit_u8(0xF3)
-        self.rex(true, gpr64.code(), 0, xmm.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0x2C)
-        self.modrm(3, gpr64.low3(), xmm.low3())
-    }
-
-    pub fn cvttsd2si(self, gpr64: X64Reg, xmm: X64Xmm) {
-        self.emit_u8(0xF2)
-        self.rex(true, gpr64.code(), 0, xmm.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0x2C)
-        self.modrm(3, gpr64.low3(), xmm.low3())
-    }
-
-    pub fn cvtss2sd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF3, 0x5A, dst, src) }
-    pub fn cvtsd2ss(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF2, 0x5A, dst, src) }
-
-    pub fn movq_xmm_r64(self, xmm: X64Xmm, gpr: X64Reg) {
-        self.emit_u8(0x66)
-        self.rex(true, xmm.code(), 0, gpr.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0x6E)
-        self.modrm(3, xmm.low3(), gpr.low3())
-    }
-
-    pub fn movq_r64_xmm(self, gpr: X64Reg, xmm: X64Xmm) {
-        self.emit_u8(0x66)
-        self.rex(true, xmm.code(), 0, gpr.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0x7E)
-        self.modrm(3, xmm.low3(), gpr.low3())
-    }
-
-    pub fn movd_xmm_r32(self, xmm: X64Xmm, gpr: X64Reg) {
-        self.emit_u8(0x66)
-        self.rex(false, xmm.code(), 0, gpr.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0x6E)
-        self.modrm(3, xmm.low3(), gpr.low3())
-    }
-
-    pub fn movd_r32_xmm(self, gpr: X64Reg, xmm: X64Xmm) {
-        self.emit_u8(0x66)
-        self.rex(false, xmm.code(), 0, gpr.code(), false)
-        self.emit_u8(0x0F)
-        self.emit_u8(0x7E)
-        self.modrm(3, xmm.low3(), gpr.low3())
-    }
+    // --- SSE2 Scalar & XMM Save/Restore (`XMM0..XMM15`) ---
+    pub fn movss_rr(self, dst: X64Xmm, src: X64Xmm) { if !dst.eq(src) { self.emit_enc_res(x64_enc_movss_rr(l1_xmm(dst), l1_xmm(src))) } }
+    pub fn movsd_rr(self, dst: X64Xmm, src: X64Xmm) { if !dst.eq(src) { self.emit_enc_res(x64_enc_movsd_rr(l1_xmm(dst), l1_xmm(src))) } }
+    pub fn movss_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) { self.emit_enc_res(x64_enc_movss_load(l1_xmm(xmm), Mem.at(l1_g64(base), disp))) }
+    pub fn movss_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) { self.emit_enc_res(x64_enc_movss_store(Mem.at(l1_g64(base), disp), l1_xmm(xmm))) }
+    pub fn movsd_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) { self.emit_enc_res(x64_enc_movsd_load(l1_xmm(xmm), Mem.at(l1_g64(base), disp))) }
+    pub fn movsd_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) { self.emit_enc_res(x64_enc_movsd_store(Mem.at(l1_g64(base), disp), l1_xmm(xmm))) }
+    pub fn movaps_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) { self.emit_enc_res(x64_enc_movaps_load(l1_xmm(xmm), Mem.at(l1_g64(base), disp))) }
+    pub fn movaps_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) { self.emit_enc_res(x64_enc_movaps_store(Mem.at(l1_g64(base), disp), l1_xmm(xmm))) }
+    pub fn movdqu_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) { self.emit_enc_res(x64_enc_movdqu_load(l1_xmm(xmm), Mem.at(l1_g64(base), disp))) }
+    pub fn movdqu_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) { self.emit_enc_res(x64_enc_movdqu_store(Mem.at(l1_g64(base), disp), l1_xmm(xmm))) }
+    pub fn addss(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_addss(l1_xmm(dst), l1_xmm(src))) }
+    pub fn subss(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_subss(l1_xmm(dst), l1_xmm(src))) }
+    pub fn mulss(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_mulss(l1_xmm(dst), l1_xmm(src))) }
+    pub fn divss(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_divss(l1_xmm(dst), l1_xmm(src))) }
+    pub fn addsd(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_addsd(l1_xmm(dst), l1_xmm(src))) }
+    pub fn subsd(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_subsd(l1_xmm(dst), l1_xmm(src))) }
+    pub fn mulsd(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_mulsd(l1_xmm(dst), l1_xmm(src))) }
+    pub fn divsd(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_divsd(l1_xmm(dst), l1_xmm(src))) }
+    pub fn ucomiss(self, lhs: X64Xmm, rhs: X64Xmm) { self.emit_enc_res(x64_enc_ucomiss(l1_xmm(lhs), l1_xmm(rhs))) }
+    pub fn ucomisd(self, lhs: X64Xmm, rhs: X64Xmm) { self.emit_enc_res(x64_enc_ucomisd(l1_xmm(lhs), l1_xmm(rhs))) }
+    pub fn xorps(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_xorps(l1_xmm(dst), l1_xmm(src))) }
+    pub fn xorpd(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_xorpd(l1_xmm(dst), l1_xmm(src))) }
+    pub fn cvtsi2ss(self, xmm: X64Xmm, gpr64: X64Reg) { self.emit_enc_res(x64_enc_cvtsi2ss(l1_xmm(xmm), l1_g64(gpr64))) }
+    pub fn cvtsi2sd(self, xmm: X64Xmm, gpr64: X64Reg) { self.emit_enc_res(x64_enc_cvtsi2sd(l1_xmm(xmm), l1_g64(gpr64))) }
+    pub fn cvttss2si(self, gpr64: X64Reg, xmm: X64Xmm) { self.emit_enc_res(x64_enc_cvttss2si(l1_g64(gpr64), l1_xmm(xmm))) }
+    pub fn cvttsd2si(self, gpr64: X64Reg, xmm: X64Xmm) { self.emit_enc_res(x64_enc_cvttsd2si(l1_g64(gpr64), l1_xmm(xmm))) }
+    pub fn cvtss2sd(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_cvtss2sd(l1_xmm(dst), l1_xmm(src))) }
+    pub fn cvtsd2ss(self, dst: X64Xmm, src: X64Xmm) { self.emit_enc_res(x64_enc_cvtsd2ss(l1_xmm(dst), l1_xmm(src))) }
+    pub fn movq_xmm_r64(self, xmm: X64Xmm, gpr: X64Reg) { self.emit_enc_res(x64_enc_movq_xmm_r64(l1_xmm(xmm), l1_g64(gpr))) }
+    pub fn movq_r64_xmm(self, gpr: X64Reg, xmm: X64Xmm) { self.emit_enc_res(x64_enc_movq_r64_xmm(l1_g64(gpr), l1_xmm(xmm))) }
+    pub fn movd_xmm_r32(self, xmm: X64Xmm, gpr: X64Reg) { self.emit_enc_res(x64_enc_movd_xmm_r32(l1_xmm(xmm), l1_g32(gpr))) }
+    pub fn movd_r32_xmm(self, gpr: X64Reg, xmm: X64Xmm) { self.emit_enc_res(x64_enc_movd_r32_xmm(l1_g32(gpr), l1_xmm(xmm))) }
 }
