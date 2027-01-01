@@ -351,7 +351,9 @@ static keel_spawn_err_t ready_sched_prepare_locked(ready_sched_t* sched, keel_co
     task->sched = sched;
     task->admission_lane = lane;
     task->task_id = keel_exec_owner_id(task->rec);
-    if (group && !kova_credit_admit(task, group)) {
+    if (group) task->admission_ticket = malloc(sizeof(*task->admission_ticket));
+    if (group && (!task->admission_ticket || !kova_credit_admit(task, group))) {
+        free(task->admission_ticket);
         keel_exec_dispose(task->rec);
         free(task);
         kova_sched_admission_release(admission, lane);
@@ -370,7 +372,7 @@ static void ready_sched_commit_locked(ready_task_t* task) {
     ready_sched_t* sched = task->sched;
     keel_sched_obs_worker_t* obs = sched->local_obs;
     if (!obs) obs = &sched->workers[sched->admission.stats.spawned_total % sched->num_workers].obs;
-    if (task->group) atomic_store_explicit(&task->resource_ticket.state, KOVA_TICKET_COMMITTED,
+    if (task->group) atomic_store_explicit(&task->admission_ticket->state, KOVA_TICKET_COMMITTED,
                                            memory_order_release);
     kova_sched_obs_register(obs, task);
     if (task->group) kova_credit_publish(task);

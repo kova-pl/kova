@@ -19,9 +19,10 @@ FIELD(keel_sl_task_layout_t, mail_next, 248);
 FIELD(keel_sl_task_layout_t, bytes, 256);
 LAYOUT(keel_sl_sched_layout_t, 176, 8);
 LAYOUT(kova_worker_group_cell_t, 8, 8);
-LAYOUT(ready_task_t, 256, 8);
+LAYOUT(ready_task_t, 224, 8);
 FIELD(ready_task_t, group, 200);
-FIELD(ready_task_t, resource_ticket, 208);
+FIELD(ready_task_t, admission_ticket, 208);
+FIELD(ready_task_t, admission_start, 216);
 FIELD(kova_tw_entry_t, overflow_node, 0);
 LAYOUT(ws_worker_t, 5760, 64);
 #ifdef _WIN32

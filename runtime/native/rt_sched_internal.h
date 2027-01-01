@@ -1,5 +1,12 @@
 #pragma once
 
+/* The credit implementation includes its resource declarations first
+ * and uses task->resource_ticket as a ticket lvalue. Stackless metadata
+ * (rt053_hooks.h) has a separate resource_ticket field. */
+#if defined(KOVA_RT_LAYOUT) && !defined(RT053_HOOK)
+#define KOVA_CREDIT_TICKET_LVALUE
+#endif
+
 #include "rt_sched_policy.h"
 #include "rt_sched_fair.h"
 #include "rt_sched_credit.h"
@@ -72,12 +79,13 @@ typedef struct ready_task {
     /* Native ready records own their admission. Stackless tasks carry this
      * state in scheduler-owned sidecars, outside the task allocation. */
     kova_resource_group_t* group;
-    kova_resource_ticket_t resource_ticket;
+    kova_resource_ticket_t* admission_ticket;
     uint64_t admission_start;
 } ready_task_t;
-KOVA_RT_LAYOUT(ready_task_t, 264, 8);
+KOVA_RT_LAYOUT(ready_task_t, 224, 8);
 KOVA_RT_OFFSET(ready_task_t, group, 200);
-KOVA_RT_OFFSET(ready_task_t, resource_ticket, 208);
+KOVA_RT_OFFSET(ready_task_t, admission_ticket, 208);
+KOVA_RT_OFFSET(ready_task_t, admission_start, 216);
 
 enum { READY_TASK_CACHE_CAPACITY = 64 };
 
@@ -589,3 +597,7 @@ uintptr_t kova_sl_task_tw_take_locked(void* task);
 void kova_sl_task_tw_finish_detach(uintptr_t pending);
 void kova_sl_tw_stats_read(uint64_t* armed, uint64_t* fired, uint64_t* canceled);
 void kova_sl_tw_stats_reset(void);
+
+#ifdef KOVA_CREDIT_TICKET_LVALUE
+#define resource_ticket admission_ticket[0]
+#endif

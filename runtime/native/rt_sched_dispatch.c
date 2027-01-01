@@ -49,6 +49,8 @@ static void ready_task_retire(ready_task_t* task, bool completed) {
     keel_os_mutex_lock(&sched->admission.gate);
     kova_sched_finish_handoff_locked(task);
     kova_credit_retire(task, completed);
+    kova_resource_ticket_t* ticket = task->admission_ticket;
+    task->admission_ticket = NULL;
     *task->active_link = task->active_next;
     if (task->active_next) task->active_next->active_link = task->active_link;
     kova_sched_retire_locked(&sched->admission, task->admission_lane, completed);
@@ -60,6 +62,7 @@ static void ready_task_retire(ready_task_t* task, bool completed) {
         task = NULL;
     }
     keel_os_mutex_unlock(&sched->admission.gate);
+    free(ticket);
     free(task);
 }
 
@@ -258,8 +261,8 @@ static bool dispatch_claim(ready_sched_t* sched, keel_sched_obs_worker_t* runnin
 
     /* The physical carrier does not own the ticket. A spare and a nested
      * helper must charge exactly the same generation as the submitter. */
-    kova_resource_ticket_t* ticket = &task->resource_ticket;
-    if (ticket->owner != task->group || ticket->generation != task->group->generation ||
+    kova_resource_ticket_t* ticket = task->admission_ticket;
+    if (!ticket || ticket->owner != task->group || ticket->generation != task->group->generation ||
         ticket->resource_id != task->group->id || ticket->serial != task->task_id ||
         atomic_load_explicit(&ticket->state, memory_order_acquire) != KOVA_TICKET_COMMITTED)
         keel_rt_fatal_trap("invalid native dispatch ticket");

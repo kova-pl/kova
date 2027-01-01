@@ -432,9 +432,10 @@ static void rejected_native(void) {
     f.g->max_parallelism = 1;
     kova_run_lease_t held;
     CHECK(kova_credit_reserve(f.g, KOVA_CPU_ORDINARY, KOVA_CPU_BASE_NS, 1, &held));
-    ready_task_t task = {.sched = &f.sched};
+    kova_resource_ticket_t ticket;
+    ready_task_t task = {.sched = &f.sched, .admission_ticket = &ticket};
     CHECK(kova_credit_admit(&task, f.g));
-    task.resource_ticket.state = KOVA_TICKET_COMMITTED;
+    ticket.state = KOVA_TICKET_COMMITTED;
     CHECK(kova_fair_ingest(f.w, &task, 1));
     bool stolen = false;
     CHECK(kova_fair_pick(f.w+1, 1, &stolen) == &task && stolen);
