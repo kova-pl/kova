@@ -383,8 +383,7 @@ typedef struct ws_worker {
     kova_completion_inbox_t completion_inbox;
     kova_precise_queue_t precise;
 } ws_worker_t;
-/* The OS lock in obs is pointer-sized on Windows. Anchor the extension
- * after obs so its offsets account for the platform's lock alignment. */
+/* Anchor ingress after obs. The earlier inbox lock is pointer-sized on Windows. */
 #define KOVA_INGRESS_OFFSET (offsetof(ws_worker_t, obs) + sizeof(keel_sched_obs_worker_t))
 KOVA_RT_OFFSET(ws_worker_t, ingress_cursor, KOVA_INGRESS_OFFSET);
 KOVA_RT_OFFSET(ws_worker_t, injection_age, KOVA_INGRESS_OFFSET + 1);

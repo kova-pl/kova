@@ -24,9 +24,13 @@ FIELD(ready_task_t, group, 200);
 FIELD(ready_task_t, admission_ticket, 208);
 FIELD(ready_task_t, admission_start, 216);
 FIELD(kova_tw_entry_t, overflow_node, 0);
-/* The observation shard no longer contains a platform-specific lock. */
+/* Only inbox_gate still has a platform-specific lock width. */
 LAYOUT(ws_worker_t, 5824, 64);
+#ifdef _WIN32
+#define INGRESS 5616
+#else
 #define INGRESS 5608
+#endif
 FIELD(ws_worker_t, ingress_cursor, INGRESS);
 FIELD(ws_worker_t, injection_age, INGRESS + 1);
 FIELD(ws_worker_t, stealable_mail_age, INGRESS + 2);
