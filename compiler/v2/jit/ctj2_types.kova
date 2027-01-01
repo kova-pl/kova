@@ -1,0 +1,393 @@
+//! Shared CTJ2 / KRJ2 / KHP2 domain types, SHA-256 digests, status taxonomy,
+//! and IEEE CRC32 integrity checksum helper (SDD-06 §3–§5).
+package v2_jit
+
+import std.collections.{Vec}
+import std.crypto.{Sha256Hasher}
+
+pub type Digest256 = [32]u8
+
+pub fn digest256_zero() -> Digest256 {
+    return [0; 32]
+}
+
+pub fn digest256_from_byte(b: u8) -> Digest256 {
+    let mut d: Digest256 = [0; 32]
+    let mut i: i64 = 0
+    while i < 32 {
+        d[i] = b
+        i += 1
+    }
+    return d
+}
+
+pub fn digest256_eq(a: Digest256, b: Digest256) -> bool {
+    let mut i: i64 = 0
+    while i < 32 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn digest256_is_zero(d: Digest256) -> bool {
+    let mut i: i64 = 0
+    while i < 32 {
+        if d[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn digest256_copy_into(mut out: Vec[u8], d: Digest256) -> void {
+    let mut i: i64 = 0
+    while i < 32 {
+        out.push(d[i])
+        i += 1
+    }
+}
+
+pub fn digest256_read_from(buf: Vec[u8], off: i64) -> Digest256 {
+    let mut d: Digest256 = [0; 32]
+    let mut i: i64 = 0
+    while i < 32 {
+        d[i] = buf[off + i]
+        i += 1
+    }
+    return d
+}
+
+pub fn sha256_tagged(tag: String, payload: []u8) -> Digest256 {
+    let mut h = Sha256Hasher.new()
+    h.update(tag.as_bytes())
+    h.update(payload)
+    return h.finalize()
+}
+
+pub fn sha256_slice(payload: []u8) -> Digest256 {
+    let mut h = Sha256Hasher.new()
+    h.update(payload)
+    return h.finalize()
+}
+
+/// IEEE 802.3 CRC32 (polynomial 0xEDB88320) for frame corruption detection.
+pub fn crc32_ieee(bytes: []u8) -> u32 {
+    let mut crc: u32 = 0xFFFFFFFF
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        crc = crc ^ builtin.to[u32](bytes[i])
+        let mut b: i32 = 0
+        while b < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            b += 1
+        }
+        i += 1
+    }
+    return crc ^ 0xFFFFFFFF
+}
+
+// Little-endian wire helpers (strict checked byte packing).
+pub fn le_push_u16(mut out: Vec[u8], v: u16) -> void {
+    out.push(builtin.lossy_to[u8](v & 0xFF))
+    out.push(builtin.lossy_to[u8]((v >> 8) & 0xFF))
+}
+
+pub fn le_push_u32(mut out: Vec[u8], v: u32) -> void {
+    out.push(builtin.lossy_to[u8](v & 0xFF))
+    out.push(builtin.lossy_to[u8]((v >> 8) & 0xFF))
+    out.push(builtin.lossy_to[u8]((v >> 16) & 0xFF))
+    out.push(builtin.lossy_to[u8]((v >> 24) & 0xFF))
+}
+
+pub fn le_push_u64(mut out: Vec[u8], v: u64) -> void {
+    le_push_u32(out, builtin.lossy_to[u32](v & 0xFFFFFFFF))
+    le_push_u32(out, builtin.lossy_to[u32](v >> 32))
+}
+
+pub fn le_push_i32(mut out: Vec[u8], v: i32) -> void {
+    le_push_u32(out, builtin.bitcast[u32](v))
+}
+
+pub fn le_push_i64(mut out: Vec[u8], v: i64) -> void {
+    le_push_u64(out, builtin.bitcast[u64](v))
+}
+
+pub fn le_read_u16(buf: Vec[u8], off: i64) -> u16 {
+    let b0 = builtin.to[u16](buf[off])
+    let b1 = builtin.to[u16](buf[off + 1])
+    return b0 | (b1 << 8)
+}
+
+pub fn le_read_u32(buf: Vec[u8], off: i64) -> u32 {
+    let b0 = builtin.to[u32](buf[off])
+    let b1 = builtin.to[u32](buf[off + 1])
+    let b2 = builtin.to[u32](buf[off + 2])
+    let b3 = builtin.to[u32](buf[off + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn le_read_u64(buf: Vec[u8], off: i64) -> u64 {
+    let lo = builtin.to[u64](le_read_u32(buf, off))
+    let hi = builtin.to[u64](le_read_u32(buf, off + 4))
+    return lo | (hi << 32)
+}
+
+pub fn le_read_i32(buf: Vec[u8], off: i64) -> i32 {
+    return builtin.bitcast[i32](le_read_u32(buf, off))
+}
+
+pub fn le_read_i64(buf: Vec[u8], off: i64) -> i64 {
+    return builtin.bitcast[i64](le_read_u64(buf, off))
+}
+
+pub fn push_bytes_lp(mut out: Vec[u8], bytes: Vec[u8]) -> void {
+    le_push_u32(out, builtin.lossy_to[u32](bytes.len()))
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i += 1
+    }
+}
+
+pub fn push_string_lp(mut out: Vec[u8], s: String) -> void {
+    let b = s.as_bytes()
+    le_push_u32(out, builtin.lossy_to[u32](b.len()))
+    let mut i: i64 = 0
+    while i < b.len() {
+        out.push(b[i])
+        i += 1
+    }
+}
+
+pub fn bytes_eq(a: Vec[u8], b: Vec[u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn clone_bytes(src: Vec[u8]) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    return out
+}
+
+pub fn has_embedded_nul(s: String) -> bool {
+    let b = s.as_bytes()
+    let mut i: i64 = 0
+    while i < b.len() {
+        if b[i] == 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Five-tier CT execution dispatch taxonomy.
+pub enum CtTier {
+    T0_ConstFold,
+    T1_Interpreter,
+    T2_CachedSemantic,
+    T3_SandboxedCtJit,
+    T4_ExplicitTrustedPlugin,
+}
+
+pub fn ct_tier_id(tier: CtTier) -> u32 {
+    return match tier {
+        CtTier.T0_ConstFold => 0,
+        CtTier.T1_Interpreter => 1,
+        CtTier.T2_CachedSemantic => 2,
+        CtTier.T3_SandboxedCtJit => 3,
+        CtTier.T4_ExplicitTrustedPlugin => 4,
+    }
+}
+
+/// CT-JIT worker slot lifecycle state machine.
+pub enum CtWorkerState {
+    Spawning,
+    Handshaking,
+    Idle,
+    Executing,
+    Poisoned,
+    Reaped,
+}
+
+pub fn ct_worker_state_id(st: CtWorkerState) -> u32 {
+    return match st {
+        CtWorkerState.Spawning => 0,
+        CtWorkerState.Handshaking => 1,
+        CtWorkerState.Idle => 2,
+        CtWorkerState.Executing => 3,
+        CtWorkerState.Poisoned => 4,
+        CtWorkerState.Reaped => 5,
+    }
+}
+
+/// Invocation kinds matching compiler/comptime/contract.kova.
+pub enum CtInvocationKind {
+    ConstEval,
+    ComptimeFn,
+    Check,
+    Macro,
+    Derive,
+    WorkspacePlugin,
+}
+
+pub fn ct_invocation_kind_code(k: CtInvocationKind) -> u32 {
+    return match k {
+        CtInvocationKind.ConstEval => 1,
+        CtInvocationKind.ComptimeFn => 2,
+        CtInvocationKind.Check => 3,
+        CtInvocationKind.Macro => 4,
+        CtInvocationKind.Derive => 5,
+        CtInvocationKind.WorkspacePlugin => 6,
+    }
+}
+
+/// 10-variant terminal status matching compiler/comptime/contract.kova:37-76.
+pub enum CtTerminalStatus {
+    Success,
+    SemanticTrap,
+    FuelExhausted,
+    DepthExceeded,
+    ResourceLimit,
+    Cancelled,
+    Unsupported,
+    RuntimeUnavailable,
+    EngineFault,
+    SandboxViolation,
+}
+
+pub fn ct_status_code(st: CtTerminalStatus) -> u32 {
+    return match st {
+        CtTerminalStatus.Success => 0,
+        CtTerminalStatus.SemanticTrap => 1,
+        CtTerminalStatus.FuelExhausted => 2,
+        CtTerminalStatus.DepthExceeded => 3,
+        CtTerminalStatus.ResourceLimit => 4,
+        CtTerminalStatus.Cancelled => 5,
+        CtTerminalStatus.Unsupported => 6,
+        CtTerminalStatus.RuntimeUnavailable => 7,
+        CtTerminalStatus.EngineFault => 8,
+        CtTerminalStatus.SandboxViolation => 9,
+    }
+}
+
+pub fn ct_status_from_code(code: u32) -> CtTerminalStatus {
+    if code == 0 { return CtTerminalStatus.Success }
+    if code == 1 { return CtTerminalStatus.SemanticTrap }
+    if code == 2 { return CtTerminalStatus.FuelExhausted }
+    if code == 3 { return CtTerminalStatus.DepthExceeded }
+    if code == 4 { return CtTerminalStatus.ResourceLimit }
+    if code == 5 { return CtTerminalStatus.Cancelled }
+    if code == 6 { return CtTerminalStatus.Unsupported }
+    if code == 7 { return CtTerminalStatus.RuntimeUnavailable }
+    if code == 8 { return CtTerminalStatus.EngineFault }
+    return CtTerminalStatus.SandboxViolation
+}
+
+/// Source span carried across CTJ2 / KRJ2 messages (40 bytes: Digest256 + start + len).
+pub struct CtSourceSpan {
+    pub source_digest: Digest256,
+    pub byte_start: u32,
+    pub byte_length: u32,
+}
+
+impl CtSourceSpan {
+    pub fn empty() -> CtSourceSpan {
+        return CtSourceSpan {
+            source_digest: digest256_zero(),
+            byte_start: 0,
+            byte_length: 0,
+        }
+    }
+}
+
+/// Wire value representation (SDD-06 §4.4): tags 0..9.
+pub const CT_VAL_UNIT: u8 = 0
+pub const CT_VAL_BOOL: u8 = 1
+pub const CT_VAL_SINT: u8 = 2
+pub const CT_VAL_UINT: u8 = 3
+pub const CT_VAL_FLOAT: u8 = 4
+pub const CT_VAL_BYTES: u8 = 5
+pub const CT_VAL_AGGREGATE: u8 = 6
+pub const CT_VAL_AUTHORITY_REF: u8 = 7
+pub const CT_VAL_STRING: u8 = 8
+pub const CT_VAL_ENUM: u8 = 9
+
+pub struct CtWireValue {
+    pub tag: u8,
+    pub flags: u8,
+    pub payload: Vec[u8],
+}
+
+impl CtWireValue {
+    pub fn unit() -> CtWireValue {
+        return CtWireValue { tag: CT_VAL_UNIT, flags: 0, payload: Vec[u8].new() }
+    }
+
+    pub fn from_bool(v: bool) -> CtWireValue {
+        let mut p = Vec[u8].with_capacity(1)
+        p.push(if v { 1 } else { 0 })
+        return CtWireValue { tag: CT_VAL_BOOL, flags: 0, payload: p }
+    }
+
+    pub fn from_i64(v: i64) -> CtWireValue {
+        let mut p = Vec[u8].with_capacity(10)
+        le_push_u16(p, 64)
+        le_push_i64(p, v)
+        return CtWireValue { tag: CT_VAL_SINT, flags: 0, payload: p }
+    }
+
+    pub fn from_u64(v: u64) -> CtWireValue {
+        let mut p = Vec[u8].with_capacity(10)
+        le_push_u16(p, 64)
+        le_push_u64(p, v)
+        return CtWireValue { tag: CT_VAL_UINT, flags: 0, payload: p }
+    }
+
+    pub fn from_bytes(move bytes: Vec[u8]) -> CtWireValue {
+        return CtWireValue { tag: CT_VAL_BYTES, flags: 0, payload: move bytes }
+    }
+}
+
+/// 104-byte read-set dependency record (SDD-06 §4.5).
+pub struct CtReadDep {
+    pub dependency_kind: u16,
+    pub subkind: u16,
+    pub subject: Digest256,
+    pub qualifier: Digest256,
+    pub present: u8,
+    pub observed_digest: Digest256,
+}
+
+pub const CT_READ_DEP_WIRE_BYTES: i64 = 104
+
+pub fn ct_read_dep_eq(a: CtReadDep, b: CtReadDep) -> bool {
+    return a.dependency_kind == b.dependency_kind
+        && a.subkind == b.subkind
+        && a.present == b.present
+        && digest256_eq(a.subject, b.subject)
+        && digest256_eq(a.qualifier, b.qualifier)
+        && digest256_eq(a.observed_digest, b.observed_digest)
+}

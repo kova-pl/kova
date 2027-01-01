@@ -1,0 +1,330 @@
+//! SW3 Test 3: Pre-Warmed Clean Runner (`KRJ2`) lifecycle + zero contamination,
+//! and Transactional `KHP2` hot-reload with ACK-loss recovery & rollback across
+//! 1,000 simulated patch generations.
+package main
+
+import std.collections.{Vec}
+import v2_jit.ctj2_types.{digest256_from_byte, digest256_eq}
+import v2_jit.runner_krj2.{
+    KRJ2_VERSION_MAJOR,
+    KRJ2_OP_LOAD_AG2,
+    KRJ2_OP_RUN_ENTRY,
+    KRJ2_OP_TEST_EVENT,
+    KRJ2_OP_EXIT_STATUS,
+    KRJ2_FLAG_FINAL,
+    Krj2Header,
+    Krj2LoadAg2,
+    Krj2RunEntry,
+    Krj2TestEvent,
+    Krj2ExitStatus,
+    RunnerState,
+    CleanRunnerPool,
+    krj2_encode_frame,
+    krj2_decode_frame,
+    krj2_encode_load_ag2,
+    krj2_decode_load_ag2,
+    krj2_encode_run_entry,
+    krj2_decode_run_entry,
+    krj2_encode_test_event,
+    krj2_decode_test_event,
+    krj2_encode_exit_status,
+    krj2_decode_exit_status,
+    runner_state_id,
+}
+import v2_jit.khp2.{
+    KHP2_OP_COMMIT_BATCH,
+    KHP2_REVISION,
+    KHP2_SLOT_UPDATE_BYTES,
+    KHP2_JOURNAL_MAX_ENTRIES,
+    PatchState,
+    Khp2SlotUpdate,
+    Khp2CommitBatch,
+    Khp2TxUpdate,
+    Khp2HostEngine,
+    patch_state_code,
+    khp2_encode_request,
+    khp2_decode_request,
+    khp2_encode_slot_update,
+    khp2_decode_slot_update,
+    khp2_encode_commit_batch,
+    khp2_decode_commit_batch,
+}
+
+fn make_krj2_hdr(op: u8, seq: u32, gen: u64, req_id: u64) -> Krj2Header {
+    return Krj2Header {
+        major: KRJ2_VERSION_MAJOR,
+        opcode: op,
+        flags: KRJ2_FLAG_FINAL,
+        payload_len: 0,
+        sequence: seq,
+        session_id: 9001,
+        generation: gen,
+        request_id: req_id,
+    }
+}
+
+fn test_krj2_protocol_round_trip() -> void {
+    let mut chunk = Vec[u8].new()
+    chunk.push(0x4B) // "KAG2"
+    chunk.push(0x41)
+    chunk.push(0x47)
+    chunk.push(0x32)
+    let load = Krj2LoadAg2 {
+        cgu_key: digest256_from_byte(1),
+        graph_digest: digest256_from_byte(2),
+        total_bytes: 4,
+        chunk_offset: 0,
+        chunk_bytes: chunk,
+    }
+    let lb = krj2_encode_load_ag2(load)
+    let lf = krj2_encode_frame(make_krj2_hdr(KRJ2_OP_LOAD_AG2, 1, 10, 1), lb) catch {
+        assert_msg(false, "encode LOAD_AG2 frame"); return
+    }
+    let ldf = krj2_decode_frame(lf) catch { assert_msg(false, "decode LOAD_AG2 frame"); return }
+    let ldec = krj2_decode_load_ag2(ldf.payload) catch { assert_msg(false, "decode LOAD_AG2"); return }
+    assert_eq(ldec.total_bytes, 4)
+    assert_eq(ldec.chunk_bytes[0], 0x4B)
+
+    // Corrupt checksum rejected
+    let mut bad = Vec[u8].new()
+    for i in 0..lf.len() { bad.push(lf[i]) }
+    bad.set(lf.len() - 1, bad[lf.len() - 1] ^ 0xFF)
+    assert(krj2_decode_frame(bad).is_err())
+
+    // RUN_ENTRY round-trip + embedded NUL rejection
+    let re = Krj2RunEntry {
+        entry_symbol: digest256_from_byte(3),
+        mode: 1,
+        seed: 42,
+        timeout_ms: 5000,
+        cwd: "/workspace",
+        args_bytes: Vec[u8].new(),
+    }
+    let reb = krj2_encode_run_entry(re) catch { assert_msg(false, "encode RUN_ENTRY"); return }
+    let redec = krj2_decode_run_entry(reb) catch { assert_msg(false, "decode RUN_ENTRY"); return }
+    assert_eq(redec.mode, 1)
+    assert_eq(redec.seed, 42)
+    assert(digest256_eq(redec.entry_symbol, digest256_from_byte(3)))
+
+    // TEST_EVENT
+    let te = Krj2TestEvent {
+        test_id: digest256_from_byte(4),
+        event: 1,
+        flags: 0,
+        duration_ns: 98765,
+        detail: Vec[u8].new(),
+    }
+    let teb = krj2_encode_test_event(te)
+    let tedec = krj2_decode_test_event(teb) catch { assert_msg(false, "decode TEST_EVENT"); return }
+    assert_eq(tedec.event, 1)
+    assert_eq(tedec.duration_ns, 98765)
+
+    // EXIT_STATUS
+    let es = Krj2ExitStatus { exit_code: 0, signal: 0, duration_ns: 111111, summary: Vec[u8].new() }
+    let esb = krj2_encode_exit_status(es)
+    let esdec = krj2_decode_exit_status(esb) catch { assert_msg(false, "decode EXIT_STATUS"); return }
+    assert_eq(esdec.exit_code, 0)
+    assert_eq(esdec.duration_ns, 111111)
+}
+
+fn test_clean_runner_lifecycle_and_zero_contamination() -> void {
+    let mut pool = CleanRunnerPool.new()
+
+    // Run 1: Prewarming -> Ready -> Loading -> Running -> TaintRecycle -> Reaped
+    let mut g1 = pool.claim_clean_generation() catch { assert_msg(false, "claim g1"); return }
+    assert_eq(g1.generation_id, 1)
+    assert_eq(runner_state_id(g1.state), runner_state_id(RunnerState.Ready))
+    assert(!g1.tainted)
+    assert_eq(g1.global_slot, 0)
+    assert_eq(g1.tls_slot, 0)
+    assert_eq(g1.heap_alloc_count, 0)
+
+    assert(g1.begin_load().is_ok())
+    assert_eq(runner_state_id(g1.state), runner_state_id(RunnerState.Loading))
+    assert(g1.load_graph().is_ok())
+    assert(g1.commit_run().is_ok())
+    assert_eq(runner_state_id(g1.state), runner_state_id(RunnerState.Running))
+    assert_msg(g1.tainted, "generation must be permanently tainted after EXEC_COMMIT")
+
+    // Mutate globals, TLS, and heap inside Run 1
+    g1.global_slot = 0xCAFE
+    g1.tls_slot = 0xBABE
+    g1.heap_alloc_count = 42
+
+    // Attempting to reuse tainted generation MUST fail
+    assert(g1.begin_load().is_err())
+    assert(g1.mark_ready().is_err())
+    assert(g1.commit_run().is_err())
+
+    assert(g1.finish_run(0).is_ok())
+    assert_eq(runner_state_id(g1.state), runner_state_id(RunnerState.TaintRecycle))
+    assert(pool.recycle_and_reap(g1).is_ok())
+    assert_eq(pool.reaped_count, 1)
+    assert_eq(pool.reused_executed_processes, 0)
+
+    // Run 2: receives brand-new clean pre-warmed generation with zero contamination!
+    let mut g2 = pool.claim_clean_generation() catch { assert_msg(false, "claim g2"); return }
+    assert_eq(g2.generation_id, 2)
+    assert_eq(runner_state_id(g2.state), runner_state_id(RunnerState.Ready))
+    assert(!g2.tainted)
+    assert_eq(g2.global_slot, 0)
+    assert_eq(g2.tls_slot, 0)
+    assert_eq(g2.heap_alloc_count, 0)
+    assert(g2.begin_load().is_ok())
+    assert(g2.commit_run().is_ok())
+    assert(g2.finish_run(0).is_ok())
+    assert(pool.recycle_and_reap(g2).is_ok())
+    assert_eq(pool.reaped_count, 2)
+    assert_eq(pool.reused_executed_processes, 0)
+}
+
+fn make_patch_digest(tx: u64) -> [32]u8 {
+    let mut d: [32]u8 = [0; 32]
+    d[0] = builtin.lossy_to[u8](tx & 0xFF)
+    d[1] = builtin.lossy_to[u8]((tx >> 8) & 0xFF)
+    d[2] = builtin.lossy_to[u8]((tx >> 16) & 0xFF)
+    d[3] = 0x5A
+    return d
+}
+
+fn test_khp2_wire_and_1000_patch_generations() -> void {
+    // 1. KHP2 revision 3 framing + reject legacy revision 0
+    let cb = Khp2CommitBatch {
+        tx_id: 1,
+        expected_epoch: 0,
+        next_plan: digest256_from_byte(7),
+        batch_digest: make_patch_digest(1),
+    }
+    let cbb = khp2_encode_commit_batch(cb)
+    assert_eq(cbb.len(), 80)
+    let cbd = khp2_decode_commit_batch(cbb) catch { assert_msg(false, "decode commit_batch"); return }
+    assert_eq(cbd.tx_id, 1)
+
+    let req = khp2_encode_request(KHP2_OP_COMMIT_BATCH, cbb) catch {
+        assert_msg(false, "encode KHP2 request"); return
+    }
+    let (hdr, _payload) = khp2_decode_request(req) catch {
+        assert_msg(false, "decode KHP2 request"); return
+    }
+    assert_eq(hdr.revision, KHP2_REVISION)
+    assert_eq(hdr.opcode, KHP2_OP_COMMIT_BATCH)
+
+    // Legacy revision 0 MUST be rejected!
+    let mut legacy = Vec[u8].new()
+    for i in 0..req.len() { legacy.push(req[i]) }
+    legacy.set(6, 0)
+    legacy.set(7, 0)
+    assert_msg(khp2_decode_request(legacy).is_err(), "legacy KHP2 revision 0 must be rejected")
+
+    // 104-byte SlotUpdate round-trip
+    let mut sub = Vec[u8].new()
+    khp2_encode_slot_update(sub, Khp2SlotUpdate {
+        slot_id: 12,
+        flags: 1,
+        graph_digest: digest256_from_byte(11),
+        entry_symbol: digest256_from_byte(12),
+        abi_digest: digest256_from_byte(13),
+    })
+    assert_eq(sub.len(), KHP2_SLOT_UPDATE_BYTES)
+    let su = khp2_decode_slot_update(sub, 0) catch { assert_msg(false, "decode SlotUpdate"); return }
+    assert_eq(su.slot_id, 12)
+    assert(digest256_eq(su.abi_digest, digest256_from_byte(13)))
+
+    // 2. 1,000 simulated patch generations with:
+    //    - 4 mutually dependent slots updated atomically per batch
+    //    - pre-commit dropped-ACK rollbacks (every 5th tx)
+    //    - post-commit dropped-ACK recoveries via STATUS + idempotent replay (every 3rd tx)
+    //    - conflicting-digest rejection check
+    //    - invariant check: ZERO mixed-generation observation!
+    let slot_count: i64 = 4
+    let mut engine = Khp2HostEngine.new(42, 1, slot_count)
+    let mut expected_epoch: u64 = 0
+    let mut expected_committed: u64 = 0
+    let mut expected_aborted: u64 = 0
+    let mut tx: u64 = 1
+    while tx <= 1000 {
+        let dig = make_patch_digest(tx)
+        let target_ver = expected_epoch + 1
+        let mut updates = Vec[Khp2TxUpdate].new()
+        let mut s: i64 = 0
+        while s < slot_count {
+            updates.push(Khp2TxUpdate { slot_idx: s, new_impl_version: target_ver })
+            s += 1
+        }
+
+        // Snapshot reader view BEFORE patch starts
+        let reader_before = engine.snapshot_active_root()
+        assert_msg(reader_before.is_homogeneous(), "reader_before saw mixed generation!")
+        assert_eq(reader_before.epoch, expected_epoch)
+
+        assert(engine.begin_and_stage(tx, expected_epoch, dig, updates).is_ok())
+
+        // While staged (uncommitted), active root MUST still equal old generation!
+        let reader_during = engine.snapshot_active_root()
+        assert_msg(reader_during.is_homogeneous(), "reader_during saw mixed generation!")
+        assert_eq(reader_during.epoch, expected_epoch)
+        assert_eq(reader_during.slot_impls[0], expected_epoch)
+
+        if tx % 5 == 0 {
+            // Simulate dropped ACK before commit -> explicit abort/rollback
+            assert(engine.abort_staged(tx, dig).is_ok())
+            let (st, ep) = engine.query_status(tx, dig) catch {
+                assert_msg(false, "STATUS after abort"); return
+            }
+            assert_eq(patch_state_code(st), patch_state_code(PatchState.Aborted))
+            assert_eq(ep, expected_epoch)
+            assert_eq(engine.active_root.epoch, expected_epoch)
+            assert_msg(engine.active_root.is_homogeneous(), "post-rollback mixed generation!")
+            expected_aborted += 1
+        } else {
+            let new_ep = engine.commit_batch(tx, expected_epoch, dig) catch {
+                assert_msg(false, "commit_batch failed"); return
+            }
+            assert_eq(new_ep, expected_epoch + 1)
+            expected_epoch = new_ep
+            expected_committed += 1
+
+            // Atomic post-commit snapshot: ALL 4 slots jumped to new_ep simultaneously!
+            let reader_after = engine.snapshot_active_root()
+            assert_msg(reader_after.is_homogeneous(), "reader_after saw mixed generation!")
+            assert_eq(reader_after.epoch, expected_epoch)
+            assert_eq(reader_after.slot_impls[0], expected_epoch)
+            assert_eq(reader_after.slot_impls[3], expected_epoch)
+
+            // Prior pinned reader remains completely consistent on old generation!
+            assert_msg(reader_before.is_homogeneous(), "pinned reader corrupted!")
+            assert_eq(reader_before.epoch, expected_epoch - 1)
+
+            if tx % 3 == 0 {
+                // Simulate dropped ACK after commit -> STATUS recovers Committed + idempotent replay
+                let (st, ep) = engine.query_status(tx, dig) catch {
+                    assert_msg(false, "STATUS after dropped ACK"); return
+                }
+                assert_eq(patch_state_code(st), patch_state_code(PatchState.Committed))
+                assert_eq(ep, expected_epoch)
+                let replay_ep = engine.commit_batch(tx, expected_epoch - 1, dig) catch {
+                    assert_msg(false, "idempotent replay failed"); return
+                }
+                assert_eq(replay_ep, expected_epoch)
+            }
+            // Conflicting digest for same tx_id MUST be rejected!
+            let conflict_dig = make_patch_digest(tx + 50000)
+            assert(engine.commit_batch(tx, expected_epoch - 1, conflict_dig).is_err())
+        }
+        tx += 1
+    }
+
+    assert_eq(engine.committed_count, expected_committed)
+    assert_eq(engine.aborted_count, expected_aborted)
+    assert_eq(expected_committed + expected_aborted, 1000)
+    assert_eq(engine.active_root.epoch, expected_committed)
+    assert_msg(engine.journal.len() <= KHP2_JOURNAL_MAX_ENTRIES, "journal exceeded 1024 bound")
+}
+
+fn main() -> i32 {
+    test_krj2_protocol_round_trip()
+    test_clean_runner_lifecycle_and_zero_contamination()
+    test_khp2_wire_and_1000_patch_generations()
+    println("SW3 test_runner_krj2_and_khp2 PASS")
+    return 0
+}
