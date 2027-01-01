@@ -1,0 +1,2175 @@
+//! Compiler v2 — Byte-level Go `pkgbits`-inspired `KQEX v2` `PkgExportIndex`
+//! wire format encoder and zero-merge lazy reader (SDD-03 §5 & §6).
+//!
+//! Wire layout (exact SDD-03 §5.2–5.8 specification):
+//! - Fixed 256-byte `Kqex2Header` (`"KQX2"`, schema 2, epoch 34, 5×32B identities,
+//!   layout offsets, BLAKE3-256 integrity over `file[0:224] || 0^32 || file[256:]`)
+//! - 16-entry `SectionDirectoryEntry` table (32B each, bytes 256..768)
+//! - Foreign package table (96B each, sorted by `StablePkgKey`, no duplicates)
+//! - Sorted `NameLookupIndex` (40B rows, collision-safe exact byte compare)
+//! - Key pool, `ElementEndOffsets[]` (no leading zero), 8B-aligned payloads
+//! - Per-element 4B `ElementRelocHeader` + 8B `RelocEntry[]` + typed payload
+//!
+//! Zero-merge lazy reader (`Kqex2View`):
+//! - Fail-closed open validation (size, magic, schema, epoch, flags, reserved,
+//!   exact layout equations, BLAKE3 integrity, directory, package ordering,
+//!   monotonic end offsets, sorted lookup rows, primary identity uniqueness)
+//! - O(1) direct element lookup via `ElementEndOffsets[]`
+//! - O(log N + matches) collision-safe binary search over immutable bytes
+//! - Optional O(1) `DefNameHashTable` open-addressing accelerator over lookup rows
+//!   without deserializing a single definition payload!
+package query
+
+import std.collections.{Vec}
+import std.hash.blake3.{Blake3Hasher}
+import std.text.ops.{from_utf8_lossy}
+import keys.{
+    Digest,
+    PkgId,
+    DefId,
+    StablePkgKey,
+    StableDefKey,
+    digest_zero,
+    digest_eq,
+    digest_cmp,
+    canon_hasher_new,
+    read_le64_from_digest,
+    le16_bytes,
+    le32_bytes,
+    le64_bytes,
+}
+
+// ── Wire Format Constants (SDD-03 §5.1–5.3) ──────────────────────────────────
+
+pub const KQX2_MAGIC_0: u8 = 0x4b // 'K'
+pub const KQX2_MAGIC_1: u8 = 0x51 // 'Q'
+pub const KQX2_MAGIC_2: u8 = 0x58 // 'X'
+pub const KQX2_MAGIC_3: u8 = 0x32 // '2'
+
+pub const KQX2_SCHEMA_VERSION: u16 = 2
+pub const KQX2_HEADER_BYTES: u16 = 256
+pub const KQX2_SEMANTIC_EPOCH: u32 = 34
+pub const KQX2_SECTION_COUNT: i64 = 16
+pub const KQX2_RECORD_VERSION: u8 = 1
+pub const KQX2_DIR_OFFSET: u64 = 256
+pub const KQX2_DIR_ENTRY_BYTES: u64 = 32
+pub const KQX2_PKG_TABLE_OFFSET: u64 = 768
+pub const KQX2_PKG_ROW_BYTES: u64 = 96
+pub const KQX2_LOOKUP_ROW_BYTES: u64 = 40
+pub const KQX2_RELOC_HEADER_BYTES: u64 = 4
+pub const KQX2_RELOC_ENTRY_BYTES: u64 = 8
+pub const KQX2_MAX_FILE_BYTES: u64 = 268435456 // 256 MiB
+pub const KQX2_ABSENT_RELOC: u16 = 0xffff
+
+// Section tags (SDD-03 §5.3)
+pub const KQX_SEC_STRINGS: u8 = 0
+pub const KQX_SEC_NOMINAL_DEFS: u8 = 1
+pub const KQX_SEC_STRUCTURAL_TYPES: u8 = 2
+pub const KQX_SEC_FN_SIGNATURES: u8 = 3
+pub const KQX_SEC_CONSTANTS: u8 = 4
+pub const KQX_SEC_LAYOUT_FACTS: u8 = 5
+pub const KQX_SEC_OWNERSHIP_FACTS: u8 = 6
+pub const KQX_SEC_BORROW_PROJECTIONS: u8 = 7
+pub const KQX_SEC_EFFECT_FACTS: u8 = 8
+pub const KQX_SEC_TRAIT_DEFS: u8 = 9
+pub const KQX_SEC_IMPL_RECORDS: u8 = 10
+pub const KQX_SEC_GENERIC_TEMPLATES: u8 = 11
+pub const KQX_SEC_PUBLIC_COMPTIME: u8 = 12
+pub const KQX_SEC_CONTRACT_META: u8 = 13
+pub const KQX_SEC_REEXPORTS_VIS: u8 = 14
+pub const KQX_SEC_CODEGEN_REFS: u8 = 15
+
+// Lookup key family prefixes (SDD-03 §5.7)
+pub const KQX_NS_DECL: u8 = 0x01
+pub const KQX_NS_IDENTITY: u8 = 0x02
+pub const KQX_NS_IMPL_BUCKET: u8 = 0x03
+pub const KQX_NS_REEXPORT: u8 = 0x04
+pub const KQX_NS_STRUCTURAL_TYPE: u8 = 0x05
+pub const KQX_NS_WILDCARD: u8 = 0x06
+
+// ── Errors & Host-Only Trust Provenance (SDD-03 §6.1, §6.4) ──────────────────
+
+pub enum ExportError {
+    BadMagic,
+    WrongSchema,
+    WrongEpoch,
+    IdentityMismatch,
+    IntegrityMismatch,
+    Truncated,
+    Overflow,
+    InvalidDirectory,
+    InvalidOffset,
+    InvalidLookup,
+    InvalidReference,
+    InvalidRecord,
+    InvalidProvenance,
+    MissingDependency,
+    ResourceLimit,
+}
+
+/// Host-only provenance token — has NO wire representation! (SDD-03 §6.4)
+pub enum SourceAuthority {
+    Untrusted,
+    VerifiedSdk,
+    VerifiedManager,
+}
+
+// ── Wire Data Structures ─────────────────────────────────────────────────────
+
+@derive(Clone, Debug)
+pub struct Kqex2Header {
+    pub magic: [4]u8,
+    pub schema_version: u16,
+    pub header_bytes: u16,
+    pub semantic_epoch: u32,
+    pub flags: u32,
+
+    pub compiler_identity: Digest,
+    pub target_identity: Digest,
+    pub feature_identity: Digest,
+    pub package_identity: Digest,
+    pub action_identity: Digest,
+
+    pub section_count: u16,
+    pub external_package_count: u16,
+    pub element_count: u32,
+    pub lookup_count: u32,
+
+    pub directory_offset: u32,
+    pub package_table_offset: u32,
+    pub lookup_offset: u32,
+    pub file_bytes: u32,
+    pub key_pool_offset: u32,
+    pub key_pool_bytes: u32,
+    pub element_offsets_offset: u32,
+    pub payload_offset: u32,
+    pub reserved: u32,
+
+    pub integrity: Digest,
+}
+
+@derive(Clone, Debug)
+pub struct SectionDirectoryEntry {
+    pub section: u8,
+    pub record_version: u8,
+    pub flags: u16,
+    pub element_count: u32,
+    pub end_offsets_offset: u32,
+    pub data_offset: u32,
+    pub data_bytes: u32,
+    pub first_global_element: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+}
+
+pub fn empty_dir_entry(section: u8) -> SectionDirectoryEntry {
+    return SectionDirectoryEntry {
+        section: section,
+        record_version: KQX2_RECORD_VERSION,
+        flags: 0,
+        element_count: 0,
+        end_offsets_offset: 0,
+        data_offset: 0,
+        data_bytes: 0,
+        first_global_element: 0,
+        reserved0: 0,
+        reserved1: 0,
+    }
+}
+
+@derive(Clone, Debug)
+pub struct ForeignPackageRow {
+    pub package_key: StablePkgKey,
+    pub content_digest: Digest,
+    pub abi_fingerprint: Digest,
+}
+
+@derive(Clone, Debug)
+pub struct RelocEntry {
+    pub pkg_ref: u16,
+    pub section: u8,
+    pub flags: u8,
+    pub elem_idx: u32,
+}
+
+@derive(Clone, Debug)
+pub struct ByteRange {
+    pub offset: u32,
+    pub bytes: u32,
+}
+
+@derive(Clone, Debug)
+pub struct ElementRef {
+    pub package: PkgId,
+    pub section: u8,
+    pub index: u32,
+}
+
+@derive(Clone, Debug)
+pub struct LookupRange {
+    pub first: u32,
+    pub count: u32,
+}
+
+@derive(Clone, Debug)
+pub struct NameLookupRow {
+    pub namespace_hash: u64,
+    pub name_hash: u64,
+    pub namespace_offset: u32,
+    pub namespace_bytes: u32,
+    pub name_offset: u32,
+    pub name_bytes: u32,
+    pub element_index: u32,
+    pub section: u8,
+    pub flags: u8,
+    pub reserved: u16,
+}
+
+/// Fixed-width definition directory handle returning exact byte offsets
+/// directly into immutable KQX2 bytes without deserializing unrelated defs.
+@derive(Clone, Debug)
+pub struct Kqex2DefEntry {
+    pub def_index: u32,
+    pub section: u8,
+    pub abs_offset: u32,
+    pub total_bytes: u32,
+    pub reloc_count: u16,
+    pub payload_offset: u32,
+    pub payload_bytes: u32,
+}
+
+// ── Typed Decoded Section Records ────────────────────────────────────────────
+
+@derive(Clone, Debug)
+pub struct FnSigRecord {
+    pub def_key: Digest,
+    pub name_reloc: u16,
+    pub link_symbol_reloc: u16,
+    pub owner_type_reloc: u16,
+    pub return_type_reloc: u16,
+    pub calling_conv: u8,
+    pub receiver_role: u8,
+    pub flags: u16,
+    pub abi_flags: u32,
+    pub guarantee_mask: u8,
+    pub positive_effect_mask: u8,
+    pub effects_of_mask: u16,
+    pub generic_count: u16,
+    pub param_count: u16,
+    pub bound_count: u16,
+}
+
+@derive(Clone, Debug)
+pub struct TypeRecord {
+    pub identity: Digest,
+    pub kind: u8,
+    pub flags: u8,
+    pub tag_bits: u16,
+    pub nominal_reloc: u16,
+    pub trait_reloc: u16,
+    pub generic_binder: u32,
+    pub callable_effects: u8,
+    pub callback_caps: u8,
+}
+
+@derive(Clone, Debug)
+pub struct ConstRecord {
+    pub identity: Digest,
+    pub type_reloc: u16,
+    pub kind: u8,
+    pub flags: u8,
+    pub int_value: i64,
+}
+
+@derive(Clone, Debug)
+pub struct LayoutRecord {
+    pub identity: Digest,
+    pub type_reloc: u16,
+    pub repr: u8,
+    pub abi_class: u8,
+    pub size: u64,
+    pub alignment: u32,
+    pub stride: u64,
+    pub layout_digest: Digest,
+}
+
+@derive(Clone, Debug)
+pub struct OwnershipRecord {
+    pub identity: Digest,
+    pub defining_pkg: Digest,
+    pub defining_sym: Digest,
+    pub copy_cap: u8,
+    pub clone_kind: u8,
+    pub passing_mode: u8,
+    pub flags: u8,
+    pub cap_known: u64,
+    pub cap_granted: u64,
+    pub semantic_digest: Digest,
+}
+
+@derive(Clone, Debug)
+pub struct BorrowProjRecord {
+    pub subject_key: Digest,
+    pub return_origin: u8,
+    pub captures_known: bool,
+    pub exit_drop_mask: u8,
+    pub precondition_mask: u8,
+    pub unknown_flags: u16,
+    pub source_param: u16,
+    pub invalidation_mask: u8,
+    pub suspend_req_mask: u8,
+    pub param_count: u16,
+    pub defining_pkg: Digest,
+    pub defining_sym: Digest,
+    pub cap_known: u64,
+    pub cap_granted: u64,
+}
+
+@derive(Clone, Debug)
+pub struct EffectRecord {
+    pub identity: Digest,
+    pub may_mask: u8,
+    pub unknown_mask: u8,
+    pub guarantee_mask: u8,
+    pub positive_mask: u8,
+    pub effects_of_mask: u16,
+    pub cb_io: u16,
+    pub cb_mut: u16,
+    pub cb_alloc: u16,
+    pub cb_suspend: u16,
+    pub cb_panic: u16,
+    pub may_block: u8,
+    pub trap_free: u8,
+    pub policy_version: u32,
+}
+
+@derive(Clone, Debug)
+pub struct ImplRecord {
+    pub impl_id: Digest,
+    pub defining_pkg: Digest,
+    pub trait_reloc: u16,
+    pub receiver_type_reloc: u16,
+    pub receiver_head: Digest,
+    pub polarity: u8,
+    pub flags: u8,
+    pub generic_count: u16,
+    pub trait_arg_count: u16,
+    pub bound_count: u16,
+    pub assoc_count: u16,
+    pub method_count: u16,
+    pub specialization_priority: u32,
+}
+
+// ── Pure Checked Decoder Kernels (SDD-03 §6.2) ───────────────────────────────
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqx_align8(x: u64) -> Result[u64, ExportError] {
+    if x > 0xfffffffffffffff8 {
+        return Err(ExportError.Overflow)
+    }
+    return Ok((x + 7) & 0xfffffffffffffff8)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqx_table_end(start: u64, count: u64, stride: u64, limit: u64) -> Result[u64, ExportError] {
+    if start > limit {
+        return Err(ExportError.InvalidOffset)
+    }
+    if stride == 0 {
+        return Err(ExportError.InvalidRecord)
+    }
+    let available = limit - start
+    if count > available / stride {
+        return Err(ExportError.Overflow)
+    }
+    return Ok(start + count * stride)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqx_read_u8(bytes: []u8, at: i64) -> Result[u8, ExportError] {
+    if at < 0 || at >= bytes.len() {
+        return Err(ExportError.Truncated)
+    }
+    return Ok(bytes[at])
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqx_read_u16(bytes: []u8, at: i64) -> Result[u16, ExportError] {
+    let n = bytes.len()
+    if at < 0 || at > n || n - at < 2 {
+        return Err(ExportError.Truncated)
+    }
+    let a = builtin.to[u16](bytes[at])
+    let b = builtin.to[u16](bytes[at + 1])
+    return Ok(a | (b << 8))
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqx_read_u32(bytes: []u8, at: i64) -> Result[u32, ExportError] {
+    let n = bytes.len()
+    if at < 0 || at > n || n - at < 4 {
+        return Err(ExportError.Truncated)
+    }
+    let a = builtin.to[u32](bytes[at])
+    let b = builtin.to[u32](bytes[at + 1])
+    let c = builtin.to[u32](bytes[at + 2])
+    let d = builtin.to[u32](bytes[at + 3])
+    return Ok(a | (b << 8) | (c << 16) | (d << 24))
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqx_read_u64(bytes: []u8, at: i64) -> Result[u64, ExportError] {
+    let n = bytes.len()
+    if at < 0 || at > n || n - at < 8 {
+        return Err(ExportError.Truncated)
+    }
+    let lo = builtin.to[u64](kqx_read_u32(bytes, at)?)
+    let hi = builtin.to[u64](kqx_read_u32(bytes, at + 4)?)
+    return Ok(lo | (hi << 32))
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqx_read_i64(bytes: []u8, at: i64) -> Result[i64, ExportError] {
+    let v = kqx_read_u64(bytes, at)?
+    return Ok(builtin.bitcast[i64](v))
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqx_read_digest(bytes: []u8, at: i64) -> Result[Digest, ExportError] {
+    let n = bytes.len()
+    if at < 0 || at > n || n - at < 32 {
+        return Err(ExportError.Truncated)
+    }
+    let mut out: Digest = [0; 32]
+    let mut i: i64 = 0
+    while i < 32 {
+        out[i] = bytes[at + i]
+        i += 1
+    }
+    return Ok(out)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqx_element_range(
+    bytes: []u8,
+    dir: SectionDirectoryEntry,
+    index: u32
+) -> Result[ByteRange, ExportError] {
+    if index >= dir.element_count {
+        return Err(ExportError.InvalidOffset)
+    }
+    let base = builtin.to[i64](dir.end_offsets_offset)
+    let i = builtin.to[i64](index)
+    let end = kqx_read_u32(bytes, base + i * 4)?
+    let mut start: u32 = 0
+    if index > 0 {
+        start = kqx_read_u32(bytes, base + (i - 1) * 4)?
+    }
+    if end <= start || end > dir.data_bytes {
+        return Err(ExportError.InvalidOffset)
+    }
+    if end - start < 4 {
+        return Err(ExportError.InvalidRecord)
+    }
+    let absolute = builtin.to[u64](dir.data_offset) + builtin.to[u64](start)
+    let limit = builtin.lossy_to[u64](bytes.len())
+    if absolute > limit || builtin.to[u64](end - start) > limit - absolute {
+        return Err(ExportError.Truncated)
+    }
+    return Ok(ByteRange {
+        offset: builtin.truncate[u32](absolute),
+        bytes: end - start,
+    })
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqx_bytes_cmp(a: []u8, b: []u8) -> i64 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    let mut i: i64 = 0
+    while i < min_len {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i += 1
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    return 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqx_validate_utf8(data: []u8) -> bool {
+    let n = data.len()
+    let mut i: i64 = 0
+    while i < n {
+        let b0 = data[i]
+        if b0 < 0x80 {
+            i += 1
+        } else if (b0 & 0xe0) == 0xc0 {
+            if i + 1 >= n { return false }
+            let b1 = data[i + 1]
+            if (b1 & 0xc0) != 0x80 { return false }
+            if b0 < 0xc2 { return false }
+            i += 2
+        } else if (b0 & 0xf0) == 0xe0 {
+            if i + 2 >= n { return false }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 { return false }
+            if b0 == 0xe0 && b1 < 0xa0 { return false }
+            if b0 == 0xed && b1 >= 0xa0 { return false }
+            i += 3
+        } else if (b0 & 0xf8) == 0xf0 {
+            if i + 3 >= n { return false }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            let b3 = data[i + 3]
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 { return false }
+            if b0 == 0xf0 && b1 < 0x90 { return false }
+            if b0 > 0xf4 || (b0 == 0xf4 && b1 >= 0x90) { return false }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+// ── Lookup Hashing (SDD-03 §5.7) ─────────────────────────────────────────────
+
+pub fn kqx_lookup_namespace_hash(ns: []u8) -> u64 {
+    let mut h = canon_hasher_new("lookup-namespace")
+    h.write_raw(ns)
+    return read_le64_from_digest(h.finalize(), 0)
+}
+
+pub fn kqx_lookup_name_hash(name: []u8) -> u64 {
+    let mut h = canon_hasher_new("lookup-name")
+    h.write_raw(name)
+    return read_le64_from_digest(h.finalize(), 0)
+}
+
+pub fn kqx_compute_integrity(file: []u8) -> Digest {
+    let mut h = Blake3Hasher.new()
+    let zeros: [32]u8 = [0; 32]
+    h.update(file[0..224])
+    h.update(zeros.as_slice())
+    if file.len() > 256 {
+        h.update(file[256..file.len()])
+    }
+    return h.finalize()
+}
+
+// ── Buffer Write Helpers ─────────────────────────────────────────────────────
+
+fn buf_push_u8(mut out: Vec[u8], v: u8) -> void {
+    out.push(v)
+}
+
+fn buf_push_u16(mut out: Vec[u8], v: u16) -> void {
+    let b = le16_bytes(v)
+    out.push(b[0])
+    out.push(b[1])
+}
+
+fn buf_push_u32(mut out: Vec[u8], v: u32) -> void {
+    let b = le32_bytes(v)
+    out.push(b[0])
+    out.push(b[1])
+    out.push(b[2])
+    out.push(b[3])
+}
+
+fn buf_push_u64(mut out: Vec[u8], v: u64) -> void {
+    let b = le64_bytes(v)
+    let mut i: i64 = 0
+    while i < 8 {
+        out.push(b[i])
+        i += 1
+    }
+}
+
+fn buf_push_digest(mut out: Vec[u8], d: Digest) -> void {
+    let mut i: i64 = 0
+    while i < 32 {
+        out.push(d[i])
+        i += 1
+    }
+}
+
+fn buf_push_slice(mut out: Vec[u8], s: []u8) -> void {
+    let mut i: i64 = 0
+    while i < s.len() {
+        out.push(s[i])
+        i += 1
+    }
+}
+
+fn buf_pad_align8(mut out: Vec[u8]) -> void {
+    let rem = out.len() & 7
+    if rem != 0 {
+        let mut pad = 8 - rem
+        while pad > 0 {
+            out.push(0)
+            pad -= 1
+        }
+    }
+}
+
+fn buf_write_u32_at(mut out: Vec[u8], at: i64, v: u32) -> void {
+    let b = le32_bytes(v)
+    out.set(at, b[0])
+    out.set(at + 1, b[1])
+    out.set(at + 2, b[2])
+    out.set(at + 3, b[3])
+}
+
+fn buf_write_digest_at(mut out: Vec[u8], at: i64, d: Digest) -> void {
+    let mut i: i64 = 0
+    while i < 32 {
+        out.set(at + i, d[i])
+        i += 1
+    }
+}
+
+// ── Element Payload Encoders ─────────────────────────────────────────────────
+
+fn wrap_element(relocs: []RelocEntry, body: []u8) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(4 + relocs.len() * 8 + body.len())
+    buf_push_u16(mut out, builtin.truncate[u16](relocs.len()))
+    buf_push_u16(mut out, 0) // reserved
+    let mut i: i64 = 0
+    while i < relocs.len() {
+        let r = relocs[i]
+        buf_push_u16(mut out, r.pkg_ref)
+        buf_push_u8(mut out, r.section)
+        buf_push_u8(mut out, r.flags)
+        buf_push_u32(mut out, r.elem_idx)
+        i += 1
+    }
+    buf_push_slice(mut out, body)
+    return move out
+}
+
+pub fn encode_string_elem(s: String) -> Vec[u8] {
+    let sb = s.as_bytes()
+    let mut body = Vec[u8].with_capacity(4 + sb.len())
+    defer body.drop()
+    buf_push_u32(mut body, builtin.truncate[u32](sb.len()))
+    buf_push_slice(mut body, sb)
+    let empty: [0]RelocEntry = []
+    return wrap_element(empty.as_slice(), body.as_slice())
+}
+
+pub fn encode_fn_sig_elem(relocs: []RelocEntry, r: FnSigRecord) -> Vec[u8] {
+    let mut body = Vec[u8].with_capacity(60)
+    defer body.drop()
+    buf_push_digest(mut body, r.def_key)
+    buf_push_u16(mut body, r.name_reloc)
+    buf_push_u16(mut body, r.link_symbol_reloc)
+    buf_push_u16(mut body, r.owner_type_reloc)
+    buf_push_u16(mut body, r.return_type_reloc)
+    buf_push_u8(mut body, r.calling_conv)
+    buf_push_u8(mut body, r.receiver_role)
+    buf_push_u16(mut body, r.flags)
+    buf_push_u32(mut body, r.abi_flags)
+    buf_push_u8(mut body, r.guarantee_mask)
+    buf_push_u8(mut body, r.positive_effect_mask)
+    buf_push_u16(mut body, r.effects_of_mask)
+    buf_push_u16(mut body, r.generic_count)
+    buf_push_u16(mut body, r.param_count)
+    buf_push_u16(mut body, r.bound_count)
+    buf_push_u16(mut body, 0) // reserved
+    return wrap_element(relocs, body.as_slice())
+}
+
+pub fn encode_type_elem(relocs: []RelocEntry, r: TypeRecord) -> Vec[u8] {
+    let mut body = Vec[u8].with_capacity(48)
+    defer body.drop()
+    buf_push_digest(mut body, r.identity)
+    buf_push_u8(mut body, r.kind)
+    buf_push_u8(mut body, r.flags)
+    buf_push_u16(mut body, r.tag_bits)
+    buf_push_u16(mut body, r.nominal_reloc)
+    buf_push_u16(mut body, r.trait_reloc)
+    buf_push_u32(mut body, r.generic_binder)
+    buf_push_u8(mut body, r.callable_effects)
+    buf_push_u8(mut body, r.callback_caps)
+    buf_push_u16(mut body, 0)
+    return wrap_element(relocs, body.as_slice())
+}
+
+pub fn encode_const_elem(relocs: []RelocEntry, r: ConstRecord) -> Vec[u8] {
+    let mut body = Vec[u8].with_capacity(46)
+    defer body.drop()
+    buf_push_digest(mut body, r.identity)
+    buf_push_u16(mut body, r.type_reloc)
+    buf_push_u8(mut body, r.kind)
+    buf_push_u8(mut body, r.flags)
+    buf_push_u64(mut body, builtin.bitcast[u64](r.int_value))
+    return wrap_element(relocs, body.as_slice())
+}
+
+pub fn encode_layout_elem(relocs: []RelocEntry, r: LayoutRecord) -> Vec[u8] {
+    let mut body = Vec[u8].with_capacity(88)
+    defer body.drop()
+    buf_push_digest(mut body, r.identity)
+    buf_push_u16(mut body, r.type_reloc)
+    buf_push_u8(mut body, r.repr)
+    buf_push_u8(mut body, r.abi_class)
+    buf_push_u64(mut body, r.size)
+    buf_push_u32(mut body, r.alignment)
+    buf_push_u64(mut body, r.stride)
+    buf_push_digest(mut body, r.layout_digest)
+    return wrap_element(relocs, body.as_slice())
+}
+
+pub fn encode_ownership_elem(relocs: []RelocEntry, r: OwnershipRecord) -> Vec[u8] {
+    let mut body = Vec[u8].with_capacity(148)
+    defer body.drop()
+    buf_push_digest(mut body, r.identity)
+    buf_push_digest(mut body, r.defining_pkg)
+    buf_push_digest(mut body, r.defining_sym)
+    buf_push_u8(mut body, r.copy_cap)
+    buf_push_u8(mut body, r.clone_kind)
+    buf_push_u8(mut body, r.passing_mode)
+    buf_push_u8(mut body, r.flags)
+    buf_push_u64(mut body, r.cap_known)
+    buf_push_u64(mut body, r.cap_granted)
+    buf_push_digest(mut body, r.semantic_digest)
+    return wrap_element(relocs, body.as_slice())
+}
+
+pub fn encode_borrow_elem(relocs: []RelocEntry, r: BorrowProjRecord) -> Vec[u8] {
+    let mut body = Vec[u8].with_capacity(124)
+    defer body.drop()
+    // Exact SDD-03 §5.11 108-byte fixed prefix
+    buf_push_digest(mut body, r.subject_key)
+    buf_push_u8(mut body, r.return_origin)
+    buf_push_u8(mut body, if r.captures_known { 1 } else { 0 })
+    buf_push_u8(mut body, r.exit_drop_mask)
+    buf_push_u8(mut body, r.precondition_mask)
+    buf_push_u16(mut body, r.unknown_flags)
+    buf_push_u16(mut body, r.source_param)
+    buf_push_u8(mut body, r.invalidation_mask)
+    buf_push_u8(mut body, r.suspend_req_mask)
+    buf_push_u16(mut body, r.param_count)
+    buf_push_digest(mut body, r.defining_pkg)
+    buf_push_digest(mut body, r.defining_sym)
+    // Compact capability tail
+    buf_push_u64(mut body, r.cap_known)
+    buf_push_u64(mut body, r.cap_granted)
+    return wrap_element(relocs, body.as_slice())
+}
+
+pub fn encode_effect_elem(relocs: []RelocEntry, r: EffectRecord) -> Vec[u8] {
+    let mut body = Vec[u8].with_capacity(56)
+    defer body.drop()
+    // Exact SDD-03 §5.12 52-byte fixed prefix + policy version
+    buf_push_digest(mut body, r.identity)
+    buf_push_u8(mut body, r.may_mask)
+    buf_push_u8(mut body, r.unknown_mask)
+    buf_push_u8(mut body, r.guarantee_mask)
+    buf_push_u8(mut body, r.positive_mask)
+    buf_push_u16(mut body, r.effects_of_mask)
+    buf_push_u16(mut body, r.cb_io)
+    buf_push_u16(mut body, r.cb_mut)
+    buf_push_u16(mut body, r.cb_alloc)
+    buf_push_u16(mut body, r.cb_suspend)
+    buf_push_u16(mut body, r.cb_panic)
+    buf_push_u8(mut body, r.may_block)
+    buf_push_u8(mut body, r.trap_free)
+    buf_push_u16(mut body, 0) // reserved
+    buf_push_u32(mut body, r.policy_version)
+    return wrap_element(relocs, body.as_slice())
+}
+
+pub fn encode_impl_elem(relocs: []RelocEntry, r: ImplRecord) -> Vec[u8] {
+    let mut body = Vec[u8].with_capacity(116)
+    defer body.drop()
+    // Exact SDD-03 §5.13 112-byte fixed prefix + priority
+    buf_push_digest(mut body, r.impl_id)
+    buf_push_digest(mut body, r.defining_pkg)
+    buf_push_u16(mut body, r.trait_reloc)
+    buf_push_u16(mut body, r.receiver_type_reloc)
+    buf_push_digest(mut body, r.receiver_head)
+    buf_push_u8(mut body, r.polarity)
+    buf_push_u8(mut body, r.flags)
+    buf_push_u16(mut body, r.generic_count)
+    buf_push_u16(mut body, r.trait_arg_count)
+    buf_push_u16(mut body, r.bound_count)
+    buf_push_u16(mut body, r.assoc_count)
+    buf_push_u16(mut body, r.method_count)
+    buf_push_u32(mut body, r.specialization_priority)
+    return wrap_element(relocs, body.as_slice())
+}
+
+// ── Canonical KQEX v2 Writer (SDD-03 §5.5–5.7) ───────────────────────────────
+
+@derive(Clone, Debug)
+struct PendingLookup {
+    ns_hash: u64,
+    name_hash: u64,
+    ns_start: i64,
+    ns_len: i64,
+    name_start: i64,
+    name_len: i64,
+    section: u8,
+    elem_idx: u32,
+}
+
+@derive(Clone, Debug)
+struct ElemSpan {
+    start: i64,
+    len: i64,
+}
+
+pub struct Kqex2Writer {
+    pub compiler_identity: Digest,
+    pub target_identity: Digest,
+    pub feature_identity: Digest,
+    pub package_identity: Digest,
+    pub action_identity: Digest,
+
+    foreign_pkgs: Vec[ForeignPackageRow],
+    // Flat storage for 16 sections' element bytes (avoiding array of Vec)
+    sec_bytes: Vec[u8],
+    sec_spans: Vec[ElemSpan],
+    sec_ids: Vec[u8],       // parallel section tag for each pushed element
+    sec_counts: [16]u32,
+    // Per-element sequential order within section is preserved by filtering/CSR at finish()
+    sec_local_idx: Vec[u32],
+
+    lookup_rows: Vec[PendingLookup],
+    lookup_key_bytes: Vec[u8],
+}
+
+pub fn kqex2_writer_new(
+    compiler_id: Digest,
+    target_id: Digest,
+    feature_id: Digest,
+    package_id: Digest,
+    action_id: Digest
+) -> Kqex2Writer {
+    return Kqex2Writer {
+        compiler_identity: compiler_id,
+        target_identity: target_id,
+        feature_identity: feature_id,
+        package_identity: package_id,
+        action_identity: action_id,
+        foreign_pkgs: Vec[ForeignPackageRow].new(),
+        sec_bytes: Vec[u8].new(),
+        sec_spans: Vec[ElemSpan].new(),
+        sec_ids: Vec[u8].new(),
+        sec_counts: [0; 16],
+        sec_local_idx: Vec[u32].new(),
+        lookup_rows: Vec[PendingLookup].new(),
+        lookup_key_bytes: Vec[u8].new(),
+    }
+}
+
+fn cmp_pending_lookup(a: PendingLookup, b: PendingLookup, key_buf: []u8) -> i64 {
+    if a.ns_hash < b.ns_hash { return -1 }
+    if a.ns_hash > b.ns_hash { return 1 }
+    if a.name_hash < b.name_hash { return -1 }
+    if a.name_hash > b.name_hash { return 1 }
+    let ac = kqx_bytes_cmp(key_buf[a.ns_start..a.ns_start + a.ns_len], key_buf[b.ns_start..b.ns_start + b.ns_len])
+    if ac != 0 { return ac }
+    let nc = kqx_bytes_cmp(key_buf[a.name_start..a.name_start + a.name_len], key_buf[b.name_start..b.name_start + b.name_len])
+    if nc != 0 { return nc }
+    if a.section < b.section { return -1 }
+    if a.section > b.section { return 1 }
+    if a.elem_idx < b.elem_idx { return -1 }
+    if a.elem_idx > b.elem_idx { return 1 }
+    return 0
+}
+
+fn merge_sort_lookups(mut arr: Vec[PendingLookup], mut tmp: Vec[PendingLookup], key_buf: []u8) -> void {
+    let n = arr.len()
+    if n <= 1 {
+        return
+    }
+    let mut width: i64 = 1
+    while width < n {
+        let mut lo: i64 = 0
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + width * 2 < n { lo + width * 2 } else { n }
+            let mut i = lo
+            let mut j = mid
+            let mut k = lo
+            while i < mid && j < hi {
+                if cmp_pending_lookup(arr.index_get(i), arr.index_get(j), key_buf) <= 0 {
+                    tmp.set(k, arr.index_get(i))
+                    i += 1
+                } else {
+                    tmp.set(k, arr.index_get(j))
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                tmp.set(k, arr.index_get(i))
+                i += 1
+                k += 1
+            }
+            while j < hi {
+                tmp.set(k, arr.index_get(j))
+                j += 1
+                k += 1
+            }
+            lo += width * 2
+        }
+        // Copy back
+        let mut c: i64 = 0
+        while c < n {
+            arr.set(c, tmp.index_get(c))
+            c += 1
+        }
+        width = width * 2
+    }
+}
+
+impl Kqex2Writer {
+    pub fn add_foreign_package(mut self, row: ForeignPackageRow) -> void {
+        self.foreign_pkgs.push(row)
+    }
+
+    pub fn add_element_raw(mut self, section: u8, elem_bytes: []u8) -> u32 {
+        let sec = builtin.to[i64](section)
+        let idx = self.sec_counts[sec]
+        self.sec_counts[sec] = idx + 1
+        let start = self.sec_bytes.len()
+        buf_push_slice(mut self.sec_bytes, elem_bytes)
+        self.sec_spans.push(ElemSpan { start: start, len: elem_bytes.len() })
+        self.sec_ids.push(section)
+        self.sec_local_idx.push(idx)
+        return idx
+    }
+
+    pub fn add_string(mut self, s: String) -> u32 {
+        let mut elem = encode_string_elem(s)
+        defer elem.drop()
+        return self.add_element_raw(KQX_SEC_STRINGS, elem.as_slice())
+    }
+
+    pub fn add_fn_sig(mut self, relocs: []RelocEntry, r: FnSigRecord) -> u32 {
+        let mut elem = encode_fn_sig_elem(relocs, r)
+        defer elem.drop()
+        return self.add_element_raw(KQX_SEC_FN_SIGNATURES, elem.as_slice())
+    }
+
+    pub fn add_type(mut self, relocs: []RelocEntry, r: TypeRecord) -> u32 {
+        let mut elem = encode_type_elem(relocs, r)
+        defer elem.drop()
+        return self.add_element_raw(KQX_SEC_STRUCTURAL_TYPES, elem.as_slice())
+    }
+
+    pub fn add_const(mut self, relocs: []RelocEntry, r: ConstRecord) -> u32 {
+        let mut elem = encode_const_elem(relocs, r)
+        defer elem.drop()
+        return self.add_element_raw(KQX_SEC_CONSTANTS, elem.as_slice())
+    }
+
+    pub fn add_layout(mut self, relocs: []RelocEntry, r: LayoutRecord) -> u32 {
+        let mut elem = encode_layout_elem(relocs, r)
+        defer elem.drop()
+        return self.add_element_raw(KQX_SEC_LAYOUT_FACTS, elem.as_slice())
+    }
+
+    pub fn add_ownership(mut self, relocs: []RelocEntry, r: OwnershipRecord) -> u32 {
+        let mut elem = encode_ownership_elem(relocs, r)
+        defer elem.drop()
+        return self.add_element_raw(KQX_SEC_OWNERSHIP_FACTS, elem.as_slice())
+    }
+
+    pub fn add_borrow(mut self, relocs: []RelocEntry, r: BorrowProjRecord) -> u32 {
+        let mut elem = encode_borrow_elem(relocs, r)
+        defer elem.drop()
+        return self.add_element_raw(KQX_SEC_BORROW_PROJECTIONS, elem.as_slice())
+    }
+
+    pub fn add_effect(mut self, relocs: []RelocEntry, r: EffectRecord) -> u32 {
+        let mut elem = encode_effect_elem(relocs, r)
+        defer elem.drop()
+        return self.add_element_raw(KQX_SEC_EFFECT_FACTS, elem.as_slice())
+    }
+
+    pub fn add_impl(mut self, relocs: []RelocEntry, r: ImplRecord) -> u32 {
+        let mut elem = encode_impl_elem(relocs, r)
+        defer elem.drop()
+        return self.add_element_raw(KQX_SEC_IMPL_RECORDS, elem.as_slice())
+    }
+
+    pub fn add_lookup(mut self, ns: []u8, name: []u8, section: u8, elem_idx: u32) -> void {
+        let ns_start = self.lookup_key_bytes.len()
+        buf_push_slice(mut self.lookup_key_bytes, ns)
+        let name_start = self.lookup_key_bytes.len()
+        buf_push_slice(mut self.lookup_key_bytes, name)
+        self.lookup_rows.push(PendingLookup {
+            ns_hash: kqx_lookup_namespace_hash(ns),
+            name_hash: kqx_lookup_name_hash(name),
+            ns_start: ns_start,
+            ns_len: ns.len(),
+            name_start: name_start,
+            name_len: name.len(),
+            section: section,
+            elem_idx: elem_idx,
+        })
+    }
+
+    /// Convenience: register a declaration lookup row under prefix 0x01.
+    pub fn add_decl_lookup(mut self, scope_tag: u8, name: String, section: u8, elem_idx: u32) -> void {
+        let ns: [2]u8 = [KQX_NS_DECL, scope_tag]
+        self.add_lookup(ns.as_slice(), name.as_bytes(), section, elem_idx)
+    }
+
+    /// Convenience: register a primary identity lookup row under prefix 0x02.
+    pub fn add_identity_lookup(mut self, section: u8, identity: Digest, elem_idx: u32) -> void {
+        let ns: [2]u8 = [KQX_NS_IDENTITY, section]
+        self.add_lookup(ns.as_slice(), identity.as_slice(), section, elem_idx)
+    }
+
+    /// Finalize into canonical byte buffer matching SDD-03 §5.5 exact layout equations.
+    pub fn finish(mut self) -> Result[Vec[u8], ExportError] {
+        // Sort foreign packages by StablePkgKey ascending (reject duplicates)
+        let pcount = self.foreign_pkgs.len()
+        let mut i: i64 = 1
+        while i < pcount {
+            let key = self.foreign_pkgs.index_get(i)
+            let mut j = i - 1
+            while j >= 0 && digest_cmp(self.foreign_pkgs.index_get(j).package_key.digest, key.package_key.digest) > 0 {
+                self.foreign_pkgs.set(j + 1, self.foreign_pkgs.index_get(j))
+                j -= 1
+            }
+            self.foreign_pkgs.set(j + 1, key)
+            i += 1
+        }
+        i = 1
+        while i < pcount {
+            if digest_eq(
+                self.foreign_pkgs.index_get(i - 1).package_key.digest,
+                self.foreign_pkgs.index_get(i).package_key.digest
+            ) {
+                return Err(ExportError.InvalidDirectory)
+            }
+            i += 1
+        }
+
+        // Build per-section ordered index list in O(total_elements)
+        let total_elems = self.sec_spans.len()
+        let mut sec_first: [16]i64 = [0; 16]
+        let mut sec_data_bytes: [16]u32 = [0; 16]
+        let mut running: i64 = 0
+        let mut s: i64 = 0
+        while s < KQX2_SECTION_COUNT {
+            sec_first[s] = running
+            running += builtin.to[i64](self.sec_counts[s])
+            s += 1
+        }
+        let mut ordered_elem_pos = Vec[i64].with_capacity(total_elems)
+        defer ordered_elem_pos.drop()
+        i = 0
+        while i < total_elems {
+            ordered_elem_pos.push(0)
+            i += 1
+        }
+        i = 0
+        while i < total_elems {
+            let sec = builtin.to[i64](self.sec_ids.index_get(i))
+            let lidx = builtin.to[i64](self.sec_local_idx.index_get(i))
+            ordered_elem_pos.set(sec_first[sec] + lidx, i)
+            let sp = self.sec_spans.index_get(i)
+            sec_data_bytes[sec] = sec_data_bytes[sec] + builtin.truncate[u32](sp.len)
+            i += 1
+        }
+
+        // Sort lookup rows canonically (O(N log N) merge sort)
+        let n_lookups = self.lookup_rows.len()
+        let mut tmp_lookups = Vec[PendingLookup].with_capacity(n_lookups)
+        defer tmp_lookups.drop()
+        i = 0
+        while i < n_lookups {
+            tmp_lookups.push(self.lookup_rows.index_get(i))
+            i += 1
+        }
+        let mut sorted = Vec[PendingLookup].with_capacity(n_lookups)
+        defer sorted.drop()
+        i = 0
+        while i < n_lookups {
+            sorted.push(self.lookup_rows.index_get(i))
+            i += 1
+        }
+        merge_sort_lookups(mut sorted, mut tmp_lookups, self.lookup_key_bytes.as_slice())
+
+        // Reject duplicate primary identity rows (prefix 0x02)
+        i = 1
+        while i < n_lookups {
+            let prev = sorted.index_get(i - 1)
+            let cur = sorted.index_get(i)
+            if prev.ns_len >= 1 && cur.ns_len >= 1
+                && self.lookup_key_bytes.index_get(prev.ns_start) == KQX_NS_IDENTITY
+                && self.lookup_key_bytes.index_get(cur.ns_start) == KQX_NS_IDENTITY
+                && prev.ns_hash == cur.ns_hash && prev.name_hash == cur.name_hash
+            {
+                let kb = self.lookup_key_bytes.as_slice()
+                if kqx_bytes_cmp(kb[prev.ns_start..prev.ns_start + prev.ns_len], kb[cur.ns_start..cur.ns_start + cur.ns_len]) == 0
+                    && kqx_bytes_cmp(kb[prev.name_start..prev.name_start + prev.name_len], kb[cur.name_start..cur.name_start + cur.name_len]) == 0
+                {
+                    return Err(ExportError.InvalidLookup)
+                }
+            }
+            i += 1
+        }
+
+        // Compute exact layout equations (SDD-03 §5.5)
+        let lookup_off = kqx_align8(KQX2_PKG_TABLE_OFFSET + builtin.lossy_to[u64](pcount) * KQX2_PKG_ROW_BYTES)?
+        let key_pool_off = kqx_align8(lookup_off + builtin.lossy_to[u64](n_lookups) * KQX2_LOOKUP_ROW_BYTES)?
+        let mut key_pool_bytes: u64 = 0
+        i = 0
+        while i < n_lookups {
+            let r = sorted.index_get(i)
+            key_pool_bytes += builtin.lossy_to[u64](r.ns_len) + builtin.lossy_to[u64](r.name_len)
+            i += 1
+        }
+        let elem_offsets_off = kqx_align8(key_pool_off + key_pool_bytes)?
+
+        let mut dirs: [16]SectionDirectoryEntry = [empty_dir_entry(0); 16]
+        let mut cursor = elem_offsets_off
+        let mut prefix_sum: u32 = 0
+        s = 0
+        while s < KQX2_SECTION_COUNT {
+            dirs[s] = SectionDirectoryEntry {
+                section: builtin.truncate[u8](s),
+                record_version: KQX2_RECORD_VERSION,
+                flags: 0,
+                element_count: self.sec_counts[s],
+                end_offsets_offset: builtin.truncate[u32](cursor),
+                data_offset: 0,
+                data_bytes: sec_data_bytes[s],
+                first_global_element: prefix_sum,
+                reserved0: 0,
+                reserved1: 0,
+            }
+            prefix_sum += self.sec_counts[s]
+            cursor = kqx_align8(cursor + builtin.to[u64](self.sec_counts[s]) * 4)?
+            s += 1
+        }
+        let payload_off = cursor
+        s = 0
+        while s < KQX2_SECTION_COUNT {
+            dirs[s].data_offset = builtin.truncate[u32](cursor)
+            cursor = kqx_align8(cursor + builtin.to[u64](dirs[s].data_bytes))?
+            s += 1
+        }
+        let file_bytes = cursor
+        if file_bytes > KQX2_MAX_FILE_BYTES {
+            return Err(ExportError.ResourceLimit)
+        }
+
+        // Emit bytes
+        let mut out = Vec[u8].with_capacity(builtin.lossy_to[i64](file_bytes))
+        // Header (256 bytes, integrity initially zero)
+        buf_push_u8(mut out, KQX2_MAGIC_0)
+        buf_push_u8(mut out, KQX2_MAGIC_1)
+        buf_push_u8(mut out, KQX2_MAGIC_2)
+        buf_push_u8(mut out, KQX2_MAGIC_3)
+        buf_push_u16(mut out, KQX2_SCHEMA_VERSION)
+        buf_push_u16(mut out, KQX2_HEADER_BYTES)
+        buf_push_u32(mut out, KQX2_SEMANTIC_EPOCH)
+        buf_push_u32(mut out, 0) // flags
+        buf_push_digest(mut out, self.compiler_identity)
+        buf_push_digest(mut out, self.target_identity)
+        buf_push_digest(mut out, self.feature_identity)
+        buf_push_digest(mut out, self.package_identity)
+        buf_push_digest(mut out, self.action_identity)
+        buf_push_u16(mut out, builtin.truncate[u16](KQX2_SECTION_COUNT))
+        buf_push_u16(mut out, builtin.truncate[u16](pcount))
+        buf_push_u32(mut out, builtin.truncate[u32](total_elems))
+        buf_push_u32(mut out, builtin.truncate[u32](n_lookups))
+        buf_push_u32(mut out, builtin.truncate[u32](KQX2_DIR_OFFSET))
+        buf_push_u32(mut out, builtin.truncate[u32](KQX2_PKG_TABLE_OFFSET))
+        buf_push_u32(mut out, builtin.truncate[u32](lookup_off))
+        buf_push_u32(mut out, builtin.truncate[u32](file_bytes))
+        buf_push_u32(mut out, builtin.truncate[u32](key_pool_off))
+        buf_push_u32(mut out, builtin.truncate[u32](key_pool_bytes))
+        buf_push_u32(mut out, builtin.truncate[u32](elem_offsets_off))
+        buf_push_u32(mut out, builtin.truncate[u32](payload_off))
+        buf_push_u32(mut out, 0) // reserved
+        buf_push_digest(mut out, digest_zero()) // integrity placeholder (offset 224..256)
+
+        // Section directory (16 × 32 = 512 bytes, offsets 256..768)
+        s = 0
+        while s < KQX2_SECTION_COUNT {
+            let d = dirs[s]
+            buf_push_u8(mut out, d.section)
+            buf_push_u8(mut out, d.record_version)
+            buf_push_u16(mut out, d.flags)
+            buf_push_u32(mut out, d.element_count)
+            buf_push_u32(mut out, d.end_offsets_offset)
+            buf_push_u32(mut out, d.data_offset)
+            buf_push_u32(mut out, d.data_bytes)
+            buf_push_u32(mut out, d.first_global_element)
+            buf_push_u32(mut out, d.reserved0)
+            buf_push_u32(mut out, d.reserved1)
+            s += 1
+        }
+
+        // Foreign package table (96 bytes each)
+        i = 0
+        while i < pcount {
+            let fp = self.foreign_pkgs.index_get(i)
+            buf_push_digest(mut out, fp.package_key.digest)
+            buf_push_digest(mut out, fp.content_digest)
+            buf_push_digest(mut out, fp.abi_fingerprint)
+            i += 1
+        }
+        buf_pad_align8(mut out)
+
+        // NameLookupIndex (40 bytes each) + sequential key pool
+        let mut kp_cursor: u32 = 0
+        i = 0
+        while i < n_lookups {
+            let r = sorted.index_get(i)
+            buf_push_u64(mut out, r.ns_hash)
+            buf_push_u64(mut out, r.name_hash)
+            buf_push_u32(mut out, kp_cursor)
+            buf_push_u32(mut out, builtin.truncate[u32](r.ns_len))
+            kp_cursor += builtin.truncate[u32](r.ns_len)
+            buf_push_u32(mut out, kp_cursor)
+            buf_push_u32(mut out, builtin.truncate[u32](r.name_len))
+            kp_cursor += builtin.truncate[u32](r.name_len)
+            buf_push_u32(mut out, r.elem_idx)
+            buf_push_u8(mut out, r.section)
+            buf_push_u8(mut out, 0) // flags
+            buf_push_u16(mut out, 0) // reserved
+            i += 1
+        }
+        buf_pad_align8(mut out)
+
+        // Key pool bytes
+        let kb = self.lookup_key_bytes.as_slice()
+        i = 0
+        while i < n_lookups {
+            let r = sorted.index_get(i)
+            buf_push_slice(mut out, kb[r.ns_start..r.ns_start + r.ns_len])
+            buf_push_slice(mut out, kb[r.name_start..r.name_start + r.name_len])
+            i += 1
+        }
+        buf_pad_align8(mut out)
+
+        // ElementEndOffsets[] per section
+        s = 0
+        while s < KQX2_SECTION_COUNT {
+            let cnt = builtin.to[i64](self.sec_counts[s])
+            let base = sec_first[s]
+            let mut end_acc: u32 = 0
+            let mut k: i64 = 0
+            while k < cnt {
+                let raw_pos = ordered_elem_pos.index_get(base + k)
+                let sp = self.sec_spans.index_get(raw_pos)
+                end_acc += builtin.truncate[u32](sp.len)
+                buf_push_u32(mut out, end_acc)
+                k += 1
+            }
+            buf_pad_align8(mut out)
+            s += 1
+        }
+
+        // Section payloads
+        let sb = self.sec_bytes.as_slice()
+        s = 0
+        while s < KQX2_SECTION_COUNT {
+            let cnt = builtin.to[i64](self.sec_counts[s])
+            let base = sec_first[s]
+            let mut k: i64 = 0
+            while k < cnt {
+                let raw_pos = ordered_elem_pos.index_get(base + k)
+                let sp = self.sec_spans.index_get(raw_pos)
+                buf_push_slice(mut out, sb[sp.start..sp.start + sp.len])
+                k += 1
+            }
+            buf_pad_align8(mut out)
+            s += 1
+        }
+
+        // Compute and store BLAKE3-256 integrity digest at offset 224..256
+        let integrity = kqx_compute_integrity(out.as_slice())
+        buf_write_digest_at(mut out, 224, integrity)
+        return Ok(move out)
+    }
+}
+
+// ── O(1) DefNameHashTable Accelerator (zero payload deserialization!) ────────
+
+@derive(Clone, Debug)
+struct HashSlot {
+    occupied: bool,
+    ns_hash: u64,
+    name_hash: u64,
+    row_index: u32,
+}
+
+pub struct DefNameHashTable {
+    slots: Vec[HashSlot],
+    mask: i64,
+}
+
+fn hash_pair_mix(ns_hash: u64, name_hash: u64) -> u64 {
+    let mut x = ns_hash ^ name_hash.wrapping_mul(0x9e3779b97f4a7c15)
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return x ^ (x >> 31)
+}
+
+// ── Zero-Merge Lazy Reader: Kqex2View (SDD-03 §6.1 & §6.3) ───────────────────
+
+pub struct Kqex2View {
+    pub package: PkgId,
+    pub authority: SourceAuthority,
+    pub header: Kqex2Header,
+    pub sections: [16]SectionDirectoryEntry,
+    pub has_hash_accel: bool,
+    hash_slots: Vec[HashSlot],
+    hash_mask: i64,
+    // Telemetry counters (verifies zero unrelated deserialization!)
+    pub name_probes: u64,
+    pub elements_decoded: u64,
+    pub bytes_decoded: u64,
+}
+
+fn read_header(bytes: []u8) -> Result[Kqex2Header, ExportError] {
+    if bytes.len() < 256 {
+        return Err(ExportError.Truncated)
+    }
+    if builtin.lossy_to[u64](bytes.len()) > KQX2_MAX_FILE_BYTES {
+        return Err(ExportError.ResourceLimit)
+    }
+    let m0 = bytes[0]
+    let m1 = bytes[1]
+    let m2 = bytes[2]
+    let m3 = bytes[3]
+    if m0 != KQX2_MAGIC_0 || m1 != KQX2_MAGIC_1 || m2 != KQX2_MAGIC_2 || m3 != KQX2_MAGIC_3 {
+        return Err(ExportError.BadMagic)
+    }
+    let schema = kqx_read_u16(bytes, 4)?
+    if schema != KQX2_SCHEMA_VERSION {
+        return Err(ExportError.WrongSchema)
+    }
+    let hbytes = kqx_read_u16(bytes, 6)?
+    if hbytes != KQX2_HEADER_BYTES {
+        return Err(ExportError.WrongSchema)
+    }
+    let epoch = kqx_read_u32(bytes, 8)?
+    if epoch != KQX2_SEMANTIC_EPOCH {
+        return Err(ExportError.WrongEpoch)
+    }
+    let flags = kqx_read_u32(bytes, 12)?
+    if flags != 0 {
+        return Err(ExportError.InvalidRecord)
+    }
+    let reserved = kqx_read_u32(bytes, 220)?
+    if reserved != 0 {
+        return Err(ExportError.InvalidRecord)
+    }
+    let h = Kqex2Header {
+        magic: [m0, m1, m2, m3],
+        schema_version: schema,
+        header_bytes: hbytes,
+        semantic_epoch: epoch,
+        flags: flags,
+        compiler_identity: kqx_read_digest(bytes, 16)?,
+        target_identity: kqx_read_digest(bytes, 48)?,
+        feature_identity: kqx_read_digest(bytes, 80)?,
+        package_identity: kqx_read_digest(bytes, 112)?,
+        action_identity: kqx_read_digest(bytes, 144)?,
+        section_count: kqx_read_u16(bytes, 176)?,
+        external_package_count: kqx_read_u16(bytes, 178)?,
+        element_count: kqx_read_u32(bytes, 180)?,
+        lookup_count: kqx_read_u32(bytes, 184)?,
+        directory_offset: kqx_read_u32(bytes, 188)?,
+        package_table_offset: kqx_read_u32(bytes, 192)?,
+        lookup_offset: kqx_read_u32(bytes, 196)?,
+        file_bytes: kqx_read_u32(bytes, 200)?,
+        key_pool_offset: kqx_read_u32(bytes, 204)?,
+        key_pool_bytes: kqx_read_u32(bytes, 208)?,
+        element_offsets_offset: kqx_read_u32(bytes, 212)?,
+        payload_offset: kqx_read_u32(bytes, 216)?,
+        reserved: reserved,
+        integrity: kqx_read_digest(bytes, 224)?,
+    }
+    return Ok(h)
+}
+
+fn read_lookup_row(bytes: []u8, lookup_off: i64, row_idx: i64) -> Result[NameLookupRow, ExportError] {
+    let at = lookup_off + row_idx * 40
+    let flags = kqx_read_u8(bytes, at + 37)?
+    let reserved = kqx_read_u16(bytes, at + 38)?
+    if flags != 0 || reserved != 0 {
+        return Err(ExportError.InvalidLookup)
+    }
+    return Ok(NameLookupRow {
+        namespace_hash: kqx_read_u64(bytes, at)?,
+        name_hash: kqx_read_u64(bytes, at + 8)?,
+        namespace_offset: kqx_read_u32(bytes, at + 16)?,
+        namespace_bytes: kqx_read_u32(bytes, at + 20)?,
+        name_offset: kqx_read_u32(bytes, at + 24)?,
+        name_bytes: kqx_read_u32(bytes, at + 28)?,
+        element_index: kqx_read_u32(bytes, at + 32)?,
+        section: kqx_read_u8(bytes, at + 36)?,
+        flags: flags,
+        reserved: reserved,
+    })
+}
+
+fn compare_lookup_rows_in_buf(bytes: []u8, kp_off: i64, a: NameLookupRow, b: NameLookupRow) -> i64 {
+    if a.namespace_hash < b.namespace_hash { return -1 }
+    if a.namespace_hash > b.namespace_hash { return 1 }
+    if a.name_hash < b.name_hash { return -1 }
+    if a.name_hash > b.name_hash { return 1 }
+    let ans = bytes[kp_off + builtin.to[i64](a.namespace_offset)..kp_off + builtin.to[i64](a.namespace_offset) + builtin.to[i64](a.namespace_bytes)]
+    let bns = bytes[kp_off + builtin.to[i64](b.namespace_offset)..kp_off + builtin.to[i64](b.namespace_offset) + builtin.to[i64](b.namespace_bytes)]
+    let nc = kqx_bytes_cmp(ans, bns)
+    if nc != 0 { return nc }
+    let an = bytes[kp_off + builtin.to[i64](a.name_offset)..kp_off + builtin.to[i64](a.name_offset) + builtin.to[i64](a.name_bytes)]
+    let bn = bytes[kp_off + builtin.to[i64](b.name_offset)..kp_off + builtin.to[i64](b.name_offset) + builtin.to[i64](b.name_bytes)]
+    let mc = kqx_bytes_cmp(an, bn)
+    if mc != 0 { return mc }
+    if a.section < b.section { return -1 }
+    if a.section > b.section { return 1 }
+    if a.element_index < b.element_index { return -1 }
+    if a.element_index > b.element_index { return 1 }
+    return 0
+}
+
+/// Fail-closed open-time validation matching SDD-03 §6.3 steps 1–11.
+/// Never deserializes any semantic element record!
+pub fn open_kqex2(pkg_id: PkgId, bytes: []u8) -> Result[Kqex2View, ExportError] {
+    let h = read_header(bytes)?
+    let flen = builtin.lossy_to[u64](bytes.len())
+    if builtin.to[u64](h.file_bytes) != flen {
+        return Err(ExportError.Truncated)
+    }
+    if h.section_count != 16 {
+        return Err(ExportError.InvalidDirectory)
+    }
+    if builtin.to[u64](h.directory_offset) != KQX2_DIR_OFFSET {
+        return Err(ExportError.InvalidDirectory)
+    }
+    if builtin.to[u64](h.package_table_offset) != KQX2_PKG_TABLE_OFFSET {
+        return Err(ExportError.InvalidDirectory)
+    }
+    if flen < KQX2_PKG_TABLE_OFFSET {
+        return Err(ExportError.Truncated)
+    }
+
+    // Verify full BLAKE3-256 integrity digest
+    let computed = kqx_compute_integrity(bytes)
+    if !digest_eq(computed, h.integrity) {
+        return Err(ExportError.IntegrityMismatch)
+    }
+
+    // Validate exact layout equations (SDD-03 §5.5)
+    let pcount = builtin.to[u64](h.external_package_count)
+    let n_lookups = builtin.to[u64](h.lookup_count)
+    let kp_bytes = builtin.to[u64](h.key_pool_bytes)
+
+    let exp_lookup_off = kqx_align8(kqx_table_end(KQX2_PKG_TABLE_OFFSET, pcount, KQX2_PKG_ROW_BYTES, flen)?)?
+    if builtin.to[u64](h.lookup_offset) != exp_lookup_off {
+        return Err(ExportError.InvalidOffset)
+    }
+    let exp_kp_off = kqx_align8(kqx_table_end(exp_lookup_off, n_lookups, KQX2_LOOKUP_ROW_BYTES, flen)?)?
+    if builtin.to[u64](h.key_pool_offset) != exp_kp_off {
+        return Err(ExportError.InvalidOffset)
+    }
+    let exp_elem_off_off = kqx_align8(kqx_table_end(exp_kp_off, kp_bytes, 1, flen)?)?
+    if builtin.to[u64](h.element_offsets_offset) != exp_elem_off_off {
+        return Err(ExportError.InvalidOffset)
+    }
+
+    // Read & validate all 16 section directory entries
+    let mut dirs: [16]SectionDirectoryEntry = [empty_dir_entry(0); 16]
+    let mut cursor = exp_elem_off_off
+    let mut prefix_sum: u64 = 0
+    let mut s: i64 = 0
+    while s < KQX2_SECTION_COUNT {
+        let off = builtin.lossy_to[i64](KQX2_DIR_OFFSET) + s * 32
+        let tag = kqx_read_u8(bytes, off)?
+        let rver = kqx_read_u8(bytes, off + 1)?
+        let sflags = kqx_read_u16(bytes, off + 2)?
+        let ecnt = kqx_read_u32(bytes, off + 4)?
+        let eo_off = kqx_read_u32(bytes, off + 8)?
+        let d_off = kqx_read_u32(bytes, off + 12)?
+        let d_bytes = kqx_read_u32(bytes, off + 16)?
+        let first_g = kqx_read_u32(bytes, off + 20)?
+        let r0 = kqx_read_u32(bytes, off + 24)?
+        let r1 = kqx_read_u32(bytes, off + 28)?
+        if builtin.to[i64](tag) != s || rver != KQX2_RECORD_VERSION || sflags != 0 || r0 != 0 || r1 != 0 {
+            return Err(ExportError.InvalidDirectory)
+        }
+        if builtin.to[u64](eo_off) != cursor {
+            return Err(ExportError.InvalidOffset)
+        }
+        if builtin.to[u64](first_g) != prefix_sum {
+            return Err(ExportError.InvalidDirectory)
+        }
+        prefix_sum += builtin.to[u64](ecnt)
+        cursor = kqx_align8(kqx_table_end(cursor, builtin.to[u64](ecnt), 4, flen)?)?
+        dirs[s] = SectionDirectoryEntry {
+            section: tag,
+            record_version: rver,
+            flags: sflags,
+            element_count: ecnt,
+            end_offsets_offset: eo_off,
+            data_offset: d_off,
+            data_bytes: d_bytes,
+            first_global_element: first_g,
+            reserved0: r0,
+            reserved1: r1,
+        }
+        s += 1
+    }
+    if prefix_sum != builtin.to[u64](h.element_count) {
+        return Err(ExportError.InvalidDirectory)
+    }
+    if builtin.to[u64](h.payload_offset) != cursor {
+        return Err(ExportError.InvalidOffset)
+    }
+    s = 0
+    while s < KQX2_SECTION_COUNT {
+        if builtin.to[u64](dirs[s].data_offset) != cursor {
+            return Err(ExportError.InvalidOffset)
+        }
+        if dirs[s].element_count == 0 && dirs[s].data_bytes != 0 {
+            return Err(ExportError.InvalidDirectory)
+        }
+        cursor = kqx_align8(kqx_table_end(cursor, builtin.to[u64](dirs[s].data_bytes), 1, flen)?)?
+        s += 1
+    }
+    if cursor != flen {
+        return Err(ExportError.InvalidOffset)
+    }
+
+    // Validate foreign package table ordering (strictly ascending, no duplicates)
+    let mut prev_pkg = digest_zero()
+    let mut pi: i64 = 0
+    while pi < builtin.lossy_to[i64](pcount) {
+        let poff = builtin.lossy_to[i64](KQX2_PKG_TABLE_OFFSET) + pi * 96
+        let pkey = kqx_read_digest(bytes, poff)?
+        if pi > 0 && digest_cmp(pkey, prev_pkg) <= 0 {
+            return Err(ExportError.InvalidDirectory)
+        }
+        prev_pkg = pkey
+        pi += 1
+    }
+
+    // Validate end-offset monotonicity for all sections
+    s = 0
+    while s < KQX2_SECTION_COUNT {
+        let d = dirs[s]
+        let cnt = builtin.to[i64](d.element_count)
+        let eo_base = builtin.to[i64](d.end_offsets_offset)
+        let mut prev_end: u32 = 0
+        let mut ei: i64 = 0
+        while ei < cnt {
+            let end_val = kqx_read_u32(bytes, eo_base + ei * 4)?
+            if end_val <= prev_end || end_val > d.data_bytes {
+                return Err(ExportError.InvalidOffset)
+            }
+            if end_val - prev_end < 4 {
+                return Err(ExportError.InvalidRecord)
+            }
+            prev_end = end_val
+            ei += 1
+        }
+        if cnt > 0 && prev_end != d.data_bytes {
+            return Err(ExportError.InvalidOffset)
+        }
+        s += 1
+    }
+
+    // Validate NameLookupIndex ordering, key bounds, target bounds & primary uniqueness
+    let loff = builtin.to[i64](h.lookup_offset)
+    let kp_off = builtin.to[i64](h.key_pool_offset)
+    let kp_lim = builtin.to[u64](h.key_pool_bytes)
+    let mut has_prev = false
+    let mut prev_row = NameLookupRow {
+        namespace_hash: 0, name_hash: 0,
+        namespace_offset: 0, namespace_bytes: 0,
+        name_offset: 0, name_bytes: 0,
+        element_index: 0, section: 0, flags: 0, reserved: 0,
+    }
+    let mut li: i64 = 0
+    while li < builtin.lossy_to[i64](n_lookups) {
+        let row = read_lookup_row(bytes, loff, li)?
+        if row.section >= 16 {
+            return Err(ExportError.InvalidLookup)
+        }
+        if row.element_index >= dirs[builtin.to[i64](row.section)].element_count {
+            return Err(ExportError.InvalidLookup)
+        }
+        let _ = kqx_table_end(builtin.to[u64](row.namespace_offset), builtin.to[u64](row.namespace_bytes), 1, kp_lim)?
+        let _ = kqx_table_end(builtin.to[u64](row.name_offset), builtin.to[u64](row.name_bytes), 1, kp_lim)?
+        if has_prev {
+            let cmp = compare_lookup_rows_in_buf(bytes, kp_off, prev_row, row)
+            if cmp > 0 {
+                return Err(ExportError.InvalidLookup)
+            }
+            // Reject duplicate primary identity rows (prefix 0x02)
+            if cmp == 0 && row.namespace_bytes >= 1 {
+                if bytes[kp_off + builtin.to[i64](row.namespace_offset)] == KQX_NS_IDENTITY {
+                    return Err(ExportError.InvalidLookup)
+                }
+            }
+        }
+        prev_row = row
+        has_prev = true
+        li += 1
+    }
+
+    return Ok(Kqex2View {
+        package: pkg_id,
+        authority: SourceAuthority.Untrusted, // NEVER trust serialized claims!
+        header: h,
+        sections: dirs,
+        has_hash_accel: false,
+        hash_slots: Vec[HashSlot].new(),
+        hash_mask: 0,
+        name_probes: 0,
+        elements_decoded: 0,
+        bytes_decoded: 0,
+    })
+}
+
+/// Strict open checking expected compiler, target, feature, package, and action identities.
+pub fn open_kqex2_strict(
+    pkg_id: PkgId,
+    bytes: []u8,
+    expected_compiler: Digest,
+    expected_target: Digest,
+    expected_features: Digest,
+    expected_package: Digest,
+    expected_action: Digest
+) -> Result[Kqex2View, ExportError] {
+    let view = open_kqex2(pkg_id, bytes)?
+    if !digest_eq(view.header.compiler_identity, expected_compiler)
+        || !digest_eq(view.header.target_identity, expected_target)
+        || !digest_eq(view.header.feature_identity, expected_features)
+        || !digest_eq(view.header.package_identity, expected_package)
+        || !digest_eq(view.header.action_identity, expected_action)
+    {
+        return Err(ExportError.IdentityMismatch)
+    }
+    return Ok(move view)
+}
+
+fn decode_reloc_header(bytes: []u8, rng: ByteRange, ext_pkg_count: u16) -> Result[(u16, i64, i64), ExportError] {
+    let start = builtin.to[i64](rng.offset)
+    let total = builtin.to[i64](rng.bytes)
+    if total < 4 {
+        return Err(ExportError.InvalidRecord)
+    }
+    let reloc_count = kqx_read_u16(bytes, start)?
+    let rsv = kqx_read_u16(bytes, start + 2)?
+    if rsv != 0 {
+        return Err(ExportError.InvalidRecord)
+    }
+    let table_bytes = builtin.to[i64](reloc_count) * 8
+    if 4 + table_bytes > total {
+        return Err(ExportError.Truncated)
+    }
+    let mut i: i64 = 0
+    while i < builtin.to[i64](reloc_count) {
+        let roff = start + 4 + i * 8
+        let pkg_ref = kqx_read_u16(bytes, roff)?
+        let sec = kqx_read_u8(bytes, roff + 2)?
+        let rflags = kqx_read_u8(bytes, roff + 3)?
+        if pkg_ref > ext_pkg_count || sec >= 16 || rflags != 0 {
+            return Err(ExportError.InvalidReference)
+        }
+        i += 1
+    }
+    let payload_off = start + 4 + table_bytes
+    let payload_len = total - 4 - table_bytes
+    return Ok((reloc_count, payload_off, payload_len))
+}
+
+impl Kqex2View {
+    fn dir_at(self, section: u8) -> SectionDirectoryEntry {
+        let s = builtin.to[i64](section)
+        return SectionDirectoryEntry {
+            section: self.sections[s].section,
+            record_version: self.sections[s].record_version,
+            flags: self.sections[s].flags,
+            element_count: self.sections[s].element_count,
+            end_offsets_offset: self.sections[s].end_offsets_offset,
+            data_offset: self.sections[s].data_offset,
+            data_bytes: self.sections[s].data_bytes,
+            first_global_element: self.sections[s].first_global_element,
+            reserved0: self.sections[s].reserved0,
+            reserved1: self.sections[s].reserved1,
+        }
+    }
+
+    /// O(1) direct index lookup returning exact byte offsets for a single element
+    /// without decoding its payload or touching any other definition.
+    pub fn lookup_def_entry(self, section: u8, bytes: []u8, elem_idx: u32) -> Result[Kqex2DefEntry, ExportError] {
+        if section >= 16 {
+            return Err(ExportError.InvalidDirectory)
+        }
+        let dir = self.dir_at(section)
+        let rng = kqx_element_range(bytes, dir, elem_idx)?
+        let (rcnt, poff, plen) = decode_reloc_header(bytes, rng, self.header.external_package_count)?
+        return Ok(Kqex2DefEntry {
+            def_index: elem_idx,
+            section: section,
+            abs_offset: rng.offset,
+            total_bytes: rng.bytes,
+            reloc_count: rcnt,
+            payload_offset: builtin.truncate[u32](poff),
+            payload_bytes: builtin.truncate[u32](plen),
+        })
+    }
+
+    /// Build an O(1) open-addressing `DefNameHashTable` over the compact 40B lookup rows
+    /// WITHOUT deserializing a single definition record!
+    pub fn build_name_hash_table(mut self, bytes: []u8) -> Result[void, ExportError] {
+        let n = builtin.to[i64](self.header.lookup_count)
+        let mut cap: i64 = 16
+        while cap < n * 2 {
+            cap = cap * 2
+        }
+        let mask = cap - 1
+        let mut slots = Vec[HashSlot].with_capacity(cap)
+        let mut i: i64 = 0
+        while i < cap {
+            slots.push(HashSlot {
+                occupied: false,
+                ns_hash: 0,
+                name_hash: 0,
+                row_index: 0,
+            })
+            i += 1
+        }
+        let loff = builtin.to[i64](self.header.lookup_offset)
+        i = 0
+        while i < n {
+            let row = read_lookup_row(bytes, loff, i)?
+            let mut pos = builtin.bitcast[i64](hash_pair_mix(row.namespace_hash, row.name_hash)) & mask
+            while slots.index_get(pos).occupied {
+                pos = (pos + 1) & mask
+            }
+            slots.set(pos, HashSlot {
+                occupied: true,
+                ns_hash: row.namespace_hash,
+                name_hash: row.name_hash,
+                row_index: builtin.truncate[u32](i),
+            })
+            i += 1
+        }
+        self.hash_slots = move slots
+        self.hash_mask = mask
+        self.has_hash_accel = true
+        return Ok(void)
+    }
+
+    /// O(1) collision-safe lookup using `DefNameHashTable` (if built), otherwise
+    /// falls back seamlessly to O(log N) binary search over immutable bytes.
+    pub fn lookup_name_o1(mut self, bytes: []u8, ns: []u8, name: []u8) -> Result[Option[NameLookupRow], ExportError] {
+        self.name_probes += 1
+        let ns_h = kqx_lookup_namespace_hash(ns)
+        let name_h = kqx_lookup_name_hash(name)
+        let loff = builtin.to[i64](self.header.lookup_offset)
+        let kp_off = builtin.to[i64](self.header.key_pool_offset)
+
+        if self.has_hash_accel {
+            let mut pos = builtin.bitcast[i64](hash_pair_mix(ns_h, name_h)) & self.hash_mask
+            while self.hash_slots.index_get(pos).occupied {
+                let sl = self.hash_slots.index_get(pos)
+                if sl.ns_hash == ns_h && sl.name_hash == name_h {
+                    let row = read_lookup_row(bytes, loff, builtin.to[i64](sl.row_index))?
+                    let rns = bytes[kp_off + builtin.to[i64](row.namespace_offset)..kp_off + builtin.to[i64](row.namespace_offset) + builtin.to[i64](row.namespace_bytes)]
+                    let rname = bytes[kp_off + builtin.to[i64](row.name_offset)..kp_off + builtin.to[i64](row.name_offset) + builtin.to[i64](row.name_bytes)]
+                    if kqx_bytes_cmp(rns, ns) == 0 && kqx_bytes_cmp(rname, name) == 0 {
+                        return Ok(Some(row))
+                    }
+                }
+                pos = (pos + 1) & self.hash_mask
+            }
+            return Ok(None)
+        }
+        let rng = self.lookup_name(bytes, ns, name)?
+        if rng.count == 0 {
+            return Ok(None)
+        }
+        let row = read_lookup_row(bytes, loff, builtin.to[i64](rng.first))?
+        return Ok(Some(row))
+    }
+
+    /// O(log N + matches) collision-safe binary search directly on immutable bytes
+    /// (SDD-03 §5.7). Zero allocation, zero deserialization of unrelated defs!
+    pub fn lookup_name(mut self, bytes: []u8, ns: []u8, name: []u8) -> Result[LookupRange, ExportError] {
+        self.name_probes += 1
+        let n = builtin.to[i64](self.header.lookup_count)
+        if n == 0 {
+            return Ok(LookupRange { first: 0, count: 0 })
+        }
+        let target_ns_h = kqx_lookup_namespace_hash(ns)
+        let target_name_h = kqx_lookup_name_hash(name)
+        let loff = builtin.to[i64](self.header.lookup_offset)
+        let kp_off = builtin.to[i64](self.header.key_pool_offset)
+
+        // Binary search lower bound
+        let mut lo: i64 = 0
+        let mut hi: i64 = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let row = read_lookup_row(bytes, loff, mid)?
+            let mut cmp: i64 = 0
+            if row.namespace_hash < target_ns_h { cmp = -1 }
+            else if row.namespace_hash > target_ns_h { cmp = 1 }
+            else if row.name_hash < target_name_h { cmp = -1 }
+            else if row.name_hash > target_name_h { cmp = 1 }
+            else {
+                let rns = bytes[kp_off + builtin.to[i64](row.namespace_offset)..kp_off + builtin.to[i64](row.namespace_offset) + builtin.to[i64](row.namespace_bytes)]
+                cmp = kqx_bytes_cmp(rns, ns)
+                if cmp == 0 {
+                    let rname = bytes[kp_off + builtin.to[i64](row.name_offset)..kp_off + builtin.to[i64](row.name_offset) + builtin.to[i64](row.name_bytes)]
+                    cmp = kqx_bytes_cmp(rname, name)
+                }
+            }
+            if cmp < 0 {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let first = lo
+        let mut count: i64 = 0
+        while first + count < n {
+            let row = read_lookup_row(bytes, loff, first + count)?
+            if row.namespace_hash != target_ns_h || row.name_hash != target_name_h {
+                break
+            }
+            let rns = bytes[kp_off + builtin.to[i64](row.namespace_offset)..kp_off + builtin.to[i64](row.namespace_offset) + builtin.to[i64](row.namespace_bytes)]
+            let rname = bytes[kp_off + builtin.to[i64](row.name_offset)..kp_off + builtin.to[i64](row.name_offset) + builtin.to[i64](row.name_bytes)]
+            if kqx_bytes_cmp(rns, ns) != 0 || kqx_bytes_cmp(rname, name) != 0 {
+                break
+            }
+            count += 1
+        }
+        return Ok(LookupRange {
+            first: builtin.truncate[u32](first),
+            count: builtin.truncate[u32](count),
+        })
+    }
+
+    pub fn lookup_decl(mut self, bytes: []u8, scope_tag: u8, name: String) -> Result[Option[ElementRef], ExportError] {
+        let ns: [2]u8 = [KQX_NS_DECL, scope_tag]
+        let rng = self.lookup_name(bytes, ns.as_slice(), name.as_bytes())?
+        if rng.count == 0 {
+            return Ok(None)
+        }
+        let loff = builtin.to[i64](self.header.lookup_offset)
+        let row = read_lookup_row(bytes, loff, builtin.to[i64](rng.first))?
+        return Ok(Some(ElementRef {
+            package: self.package,
+            section: row.section,
+            index: row.element_index,
+        }))
+    }
+
+    pub fn lookup_element(mut self, bytes: []u8, section: u8, identity: Digest) -> Result[Option[ElementRef], ExportError] {
+        let ns: [2]u8 = [KQX_NS_IDENTITY, section]
+        let rng = self.lookup_name(bytes, ns.as_slice(), identity.as_slice())?
+        if rng.count == 0 {
+            return Ok(None)
+        }
+        let loff = builtin.to[i64](self.header.lookup_offset)
+        let row = read_lookup_row(bytes, loff, builtin.to[i64](rng.first))?
+        return Ok(Some(ElementRef {
+            package: self.package,
+            section: row.section,
+            index: row.element_index,
+        }))
+    }
+
+    /// Lazy load a single string element (UTF-8 validated, exact consumption check).
+    pub fn load_string(mut self, bytes: []u8, elem_idx: u32) -> Result[String, ExportError] {
+        let dir = self.dir_at(KQX_SEC_STRINGS)
+        let rng = kqx_element_range(bytes, dir, elem_idx)?
+        let (rcnt, poff, plen) = decode_reloc_header(bytes, rng, self.header.external_package_count)?
+        if rcnt != 0 || plen < 4 {
+            return Err(ExportError.InvalidRecord)
+        }
+        let slen = builtin.to[i64](kqx_read_u32(bytes, poff)?)
+        if 4 + slen != plen {
+            return Err(ExportError.InvalidRecord)
+        }
+        let sbytes = bytes[poff + 4..poff + 4 + slen]
+        if !kqx_validate_utf8(sbytes) {
+            return Err(ExportError.InvalidRecord)
+        }
+        self.elements_decoded += 1
+        self.bytes_decoded += builtin.to[u64](rng.bytes)
+        return Ok(from_utf8_lossy(sbytes))
+    }
+
+    /// Lazy load a single `FnSigRecord` with exact relocation & bounds checks.
+    pub fn load_fn_sig(mut self, bytes: []u8, elem_idx: u32) -> Result[FnSigRecord, ExportError] {
+        let dir = self.dir_at(KQX_SEC_FN_SIGNATURES)
+        let rng = kqx_element_range(bytes, dir, elem_idx)?
+        let (rcnt, poff, plen) = decode_reloc_header(bytes, rng, self.header.external_package_count)?
+        if plen != 60 {
+            return Err(ExportError.InvalidRecord)
+        }
+        let rec = FnSigRecord {
+            def_key: kqx_read_digest(bytes, poff)?,
+            name_reloc: kqx_read_u16(bytes, poff + 32)?,
+            link_symbol_reloc: kqx_read_u16(bytes, poff + 34)?,
+            owner_type_reloc: kqx_read_u16(bytes, poff + 36)?,
+            return_type_reloc: kqx_read_u16(bytes, poff + 38)?,
+            calling_conv: kqx_read_u8(bytes, poff + 40)?,
+            receiver_role: kqx_read_u8(bytes, poff + 41)?,
+            flags: kqx_read_u16(bytes, poff + 42)?,
+            abi_flags: kqx_read_u32(bytes, poff + 44)?,
+            guarantee_mask: kqx_read_u8(bytes, poff + 48)?,
+            positive_effect_mask: kqx_read_u8(bytes, poff + 49)?,
+            effects_of_mask: kqx_read_u16(bytes, poff + 50)?,
+            generic_count: kqx_read_u16(bytes, poff + 52)?,
+            param_count: kqx_read_u16(bytes, poff + 54)?,
+            bound_count: kqx_read_u16(bytes, poff + 56)?,
+        }
+        let rsv = kqx_read_u16(bytes, poff + 58)?
+        if rsv != 0 || rec.calling_conv > 3 || rec.receiver_role > 4 {
+            return Err(ExportError.InvalidRecord)
+        }
+        if (rec.guarantee_mask & 0xe0) != 0 || (rec.positive_effect_mask & 0xe0) != 0 {
+            return Err(ExportError.InvalidRecord)
+        }
+        if rec.name_reloc == KQX2_ABSENT_RELOC || rec.name_reloc >= rcnt {
+            return Err(ExportError.InvalidReference)
+        }
+        if rec.return_type_reloc == KQX2_ABSENT_RELOC || rec.return_type_reloc >= rcnt {
+            return Err(ExportError.InvalidReference)
+        }
+        if rec.link_symbol_reloc != KQX2_ABSENT_RELOC && rec.link_symbol_reloc >= rcnt {
+            return Err(ExportError.InvalidReference)
+        }
+        if rec.owner_type_reloc != KQX2_ABSENT_RELOC && rec.owner_type_reloc >= rcnt {
+            return Err(ExportError.InvalidReference)
+        }
+        self.elements_decoded += 1
+        self.bytes_decoded += builtin.to[u64](rng.bytes)
+        return Ok(rec)
+    }
+
+    pub fn load_type(mut self, bytes: []u8, elem_idx: u32) -> Result[TypeRecord, ExportError] {
+        let dir = self.dir_at(KQX_SEC_STRUCTURAL_TYPES)
+        let rng = kqx_element_range(bytes, dir, elem_idx)?
+        let (_, poff, plen) = decode_reloc_header(bytes, rng, self.header.external_package_count)?
+        if plen != 48 {
+            return Err(ExportError.InvalidRecord)
+        }
+        let rec = TypeRecord {
+            identity: kqx_read_digest(bytes, poff)?,
+            kind: kqx_read_u8(bytes, poff + 32)?,
+            flags: kqx_read_u8(bytes, poff + 33)?,
+            tag_bits: kqx_read_u16(bytes, poff + 34)?,
+            nominal_reloc: kqx_read_u16(bytes, poff + 36)?,
+            trait_reloc: kqx_read_u16(bytes, poff + 38)?,
+            generic_binder: kqx_read_u32(bytes, poff + 40)?,
+            callable_effects: kqx_read_u8(bytes, poff + 44)?,
+            callback_caps: kqx_read_u8(bytes, poff + 45)?,
+        }
+        if kqx_read_u16(bytes, poff + 46)? != 0 {
+            return Err(ExportError.InvalidRecord)
+        }
+        self.elements_decoded += 1
+        self.bytes_decoded += builtin.to[u64](rng.bytes)
+        return Ok(rec)
+    }
+
+    pub fn load_const(mut self, bytes: []u8, elem_idx: u32) -> Result[ConstRecord, ExportError] {
+        let dir = self.dir_at(KQX_SEC_CONSTANTS)
+        let rng = kqx_element_range(bytes, dir, elem_idx)?
+        let (_, poff, plen) = decode_reloc_header(bytes, rng, self.header.external_package_count)?
+        if plen != 44 {
+            return Err(ExportError.InvalidRecord)
+        }
+        let rec = ConstRecord {
+            identity: kqx_read_digest(bytes, poff)?,
+            type_reloc: kqx_read_u16(bytes, poff + 32)?,
+            kind: kqx_read_u8(bytes, poff + 34)?,
+            flags: kqx_read_u8(bytes, poff + 35)?,
+            int_value: kqx_read_i64(bytes, poff + 36)?,
+        }
+        if rec.flags != 0 || rec.kind > 10 {
+            return Err(ExportError.InvalidRecord)
+        }
+        self.elements_decoded += 1
+        self.bytes_decoded += builtin.to[u64](rng.bytes)
+        return Ok(rec)
+    }
+
+    pub fn load_layout(mut self, bytes: []u8, elem_idx: u32) -> Result[LayoutRecord, ExportError] {
+        let dir = self.dir_at(KQX_SEC_LAYOUT_FACTS)
+        let rng = kqx_element_range(bytes, dir, elem_idx)?
+        let (_, poff, plen) = decode_reloc_header(bytes, rng, self.header.external_package_count)?
+        if plen != 88 {
+            return Err(ExportError.InvalidRecord)
+        }
+        let rec = LayoutRecord {
+            identity: kqx_read_digest(bytes, poff)?,
+            type_reloc: kqx_read_u16(bytes, poff + 32)?,
+            repr: kqx_read_u8(bytes, poff + 34)?,
+            abi_class: kqx_read_u8(bytes, poff + 35)?,
+            size: kqx_read_u64(bytes, poff + 36)?,
+            alignment: kqx_read_u32(bytes, poff + 44)?,
+            stride: kqx_read_u64(bytes, poff + 48)?,
+            layout_digest: kqx_read_digest(bytes, poff + 56)?,
+        }
+        if rec.repr > 3 || rec.abi_class > 5 {
+            return Err(ExportError.InvalidRecord)
+        }
+        self.elements_decoded += 1
+        self.bytes_decoded += builtin.to[u64](rng.bytes)
+        return Ok(rec)
+    }
+
+    pub fn load_borrow_proj(mut self, bytes: []u8, elem_idx: u32) -> Result[BorrowProjRecord, ExportError] {
+        let dir = self.dir_at(KQX_SEC_BORROW_PROJECTIONS)
+        let rng = kqx_element_range(bytes, dir, elem_idx)?
+        let (_, poff, plen) = decode_reloc_header(bytes, rng, self.header.external_package_count)?
+        if plen != 124 {
+            return Err(ExportError.InvalidRecord)
+        }
+        let cap_b = kqx_read_u8(bytes, poff + 33)?
+        if cap_b > 1 {
+            return Err(ExportError.InvalidRecord)
+        }
+        let rec = BorrowProjRecord {
+            subject_key: kqx_read_digest(bytes, poff)?,
+            return_origin: kqx_read_u8(bytes, poff + 32)?,
+            captures_known: cap_b == 1,
+            exit_drop_mask: kqx_read_u8(bytes, poff + 34)?,
+            precondition_mask: kqx_read_u8(bytes, poff + 35)?,
+            unknown_flags: kqx_read_u16(bytes, poff + 36)?,
+            source_param: kqx_read_u16(bytes, poff + 38)?,
+            invalidation_mask: kqx_read_u8(bytes, poff + 40)?,
+            suspend_req_mask: kqx_read_u8(bytes, poff + 41)?,
+            param_count: kqx_read_u16(bytes, poff + 42)?,
+            defining_pkg: kqx_read_digest(bytes, poff + 44)?,
+            defining_sym: kqx_read_digest(bytes, poff + 76)?,
+            cap_known: kqx_read_u64(bytes, poff + 108)?,
+            cap_granted: kqx_read_u64(bytes, poff + 116)?,
+        }
+        // SDD-03 §5.11 mandatory validation
+        if (rec.precondition_mask & 0xe0) != 0
+            || (rec.exit_drop_mask & 0xf0) != 0
+            || (rec.invalidation_mask & 0x80) != 0
+            || (rec.cap_granted & (rec.cap_known ^ 0xffffffffffffffff)) != 0
+        {
+            return Err(ExportError.InvalidRecord)
+        }
+        if rec.source_param != KQX2_ABSENT_RELOC && rec.source_param >= rec.param_count {
+            return Err(ExportError.InvalidRecord)
+        }
+        self.elements_decoded += 1
+        self.bytes_decoded += builtin.to[u64](rng.bytes)
+        return Ok(rec)
+    }
+
+    pub fn load_effects(mut self, bytes: []u8, elem_idx: u32) -> Result[EffectRecord, ExportError] {
+        let dir = self.dir_at(KQX_SEC_EFFECT_FACTS)
+        let rng = kqx_element_range(bytes, dir, elem_idx)?
+        let (_, poff, plen) = decode_reloc_header(bytes, rng, self.header.external_package_count)?
+        if plen != 56 {
+            return Err(ExportError.InvalidRecord)
+        }
+        let rec = EffectRecord {
+            identity: kqx_read_digest(bytes, poff)?,
+            may_mask: kqx_read_u8(bytes, poff + 32)?,
+            unknown_mask: kqx_read_u8(bytes, poff + 33)?,
+            guarantee_mask: kqx_read_u8(bytes, poff + 34)?,
+            positive_mask: kqx_read_u8(bytes, poff + 35)?,
+            effects_of_mask: kqx_read_u16(bytes, poff + 36)?,
+            cb_io: kqx_read_u16(bytes, poff + 38)?,
+            cb_mut: kqx_read_u16(bytes, poff + 40)?,
+            cb_alloc: kqx_read_u16(bytes, poff + 42)?,
+            cb_suspend: kqx_read_u16(bytes, poff + 44)?,
+            cb_panic: kqx_read_u16(bytes, poff + 46)?,
+            may_block: kqx_read_u8(bytes, poff + 48)?,
+            trap_free: kqx_read_u8(bytes, poff + 49)?,
+            policy_version: kqx_read_u32(bytes, poff + 52)?,
+        }
+        if kqx_read_u16(bytes, poff + 50)? != 0 {
+            return Err(ExportError.InvalidRecord)
+        }
+        // Reject upper mask bits (SDD-03 §5.12)
+        if (rec.may_mask & 0xe0) != 0
+            || (rec.unknown_mask & 0xe0) != 0
+            || (rec.guarantee_mask & 0xe0) != 0
+            || (rec.positive_mask & 0xe0) != 0
+        {
+            return Err(ExportError.InvalidRecord)
+        }
+        if rec.may_block > 2 || rec.trap_free > 2 {
+            return Err(ExportError.InvalidRecord)
+        }
+        self.elements_decoded += 1
+        self.bytes_decoded += builtin.to[u64](rng.bytes)
+        return Ok(rec)
+    }
+
+    pub fn load_impl(mut self, bytes: []u8, elem_idx: u32) -> Result[ImplRecord, ExportError] {
+        let dir = self.dir_at(KQX_SEC_IMPL_RECORDS)
+        let rng = kqx_element_range(bytes, dir, elem_idx)?
+        let (_, poff, plen) = decode_reloc_header(bytes, rng, self.header.external_package_count)?
+        if plen != 116 {
+            return Err(ExportError.InvalidRecord)
+        }
+        let rec = ImplRecord {
+            impl_id: kqx_read_digest(bytes, poff)?,
+            defining_pkg: kqx_read_digest(bytes, poff + 32)?,
+            trait_reloc: kqx_read_u16(bytes, poff + 64)?,
+            receiver_type_reloc: kqx_read_u16(bytes, poff + 66)?,
+            receiver_head: kqx_read_digest(bytes, poff + 68)?,
+            polarity: kqx_read_u8(bytes, poff + 100)?,
+            flags: kqx_read_u8(bytes, poff + 101)?,
+            generic_count: kqx_read_u16(bytes, poff + 102)?,
+            trait_arg_count: kqx_read_u16(bytes, poff + 104)?,
+            bound_count: kqx_read_u16(bytes, poff + 106)?,
+            assoc_count: kqx_read_u16(bytes, poff + 108)?,
+            method_count: kqx_read_u16(bytes, poff + 110)?,
+            specialization_priority: kqx_read_u32(bytes, poff + 112)?,
+        }
+        if rec.polarity > 1 || (rec.flags & 0xf0) != 0 {
+            return Err(ExportError.InvalidRecord)
+        }
+        self.elements_decoded += 1
+        self.bytes_decoded += builtin.to[u64](rng.bytes)
+        return Ok(rec)
+    }
+}

@@ -1,0 +1,416 @@
+//! Comprehensive test suite for `QueryDb v2` red-green verification engine:
+//! 1. StableDefKey survival across session-local ID renumbering
+//! 2. Diamond DAG demand-driven execution & same-revision / green hits
+//! 3. Early-cutoff verification (leaf body edit -> 1 body check, 0 downstream re-checks)
+//! 4. Stop-on-first-changed-dep ordered verification
+//! 5. Negative dependency (`NegDep`) invalidation when missing symbol appears & disappears
+//! 6. Cycle detection (`QueryStack` rotated canonical cycle + speculative flag + wait-for DFS)
+//! 7. Cancellation & stale-ticket commit rejection
+//! 8. Payload eviction & fail-closed digest-verified rehydration
+//! 9. 10,000-query revision stress test
+package main
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.process.{exit}
+import query.{
+    EntryId,
+    QueryKey,
+    QueryKind,
+    ProjectionKind,
+    DeclKind,
+    decl_kind_tag,
+    make_stable_pkg_key,
+    make_stable_def_key,
+    instance_symbol_name,
+    InstanceKey,
+    canon_hash_str,
+    canon_hash_u64,
+    query_key_for_def,
+    query_key_for_input,
+    query_key_eq,
+    query_key_cmp,
+    digest_eq,
+    digest_is_zero,
+    fp128_eq,
+    QueryDb,
+    query_db_new,
+    query_db_with_capacity,
+    dag_executor_new,
+    DepEdge,
+    dep_value,
+    dep_projected,
+    dep_negative,
+    absence_stamp,
+    CommitOutcome,
+    QueryFailure,
+    is_state_verified,
+}
+
+fn require(cond: bool, msg: String) -> void {
+    if !cond {
+        println("FAIL: " + msg)
+        exit(1)
+    }
+}
+
+fn test_stable_keys_survive_renumbering() -> void {
+    let pkg = make_stable_pkg_key("app", "app", "local", "0.1.0", "", "")
+    let k1 = make_stable_def_key(pkg, "mod_a", decl_kind_tag(DeclKind.Function), "compute", 0)
+    let k2 = make_stable_def_key(pkg, "mod_a", decl_kind_tag(DeclKind.Function), "compute", 0)
+    let k3 = make_stable_def_key(pkg, "mod_b", decl_kind_tag(DeclKind.Function), "compute", 0)
+    require(digest_eq(k1.digest, k2.digest), "identical logical def must produce identical StableDefKey")
+    require(!digest_eq(k1.digest, k3.digest), "different owner chain must produce distinct StableDefKey")
+
+    // Different session-local DefId (1 vs 9999) still carry identical stable digest!
+    let q1 = query_key_for_def(QueryKind.DefSig, 1, k1)
+    let q2 = query_key_for_def(QueryKind.DefSig, 9999, k2)
+    require(digest_eq(q1.stable, q2.stable), "stable digest must survive DefId renumbering")
+
+    // Instance symbol is deterministic and prefixed with __kova_mono_
+    let ik = InstanceKey {
+        definition: k1,
+        type_args: canon_hash_str("type-args", "i64"),
+        comptime_args: canon_hash_str("ct-args", ""),
+        effect_args: canon_hash_str("effect-args", "pure"),
+        impl_evidence: canon_hash_str("impl-ev", ""),
+        target_abi: canon_hash_str("target", "arm64-darwin"),
+    }
+    let sym1 = instance_symbol_name(ik)
+    let sym2 = instance_symbol_name(ik)
+    require(sym1 == sym2, "mono symbol must be deterministic")
+    require(sym1.len() == 12 + 64, "mono symbol length must be prefix + 64 hex chars")
+    println("  [OK] stable_keys_survive_renumbering")
+}
+
+fn test_diamond_dag_and_early_cutoff() -> void {
+    let mut db = query_db_new()
+    let mut dag = dag_executor_new()
+
+    // Diamond:
+    //   input_leaf (10)
+    //     -> body_leaf (bias 0, is_body=true)
+    //       -> left_cutoff  (mode 2: clamps 0 vs nonzero!)
+    //       -> right_cutoff (mode 2: clamps 0 vs nonzero!)
+    //         -> downstream_root (sum of left_cutoff + right_cutoff)
+    let inp_leaf = db.set_input_i64(query_key_for_input(1, canon_hash_str("in", "leaf")), 10)
+    let body_leaf = db.intern_entry(query_key_for_def(QueryKind.DefBodyHir, 1, make_stable_def_key(make_stable_pkg_key("p", "p", "l", "1", "", ""), "", 0, "leaf", 0)))
+    let left_node = db.intern_entry(query_key_for_def(QueryKind.DefSig, 2, make_stable_def_key(make_stable_pkg_key("p", "p", "l", "1", "", ""), "", 0, "left", 0)))
+    let right_node = db.intern_entry(query_key_for_def(QueryKind.DefSig, 3, make_stable_def_key(make_stable_pkg_key("p", "p", "l", "1", "", ""), "", 0, "right", 0)))
+    let root_node = db.intern_entry(query_key_for_def(QueryKind.DefPirSummary, 4, make_stable_def_key(make_stable_pkg_key("p", "p", "l", "1", "", ""), "", 0, "root", 0)))
+
+    let d_body: [1]EntryId = [inp_leaf]
+    let d_lr: [1]EntryId = [body_leaf]
+    let d_root: [2]EntryId = [left_node, right_node]
+    dag.register(body_leaf, d_body.as_slice(), 0, 0, true, 100)
+    dag.register(left_node, d_lr.as_slice(), 2, 0, false, 200)
+    dag.register(right_node, d_lr.as_slice(), 2, 0, false, 300)
+    dag.register(root_node, d_root.as_slice(), 0, 0, true, 400)
+
+    // Revision 1: Cold build
+    let _ = dag.demand(mut db, root_node)
+    require(db.get_node(root_node).payload_value == 2, "diamond initial value must be 1+1=2")
+    require(db.stats.exec_count == 4, "cold diamond must execute exactly 4 providers")
+    require(db.stats.body_typecheck_executions == 2, "cold diamond must check body_leaf and root")
+    let rev1_root_changed = db.get_node(root_node).changed_at.value
+    let rev1_left_changed = db.get_node(left_node).changed_at.value
+
+    // Revision 1 repeat: Same-revision cache hit
+    let prev_exec = db.stats.exec_count
+    let _ = dag.demand(mut db, root_node)
+    require(db.stats.exec_count == prev_exec, "same-revision demand must execute 0 providers")
+    require(db.stats.same_revision_hits >= 1, "same-revision hit counter must increment")
+
+    // Revision 2: No-op revision (no input changed)
+    let _ = db.begin_revision()
+    let _ = dag.demand(mut db, root_node)
+    require(db.stats.exec_count == prev_exec, "no-op revision must execute 0 providers")
+    require(db.stats.green_verifications >= 4, "no-op revision must verify green")
+
+    // Revision 3: Leaf body edit (10 -> 42): left & right STILL clamp to 1!
+    // Early cutoff MUST fire on BOTH left and right, so root MUST NOT recompute!
+    let _ = db.begin_revision()
+    db.stats.body_typecheck_executions = 0
+    db.stats.early_cutoffs = 0
+    let exec_before_edit = db.stats.exec_count
+    let _ = db.set_input_i64(query_key_for_input(1, canon_hash_str("in", "leaf")), 42)
+    let _ = dag.demand(mut db, root_node)
+
+    require(db.get_node(body_leaf).payload_value == 42, "body_leaf must reflect 42")
+    require(db.get_node(left_node).changed_at.value == rev1_left_changed, "left_node changed_at must be backdated!")
+    require(db.get_node(root_node).changed_at.value == rev1_root_changed, "root_node changed_at must stay unchanged!")
+    require(db.stats.body_typecheck_executions == 1, "leaf body edit must trigger EXACTLY 1 body check (body_leaf only, 0 downstream!)")
+    require(db.stats.early_cutoffs == 2, "both left and right must early-cutoff!")
+    require(db.stats.exec_count - exec_before_edit == 3, "only body_leaf + left + right run; root skipped!")
+    require(db.stats.first_changed_dep_stops >= 1, "verifier must stop on first changed dep!")
+
+    // Revision 4: Leaf body edit (42 -> 0): now left & right change 1 -> 0, so root recomputes!
+    let _ = db.begin_revision()
+    let _ = db.set_input_i64(query_key_for_input(1, canon_hash_str("in", "leaf")), 0)
+    let _ = dag.demand(mut db, root_node)
+    require(db.get_node(root_node).payload_value == 0, "root must update to 0 when clamp flips")
+    require(db.get_node(root_node).changed_at.value == 4, "root changed_at must advance to rev 4")
+    println("  [OK] diamond_dag_and_early_cutoff (body_checks=1, downstream=0, early_cutoffs=2)")
+}
+
+fn test_negative_dependency_invalidation() -> void {
+    let mut db = query_db_new()
+    let lookup_d = canon_hash_str("lookup", "pkg_a::missing_helper")
+    let ns_d = canon_hash_str("ns", "pkg_a")
+    let pol_d = canon_hash_str("policy", "default")
+    let ctx_d = canon_hash_str("ctx", "root")
+
+    // Symbol initially absent
+    let abs1 = absence_stamp(lookup_d, ns_d, pol_d, ctx_d, db.current_revision())
+    require(!digest_is_zero(abs1.digest), "absence stamp must NEVER be zero digest")
+    let scope_inp = db.set_input(
+        query_key_for_input(10, lookup_d),
+        abs1.digest,
+        0,
+        false // absent!
+    )
+
+    let resolver = db.intern_entry(query_key_for_def(QueryKind.LookupName, 10, make_stable_def_key(make_stable_pkg_key("p", "p", "l", "1", "", ""), "", 0, "resolve_helper", 0)))
+    let t1 = match db.begin_compute(resolver, false) {
+        Ok(t) => t,
+        Err(_) => { require(false, "unexpected cycle"); return },
+    }
+    let neg_deps: [1]DepEdge = [dep_negative(scope_inp, lookup_d, abs1.digest)]
+    let empty_deps: [0]DepEdge = []
+    let _ = db.commit_value(resolver, t1, canon_hash_str("resolved", "fallback"), empty_deps.as_slice(), neg_deps.as_slice(), 100, true)
+    require(db.stats.negative_edges_recorded == 1, "must record 1 negative edge")
+
+    // Revision 2: symbol still absent -> stays GREEN!
+    let _ = db.begin_revision()
+    let _ = db.try_mark_green(scope_inp)
+    require(db.try_mark_green(resolver), "unchanged negative dep must stay green")
+    require(db.stats.neg_invalidations == 0, "no neg invalidation when symbol stays absent")
+
+    // Revision 3: symbol APPEARS -> MUST invalidate!
+    let _ = db.begin_revision()
+    let pres_d = canon_hash_str("present", "pkg_a::missing_helper=fn()")
+    let _ = db.set_input(query_key_for_input(10, lookup_d), pres_d, 777, true)
+    require(!db.try_mark_green(resolver), "negative dep MUST turn red when symbol appears")
+    require(db.stats.neg_invalidations == 1, "neg_invalidations must be 1")
+
+    // Recompute fallback -> real symbol
+    let t2 = match db.begin_compute(resolver, false) {
+        Ok(t) => t,
+        Err(_) => { require(false, "unexpected cycle"); return },
+    }
+    let pos_deps: [1]DepEdge = [dep_value(scope_inp, pres_d)]
+    let empty_neg: [0]DepEdge = []
+    let _ = db.commit_value(resolver, t2, pres_d, pos_deps.as_slice(), empty_neg.as_slice(), 777, true)
+    require(db.get_node(resolver).payload_value == 777, "resolver must pick newly appeared symbol")
+
+    // Reverse mutation (Rev 4): symbol removed again -> red & restores fallback!
+    let _ = db.begin_revision()
+    let _ = db.set_input(query_key_for_input(10, lookup_d), abs1.digest, 0, false)
+    require(!db.try_mark_green(resolver), "removing symbol must invalidate positive edge")
+    println("  [OK] negative_dependency_invalidation (neg_invalidations=1)")
+}
+
+fn test_cycle_detection() -> void {
+    let mut db = query_db_new()
+    let pkg = make_stable_pkg_key("p", "p", "l", "1", "", "")
+    let e_a = db.intern_entry(query_key_for_def(QueryKind.DefSig, 1, make_stable_def_key(pkg, "", 0, "alpha", 0)))
+    let e_b = db.intern_entry(query_key_for_def(QueryKind.DefSig, 2, make_stable_def_key(pkg, "", 0, "beta", 0)))
+    let e_c = db.intern_entry(query_key_for_def(QueryKind.DefSig, 3, make_stable_def_key(pkg, "", 0, "gamma", 0)))
+
+    // Local QueryStack cycle: A -> B -> C -> A
+    let _ = db.begin_compute(e_a, false)
+    let _ = db.begin_compute(e_b, true) // speculative verification edge
+    let _ = db.begin_compute(e_c, false)
+    match db.begin_compute(e_a, false) {
+        Ok(_) => require(false, "cycle A->B->C->A must be detected"),
+        Err(cyc) => {
+            require(cyc.detected, "cycle diagnostic detected flag must be true")
+            require(cyc.speculative, "speculative verification edge must be flagged")
+            require(cyc.keys.len() == 3, "cycle length must be 3")
+            // Verify canonical rotation to lexicographically least QueryKey
+            let k0 = cyc.keys.index_get(0)
+            let k1 = cyc.keys.index_get(1)
+            let k2 = cyc.keys.index_get(2)
+            require(query_key_cmp(k0, k1) <= 0 && query_key_cmp(k0, k2) <= 0, "cycle must rotate to least key")
+        },
+    }
+    db.pop_stack()
+    db.pop_stack()
+    db.pop_stack()
+
+    // Coordinator wait-for graph cycle detection (2-ticket & 3-ticket & self-edge)
+    match db.add_wait_edge(10, 10, false) {
+        Ok(_) => require(false, "self-edge must fail with Cycle"),
+        Err(QueryFailure.Cycle) => {},
+        Err(_) => require(false, "wrong failure kind"),
+    }
+    let _ = db.add_wait_edge(1, 2, false)
+    let _ = db.add_wait_edge(2, 3, false)
+    match db.add_wait_edge(3, 1, false) {
+        Ok(_) => require(false, "3-ticket wait cycle must be rejected"),
+        Err(QueryFailure.Cycle) => {},
+        Err(_) => require(false, "wrong failure kind"),
+    }
+    db.remove_wait_edges_for(2)
+    match db.add_wait_edge(3, 1, false) {
+        Ok(_) => {},
+        Err(_) => require(false, "after breaking cycle, wait edge must succeed"),
+    }
+    require(db.stats.cycles_detected >= 3, "cycles_detected counter must track all cycles")
+    println("  [OK] cycle_detection (local + speculative + wait-for DFS)")
+}
+
+fn test_cancellation_and_stale_commit_rejection() -> void {
+    let mut db = query_db_new()
+    let pkg = make_stable_pkg_key("p", "p", "l", "1", "", "")
+    let e = db.intern_entry(query_key_for_def(QueryKind.DefBodyHir, 1, make_stable_def_key(pkg, "", 0, "slow_fn", 0)))
+    let empty_d: [0]DepEdge = []
+
+    // Ticket from revision 1 superseded by revision 2
+    let old_ticket = match db.begin_compute(e, false) {
+        Ok(t) => t,
+        Err(_) => { require(false, "unexpected cycle"); return },
+    }
+    let _ = db.begin_revision()
+    let stale_outcome = db.commit_value(e, old_ticket, canon_hash_str("v", "stale"), empty_d.as_slice(), empty_d.as_slice(), 999, true)
+    match stale_outcome {
+        CommitOutcome.Superseded => {},
+        _ => require(false, "stale ticket MUST be rejected with Superseded"),
+    }
+    require(db.stats.stale_commits_rejected == 1, "stale_commits_rejected must be 1")
+
+    // Explicitly cancelled ticket in current revision MUST also be rejected
+    let t2 = match db.begin_compute(e, false) {
+        Ok(t) => t,
+        Err(_) => { require(false, "unexpected cycle"); return },
+    }
+    require(db.cancel_ticket(e, t2), "cancel_ticket must succeed")
+    let cancel_outcome = db.commit_value(e, t2, canon_hash_str("v", "cancelled"), empty_d.as_slice(), empty_d.as_slice(), 888, true)
+    match cancel_outcome {
+        CommitOutcome.Superseded => {},
+        _ => require(false, "cancelled ticket MUST be rejected"),
+    }
+    require(db.stats.stale_commits_rejected == 2, "stale_commits_rejected must be 2")
+    require(db.stats.cancellations_requested == 1, "cancellations_requested must be 1")
+    println("  [OK] cancellation_and_stale_commit_rejection")
+}
+
+fn test_eviction_and_rehydration() -> void {
+    let mut db = query_db_new()
+    let pkg = make_stable_pkg_key("p", "p", "l", "1", "", "")
+    let e = db.intern_entry(query_key_for_def(QueryKind.DefPirSummary, 5, make_stable_def_key(pkg, "", 0, "heavy", 0)))
+    let empty_d: [0]DepEdge = []
+    let good_d = canon_hash_str("pir", "valid_blob_v1")
+
+    let t1 = match db.begin_compute(e, false) {
+        Ok(t) => t,
+        Err(_) => { require(false, "unexpected cycle"); return },
+    }
+    let _ = db.commit_value(e, t1, good_d, empty_d.as_slice(), empty_d.as_slice(), 12345, true)
+    let saved_changed_at = db.get_node(e).changed_at.value
+
+    // Evict payload: metadata stays Verified & green!
+    require(db.evict_payload(e), "evict_payload must succeed")
+    require(!db.get_node(e).payload_resident, "payload must be marked non-resident")
+    require(is_state_verified(db.get_node(e).state), "evicted entry stays Verified")
+    require(db.get_node(e).changed_at.value == saved_changed_at, "eviction cannot alter changed_at")
+
+    // Corrupt rehydration MUST fail closed!
+    let bad_d = canon_hash_str("pir", "corrupt_blob")
+    match db.rehydrate_payload(e, bad_d, 999, true) {
+        Ok(_) => require(false, "corrupt rehydration MUST fail"),
+        Err(QueryFailure.InvalidArtifact) => {},
+        Err(_) => require(false, "wrong error for corrupt rehydration"),
+    }
+    require(db.stats.corrupt_artifacts_rejected == 1, "corrupt_artifacts_rejected must be 1")
+    require(!db.get_node(e).payload_resident, "failed rehydration leaves payload non-resident")
+
+    // Valid rehydration succeeds & preserves changed_at!
+    let _ = db.begin_revision()
+    match db.rehydrate_payload(e, good_d, 12345, true) {
+        Ok(ok) => require(ok, "valid rehydration must return Ok(true)"),
+        Err(_) => require(false, "valid rehydration failed"),
+    }
+    require(db.get_node(e).payload_resident, "payload must be resident after rehydration")
+    require(db.get_node(e).payload_value == 12345, "rehydrated value must match")
+    require(db.get_node(e).changed_at.value == saved_changed_at, "rehydration must preserve changed_at")
+    require(db.stats.hydrations == 1, "hydrations counter must be 1")
+    println("  [OK] eviction_and_rehydration")
+}
+
+fn test_10000_query_stress() -> void {
+    let n: i64 = 10000
+    let mut db = query_db_with_capacity(n + 16)
+    let empty_d: [0]DepEdge = []
+    let pkg = make_stable_pkg_key("stress", "stress", "local", "1.0", "", "")
+
+    // Revision 1: populate 10,000 verified query nodes in a chain-of-inputs
+    let mut i: i64 = 0
+    while i < n {
+        let dk = make_stable_def_key(pkg, "", 0, "q", builtin.lossy_to[u64](i))
+        let k = query_key_for_def(QueryKind.DefSig, builtin.truncate[u32](i), dk)
+        let eid = db.intern_entry(k)
+        let t = match db.begin_compute(eid, false) {
+            Ok(tk) => tk,
+            Err(_) => { require(false, "stress cycle"); return },
+        }
+        let d = canon_hash_u64("stress-val", builtin.lossy_to[u64](i))
+        let _ = db.commit_value(eid, t, d, empty_d.as_slice(), empty_d.as_slice(), i, true)
+        i += 1
+    }
+    require(db.node_count() == n, "must have 10,000 nodes")
+    require(db.stats.exec_count == 10000, "rev 1 must execute 10,000 nodes")
+
+    // Revision 2: re-check all 10,000 nodes with unchanged deps -> 10,000 green hits, 0 recomputes!
+    let _ = db.begin_revision()
+    let prev_exec = db.stats.exec_count
+    i = 0
+    while i < n {
+        require(db.try_mark_green(builtin.truncate[u32](i)), "stress node must stay green")
+        i += 1
+    }
+    require(db.stats.exec_count == prev_exec, "rev 2 must execute 0 nodes")
+    require(db.stats.green_verifications == 10000, "rev 2 must have 10,000 green verifications")
+
+    // Revision 3: force recompute of 1 node with SAME digest -> early_cutoff!
+    let _ = db.begin_revision()
+    let target: EntryId = 5432
+    let t = match db.begin_compute(target, false) {
+        Ok(tk) => tk,
+        Err(_) => { require(false, "stress cycle"); return },
+    }
+    let same_d = canon_hash_u64("stress-val", 5432)
+    let outcome = db.commit_value(target, t, same_d, empty_d.as_slice(), empty_d.as_slice(), 5432, true)
+    match outcome {
+        CommitOutcome.EarlyCutoff => {},
+        _ => require(false, "unchanged stress node must early-cutoff"),
+    }
+    require(db.stats.early_cutoffs == 1, "early_cutoffs must be 1")
+    require(db.get_node(target).changed_at.value == 1, "changed_at must remain 1")
+
+    // Permanent zero regression gates (SDD-03 §9.1)
+    require(db.stats.merge_from_calls == 0, "merge_from_calls must ALWAYS be 0")
+    require(db.stats.export_rows_copied == 0, "export_rows_copied must ALWAYS be 0")
+
+    println("METRICS: nodes=" + fmt_i64(db.node_count())
+        + " exec_count=" + fmt_u64(db.stats.exec_count)
+        + " green_hits=" + fmt_u64(db.stats.green_hits)
+        + " early_cutoffs=" + fmt_u64(db.stats.early_cutoffs)
+        + " neg_invalidations=" + fmt_u64(db.stats.neg_invalidations)
+        + " hydrations=" + fmt_u64(db.stats.hydrations)
+        + " merge_from_calls=" + fmt_u64(db.stats.merge_from_calls)
+        + " export_rows_copied=" + fmt_u64(db.stats.export_rows_copied))
+    println("  [OK] 10000_query_stress")
+}
+
+fn main() -> void {
+    println("=== SW1 Test Suite 1: QueryDb v2 Red-Green Engine ===")
+    test_stable_keys_survive_renumbering()
+    test_diamond_dag_and_early_cutoff()
+    test_negative_dependency_invalidation()
+    test_cycle_detection()
+    test_cancellation_and_stale_commit_rejection()
+    test_eviction_and_rehydration()
+    test_10000_query_stress()
+    println("PASS: test_query_db_red_green (7/7)")
+}

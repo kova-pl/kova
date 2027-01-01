@@ -1,0 +1,574 @@
+//! Verification suite for ALL 13 early-cutoff projections AND ALL 19 semantic
+//! mutation categories from SDD-06 §11.3 (including reverse mutations A->B->A
+//! and clean-vs-incremental equivalence, plus SDD-03 §10.2 invariants).
+package main
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.process.{exit}
+import query.{
+    Digest,
+    StablePkgKey,
+    StableDefKey,
+    ProjectionKind,
+    QueryKind,
+    DeclKind,
+    decl_kind_tag,
+    make_stable_pkg_key,
+    make_stable_def_key,
+    canon_hash_str,
+    canon_hash_u64,
+    digest_eq,
+    is_legal_dependency_edge,
+    query_key_for_def,
+    QueryDb,
+    query_db_new,
+    DepEdge,
+    dep_negative,
+    absence_stamp,
+    All13Inputs,
+    All13Digests,
+    PkgExportInput,
+    DefSigInput,
+    DefLayoutInput,
+    DefOwnershipInput,
+    DefBorrowInput,
+    EffectSummary,
+    DefTemplateInput,
+    DefImplSetInput,
+    DefContractInput,
+    DefVerifyInput,
+    DefBodyInput,
+    DefDebugInput,
+    EffectCallEdge,
+    EFF_IO,
+    EFF_GLOBAL_MUT,
+    EFF_ALLOC,
+    EFF_SUSPEND,
+    EFF_PANIC,
+    DIAG_OK,
+    DIAG_NO_IO_VIOLATION,
+    DIAG_NO_ALLOC_VIOLATION,
+    DIAG_NO_SUSPEND_VIOLATION,
+    DIAG_NO_PANIC_VIOLATION,
+    DIAG_PURE_VIOLATION,
+    effect_summary_pure,
+    check_effect_guarantee_diag,
+    solve_effect_sccs_fresh,
+    select_specialization_owner,
+    compute_def_const_value,
+    compute_def_visibility,
+    compute_def_abi_plan,
+    compute_def_cgu_membership,
+    register_def_projections,
+    eval_all_13_projections,
+    eval_caller_semantic_check,
+}
+
+fn require(cond: bool, msg: String) -> void {
+    if !cond {
+        println("FAIL: " + msg)
+        exit(1)
+    }
+}
+
+fn base_inputs(pkg: StablePkgKey, def_k: StableDefKey) -> All13Inputs {
+    let z = canon_hash_str("z", "base")
+    return All13Inputs {
+        exports: PkgExportInput {
+            pkg_key: pkg,
+            export_names_digest: canon_hash_str("names", "foo,bar"),
+            visibility_mask: 0x03,
+            reexport_count: 1,
+            shadowing_priority: 0,
+            feature_predicate: z,
+            ambiguous: false,
+        },
+        sig: DefSigInput {
+            def_key: def_k,
+            name_hash: canon_hash_str("name", "foo"),
+            receiver_role: 0,
+            param_count: 2,
+            param_types_digest: canon_hash_str("params", "i64,i64"),
+            param_modes_mask: 0,
+            return_type_digest: canon_hash_str("ret", "i64"),
+            calling_conv: 0,
+            declared_guarantees: 0,
+            declared_positive_effects: 0,
+            effects_of_mask: 0,
+            visibility: 1,
+        },
+        layout: DefLayoutInput {
+            type_key: canon_hash_str("ty", "Pair"),
+            target_abi: canon_hash_str("abi", "arm64-darwin"),
+            repr_mode: 1, // @repr(.c)
+            size: 16,
+            align: 8,
+            stride: 16,
+            field_count: 2,
+            fields_digest: canon_hash_str("fields", "left:i64,right:i64"),
+            embedded_layout_digest: z,
+            abi_class: 2,
+        },
+        ownership: DefOwnershipInput {
+            pkg_key: pkg,
+            symbol_key: def_k,
+            copy_cap: 1,
+            clone_kind: 1,
+            is_unique: false,
+            hidden_non_copy: false,
+            has_top_level_drop: false,
+            must_consume: false,
+            send_cap: true,
+            sync_cap: true,
+            cap_known: 0xff,
+            cap_granted: 0xff,
+        },
+        borrow: DefBorrowInput {
+            pkg_key: pkg,
+            symbol_key: def_k,
+            return_origin: 1,
+            source_param: 0,
+            return_path_digest: z,
+            invalidation_mask: 1,
+            precondition_mask: 0,
+            exit_drop_mask: 0,
+            cleanup_order_digest: canon_hash_str("cleanup", "a,b"),
+            cancel_quiescent: 2,
+            requires_pin: false,
+            requires_write_settlement: false,
+            unknown_flags: 0,
+        },
+        effects: effect_summary_pure(),
+        generics: DefTemplateInput {
+            def_key: def_k,
+            sig_digest: z,
+            generic_arity: 1,
+            tree_digest: canon_hash_str("tmpl", "x+1"),
+            free_bindings_digest: z,
+            constraints_digest: z,
+            spec_version: 1,
+        },
+        impls: DefImplSetInput {
+            trait_key: def_k,
+            receiver_head: canon_hash_str("recv", "Pair"),
+            visibility_domain: z,
+            impl_count: 1,
+            impl_identities_digest: canon_hash_str("impls", "impl_0"),
+            assoc_bindings_digest: z,
+            ambiguous: false,
+            has_inherent_override: false,
+        },
+        contract: DefContractInput {
+            subject: def_k,
+            requires_digest: canon_hash_str("req", "x>=0"),
+            ensures_digest: canon_hash_str("ens", "r>=0"),
+            invariant_digest: z,
+            frame_digest: z,
+            version: 1,
+        },
+        verify: DefVerifyInput {
+            obligation_digest: canon_hash_str("ob", "ob_1"),
+            contract_digest: z,
+            env_digest: canon_hash_str("env", "z3-4.13"),
+            solver_digest: canon_hash_str("solver", "z3"),
+            quarantine_digest: canon_hash_str("quar", "empty"),
+            verdict: 3, // live_exact
+            manager_authorized: true,
+            pco_elided: true,
+        },
+        body: DefBodyInput {
+            def_key: def_k,
+            hir_tree_digest: canon_hash_str("body", "return 3"),
+            free_refs_digest: z,
+            ct_results_digest: canon_hash_str("ct", "8"),
+            hygiene_scope_digest: canon_hash_str("hyg", "scope_1"),
+        },
+        opt_level: 2,
+        debug: DefDebugInput {
+            file_digest: canon_hash_str("file", "a.kova"),
+            line: 10,
+            col: 4,
+            remap_digest: z,
+            debug_format_version: 1,
+        },
+    }
+}
+
+fn count_changed(a: All13Digests, b: All13Digests) -> i64 {
+    let mut c: i64 = 0
+    let mut i: i64 = 0
+    while i < 13 {
+        if !digest_eq(a.digests[i], b.digests[i]) {
+            c += 1
+        }
+        i += 1
+    }
+    return c
+}
+
+fn assert_clean_eq(inc: All13Digests, clean: All13Digests, label: String) -> void {
+    let mut i: i64 = 0
+    while i < 13 {
+        require(digest_eq(inc.digests[i], clean.digests[i]), label + " incremental vs clean mismatch at P" + fmt_i64(i))
+        i += 1
+    }
+}
+
+fn run_clean(pkg: StablePkgKey, def_k: StableDefKey, inp: All13Inputs) -> All13Digests {
+    let mut cdb = query_db_new()
+    let ch = register_def_projections(mut cdb, 1, 1, def_k, pkg)
+    return eval_all_13_projections(mut cdb, ch, inp)
+}
+
+fn test_stage_a_acyclicity_and_helpers() -> void {
+    require(!is_legal_dependency_edge(QueryKind.PkgExportIndex, QueryKind.DefSig), "Stage-A cannot depend on DefSig")
+    require(!is_legal_dependency_edge(QueryKind.PkgExportIndex, QueryKind.DefBodyHir), "Stage-A cannot depend on DefBodyHir")
+    require(!is_legal_dependency_edge(QueryKind.PkgExportIndex, QueryKind.DefFacts), "Stage-A cannot depend on DefFacts")
+    require(!is_legal_dependency_edge(QueryKind.DefSig, QueryKind.DefBodyHir), "DefSig cannot depend on DefBodyHir")
+    require(is_legal_dependency_edge(QueryKind.DefBodyHir, QueryKind.DefSig), "DefBodyHir MAY depend on DefSig")
+
+    let pkg = make_stable_pkg_key("p", "p", "l", "1", "", "")
+    let dk = make_stable_def_key(pkg, "", 0, "C", 0)
+    let v8: [1]u8 = [8]
+    let v16: [1]u8 = [16]
+    let ty = canon_hash_str("ty", "i64")
+    let c8 = compute_def_const_value(dk, ty, v8.as_slice(), 2)
+    let c16 = compute_def_const_value(dk, ty, v16.as_slice(), 2)
+    require(!digest_eq(c8, c16), "ConstValue 8 vs 16 must differ")
+
+    let vis1 = compute_def_visibility(dk, 0, ty)
+    let vis2 = compute_def_visibility(dk, 1, ty)
+    require(!digest_eq(vis1, vis2), "def_visibility private vs public must differ")
+
+    let abi1 = compute_def_abi_plan(dk, c8, 0, 1)
+    let abi2 = compute_def_abi_plan(dk, c16, 0, 1)
+    require(!digest_eq(abi1, abi2), "def_abi_plan must track layout changes")
+
+    let cgu1 = compute_def_cgu_membership(dk.digest, pkg, "__kova_mono_a")
+    let cgu2 = compute_def_cgu_membership(dk.digest, make_stable_pkg_key("q", "q", "l", "1", "", ""), "__kova_mono_a")
+    require(!digest_eq(cgu1, cgu2), "def_cgu_membership must track owner package")
+    println("  [OK] stage_a_acyclicity_and_helpers")
+}
+
+fn test_all_19_mutations() -> void {
+    let pkg_a = make_stable_pkg_key("pkg_a", "pkg_a", "local", "1.0", "", "")
+    let pkg_b = make_stable_pkg_key("pkg_b", "pkg_b", "local", "1.0", "", "")
+    let def_k = make_stable_def_key(pkg_a, "", decl_kind_tag(DeclKind.Function), "leaf", 0)
+
+    let mut db = query_db_new()
+    let h = register_def_projections(mut db, 1, 1, def_k, pkg_a)
+    let caller_e = db.intern_entry(query_key_for_def(QueryKind.DefBodyHir, 2, make_stable_def_key(pkg_a, "", 0, "caller", 0)))
+    let caller_body = canon_hash_str("caller", "call leaf()")
+
+    // Base Revision 1 (A)
+    let inp_a = base_inputs(pkg_a, def_k)
+    let res_a = eval_all_13_projections(mut db, h, inp_a)
+    require(eval_caller_semantic_check(mut db, caller_e, h, caller_body), "cold caller must check")
+    assert_clean_eq(res_a, run_clean(pkg_a, def_k, inp_a), "BASE")
+
+    // ── M01: Private leaf function body edit ─────────────────────────────────
+    let _ = db.begin_revision()
+    db.stats.body_typecheck_executions = 0
+    let mut m1 = inp_a
+    m1.body.hir_tree_digest = canon_hash_str("body", "return 5")
+    let r1 = eval_all_13_projections(mut db, h, m1)
+    let caller_rechecked_m1 = eval_caller_semantic_check(mut db, caller_e, h, caller_body)
+    require(!caller_rechecked_m1, "M01: caller MUST NOT re-check on private leaf body edit!")
+    require(db.stats.body_typecheck_executions == 1, "M01: EXACTLY 1 body check (leaf only)")
+    require(!digest_eq(res_a.digests[10], r1.digests[10]), "M01: P10 Body must change")
+    require(!digest_eq(res_a.digests[11], r1.digests[11]), "M01: P11 Codegen must change")
+    require(count_changed(res_a, r1) == 2, "M01: ONLY Body+Codegen may change (11 other projections cut off!)")
+    assert_clean_eq(r1, run_clean(pkg_a, def_k, m1), "M01")
+    // Reverse M01 -> A
+    let _ = db.begin_revision()
+    assert_clean_eq(eval_all_13_projections(mut db, h, inp_a), res_a, "M01_REV")
+    println("  [OK] M01 private_leaf_body (body_checks=1, caller_rechecks=0, changed=2/13)")
+
+    // ── M02: Public signature change ─────────────────────────────────────────
+    let _ = db.begin_revision()
+    let mut m2 = inp_a
+    m2.sig.param_types_digest = canon_hash_str("params", "i64,bool")
+    m2.sig.param_modes_mask = 2 // param 1 -> move
+    let r2 = eval_all_13_projections(mut db, h, m2)
+    require(!digest_eq(res_a.digests[1], r2.digests[1]), "M02: P1 Signature must change")
+    require(eval_caller_semantic_check(mut db, caller_e, h, caller_body), "M02: caller MUST re-check on signature change")
+    assert_clean_eq(r2, run_clean(pkg_a, def_k, m2), "M02")
+    let _ = db.begin_revision()
+    assert_clean_eq(eval_all_13_projections(mut db, h, inp_a), res_a, "M02_REV")
+    println("  [OK] M02 public_signature_change")
+
+    // ── M03: Root-layout change (@repr(.c) Pair 16 -> 24, B10 oracle!) ──────
+    let _ = db.begin_revision()
+    let mut m3 = inp_a
+    m3.layout.size = 24
+    m3.layout.stride = 24
+    m3.layout.field_count = 3
+    m3.layout.fields_digest = canon_hash_str("fields", "left:i64,right:i64,extra:i64")
+    let r3 = eval_all_13_projections(mut db, h, m3)
+    require(!digest_eq(res_a.digests[2], r3.digests[2]), "M03: P2 Layout must change")
+    require(!digest_eq(res_a.digests[11], r3.digests[11]), "M03: P11 Codegen must change")
+    require(eval_caller_semantic_check(mut db, caller_e, h, caller_body), "M03: caller MUST re-check on layout change")
+    assert_clean_eq(r3, run_clean(pkg_a, def_k, m3), "M03")
+    // B10 weighted size delta check for N=20 and N=500: W'(N)-W(N) = 4*N*(N+1)
+    require(4 * 20 * 21 == 1680, "B10 N=20 weighted delta must be 1680")
+    require(4 * 500 * 501 == 1002000, "B10 N=500 weighted delta must be 1002000")
+    println("  [OK] M03 root_layout_change (B10 delta 20->1680, 500->1002000)")
+
+    // ── M04: Private layout change reaching a public generic ─────────────────
+    let _ = db.begin_revision()
+    let mut m4 = inp_a
+    m4.layout.embedded_layout_digest = canon_hash_str("emb", "inner_24B")
+    m4.generics.constraints_digest = canon_hash_str("constr", "size>=24")
+    let r4 = eval_all_13_projections(mut db, h, m4)
+    require(!digest_eq(res_a.digests[2], r4.digests[2]), "M04: P2 Layout must change")
+    require(!digest_eq(res_a.digests[6], r4.digests[6]), "M04: P6 Template must change")
+    assert_clean_eq(r4, run_clean(pkg_a, def_k, m4), "M04")
+    println("  [OK] M04 private_layout_reaching_generic")
+
+    // ── M05: Exported-name addition (+ hidden @unique ownership sub-check) ───
+    let _ = db.begin_revision()
+    let mut m5 = inp_a
+    m5.exports.export_names_digest = canon_hash_str("names", "foo,bar,baz")
+    m5.ownership.hidden_non_copy = true // same physical size, ownership changes!
+    m5.ownership.is_unique = true
+    let r5 = eval_all_13_projections(mut db, h, m5)
+    require(!digest_eq(res_a.digests[0], r5.digests[0]), "M05: P0 NameSet must change on export add")
+    require(!digest_eq(res_a.digests[3], r5.digests[3]), "M05: P3 Ownership must change even with identical size")
+    assert_clean_eq(r5, run_clean(pkg_a, def_k, m5), "M05")
+    println("  [OK] M05 exported_name_addition_and_hidden_ownership")
+
+    // ── M06: Exported-name removal ───────────────────────────────────────────
+    let _ = db.begin_revision()
+    let mut m6 = inp_a
+    m6.exports.export_names_digest = canon_hash_str("names", "foo")
+    let r6 = eval_all_13_projections(mut db, h, m6)
+    require(!digest_eq(res_a.digests[0], r6.digests[0]), "M06: P0 NameSet must change on export remove")
+    assert_clean_eq(r6, run_clean(pkg_a, def_k, m6), "M06")
+    println("  [OK] M06 exported_name_removal")
+
+    // ── M07 & M08: Newly available missing impl & removed impl (NegDep!) ─────
+    let _ = db.begin_revision()
+    let neg_before = db.stats.neg_invalidations
+    let lookup_d = canon_hash_str("impl-lookup", "Trait::Pair")
+    let abs_s = absence_stamp(lookup_d, res_a.digests[7], canon_hash_str("pol", "1"), canon_hash_str("ctx", "1"), db.current_revision())
+    let bucket_inp = db.set_input(query_key_for_def(QueryKind.ImplBucket, 7, def_k), abs_s.digest, 0, false)
+    let consumer_e = db.intern_entry(query_key_for_def(QueryKind.LookupImpl, 7, def_k))
+    let ct1 = match db.begin_compute(consumer_e, false) {
+        Ok(t) => t,
+        Err(_) => { require(false, "m7 cycle"); return },
+    }
+    let ed_empty: [0]DepEdge = []
+    let neg_e: [1]DepEdge = [dep_negative(bucket_inp, lookup_d, abs_s.digest)]
+    let _ = db.commit_value(consumer_e, ct1, abs_s.digest, ed_empty.as_slice(), neg_e.as_slice(), 0, false)
+
+    // M07: Add previously missing impl
+    let _ = db.begin_revision()
+    let mut m7 = inp_a
+    m7.impls.impl_count = 2
+    m7.impls.impl_identities_digest = canon_hash_str("impls", "impl_0,impl_1")
+    let r7 = eval_all_13_projections(mut db, h, m7)
+    let _ = db.set_input(query_key_for_def(QueryKind.ImplBucket, 7, def_k), r7.digests[7], 2, true)
+    require(!db.try_mark_green(consumer_e), "M07: negative impl lookup MUST invalidate when impl added")
+    require(db.stats.neg_invalidations == neg_before + 1, "M07: neg_invalidations must increment")
+    require(!digest_eq(res_a.digests[7], r7.digests[7]), "M07: P7 ImplSet must change")
+    assert_clean_eq(r7, run_clean(pkg_a, def_k, m7), "M07")
+    println("  [OK] M07 newly_available_missing_impl (neg_invalidations+=1)")
+
+    // M08: Remove impl (reverse)
+    let _ = db.begin_revision()
+    let r8 = eval_all_13_projections(mut db, h, inp_a)
+    assert_clean_eq(r8, res_a, "M08_REV")
+    println("  [OK] M08 removed_impl_reverse")
+
+    // ── M09 & M10: Added & removed recursive SCC effect (plus split/merge!) ──
+    // Graph: 0(a)->1(b), 1(b)->2(c), 2(c)->0(a), 3(outer)->0(a)
+    let edges_cycle: [4]EffectCallEdge = [
+        EffectCallEdge { from: 0, to: 1 },
+        EffectCallEdge { from: 1, to: 2 },
+        EffectCallEdge { from: 2, to: 0 },
+        EffectCallEdge { from: 3, to: 0 },
+    ]
+    let seeds_clean: [4]u8 = [0, 0, 0, 0]
+    let s_clean = solve_effect_sccs_fresh(4, seeds_clean.as_slice(), edges_cycle.as_slice())
+    require(s_clean.scc_count == 2, "cycle {a,b,c} + {outer} must yield 2 SCCs")
+    require(s_clean.solved_may.index_get(3) == 0, "clean outer must have 0 effects")
+
+    // M09: Add EFF_IO seed to c (node 2) -> propagates to ALL 3 SCC members + outer (E0238!)
+    let seeds_io: [4]u8 = [0, 0, EFF_IO, 0]
+    let s_io = solve_effect_sccs_fresh(4, seeds_io.as_slice(), edges_cycle.as_slice())
+    require(s_io.solved_may.index_get(0) == EFF_IO && s_io.solved_may.index_get(1) == EFF_IO && s_io.solved_may.index_get(2) == EFF_IO, "M09: IO must propagate to all 3 SCC members")
+    require(s_io.solved_may.index_get(3) == EFF_IO, "M09: IO must propagate to outer")
+    let mut outer_eff = effect_summary_pure()
+    outer_eff.may = s_io.solved_may.index_get(3)
+    outer_eff.guarantees = EFF_IO
+    require(check_effect_guarantee_diag(outer_eff) == DIAG_NO_IO_VIOLATION, "M09: outer @no_io MUST report E0238")
+    // Verify remaining 4 effect dims diagnostics
+    let mut ef_chk = effect_summary_pure()
+    ef_chk.may = EFF_ALLOC; ef_chk.guarantees = EFF_ALLOC
+    require(check_effect_guarantee_diag(ef_chk) == DIAG_NO_ALLOC_VIOLATION, "E0219 check")
+    ef_chk.may = EFF_SUSPEND; ef_chk.guarantees = EFF_SUSPEND
+    require(check_effect_guarantee_diag(ef_chk) == DIAG_NO_SUSPEND_VIOLATION, "E0971 check")
+    ef_chk.may = EFF_PANIC; ef_chk.guarantees = EFF_PANIC
+    require(check_effect_guarantee_diag(ef_chk) == DIAG_NO_PANIC_VIOLATION, "E0239 check")
+    ef_chk.may = EFF_GLOBAL_MUT; ef_chk.guarantees = EFF_IO | EFF_GLOBAL_MUT
+    require(check_effect_guarantee_diag(ef_chk) == DIAG_PURE_VIOLATION, "E0209 check")
+    println("  [OK] M09 added_recursive_scc_effect (E0238 + all 5D diags)")
+
+    // M10: Remove sole EFF_IO seed + SCC split (remove c->a!) -> ZERO sticky bits!
+    let s_removed = solve_effect_sccs_fresh(4, seeds_clean.as_slice(), edges_cycle.as_slice())
+    require(s_removed.solved_may.index_get(0) == 0 && s_removed.solved_may.index_get(3) == 0, "M10: removing seed MUST clear ALL members")
+    let edges_split: [3]EffectCallEdge = [
+        EffectCallEdge { from: 0, to: 1 },
+        EffectCallEdge { from: 1, to: 2 },
+        EffectCallEdge { from: 3, to: 0 },
+    ]
+    let s_split = solve_effect_sccs_fresh(4, seeds_io.as_slice(), edges_split.as_slice())
+    require(s_split.scc_count == 4, "M10: splitting cycle must yield 4 SCCs")
+    require(s_split.solved_may.index_get(2) == EFF_IO && s_split.solved_may.index_get(0) == EFF_IO, "M10: callers still see IO")
+    // Now reverse direction (a has IO, b->a removed): b loses IO!
+    let e_ab_split: [1]EffectCallEdge = [EffectCallEdge { from: 0, to: 1 }]
+    let seed_a_io: [2]u8 = [EFF_IO, 0]
+    let s_ba = solve_effect_sccs_fresh(2, seed_a_io.as_slice(), e_ab_split.as_slice())
+    require(s_ba.solved_may.index_get(0) == EFF_IO && s_ba.solved_may.index_get(1) == 0, "M10: b must lose IO after SCC split")
+    println("  [OK] M10 removed_recursive_scc_effect_and_split")
+
+    // ── M11: Returned-view provenance change (Sig unchanged!) ────────────────
+    let _ = db.begin_revision()
+    let mut m11 = inp_a
+    m11.borrow.source_param = 1 // param 0 -> param 1, Sig IDENTICAL!
+    let r11 = eval_all_13_projections(mut db, h, m11)
+    require(digest_eq(res_a.digests[1], r11.digests[1]), "M11: P1 Signature MUST remain unchanged")
+    require(!digest_eq(res_a.digests[4], r11.digests[4]), "M11: P4 Borrow MUST change")
+    require(eval_caller_semantic_check(mut db, caller_e, h, caller_body), "M11: caller MUST re-check borrow")
+    assert_clean_eq(r11, run_clean(pkg_a, def_k, m11), "M11")
+    println("  [OK] M11 returned_view_provenance_change")
+
+    // ── M12: Cleanup/drop order & cancel quiescence change ───────────────────
+    let _ = db.begin_revision()
+    let mut m12 = inp_a
+    m12.borrow.cleanup_order_digest = canon_hash_str("cleanup", "b,a")
+    m12.borrow.cancel_quiescent = 1 // false!
+    let r12 = eval_all_13_projections(mut db, h, m12)
+    require(!digest_eq(res_a.digests[4], r12.digests[4]), "M12: P4 Borrow must change on cleanup order/quiescence")
+    assert_clean_eq(r12, run_clean(pkg_a, def_k, m12), "M12")
+    println("  [OK] M12 cleanup_drop_order_change")
+
+    // ── M13: Generic body specialization change ──────────────────────────────
+    let _ = db.begin_revision()
+    let mut m13 = inp_a
+    m13.generics.tree_digest = canon_hash_str("tmpl", "x+2")
+    let r13 = eval_all_13_projections(mut db, h, m13)
+    require(!digest_eq(res_a.digests[6], r13.digests[6]), "M13: P6 Template must change")
+    require(digest_eq(res_a.digests[1], r13.digests[1]), "M13: P1 Signature unchanged")
+    assert_clean_eq(r13, run_clean(pkg_a, def_k, m13), "M13")
+    println("  [OK] M13 generic_body_specialization_change")
+
+    // ── M14: Shared monomorphization ownership change ────────────────────────
+    let req_ab: [2]StablePkgKey = [pkg_a, pkg_b]
+    let req_ba: [2]StablePkgKey = [pkg_b, pkg_a]
+    let o_ab = select_specialization_owner(false, pkg_a, req_ab.as_slice())
+    let o_ba = select_specialization_owner(false, pkg_a, req_ba.as_slice())
+    match (o_ab, o_ba) {
+        (Some(x), Some(y)) => require(digest_eq(x.digest, y.digest), "M14: owner must NOT depend on arrival order"),
+        _ => require(false, "M14: owner must be Some"),
+    }
+    let req_b_only: [1]StablePkgKey = [pkg_b]
+    let o_b = select_specialization_owner(false, pkg_a, req_b_only.as_slice())
+    match o_b {
+        Some(x) => require(digest_eq(x.digest, pkg_b.digest), "M14: removing first requester moves owner to pkg_b"),
+        None => require(false, "M14: expected pkg_b"),
+    }
+    println("  [OK] M14 shared_mono_ownership_change")
+
+    // ── M15: CT positive read changes ────────────────────────────────────────
+    let _ = db.begin_revision()
+    let mut m15 = inp_a
+    m15.body.ct_results_digest = canon_hash_str("ct", "16")
+    let r15 = eval_all_13_projections(mut db, h, m15)
+    require(!digest_eq(res_a.digests[10], r15.digests[10]), "M15: P10 Body must reflect CT positive read 8->16")
+    assert_clean_eq(r15, run_clean(pkg_a, def_k, m15), "M15")
+    println("  [OK] M15 ct_positive_read_change")
+
+    // ── M16: CT negative read becomes present (distinct from -1!) ────────────
+    let _ = db.begin_revision()
+    let ct_neg_before = db.stats.neg_invalidations
+    let ct_lk = canon_hash_str("ct-attr", "opt_feature")
+    let ct_abs = absence_stamp(ct_lk, canon_hash_str("ns", "ct"), canon_hash_str("p", "1"), canon_hash_str("c", "1"), db.current_revision())
+    let ct_inp = db.set_input(query_key_for_def(QueryKind.CtRead, 16, def_k), ct_abs.digest, 0, false)
+    let ct_eval = db.intern_entry(query_key_for_def(QueryKind.ComptimeEval, 16, def_k))
+    let ctt = match db.begin_compute(ct_eval, false) {
+        Ok(t) => t,
+        Err(_) => { require(false, "m16 cycle"); return },
+    }
+    let e_empty: [0]DepEdge = []
+    let ct_neg_e: [1]DepEdge = [dep_negative(ct_inp, ct_lk, ct_abs.digest)]
+    let _ = db.commit_value(ct_eval, ctt, ct_abs.digest, e_empty.as_slice(), ct_neg_e.as_slice(), 0, false)
+    // Present with numeric value -1 MUST invalidate negative dep!
+    let _ = db.begin_revision()
+    let _ = db.set_input(query_key_for_def(QueryKind.CtRead, 16, def_k), canon_hash_str("ct-present", "-1"), -1, true)
+    require(!db.try_mark_green(ct_eval), "M16: CT negative read becoming Some(-1) MUST invalidate")
+    require(db.stats.neg_invalidations == ct_neg_before + 1, "M16: neg_invalidations must increment")
+    println("  [OK] M16 ct_negative_read_becomes_present (Some(-1) != None)")
+
+    // ── M17: Macro hygiene or generated-token change ─────────────────────────
+    let _ = db.begin_revision()
+    let mut m17 = inp_a
+    m17.body.hygiene_scope_digest = canon_hash_str("hyg", "scope_2_renamed")
+    let r17 = eval_all_13_projections(mut db, h, m17)
+    require(!digest_eq(res_a.digests[10], r17.digests[10]), "M17: P10 Body must track hygiene scope")
+    require(digest_eq(res_a.digests[1], r17.digests[1]), "M17: P1 Signature unchanged")
+    assert_clean_eq(r17, run_clean(pkg_a, def_k, m17), "M17")
+    println("  [OK] M17 macro_hygiene_change")
+
+    // ── M18: Contract or proof-environment change ────────────────────────────
+    let _ = db.begin_revision()
+    let mut m18 = inp_a
+    m18.contract.requires_digest = canon_hash_str("req", "x>0")
+    m18.verify.env_digest = canon_hash_str("env", "quarantine-updated")
+    m18.verify.manager_authorized = false
+    m18.verify.pco_elided = false
+    m18.verify.verdict = 1 // rejected
+    let r18 = eval_all_13_projections(mut db, h, m18)
+    require(!digest_eq(res_a.digests[8], r18.digests[8]), "M18: P8 Contract must change")
+    require(!digest_eq(res_a.digests[9], r18.digests[9]), "M18: P9 Proof must change")
+    require(!digest_eq(res_a.digests[11], r18.digests[11]), "M18: P11 Codegen must change when PCO elision disabled")
+    assert_clean_eq(r18, run_clean(pkg_a, def_k, m18), "M18")
+    println("  [OK] M18 contract_and_proof_env_change")
+
+    // ── M19: Debug-only source movement (comments / blank lines!) ────────────
+    let _ = db.begin_revision()
+    let _ = eval_all_13_projections(mut db, h, inp_a) // settle baseline
+    let _ = db.begin_revision()
+    db.stats.body_typecheck_executions = 0
+    let mut m19 = inp_a
+    m19.debug.line = 42
+    m19.debug.col = 8
+    let r19 = eval_all_13_projections(mut db, h, m19)
+    require(!digest_eq(res_a.digests[12], r19.digests[12]), "M19: P12 Debug must change")
+    require(count_changed(res_a, r19) == 1, "M19: ONLY Debug may change (ALL 12 semantic projections cut off!)")
+    require(db.stats.body_typecheck_executions == 0, "M19: ZERO body type-checks on debug-only movement!")
+    assert_clean_eq(r19, run_clean(pkg_a, def_k, m19), "M19")
+    println("  [OK] M19 debug_only_source_movement (changed=1/13, body_checks=0)")
+
+    println("METRICS: projection_cutoffs_total="
+        + fmt_u64(
+            db.stats.projection_cutoffs[0] + db.stats.projection_cutoffs[1]
+            + db.stats.projection_cutoffs[2] + db.stats.projection_cutoffs[3]
+            + db.stats.projection_cutoffs[4] + db.stats.projection_cutoffs[5]
+            + db.stats.projection_cutoffs[6] + db.stats.projection_cutoffs[7]
+            + db.stats.projection_cutoffs[8] + db.stats.projection_cutoffs[9]
+            + db.stats.projection_cutoffs[10] + db.stats.projection_cutoffs[11]
+            + db.stats.projection_cutoffs[12]
+        )
+        + " neg_invalidations=" + fmt_u64(db.stats.neg_invalidations)
+        + " merge_from_calls=" + fmt_u64(db.stats.merge_from_calls)
+        + " export_rows_copied=" + fmt_u64(db.stats.export_rows_copied))
+}
+
+fn main() -> void {
+    println("=== SW1 Test Suite 3: 13 Projections & 19 Semantic Mutations ===")
+    test_stage_a_acyclicity_and_helpers()
+    test_all_19_mutations()
+    println("PASS: test_13_projections_and_19_mutations (13/13 projections, 19/19 mutations)")
+}

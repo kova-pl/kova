@@ -1,0 +1,981 @@
+//! Compiler v2 QueryDb v2 core identities, canonical BLAKE3-256 hashing,
+//! `Fingerprint128`, durable `StableDefKey`, `QueryKind`, and all 13
+//! early-cutoff `ProjectionKind` definitions (SDD-03 §2.1–2.3, §4.1–4.2).
+package query
+
+import std.hash.blake3.{Blake3Hasher, blake3}
+import std.collections.{Vec}
+import std.text.ops.{from_utf8_lossy}
+
+// ── Schema & Epoch Constants (SDD-03 §4.1) ───────────────────────────────────
+
+pub const QDB2_DOMAIN_PREFIX: String = "KOVA-QDB2"
+pub const QDB2_SCHEMA_VERSION: u16 = 2
+pub const QDB2_SEMANTIC_EPOCH: u32 = 34
+pub const PROJECTION_COUNT: i64 = 13
+
+// ── Session-local compact IDs (SDD-03 §2.1) ──────────────────────────────────
+
+pub type FileId = u32
+pub type PkgId = u32
+pub type DefId = u32
+pub type SymId = u32
+pub type TypeId = u32
+pub type ScopeId = u32
+pub type SccId = u32
+pub type LookupId = u32
+pub type InstanceId = u32
+pub type CtInvocationId = u32
+pub type CtReadId = u32
+pub type ObligationId = u32
+pub type CguId = u32
+
+pub type EntryId = u32
+pub type DepLogId = u64
+pub type DiagBatchId = u64
+pub type PayloadId = u64
+pub type ArtifactId = u64
+pub type RequestId = u64
+pub type PinId = u64
+
+pub type Digest = [32]u8
+
+// ── Revision & Ticket (SDD-03 §2.1) ──────────────────────────────────────────
+
+@derive(PartialEq, Eq, Hash, Clone, Debug)
+pub struct Revision {
+    pub value: u64,
+}
+
+@derive(PartialEq, Eq, Hash, Clone, Debug)
+pub struct QueryTicket {
+    pub revision: Revision,
+    pub serial: u64,
+}
+
+pub fn revision_zero() -> Revision {
+    return Revision { value: 0 }
+}
+
+pub fn revision_first() -> Revision {
+    return Revision { value: 1 }
+}
+
+pub fn revision_eq(a: Revision, b: Revision) -> bool {
+    return a.value == b.value
+}
+
+pub fn ticket_zero() -> QueryTicket {
+    return QueryTicket { revision: revision_zero(), serial: 0 }
+}
+
+pub fn ticket_eq(a: QueryTicket, b: QueryTicket) -> bool {
+    return a.revision.value == b.revision.value && a.serial == b.serial
+}
+
+// ── Little-endian stack helpers ──────────────────────────────────────────────
+
+@pure
+@no_alloc
+@no_suspend
+pub fn le16_bytes(v: u16) -> [2]u8 {
+    return [
+        builtin.truncate[u8](v),
+        builtin.truncate[u8](v >> 8),
+    ]
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn le32_bytes(v: u32) -> [4]u8 {
+    return [
+        builtin.truncate[u8](v),
+        builtin.truncate[u8](v >> 8),
+        builtin.truncate[u8](v >> 16),
+        builtin.truncate[u8](v >> 24),
+    ]
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn le64_bytes(v: u64) -> [8]u8 {
+    return [
+        builtin.truncate[u8](v),
+        builtin.truncate[u8](v >> 8),
+        builtin.truncate[u8](v >> 16),
+        builtin.truncate[u8](v >> 24),
+        builtin.truncate[u8](v >> 32),
+        builtin.truncate[u8](v >> 40),
+        builtin.truncate[u8](v >> 48),
+        builtin.truncate[u8](v >> 56),
+    ]
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn read_le64_from_digest(d: Digest, offset: i64) -> u64 {
+    let b0 = builtin.to[u64](d[offset])
+    let b1 = builtin.to[u64](d[offset + 1]) << 8
+    let b2 = builtin.to[u64](d[offset + 2]) << 16
+    let b3 = builtin.to[u64](d[offset + 3]) << 24
+    let b4 = builtin.to[u64](d[offset + 4]) << 32
+    let b5 = builtin.to[u64](d[offset + 5]) << 40
+    let b6 = builtin.to[u64](d[offset + 6]) << 48
+    let b7 = builtin.to[u64](d[offset + 7]) << 56
+    return b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+// ── Digest helpers ───────────────────────────────────────────────────────────
+
+@pure
+@no_alloc
+@no_suspend
+pub fn digest_zero() -> Digest {
+    return [0; 32]
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn digest_is_zero(d: Digest) -> bool {
+    let mut i: i64 = 0
+    while i < 32 {
+        if d[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn digest_eq(a: Digest, b: Digest) -> bool {
+    let mut i: i64 = 0
+    while i < 32 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn digest_cmp(a: Digest, b: Digest) -> i64 {
+    let mut i: i64 = 0
+    while i < 32 {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+pub fn digest_to_hex(d: Digest) -> String {
+    let hex_chars = "0123456789abcdef".as_bytes()
+    let mut out = Vec[u8].with_capacity(64)
+    defer out.drop()
+    let mut i: i64 = 0
+    while i < 32 {
+        let byte_val = builtin.to[i64](d[i])
+        out.push(hex_chars[byte_val >> 4])
+        out.push(hex_chars[byte_val & 15])
+        i += 1
+    }
+    return from_utf8_lossy(out.as_slice())
+}
+
+// ── Fingerprint128 (content hash derived from BLAKE3-256) ────────────────────
+
+@derive(PartialEq, Eq, Hash, Clone, Debug)
+pub struct Fingerprint128 {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn fp128_zero() -> Fingerprint128 {
+    return Fingerprint128 { lo: 0, hi: 0 }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn fp128_is_zero(fp: Fingerprint128) -> bool {
+    return fp.lo == 0 && fp.hi == 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn fp128_eq(a: Fingerprint128, b: Fingerprint128) -> bool {
+    return a.lo == b.lo && a.hi == b.hi
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn fp128_cmp(a: Fingerprint128, b: Fingerprint128) -> i64 {
+    if a.hi < b.hi { return -1 }
+    if a.hi > b.hi { return 1 }
+    if a.lo < b.lo { return -1 }
+    if a.lo > b.lo { return 1 }
+    return 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn fp128_from_digest(d: Digest) -> Fingerprint128 {
+    return Fingerprint128 {
+        lo: read_le64_from_digest(d, 0),
+        hi: read_le64_from_digest(d, 8),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn fp128_to_bytes(fp: Fingerprint128) -> [16]u8 {
+    let lo = le64_bytes(fp.lo)
+    let hi = le64_bytes(fp.hi)
+    return [
+        lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+        hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7],
+    ]
+}
+
+pub fn fp128_hash_bytes(domain: String, data: []u8) -> Fingerprint128 {
+    let mut h = canon_hasher_new(domain)
+    h.write_bytes(data)
+    return fp128_from_digest(h.finalize())
+}
+
+// ── Domain-separated canonical BLAKE3-256 hasher (SDD-03 §4.1) ───────────────
+
+@unique
+pub struct CanonHasher {
+    inner: Blake3Hasher,
+}
+
+pub fn canon_hasher_new(domain: String) -> CanonHasher {
+    let mut inner = Blake3Hasher.new()
+    inner.update(QDB2_DOMAIN_PREFIX.as_bytes())
+    let ver = le16_bytes(QDB2_SCHEMA_VERSION)
+    inner.update(ver.as_slice())
+    let epoch = le32_bytes(QDB2_SEMANTIC_EPOCH)
+    inner.update(epoch.as_slice())
+    let dbytes = domain.as_bytes()
+    let dlen = le32_bytes(builtin.truncate[u32](dbytes.len()))
+    inner.update(dlen.as_slice())
+    inner.update(dbytes)
+    return CanonHasher { inner: move inner }
+}
+
+impl CanonHasher {
+    pub fn write_u8(mut self, v: u8) -> void {
+        let b: [1]u8 = [v]
+        self.inner.update(b.as_slice())
+    }
+
+    pub fn write_bool(mut self, v: bool) -> void {
+        if v {
+            self.write_u8(1)
+        } else {
+            self.write_u8(0)
+        }
+    }
+
+    pub fn write_u16(mut self, v: u16) -> void {
+        let b = le16_bytes(v)
+        self.inner.update(b.as_slice())
+    }
+
+    pub fn write_u32(mut self, v: u32) -> void {
+        let b = le32_bytes(v)
+        self.inner.update(b.as_slice())
+    }
+
+    pub fn write_u64(mut self, v: u64) -> void {
+        let b = le64_bytes(v)
+        self.inner.update(b.as_slice())
+    }
+
+    pub fn write_i64(mut self, v: i64) -> void {
+        self.write_u64(builtin.bitcast[u64](v))
+    }
+
+    pub fn write_digest(mut self, d: Digest) -> void {
+        self.inner.update(d.as_slice())
+    }
+
+    pub fn write_fp128(mut self, fp: Fingerprint128) -> void {
+        let b = fp128_to_bytes(fp)
+        self.inner.update(b.as_slice())
+    }
+
+    pub fn write_bytes(mut self, data: []u8) -> void {
+        let len_b = le32_bytes(builtin.truncate[u32](data.len()))
+        self.inner.update(len_b.as_slice())
+        self.inner.update(data)
+    }
+
+    pub fn write_raw(mut self, data: []u8) -> void {
+        self.inner.update(data)
+    }
+
+    pub fn write_str(mut self, s: String) -> void {
+        self.write_bytes(s.as_bytes())
+    }
+
+    pub fn finalize(self) -> Digest {
+        return self.inner.finalize()
+    }
+
+    pub fn finalize_fp128(self) -> Fingerprint128 {
+        return fp128_from_digest(self.inner.finalize())
+    }
+}
+
+pub fn canon_hash_bytes(domain: String, data: []u8) -> Digest {
+    let mut h = canon_hasher_new(domain)
+    h.write_bytes(data)
+    return h.finalize()
+}
+
+pub fn canon_hash_str(domain: String, s: String) -> Digest {
+    let mut h = canon_hasher_new(domain)
+    h.write_str(s)
+    return h.finalize()
+}
+
+pub fn canon_hash_u64(domain: String, v: u64) -> Digest {
+    let mut h = canon_hasher_new(domain)
+    h.write_u64(v)
+    return h.finalize()
+}
+
+pub fn raw_blake3(data: []u8) -> Digest {
+    return blake3(data)
+}
+
+// ── Durable identities (session-ID-free, SDD-03 §2.1) ────────────────────────
+
+@derive(Clone, Debug)
+pub struct StableFileKey {
+    pub digest: Digest,
+}
+
+@derive(Clone, Debug)
+pub struct StablePkgKey {
+    pub digest: Digest,
+}
+
+@derive(Clone, Debug)
+pub struct StableDefKey {
+    pub digest: Digest,
+}
+
+@derive(Clone, Debug)
+pub struct GraphKey {
+    pub digest: Digest,
+}
+
+@derive(Clone, Debug)
+pub struct CguKey {
+    pub digest: Digest,
+}
+
+@derive(Clone, Debug)
+pub struct InstanceKey {
+    pub definition: StableDefKey,
+    pub type_args: Digest,
+    pub comptime_args: Digest,
+    pub effect_args: Digest,
+    pub impl_evidence: Digest,
+    pub target_abi: Digest,
+}
+
+pub fn make_stable_file_key(
+    workspace_id: String,
+    pkg_source_id: String,
+    logical_path: String
+) -> StableFileKey {
+    let mut h = canon_hasher_new("file")
+    h.write_str(workspace_id)
+    h.write_str(pkg_source_id)
+    h.write_str(logical_path)
+    return StableFileKey { digest: h.finalize() }
+}
+
+pub fn make_stable_pkg_key(
+    manifest_pkg_id: String,
+    declared_ns: String,
+    source_origin: String,
+    resolved_version: String,
+    disambiguator: String,
+    features: String
+) -> StablePkgKey {
+    let mut h = canon_hasher_new("package")
+    h.write_str(manifest_pkg_id)
+    h.write_str(declared_ns)
+    h.write_str(source_origin)
+    h.write_str(resolved_version)
+    h.write_str(disambiguator)
+    h.write_str(features)
+    return StablePkgKey { digest: h.finalize() }
+}
+
+pub fn make_stable_def_key(
+    pkg: StablePkgKey,
+    owner_chain: String,
+    decl_kind: u8,
+    canonical_name: String,
+    disambiguator: u64
+) -> StableDefKey {
+    let mut h = canon_hasher_new("definition")
+    h.write_digest(pkg.digest)
+    h.write_str(owner_chain)
+    h.write_u8(decl_kind)
+    h.write_str(canonical_name)
+    h.write_u64(disambiguator)
+    return StableDefKey { digest: h.finalize() }
+}
+
+pub fn make_graph_key(
+    workspace_id: String,
+    roots_digest: Digest,
+    command_kind: String,
+    target_family: String,
+    output_kind: String,
+    test_selection: String
+) -> GraphKey {
+    let mut h = canon_hasher_new("graph")
+    h.write_str(workspace_id)
+    h.write_digest(roots_digest)
+    h.write_str(command_kind)
+    h.write_str(target_family)
+    h.write_str(output_kind)
+    h.write_str(test_selection)
+    return GraphKey { digest: h.finalize() }
+}
+
+pub fn make_cgu_key(
+    pkg: StablePkgKey,
+    partition_ver: u32,
+    partition_id: String
+) -> CguKey {
+    let mut h = canon_hasher_new("cgu")
+    h.write_digest(pkg.digest)
+    h.write_u32(partition_ver)
+    h.write_str(partition_id)
+    return CguKey { digest: h.finalize() }
+}
+
+pub fn instance_key_digest(ik: InstanceKey) -> Digest {
+    let mut h = canon_hasher_new("instance-key")
+    h.write_digest(ik.definition.digest)
+    h.write_digest(ik.type_args)
+    h.write_digest(ik.comptime_args)
+    h.write_digest(ik.effect_args)
+    h.write_digest(ik.impl_evidence)
+    h.write_digest(ik.target_abi)
+    return h.finalize()
+}
+
+pub fn instance_symbol_name(ik: InstanceKey) -> String {
+    let mut h = canon_hasher_new("mono-symbol")
+    h.write_digest(instance_key_digest(ik))
+    let hex = digest_to_hex(h.finalize())
+    return "__kova_mono_" + hex
+}
+
+pub fn stable_def_key_eq(a: StableDefKey, b: StableDefKey) -> bool {
+    return digest_eq(a.digest, b.digest)
+}
+
+pub fn stable_pkg_key_eq(a: StablePkgKey, b: StablePkgKey) -> bool {
+    return digest_eq(a.digest, b.digest)
+}
+
+pub fn stable_pkg_key_cmp(a: StablePkgKey, b: StablePkgKey) -> i64 {
+    return digest_cmp(a.digest, b.digest)
+}
+
+// ── Declaration / Lookup / Input Kinds (SDD-03 §2.2, §3.2) ───────────────────
+
+pub enum DeclKind {
+    Function,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    Constant,
+    TypeAlias,
+    Module,
+    Reexport,
+}
+
+pub fn decl_kind_tag(k: DeclKind) -> u8 {
+    match k {
+        DeclKind.Function => return 0,
+        DeclKind.Struct => return 1,
+        DeclKind.Enum => return 2,
+        DeclKind.Trait => return 3,
+        DeclKind.Impl => return 4,
+        DeclKind.Constant => return 5,
+        DeclKind.TypeAlias => return 6,
+        DeclKind.Module => return 7,
+        DeclKind.Reexport => return 8,
+    }
+}
+
+pub enum InputKind {
+    Workspace,
+    Manifest,
+    Lockfile,
+    DirectoryListing,
+    PackageBinding,
+    Compiler,
+    Target,
+    Features,
+    SemanticPolicy,
+    TrustedFfi,
+    TrustedSdk,
+    ProofPolicy,
+    Solver,
+    CtPolicy,
+    BackendPolicy,
+    LinkPolicy,
+    RuntimeArchive,
+    ExternalArtifact,
+    DebugPolicy,
+}
+
+pub enum LookupKind {
+    Name,
+    Method,
+    TraitImpl,
+    Reexport,
+    Attribute,
+    Directory,
+    Comptime,
+}
+
+pub fn lookup_kind_tag(k: LookupKind) -> u8 {
+    match k {
+        LookupKind.Name => return 0,
+        LookupKind.Method => return 1,
+        LookupKind.TraitImpl => return 2,
+        LookupKind.Reexport => return 3,
+        LookupKind.Attribute => return 4,
+        LookupKind.Directory => return 5,
+        LookupKind.Comptime => return 6,
+    }
+}
+
+// ── All 13 Early-Cutoff Projections (SDD-03 §2.3 & §4.2) ─────────────────────
+
+pub enum ProjectionKind {
+    NameSet,    // P0: pkg_exports_index / namespace
+    Signature,  // P1: def_sig
+    Layout,     // P2: def_type_layout
+    Ownership,  // P3: def_ownership
+    Borrow,     // P4: def_borrow
+    Effect,     // P5: def_effects
+    Template,   // P6: def_generics / template
+    ImplSet,    // P7: def_trait_impls
+    Contract,   // P8: def_contract
+    Proof,      // P9: def_verify_summary / proof
+    Body,       // P10: def_body_hir
+    Codegen,    // P11: def_pir_summary / def_cgu_membership / def_abi_plan
+    Debug,      // P12: def_debug
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn projection_index(p: ProjectionKind) -> i64 {
+    match p {
+        ProjectionKind.NameSet => return 0,
+        ProjectionKind.Signature => return 1,
+        ProjectionKind.Layout => return 2,
+        ProjectionKind.Ownership => return 3,
+        ProjectionKind.Borrow => return 4,
+        ProjectionKind.Effect => return 5,
+        ProjectionKind.Template => return 6,
+        ProjectionKind.ImplSet => return 7,
+        ProjectionKind.Contract => return 8,
+        ProjectionKind.Proof => return 9,
+        ProjectionKind.Body => return 10,
+        ProjectionKind.Codegen => return 11,
+        ProjectionKind.Debug => return 12,
+    }
+}
+
+pub fn projection_from_index(idx: i64) -> Option[ProjectionKind] {
+    if idx == 0 { return Some(ProjectionKind.NameSet) }
+    if idx == 1 { return Some(ProjectionKind.Signature) }
+    if idx == 2 { return Some(ProjectionKind.Layout) }
+    if idx == 3 { return Some(ProjectionKind.Ownership) }
+    if idx == 4 { return Some(ProjectionKind.Borrow) }
+    if idx == 5 { return Some(ProjectionKind.Effect) }
+    if idx == 6 { return Some(ProjectionKind.Template) }
+    if idx == 7 { return Some(ProjectionKind.ImplSet) }
+    if idx == 8 { return Some(ProjectionKind.Contract) }
+    if idx == 9 { return Some(ProjectionKind.Proof) }
+    if idx == 10 { return Some(ProjectionKind.Body) }
+    if idx == 11 { return Some(ProjectionKind.Codegen) }
+    if idx == 12 { return Some(ProjectionKind.Debug) }
+    return None
+}
+
+pub fn projection_name(p: ProjectionKind) -> String {
+    match p {
+        ProjectionKind.NameSet => return "NameSet",
+        ProjectionKind.Signature => return "Signature",
+        ProjectionKind.Layout => return "Layout",
+        ProjectionKind.Ownership => return "Ownership",
+        ProjectionKind.Borrow => return "Borrow",
+        ProjectionKind.Effect => return "Effect",
+        ProjectionKind.Template => return "Template",
+        ProjectionKind.ImplSet => return "ImplSet",
+        ProjectionKind.Contract => return "Contract",
+        ProjectionKind.Proof => return "Proof",
+        ProjectionKind.Body => return "Body",
+        ProjectionKind.Codegen => return "Codegen",
+        ProjectionKind.Debug => return "Debug",
+    }
+}
+
+pub fn projection_digest(p: ProjectionKind, owner: Digest, payload: []u8) -> Digest {
+    let domain = "projection/" + projection_name(p)
+    let mut h = canon_hasher_new(domain)
+    h.write_digest(owner)
+    h.write_bytes(payload)
+    return h.finalize()
+}
+
+// ── Exhaustive QueryKind (SDD-03 §2.2 + 13 projection queries) ───────────────
+
+pub enum QueryKind {
+    // Inputs & files (Rank 0–1)
+    FileText,
+    Input,
+    FileAst,
+    FileOutline,
+    FileDiagnostics,
+
+    // Packages & exports (Rank 2)
+    PkgFiles,
+    PkgImports,
+    PackageGraph,
+    PkgDeclIndex,
+    PkgExportIndex,
+    PkgBinary,
+    ExportElement,
+
+    // Namespaces & lookups (Rank 2)
+    Namespace,
+    NameBucket,
+    LookupName,
+    ResolveReexport,
+
+    // Definitions & 13 projection queries (Ranks 2–8)
+    DefDecl,
+    DefBodyInput,
+    DefSig,
+    DefGenerics,
+    DefResolve,
+    DefBodyHir,
+    DefTypecheck,
+    DefVisibility,
+
+    // Types & layout (Ranks 3–6)
+    TypeShape,
+    LayoutGraph,
+    LayoutScc,
+    DefTypeLayout,
+    TypeOwnership,
+
+    // Traits, impls & coherence (Ranks 3–6)
+    TraitDef,
+    ImplHeader,
+    ImplBucket,
+    CoherenceBucket,
+    DefTraitImpls,
+    LookupImpl,
+    LookupMethod,
+
+    // Effects (Rank 6)
+    DefCallEdges,
+    EffectGraph,
+    EffectSeed,
+    EffectScc,
+    DefEffects,
+    EffectCheck,
+
+    // Borrow & facts (Ranks 6–7)
+    BorrowGraph,
+    BorrowScc,
+    BorrowCheck,
+    BorrowProjection,
+    CleanupPlan,
+    DefFacts,
+
+    // Comptime & generics (Ranks 3–7)
+    DefConstValue,
+    CtRead,
+    ComptimeEval,
+    ExpandDecls,
+    GenericTemplate,
+    Instantiate,
+    InstanceRequests,
+    MonoClosure,
+    InstanceOwner,
+
+    // Contracts & proofs (Ranks 7–8)
+    DefContract,
+    ProofObligations,
+    ProofEnvironment,
+    ProofResult,
+    DefVerifySummary,
+    PcoPlan,
+
+    // PIR, CGU & backend (Rank 8)
+    DefPirSummary,
+    DefCodegenSummary,
+    DefAbiPlan,
+    DefCguMembership,
+    DefDebug,
+    CguPlanSummary,
+    PkgExportArtifact,
+    Reachability,
+    AbiPlan,
+    CguPlan,
+    CguObject,
+    LinkPlan,
+    FinalBin,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn query_kind_tag(k: QueryKind) -> u16 {
+    match k {
+        QueryKind.FileText => return 1,
+        QueryKind.Input => return 2,
+        QueryKind.FileAst => return 3,
+        QueryKind.FileOutline => return 4,
+        QueryKind.FileDiagnostics => return 5,
+        QueryKind.PkgFiles => return 6,
+        QueryKind.PkgImports => return 7,
+        QueryKind.PackageGraph => return 8,
+        QueryKind.PkgDeclIndex => return 9,
+        QueryKind.PkgExportIndex => return 10,
+        QueryKind.PkgBinary => return 11,
+        QueryKind.ExportElement => return 12,
+        QueryKind.Namespace => return 13,
+        QueryKind.NameBucket => return 14,
+        QueryKind.LookupName => return 15,
+        QueryKind.ResolveReexport => return 16,
+        QueryKind.DefDecl => return 17,
+        QueryKind.DefBodyInput => return 18,
+        QueryKind.DefSig => return 19,
+        QueryKind.DefGenerics => return 20,
+        QueryKind.DefResolve => return 21,
+        QueryKind.DefBodyHir => return 22,
+        QueryKind.DefTypecheck => return 23,
+        QueryKind.DefVisibility => return 24,
+        QueryKind.TypeShape => return 25,
+        QueryKind.LayoutGraph => return 26,
+        QueryKind.LayoutScc => return 27,
+        QueryKind.DefTypeLayout => return 28,
+        QueryKind.TypeOwnership => return 29,
+        QueryKind.TraitDef => return 30,
+        QueryKind.ImplHeader => return 31,
+        QueryKind.ImplBucket => return 32,
+        QueryKind.CoherenceBucket => return 33,
+        QueryKind.DefTraitImpls => return 34,
+        QueryKind.LookupImpl => return 35,
+        QueryKind.LookupMethod => return 36,
+        QueryKind.DefCallEdges => return 37,
+        QueryKind.EffectGraph => return 38,
+        QueryKind.EffectSeed => return 39,
+        QueryKind.EffectScc => return 40,
+        QueryKind.DefEffects => return 41,
+        QueryKind.EffectCheck => return 42,
+        QueryKind.BorrowGraph => return 43,
+        QueryKind.BorrowScc => return 44,
+        QueryKind.BorrowCheck => return 45,
+        QueryKind.BorrowProjection => return 46,
+        QueryKind.CleanupPlan => return 47,
+        QueryKind.DefFacts => return 48,
+        QueryKind.DefConstValue => return 49,
+        QueryKind.CtRead => return 50,
+        QueryKind.ComptimeEval => return 51,
+        QueryKind.ExpandDecls => return 52,
+        QueryKind.GenericTemplate => return 53,
+        QueryKind.Instantiate => return 54,
+        QueryKind.InstanceRequests => return 55,
+        QueryKind.MonoClosure => return 56,
+        QueryKind.InstanceOwner => return 57,
+        QueryKind.DefContract => return 58,
+        QueryKind.ProofObligations => return 59,
+        QueryKind.ProofEnvironment => return 60,
+        QueryKind.ProofResult => return 61,
+        QueryKind.DefVerifySummary => return 62,
+        QueryKind.PcoPlan => return 63,
+        QueryKind.DefPirSummary => return 64,
+        QueryKind.DefCodegenSummary => return 65,
+        QueryKind.DefAbiPlan => return 66,
+        QueryKind.DefCguMembership => return 67,
+        QueryKind.DefDebug => return 68,
+        QueryKind.CguPlanSummary => return 69,
+        QueryKind.PkgExportArtifact => return 70,
+        QueryKind.Reachability => return 71,
+        QueryKind.AbiPlan => return 72,
+        QueryKind.CguPlan => return 73,
+        QueryKind.CguObject => return 74,
+        QueryKind.LinkPlan => return 75,
+        QueryKind.FinalBin => return 76,
+    }
+}
+
+/// Acyclicity rank table (SDD-03 §3.2):
+/// 0=inputs, 1=AST/outline, 2=decl/namespace, 3=sig/type head,
+/// 4=resolved body, 5=typecheck, 6=SCC semantic summaries, 7=facts, 8=backend/proof/export.
+@pure
+@no_alloc
+@no_suspend
+pub fn query_kind_rank(k: QueryKind) -> u8 {
+    let t = query_kind_tag(k)
+    if t == 1 || t == 2 || t == 11 { return 0 }
+    if t == 3 || t == 4 || t == 5 { return 1 }
+    if t >= 6 && t <= 18 { return 2 }
+    if t == 24 { return 2 }
+    if t == 19 || t == 20 || t == 25 || t == 30 || t == 31 || t == 32 || t == 53 { return 3 }
+    if t == 21 || t == 22 || t == 49 || t == 50 || t == 51 || t == 52 { return 4 }
+    if t == 23 || t == 33 || t == 34 || t == 35 || t == 36 || t == 54 || t == 55 { return 5 }
+    if t >= 26 && t <= 29 { return 6 }
+    if t >= 37 && t <= 45 { return 6 }
+    if t == 46 || t == 47 || t == 48 || t == 56 || t == 57 || t == 58 { return 7 }
+    return 8
+}
+
+// ── QueryKey (compact canonical key) ─────────────────────────────────────────
+
+@derive(Clone, Debug)
+pub struct QueryKey {
+    pub kind: QueryKind,
+    pub unit_id: u32,
+    pub secondary_id: u32,
+    pub stable: Digest,
+}
+
+pub fn query_key_new(kind: QueryKind, unit_id: u32, secondary_id: u32, stable: Digest) -> QueryKey {
+    return QueryKey {
+        kind: kind,
+        unit_id: unit_id,
+        secondary_id: secondary_id,
+        stable: stable,
+    }
+}
+
+pub fn query_key_for_def(kind: QueryKind, def_id: DefId, stable_def: StableDefKey) -> QueryKey {
+    return QueryKey {
+        kind: kind,
+        unit_id: def_id,
+        secondary_id: 0,
+        stable: stable_def.digest,
+    }
+}
+
+pub fn query_key_for_pkg(kind: QueryKind, pkg_id: PkgId, stable_pkg: StablePkgKey) -> QueryKey {
+    return QueryKey {
+        kind: kind,
+        unit_id: pkg_id,
+        secondary_id: 0,
+        stable: stable_pkg.digest,
+    }
+}
+
+pub fn query_key_for_input(input_id: u32, identity: Digest) -> QueryKey {
+    return QueryKey {
+        kind: QueryKind.Input,
+        unit_id: input_id,
+        secondary_id: 0,
+        stable: identity,
+    }
+}
+
+pub fn query_key_eq(a: QueryKey, b: QueryKey) -> bool {
+    return query_kind_tag(a.kind) == query_kind_tag(b.kind)
+        && a.unit_id == b.unit_id
+        && a.secondary_id == b.secondary_id
+        && digest_eq(a.stable, b.stable)
+}
+
+pub fn query_key_cmp(a: QueryKey, b: QueryKey) -> i64 {
+    let ta = query_kind_tag(a.kind)
+    let tb = query_kind_tag(b.kind)
+    if ta < tb { return -1 }
+    if ta > tb { return 1 }
+    let dc = digest_cmp(a.stable, b.stable)
+    if dc != 0 { return dc }
+    if a.unit_id < b.unit_id { return -1 }
+    if a.unit_id > b.unit_id { return 1 }
+    if a.secondary_id < b.secondary_id { return -1 }
+    if a.secondary_id > b.secondary_id { return 1 }
+    return 0
+}
+
+pub fn query_key_digest(k: QueryKey) -> Digest {
+    let mut h = canon_hasher_new("query-key")
+    h.write_u16(query_kind_tag(k.kind))
+    h.write_u32(k.unit_id)
+    h.write_u32(k.secondary_id)
+    h.write_digest(k.stable)
+    return h.finalize()
+}
+
+pub fn query_key_hash_u64(k: QueryKey) -> u64 {
+    return read_le64_from_digest(query_key_digest(k), 0)
+}
+
+/// Persistent canonical key string (independent of session-local IDs!).
+pub fn query_key_stable_digest(k: QueryKey) -> Digest {
+    let mut h = canon_hasher_new("query-stable-key")
+    h.write_u16(query_kind_tag(k.kind))
+    h.write_digest(k.stable)
+    return h.finalize()
+}
+
+/// Check SDD-03 §3.2 Stage-A acyclicity rule: returns false for forbidden edges
+/// such as PkgExportIndex -> DefSig/DefBodyHir/DefFacts or DefSig -> DefBodyHir.
+pub fn is_legal_dependency_edge(parent: QueryKind, child: QueryKind) -> bool {
+    let pt = query_kind_tag(parent)
+    let ct = query_kind_tag(child)
+    // PkgExportIndex (10) cannot depend on DefSig (19), DefBodyHir (22), DefTypecheck (23), DefFacts (48)
+    if pt == 10 && (ct == 19 || ct == 22 || ct == 23 || ct == 48) {
+        return false
+    }
+    // DefSig (19) cannot depend on DefBodyHir (22) or DefFacts (48)
+    if pt == 19 && (ct == 22 || ct == 48) {
+        return false
+    }
+    return true
+}

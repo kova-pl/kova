@@ -1,0 +1,607 @@
+//! Comprehensive test suite for `KQEX v2` `PkgExportIndex` wire codec:
+//! 1. Encode 500-package (499 foreign + self) / 10,000-def index
+//! 2. Zero-merge lazy open (`elements_decoded == 0`, `bytes_decoded == 0`)
+//! 3. Random-access O(1) lookup of 1 symbol without scanning or decoding others
+//! 4. Direct O(1) `lookup_def_entry` byte-offset inspection
+//! 5. Bit-exact round-trip of all section record types + deterministic encoding
+//! 6. Adversarial fail-closed rejection corpus (raw corruption + recomputed-integrity
+//!    structural violations + overflow + UTF-8 + forged `std.mem` authority!)
+package main
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.process.{exit}
+import query.{
+    Digest,
+    make_stable_pkg_key,
+    make_stable_def_key,
+    canon_hash_str,
+    canon_hash_u64,
+    digest_eq,
+    kqex2_writer_new,
+    open_kqex2,
+    open_kqex2_strict,
+    kqx_compute_integrity,
+    kqx_table_end,
+    kqx_validate_utf8,
+    ForeignPackageRow,
+    RelocEntry,
+    FnSigRecord,
+    TypeRecord,
+    ConstRecord,
+    LayoutRecord,
+    BorrowProjRecord,
+    EffectRecord,
+    ImplRecord,
+    SourceAuthority,
+    ExportError,
+    KQX_SEC_STRINGS,
+    KQX_SEC_STRUCTURAL_TYPES,
+    KQX_SEC_FN_SIGNATURES,
+    KQX_SEC_CONSTANTS,
+    KQX_SEC_LAYOUT_FACTS,
+    KQX_SEC_BORROW_PROJECTIONS,
+    KQX_SEC_EFFECT_FACTS,
+    KQX_SEC_IMPL_RECORDS,
+    KQX2_ABSENT_RELOC,
+    KQX_NS_DECL,
+}
+
+fn require(cond: bool, msg: String) -> void {
+    if !cond {
+        println("FAIL: " + msg)
+        exit(1)
+    }
+}
+
+fn copy_bytes(src: []u8) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    return move out
+}
+
+fn write_digest_into(mut buf: Vec[u8], at: i64, d: Digest) -> void {
+    let mut i: i64 = 0
+    while i < 32 {
+        buf.set(at + i, d[i])
+        i += 1
+    }
+}
+
+fn recompute_integrity_in_place(mut buf: Vec[u8]) -> void {
+    let d = kqx_compute_integrity(buf.as_slice())
+    write_digest_into(mut buf, 224, d)
+}
+
+fn is_err(r: Result[bool, ExportError]) -> bool {
+    match r {
+        Ok(_) => return false,
+        Err(_) => return true,
+    }
+}
+
+fn expect_open_err(buf: []u8, msg: String) -> void {
+    match open_kqex2(0, buf) {
+        Ok(_) => require(false, msg),
+        Err(_) => {},
+    }
+}
+
+fn build_minimal_valid() -> (Vec[u8], Digest, Digest, Digest, Digest, Digest) {
+    let comp_id = canon_hash_str("compiler", "kova-0.5.3")
+    let tgt_id = canon_hash_str("target", "aarch64-apple-darwin")
+    let feat_id = canon_hash_str("features", "default")
+    let pkg = make_stable_pkg_key("std.mem", "std.mem", "untrusted-fake", "1.0.0", "", "")
+    let act_id = canon_hash_str("action", "pkg-export-1")
+
+    let mut w = kqex2_writer_new(comp_id, tgt_id, feat_id, pkg.digest, act_id)
+    let name_idx = w.add_string("my_fn")
+    let ty_d = canon_hash_str("ty", "i64")
+    let ty_relocs: [0]RelocEntry = []
+    let ty_idx = w.add_type(ty_relocs.as_slice(), TypeRecord {
+        identity: ty_d,
+        kind: 1,
+        flags: 0,
+        tag_bits: 64,
+        nominal_reloc: KQX2_ABSENT_RELOC,
+        trait_reloc: KQX2_ABSENT_RELOC,
+        generic_binder: 0xffffffff,
+        callable_effects: 0,
+        callback_caps: 0,
+    })
+    let def_k = make_stable_def_key(pkg, "", 0, "my_fn", 0)
+    let sig_relocs: [2]RelocEntry = [
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRINGS, flags: 0, elem_idx: name_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty_idx },
+    ]
+    let sig_idx = w.add_fn_sig(sig_relocs.as_slice(), FnSigRecord {
+        def_key: def_k.digest,
+        name_reloc: 0,
+        link_symbol_reloc: KQX2_ABSENT_RELOC,
+        owner_type_reloc: KQX2_ABSENT_RELOC,
+        return_type_reloc: 1,
+        calling_conv: 0,
+        receiver_role: 0,
+        flags: 1,
+        abi_flags: 0,
+        guarantee_mask: 0x05, // no_io | no_alloc
+        positive_effect_mask: 0,
+        effects_of_mask: 0,
+        generic_count: 0,
+        param_count: 2,
+        bound_count: 0,
+    })
+    let c_idx = w.add_const(ty_relocs.as_slice(), ConstRecord {
+        identity: canon_hash_str("const", "MY_CONST"),
+        type_reloc: 0,
+        kind: 2,
+        flags: 0,
+        int_value: -42,
+    })
+    let l_idx = w.add_layout(ty_relocs.as_slice(), LayoutRecord {
+        identity: canon_hash_str("layout", "Pair"),
+        type_reloc: 0,
+        repr: 1, // C
+        abi_class: 3, // direct aggregate
+        size: 24,
+        alignment: 8,
+        stride: 24,
+        layout_digest: canon_hash_str("ld", "pair-24"),
+    })
+    let b_idx = w.add_borrow(ty_relocs.as_slice(), BorrowProjRecord {
+        subject_key: def_k.digest,
+        return_origin: 1,
+        captures_known: true,
+        exit_drop_mask: 0x0f,
+        precondition_mask: 0x1f,
+        unknown_flags: 0,
+        source_param: 1,
+        invalidation_mask: 0x7f,
+        suspend_req_mask: 0x01,
+        param_count: 2,
+        defining_pkg: pkg.digest,
+        defining_sym: def_k.digest,
+        cap_known: 0xff,
+        cap_granted: 0x0f,
+    })
+    let e_idx = w.add_effect(ty_relocs.as_slice(), EffectRecord {
+        identity: def_k.digest,
+        may_mask: 0x01,
+        unknown_mask: 0,
+        guarantee_mask: 0x04,
+        positive_mask: 0,
+        effects_of_mask: 0,
+        cb_io: 0,
+        cb_mut: 0,
+        cb_alloc: 0,
+        cb_suspend: 0,
+        cb_panic: 0,
+        may_block: 1,
+        trap_free: 2,
+        policy_version: 34,
+    })
+    let i_idx = w.add_impl(ty_relocs.as_slice(), ImplRecord {
+        impl_id: canon_hash_str("impl", "Display_Pair"),
+        defining_pkg: pkg.digest,
+        trait_reloc: KQX2_ABSENT_RELOC,
+        receiver_type_reloc: 0,
+        receiver_head: canon_hash_str("head", "Pair"),
+        polarity: 0,
+        flags: 1,
+        generic_count: 0,
+        trait_arg_count: 0,
+        bound_count: 0,
+        assoc_count: 0,
+        method_count: 1,
+        specialization_priority: 10,
+    })
+    w.add_decl_lookup(0, "my_fn", KQX_SEC_FN_SIGNATURES, sig_idx)
+    w.add_identity_lookup(KQX_SEC_FN_SIGNATURES, def_k.digest, sig_idx)
+    w.add_identity_lookup(KQX_SEC_CONSTANTS, canon_hash_str("const", "MY_CONST"), c_idx)
+    w.add_identity_lookup(KQX_SEC_LAYOUT_FACTS, canon_hash_str("layout", "Pair"), l_idx)
+    w.add_identity_lookup(KQX_SEC_BORROW_PROJECTIONS, def_k.digest, b_idx)
+    w.add_identity_lookup(KQX_SEC_EFFECT_FACTS, def_k.digest, e_idx)
+    w.add_identity_lookup(KQX_SEC_IMPL_RECORDS, canon_hash_str("impl", "Display_Pair"), i_idx)
+
+    let bytes = match w.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "minimal writer.finish failed"); return (Vec[u8].new(), comp_id, tgt_id, feat_id, pkg.digest, act_id) },
+    }
+    return (move bytes, comp_id, tgt_id, feat_id, pkg.digest, act_id)
+}
+
+fn test_round_trip_and_determinism() -> void {
+    let (buf1, comp_id, tgt_id, feat_id, pkg_id, act_id) = build_minimal_valid()
+    defer buf1.drop()
+    let (buf2, _, _, _, _, _) = build_minimal_valid()
+    defer buf2.drop()
+
+    // Bit-exact deterministic encoding
+    require(buf1.len() == buf2.len(), "two identical encodes must have same length")
+    let mut i: i64 = 0
+    while i < buf1.len() {
+        require(buf1.index_get(i) == buf2.index_get(i), "KQEX v2 output must be byte-for-byte deterministic")
+        i += 1
+    }
+
+    // Strict open checks header identities
+    let mut view = match open_kqex2_strict(1, buf1.as_slice(), comp_id, tgt_id, feat_id, pkg_id, act_id) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "open_kqex2_strict failed on valid file"); return },
+    }
+    // Forged "std.mem" name MUST NOT grant SDK/manager provenance!
+    match view.authority {
+        SourceAuthority.Untrusted => {},
+        _ => require(false, "KQEX v2 bytes MUST NEVER establish trusted authority"),
+    }
+    require(view.elements_decoded == 0, "open must decode 0 elements")
+    require(view.bytes_decoded == 0, "open must decode 0 payload bytes")
+    require(view.header.schema_version == 2, "schema_version must be 2")
+    require(view.header.header_bytes == 256, "header_bytes must be 256")
+    require(view.header.semantic_epoch == 34, "semantic_epoch must be 34")
+    require(view.header.section_count == 16, "section_count must be 16")
+
+    // Verify exact round-trip of every section record
+    let s = match view.load_string(buf1.as_slice(), 0) {
+        Ok(x) => x,
+        Err(_) => { require(false, "load_string failed"); return },
+    }
+    require(s == "my_fn", "string round-trip mismatch")
+
+    let sig = match view.load_fn_sig(buf1.as_slice(), 0) {
+        Ok(x) => x,
+        Err(_) => { require(false, "load_fn_sig failed"); return },
+    }
+    require(sig.param_count == 2 && sig.guarantee_mask == 0x05 && sig.flags == 1, "fn_sig round-trip mismatch")
+
+    let ty = match view.load_type(buf1.as_slice(), 0) {
+        Ok(x) => x,
+        Err(_) => { require(false, "load_type failed"); return },
+    }
+    require(ty.kind == 1 && ty.tag_bits == 64, "type round-trip mismatch")
+
+    let cst = match view.load_const(buf1.as_slice(), 0) {
+        Ok(x) => x,
+        Err(_) => { require(false, "load_const failed"); return },
+    }
+    require(cst.int_value == -42, "const signed int_value round-trip mismatch")
+
+    let lay = match view.load_layout(buf1.as_slice(), 0) {
+        Ok(x) => x,
+        Err(_) => { require(false, "load_layout failed"); return },
+    }
+    require(lay.size == 24 && lay.alignment == 8 && lay.repr == 1, "layout round-trip mismatch")
+
+    let bp = match view.load_borrow_proj(buf1.as_slice(), 0) {
+        Ok(x) => x,
+        Err(_) => { require(false, "load_borrow_proj failed"); return },
+    }
+    require(bp.return_origin == 1 && bp.source_param == 1 && bp.cap_granted == 0x0f, "borrow_proj round-trip mismatch")
+
+    let eff = match view.load_effects(buf1.as_slice(), 0) {
+        Ok(x) => x,
+        Err(_) => { require(false, "load_effects failed"); return },
+    }
+    require(eff.may_mask == 0x01 && eff.guarantee_mask == 0x04 && eff.policy_version == 34, "effect round-trip mismatch")
+
+    let imp = match view.load_impl(buf1.as_slice(), 0) {
+        Ok(x) => x,
+        Err(_) => { require(false, "load_impl failed"); return },
+    }
+    require(imp.polarity == 0 && imp.specialization_priority == 10 && imp.method_count == 1, "impl round-trip mismatch")
+
+    // Identity mismatch rejected
+    let wrong = canon_hash_str("wrong", "x")
+    match open_kqex2_strict(1, buf1.as_slice(), wrong, tgt_id, feat_id, pkg_id, act_id) {
+        Ok(_) => require(false, "wrong compiler identity must fail"),
+        Err(ExportError.IdentityMismatch) => {},
+        Err(_) => require(false, "expected IdentityMismatch"),
+    }
+    println("  [OK] round_trip_and_determinism (all record types bit-exact)")
+}
+
+fn test_500_pkg_10000_def_lazy_index() -> void {
+    let comp_id = canon_hash_str("compiler", "kova-0.5.3")
+    let tgt_id = canon_hash_str("target", "aarch64-apple-darwin")
+    let feat_id = canon_hash_str("features", "default")
+    let self_pkg = make_stable_pkg_key("root", "root", "local", "1.0", "", "")
+    let act_id = canon_hash_str("action", "500pkg-10k")
+
+    let mut w = kqex2_writer_new(comp_id, tgt_id, feat_id, self_pkg.digest, act_id)
+
+    // 499 foreign packages (+ self = 500 packages total!)
+    let mut p: i64 = 0
+    while p < 499 {
+        let fpkg = make_stable_pkg_key("pkg_" + fmt_i64(p), "pkg_" + fmt_i64(p), "local", "1.0", "", "")
+        w.add_foreign_package(ForeignPackageRow {
+            package_key: fpkg,
+            content_digest: canon_hash_u64("fpkg-content", builtin.lossy_to[u64](p)),
+            abi_fingerprint: canon_hash_u64("fpkg-abi", builtin.lossy_to[u64](p)),
+        })
+        p += 1
+    }
+
+    // Add 1 shared string & 1 shared type to keep 10,000-def test fast and clean
+    let str_idx = w.add_string("shared_fn")
+    let empty_r: [0]RelocEntry = []
+    let ty_idx = w.add_type(empty_r.as_slice(), TypeRecord {
+        identity: canon_hash_str("ty", "i64"),
+        kind: 1,
+        flags: 0,
+        tag_bits: 64,
+        nominal_reloc: KQX2_ABSENT_RELOC,
+        trait_reloc: KQX2_ABSENT_RELOC,
+        generic_binder: 0xffffffff,
+        callable_effects: 0,
+        callback_caps: 0,
+    })
+
+    // 10,000 definitions with distinct names and StableDefKeys
+    let sig_relocs: [2]RelocEntry = [
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRINGS, flags: 0, elem_idx: str_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty_idx },
+    ]
+    let mut target_def_digest = canon_hash_u64("unused", 0)
+    let mut d: i64 = 0
+    while d < 10000 {
+        let dname = "def_" + fmt_i64(d)
+        let dk = make_stable_def_key(self_pkg, "", 0, dname, builtin.lossy_to[u64](d))
+        if d == 7342 {
+            target_def_digest = dk.digest
+        }
+        let sidx = w.add_fn_sig(sig_relocs.as_slice(), FnSigRecord {
+            def_key: dk.digest,
+            name_reloc: 0,
+            link_symbol_reloc: KQX2_ABSENT_RELOC,
+            owner_type_reloc: KQX2_ABSENT_RELOC,
+            return_type_reloc: 1,
+            calling_conv: 0,
+            receiver_role: 0,
+            flags: 1,
+            abi_flags: builtin.truncate[u32](d),
+            guarantee_mask: 0,
+            positive_effect_mask: 0,
+            effects_of_mask: 0,
+            generic_count: 0,
+            param_count: builtin.truncate[u16](d % 16),
+            bound_count: 0,
+        })
+        w.add_decl_lookup(0, dname, KQX_SEC_FN_SIGNATURES, sidx)
+        w.add_identity_lookup(KQX_SEC_FN_SIGNATURES, dk.digest, sidx)
+        d += 1
+    }
+
+    let buf = match w.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "10k writer.finish failed"); return },
+    }
+    defer buf.drop()
+
+    // Open lazily: ZERO definitions decoded!
+    let mut view = match open_kqex2(0, buf.as_slice()) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "open 10k kqx2 failed"); return },
+    }
+    require(view.header.external_package_count == 499, "must have 499 foreign packages (+ self = 500)")
+    require(view.header.element_count == 10002, "must have 10,000 defs + 1 string + 1 type")
+    require(view.header.lookup_count == 20000, "must have 20,000 lookup rows")
+    require(view.elements_decoded == 0, "open must decode 0 defs")
+
+    // Build O(1) DefNameHashTable WITHOUT deserializing a single definition!
+    match view.build_name_hash_table(buf.as_slice()) {
+        Ok(_) => {},
+        Err(_) => { require(false, "build_name_hash_table failed"); return },
+    }
+    require(view.elements_decoded == 0, "building hash table must decode 0 defs")
+
+    // O(1) random-access lookup of 1 symbol ("def_7342") out of 10,000!
+    let ns: [2]u8 = [KQX_NS_DECL, 0]
+    let hit_o1 = match view.lookup_name_o1(buf.as_slice(), ns.as_slice(), "def_7342".as_bytes()) {
+        Ok(x) => x,
+        Err(_) => { require(false, "lookup_name_o1 failed"); return },
+    }
+    match hit_o1 {
+        Some(row) => {
+            require(row.element_index == 7342, "O(1) hash lookup must find def_7342")
+            let sig = match view.load_fn_sig(buf.as_slice(), row.element_index) {
+                Ok(x) => x,
+                Err(_) => { require(false, "load_fn_sig(7342) failed"); return },
+            }
+            require(digest_eq(sig.def_key, target_def_digest), "def_7342 def_key mismatch")
+            require(sig.abi_flags == 7342, "def_7342 abi_flags mismatch")
+            require(sig.param_count == builtin.truncate[u16](7342 % 16), "def_7342 param_count mismatch")
+        },
+        None => require(false, "def_7342 not found in O(1) hash table"),
+    }
+    // CRITICAL INVARIANT: EXACTLY 1 element decoded out of 10,000!
+    require(view.elements_decoded == 1, "MUST decode EXACTLY 1 definition out of 10,000!")
+
+    // Verify O(log N) binary search matches O(1) hash lookup
+    let hit_bs = match view.lookup_decl(buf.as_slice(), 0, "def_9999") {
+        Ok(x) => x,
+        Err(_) => { require(false, "lookup_decl failed"); return },
+    }
+    match hit_bs {
+        Some(eref) => require(eref.index == 9999, "binary search must find def_9999"),
+        None => require(false, "def_9999 not found"),
+    }
+
+    // Missing symbol returns None cleanly
+    let miss = match view.lookup_name_o1(buf.as_slice(), ns.as_slice(), "does_not_exist".as_bytes()) {
+        Ok(x) => x,
+        Err(_) => { require(false, "lookup miss errored"); return },
+    }
+    require(miss.is_none(), "missing symbol must return None")
+
+    // Direct O(1) DefEntry offset inspection (zero payload decode)
+    let entry0 = match view.lookup_def_entry(KQX_SEC_FN_SIGNATURES, buf.as_slice(), 0) {
+        Ok(e) => e,
+        Err(_) => { require(false, "lookup_def_entry(0) failed"); return },
+    }
+    let entry9999 = match view.lookup_def_entry(KQX_SEC_FN_SIGNATURES, buf.as_slice(), 9999) {
+        Ok(e) => e,
+        Err(_) => { require(false, "lookup_def_entry(9999) failed"); return },
+    }
+    require(entry9999.abs_offset > entry0.abs_offset, "def_9999 offset must exceed def_0 offset")
+    require(entry0.payload_bytes == 60 && entry9999.payload_bytes == 60, "FnSig fixed prefix must be 60 bytes")
+    require(view.elements_decoded == 1, "lookup_def_entry must decode 0 additional elements")
+
+    println("METRICS: kqx2_bytes=" + fmt_i64(buf.len())
+        + " pkgs=500 defs=10000 lookups=20000"
+        + " elements_decoded=" + fmt_u64(view.elements_decoded)
+        + " bytes_decoded=" + fmt_u64(view.bytes_decoded))
+    println("  [OK] 500_pkg_10000_def_lazy_index")
+}
+
+fn test_adversarial_fail_closed_corpus() -> void {
+    let (base, _, _, _, _, _) = build_minimal_valid()
+    defer base.drop()
+
+    // 1. Bad magic ("KQEX")
+    let mut b_magic = copy_bytes(base.as_slice())
+    defer b_magic.drop()
+    b_magic.set(0, 0x4b)
+    b_magic.set(1, 0x51)
+    b_magic.set(2, 0x45)
+    b_magic.set(3, 0x58)
+    expect_open_err(b_magic.as_slice(), "legacy KQEX magic must be rejected")
+
+    // 2. Wrong schema version (1) with recomputed integrity
+    let mut b_schema = copy_bytes(base.as_slice())
+    defer b_schema.drop()
+    b_schema.set(4, 1)
+    recompute_integrity_in_place(mut b_schema)
+    expect_open_err(b_schema.as_slice(), "wrong schema version must be rejected")
+
+    // 3. Wrong semantic epoch (33 legacy) with recomputed integrity
+    let mut b_epoch = copy_bytes(base.as_slice())
+    defer b_epoch.drop()
+    b_epoch.set(8, 33)
+    recompute_integrity_in_place(mut b_epoch)
+    expect_open_err(b_epoch.as_slice(), "legacy epoch 33 must be rejected")
+
+    // 4. Non-zero header flags with recomputed integrity
+    let mut b_flags = copy_bytes(base.as_slice())
+    defer b_flags.drop()
+    b_flags.set(12, 1)
+    recompute_integrity_in_place(mut b_flags)
+    expect_open_err(b_flags.as_slice(), "non-zero flags must be rejected")
+
+    // 5. Truncated header (100 bytes)
+    expect_open_err(base.as_slice()[0..100], "truncated header must be rejected")
+
+    // 6. Truncated payload (len - 8)
+    expect_open_err(base.as_slice()[0..base.len() - 8], "truncated payload must be rejected")
+
+    // 7. Extra trailing bytes
+    let mut b_extra = copy_bytes(base.as_slice())
+    defer b_extra.drop()
+    b_extra.push(0)
+    expect_open_err(b_extra.as_slice(), "extra trailing bytes must be rejected")
+
+    // 8. Corrupted payload byte (raw bit flip, old integrity)
+    let mut b_corrupt = copy_bytes(base.as_slice())
+    defer b_corrupt.drop()
+    let last = b_corrupt.len() - 16
+    b_corrupt.set(last, b_corrupt.index_get(last) ^ 0xff)
+    expect_open_err(b_corrupt.as_slice(), "corrupted payload byte must fail integrity")
+
+    // 9. Corrupted integrity digest byte
+    let mut b_digest = copy_bytes(base.as_slice())
+    defer b_digest.drop()
+    b_digest.set(224, b_digest.index_get(224) ^ 0x01)
+    expect_open_err(b_digest.as_slice(), "corrupted integrity digest must fail")
+
+    // 10. Wrong section directory record_version with recomputed integrity
+    let mut b_dir = copy_bytes(base.as_slice())
+    defer b_dir.drop()
+    b_dir.set(257, 9) // section 0 record_version
+    recompute_integrity_in_place(mut b_dir)
+    expect_open_err(b_dir.as_slice(), "wrong section record_version must fail")
+
+    // 11. Reordered section tag with recomputed integrity
+    let mut b_reord = copy_bytes(base.as_slice())
+    defer b_reord.drop()
+    b_reord.set(256, 1)
+    recompute_integrity_in_place(mut b_reord)
+    expect_open_err(b_reord.as_slice(), "reordered section tag must fail")
+
+    // 12. Arithmetic overflow in kqx_table_end
+    match kqx_table_end(16, 0x4000000000000000, 8, 1024) {
+        Ok(_) => require(false, "overflowing kqx_table_end must fail"),
+        Err(ExportError.Overflow) => {},
+        Err(_) => require(false, "expected Overflow error"),
+    }
+
+    // 13. UTF-8 validation
+    let valid_utf8: [4]u8 = [0x6b, 0x6f, 0x76, 0x61]
+    let bad_utf8_trunc: [2]u8 = [0xc3, 0x00]
+    let bad_utf8_overlong: [2]u8 = [0xc0, 0xaf]
+    require(kqx_validate_utf8(valid_utf8.as_slice()), "valid UTF-8 must pass")
+    require(!kqx_validate_utf8(bad_utf8_trunc.as_slice()), "truncated UTF-8 must fail")
+    require(!kqx_validate_utf8(bad_utf8_overlong.as_slice()), "overlong UTF-8 must fail")
+
+    // 14. Record-level fail-closed: invalid EffectRecord upper mask bit (0x20)
+    let p_id = canon_hash_str("p", "p")
+    let mut w_bad = kqex2_writer_new(p_id, p_id, p_id, p_id, p_id)
+    let empty_r: [0]RelocEntry = []
+    let _ = w_bad.add_effect(empty_r.as_slice(), EffectRecord {
+        identity: p_id,
+        may_mask: 0x20, // forbidden upper bit!
+        unknown_mask: 0,
+        guarantee_mask: 0,
+        positive_mask: 0,
+        effects_of_mask: 0,
+        cb_io: 0, cb_mut: 0, cb_alloc: 0, cb_suspend: 0, cb_panic: 0,
+        may_block: 1, trap_free: 2, policy_version: 34,
+    })
+    let _ = w_bad.add_borrow(empty_r.as_slice(), BorrowProjRecord {
+        subject_key: p_id,
+        return_origin: 1,
+        captures_known: true,
+        exit_drop_mask: 0,
+        precondition_mask: 0,
+        unknown_flags: 0,
+        source_param: 0,
+        invalidation_mask: 0,
+        suspend_req_mask: 0,
+        param_count: 1,
+        defining_pkg: p_id,
+        defining_sym: p_id,
+        cap_known: 0x01,
+        cap_granted: 0x02, // granted bit NOT in known!
+    })
+    let bad_buf = match w_bad.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "w_bad.finish failed"); return },
+    }
+    defer bad_buf.drop()
+    let mut bad_view = match open_kqex2(0, bad_buf.as_slice()) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "bad_buf container should open"); return },
+    }
+    match bad_view.load_effects(bad_buf.as_slice(), 0) {
+        Ok(_) => require(false, "effect upper mask bit MUST be rejected"),
+        Err(ExportError.InvalidRecord) => {},
+        Err(_) => require(false, "wrong error for bad effect mask"),
+    }
+    match bad_view.load_borrow_proj(bad_buf.as_slice(), 0) {
+        Ok(_) => require(false, "granted & ~known != 0 MUST be rejected"),
+        Err(ExportError.InvalidRecord) => {},
+        Err(_) => require(false, "wrong error for bad borrow capability"),
+    }
+
+    println("  [OK] adversarial_fail_closed_corpus (14 categories)")
+}
+
+fn main() -> void {
+    println("=== SW1 Test Suite 2: KQEX v2 Wire Format & Lazy Reader ===")
+    test_round_trip_and_determinism()
+    test_500_pkg_10000_def_lazy_index()
+    test_adversarial_fail_closed_corpus()
+    println("PASS: test_kqex2_codec (3/3)")
+}
