@@ -314,6 +314,19 @@ fn test_khp2_staging_overwrite_journal_retention_and_pins() -> void {
     // Different concurrent tx_id=2 MUST be rejected (StagingBusy) without overwriting tx_id=1!
     assert_msg(engine.begin_and_stage(2, 0, d2, make_uniform_updates(slot_count, 2)).is_err(), "must reject overwriting staged tx with different tx_id")
 
+    // Terra R4 #2 regression: same-slot, same-generation ABA test BEFORE committing gen 1!
+    let aba_old = engine.root.acquire_pin_in_slot(0) catch { assert_msg(false, "aba old"); return }
+    assert(engine.release_reader_pin(aba_old).is_ok())
+    let aba_new = engine.root.acquire_pin_in_slot(0) catch { assert_msg(false, "aba new"); return }
+    assert_eq(aba_new.gen_idx, aba_old.gen_idx)
+    assert_msg(aba_new.token != aba_old.token, "re-acquired pin must have a unique ownership token")
+    match engine.release_reader_pin(aba_old) {
+        Err(Khp2Error.InvalidPin) => {},
+        _ => assert_msg(false, "stale ReaderPin release MUST return Err(InvalidPin) even on same slot+gen"),
+    }
+    assert_msg(engine.root.is_gen_hazard_protected(aba_new.gen_idx), "stale release must NOT clear new reader's slot")
+    assert(engine.release_reader_pin(aba_new).is_ok())
+
     // Terra R2 #1 + R3 #1 regression: exclusive dual SeqCst hazard-slot pinning!
     let pin0 = engine.root.acquire_pin_in_slot(0) catch { assert_msg(false, "pin slot 0"); return }
     // Attempting to acquire the SAME already-occupied slot 0 MUST fail with SlotBusy!
