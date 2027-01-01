@@ -15,6 +15,7 @@ import std.tls.sansio.{
     SansIoTlsSession,
     SansIoTlsVersion,
     backend_available,
+    backend_name,
     encode_alpn_list,
 }
 
@@ -405,6 +406,35 @@ fn test_finding5_sansio_stack_slot_and_error_contract() -> void {
     let srv_key = w1_test_server_key_pem()
     let empty_alpn = Bytes.new()
     defer empty_alpn.drop()
+
+    // Windows Schannel is a client-only Sans-IO TLS backend: server config
+    // fails deterministically with BadConfig while client config + empty-dst
+    // drain contract still execute live.
+    if backend_name() == "schannel" {
+        let srv_res = SansIoTlsServerConfig.from_pem(
+            srv_cert.as_bytes(), srv_key.as_bytes(),
+            SansIoTlsVersion.Tls13, empty_alpn.as_slice(),
+        )
+        assert(match srv_res {
+            Err(SansIoTlsErr.BadConfig) => true,
+            _ => false,
+        })
+        let client_cfg = SansIoTlsClientConfig.from_pem(
+            ca_pem.as_bytes(),
+            SansIoTlsVersion.Tls13, empty_alpn.as_slice(), true,
+        ) catch { assert_msg(false, "client_cfg"); return }
+        let mut client = client_cfg.create_session("sansio.test") catch { assert_msg(false, "client session"); return }
+        let _ = client.step_handshake() catch { assert_msg(false, "step1"); return }
+        let pending0 = client.pending_ciphertext() catch { assert_msg(false, "pending0"); return }
+        assert(pending0 > 0)
+        let mut empty_dst = Bytes.new()
+        defer empty_dst.drop()
+        let z = client.drain_ciphertext_into(empty_dst.as_mut_slice()) catch { assert_msg(false, "drain empty"); return }
+        assert_eq(z, 0)
+        let pending1 = client.pending_ciphertext() catch { assert_msg(false, "pending1"); return }
+        assert_eq(pending1, pending0)
+        return
+    }
 
     let server_cfg = SansIoTlsServerConfig.from_pem(
         srv_cert.as_bytes(), srv_key.as_bytes(),
