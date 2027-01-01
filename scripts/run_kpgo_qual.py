@@ -9,8 +9,8 @@ Compares four compiler build variants on the independent holdout suite:
 
 Supports:
   - ``--plan-only`` / ``--dry-run`` (zero compiler execution)
-  - Real benchmark execution on native Linux (CatPot WSL2 / Colab), macOS, or Windows
-  - Strict fail-closed promotion gate checks and atomic binary promotion
+  - Real benchmark execution with distinct H1-H8 runners & per-process RSS
+  - Strict fail-closed promotion gate checks and atomic symlink-safe promotion
 """
 
 from __future__ import annotations
@@ -24,10 +24,6 @@ import os
 from pathlib import Path
 import platform
 import random
-try:
-    import resource
-except ImportError:  # pragma: no cover - Windows fallback
-    resource = None  # type: ignore[assignment]
 import shutil
 import statistics
 import subprocess
@@ -43,6 +39,8 @@ except ImportError:  # pragma: no cover - direct script invocation
     import kpgo_training_corpus as corpus  # type: ignore[no-redef]
 
 DEFAULT_SEED = 5301999
+REQUIRED_VARIANTS: tuple[str, ...] = ("A", "B", "C", "D")
+REQUIRED_HOLDOUT_IDS: tuple[str, ...] = tuple(hid for hid, _, _ in corpus.HOLDOUT_WORKLOADS)
 ROTATION_BLOCKS: tuple[tuple[str, ...], ...] = (
     ("A", "B", "C", "D"),
     ("B", "D", "A", "C"),
@@ -94,7 +92,7 @@ class GateThresholds:
     max_rss_geomean_ratio: float = 1.03     # D vs A median peak RSS geomean <= 1.03x
     max_rss_worst_ratio: float = 1.05       # worst holdout peak RSS <= 1.05x
     max_size_ratio: float = 1.15            # binary size D/A <= 1.15x
-    max_rel_mad: float = 0.03               # flag workloads with relative MAD > 3%
+    max_rel_mad: float = 0.03               # fail closed if relative MAD > 3% after retry
     max_instructions_ratio: float = 1.03    # retired instructions geomean <= 1.03x
     max_cycles_ratio: float = 1.00          # CPU cycles geomean <= 1.00x
     max_branch_miss_ratio: float = 1.05     # branch-miss rate <= 1.05x
@@ -115,17 +113,14 @@ def parse_variants(raw: str) -> list[str]:
 
 
 def build_schedule(variants: Sequence[str], rounds: int, seed: int = DEFAULT_SEED) -> list[list[str]]:
-    """Generate deterministic rotated variant ordering across rounds."""
     allowed = set(variants)
     rng = random.Random(seed)
     blocks = [[v for v in block if v in allowed] for block in ROTATION_BLOCKS]
     schedule: list[list[str]] = []
     for r in range(rounds):
         order = list(blocks[r % len(blocks)])
-        if r >= len(blocks) and len(order) > 1:
-            # Keep deterministic rotation parity with slight seeded shuffling between full cycles.
-            if r % len(blocks) == 0:
-                rng.shuffle(order)
+        if r >= len(blocks) and len(order) > 1 and r % len(blocks) == 0:
+            rng.shuffle(order)
         schedule.append(order)
     return schedule
 
@@ -153,7 +148,6 @@ def paired_bootstrap_ci(
     seed: int = DEFAULT_SEED,
     alpha: float = 0.05,
 ) -> tuple[float, float]:
-    """Deterministic paired bootstrap CI over workload speedup ratios (A_i / D_i)."""
     if not ratios or any(r <= 0.0 for r in ratios):
         raise ValueError("ratios must be nonempty and positive")
     n = len(ratios)
@@ -172,16 +166,71 @@ def paired_bootstrap_ci(
     return (boot[lo_idx], boot[hi_idx])
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_variant_receipt(
+    receipt: Mapping[str, Any] | None,
+    variant_id: str,
+    *,
+    expected_profile_sha: str = "",
+) -> tuple[bool, list[str]]:
+    """Validate applied-profile and ThinLTO receipt evidence for a variant."""
+    errors: list[str] = []
+    if receipt is None:
+        return False, [f"missing receipt for variant {variant_id}"]
+    if receipt.get("variant") != variant_id:
+        errors.append(f"receipt variant mismatch: expected {variant_id}, got {receipt.get('variant')!r}")
+    bin_sha = receipt.get("binary_sha256")
+    if not corpus.is_hex64(bin_sha):
+        errors.append(f"variant {variant_id} receipt missing valid binary_sha256")
+    spec = VARIANT_SPECS[variant_id]
+    if spec["uses_thinlto"]:
+        if receipt.get("thinlto") is not True:
+            errors.append(f"variant {variant_id} receipt missing thinlto=true")
+        shards = receipt.get("thinlto_shards")
+        if not _is_strict_int(shards) or shards <= 0:
+            errors.append(f"variant {variant_id} receipt requires thinlto_shards > 0 (got {shards!r})")
+    if spec["uses_kpgo"]:
+        if receipt.get("applied_profile") is not True:
+            errors.append(f"variant {variant_id} receipt missing applied_profile=true")
+        sites = receipt.get("matched_sites")
+        if not _is_strict_int(sites) or sites <= 0:
+            errors.append(f"variant {variant_id} receipt requires matched_sites > 0 (got {sites!r})")
+        prof_sha = str(receipt.get("profile_sha256", "")).lower()
+        if not corpus.is_hex64(prof_sha):
+            errors.append(f"variant {variant_id} receipt missing valid profile_sha256")
+        elif expected_profile_sha and prof_sha != expected_profile_sha.lower():
+            errors.append(
+                f"variant {variant_id} profile_sha256 mismatch: receipt={prof_sha} expected={expected_profile_sha}"
+            )
+    return len(errors) == 0, errors
+
+
 def compare_pair(
     base_metrics: Mapping[str, Mapping[str, Any]],
     cand_metrics: Mapping[str, Mapping[str, Any]],
     *,
+    expected_workloads: Sequence[str] | None = None,
     seed: int = DEFAULT_SEED,
     bootstrap_iterations: int = 2000,
 ) -> dict[str, Any]:
-    workloads = sorted(set(base_metrics) & set(cand_metrics))
+    base_keys = set(base_metrics.keys())
+    cand_keys = set(cand_metrics.keys())
+    if base_keys != cand_keys:
+        raise ValueError(
+            f"mismatched holdout workload sets: base_only={sorted(base_keys - cand_keys)} "
+            f"cand_only={sorted(cand_keys - base_keys)}"
+        )
+    if expected_workloads is not None and set(expected_workloads) != base_keys:
+        raise ValueError(
+            f"incomplete holdout workload matrix: missing={sorted(set(expected_workloads) - base_keys)}"
+        )
+    workloads = sorted(base_keys)
     if not workloads:
-        raise ValueError("no overlapping holdout workloads to compare")
+        raise ValueError("empty holdout workloads")
+
     wall_speedup_ratios: list[float] = []
     slowdowns: dict[str, float] = {}
     rss_ratios: list[float] = []
@@ -198,10 +247,10 @@ def compare_pair(
         wall_speedup_ratios.append(bw / cw)
         slowdowns[wid] = round(cw / bw - 1.0, 6)
 
-        br = float(base_metrics[wid].get("median_rss_kb", 0.0))
-        cr = float(cand_metrics[wid].get("median_rss_kb", 0.0))
-        if br > 0.0 and cr > 0.0:
-            ratio = cr / br
+        br = base_metrics[wid].get("median_rss_kb")
+        cr = cand_metrics[wid].get("median_rss_kb")
+        if br is not None and cr is not None and float(br) > 0.0 and float(cr) > 0.0:
+            ratio = float(cr) / float(br)
             rss_ratios.append(ratio)
             rss_by_workload[wid] = round(ratio, 6)
 
@@ -222,9 +271,7 @@ def compare_pair(
 
     gm_speedup = geomean(wall_speedup_ratios) - 1.0
     ci_lo, ci_hi = paired_bootstrap_ci(
-        wall_speedup_ratios,
-        iterations=bootstrap_iterations,
-        seed=seed,
+        wall_speedup_ratios, iterations=bootstrap_iterations, seed=seed
     )
     return {
         "workloads": workloads,
@@ -242,17 +289,32 @@ def compare_pair(
     }
 
 
+def _round_digests(winfo: Mapping[str, Any]) -> list[str]:
+    digests = winfo.get("output_digests")
+    if isinstance(digests, list) and digests:
+        return [str(d) for d in digests]
+    single = winfo.get("output_digest")
+    return [str(single)] if single else []
+
+
 def evaluate_promotion(
     variant_data: Mapping[str, Mapping[str, Any]],
     *,
     provenance: Mapping[str, Any] | None = None,
     profile_path: Path | None = None,
+    variant_receipts: Mapping[str, Mapping[str, Any]] | None = None,
+    fixed_point_verified: bool | None = None,
+    holdout_disjoint_verified: bool | None = None,
     thresholds: GateThresholds = GateThresholds(),
     require_provenance: bool = True,
     require_pmu: bool = False,
+    require_full_matrix: bool = True,
+    require_receipts: bool = True,
+    require_fixed_point: bool = True,
+    expected_workloads: Sequence[str] | None = REQUIRED_HOLDOUT_IDS,
     seed: int = DEFAULT_SEED,
 ) -> dict[str, Any]:
-    """Evaluate all SDD-06 §6.9 promotion gates (fail-closed)."""
+    """Evaluate all SDD-06 §6.9 promotion gates (strictly fail-closed)."""
     gates: dict[str, dict[str, Any]] = {}
     reasons: list[str] = []
 
@@ -266,23 +328,52 @@ def evaluate_promotion(
         if not passed:
             reasons.append(f"{name}: {detail or f'value={value} violates threshold={threshold}'}")
 
-    # 1. Required variants A and D.
-    has_ad = "A" in variant_data and "D" in variant_data
-    record("variants_present", has_ad, sorted(variant_data.keys()), ["A", "D"],
-           "" if has_ad else "both baseline A and candidate D are required")
+    # 1. Complete variant matrix.
+    req_vars = list(REQUIRED_VARIANTS) if require_full_matrix else ["A", "D"]
+    present_vars = sorted(variant_data.keys())
+    missing_vars = sorted(set(req_vars) - set(present_vars))
+    record(
+        "variants_present",
+        len(missing_vars) == 0,
+        present_vars,
+        req_vars,
+        "" if not missing_vars else f"missing required variants: {missing_vars}",
+    )
 
-    # 2. Pairwise comparisons.
+    # 2. Complete workload matrix across all present variants.
+    matrix_errors: list[str] = []
+    for vid in req_vars:
+        if vid not in variant_data:
+            continue
+        wkeys = set(variant_data[vid].get("workloads", {}).keys())
+        if expected_workloads is not None:
+            miss = sorted(set(expected_workloads) - wkeys)
+            if miss:
+                matrix_errors.append(f"{vid} missing workloads {miss}")
+    record(
+        "workload_matrix_complete",
+        len(matrix_errors) == 0,
+        "complete" if not matrix_errors else "incomplete",
+        list(expected_workloads) if expected_workloads else "matching",
+        "; ".join(matrix_errors),
+    )
+
+    # 3. Pairwise comparisons (only if sets match cleanly).
     comparisons: dict[str, Any] = {}
     for base_id, cand_id in (("A", "B"), ("A", "C"), ("A", "D"), ("B", "D"), ("C", "D")):
         if base_id in variant_data and cand_id in variant_data:
-            comparisons[f"{base_id}_to_{cand_id}"] = compare_pair(
-                variant_data[base_id]["workloads"],
-                variant_data[cand_id]["workloads"],
-                seed=seed,
-                bootstrap_iterations=thresholds.bootstrap_iterations,
-            )
+            try:
+                comparisons[f"{base_id}_to_{cand_id}"] = compare_pair(
+                    variant_data[base_id]["workloads"],
+                    variant_data[cand_id]["workloads"],
+                    expected_workloads=expected_workloads,
+                    seed=seed,
+                    bootstrap_iterations=thresholds.bootstrap_iterations,
+                )
+            except ValueError as err:
+                record(f"pair_{base_id}_to_{cand_id}", False, "error", "complete pair", str(err))
 
-    if has_ad:
+    if "A_to_D" in comparisons:
         ad = comparisons["A_to_D"]
         record(
             "geomean_speedup_d_vs_a",
@@ -316,9 +407,9 @@ def evaluate_promotion(
                 f"<= {thresholds.max_rss_worst_ratio}",
             )
         else:
-            record("rss_geomean_ratio", True, None, f"<= {thresholds.max_rss_geomean_ratio}", "rss unavailable")
+            record("rss_geomean_ratio", False, None, f"<= {thresholds.max_rss_geomean_ratio}",
+                   "per-process RSS measurements missing")
 
-        # Binary size ratio D / A.
         size_a = variant_data["A"].get("binary_size_bytes")
         size_d = variant_data["D"].get("binary_size_bytes")
         if size_a and size_d and size_a > 0:
@@ -330,17 +421,33 @@ def evaluate_promotion(
                 f"<= {thresholds.max_size_ratio}",
             )
         else:
-            record("binary_size_ratio", True, None, f"<= {thresholds.max_size_ratio}", "size unavailable")
+            record("binary_size_ratio", False, None, f"<= {thresholds.max_size_ratio}",
+                   "binary size missing")
 
-        # Functional and diagnostic parity.
+        # Functional and diagnostic parity: compare EVERY paired round digest.
         parity_mismatches: list[str] = []
         for wid in ad["workloads"]:
             wa = variant_data["A"]["workloads"][wid]
             wd = variant_data["D"]["workloads"][wid]
-            if not wa.get("parity_ok", True) or not wd.get("parity_ok", True):
+            if not wa.get("parity_ok", False) or not wd.get("parity_ok", False):
                 parity_mismatches.append(f"{wid}: parity_ok=false")
-            elif wa.get("output_digest") and wd.get("output_digest") and wa["output_digest"] != wd["output_digest"]:
-                parity_mismatches.append(f"{wid}: output_digest mismatch")
+                continue
+            da = _round_digests(wa)
+            dd = _round_digests(wd)
+            if not da or not dd:
+                parity_mismatches.append(f"{wid}: missing output digests")
+                continue
+            if len(da) != len(dd):
+                parity_mismatches.append(f"{wid}: digest round count mismatch ({len(da)} vs {len(dd)})")
+                continue
+            if len(set(da)) != 1 or len(set(dd)) != 1:
+                parity_mismatches.append(f"{wid}: nondeterministic output digests across rounds")
+                continue
+            if da != dd:
+                for ridx, (xa, xd) in enumerate(zip(da, dd)):
+                    if xa != xd:
+                        parity_mismatches.append(f"{wid}: round {ridx} output_digest mismatch")
+                        break
         record(
             "functional_parity",
             len(parity_mismatches) == 0,
@@ -349,7 +456,6 @@ def evaluate_promotion(
             "; ".join(parity_mismatches),
         )
 
-        # PMU gates.
         has_pmu = ad["instructions_geomean_ratio"] is not None and ad["cycles_geomean_ratio"] is not None
         if require_pmu and not has_pmu:
             record("pmu_available", False, False, True, "PMU counters required but unavailable")
@@ -374,16 +480,35 @@ def evaluate_promotion(
                     f"<= {thresholds.max_branch_miss_ratio}",
                 )
 
-    # 3. Provenance & hot mass gates.
+    # 4. Stability gate (fail closed when relative MAD > 3% persists).
+    unstable: list[str] = []
+    for vid, vinfo in sorted(variant_data.items()):
+        for wid, winfo in sorted(vinfo.get("workloads", {}).items()):
+            rmad = float(winfo.get("rel_mad", 0.0))
+            if rmad > thresholds.max_rel_mad:
+                unstable.append(f"{vid}:{wid} ({rmad * 100:.2f}%)")
+    record(
+        "stability_mad",
+        len(unstable) == 0,
+        "stable" if not unstable else f"{len(unstable)} unstable",
+        f"<= {thresholds.max_rel_mad * 100:.1f}%",
+        "; ".join(unstable),
+    )
+
+    # 5. Provenance & mandatory hot-mass gates.
+    expected_prof_sha = ""
     if require_provenance:
         if provenance is None:
             record("provenance_verified", False, None, "valid schema=2 provenance", "missing kpgo_provenance.json")
         else:
+            expected_prof_sha = str(provenance.get("profile_sha256", "")).lower()
             prov_ok, prov_errs = corpus.validate_provenance(
                 provenance,
                 profile_path=profile_path,
                 min_hot_mass_pct=thresholds.min_hot_mass_pct,
+                required_lanes=corpus.REQUIRED_LANE_IDS,
                 require_profile_hash=True,
+                require_hot_mass=True,
             )
             record(
                 "provenance_verified",
@@ -392,11 +517,11 @@ def evaluate_promotion(
                 "valid schema=2 provenance",
                 "; ".join(prov_errs),
             )
-            if "hot_mass_matched" in provenance and "hot_mass_total" in provenance:
-                matched = int(provenance["hot_mass_matched"])
-                total = int(provenance["hot_mass_total"])
-                mass_ok = total > 0 and 100 * matched >= thresholds.min_hot_mass_pct * total
-                pct = round(100.0 * matched / total, 4) if total > 0 else 0.0
+            matched = provenance.get("hot_mass_matched")
+            total = provenance.get("hot_mass_total")
+            if _is_strict_int(matched) and _is_strict_int(total) and total > 0 and matched > 0 and matched <= total:
+                mass_ok = 100 * matched >= thresholds.min_hot_mass_pct * total
+                pct = round(100.0 * matched / total, 4)
                 record(
                     "profile_hot_mass",
                     mass_ok,
@@ -404,16 +529,54 @@ def evaluate_promotion(
                     f">= {thresholds.min_hot_mass_pct}%",
                     "" if mass_ok else f"matched {matched}/{total} ({pct}%)",
                 )
+            else:
+                record(
+                    "profile_hot_mass",
+                    False,
+                    None,
+                    f">= {thresholds.min_hot_mass_pct}%",
+                    f"invalid/missing hot mass counters: matched={matched!r} total={total!r}",
+                )
     else:
         record("provenance_verified", True, "skipped", "optional", "require_provenance=false")
 
-    # 4. Stability advisories (relative MAD > 3%).
-    unstable: list[str] = []
-    for vid, vinfo in sorted(variant_data.items()):
-        for wid, winfo in sorted(vinfo.get("workloads", {}).items()):
-            rmad = float(winfo.get("rel_mad", 0.0))
-            if rmad > thresholds.max_rel_mad:
-                unstable.append(f"{vid}:{wid} ({rmad * 100:.2f}%)")
+    # 6. Applied-profile & ThinLTO variant receipts.
+    if require_receipts:
+        receipt_errors: list[str] = []
+        rmap = variant_receipts or {}
+        for vid in req_vars:
+            ok, errs = validate_variant_receipt(
+                rmap.get(vid), vid, expected_profile_sha=expected_prof_sha
+            )
+            if not ok:
+                receipt_errors.extend(errs)
+        record(
+            "variant_receipts_verified",
+            len(receipt_errors) == 0,
+            "verified" if not receipt_errors else "invalid",
+            "applied ThinLTO & KPGO receipt evidence",
+            "; ".join(receipt_errors),
+        )
+
+    # 7. Holdout disjointness bound to training provenance.
+    if holdout_disjoint_verified is not None:
+        record(
+            "holdout_disjoint",
+            bool(holdout_disjoint_verified),
+            bool(holdout_disjoint_verified),
+            True,
+            "" if holdout_disjoint_verified else "holdout disjointness against training provenance not verified",
+        )
+
+    # 8. Stage-2/3 fixed-point receipt.
+    if require_fixed_point:
+        record(
+            "fixed_point_verified",
+            fixed_point_verified is True,
+            fixed_point_verified,
+            True,
+            "" if fixed_point_verified is True else "Stage-2/3 fixed-point receipt missing or failed",
+        )
 
     promote = all(g["passed"] for g in gates.values())
     return {
@@ -450,6 +613,7 @@ def make_plan(
             "cpu_count": os.cpu_count() or 1,
         },
         "build_root": str(build_root) if build_root else "<build-root>/self-pgo",
+        "canonical_profile": "<build-root>/self-pgo/merged/compiler.kpgo",
         "llvm_profdata": str(llvm_profdata) if llvm_profdata else "auto-detect",
         "variants": {vid: VARIANT_SPECS[vid] for vid in variants},
         "rounds": rounds,
@@ -483,12 +647,137 @@ def make_plan(
     }
 
 
-def _peak_rss_kb(rusage_obj: Any | None = None) -> int:
-    if resource is None:
-        return 0
-    obj = rusage_obj if rusage_obj is not None else resource.getrusage(resource.RUSAGE_CHILDREN)
-    raw = int(obj.ru_maxrss)
-    return raw // 1024 if sys.platform == "darwin" else raw
+def _run_with_process_rss(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    cwd: Path,
+    timeout: float = 180.0,
+) -> tuple[int, str, str, float, int | None]:
+    """Run one subprocess and measure its OWN peak RSS (never cumulative RUSAGE_CHILDREN)."""
+    t0 = time.perf_counter_ns()
+    with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
+        proc = subprocess.Popen(
+            list(cmd),
+            env=dict(env),
+            cwd=str(cwd),
+            stdout=out_f,
+            stderr=err_f,
+        )
+        rss_kb: int | None = None
+        if hasattr(os, "wait4"):
+            _, status, rusage = os.wait4(proc.pid, 0)
+            rc = os.waitstatus_to_exitcode(status)
+            proc.returncode = rc
+            raw = int(rusage.ru_maxrss)
+            rss_kb = (raw // 1024) if sys.platform == "darwin" else raw
+        else:
+            rc = proc.wait(timeout=timeout)
+        elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout = out_f.read().decode("utf-8", errors="replace")
+        stderr = err_f.read().decode("utf-8", errors="replace")
+    return rc, stdout, stderr, elapsed_ms, rss_kb
+
+
+def _run_daemon_holdout(
+    compiler: Path,
+    workload_dir: Path,
+    cache_dir: Path,
+    *,
+    env_extra: Mapping[str, str],
+    mutate_between: bool,
+) -> tuple[float, int | None, bool, str]:
+    sock_dir = corpus._short_socket_dir()
+    sock_path = sock_dir / "hq.sock"
+    d_env = os.environ.copy()
+    d_env.update(env_extra)
+    d_env["KOVA_GLOBAL_CACHE_DIR"] = str(cache_dir)
+    d_env["KEEL_GLOBAL_CACHE_DIR"] = str(cache_dir)
+    d_env["KOVA_DAEMON_SOCK"] = str(sock_path)
+    d_env["KOVA_DAEMON_IDLE_SECS"] = "0"
+    d_env["KOVA_DAEMON_ALLOW_REPLACE"] = "0"
+    files = sorted(workload_dir.glob("*.kova"))
+    if not files:
+        shutil.rmtree(sock_dir, ignore_errors=True)
+        raise FileNotFoundError(f"no .kova files in daemon holdout {workload_dir}")
+
+    daemon_proc: subprocess.Popen[str] | None = None
+    total_ms = 0.0
+    peak_rss: int | None = None
+    outputs: list[str] = []
+    ok = True
+    try:
+        t_start = time.perf_counter_ns()
+        daemon_proc = subprocess.Popen(
+            [str(compiler), "daemon", "serve", "--socket", str(sock_path), "--idle-secs", "0"],
+            env=d_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ready = False
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if daemon_proc.poll() is not None:
+                break
+            st = subprocess.run(
+                [str(compiler), "daemon", "status", "--socket", str(sock_path), "--json"],
+                env=d_env, capture_output=True, text=True, timeout=5, check=False,
+            )
+            if st.returncode == 0 and sock_path.exists():
+                rpid = corpus._extract_daemon_pid(st.stdout)
+                if rpid is None or rpid == daemon_proc.pid:
+                    ready = True
+                    break
+            time.sleep(0.05)
+        if not ready:
+            return (time.perf_counter_ns() - t_start) / 1_000_000.0, None, False, corpus.sha256_text("daemon_not_ready")
+
+        c_env = dict(d_env)
+        c_env["KOVA_DAEMON"] = "1"
+        c_env["KOVA_DAEMON_STRICT"] = "1"
+        for f in files:
+            rc, out, err, ems, rss = _run_with_process_rss([str(compiler), "check", str(f)], env=c_env, cwd=workload_dir)
+            total_ms += ems
+            if rss is not None:
+                peak_rss = max(peak_rss or 0, rss)
+            ok = ok and (rc == 0)
+            outputs.append(f"{f.name}:{rc}:{len(out)}:{len(err)}")
+
+        if mutate_between:
+            target = files[0]
+            orig = target.read_text(encoding="utf-8")
+            target.write_text(orig + "\n// holdout edit pulse\n", encoding="utf-8")
+            try:
+                rc, out, err, ems, rss = _run_with_process_rss([str(compiler), "check", str(target)], env=c_env, cwd=workload_dir)
+                total_ms += ems
+                if rss is not None:
+                    peak_rss = max(peak_rss or 0, rss)
+                ok = ok and (rc == 0)
+                outputs.append(f"edit:{rc}:{len(out)}:{len(err)}")
+            finally:
+                target.write_text(orig, encoding="utf-8")
+
+        subprocess.run(
+            [str(compiler), "daemon", "stop", "--socket", str(sock_path), "--json"],
+            env=d_env, capture_output=True, text=True, timeout=5, check=False,
+        )
+        try:
+            drc = daemon_proc.wait(timeout=10.0)
+            ok = ok and (drc == 0)
+        except subprocess.TimeoutExpired:
+            daemon_proc.kill()
+            daemon_proc.wait(timeout=5.0)
+            ok = False
+        total_ms = max(total_ms, (time.perf_counter_ns() - t_start) / 1_000_000.0)
+    finally:
+        if daemon_proc is not None and daemon_proc.poll() is None:
+            daemon_proc.kill()
+            daemon_proc.wait(timeout=5.0)
+        shutil.rmtree(sock_dir, ignore_errors=True)
+    return total_ms, peak_rss, ok, corpus.sha256_text("\n".join(outputs))
 
 
 def _run_holdout_once(
@@ -496,40 +785,122 @@ def _run_holdout_once(
     workload_id: str,
     workload_dir: Path,
     cache_dir: Path,
+    work_tmp: Path,
     *,
     env_extra: Mapping[str, str],
-) -> tuple[float, int, bool, str]:
+) -> tuple[float, int | None, bool, str]:
+    """Dispatch distinct workload runners for H1-H8 (SDD-06 §6.8)."""
     env = os.environ.copy()
     env.update(env_extra)
     env["KOVA_GLOBAL_CACHE_DIR"] = str(cache_dir)
     env["KEEL_GLOBAL_CACHE_DIR"] = str(cache_dir)
     env["KOVA_DAEMON"] = "0"
     cache_dir.mkdir(parents=True, exist_ok=True)
+    work_tmp.mkdir(parents=True, exist_ok=True)
 
-    main_kova = workload_dir / "src" / "main.kova"
-    if main_kova.is_file():
-        cmd = [str(compiler), "check", str(main_kova)]
-    else:
+    if workload_id == "H1":
+        # Self-host-like compiler build with alternate CGU count and CBPIR emit.
+        env["KOVA_CGU_JOBS"] = "4"
         files = sorted(workload_dir.glob("*.kova"))
         if not files:
-            raise FileNotFoundError(f"no .kova files in holdout workload {workload_id}: {workload_dir}")
-        cmd = [str(compiler), "check", str(files[0])]
+            raise FileNotFoundError(f"no .kova files in {workload_id}")
+        obj_out = work_tmp / "h1.o"
+        cbpir_out = work_tmp / "h1.cbpir"
+        rc, out, err, ms, rss = _run_with_process_rss(
+            [str(compiler), "build", str(files[0]), "--emit-obj", "--emit-cbpir", str(cbpir_out), "-o", str(obj_out)],
+            env=env, cwd=workload_dir,
+        )
+        ok = (rc == 0) and obj_out.is_file() and cbpir_out.is_file()
+        return ms, rss, ok, corpus.sha256_text(f"H1:{rc}:{out}:{err}")
 
-    rss_before = _peak_rss_kb()
-    t0 = time.perf_counter_ns()
-    proc = subprocess.run(
-        cmd,
-        env=env,
-        cwd=str(workload_dir),
-        capture_output=True,
-        text=True,
-        timeout=180.0,
-        check=False,
-    )
-    elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
-    rss_after = _peak_rss_kb()
-    digest = corpus.sha256_text(f"{proc.returncode}\n{proc.stdout}\n{proc.stderr}")
-    return elapsed_ms, max(rss_before, rss_after), proc.returncode == 0, digest
+    if workload_id == "H2":
+        # Cold 35-package B10 build with isolated empty cache.
+        env["KOVA_NO_CACHE"] = "1"
+        out_bin = work_tmp / ("h2.exe" if sys.platform == "win32" else "h2")
+        rc, out, err, ms, rss = _run_with_process_rss(
+            [str(compiler), "build", str(workload_dir / "src" / "main.kova"),
+             "--global-cache-dir", str(cache_dir), "-o", str(out_bin)],
+            env=env, cwd=workload_dir,
+        )
+        return ms, rss, (rc == 0) and out_bin.is_file(), corpus.sha256_text(f"H2:{rc}:{out}:{err}")
+
+    if workload_id in ("H3", "H4"):
+        # Incremental leaf edit (H3) vs root interface edit (H4).
+        main_src = workload_dir / "src" / "main.kova"
+        rc0, _, _, ms0, rss0 = _run_with_process_rss(
+            [str(compiler), "check", str(main_src), "--global-cache-dir", str(cache_dir)],
+            env=env, cwd=workload_dir,
+        )
+        pkg_files = sorted((workload_dir / "src").glob("*/*.kova"))
+        if not pkg_files:
+            raise FileNotFoundError(f"no package files in {workload_id}")
+        target = pkg_files[-1] if workload_id == "H3" else pkg_files[0]
+        orig = target.read_text(encoding="utf-8")
+        if workload_id == "H3":
+            edited = orig.replace("    return 3\n", "    return 5\n", 1)
+        else:
+            edited = orig.replace("    pub tag: i64,\n", "    pub tag: i64,\n    pub extra: i64,\n", 1)
+        target.write_text(edited, encoding="utf-8")
+        try:
+            rc1, out1, err1, ms1, rss1 = _run_with_process_rss(
+                [str(compiler), "check", str(main_src), "--global-cache-dir", str(cache_dir)],
+                env=env, cwd=workload_dir,
+            )
+        finally:
+            target.write_text(orig, encoding="utf-8")
+        rss = max(r for r in (rss0, rss1) if r is not None) if any(r is not None for r in (rss0, rss1)) else None
+        return ms0 + ms1, rss, (rc0 == 0 and rc1 == 0), corpus.sha256_text(f"{workload_id}:{rc0}:{rc1}:{out1}:{err1}")
+
+    if workload_id == "H5":
+        return _run_daemon_holdout(compiler, workload_dir, cache_dir, env_extra=env_extra, mutate_between=False)
+
+    if workload_id == "H6":
+        return _run_daemon_holdout(compiler, workload_dir, cache_dir, env_extra=env_extra, mutate_between=True)
+
+    if workload_id == "H7":
+        # Real Direct native build and execute.
+        files = sorted(workload_dir.glob("*.kova"))
+        if not files:
+            raise FileNotFoundError(f"no .kova files in {workload_id}")
+        out_bin = work_tmp / ("h7.exe" if sys.platform == "win32" else "h7")
+        rc_b, out_b, err_b, ms_b, rss_b = _run_with_process_rss(
+            [str(compiler), "build", "--backend=direct", str(files[0]), "-o", str(out_bin)],
+            env=env, cwd=workload_dir,
+        )
+        rc_r = 1
+        out_r = ""
+        ms_r = 0.0
+        if rc_b == 0 and out_bin.is_file():
+            rc_r, out_r, _, ms_r, _ = _run_with_process_rss([str(out_bin)], env=env, cwd=work_tmp)
+        return ms_b + ms_r, rss_b, (rc_b == 0 and rc_r == 0), corpus.sha256_text(f"H7:{rc_b}:{rc_r}:{out_b}:{err_b}:{out_r}")
+
+    if workload_id == "H8":
+        # Generics check + formal verify --emit-only --emit-smt2.
+        total_ms = 0.0
+        peak_rss: int | None = None
+        ok = True
+        parts: list[str] = []
+        for src in sorted(workload_dir.glob("*.kova")):
+            rc, out, err, ms, rss = _run_with_process_rss([str(compiler), "check", str(src)], env=env, cwd=workload_dir)
+            total_ms += ms
+            if rss is not None:
+                peak_rss = max(peak_rss or 0, rss)
+            ok = ok and (rc == 0)
+            parts.append(f"{src.name}:{rc}:{out}:{err}")
+            if "verify" in src.name:
+                smt_dir = work_tmp / "smt2"
+                vrc, _, _, vms, vrss = _run_with_process_rss(
+                    [str(compiler), "verify", "--emit-only", "--emit-smt2", str(smt_dir), "--json", str(src)],
+                    env=env, cwd=workload_dir,
+                )
+                total_ms += vms
+                if vrss is not None:
+                    peak_rss = max(peak_rss or 0, vrss)
+                ok = ok and (vrc == 0)
+                parts.append(f"verify:{vrc}")
+        return total_ms, peak_rss, ok, corpus.sha256_text("\n".join(parts))
+
+    raise ValueError(f"unknown holdout workload: {workload_id}")
 
 
 def promote_binary(
@@ -538,32 +909,64 @@ def promote_binary(
     *,
     forbid_overwrite: Sequence[Path] = (),
 ) -> Path:
-    """Atomically promote candidate D only when decision.json strictly passed."""
+    """Atomically promote candidate D with mandatory SHA-256 and symlink-safe checks."""
     decision = json.loads(decision_path.read_text(encoding="utf-8"))
     if decision.get("promote") is not True or decision.get("decision") != "PROMOTE":
         reasons = decision.get("reasons", [])
         raise RuntimeError(f"promotion blocked: decision={decision.get('decision')} reasons={reasons}")
-    src = Path(decision.get("candidate_binary", "")).resolve()
+
+    raw_src = decision.get("candidate_binary", "")
+    if not isinstance(raw_src, str) or not raw_src.strip():
+        raise RuntimeError("promotion blocked: missing candidate_binary in decision.json")
+    expected_sha = str(decision.get("candidate_sha256", "")).strip().lower()
+    if not corpus.is_hex64(expected_sha):
+        raise RuntimeError("promotion blocked: missing or invalid candidate_sha256 in decision.json")
+
+    src_path = Path(raw_src)
+    if src_path.is_symlink():
+        raise RuntimeError(f"promotion blocked: candidate binary must not be a symlink: {src_path}")
+    src = Path(os.path.realpath(str(src_path)))
     if not src.is_file():
         raise FileNotFoundError(f"candidate binary missing: {src}")
-    expected_sha = str(decision.get("candidate_sha256", "")).lower()
-    if expected_sha and corpus.sha256_file(src) != expected_sha:
-        raise RuntimeError(f"candidate binary SHA-256 changed since qualification: {src}")
+    actual_src_sha = corpus.sha256_file(src)
+    if actual_src_sha != expected_sha:
+        raise RuntimeError(f"candidate binary SHA-256 changed since qualification: expected={expected_sha} actual={actual_src_sha}")
+
+    if out_dir.is_symlink():
+        raise RuntimeError(f"promotion blocked: destination directory must not be a symlink: {out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    real_out_dir = Path(os.path.realpath(str(out_dir)))
 
     suffix = ".exe" if sys.platform == "win32" else ""
-    dest = (out_dir / f"kova{suffix}").resolve()
+    dest = real_out_dir / f"kova{suffix}"
+    if dest.is_symlink():
+        raise RuntimeError(f"promotion blocked: destination path is a symlink: {dest}")
+
     for forbidden in forbid_overwrite:
-        if dest == forbidden.resolve():
+        f_real = Path(os.path.realpath(str(forbidden)))
+        if dest == f_real:
             raise RuntimeError(f"refusing to overwrite producer/bootstrap binary: {dest}")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".kpgo-promote-", dir=str(out_dir)) as staging:
+        if dest.exists() and f_real.exists():
+            try:
+                if os.path.samefile(dest, f_real):
+                    raise RuntimeError(f"refusing to overwrite producer/bootstrap binary (samefile): {dest}")
+            except OSError:
+                pass
+
+    with tempfile.TemporaryDirectory(prefix=".kpgo-promote-", dir=str(real_out_dir)) as staging:
         staged = Path(staging) / dest.name
         shutil.copy2(src, staged)
-        staged.replace(dest)
-    (out_dir / "promotion_receipt.json").write_text(
+        staged_sha = corpus.sha256_file(staged)
+        if staged_sha != expected_sha:
+            raise RuntimeError(f"staged copy SHA-256 mismatch before replace: expected={expected_sha} staged={staged_sha}")
+        if dest.is_symlink():
+            raise RuntimeError(f"promotion blocked: destination became a symlink before replace: {dest}")
+        os.replace(staged, dest)
+
+    (real_out_dir / "promotion_receipt.json").write_text(
         json.dumps({
             "schema": 1,
-            "source_decision": str(decision_path.resolve()),
+            "source_decision": str(Path(os.path.realpath(str(decision_path)))),
             "promoted_binary": str(dest),
             "sha256": corpus.sha256_file(dest),
         }, indent=2) + "\n",
@@ -669,81 +1072,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     exe_suffix = ".exe" if sys.platform == "win32" else ""
     variant_bins: dict[str, Path] = {}
+    variant_receipts: dict[str, dict[str, Any]] = {}
     for vid in variants:
         candidate = build_root / "variants" / vid / f"kova{exe_suffix}"
         if not candidate.is_file():
             print(f"error: variant {vid} binary missing: {candidate}", file=sys.stderr)
             return 2
         variant_bins[vid] = candidate
-
-    # Generate independent holdout suite inside out_dir/holdout (disjoint from training).
-    holdout_root = out_dir / "holdout"
-    _train_m, holdout_m, _train_fx, holdout_fx = corpus.generate_manifests(
-        train_seed=corpus.DEFAULT_TRAIN_SEED,
-        holdout_seed=args.seed,
-    )
-    corpus._write_fixtures(holdout_root, holdout_fx)
-    (holdout_root / "holdout_manifest.json").write_text(json.dumps(holdout_m, indent=2) + "\n", encoding="utf-8")
-
-    schedule = build_schedule(variants, args.rounds, seed=args.seed)
-    measurements: dict[str, dict[str, dict[str, list[Any]]]] = {
-        vid: {
-            hid: {"wall_ms": [], "rss_kb": [], "parity": [], "digests": []}
-            for hid, _, _ in corpus.HOLDOUT_WORKLOADS
-        }
-        for vid in variants
-    }
-    raw_log = out_dir / "measurements.jsonl"
-    with raw_log.open("w", encoding="utf-8") as log_fh:
-        for hid, _hname, _hdesc in corpus.HOLDOUT_WORKLOADS:
-            wdir = holdout_root / "holdout" / hid
-            for vid in variants:
-                for _ in range(args.warmups):
-                    _run_holdout_once(
-                        variant_bins[vid], hid, wdir, out_dir / "cache" / f"{vid}_{hid}_warmup",
-                        env_extra=VARIANT_SPECS[vid]["env"],
-                    )
-            for round_idx, order in enumerate(schedule):
-                for vid in order:
-                    wall_ms, rss_kb, ok, digest = _run_holdout_once(
-                        variant_bins[vid], hid, wdir, out_dir / "cache" / f"{vid}_{hid}_r{round_idx}",
-                        env_extra=VARIANT_SPECS[vid]["env"],
-                    )
-                    bucket = measurements[vid][hid]
-                    bucket["wall_ms"].append(wall_ms)
-                    bucket["rss_kb"].append(rss_kb)
-                    bucket["parity"].append(ok)
-                    bucket["digests"].append(digest)
-                    log_fh.write(json.dumps({
-                        "round": round_idx,
-                        "variant": vid,
-                        "workload": hid,
-                        "wall_ms": round(wall_ms, 3),
-                        "rss_kb": rss_kb,
-                        "parity_ok": ok,
-                        "output_digest": digest,
-                    }) + "\n")
-
-    variant_summary: dict[str, dict[str, Any]] = {}
-    for vid in variants:
-        bin_path = variant_bins[vid]
-        w_summary: dict[str, Any] = {}
-        for hid, _, _ in corpus.HOLDOUT_WORKLOADS:
-            bucket = measurements[vid][hid]
-            samples = bucket["wall_ms"]
-            w_summary[hid] = {
-                "median_wall_ms": round(statistics.median(samples), 3),
-                "median_rss_kb": round(statistics.median(bucket["rss_kb"]), 1),
-                "rel_mad": round(relative_mad(samples), 6),
-                "parity_ok": all(bucket["parity"]),
-                "output_digest": bucket["digests"][-1] if bucket["digests"] else "",
-            }
-        variant_summary[vid] = {
-            "binary": str(bin_path),
-            "binary_sha256": corpus.sha256_file(bin_path),
-            "binary_size_bytes": bin_path.stat().st_size,
-            "workloads": w_summary,
-        }
+        rec_path = build_root / "variants" / vid / "receipt.json"
+        if rec_path.is_file():
+            variant_receipts[vid] = json.loads(rec_path.read_text(encoding="utf-8"))
 
     prov_path = build_root / "merged" / "kpgo_provenance.json"
     provenance: dict[str, Any] | None = None
@@ -753,13 +1091,116 @@ def main(argv: Sequence[str] | None = None) -> int:
         if provenance.get("profile_path"):
             profile_path = Path(provenance["profile_path"])
 
+    # Fresh isolated holdout fixture directory bound directly to training provenance.
+    holdout_root = Path(tempfile.mkdtemp(prefix="holdout-", dir=str(out_dir)))
+    _, holdout_m, _, holdout_fx = corpus.generate_manifests(
+        train_seed=corpus.DEFAULT_TRAIN_SEED, holdout_seed=args.seed
+    )
+    corpus._write_fixtures(holdout_root, holdout_fx)
+    (holdout_root / "holdout_manifest.json").write_text(json.dumps(holdout_m, indent=2) + "\n", encoding="utf-8")
+
+    holdout_disjoint_ok = False
+    disk_holdout_digests, _ = corpus.collect_manifest_disk_digests(holdout_m, holdout_root)
+    if provenance is not None and isinstance(provenance.get("training_content_digests"), list):
+        train_digests = set(provenance["training_content_digests"])
+        holdout_disjoint_ok = len(train_digests & disk_holdout_digests) == 0
+    elif (build_root / "corpus" / "train_manifest.json").is_file():
+        tm = json.loads((build_root / "corpus" / "train_manifest.json").read_text(encoding="utf-8"))
+        corpus.verify_disjointness(tm, holdout_m, train_root=build_root / "corpus", holdout_root=holdout_root)
+        holdout_disjoint_ok = True
+
+    fp_path = out_dir / "fixed_point.json"
+    fixed_point_verified: bool | None = None
+    if fp_path.is_file():
+        fp = json.loads(fp_path.read_text(encoding="utf-8"))
+        fixed_point_verified = fp.get("fixed_point_verified") is True
+
+    schedule = build_schedule(variants, args.rounds, seed=args.seed)
+    measurements: dict[str, dict[str, dict[str, list[Any]]]] = {
+        vid: {hid: {"wall_ms": [], "rss_kb": [], "parity": [], "digests": []} for hid in REQUIRED_HOLDOUT_IDS}
+        for vid in variants
+    }
+    raw_log = out_dir / "measurements.jsonl"
+    with raw_log.open("w", encoding="utf-8") as log_fh:
+        for hid in REQUIRED_HOLDOUT_IDS:
+            wdir = holdout_root / "holdout" / hid
+            for attempt in range(2):
+                if attempt == 1:
+                    rmads = [relative_mad(measurements[v][hid]["wall_ms"]) for v in variants]
+                    if max(rmads) <= thresholds.max_rel_mad:
+                        break
+                    for v in variants:
+                        measurements[v][hid] = {"wall_ms": [], "rss_kb": [], "parity": [], "digests": []}
+                for vid in variants:
+                    for widx in range(args.warmups):
+                        _run_holdout_once(
+                            variant_bins[vid], hid, wdir,
+                            out_dir / "cache" / f"{vid}_{hid}_w{widx}_a{attempt}",
+                            out_dir / "work" / f"{vid}_{hid}_w{widx}_a{attempt}",
+                            env_extra=VARIANT_SPECS[vid]["env"],
+                        )
+                for round_idx, order in enumerate(schedule):
+                    for vid in order:
+                        wall_ms, rss_kb, ok, digest = _run_holdout_once(
+                            variant_bins[vid], hid, wdir,
+                            out_dir / "cache" / f"{vid}_{hid}_r{round_idx}_a{attempt}",
+                            out_dir / "work" / f"{vid}_{hid}_r{round_idx}_a{attempt}",
+                            env_extra=VARIANT_SPECS[vid]["env"],
+                        )
+                        bucket = measurements[vid][hid]
+                        bucket["wall_ms"].append(wall_ms)
+                        if rss_kb is not None:
+                            bucket["rss_kb"].append(rss_kb)
+                        bucket["parity"].append(ok)
+                        bucket["digests"].append(digest)
+                        log_fh.write(json.dumps({
+                            "attempt": attempt,
+                            "round": round_idx,
+                            "variant": vid,
+                            "workload": hid,
+                            "wall_ms": round(wall_ms, 3),
+                            "rss_kb": rss_kb,
+                            "parity_ok": ok,
+                            "output_digest": digest,
+                        }) + "\n")
+
+    variant_summary: dict[str, dict[str, Any]] = {}
+    for vid in variants:
+        bin_path = variant_bins[vid]
+        w_summary: dict[str, Any] = {}
+        for hid in REQUIRED_HOLDOUT_IDS:
+            bucket = measurements[vid][hid]
+            samples = bucket["wall_ms"]
+            rss_samples = bucket["rss_kb"]
+            w_summary[hid] = {
+                "median_wall_ms": round(statistics.median(samples), 3),
+                "median_rss_kb": round(statistics.median(rss_samples), 1) if rss_samples else None,
+                "rel_mad": round(relative_mad(samples), 6),
+                "parity_ok": all(bucket["parity"]),
+                "output_digests": list(bucket["digests"]),
+                "output_digest": bucket["digests"][-1] if bucket["digests"] else "",
+            }
+        variant_summary[vid] = {
+            "binary": str(bin_path),
+            "binary_sha256": corpus.sha256_file(bin_path),
+            "binary_size_bytes": bin_path.stat().st_size,
+            "workloads": w_summary,
+        }
+
     decision = evaluate_promotion(
         variant_summary,
         provenance=provenance,
         profile_path=profile_path,
+        variant_receipts=variant_receipts,
+        fixed_point_verified=fixed_point_verified,
+        holdout_disjoint_verified=holdout_disjoint_ok,
         thresholds=thresholds,
         require_provenance=args.require_provenance,
         require_pmu=args.require_pmu,
+        require_full_matrix=True,
+        require_receipts=True,
+        require_fixed_point=True,
+        expected_workloads=REQUIRED_HOLDOUT_IDS,
         seed=args.seed,
     )
     summary = {
