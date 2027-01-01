@@ -2578,6 +2578,12 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
 
     // Seed generic `Drop.drop` specializations for concrete generic `@unique` struct & enum types.
     let seeded_drops = DomainMap[String, bool].with_capacity(16)
+    let drops = DomainMap[u32, DomainVec[i64]].new()
+    defer {
+        for bucket in drops { bucket.value.drop() }
+        drops.drop()
+    }
+    let mut indexed_funcs: i64 = 0
     let mut drop_scan_from: i64 = if skip_existing_drops { hir.pool.types.len() } else { 0 }
     let max_specs: i64 = mono_parse_pos_i64(unsafe { keel_env_get("KOVA_MONO_MAX_SPECS") }, 65536)
     let max_depth: i64 = mono_parse_pos_i64(unsafe { keel_env_get("KOVA_MONO_MAX_DEPTH") }, 128)
@@ -2591,54 +2597,66 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
             let trow_d = hir.pool.type_row(tid_d)
             drop_scan_from += 1
             if (trow_d.kind == HIR_TY_STRUCT || trow_d.kind == HIR_TY_ENUM) && trow_d.extra_len > 0 && trow_d.def_id != HIR_NONE && hir.pool.is_unique(tid_d) {
-                let mut dfi: i64 = 0
-                while dfi < hir.funcs.len() {
+                // A specialization (including an upstream template) may append
+                // methods. Extend in declaration order before the next lookup.
+                while indexed_funcs < hir.funcs.len() {
+                    let fi = indexed_funcs
+                    indexed_funcs += 1
+                    let f = hir.funcs.index_get(fi)
+                    if !f.is_method || !f.is_generic || f.type_param_len == 0 ||
+                       f.owner_type_id == HIR_NONE || hir.pool.sym_text(f.name_sym) != "drop" { continue }
+                    let owner = hir.pool.type_row(f.owner_type_id).def_id
+                    if let Some(ids) = drops.get(owner) {
+                        ids.push(fi)
+                    } else {
+                        let ids = DomainVec[i64].with_capacity(1)
+                        ids.push(fi)
+                        let _ = drops.insert(owner, ids)
+                    }
+                }
+                let Some(candidates) = drops.get(trow_d.def_id) else { continue }
+                for dfi in candidates {
                     let df = hir.funcs.index_get(dfi)
-                    if df.is_method && df.is_generic && df.type_param_len > 0 &&
-                       str_eq(hir.pool.sym_text(df.name_sym), "drop") &&
-                       df.owner_type_id != HIR_NONE && hir.pool.type_row(df.owner_type_id).def_id == trow_d.def_id {
-                        let mut dtargs = DomainVec[u32].with_capacity(hir_i64(df.type_param_len))
-                        let mut dti: i64 = 0
-                        while dti < hir_i64(df.type_param_len) {
-                            dtargs.push(HIR_NONE)
-                            dti += 1
-                        }
-                        let mut matched_drop = false
-                        if df.impl_id != HIR_NONE {
-                            if let Some(head_tid) = hir.impl_head_types.get(hir_i64(df.impl_id)) {
-                                let tmp_bind = DomainMap[i64, TypeId].with_capacity(4)
-                                matched_drop = hir_match_impl_head_rec(hir.pool, head_tid, tid_d, tmp_bind)
-                                if matched_drop {
-                                    hir_unify_generic_param(hir, head_tid, tid_d, dtargs)
-                                }
+                    let mut dtargs = DomainVec[u32].with_capacity(hir_i64(df.type_param_len))
+                    let mut dti: i64 = 0
+                    while dti < hir_i64(df.type_param_len) {
+                        dtargs.push(HIR_NONE)
+                        dti += 1
+                    }
+                    let mut matched_drop = false
+                    if df.impl_id != HIR_NONE {
+                        if let Some(head_tid) = hir.impl_head_types.get(hir_i64(df.impl_id)) {
+                            let tmp_bind = DomainMap[i64, TypeId].with_capacity(4)
+                            matched_drop = hir_match_impl_head_rec(hir.pool, head_tid, tid_d, tmp_bind)
+                            if matched_drop {
+                                hir_unify_generic_param(hir, head_tid, tid_d, dtargs)
                             }
-                        }
-                        if !matched_drop && df.type_param_len == trow_d.extra_len &&
-                           (df.impl_id == HIR_NONE || !hir.impl_head_types.contains(hir_i64(df.impl_id))) {
-                            dti = 0
-                            while dti < hir_i64(trow_d.extra_len) {
-                                dtargs.index_set(dti, hir.pool.extra_at(trow_d.extra_start + hir_u32(dti)))
-                                dti += 1
-                            }
-                            matched_drop = true
-                        }
-                        if matched_drop && mono_targs_are_concrete(hir, dtargs) {
-                            let drop_key = mono_build_key(df.def_id, dtargs, false, 0)
-                            if !seeded_drops.contains(drop_key) && !mono_cache.contains(drop_key) {
-                                let _ = seeded_drops.insert(drop_key, true)
-                                let dts = hir.push_extra_vec(dtargs)
-                                work_exprs.push(HIR_NONE)
-                                work_fns.push(df.def_id)
-                                work_tstarts.push(dts)
-                                work_tlens.push(df.type_param_len)
-                                work_eff_masks.push(0)
-                                work_callers.push(HIR_NONE)
-                                work_depths.push(1)
-                            }
-                            break
                         }
                     }
-                    dfi += 1
+                    if !matched_drop && df.type_param_len == trow_d.extra_len &&
+                       (df.impl_id == HIR_NONE || !hir.impl_head_types.contains(hir_i64(df.impl_id))) {
+                        dti = 0
+                        while dti < hir_i64(trow_d.extra_len) {
+                            dtargs.index_set(dti, hir.pool.extra_at(trow_d.extra_start + hir_u32(dti)))
+                            dti += 1
+                        }
+                        matched_drop = true
+                    }
+                    if matched_drop && mono_targs_are_concrete(hir, dtargs) {
+                        let drop_key = mono_build_key(df.def_id, dtargs, false, 0)
+                        if !seeded_drops.contains(drop_key) && !mono_cache.contains(drop_key) {
+                            let _ = seeded_drops.insert(drop_key, true)
+                            let dts = hir.push_extra_vec(dtargs)
+                            work_exprs.push(HIR_NONE)
+                            work_fns.push(df.def_id)
+                            work_tstarts.push(dts)
+                            work_tlens.push(df.type_param_len)
+                            work_eff_masks.push(0)
+                            work_callers.push(HIR_NONE)
+                            work_depths.push(1)
+                        }
+                        break
+                    }
                 }
             }
         }
