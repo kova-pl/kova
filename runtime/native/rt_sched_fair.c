@@ -17,7 +17,11 @@ typedef struct debt debt_t;
 struct debt {
     debt_t *parent_next, *parent_prev;
     debt_t *bucket_next;
-    group_t* parent;
+    debt_t *parent_bucket_next;
+    group_t* parent; /* NULL when parent is a detached evicted native group */
+    uintptr_t parent_address;
+    uint64_t parent_id;
+    uint64_t parent_generation;
     uintptr_t address;
     uint64_t id;
     uint64_t generation;
@@ -199,6 +203,8 @@ struct fair_pool {
     uint64_t collected_epoch;
     size_t registered_scan_remaining;
     debt_t** debt_buckets;
+    debt_t** detached_parent_buckets;
+    debt_list_t detached_debts;
     size_t debt_capacity, debt_count;
     heap_t refills;
     uint64_t order;
@@ -270,6 +276,7 @@ static void free_group(group_t* g) {
     keel_task_aligned_free(g);
 }
 
+static void remove_debt(fair_pool_t* p, debt_t* d);
 static void free_debts(fair_pool_t* p, group_t* parent);
 
 void kova_fair_destroy(fair_pool_t* p) {
@@ -281,7 +288,10 @@ void kova_fair_destroy(fair_pool_t* p) {
         free_group(g);
     }
     free_debts(p, p->root);
+    while (p->detached_debts.first)
+        remove_debt(p, p->detached_debts.first);
     free(p->debt_buckets);
+    free(p->detached_parent_buckets);
     free(p->table);
     free(p->refills.items);
     free_routes(p->root);
@@ -357,12 +367,36 @@ static uint64_t debt_adjusted(group_t* parent, const debt_t* d) {
     return d->committed > delta ? d->committed - delta : 0;
 }
 
-static void remove_debt(fair_pool_t* p, debt_t* d) {
-    group_t* parent = d->parent;
+static void unlink_debt_list(debt_list_t* list, debt_t* d) {
     if (d->parent_prev) d->parent_prev->parent_next = d->parent_next;
-    else parent->debts.first = d->parent_next;
+    else list->first = d->parent_next;
     if (d->parent_next) d->parent_next->parent_prev = d->parent_prev;
-    else parent->debts.last = d->parent_prev;
+    else list->last = d->parent_prev;
+}
+
+static void append_debt_list(debt_list_t* list, debt_t* d) {
+    d->parent_next = NULL;
+    d->parent_prev = list->last;
+    if (list->last) list->last->parent_next = d;
+    else list->first = d;
+    list->last = d;
+}
+
+static void remove_debt(fair_pool_t* p, debt_t* d) {
+    if (d->parent) {
+        unlink_debt_list(&d->parent->debts, d);
+    } else {
+        unlink_debt_list(&p->detached_debts, d);
+        size_t pb = debt_hash(d->parent_address, p->debt_capacity);
+        debt_t** pcur = &p->detached_parent_buckets[pb];
+        while (*pcur) {
+            if (*pcur == d) {
+                *pcur = d->parent_bucket_next;
+                break;
+            }
+            pcur = &(*pcur)->parent_bucket_next;
+        }
+    }
     size_t b = debt_hash(d->address, p->debt_capacity);
     debt_t** cur = &p->debt_buckets[b];
     while (*cur) {
@@ -385,7 +419,12 @@ static void grow_debt_buckets(fair_pool_t* p) {
     if (p->debt_count < p->debt_capacity / 2) return;
     size_t capacity = p->debt_capacity ? 2 * p->debt_capacity : 32;
     debt_t** buckets = calloc(capacity, sizeof(*buckets));
-    if (!buckets) return;
+    debt_t** pbuckets = calloc(capacity, sizeof(*pbuckets));
+    if (!buckets || !pbuckets) {
+        free(buckets);
+        free(pbuckets);
+        return;
+    }
     for (size_t i = 0; i < p->debt_capacity; ++i) {
         debt_t* d = p->debt_buckets[i];
         while (d) {
@@ -395,10 +434,64 @@ static void grow_debt_buckets(fair_pool_t* p) {
             buckets[b] = d;
             d = next;
         }
+        d = p->detached_parent_buckets[i];
+        while (d) {
+            debt_t* next = d->parent_bucket_next;
+            size_t pb = debt_hash(d->parent_address, capacity);
+            d->parent_bucket_next = pbuckets[pb];
+            pbuckets[pb] = d;
+            d = next;
+        }
     }
     free(p->debt_buckets);
+    free(p->detached_parent_buckets);
     p->debt_buckets = buckets;
+    p->detached_parent_buckets = pbuckets;
     p->debt_capacity = capacity;
+}
+
+static void detach_debts(fair_pool_t* p, group_t* parent) {
+    while (parent->debts.first) {
+        debt_t* d = parent->debts.first;
+        uint64_t adj = debt_adjusted(parent, d);
+        if (adj <= parent->minimum_vruntime) {
+            remove_debt(p, d);
+            continue;
+        }
+        unlink_debt_list(&parent->debts, d);
+        d->parent = NULL;
+        d->committed = adj - parent->minimum_vruntime;
+        d->parent_rebase = 0;
+        append_debt_list(&p->detached_debts, d);
+        size_t pb = debt_hash(d->parent_address, p->debt_capacity);
+        d->parent_bucket_next = p->detached_parent_buckets[pb];
+        p->detached_parent_buckets[pb] = d;
+    }
+}
+
+static void reattach_child_debts(fair_pool_t* p, group_t* parent) {
+    if (!p->debt_capacity) return;
+    size_t pb = debt_hash(parent->address, p->debt_capacity);
+    debt_t** cur = &p->detached_parent_buckets[pb];
+    while (*cur) {
+        debt_t* d = *cur;
+        if (d->parent_address != parent->address) {
+            cur = &d->parent_bucket_next;
+            continue;
+        }
+        if (!parent->policy.shared &&
+            d->parent_id == parent->id &&
+            d->parent_generation == parent->generation) {
+            *cur = d->parent_bucket_next;
+            d->parent_bucket_next = NULL;
+            unlink_debt_list(&p->detached_debts, d);
+            d->parent = parent;
+            d->parent_rebase = parent->rebased;
+            append_debt_list(&parent->debts, d);
+        } else {
+            remove_debt(p, d);
+        }
+    }
 }
 
 static bool save_debt(fair_pool_t* p, group_t* g, uint64_t adj) {
@@ -421,15 +514,15 @@ static bool save_debt(fair_pool_t* p, group_t* g, uint64_t adj) {
     d = calloc(1, sizeof(*d));
     if (!d) return false;
     d->parent = g->parent;
+    d->parent_address = g->parent->address;
+    d->parent_id = g->parent->id;
+    d->parent_generation = g->parent->generation;
     d->address = g->address;
     d->id = g->id;
     d->generation = g->generation;
     d->committed = adj;
     d->parent_rebase = g->parent->rebased;
-    d->parent_prev = g->parent->debts.last;
-    if (g->parent->debts.last) g->parent->debts.last->parent_next = d;
-    else g->parent->debts.first = d;
-    g->parent->debts.last = d;
+    append_debt_list(&g->parent->debts, d);
     b = debt_hash(g->address, p->debt_capacity);
     d->bucket_next = p->debt_buckets[b];
     p->debt_buckets[b] = d;
@@ -533,7 +626,8 @@ static bool retire_idle(fair_pool_t* p, group_t* g) {
     --p->group_count;
     p->local_count -= g->locals;
     --parent->child_count;
-    free_debts(p, g);
+    if (!g->policy.shared) detach_debts(p, g);
+    else free_debts(p, g);
     free_group(g);
     note_idle(p, parent);
     return true;
@@ -630,6 +724,7 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
         reserve_heap(&parent->movable.children, parent->child_count + 1)) {
         fresh->order = ++p->order;
         fresh->movable.parent = &parent->movable;
+        reattach_child_debts(p, fresh);
         take_debt(p, fresh);
         ++parent->child_count;
         p->table[slot(p, fresh->address, fresh->id, fresh->generation)] = fresh;
