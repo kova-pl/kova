@@ -1,0 +1,603 @@
+//! Per-definition isolated body typecheck & ownership/loan-bitset checker harness
+//! (SDD-04 §4.6, §5.3–§5.5).
+//!
+//! Zero whole-package mutable state: `check_definition_body` consumes an immutable
+//! `BodyCheckInput` for one definition, runs local union-find type inference, checks
+//! initialization/moves/loans using compact `u64`-word bitsets and `PlaceTable` alias
+//! queries, extracts direct 5D effect seeds and call edges, records structured
+//! diagnostics into its own `LocalCollector`, and returns an owned `DefCheckResult`.
+
+package v2.sema.body_checker
+
+import std.collections.{Vec}
+import v2.diag.diagnostics.{
+    DiagnosticCode, DiagFact, LocalCollector,
+    FAM_TYPE, FAM_OWNERSHIP,
+    PHASE_TYPECHECK, PHASE_OWNERSHIP, SEV_ERROR, SEV_WARNING,
+}
+import v2.sema.effect_scc.{
+    EffectTerm, FX_BOTTOM, normalize_effects,
+}
+
+// ── Primitive type IDs & diagnostic codes ─────────────────────────────────────
+
+pub const TY_UNKNOWN: u32 = 0
+pub const TY_VOID: u32 = 1
+pub const TY_BOOL: u32 = 2
+pub const TY_I64: u32 = 3
+pub const TY_U64: u32 = 4
+pub const TY_STR: u32 = 5
+pub const TY_UNIQUE_HANDLE: u32 = 6
+pub const TY_VAR_BASE: u32 = 1000
+
+pub const CODE_TYPE_MISMATCH: u32 = 3001
+pub const CODE_UNRESOLVED_TYPE: u32 = 3002
+pub const CODE_USE_AFTER_MOVE: u32 = 4001
+pub const CODE_USE_UNINIT: u32 = 4002
+pub const CODE_MOVE_WHILE_LOANED: u32 = 4003
+pub const CODE_LOAN_CONFLICT: u32 = 4004
+pub const CODE_WRITE_WHILE_LOANED: u32 = 4005
+pub const CODE_DOUBLE_DROP: u32 = 4006
+
+// ── PlaceTable & AliasRelation (SDD-04 §5.3) ──────────────────────────────────
+
+pub const ALIAS_EQUAL: u8 = 0
+pub const ALIAS_DISJOINT: u8 = 1
+pub const ALIAS_OVERLAP: u8 = 2
+pub const ALIAS_UNKNOWN: u8 = 3
+
+pub struct PlaceEntry {
+    pub local_id: u32,
+    pub parent: u32,
+    pub has_parent: bool,
+    pub field_id: u32,
+    pub is_field: bool,
+    pub ty: u32,
+}
+
+@unique
+pub struct PlaceTable {
+    pub places: Vec[PlaceEntry],
+}
+
+impl PlaceTable {
+    pub fn new() -> PlaceTable {
+        return PlaceTable { places: Vec[PlaceEntry].new() }
+    }
+
+    pub fn add_root(mut self, local_id: u32, ty: u32) -> u32 {
+        let id = builtin.truncate[u32](self.places.len())
+        self.places.push(PlaceEntry {
+            local_id: local_id,
+            parent: 0,
+            has_parent: false,
+            field_id: 0,
+            is_field: false,
+            ty: ty,
+        })
+        return id
+    }
+
+    pub fn add_field(mut self, parent: u32, field_id: u32, ty: u32) -> u32 {
+        let p = self.places.as_slice()[builtin.to[i64](parent)]
+        let id = builtin.truncate[u32](self.places.len())
+        self.places.push(PlaceEntry {
+            local_id: p.local_id,
+            parent: parent,
+            has_parent: true,
+            field_id: field_id,
+            is_field: true,
+            ty: ty,
+        })
+        return id
+    }
+
+    /// Sound alias query: distinct root locals are disjoint; same root with
+    /// distinct direct field IDs are disjoint; parent vs child field overlaps.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn compare_places(self, left: u32, right: u32) -> u8 {
+        if left == right {
+            return ALIAS_EQUAL
+        }
+        let ps = self.places.as_slice()
+        let li = builtin.to[i64](left)
+        let ri = builtin.to[i64](right)
+        if li < 0 || li >= ps.len() || ri < 0 || ri >= ps.len() {
+            return ALIAS_UNKNOWN
+        }
+        let a = ps[li]
+        let b = ps[ri]
+        if a.local_id != b.local_id {
+            return ALIAS_DISJOINT
+        }
+        if a.is_field && b.is_field && a.parent == b.parent && a.field_id != b.field_id {
+            return ALIAS_DISJOINT
+        }
+        return ALIAS_OVERLAP
+    }
+}
+
+// ── Local union-find type inference (SDD-04 §4.6) ─────────────────────────────
+
+struct InferVar {
+    parent: u32,
+    bound_type: u32,
+    is_bound: bool,
+}
+
+@unique
+struct LocalInference {
+    vars: Vec[InferVar],
+}
+
+impl LocalInference {
+    fn new() -> LocalInference {
+        return LocalInference { vars: Vec[InferVar].new() }
+    }
+
+    fn fresh_var(mut self) -> u32 {
+        let idx = builtin.truncate[u32](self.vars.len())
+        self.vars.push(InferVar { parent: idx, bound_type: TY_UNKNOWN, is_bound: false })
+        return TY_VAR_BASE + idx
+    }
+
+    fn find(mut self, var_idx: u32) -> u32 {
+        let mut r = var_idx
+        while self.vars.as_slice()[builtin.to[i64](r)].parent != r {
+            r = self.vars.as_slice()[builtin.to[i64](r)].parent
+        }
+        return r
+    }
+
+    fn resolve(mut self, ty: u32) -> u32 {
+        if ty < TY_VAR_BASE {
+            return ty
+        }
+        let idx = ty - TY_VAR_BASE
+        if builtin.to[i64](idx) >= self.vars.len() {
+            return TY_UNKNOWN
+        }
+        let root = self.find(idx)
+        let entry = self.vars.as_slice()[builtin.to[i64](root)]
+        if entry.is_bound {
+            return entry.bound_type
+        }
+        return TY_VAR_BASE + root
+    }
+
+    fn unify(mut self, lhs: u32, rhs: u32) -> bool {
+        let a = self.resolve(lhs)
+        let b = self.resolve(rhs)
+        if a == b {
+            return true
+        }
+        if a >= TY_VAR_BASE && b < TY_VAR_BASE {
+            let root = a - TY_VAR_BASE
+            let _ = self.vars.set(builtin.to[i64](root), InferVar {
+                parent: root,
+                bound_type: b,
+                is_bound: true,
+            })
+            return true
+        }
+        if b >= TY_VAR_BASE && a < TY_VAR_BASE {
+            let root = b - TY_VAR_BASE
+            let _ = self.vars.set(builtin.to[i64](root), InferVar {
+                parent: root,
+                bound_type: a,
+                is_bound: true,
+            })
+            return true
+        }
+        if a >= TY_VAR_BASE && b >= TY_VAR_BASE {
+            let ra = a - TY_VAR_BASE
+            let rb = b - TY_VAR_BASE
+            if ra != rb {
+                let _ = self.vars.set(builtin.to[i64](rb), InferVar {
+                    parent: ra,
+                    bound_type: TY_UNKNOWN,
+                    is_bound: false,
+                })
+            }
+            return true
+        }
+        return false
+    }
+}
+
+// ── Compact u64-word bitset helpers (SDD-04 §5.4–§5.5) ────────────────────────
+
+fn bitset_new(num_bits: i64) -> Vec[u64] {
+    let mut words = (num_bits + 63) / 64
+    if words < 1 {
+        words = 1
+    }
+    let mut v = Vec[u64].with_capacity(words)
+    for _ in 0..words {
+        v.push(0)
+    }
+    return move v
+}
+
+@no_alloc
+@no_suspend
+fn bitset_get(bits: Vec[u64], idx: u32) -> bool {
+    let bi = builtin.to[i64](idx)
+    let w = bi / 64
+    if w < 0 || w >= bits.len() {
+        return false
+    }
+    let one: u64 = 1
+    return (bits.as_slice()[w] & (one << builtin.truncate[u64](bi % 64))) != 0
+}
+
+@no_alloc
+@no_suspend
+fn bitset_set(mut bits: Vec[u64], idx: u32) -> void {
+    let bi = builtin.to[i64](idx)
+    let w = bi / 64
+    if w < 0 || w >= bits.len() {
+        return
+    }
+    let one: u64 = 1
+    let cur = bits.as_slice()[w]
+    let _ = bits.set(w, cur | (one << builtin.truncate[u64](bi % 64)))
+}
+
+@no_alloc
+@no_suspend
+fn bitset_clear(mut bits: Vec[u64], idx: u32) -> void {
+    let bi = builtin.to[i64](idx)
+    let w = bi / 64
+    if w < 0 || w >= bits.len() {
+        return
+    }
+    let one: u64 = 1
+    let mask = 0xffffffffffffffff ^ (one << builtin.truncate[u64](bi % 64))
+    let cur = bits.as_slice()[w]
+    let _ = bits.set(w, cur & mask)
+}
+
+// ── Compact body operation IR for isolated checking ───────────────────────────
+
+pub const OP_INIT: u8 = 0
+pub const OP_READ: u8 = 1
+pub const OP_WRITE: u8 = 2
+pub const OP_MOVE: u8 = 3
+pub const OP_BORROW_SHARED: u8 = 4
+pub const OP_BORROW_EXCL: u8 = 5
+pub const OP_END_LOAN: u8 = 6
+pub const OP_DROP: u8 = 7
+pub const OP_CALL: u8 = 8
+pub const OP_RETURN: u8 = 9
+pub const OP_EFFECT: u8 = 10
+
+pub struct CheckOp {
+    pub kind: u8,
+    pub place_id: u32,
+    pub ty: u32,
+    pub aux: u32,        // callee_def_id for OP_CALL, effect bits for OP_EFFECT, loan_id for OP_END_LOAN
+    pub byte_offset: u32,
+}
+
+pub struct LoanConflict {
+    pub place_id: u32,
+    pub loan_place_id: u32,
+    pub code: u32,
+    pub byte_offset: u32,
+}
+
+pub struct ActiveLoan {
+    pub loan_id: u32,
+    pub place_id: u32,
+    pub exclusive: bool,
+    pub active: bool,
+}
+
+@unique
+pub struct BodyCheckInput {
+    pub def_id: u32,
+    pub file_id: u32,
+    pub declared_ret_type: u32,
+    pub local_count: u32,
+    pub places: PlaceTable,
+    pub ops: Vec[CheckOp],
+}
+
+@unique
+pub struct DefCheckResult {
+    pub def_id: u32,
+    pub ok: bool,
+    pub poisoned: bool,
+    pub inferred_ret_type: u32,
+    pub direct_effects: EffectTerm,
+    pub outgoing_calls: Vec[u32],
+    pub loan_conflicts: Vec[LoanConflict],
+    pub diagnostics: Vec[DiagFact],
+    pub body_check_executed: u64,
+}
+
+/// Checks a single definition body in complete isolation with zero shared mutable state.
+/// Returns an owned, immutable-ready `DefCheckResult`.
+pub fn check_definition_body(input: BodyCheckInput) -> DefCheckResult {
+    let body_check_executed: u64 = 1
+    let mut collector = LocalCollector.new(input.def_id, PHASE_TYPECHECK, 0)
+    let mut infer = LocalInference.new()
+    let ret_var = infer.fresh_var()
+    let _ = infer.unify(ret_var, input.declared_ret_type)
+
+    let n_places = builtin.to[i64](input.places.places.len())
+    let mut init_bits = bitset_new(n_places)
+    let mut moved_bits = bitset_new(n_places)
+    let mut shared_loan_bits = bitset_new(n_places)
+    let mut excl_loan_bits = bitset_new(n_places)
+    let mut active_loans = Vec[ActiveLoan].new()
+    let mut loan_conflicts = Vec[LoanConflict].new()
+    let mut outgoing_calls = Vec[u32].new()
+    let mut direct_fx: u8 = FX_BOTTOM
+    let mut poisoned = false
+
+    let ops = input.ops.as_slice()
+    for i in 0..ops.len() {
+        let op = ops[i]
+
+        if op.kind == OP_INIT {
+            bitset_set(mut init_bits, op.place_id)
+            bitset_clear(mut moved_bits, op.place_id)
+            if op.ty != TY_UNKNOWN {
+                let p_ty = input.places.places.as_slice()[builtin.to[i64](op.place_id)].ty
+                if p_ty != TY_UNKNOWN && !infer.unify(p_ty, op.ty) {
+                    poisoned = true
+                    let _ = collector.emit(DiagFact.structured(
+                        input.file_id, op.byte_offset, op.byte_offset,
+                        DiagnosticCode.new(FAM_TYPE, CODE_TYPE_MISMATCH),
+                        SEV_ERROR, PHASE_TYPECHECK, CODE_TYPE_MISMATCH, input.def_id,
+                        builtin.to[u64](p_ty), builtin.to[u64](op.ty), 0,
+                    ))
+                }
+            }
+            continue
+        }
+
+        if op.kind == OP_READ {
+            if !bitset_get(init_bits, op.place_id) {
+                poisoned = true
+                let _ = collector.emit(DiagFact.structured(
+                    input.file_id, op.byte_offset, op.byte_offset,
+                    DiagnosticCode.new(FAM_OWNERSHIP, CODE_USE_UNINIT),
+                    SEV_ERROR, PHASE_OWNERSHIP, CODE_USE_UNINIT, input.def_id,
+                    builtin.to[u64](op.place_id), 0, 0,
+                ))
+            } else if bitset_get(moved_bits, op.place_id) {
+                poisoned = true
+                let _ = collector.emit(DiagFact.structured(
+                    input.file_id, op.byte_offset, op.byte_offset,
+                    DiagnosticCode.new(FAM_OWNERSHIP, CODE_USE_AFTER_MOVE),
+                    SEV_ERROR, PHASE_OWNERSHIP, CODE_USE_AFTER_MOVE, input.def_id,
+                    builtin.to[u64](op.place_id), 0, 0,
+                ))
+            }
+            continue
+        }
+
+        if op.kind == OP_WRITE {
+            // Writing conflicts with any overlapping active shared or exclusive loan.
+            let ls = active_loans.as_slice()
+            for li in 0..ls.len() {
+                let ln = ls[li]
+                if ln.active {
+                    let rel = input.places.compare_places(op.place_id, ln.place_id)
+                    if rel == ALIAS_EQUAL || rel == ALIAS_OVERLAP || rel == ALIAS_UNKNOWN {
+                        poisoned = true
+                        loan_conflicts.push(LoanConflict {
+                            place_id: op.place_id,
+                            loan_place_id: ln.place_id,
+                            code: CODE_WRITE_WHILE_LOANED,
+                            byte_offset: op.byte_offset,
+                        })
+                        let _ = collector.emit(DiagFact.structured(
+                            input.file_id, op.byte_offset, op.byte_offset,
+                            DiagnosticCode.new(FAM_OWNERSHIP, CODE_WRITE_WHILE_LOANED),
+                            SEV_ERROR, PHASE_OWNERSHIP, CODE_WRITE_WHILE_LOANED, input.def_id,
+                            builtin.to[u64](op.place_id), builtin.to[u64](ln.place_id), 0,
+                        ))
+                        break
+                    }
+                }
+            }
+            bitset_set(mut init_bits, op.place_id)
+            bitset_clear(mut moved_bits, op.place_id)
+            continue
+        }
+
+        if op.kind == OP_MOVE {
+            if !bitset_get(init_bits, op.place_id) || bitset_get(moved_bits, op.place_id) {
+                poisoned = true
+                let code = if bitset_get(moved_bits, op.place_id) { CODE_USE_AFTER_MOVE } else { CODE_USE_UNINIT }
+                let _ = collector.emit(DiagFact.structured(
+                    input.file_id, op.byte_offset, op.byte_offset,
+                    DiagnosticCode.new(FAM_OWNERSHIP, code),
+                    SEV_ERROR, PHASE_OWNERSHIP, code, input.def_id,
+                    builtin.to[u64](op.place_id), 0, 0,
+                ))
+            }
+            let ls = active_loans.as_slice()
+            for li in 0..ls.len() {
+                let ln = ls[li]
+                if ln.active {
+                    let rel = input.places.compare_places(op.place_id, ln.place_id)
+                    if rel == ALIAS_EQUAL || rel == ALIAS_OVERLAP || rel == ALIAS_UNKNOWN {
+                        poisoned = true
+                        loan_conflicts.push(LoanConflict {
+                            place_id: op.place_id,
+                            loan_place_id: ln.place_id,
+                            code: CODE_MOVE_WHILE_LOANED,
+                            byte_offset: op.byte_offset,
+                        })
+                        let _ = collector.emit(DiagFact.structured(
+                            input.file_id, op.byte_offset, op.byte_offset,
+                            DiagnosticCode.new(FAM_OWNERSHIP, CODE_MOVE_WHILE_LOANED),
+                            SEV_ERROR, PHASE_OWNERSHIP, CODE_MOVE_WHILE_LOANED, input.def_id,
+                            builtin.to[u64](op.place_id), builtin.to[u64](ln.place_id), 0,
+                        ))
+                        break
+                    }
+                }
+            }
+            bitset_set(mut moved_bits, op.place_id)
+            continue
+        }
+
+        if op.kind == OP_BORROW_SHARED {
+            let ls = active_loans.as_slice()
+            let mut conflicted = false
+            for li in 0..ls.len() {
+                let ln = ls[li]
+                if ln.active && ln.exclusive {
+                    let rel = input.places.compare_places(op.place_id, ln.place_id)
+                    if rel == ALIAS_EQUAL || rel == ALIAS_OVERLAP || rel == ALIAS_UNKNOWN {
+                        conflicted = true
+                        poisoned = true
+                        loan_conflicts.push(LoanConflict {
+                            place_id: op.place_id,
+                            loan_place_id: ln.place_id,
+                            code: CODE_LOAN_CONFLICT,
+                            byte_offset: op.byte_offset,
+                        })
+                        let _ = collector.emit(DiagFact.structured(
+                            input.file_id, op.byte_offset, op.byte_offset,
+                            DiagnosticCode.new(FAM_OWNERSHIP, CODE_LOAN_CONFLICT),
+                            SEV_ERROR, PHASE_OWNERSHIP, CODE_LOAN_CONFLICT, input.def_id,
+                            builtin.to[u64](op.place_id), builtin.to[u64](ln.place_id), 0,
+                        ))
+                        break
+                    }
+                }
+            }
+            if !conflicted {
+                let lid = builtin.truncate[u32](active_loans.len())
+                active_loans.push(ActiveLoan { loan_id: lid, place_id: op.place_id, exclusive: false, active: true })
+                bitset_set(mut shared_loan_bits, op.place_id)
+            }
+            continue
+        }
+
+        if op.kind == OP_BORROW_EXCL {
+            let ls = active_loans.as_slice()
+            let mut conflicted = false
+            for li in 0..ls.len() {
+                let ln = ls[li]
+                if ln.active {
+                    let rel = input.places.compare_places(op.place_id, ln.place_id)
+                    if rel == ALIAS_EQUAL || rel == ALIAS_OVERLAP || rel == ALIAS_UNKNOWN {
+                        conflicted = true
+                        poisoned = true
+                        loan_conflicts.push(LoanConflict {
+                            place_id: op.place_id,
+                            loan_place_id: ln.place_id,
+                            code: CODE_LOAN_CONFLICT,
+                            byte_offset: op.byte_offset,
+                        })
+                        let _ = collector.emit(DiagFact.structured(
+                            input.file_id, op.byte_offset, op.byte_offset,
+                            DiagnosticCode.new(FAM_OWNERSHIP, CODE_LOAN_CONFLICT),
+                            SEV_ERROR, PHASE_OWNERSHIP, CODE_LOAN_CONFLICT, input.def_id,
+                            builtin.to[u64](op.place_id), builtin.to[u64](ln.place_id), 1,
+                        ))
+                        break
+                    }
+                }
+            }
+            if !conflicted {
+                let lid = builtin.truncate[u32](active_loans.len())
+                active_loans.push(ActiveLoan { loan_id: lid, place_id: op.place_id, exclusive: true, active: true })
+                bitset_set(mut excl_loan_bits, op.place_id)
+            }
+            continue
+        }
+
+        if op.kind == OP_END_LOAN {
+            let target_lid = op.aux
+            let ls = active_loans.as_mut_slice()
+            if builtin.to[i64](target_lid) < ls.len() {
+                let target_place = ls[builtin.to[i64](target_lid)].place_id
+                let was_excl = ls[builtin.to[i64](target_lid)].exclusive
+                ls[builtin.to[i64](target_lid)].active = false
+                // Rebuild bit for target_place if no remaining active loan covers it.
+                let mut still_shared = false
+                let mut still_excl = false
+                for k in 0..ls.len() {
+                    if ls[k].active && ls[k].place_id == target_place {
+                        if ls[k].exclusive { still_excl = true } else { still_shared = true }
+                    }
+                }
+                if was_excl && !still_excl { bitset_clear(mut excl_loan_bits, target_place) }
+                if !was_excl && !still_shared { bitset_clear(mut shared_loan_bits, target_place) }
+            }
+            continue
+        }
+
+        if op.kind == OP_DROP {
+            if bitset_get(moved_bits, op.place_id) {
+                poisoned = true
+                let _ = collector.emit(DiagFact.structured(
+                    input.file_id, op.byte_offset, op.byte_offset,
+                    DiagnosticCode.new(FAM_OWNERSHIP, CODE_DOUBLE_DROP),
+                    SEV_WARNING, PHASE_OWNERSHIP, CODE_DOUBLE_DROP, input.def_id,
+                    builtin.to[u64](op.place_id), 0, 0,
+                ))
+            }
+            bitset_set(mut moved_bits, op.place_id)
+            continue
+        }
+
+        if op.kind == OP_CALL {
+            outgoing_calls.push(op.aux)
+            continue
+        }
+
+        if op.kind == OP_EFFECT {
+            direct_fx = normalize_effects(direct_fx | builtin.truncate[u8](op.aux & 31))
+            continue
+        }
+
+        if op.kind == OP_RETURN {
+            if !infer.unify(ret_var, op.ty) {
+                poisoned = true
+                let resolved_ret = infer.resolve(ret_var)
+                let _ = collector.emit(DiagFact.structured(
+                    input.file_id, op.byte_offset, op.byte_offset,
+                    DiagnosticCode.new(FAM_TYPE, CODE_TYPE_MISMATCH),
+                    SEV_ERROR, PHASE_TYPECHECK, CODE_TYPE_MISMATCH, input.def_id,
+                    builtin.to[u64](resolved_ret), builtin.to[u64](op.ty), 1,
+                ))
+            }
+            continue
+        }
+    }
+
+    let final_ret = infer.resolve(ret_var)
+    if final_ret >= TY_VAR_BASE {
+        poisoned = true
+        let _ = collector.emit(DiagFact.structured(
+            input.file_id, 0, 0,
+            DiagnosticCode.new(FAM_TYPE, CODE_UNRESOLVED_TYPE),
+            SEV_ERROR, PHASE_TYPECHECK, CODE_UNRESOLVED_TYPE, input.def_id,
+            builtin.to[u64](final_ret), 0, 0,
+        ))
+    }
+
+    return DefCheckResult {
+        def_id: input.def_id,
+        ok: !poisoned && collector.facts.is_empty(),
+        poisoned: poisoned,
+        inferred_ret_type: final_ret,
+        direct_effects: EffectTerm.concrete(direct_fx),
+        outgoing_calls: move outgoing_calls,
+        loan_conflicts: move loan_conflicts,
+        diagnostics: move collector.facts,
+        body_check_executed: body_check_executed,
+    }
+}

@@ -1,0 +1,177 @@
+//! Verification tests for `v2.diag.diagnostics` deterministic sorting,
+//! deduplication, post-sort error limits, and zero-overhead `std.obs` probe gate.
+
+package main
+
+import std.collections.{Vec}
+import std.io.{println}
+import v2.diag.diagnostics.{
+    DiagnosticBag, DiagnosticCode, DiagFact, LocalCollector,
+    ObsGate, WorkerObsCounters,
+    FAM_SYNTAX, FAM_TYPE, FAM_OWNERSHIP,
+    PHASE_PARSE, PHASE_TYPECHECK, PHASE_OWNERSHIP,
+    SEV_ERROR, SEV_WARNING,
+    OBS_EV_SEMA_BODY, OBS_EV_DIAGNOSTICS_SEAL, OBS_EV_SEMA_EFFECT_SCC,
+    obs_enabled, obs_record_event, obs_record_body_execution, obs_record_diag_seal,
+}
+
+fn digests_eq(a: [32]u8, b: [32]u8) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn str_eq(a: String, b: String) -> bool {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        if ab[i] != bb[i] { return false }
+    }
+    return true
+}
+
+fn make_sample(idx: i64) -> DiagFact {
+    if idx == 0 { return DiagFact.new(1, 10, DiagnosticCode.new(FAM_SYNTAX, 101), SEV_ERROR, PHASE_PARSE, "alpha") }
+    if idx == 1 { return DiagFact.new(1, 10, DiagnosticCode.new(FAM_SYNTAX, 101), SEV_ERROR, PHASE_PARSE, "beta") }
+    if idx == 2 { return DiagFact.new(1, 10, DiagnosticCode.new(FAM_TYPE, 200), SEV_ERROR, PHASE_TYPECHECK, "type mismatch") }
+    if idx == 3 { return DiagFact.new(1, 25, DiagnosticCode.new(FAM_OWNERSHIP, 300), SEV_WARNING, PHASE_OWNERSHIP, "unused loan") }
+    if idx == 4 { return DiagFact.new(2, 5, DiagnosticCode.new(FAM_SYNTAX, 100), SEV_ERROR, PHASE_PARSE, "bad token") }
+    if idx == 5 { return DiagFact.new(2, 5, DiagnosticCode.new(FAM_SYNTAX, 100), SEV_ERROR, PHASE_PARSE, "bad token") } // exact dup of #4
+    if idx == 6 { return DiagFact.new(3, 1, DiagnosticCode.new(FAM_TYPE, 201), SEV_ERROR, PHASE_TYPECHECK, "arity error") }
+    return DiagFact.new(3, 99, DiagnosticCode.new(FAM_OWNERSHIP, 301), SEV_ERROR, PHASE_OWNERSHIP, "use after move")
+}
+
+fn test_parallel_order_determinism() -> void {
+    // Order A: ascending
+    let mut bag_a = DiagnosticBag.new(0, 0)
+    for i in 0..8 {
+        let _ = bag_a.push(make_sample(i))
+    }
+    let da = bag_a.seal()
+
+    // Order B: completely reversed
+    let mut bag_b = DiagnosticBag.new(0, 0)
+    let mut i: i64 = 7
+    while i >= 0 {
+        let _ = bag_b.push(make_sample(i))
+        i -= 1
+    }
+    let db = bag_b.seal()
+
+    // Order C: interleaved across simulated parallel LocalCollectors
+    let mut c1 = LocalCollector.new(1, PHASE_PARSE, 0)
+    let mut c2 = LocalCollector.new(2, PHASE_TYPECHECK, 0)
+    let mut c3 = LocalCollector.new(3, PHASE_OWNERSHIP, 0)
+    let _ = c3.emit(make_sample(7))
+    let _ = c1.emit(make_sample(4))
+    let _ = c2.emit(make_sample(2))
+    let _ = c1.emit(make_sample(1))
+    let _ = c3.emit(make_sample(3))
+    let _ = c2.emit(make_sample(6))
+    let _ = c1.emit(make_sample(0))
+    let _ = c1.emit(make_sample(5))
+
+    let mut bag_c = DiagnosticBag.new(0, 0)
+    bag_c.merge_collector(move c3)
+    bag_c.merge_collector(move c2)
+    bag_c.merge_collector(move c1)
+    let dc = bag_c.seal()
+
+    // Bit-identical digests across all 3 arrival orders!
+    assert(digests_eq(da, db))
+    assert(digests_eq(da, dc))
+    assert_eq(bag_a.facts.len(), 7) // 8 pushed, 1 exact duplicate removed
+    assert_eq(bag_a.dedup_dropped, 1)
+    assert_eq(bag_b.dedup_dropped, 1)
+    assert_eq(bag_c.dedup_dropped, 1)
+    assert_eq(bag_a.error_count, 6)
+    assert_eq(bag_a.warning_count, 1)
+
+    // Bit-identical rendered output lines!
+    let la = bag_a.render_lines()
+    let lb = bag_b.render_lines()
+    let lc = bag_c.render_lines()
+    assert_eq(la.len(), lb.len())
+    assert_eq(la.len(), lc.len())
+    for k in 0..la.len() {
+        assert(str_eq(la.as_slice()[k], lb.as_slice()[k]))
+        assert(str_eq(la.as_slice()[k], lc.as_slice()[k]))
+    }
+
+    // Verify exact canonical order: (file_id, byte_offset, code.family, code.number, message)
+    let fa = bag_a.facts.as_slice()
+    assert(str_eq(fa[0].message, "alpha"))
+    assert(str_eq(fa[1].message, "beta"))
+    assert(str_eq(fa[2].message, "type mismatch"))
+    assert(str_eq(fa[3].message, "unused loan"))
+    assert(str_eq(fa[4].message, "bad token"))
+    assert(str_eq(fa[5].message, "arity error"))
+    assert(str_eq(fa[6].message, "use after move"))
+}
+
+fn test_limits_apply_after_sort() -> void {
+    // Cap max_errors = 2; regardless of insertion order, the SAME 2 earliest errors survive!
+    let mut b1 = DiagnosticBag.new(2, 10)
+    let _ = b1.push(make_sample(7))
+    let _ = b1.push(make_sample(6))
+    let _ = b1.push(make_sample(0))
+    let _ = b1.push(make_sample(1))
+    let d1 = b1.seal()
+
+    let mut b2 = DiagnosticBag.new(2, 10)
+    let _ = b2.push(make_sample(1))
+    let _ = b2.push(make_sample(0))
+    let _ = b2.push(make_sample(7))
+    let _ = b2.push(make_sample(6))
+    let d2 = b2.seal()
+
+    assert(digests_eq(d1, d2))
+    assert_eq(b1.facts.len(), 2)
+    assert_eq(b1.suppressed_count, 2)
+    assert(str_eq(b1.facts.as_slice()[0].message, "alpha"))
+    assert(str_eq(b1.facts.as_slice()[1].message, "beta"))
+}
+
+fn test_zero_overhead_obs_gate() -> void {
+    let disabled = ObsGate.disabled()
+    let mut counters = WorkerObsCounters.zero()
+    for ev in 0..14 {
+        assert(!obs_enabled(disabled, builtin.truncate[u8](ev)))
+        assert(!obs_record_event(disabled, mut counters, builtin.truncate[u8](ev)))
+    }
+    assert(!obs_record_body_execution(disabled, mut counters))
+    assert(!obs_record_diag_seal(disabled, mut counters))
+    assert_eq(counters.body_typecheck_executions, 0)
+    assert_eq(counters.diag_seals, 0)
+    for ev in 0..14 {
+        assert_eq(counters.events[ev], 0)
+    }
+
+    // Enabled gate selectively tracks masked events
+    let one: u16 = 1
+    let partial = ObsGate {
+        enabled: true,
+        event_mask: (one << builtin.to[u16](OBS_EV_SEMA_BODY)) | (one << builtin.to[u16](OBS_EV_DIAGNOSTICS_SEAL)),
+        generation: 1,
+    }
+    assert(obs_enabled(partial, OBS_EV_SEMA_BODY))
+    assert(obs_enabled(partial, OBS_EV_DIAGNOSTICS_SEAL))
+    assert(!obs_enabled(partial, OBS_EV_SEMA_EFFECT_SCC))
+    assert(obs_record_body_execution(partial, mut counters))
+    assert(obs_record_body_execution(partial, mut counters))
+    assert(obs_record_diag_seal(partial, mut counters))
+    assert(!obs_record_event(partial, mut counters, OBS_EV_SEMA_EFFECT_SCC))
+    assert_eq(counters.body_typecheck_executions, 2)
+    assert_eq(counters.diag_seals, 1)
+    assert_eq(counters.events[builtin.to[i64](OBS_EV_SEMA_EFFECT_SCC)], 0)
+    assert(!counters.overflowed)
+}
+
+fn main() -> void {
+    test_parallel_order_determinism()
+    test_limits_apply_after_sort()
+    test_zero_overhead_obs_gate()
+    println("SW1_TEST_DIAG_DETERMINISM: PASS")
+}

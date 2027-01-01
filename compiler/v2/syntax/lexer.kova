@@ -1,0 +1,916 @@
+//! Zero-copy span-based compact lexer for Kova Compiler v2 (SDD-04 §3.3, §3.6).
+//!
+//! Each `Token` is strictly 8 bytes (`kind: u8`, `flags: u8`, `len: u16`, `offset: u32`)
+//! with no per-token string allocation. Source text remains exclusively in the caller's
+//! byte slice. Supports `TriviaMode::Skip` for fast builds and `TriviaMode::Preserve`
+//! for lossless tooling (LSP / formatter).
+
+package v2.syntax.lexer
+
+import std.collections.{Vec}
+
+// ── Token representation (strictly 8 bytes) ───────────────────────────────────
+
+/// Compact 8-byte zero-copy token descriptor.
+///
+/// Layout (little-endian C repr):
+///   byte 0:   `kind`   (u8)  — token kind tag (`TOK_*`)
+///   byte 1:   `flags`  (u8)  — bitflags (`TOK_FLAG_*`)
+///   byte 2..3:`len`    (u16) — byte length (clamped to 65535 with `TOK_FLAG_OVERFLOW_LEN`)
+///   byte 4..7:`offset` (u32) — start byte offset in source buffer
+@repr(.c)
+pub struct Token {
+    pub kind: u8,
+    pub flags: u8,
+    pub len: u16,
+    pub offset: u32,
+}
+
+/// Exact length record emitted only when a single token exceeds 65,535 bytes.
+pub struct TokenOverflow {
+    pub token_index: u32,
+    pub full_len: u32,
+}
+
+pub enum TriviaMode {
+    Skip,
+    Preserve,
+}
+
+/// Output of full tokenization. `tokens` contains strictly 8-byte entries;
+/// `overflows` is empty for ordinary files where every token fits in `u16`.
+@unique
+pub struct LexResult {
+    pub tokens: Vec[Token],
+    pub overflows: Vec[TokenOverflow],
+    pub error_count: u32,
+    pub truncated: bool,
+}
+
+// ── Token flags ───────────────────────────────────────────────────────────────
+
+pub const TOK_FLAG_NONE: u8 = 0
+pub const TOK_FLAG_TRIVIA: u8 = 1
+pub const TOK_FLAG_HAS_ESCAPE: u8 = 2
+pub const TOK_FLAG_OVERFLOW_LEN: u8 = 4
+pub const TOK_FLAG_MULTILINE: u8 = 8
+pub const TOK_FLAG_DOC: u8 = 16
+pub const TOK_FLAG_INVALID: u8 = 32
+pub const TOK_FLAG_UNTERMINATED: u8 = 64
+
+// ── Token kinds (u8, 0..255) ──────────────────────────────────────────────────
+
+pub const TOK_EOF: u8 = 0
+pub const TOK_ERROR: u8 = 1
+
+// Trivia (10..19)
+pub const TOK_SPACE: u8 = 10
+pub const TOK_TAB: u8 = 11
+pub const TOK_NEWLINE: u8 = 12
+pub const TOK_LINE_COMMENT: u8 = 13
+pub const TOK_BLOCK_COMMENT: u8 = 14
+pub const TOK_DOC_COMMENT: u8 = 15
+
+// Identifiers & literals (20..29)
+pub const TOK_IDENT: u8 = 20
+pub const TOK_INT_LIT: u8 = 21
+pub const TOK_FLOAT_LIT: u8 = 22
+pub const TOK_STR_LIT: u8 = 23
+pub const TOK_CHAR_LIT: u8 = 24
+pub const TOK_TEMPLATE_LIT: u8 = 25
+
+// Keywords (30..69)
+pub const TOK_KW_PACKAGE: u8 = 30
+pub const TOK_KW_IMPORT: u8 = 31
+pub const TOK_KW_PUB: u8 = 32
+pub const TOK_KW_FN: u8 = 33
+pub const TOK_KW_STRUCT: u8 = 34
+pub const TOK_KW_ENUM: u8 = 35
+pub const TOK_KW_TRAIT: u8 = 36
+pub const TOK_KW_IMPL: u8 = 37
+pub const TOK_KW_CONST: u8 = 38
+pub const TOK_KW_TYPE: u8 = 39
+pub const TOK_KW_LET: u8 = 40
+pub const TOK_KW_MUT: u8 = 41
+pub const TOK_KW_MOVE: u8 = 42
+pub const TOK_KW_RETURN: u8 = 43
+pub const TOK_KW_IF: u8 = 44
+pub const TOK_KW_ELSE: u8 = 45
+pub const TOK_KW_MATCH: u8 = 46
+pub const TOK_KW_WHILE: u8 = 47
+pub const TOK_KW_FOR: u8 = 48
+pub const TOK_KW_IN: u8 = 49
+pub const TOK_KW_LOOP: u8 = 50
+pub const TOK_KW_BREAK: u8 = 51
+pub const TOK_KW_CONTINUE: u8 = 52
+pub const TOK_KW_DEFER: u8 = 53
+pub const TOK_KW_TRUE: u8 = 54
+pub const TOK_KW_FALSE: u8 = 55
+pub const TOK_KW_EXTERN: u8 = 56
+pub const TOK_KW_UNSAFE: u8 = 57
+pub const TOK_KW_ASYNC: u8 = 58
+pub const TOK_KW_AWAIT: u8 = 59
+pub const TOK_KW_WHERE: u8 = 60
+pub const TOK_KW_SELF: u8 = 61
+pub const TOK_KW_COMPTIME: u8 = 62
+pub const TOK_KW_WITH: u8 = 63
+pub const TOK_KW_CATCH: u8 = 64
+pub const TOK_KW_VOID: u8 = 65
+pub const TOK_KW_TEST: u8 = 66
+pub const TOK_KW_STATIC: u8 = 67
+pub const TOK_KW_DYN: u8 = 68
+
+// Delimiters (70..79)
+pub const TOK_LPAREN: u8 = 70
+pub const TOK_RPAREN: u8 = 71
+pub const TOK_LBRACE: u8 = 72
+pub const TOK_RBRACE: u8 = 73
+pub const TOK_LBRACKET: u8 = 74
+pub const TOK_RBRACKET: u8 = 75
+pub const TOK_COMMA: u8 = 76
+pub const TOK_SEMI: u8 = 77
+pub const TOK_COLON: u8 = 78
+pub const TOK_DOT: u8 = 79
+
+// Operators & punctuation (80..120)
+pub const TOK_COLONCOLON: u8 = 80
+pub const TOK_DOTDOT: u8 = 81
+pub const TOK_DOTDOTEQ: u8 = 82
+pub const TOK_ARROW: u8 = 83
+pub const TOK_FATARROW: u8 = 84
+pub const TOK_AT: u8 = 85
+pub const TOK_QUESTION: u8 = 86
+pub const TOK_QQ: u8 = 87
+pub const TOK_EQ: u8 = 88
+pub const TOK_EQEQ: u8 = 89
+pub const TOK_BANG: u8 = 90
+pub const TOK_NE: u8 = 91
+pub const TOK_LT: u8 = 92
+pub const TOK_LE: u8 = 93
+pub const TOK_GT: u8 = 94
+pub const TOK_GE: u8 = 95
+pub const TOK_PLUS: u8 = 96
+pub const TOK_MINUS: u8 = 97
+pub const TOK_STAR: u8 = 98
+pub const TOK_SLASH: u8 = 99
+pub const TOK_PERCENT: u8 = 100
+pub const TOK_AMP: u8 = 101
+pub const TOK_PIPE: u8 = 102
+pub const TOK_CARET: u8 = 103
+pub const TOK_TILDE: u8 = 104
+pub const TOK_AMPAMP: u8 = 105
+pub const TOK_PIPEPIPE: u8 = 106
+pub const TOK_SHL: u8 = 107
+pub const TOK_SHR: u8 = 108
+pub const TOK_PLUSEQ: u8 = 109
+pub const TOK_MINUSEQ: u8 = 110
+pub const TOK_STAREQ: u8 = 111
+pub const TOK_SLASHEQ: u8 = 112
+pub const TOK_PERCENTEQ: u8 = 113
+pub const TOK_AMPEQ: u8 = 114
+pub const TOK_PIPEEQ: u8 = 115
+pub const TOK_CARETEQ: u8 = 116
+pub const TOK_HASH: u8 = 117
+pub const TOK_DOLLAR: u8 = 118
+
+pub const MAX_TOKEN_LEN_U16: i64 = 65535
+pub const MAX_SOURCE_BYTES: i64 = 4294967294
+
+// ── Comptime-friendly character class & keyword dispatch tables ───────────────
+
+// 1-byte ASCII classification flags: bit 0 = ident_start, bit 1 = ident_cont,
+// bit 2 = dec_digit, bit 3 = hex_digit, bit 4 = ws_horiz.
+const CC_NONE: u8 = 0
+const CC_IDENT_START: u8 = 1
+const CC_IDENT_CONT: u8 = 2
+const CC_DIGIT: u8 = 4
+const CC_HEX: u8 = 8
+const CC_WS: u8 = 16
+
+const CC_ID: u8 = CC_IDENT_START | CC_IDENT_CONT
+const CC_DIG_HEX: u8 = CC_IDENT_CONT | CC_DIGIT | CC_HEX
+const CC_ID_HEX: u8 = CC_IDENT_START | CC_IDENT_CONT | CC_HEX
+
+/// Pure 256-entry ASCII lookup table (zero heap allocation, comptime-friendly).
+const ASCII_CLASS: [256]u8 = [
+    // 0..15
+    0, 0, 0, 0, 0, 0, 0, 0, 0, CC_WS, 0, 0, 0, 0, 0, 0,
+    // 16..31
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 32..47 (' ' .. '/')
+    CC_WS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 48..63 ('0'..'9', ':', ';', '<', '=', '>', '?')
+    CC_DIG_HEX, CC_DIG_HEX, CC_DIG_HEX, CC_DIG_HEX, CC_DIG_HEX,
+    CC_DIG_HEX, CC_DIG_HEX, CC_DIG_HEX, CC_DIG_HEX, CC_DIG_HEX,
+    0, 0, 0, 0, 0, 0,
+    // 64..79 ('@', 'A'..'O')
+    0, CC_ID_HEX, CC_ID_HEX, CC_ID_HEX, CC_ID_HEX, CC_ID_HEX, CC_ID_HEX, CC_ID,
+    CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID,
+    // 80..95 ('P'..'Z', '[', '\\', ']', '^', '_')
+    CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID,
+    CC_ID, CC_ID, CC_ID, 0, 0, 0, 0, CC_ID,
+    // 96..111 ('`', 'a'..'o')
+    0, CC_ID_HEX, CC_ID_HEX, CC_ID_HEX, CC_ID_HEX, CC_ID_HEX, CC_ID_HEX, CC_ID,
+    CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID,
+    // 112..127 ('p'..'z', '{', '|', '}', '~', DEL)
+    CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID, CC_ID,
+    CC_ID, CC_ID, CC_ID, 0, 0, 0, 0, 0,
+    // 128..255 (non-ASCII)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_ident_start(b: u8) -> bool {
+    return (ASCII_CLASS[builtin.to[i64](b)] & CC_IDENT_START) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_ident_continue(b: u8) -> bool {
+    return (ASCII_CLASS[builtin.to[i64](b)] & CC_IDENT_CONT) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_dec_digit(b: u8) -> bool {
+    return (ASCII_CLASS[builtin.to[i64](b)] & CC_DIGIT) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_hex_digit(b: u8) -> bool {
+    return (ASCII_CLASS[builtin.to[i64](b)] & CC_HEX) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_trivia_kind(kind: u8) -> bool {
+    return kind >= TOK_SPACE && kind <= TOK_DOC_COMMENT
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn token_size_bytes() -> i64 {
+    return builtin.size_of[Token]()
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn make_token(kind: u8, flags: u8, offset: i64, full_len: i64) -> Token {
+    let mut tok_flags = flags
+    let mut len_u16: u16 = 0
+    if full_len > MAX_TOKEN_LEN_U16 {
+        tok_flags = tok_flags | TOK_FLAG_OVERFLOW_LEN
+        len_u16 = builtin.truncate[u16](MAX_TOKEN_LEN_U16)
+    } else if full_len > 0 {
+        len_u16 = builtin.truncate[u16](full_len)
+    }
+    return Token {
+        kind: kind,
+        flags: tok_flags,
+        len: len_u16,
+        offset: builtin.truncate[u32](offset),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn token_slice(bytes: []u8, tok: Token) -> []u8 {
+    let start = builtin.to[i64](tok.offset)
+    let len = builtin.to[i64](tok.len)
+    if start < 0 || start >= bytes.len() {
+        return bytes[0..0]
+    }
+    let mut end = start + len
+    if end > bytes.len() {
+        end = bytes.len()
+    }
+    return bytes[start..end]
+}
+
+// ── Zero-allocation keyword dispatch table ────────────────────────────────────
+
+@pure
+@no_alloc
+@no_suspend
+fn eq_bytes_2(b: []u8, s: i64, c0: u8, c1: u8) -> bool {
+    return b[s] == c0 && b[s + 1] == c1
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn eq_bytes_3(b: []u8, s: i64, c0: u8, c1: u8, c2: u8) -> bool {
+    return b[s] == c0 && b[s + 1] == c1 && b[s + 2] == c2
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn eq_bytes_4(b: []u8, s: i64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    return b[s] == c0 && b[s + 1] == c1 && b[s + 2] == c2 && b[s + 3] == c3
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn eq_bytes_5(b: []u8, s: i64, c0: u8, c1: u8, c2: u8, c3: u8, c4: u8) -> bool {
+    return b[s] == c0 && b[s + 1] == c1 && b[s + 2] == c2 && b[s + 3] == c3 && b[s + 4] == c4
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn eq_bytes_6(b: []u8, s: i64, c0: u8, c1: u8, c2: u8, c3: u8, c4: u8, c5: u8) -> bool {
+    return b[s] == c0 && b[s + 1] == c1 && b[s + 2] == c2 && b[s + 3] == c3 && b[s + 4] == c4 && b[s + 5] == c5
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn eq_bytes_7(b: []u8, s: i64, c0: u8, c1: u8, c2: u8, c3: u8, c4: u8, c5: u8, c6: u8) -> bool {
+    return b[s] == c0 && b[s + 1] == c1 && b[s + 2] == c2 && b[s + 3] == c3 && b[s + 4] == c4 && b[s + 5] == c5 && b[s + 6] == c6
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn eq_bytes_8(b: []u8, s: i64, c0: u8, c1: u8, c2: u8, c3: u8, c4: u8, c5: u8, c6: u8, c7: u8) -> bool {
+    return b[s] == c0 && b[s + 1] == c1 && b[s + 2] == c2 && b[s + 3] == c3 && b[s + 4] == c4 && b[s + 5] == c5 && b[s + 6] == c6 && b[s + 7] == c7
+}
+
+/// Comptime-friendly length-partitioned keyword lookup directly on source bytes.
+@pure
+@no_alloc
+@no_suspend
+pub fn lookup_keyword(bytes: []u8, start: i64, len: i64) -> u8 {
+    if len < 2 || len > 8 || start < 0 || start + len > bytes.len() {
+        return TOK_IDENT
+    }
+    let c0 = bytes[start]
+    if len == 2 {
+        if eq_bytes_2(bytes, start, 102, 110) { return TOK_KW_FN }         // fn
+        if eq_bytes_2(bytes, start, 105, 102) { return TOK_KW_IF }         // if
+        if eq_bytes_2(bytes, start, 105, 110) { return TOK_KW_IN }         // in
+        return TOK_IDENT
+    }
+    if len == 3 {
+        if c0 == 102 && eq_bytes_3(bytes, start, 102, 111, 114) { return TOK_KW_FOR } // for
+        if c0 == 108 && eq_bytes_3(bytes, start, 108, 101, 116) { return TOK_KW_LET } // let
+        if c0 == 109 && eq_bytes_3(bytes, start, 109, 117, 116) { return TOK_KW_MUT } // mut
+        if c0 == 112 && eq_bytes_3(bytes, start, 112, 117, 98) { return TOK_KW_PUB }  // pub
+        if c0 == 100 && eq_bytes_3(bytes, start, 100, 121, 110) { return TOK_KW_DYN } // dyn
+        return TOK_IDENT
+    }
+    if len == 4 {
+        if c0 == 101 {
+            if eq_bytes_4(bytes, start, 101, 108, 115, 101) { return TOK_KW_ELSE } // else
+            if eq_bytes_4(bytes, start, 101, 110, 117, 109) { return TOK_KW_ENUM } // enum
+        } else if c0 == 105 && eq_bytes_4(bytes, start, 105, 109, 112, 108) {
+            return TOK_KW_IMPL // impl
+        } else if c0 == 108 && eq_bytes_4(bytes, start, 108, 111, 111, 112) {
+            return TOK_KW_LOOP // loop
+        } else if c0 == 109 && eq_bytes_4(bytes, start, 109, 111, 118, 101) {
+            return TOK_KW_MOVE // move
+        } else if c0 == 115 && eq_bytes_4(bytes, start, 115, 101, 108, 102) {
+            return TOK_KW_SELF // self
+        } else if c0 == 116 {
+            if eq_bytes_4(bytes, start, 116, 114, 117, 101) { return TOK_KW_TRUE } // true
+            if eq_bytes_4(bytes, start, 116, 121, 112, 101) { return TOK_KW_TYPE } // type
+            if eq_bytes_4(bytes, start, 116, 101, 115, 116) { return TOK_KW_TEST } // test
+        } else if c0 == 118 && eq_bytes_4(bytes, start, 118, 111, 105, 100) {
+            return TOK_KW_VOID // void
+        } else if c0 == 119 && eq_bytes_4(bytes, start, 119, 105, 116, 104) {
+            return TOK_KW_WITH // with
+        }
+        return TOK_IDENT
+    }
+    if len == 5 {
+        if c0 == 97 {
+            if eq_bytes_5(bytes, start, 97, 115, 121, 110, 99) { return TOK_KW_ASYNC } // async
+            if eq_bytes_5(bytes, start, 97, 119, 97, 105, 116) { return TOK_KW_AWAIT } // await
+        } else if c0 == 98 && eq_bytes_5(bytes, start, 98, 114, 101, 97, 107) {
+            return TOK_KW_BREAK // break
+        } else if c0 == 99 {
+            if eq_bytes_5(bytes, start, 99, 111, 110, 115, 116) { return TOK_KW_CONST } // const
+            if eq_bytes_5(bytes, start, 99, 97, 116, 99, 104) { return TOK_KW_CATCH }   // catch
+        } else if c0 == 100 && eq_bytes_5(bytes, start, 100, 101, 102, 101, 114) {
+            return TOK_KW_DEFER // defer
+        } else if c0 == 102 && eq_bytes_5(bytes, start, 102, 97, 108, 115, 101) {
+            return TOK_KW_FALSE // false
+        } else if c0 == 109 && eq_bytes_5(bytes, start, 109, 97, 116, 99, 104) {
+            return TOK_KW_MATCH // match
+        } else if c0 == 116 && eq_bytes_5(bytes, start, 116, 114, 97, 105, 116) {
+            return TOK_KW_TRAIT // trait
+        } else if c0 == 119 {
+            if eq_bytes_5(bytes, start, 119, 104, 101, 114, 101) { return TOK_KW_WHERE } // where
+            if eq_bytes_5(bytes, start, 119, 104, 105, 108, 101) { return TOK_KW_WHILE } // while
+        }
+        return TOK_IDENT
+    }
+    if len == 6 {
+        if c0 == 101 && eq_bytes_6(bytes, start, 101, 120, 116, 101, 114, 110) { return TOK_KW_EXTERN } // extern
+        if c0 == 105 && eq_bytes_6(bytes, start, 105, 109, 112, 111, 114, 116) { return TOK_KW_IMPORT } // import
+        if c0 == 114 && eq_bytes_6(bytes, start, 114, 101, 116, 117, 114, 110) { return TOK_KW_RETURN } // return
+        if c0 == 115 {
+            if eq_bytes_6(bytes, start, 115, 116, 114, 117, 99, 116) { return TOK_KW_STRUCT } // struct
+            if eq_bytes_6(bytes, start, 115, 116, 97, 116, 105, 99) { return TOK_KW_STATIC } // static
+        }
+        if c0 == 117 && eq_bytes_6(bytes, start, 117, 110, 115, 97, 102, 101) { return TOK_KW_UNSAFE } // unsafe
+        return TOK_IDENT
+    }
+    if len == 7 && eq_bytes_7(bytes, start, 112, 97, 99, 107, 97, 103, 101) {
+        return TOK_KW_PACKAGE // package
+    }
+    if len == 8 {
+        if eq_bytes_8(bytes, start, 99, 111, 110, 116, 105, 110, 117, 101) { return TOK_KW_CONTINUE } // continue
+        if eq_bytes_8(bytes, start, 99, 111, 109, 112, 116, 105, 109, 101) { return TOK_KW_COMPTIME } // comptime
+    }
+    return TOK_IDENT
+}
+
+// ── Streaming zero-allocation scanner ─────────────────────────────────────────
+
+pub struct Lexer {
+    pub cursor: i64,
+    pub mode: TriviaMode,
+    pub eof_emitted: bool,
+    pub error_count: u32,
+}
+
+impl Lexer {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(mode: TriviaMode) -> Lexer {
+        return Lexer {
+            cursor: 0,
+            mode: mode,
+            eof_emitted: false,
+            error_count: 0,
+        }
+    }
+
+    /// Scans the next token from `bytes`, strictly advancing `self.cursor` on
+    /// every non-EOF call. Returns `(token, full_length_i64)`.
+    @no_alloc
+    @no_suspend
+    pub fn next_token(mut self, bytes: []u8) -> (Token, i64) {
+        let total = bytes.len()
+        let keep_trivia = match self.mode {
+            TriviaMode.Preserve => true,
+            TriviaMode.Skip => false,
+        }
+
+        while true {
+            if self.cursor >= total {
+                self.eof_emitted = true
+                return (make_token(TOK_EOF, TOK_FLAG_NONE, total, 0), 0)
+            }
+
+            let start = self.cursor
+            let b = bytes[start]
+
+            // Horizontal whitespace (spaces / tabs)
+            if b == 32 { // ' '
+                let mut p = start + 1
+                while p < total && bytes[p] == 32 {
+                    p += 1
+                }
+                self.cursor = p
+                if keep_trivia {
+                    let full_len = p - start
+                    return (make_token(TOK_SPACE, TOK_FLAG_TRIVIA, start, full_len), full_len)
+                }
+                continue
+            }
+            if b == 9 { // '\t'
+                let mut p = start + 1
+                while p < total && bytes[p] == 9 {
+                    p += 1
+                }
+                self.cursor = p
+                if keep_trivia {
+                    let full_len = p - start
+                    return (make_token(TOK_TAB, TOK_FLAG_TRIVIA, start, full_len), full_len)
+                }
+                continue
+            }
+
+            // Newlines (LF, CRLF, CR)
+            if b == 10 { // '\n'
+                self.cursor = start + 1
+                if keep_trivia {
+                    return (make_token(TOK_NEWLINE, TOK_FLAG_TRIVIA, start, 1), 1)
+                }
+                continue
+            }
+            if b == 13 { // '\r'
+                let mut p = start + 1
+                if p < total && bytes[p] == 10 {
+                    p += 1
+                }
+                self.cursor = p
+                if keep_trivia {
+                    let full_len = p - start
+                    return (make_token(TOK_NEWLINE, TOK_FLAG_TRIVIA, start, full_len), full_len)
+                }
+                continue
+            }
+
+            // Comments or '/' operator
+            if b == 47 { // '/'
+                if start + 1 < total && bytes[start + 1] == 47 {
+                    // Line comment: //, ///, //!
+                    let mut flags = TOK_FLAG_TRIVIA
+                    let mut kind = TOK_LINE_COMMENT
+                    if start + 2 < total && (bytes[start + 2] == 47 || bytes[start + 2] == 33) {
+                        kind = TOK_DOC_COMMENT
+                        flags = flags | TOK_FLAG_DOC
+                    }
+                    let mut p = start + 2
+                    while p < total && bytes[p] != 10 && bytes[p] != 13 {
+                        p += 1
+                    }
+                    self.cursor = p
+                    if keep_trivia {
+                        let full_len = p - start
+                        return (make_token(kind, flags, start, full_len), full_len)
+                    }
+                    continue
+                }
+                if start + 1 < total && bytes[start + 1] == 42 {
+                    // Nested block comment: /* ... */
+                    let mut depth: i64 = 1
+                    let mut p = start + 2
+                    let mut flags = TOK_FLAG_TRIVIA
+                    while p < total && depth > 0 {
+                        let c = bytes[p]
+                        if c == 10 {
+                            flags = flags | TOK_FLAG_MULTILINE
+                        }
+                        if c == 47 && p + 1 < total && bytes[p + 1] == 42 {
+                            depth += 1
+                            p += 2
+                            continue
+                        }
+                        if c == 42 && p + 1 < total && bytes[p + 1] == 47 {
+                            depth -= 1
+                            p += 2
+                            continue
+                        }
+                        p += 1
+                    }
+                    if depth > 0 {
+                        flags = flags | TOK_FLAG_UNTERMINATED | TOK_FLAG_INVALID
+                        self.error_count += 1
+                    }
+                    self.cursor = p
+                    if keep_trivia {
+                        let full_len = p - start
+                        return (make_token(TOK_BLOCK_COMMENT, flags, start, full_len), full_len)
+                    }
+                    continue
+                }
+                if start + 1 < total && bytes[start + 1] == 61 {
+                    self.cursor = start + 2
+                    return (make_token(TOK_SLASHEQ, TOK_FLAG_NONE, start, 2), 2)
+                }
+                self.cursor = start + 1
+                return (make_token(TOK_SLASH, TOK_FLAG_NONE, start, 1), 1)
+            }
+
+            // Identifiers & keywords
+            if is_ident_start(b) {
+                let mut p = start + 1
+                while p < total && is_ident_continue(bytes[p]) {
+                    p += 1
+                }
+                let full_len = p - start
+                let kind = lookup_keyword(bytes, start, full_len)
+                self.cursor = p
+                return (make_token(kind, TOK_FLAG_NONE, start, full_len), full_len)
+            }
+
+            // Numeric literals (decimal, 0x, 0b, 0o, floats, exponents, suffixes)
+            if is_dec_digit(b) {
+                let mut p = start
+                let mut is_float = false
+                if b == 48 && start + 1 < total {
+                    let nx = bytes[start + 1]
+                    if nx == 120 || nx == 88 { // 0x / 0X
+                        p = start + 2
+                        while p < total && (is_hex_digit(bytes[p]) || bytes[p] == 95) {
+                            p += 1
+                        }
+                    } else if nx == 98 || nx == 66 { // 0b / 0B
+                        p = start + 2
+                        while p < total && (bytes[p] == 48 || bytes[p] == 49 || bytes[p] == 95) {
+                            p += 1
+                        }
+                    } else if nx == 111 || nx == 79 { // 0o / 0O
+                        p = start + 2
+                        while p < total && ((bytes[p] >= 48 && bytes[p] <= 55) || bytes[p] == 95) {
+                            p += 1
+                        }
+                    } else {
+                        p = start + 1
+                    }
+                }
+                if p == start || p == start + 1 {
+                    while p < total && (is_dec_digit(bytes[p]) || bytes[p] == 95) {
+                        p += 1
+                    }
+                    // Fractional part only if '.' is followed by a digit (avoid eating '..')
+                    if p + 1 < total && bytes[p] == 46 && is_dec_digit(bytes[p + 1]) {
+                        is_float = true
+                        p += 1
+                        while p < total && (is_dec_digit(bytes[p]) || bytes[p] == 95) {
+                            p += 1
+                        }
+                    }
+                    if p < total && (bytes[p] == 101 || bytes[p] == 69) { // e / E
+                        is_float = true
+                        p += 1
+                        if p < total && (bytes[p] == 43 || bytes[p] == 45) {
+                            p += 1
+                        }
+                        while p < total && (is_dec_digit(bytes[p]) || bytes[p] == 95) {
+                            p += 1
+                        }
+                    }
+                }
+                // Optional type suffix (e.g. u32, i64, f64, usize)
+                while p < total && is_ident_continue(bytes[p]) {
+                    p += 1
+                }
+                let full_len = p - start
+                self.cursor = p
+                let kind = if is_float { TOK_FLOAT_LIT } else { TOK_INT_LIT }
+                return (make_token(kind, TOK_FLAG_NONE, start, full_len), full_len)
+            }
+
+            // String literals (handles escapes and triple-quote multiline strings)
+            if b == 34 { // '"'
+                let mut flags = TOK_FLAG_NONE
+                let mut p = start + 1
+                let is_triple = start + 2 < total && bytes[start + 1] == 34 && bytes[start + 2] == 34
+                if is_triple {
+                    p = start + 3
+                    flags = flags | TOK_FLAG_MULTILINE
+                    let mut closed = false
+                    while p < total {
+                        let c = bytes[p]
+                        if c == 92 && p + 1 < total { // '\\'
+                            flags = flags | TOK_FLAG_HAS_ESCAPE
+                            p += 2
+                            continue
+                        }
+                        if c == 34 && p + 2 < total && bytes[p + 1] == 34 && bytes[p + 2] == 34 {
+                            p += 3
+                            closed = true
+                            break
+                        }
+                        p += 1
+                    }
+                    if !closed {
+                        flags = flags | TOK_FLAG_UNTERMINATED | TOK_FLAG_INVALID
+                        self.error_count += 1
+                    }
+                } else {
+                    let mut closed = false
+                    while p < total {
+                        let c = bytes[p]
+                        if c == 92 && p + 1 < total { // '\\'
+                            flags = flags | TOK_FLAG_HAS_ESCAPE
+                            p += 2
+                            continue
+                        }
+                        if c == 34 {
+                            p += 1
+                            closed = true
+                            break
+                        }
+                        if c == 10 {
+                            flags = flags | TOK_FLAG_MULTILINE
+                        }
+                        p += 1
+                    }
+                    if !closed {
+                        flags = flags | TOK_FLAG_UNTERMINATED | TOK_FLAG_INVALID
+                        self.error_count += 1
+                    }
+                }
+                let full_len = p - start
+                self.cursor = p
+                return (make_token(TOK_STR_LIT, flags, start, full_len), full_len)
+            }
+
+            // Char literal
+            if b == 39 { // '\''
+                let mut flags = TOK_FLAG_NONE
+                let mut p = start + 1
+                let mut closed = false
+                while p < total {
+                    let c = bytes[p]
+                    if c == 92 && p + 1 < total {
+                        flags = flags | TOK_FLAG_HAS_ESCAPE
+                        p += 2
+                        continue
+                    }
+                    if c == 39 {
+                        p += 1
+                        closed = true
+                        break
+                    }
+                    if c == 10 || p - start > 16 {
+                        break
+                    }
+                    p += 1
+                }
+                if !closed {
+                    flags = flags | TOK_FLAG_UNTERMINATED | TOK_FLAG_INVALID
+                    self.error_count += 1
+                }
+                let full_len = p - start
+                self.cursor = p
+                return (make_token(TOK_CHAR_LIT, flags, start, full_len), full_len)
+            }
+
+            // Single- and multi-character operators & delimiters
+            let next: u8 = if start + 1 < total { bytes[start + 1] } else { 0 }
+            let (kind, tok_len) = match_punct_or_op(b, next, start + 2 < total, if start + 2 < total { bytes[start + 2] } else { 0 })
+            if kind == TOK_ERROR {
+                self.error_count += 1
+                self.cursor = start + 1
+                return (make_token(TOK_ERROR, TOK_FLAG_INVALID, start, 1), 1)
+            }
+            self.cursor = start + tok_len
+            return (make_token(kind, TOK_FLAG_NONE, start, tok_len), tok_len)
+        }
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn match_punct_or_op(b: u8, n1: u8, has_n2: bool, n2: u8) -> (u8, i64) {
+    if b == 40 { return (TOK_LPAREN, 1) }      // (
+    if b == 41 { return (TOK_RPAREN, 1) }      // )
+    if b == 123 { return (TOK_LBRACE, 1) }     // {
+    if b == 125 { return (TOK_RBRACE, 1) }     // }
+    if b == 91 { return (TOK_LBRACKET, 1) }    // [
+    if b == 93 { return (TOK_RBRACKET, 1) }    // ]
+    if b == 44 { return (TOK_COMMA, 1) }       // ,
+    if b == 59 { return (TOK_SEMI, 1) }        // ;
+    if b == 64 { return (TOK_AT, 1) }          // @
+    if b == 126 { return (TOK_TILDE, 1) }      // ~
+    if b == 35 { return (TOK_HASH, 1) }        // #
+    if b == 36 { return (TOK_DOLLAR, 1) }      // $
+    if b == 58 { // : or ::
+        if n1 == 58 { return (TOK_COLONCOLON, 2) }
+        return (TOK_COLON, 1)
+    }
+    if b == 46 { // ., .., ..=
+        if n1 == 46 {
+            if has_n2 && n2 == 61 { return (TOK_DOTDOTEQ, 3) }
+            return (TOK_DOTDOT, 2)
+        }
+        return (TOK_DOT, 1)
+    }
+    if b == 63 { // ?, ??
+        if n1 == 63 { return (TOK_QQ, 2) }
+        return (TOK_QUESTION, 1)
+    }
+    if b == 61 { // =, ==, =>
+        if n1 == 61 { return (TOK_EQEQ, 2) }
+        if n1 == 62 { return (TOK_FATARROW, 2) }
+        return (TOK_EQ, 1)
+    }
+    if b == 33 { // !, !=
+        if n1 == 61 { return (TOK_NE, 2) }
+        return (TOK_BANG, 1)
+    }
+    if b == 60 { // <, <=, <<
+        if n1 == 61 { return (TOK_LE, 2) }
+        if n1 == 60 { return (TOK_SHL, 2) }
+        return (TOK_LT, 1)
+    }
+    if b == 62 { // >, >=, >>
+        if n1 == 61 { return (TOK_GE, 2) }
+        if n1 == 62 { return (TOK_SHR, 2) }
+        return (TOK_GT, 1)
+    }
+    if b == 43 { // +, +=
+        if n1 == 61 { return (TOK_PLUSEQ, 2) }
+        return (TOK_PLUS, 1)
+    }
+    if b == 45 { // -, -=, ->
+        if n1 == 62 { return (TOK_ARROW, 2) }
+        if n1 == 61 { return (TOK_MINUSEQ, 2) }
+        return (TOK_MINUS, 1)
+    }
+    if b == 42 { // *, *=
+        if n1 == 61 { return (TOK_STAREQ, 2) }
+        return (TOK_STAR, 1)
+    }
+    if b == 37 { // %, %=
+        if n1 == 61 { return (TOK_PERCENTEQ, 2) }
+        return (TOK_PERCENT, 1)
+    }
+    if b == 38 { // &, &&, &=
+        if n1 == 38 { return (TOK_AMPAMP, 2) }
+        if n1 == 61 { return (TOK_AMPEQ, 2) }
+        return (TOK_AMP, 1)
+    }
+    if b == 124 { // |, ||, |=
+        if n1 == 124 { return (TOK_PIPEPIPE, 2) }
+        if n1 == 61 { return (TOK_PIPEEQ, 2) }
+        return (TOK_PIPE, 1)
+    }
+    if b == 94 { // ^, ^=
+        if n1 == 61 { return (TOK_CARETEQ, 2) }
+        return (TOK_CARET, 1)
+    }
+    return (TOK_ERROR, 1)
+}
+
+/// Tokenizes `bytes` into a compact `Vec[Token]` (8 bytes per token) with an
+/// explicit `TriviaMode`. Strictly rejects inputs exceeding `u32` offsets.
+pub fn lex_all(bytes: []u8, mode: TriviaMode) -> LexResult {
+    let n = bytes.len()
+    let mut est = n / 4 + 2
+    if est < 16 {
+        est = 16
+    }
+    let mut tokens = Vec[Token].with_capacity(est)
+    let mut overflows = Vec[TokenOverflow].new()
+    if n > MAX_SOURCE_BYTES {
+        tokens.push(make_token(TOK_EOF, TOK_FLAG_INVALID, 0, 0))
+        return LexResult {
+            tokens: move tokens,
+            overflows: move overflows,
+            error_count: 1,
+            truncated: true,
+        }
+    }
+
+    let mut lexer = Lexer.new(mode)
+    while true {
+        let (tok, full_len) = lexer.next_token(bytes)
+        let idx = tokens.len()
+        if full_len > MAX_TOKEN_LEN_U16 {
+            overflows.push(TokenOverflow {
+                token_index: builtin.truncate[u32](idx),
+                full_len: builtin.truncate[u32](full_len),
+            })
+        }
+        let is_eof = tok.kind == TOK_EOF
+        tokens.push(tok)
+        if is_eof {
+            break
+        }
+    }
+
+    return LexResult {
+        tokens: move tokens,
+        overflows: move overflows,
+        error_count: lexer.error_count,
+        truncated: false,
+    }
+}
+
+/// Resolves the exact byte length of token `idx`, consulting `overflows` if flagged.
+@pure
+@no_alloc
+@no_suspend
+pub fn token_full_len(res: LexResult, idx: i64) -> i64 {
+    let tok = res.tokens.as_slice()[idx]
+    if (tok.flags & TOK_FLAG_OVERFLOW_LEN) == 0 {
+        return builtin.to[i64](tok.len)
+    }
+    let idx_u32 = builtin.truncate[u32](idx)
+    let ovs = res.overflows.as_slice()
+    for i in 0..ovs.len() {
+        if ovs[i].token_index == idx_u32 {
+            return builtin.to[i64](ovs[i].full_len)
+        }
+    }
+    return builtin.to[i64](tok.len)
+}

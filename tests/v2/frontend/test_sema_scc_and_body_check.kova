@@ -1,0 +1,231 @@
+//! Verification tests for `v2.sema.{def_index, effect_scc, body_checker}`.
+
+package main
+
+import std.collections.{Vec}
+import std.io.{println}
+import v2.syntax.outline.{scan_file_outline}
+import v2.sema.def_index.{
+    DefIndex, make_pkg_key, stable_def_key_eq,
+    EXP_PUBLIC, EXP_VALUE_NS, EXP_TYPE_NS, EXP_DUPLICATE_CONFLICT,
+    NS_VALUE, NS_TYPE,
+}
+import v2.sema.effect_scc.{
+    EffectContract, EffectGraph, EffectTerm,
+    FX_BOTTOM, FX_IO, FX_IMPURE, FX_ALLOC, FX_SUSPEND, FX_PANIC, FX_TOP,
+    FORBID_PURE, normalize_effects, instantiate_callback_term,
+    solve_effect_sccs,
+}
+import v2.sema.body_checker.{
+    BodyCheckInput, CheckOp, PlaceTable, check_definition_body,
+    ALIAS_EQUAL, ALIAS_DISJOINT, ALIAS_OVERLAP,
+    TY_I64, TY_BOOL, TY_VOID, TY_UNIQUE_HANDLE,
+    OP_INIT, OP_READ, OP_WRITE, OP_MOVE, OP_BORROW_SHARED, OP_BORROW_EXCL,
+    OP_END_LOAN, OP_DROP, OP_CALL, OP_RETURN, OP_EFFECT,
+    CODE_TYPE_MISMATCH, CODE_USE_AFTER_MOVE, CODE_USE_UNINIT,
+    CODE_MOVE_WHILE_LOANED, CODE_LOAN_CONFLICT, CODE_WRITE_WHILE_LOANED,
+    CODE_DOUBLE_DROP,
+}
+
+fn test_def_index_stability_and_duplicates() -> void {
+    let pkg = make_pkg_key("demo.sema")
+
+    let src1 = "pub fn compute(x: i64) -> i64 { return x }\npub struct Point { x: i64 }\n"
+    let o1 = scan_file_outline(src1.as_bytes())
+    let mut idx1 = DefIndex.new(pkg)
+    let added1 = idx1.add_file_outline(1, "src/lib.kova", src1.as_bytes(), move o1)
+    assert_eq(added1, 2)
+    assert_eq(idx1.duplicate_count, 0)
+
+    // Move `compute` down with extra whitespace and a preceding helper -> StableDefKey MUST NOT change!
+    let src2 = "\n\n\n\npub struct Point { x: i64 }\n\nfn helper() -> i64 { return 0 }\npub fn compute(x: i64) -> i64 { return x + 1 }\n"
+    let o2 = scan_file_outline(src2.as_bytes())
+    let mut idx2 = DefIndex.new(pkg)
+    let _ = idx2.add_file_outline(1, "src/lib.kova", src2.as_bytes(), move o2)
+
+    let id1 = idx1.find_by_name(NS_VALUE, "compute")
+    let id2 = idx2.find_by_name(NS_VALUE, "compute")
+    assert(id1.is_some() && id2.is_some())
+    let e1_idx = match id1 { Some(v) => v, None => 0 }
+    let e2_idx = match id2 { Some(v) => v, None => 0 }
+    let es1 = idx1.entries.as_slice()
+    let es2 = idx2.entries.as_slice()
+    let i1 = builtin.to[i64](e1_idx)
+    let i2 = builtin.to[i64](e2_idx)
+    assert(stable_def_key_eq(es1[i1].key, es2[i2].key))
+    assert((es1[i1].export_mask & EXP_PUBLIC) != 0)
+    assert((es1[i1].export_mask & EXP_VALUE_NS) != 0)
+
+    let pt_id = idx1.find_by_name(NS_TYPE, "Point")
+    assert(pt_id.is_some())
+    let pt_idx = match pt_id { Some(v) => v, None => 0 }
+    assert((idx1.entries.as_slice()[builtin.to[i64](pt_idx)].export_mask & EXP_TYPE_NS) != 0)
+
+    // Duplicate detection
+    let dup_src = "pub fn dup() -> void {}\npub fn dup() -> void {}\n"
+    let dup_o = scan_file_outline(dup_src.as_bytes())
+    let mut dup_idx = DefIndex.new(pkg)
+    let _ = dup_idx.add_file_outline(2, "src/dup.kova", dup_src.as_bytes(), move dup_o)
+    assert_eq(dup_idx.duplicate_count, 1)
+    assert((dup_idx.entries.as_slice()[1].export_mask & EXP_DUPLICATE_CONFLICT) != 0)
+}
+
+fn test_effect_scc_edge_deletion_and_deep_chain() -> void {
+    // Normalization rule: FX_IO implies FX_IMPURE
+    assert_eq(normalize_effects(FX_IO), FX_IO | FX_IMPURE)
+    assert_eq(normalize_effects(FX_ALLOC), FX_ALLOC)
+
+    // SDD-06 V3 exit gate: A <-> B, B -> C (allocates).
+    let mut g = EffectGraph.new()
+    let a = g.add_node(EffectTerm.bottom(), EffectContract.unconstrained())
+    let b = g.add_node(EffectTerm.bottom(), EffectContract.unconstrained())
+    let c = g.add_node(EffectTerm.concrete(FX_ALLOC), EffectContract.unconstrained())
+    assert(g.add_edge(a, b))
+    assert(g.add_edge(b, a))
+    assert(g.add_edge(b, c))
+
+    let r1 = solve_effect_sccs(g)
+    assert_eq(r1.inferred.as_slice()[builtin.to[i64](a)].unconditional, FX_ALLOC)
+    assert_eq(r1.inferred.as_slice()[builtin.to[i64](b)].unconditional, FX_ALLOC)
+    assert_eq(r1.inferred.as_slice()[builtin.to[i64](c)].unconditional, FX_ALLOC)
+    // A and B share one SCC; C is its own SCC
+    assert_eq(r1.component_of.as_slice()[builtin.to[i64](a)], r1.component_of.as_slice()[builtin.to[i64](b)])
+    assert(r1.component_of.as_slice()[builtin.to[i64](a)] != r1.component_of.as_slice()[builtin.to[i64](c)])
+
+    // Delete edge B -> C: stale FX_ALLOC MUST be completely removed from A and B!
+    assert(g.remove_edge(b, c))
+    let r2 = solve_effect_sccs(g)
+    assert_eq(r2.inferred.as_slice()[builtin.to[i64](a)].unconditional, FX_BOTTOM)
+    assert_eq(r2.inferred.as_slice()[builtin.to[i64](b)].unconditional, FX_BOTTOM)
+    assert_eq(r2.inferred.as_slice()[builtin.to[i64](c)].unconditional, FX_ALLOC)
+
+    // Mixed mutual recursion + contract violation + SCC split
+    let mut g2 = EffectGraph.new()
+    let x = g2.add_node(EffectTerm.concrete(FX_IO), EffectContract.unconstrained())
+    let y = g2.add_node(EffectTerm.concrete(FX_SUSPEND), EffectContract.with_forbidden(FORBID_PURE))
+    let _ = g2.add_edge(x, y)
+    let _ = g2.add_edge(y, x)
+
+    let m1 = solve_effect_sccs(g2)
+    assert_eq(m1.inferred.as_slice()[0].unconditional, FX_IO | FX_IMPURE | FX_SUSPEND)
+    assert_eq(m1.inferred.as_slice()[1].unconditional, FX_IO | FX_IMPURE | FX_SUSPEND)
+    // y violates @pure because of cycle through x!
+    assert_eq(m1.violations.len(), 1)
+    assert_eq(m1.violations.as_slice()[0].node, y)
+    assert(m1.violations.as_slice()[0].has_witness)
+    assert_eq(m1.violations.as_slice()[0].witness_callee, x)
+
+    // Break edge y -> x: y loses FX_IO|FX_IMPURE and violation disappears!
+    assert(g2.remove_edge(y, x))
+    let m2 = solve_effect_sccs(g2)
+    assert_eq(m2.inferred.as_slice()[0].unconditional, FX_IO | FX_IMPURE | FX_SUSPEND)
+    assert_eq(m2.inferred.as_slice()[1].unconditional, FX_SUSPEND)
+    assert_eq(m2.violations.len(), 0)
+
+    // Callback polymorphism across 16 parameter slots
+    let mut deps: [5]u16 = [0; 5]
+    deps[2] = 1 << 5  // FX_ALLOC depends on callback param 5
+    let poly = EffectTerm { unconditional: FX_PANIC, callback_dependencies: deps }
+    let mut actuals: [16]u8 = [0; 16]
+    assert_eq(instantiate_callback_term(poly, actuals), FX_PANIC)
+    actuals[5] = FX_ALLOC
+    assert_eq(instantiate_callback_term(poly, actuals), FX_PANIC | FX_ALLOC)
+
+    // Iterative Tarjan on deep 1000-node chain (must not overflow call stack!)
+    let mut deep = EffectGraph.new()
+    for i in 0..1000 {
+        let seed = if i == 999 { EffectTerm.concrete(FX_ALLOC | FX_SUSPEND) } else { EffectTerm.bottom() }
+        let _ = deep.add_node(seed, EffectContract.unconstrained())
+    }
+    for i in 0..999 {
+        let _ = deep.add_edge(builtin.truncate[u32](i), builtin.truncate[u32](i + 1))
+    }
+    let dr = solve_effect_sccs(deep)
+    assert_eq(dr.scc_count, 1000)
+    assert_eq(dr.inferred.as_slice()[0].unconditional, FX_ALLOC | FX_SUSPEND)
+}
+
+fn test_isolated_body_checker() -> void {
+    // 1. Clean isolated function returning TY_I64 with FX_ALLOC + outgoing call to def 42
+    let mut places = PlaceTable.new()
+    let p_x = places.add_root(0, TY_I64)
+    let p_f0 = places.add_field(p_x, 0, TY_I64)
+    let p_f1 = places.add_field(p_x, 1, TY_I64)
+    assert_eq(places.compare_places(p_x, p_x), ALIAS_EQUAL)
+    assert_eq(places.compare_places(p_f0, p_f1), ALIAS_DISJOINT)
+    assert_eq(places.compare_places(p_x, p_f0), ALIAS_OVERLAP)
+
+    let mut ops = Vec[CheckOp].new()
+    ops.push(CheckOp { kind: OP_INIT, place_id: p_f0, ty: TY_I64, aux: 0, byte_offset: 10 })
+    ops.push(CheckOp { kind: OP_INIT, place_id: p_f1, ty: TY_I64, aux: 0, byte_offset: 12 })
+    // Simultaneous exclusive borrows of disjoint struct fields -> OK!
+    ops.push(CheckOp { kind: OP_BORROW_EXCL, place_id: p_f0, ty: TY_I64, aux: 0, byte_offset: 14 })
+    ops.push(CheckOp { kind: OP_BORROW_EXCL, place_id: p_f1, ty: TY_I64, aux: 0, byte_offset: 16 })
+    ops.push(CheckOp { kind: OP_END_LOAN, place_id: p_f0, ty: TY_VOID, aux: 0, byte_offset: 18 })
+    ops.push(CheckOp { kind: OP_END_LOAN, place_id: p_f1, ty: TY_VOID, aux: 1, byte_offset: 20 })
+    ops.push(CheckOp { kind: OP_EFFECT, place_id: 0, ty: TY_VOID, aux: builtin.to[u32](FX_IO), byte_offset: 22 })
+    ops.push(CheckOp { kind: OP_CALL, place_id: 0, ty: TY_VOID, aux: 42, byte_offset: 24 })
+    ops.push(CheckOp { kind: OP_RETURN, place_id: 0, ty: TY_I64, aux: 0, byte_offset: 26 })
+
+    let res = check_definition_body(BodyCheckInput {
+        def_id: 7,
+        file_id: 1,
+        declared_ret_type: TY_I64,
+        local_count: 1,
+        places: move places,
+        ops: move ops,
+    })
+    assert(res.ok)
+    assert(!res.poisoned)
+    assert_eq(res.body_check_executed, 1)
+    assert_eq(res.inferred_ret_type, TY_I64)
+    assert_eq(res.direct_effects.unconditional, FX_IO | FX_IMPURE)
+    assert_eq(res.outgoing_calls.len(), 1)
+    assert_eq(res.outgoing_calls.as_slice()[0], 42)
+    assert_eq(res.loan_conflicts.len(), 0)
+    assert_eq(res.diagnostics.len(), 0)
+
+    // 2. Ownership & loan conflicts: uninit read, use-after-move, borrow conflict, write/move while loaned, double drop
+    let mut bad_places = PlaceTable.new()
+    let bp = bad_places.add_root(0, TY_UNIQUE_HANDLE)
+    let bu = bad_places.add_root(1, TY_I64)
+    let mut bops = Vec[CheckOp].new()
+    bops.push(CheckOp { kind: OP_READ, place_id: bu, ty: TY_I64, aux: 0, byte_offset: 1 })            // CODE_USE_UNINIT
+    bops.push(CheckOp { kind: OP_INIT, place_id: bp, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 2 })
+    bops.push(CheckOp { kind: OP_BORROW_SHARED, place_id: bp, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 3 })
+    bops.push(CheckOp { kind: OP_BORROW_EXCL, place_id: bp, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 4 }) // CODE_LOAN_CONFLICT
+    bops.push(CheckOp { kind: OP_WRITE, place_id: bp, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 5 })       // CODE_WRITE_WHILE_LOANED
+    bops.push(CheckOp { kind: OP_MOVE, place_id: bp, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 6 })        // CODE_MOVE_WHILE_LOANED
+    bops.push(CheckOp { kind: OP_END_LOAN, place_id: bp, ty: TY_VOID, aux: 0, byte_offset: 7 })
+    bops.push(CheckOp { kind: OP_READ, place_id: bp, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 8 })        // CODE_USE_AFTER_MOVE
+    bops.push(CheckOp { kind: OP_DROP, place_id: bp, ty: TY_UNIQUE_HANDLE, aux: 0, byte_offset: 9 })        // CODE_DOUBLE_DROP
+    bops.push(CheckOp { kind: OP_RETURN, place_id: 0, ty: TY_BOOL, aux: 0, byte_offset: 10 })               // CODE_TYPE_MISMATCH
+
+    let bres = check_definition_body(BodyCheckInput {
+        def_id: 8,
+        file_id: 1,
+        declared_ret_type: TY_I64,
+        local_count: 2,
+        places: move bad_places,
+        ops: move bops,
+    })
+    assert(!bres.ok)
+    assert(bres.poisoned)
+    assert_eq(bres.loan_conflicts.len(), 3)
+    let ds = bres.diagnostics.as_slice()
+    assert_eq(ds.len(), 7)
+    assert_eq(ds[0].code.number, CODE_USE_UNINIT)
+    assert_eq(ds[1].code.number, CODE_LOAN_CONFLICT)
+    assert_eq(ds[2].code.number, CODE_WRITE_WHILE_LOANED)
+    assert_eq(ds[3].code.number, CODE_MOVE_WHILE_LOANED)
+    assert_eq(ds[4].code.number, CODE_USE_AFTER_MOVE)
+    assert_eq(ds[5].code.number, CODE_DOUBLE_DROP)
+    assert_eq(ds[6].code.number, CODE_TYPE_MISMATCH)
+}
+
+fn main() -> void {
+    test_def_index_stability_and_duplicates()
+    test_effect_scc_edge_deletion_and_deep_chain()
+    test_isolated_body_checker()
+    println("SW1_TEST_SEMA_SCC_AND_BODY_CHECK: PASS")
+}
