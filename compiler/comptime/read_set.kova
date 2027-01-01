@@ -1,0 +1,182 @@
+//! CTJIT-2: Authoritative `ComptimeReadDep` recording including explicit
+//! presence tracking (`is_present: bool`) for negative dependencies and separate
+//! `(dep_kind, sub_kind, target_id)` identity (zero lossy XOR hashing).
+package comptime
+
+import dev_cache.shm_zero_copy_comptime.{
+    ComptimeReadDep,
+    ComptimeWorldEntry,
+    DEP_KIND_STRUCT_LAYOUT,
+    DEP_KIND_CONST_CELL,
+    DEP_KIND_TARGET_ABI,
+    DEP_KIND_ATTR,
+    DEP_KIND_QUERY,
+    DEP_KIND_TYPE_INFO,
+    DEP_KIND_AST_NODE,
+    DEP_KIND_TOKENS,
+    compute_read_set_digest,
+    lookup_world_dep_opt,
+}
+import stage1.storage.vec.{DomainVec}
+
+pub const CT_DEP_KIND_LAYOUT: i64 = DEP_KIND_STRUCT_LAYOUT
+pub const CT_DEP_KIND_CONST: i64 = DEP_KIND_CONST_CELL
+pub const CT_DEP_KIND_TARGET_ABI: i64 = DEP_KIND_TARGET_ABI
+pub const CT_DEP_KIND_ATTR: i64 = DEP_KIND_ATTR
+pub const CT_DEP_KIND_QUERY: i64 = DEP_KIND_QUERY
+pub const CT_DEP_KIND_TYPE_INFO: i64 = DEP_KIND_TYPE_INFO
+pub const CT_DEP_KIND_AST_NODE: i64 = DEP_KIND_AST_NODE
+pub const CT_DEP_KIND_TOKENS: i64 = DEP_KIND_TOKENS
+
+pub struct CtReadSetRecorder {
+    pub deps: DomainVec[ComptimeReadDep],
+    pub negative_count: i64,
+    /// Set to true if two conflicting observations for the same `(dep_kind, sub_kind, target_id)`
+    /// occur within one invocation. Conflicted traces are NEVER committed to cache.
+    pub conflicted: bool,
+}
+
+impl CtReadSetRecorder {
+    pub fn new() -> CtReadSetRecorder {
+        return CtReadSetRecorder {
+            deps: DomainVec[ComptimeReadDep].new(),
+            negative_count: 0,
+            conflicted: false,
+        }
+    }
+
+    fn record_entry(mut self, dep_kind: i64, sub_kind: i64, target_id: i64, is_present: bool, value_digest: i64) -> void {
+        let mut i: i64 = 0
+        while i < self.deps.len() {
+            let existing = self.deps.index_get(i)
+            if existing.dep_kind == dep_kind && existing.sub_kind == sub_kind && existing.target_id == target_id {
+                let same_obs = existing.is_present == is_present
+                    && (!is_present || existing.value_digest == value_digest)
+                if !same_obs {
+                    self.conflicted = true
+                    // Record the conflicting observation in `deps` so conflict detection
+                    // also holds across by-value `CtReadSetRecorder` copies passed into callbacks.
+                    self.deps.push(ComptimeReadDep {
+                        dep_kind: dep_kind,
+                        target_id: target_id,
+                        value_digest: if is_present { value_digest } else { 0 },
+                        sub_kind: sub_kind,
+                        is_present: is_present,
+                    })
+                    if !is_present {
+                        self.negative_count += 1
+                    }
+                }
+                return
+            }
+            i += 1
+        }
+        self.deps.push(ComptimeReadDep {
+            dep_kind: dep_kind,
+            target_id: target_id,
+            value_digest: if is_present { value_digest } else { 0 },
+            sub_kind: sub_kind,
+            is_present: is_present,
+        })
+        if !is_present {
+            self.negative_count += 1
+        }
+    }
+
+    /// Record a positive read dependency `(dep_kind, target_id, value_digest)`.
+    pub fn record(mut self, dep_kind: i64, target_id: i64, value_digest: i64) -> void {
+        self.record_entry(dep_kind, 0, target_id, true, value_digest)
+    }
+
+    /// Record a positive read dependency with explicit `sub_kind` (e.g. query kind).
+    pub fn record_with_sub(mut self, dep_kind: i64, sub_kind: i64, target_id: i64, value_digest: i64) -> void {
+        self.record_entry(dep_kind, sub_kind, target_id, true, value_digest)
+    }
+
+    /// Record a negative dependency proving `(dep_kind, target_id)` was absent.
+    pub fn record_absent(mut self, dep_kind: i64, target_id: i64) -> void {
+        self.record_entry(dep_kind, 0, target_id, false, 0)
+    }
+
+    /// Record a negative dependency with explicit `sub_kind` (e.g. query kind).
+    pub fn record_absent_with_sub(mut self, dep_kind: i64, sub_kind: i64, target_id: i64) -> void {
+        self.record_entry(dep_kind, sub_kind, target_id, false, 0)
+    }
+
+    pub fn digest(self) -> i64 {
+        return compute_read_set_digest(self.deps)
+    }
+
+    pub fn len(self) -> i64 {
+        return self.deps.len()
+    }
+
+    pub fn clear(mut self) -> void {
+        self.deps.clear()
+        self.negative_count = 0
+        self.conflicted = false
+    }
+
+    pub fn drop(mut self) -> void {
+        self.deps.drop()
+        self.negative_count = 0
+        self.conflicted = false
+    }
+}
+
+/// Look up the current world digest for `(dep_kind, sub_kind, target_id)`.
+/// Returns `None` if absent (`is_present == false` or missing), `Some(digest)` if
+/// present (including when `digest == -1`).
+pub fn ct_world_lookup_opt(
+    world: DomainVec[ComptimeWorldEntry],
+    dep_kind: i64,
+    sub_kind: i64,
+    target_id: i64,
+) -> Option[i64] {
+    return lookup_world_dep_opt(world, dep_kind, sub_kind, target_id)
+}
+
+/// Return true if `deps` contains two conflicting observations for the same
+/// `(dep_kind, sub_kind, target_id)` key.
+pub fn ct_read_set_has_conflict(deps: DomainVec[ComptimeReadDep]) -> bool {
+    let n = deps.len()
+    let mut i: i64 = 0
+    while i < n {
+        let a = deps.index_get(i)
+        let mut j: i64 = i + 1
+        while j < n {
+            let b = deps.index_get(j)
+            if a.dep_kind == b.dep_kind && a.sub_kind == b.sub_kind && a.target_id == b.target_id {
+                let same_obs = a.is_present == b.is_present
+                    && (!a.is_present || a.value_digest == b.value_digest)
+                if !same_obs {
+                    return true
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Verify every recorded dependency (positive AND negative) against `world`.
+pub fn ct_read_set_is_valid(deps: DomainVec[ComptimeReadDep], world: DomainVec[ComptimeWorldEntry]) -> bool {
+    if ct_read_set_has_conflict(deps) {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < deps.len() {
+        let d = deps.index_get(i)
+        let observed = lookup_world_dep_opt(world, d.dep_kind, d.sub_kind, d.target_id)
+        let ok = match observed {
+            Some(cur_val) => d.is_present && cur_val == d.value_digest,
+            None => !d.is_present,
+        }
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    return true
+}

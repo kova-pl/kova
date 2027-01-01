@@ -43,6 +43,16 @@ pub const SHM_READ_FALLBACK_CORRUPT_HEADER: i64 = 3
 pub const DEP_KIND_STRUCT_LAYOUT: i64 = 1
 pub const DEP_KIND_CONST_CELL: i64 = 2
 pub const DEP_KIND_TARGET_ABI: i64 = 3
+pub const DEP_KIND_ATTR: i64 = 4
+pub const DEP_KIND_QUERY: i64 = 5
+pub const DEP_KIND_TYPE_INFO: i64 = 6
+pub const DEP_KIND_AST_NODE: i64 = 7
+pub const DEP_KIND_TOKENS: i64 = 8
+
+/// Negative-dependency sentinel retained for backwards compatibility.
+/// New callers MUST use `ComptimeReadDep.is_present = false` instead of
+/// overloading a digest value.
+pub const DEP_DIGEST_ABSENT: i64 = -1
 
 // Flat 8-byte-aligned shared-memory ring slot modeled over contiguous 64-bit words.
 // Word layout inside `flat_words` (zero heap allocation needed by reader!):
@@ -74,15 +84,19 @@ pub struct ShmZeroCopyReadResult {
 }
 
 pub struct ComptimeReadDep {
-    pub dep_kind: i64
-    pub target_id: i64
-    pub value_digest: i64
+    pub dep_kind: i64,
+    pub target_id: i64,
+    pub value_digest: i64,
+    pub sub_kind: i64 = 0,
+    pub is_present: bool = true,
 }
 
 pub struct ComptimeWorldEntry {
-    pub dep_kind: i64
-    pub target_id: i64
-    pub current_value_digest: i64
+    pub dep_kind: i64,
+    pub target_id: i64,
+    pub current_value_digest: i64,
+    pub sub_kind: i64 = 0,
+    pub is_present: bool = true,
 }
 
 pub struct ComptimeMemoRecord {
@@ -277,16 +291,32 @@ pub fn zero_copy_read_mir_word(slot: ShmSeqlockSlot, mir_index: i64) -> i64 {
     return slot.flat_words.index_get(SHM_HEADER_WORDS + sym_cnt + mir_index)
 }
 
-fn lookup_world_dep_digest(world: DomainVec[ComptimeWorldEntry], dep_kind: i64, target_id: i64) -> i64 {
+pub fn lookup_world_dep_opt(
+    world: DomainVec[ComptimeWorldEntry],
+    dep_kind: i64,
+    sub_kind: i64,
+    target_id: i64,
+) -> Option[i64] {
     let mut i: i64 = 0
     while i < world.len() {
         let w = world.index_get(i)
-        if w.dep_kind == dep_kind && w.target_id == target_id {
-            return w.current_value_digest
+        if w.dep_kind == dep_kind && w.sub_kind == sub_kind && w.target_id == target_id {
+            if w.is_present {
+                return Some(w.current_value_digest)
+            }
+            return None
         }
         i += 1
     }
-    return -1
+    return None
+}
+
+fn dep_matches_world(dep: ComptimeReadDep, world: DomainVec[ComptimeWorldEntry]) -> bool {
+    let observed = lookup_world_dep_opt(world, dep.dep_kind, dep.sub_kind, dep.target_id)
+    return match observed {
+        Some(cur_val) => dep.is_present && cur_val == dep.value_digest,
+        None => !dep.is_present,
+    }
 }
 
 @no_suspend
@@ -297,8 +327,12 @@ pub fn compute_read_set_digest(deps: DomainVec[ComptimeReadDep]) -> i64 {
     while i < deps.len() {
         let d = deps.index_get(i)
         h = (h ^ d.dep_kind).wrapping_mul(p)
+        h = (h ^ d.sub_kind).wrapping_mul(p)
         h = (h ^ d.target_id).wrapping_mul(p)
-        h = (h ^ d.value_digest).wrapping_mul(p)
+        h = (h ^ (if d.is_present { 1 } else { 0 })).wrapping_mul(p)
+        if d.is_present {
+            h = (h ^ d.value_digest).wrapping_mul(p)
+        }
         i += 1
     }
     return h & 0x7FFFFFFFFFFFFFFF
@@ -326,8 +360,7 @@ pub fn comptime_eval_with_read_set_memo(
             let mut k: i64 = 0
             while k < rec.deps_len && all_deps_valid {
                 let dep = memo_dep_pool.index_get(rec.deps_start + k)
-                let cur_val = lookup_world_dep_digest(world, dep.dep_kind, dep.target_id)
-                if cur_val != dep.value_digest {
+                if !dep_matches_world(dep, world) {
                     all_deps_valid = false
                 }
                 k += 1

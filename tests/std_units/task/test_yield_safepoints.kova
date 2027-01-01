@@ -1,0 +1,80 @@
+package tests.std_units.task
+
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope, should_yield, yield_now, cancel_current, with_cancel_shield}
+import std.time.{Deadline, Duration}
+
+@test("should_yield and yield_now cooperate across TaskScope tasks")
+fn test_should_yield_and_yield_now_task_scope() -> void {
+    assert(!should_yield())
+
+    let ch = Channel[i64].create(8)
+    defer ch.destroy()
+    let mgr = TaskMgr.new(2)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+
+    scope.spawn(move || {
+        let mut acc: i64 = 0
+        for i in 0..32 {
+            if should_yield() {
+                acc = -1
+                break
+            }
+            acc += i
+            yield_now()
+        }
+        ch.send(acc) catch { assert_msg(false, "send worker A") }
+    }) catch {
+        assert_msg(false, "spawn worker A")
+    }
+
+    scope.spawn(move || {
+        let mut acc: i64 = 0
+        for i in 0..32 {
+            if should_yield() {
+                acc = -1
+                break
+            }
+            acc += i * 2
+            yield_now()
+        }
+        ch.send(acc) catch { assert_msg(false, "send worker B") }
+    }) catch {
+        assert_msg(false, "spawn worker B")
+    }
+
+    assert(scope.join().is_ok())
+    let a = ch.try_recv() ?? 0
+    let b = ch.try_recv() ?? 0
+    // 0..32 sum is 496; double sum is 992
+    assert_eq(a + b, 496 + 992)
+    assert_msg(mgr.join(Deadline.none()), "drain TaskMgr")
+}
+
+@test("should_yield observes task cancellation")
+fn test_should_yield_observes_cancellation() -> void {
+    let ch = Channel[bool].create(4)
+    defer ch.destroy()
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+
+    scope.spawn(move || {
+        let before = should_yield()
+        cancel_current()
+        let after = should_yield()
+        let ok = !before && after
+        with_cancel_shield(Duration.from_millis(1000), || {
+            ch.send(ok) catch { assert_msg(false, "send cancel result") }
+        })
+    }) catch {
+        assert_msg(false, "spawn cancel worker")
+    }
+
+    assert(scope.join().is_ok())
+    assert(ch.try_recv() ?? false)
+    assert_msg(mgr.join(Deadline.none()), "drain cancel TaskMgr")
+}

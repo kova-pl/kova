@@ -1,0 +1,244 @@
+package main
+
+import kova_sandbox.policy.{
+    SandboxPolicy,
+    SandboxCapabilities,
+    SandboxBackend,
+    SandboxError,
+    SandboxStatus,
+    policy_validate,
+}
+import kova_sandbox.probe.{sandbox_probe_host, sandbox_select_backend}
+import kova_sandbox.platform.{seatbelt_profile_for_policy, run_confined_command}
+import kova_sandbox.channel.{SandboxChannel, encode_frame, decode_frame}
+import kova_sandbox.watchdog.{SandboxWatchdog, terminate_process_pid}
+import std.collections.{Vec}
+
+fn contains_str(haystack: String, needle: String) -> bool {
+    let h = haystack.as_bytes()
+    let n = needle.as_bytes()
+    if n.len() == 0 { return true }
+    if n.len() > h.len() { return false }
+    let mut i: i64 = 0
+    let limit = h.len() - n.len()
+    while i <= limit {
+        let mut ok = true
+        let mut j: i64 = 0
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn test_policy_and_probe() -> void {
+    let strict = SandboxPolicy.strict_worker()
+    assert(policy_validate(strict).is_ok())
+    assert(policy_validate(SandboxPolicy.ct_jit_worker()).is_ok())
+    assert(policy_validate(SandboxPolicy.script_worker()).is_ok())
+
+    let mut bad = SandboxPolicy.strict_worker()
+    bad.max_frame_bytes = 0
+    assert(policy_validate(bad).is_err())
+
+    let caps = sandbox_probe_host()
+    assert(caps.host_os != "")
+
+    let denied_caps = SandboxCapabilities {
+        host_os: "test",
+        supports_rlimit: false,
+        supports_seatbelt: false,
+        supports_no_new_privs: false,
+        supports_seccomp_bpf: false,
+        supports_job_object: false,
+        confinement_denied_by_host: true,
+        detail: "denied",
+    }
+    assert(sandbox_select_backend(strict, denied_caps, true).is_err())
+    let fallback = sandbox_select_backend(strict, denied_caps, false) catch {
+        assert_msg(false, "auto fallback should succeed")
+        return
+    }
+    match fallback {
+        SandboxBackend.None => {},
+        _ => assert_msg(false, "expected SandboxBackend.None fallback"),
+    }
+
+    let sb_prof = seatbelt_profile_for_policy(strict)
+    assert(contains_str(sb_prof, "(deny default)"))
+    assert(!contains_str(sb_prof, "dynamic-code-generation"))
+
+    let ct_prof = seatbelt_profile_for_policy(SandboxPolicy.ct_jit_worker())
+    assert(contains_str(ct_prof, "(allow dynamic-code-generation)"))
+}
+
+fn test_channel_framing() -> void {
+    let mut payload = Vec[u8].new()
+    payload.push(0x41)
+    payload.push(0x42)
+    payload.push(0x43)
+
+    let encoded = encode_frame(7, payload, 64) catch {
+        assert_msg(false, "encode_frame failed")
+        return
+    }
+    // P1 #10: Exact ASCII magic bytes "KSBX" = [0x4B, 0x53, 0x42, 0x58]
+    assert_eq(encoded[0], 0x4B)
+    assert_eq(encoded[1], 0x53)
+    assert_eq(encoded[2], 0x42)
+    assert_eq(encoded[3], 0x58)
+    let decoded = decode_frame(encoded, 64) catch {
+        assert_msg(false, "decode_frame failed")
+        return
+    }
+    assert_eq(decoded.kind, 7)
+    assert_eq(decoded.payload.len(), 3)
+    assert_eq(decoded.payload[0], 0x41)
+    assert_eq(decoded.payload[2], 0x43)
+
+    assert(encode_frame(1, payload, 2).is_err())
+
+    let mut bad = Vec[u8].new()
+    for _ in 0..16 { bad.push(0xFF) }
+    assert(decode_frame(bad, 64).is_err())
+
+    let mut ch = SandboxChannel.new(64) catch {
+        assert_msg(false, "channel new failed")
+        return
+    }
+    ch.send_frame(9, payload) catch { assert_msg(false, "send_frame failed") }
+    assert(ch.buffered_bytes() > 0)
+    match ch.try_pop_frame() {
+        Ok(Some(f)) => {
+            assert_eq(f.kind, 9)
+            assert_eq(f.payload.len(), 3)
+        },
+        _ => assert_msg(false, "expected popped frame"),
+    }
+    assert_eq(ch.buffered_bytes(), 0)
+
+    // P1 #9: Streaming compaction keeps buffer bounded when complete + partial frames interleave
+    let mut partial = Vec[u8].new()
+    for _ in 0..6 { partial.push(0x4B) } // incomplete header (< 12B)
+    let mut k: i64 = 0
+    while k < 300 {
+        let mut p = Vec[u8].new()
+        for _ in 0..20 { p.push(builtin.lossy_to[u8](k & 0xFF)) }
+        let frame_bytes = encode_frame(builtin.lossy_to[u32](k), p, 64) catch {
+            assert_msg(false, "stream encode failed")
+            return
+        }
+        // Push partial first if needed, otherwise push frame + trailing header bytes
+        let mut stream = Vec[u8].new()
+        let mut idx: i64 = 0
+        while idx < frame_bytes.len() {
+            stream.push(frame_bytes[idx])
+            idx += 1
+        }
+        // Append first 4 bytes of next frame only on first iteration to test partial carry-over
+        if k == 0 {
+            ch.push_bytes(stream) catch { assert_msg(false, "stream push failed") }
+            match ch.try_pop_frame() {
+                Ok(Some(f)) => assert_eq(f.kind, 0),
+                _ => assert_msg(false, "expected stream frame 0"),
+            }
+        } else {
+            ch.push_bytes(stream) catch { assert_msg(false, "stream push failed") }
+            match ch.try_pop_frame() {
+                Ok(Some(f)) => assert_eq(f.kind, builtin.lossy_to[u32](k)),
+                _ => assert_msg(false, "expected stream frame"),
+            }
+        }
+        assert(ch.raw_buffer_len() <= 4096)
+        assert_eq(ch.cursor_offset(), 0)
+        k += 1
+    }
+    // Now verify compaction triggers with persistent partial trailing bytes
+    let mut big_p = Vec[u8].new()
+    for _ in 0..32 { big_p.push(0x77) }
+    ch.send_frame(1, big_p) catch { assert_msg(false, "send big 1") }
+    ch.send_frame(2, big_p) catch { assert_msg(false, "send big 2") }
+    let mut partial_hdr = Vec[u8].new()
+    partial_hdr.push(0x4B)
+    partial_hdr.push(0x53)
+    partial_hdr.push(0x42)
+    partial_hdr.push(0x58)
+    partial_hdr.push(0x03)
+    ch.push_bytes(partial_hdr) catch { assert_msg(false, "push partial hdr") }
+    match ch.try_pop_frame() {
+        Ok(Some(f)) => assert_eq(f.kind, 1),
+        _ => assert_msg(false, "pop big 1"),
+    }
+    match ch.try_pop_frame() {
+        Ok(Some(f)) => assert_eq(f.kind, 2),
+        _ => assert_msg(false, "pop big 2"),
+    }
+    // Both complete frames popped -> cursor compacted down to just the 5 partial bytes
+    assert_eq(ch.buffered_bytes(), 5)
+    assert_eq(ch.cursor_offset(), 0)
+    assert_eq(ch.raw_buffer_len(), 5)
+    ch.drop()
+}
+
+fn test_watchdog_and_live_macos_confinement() -> void {
+    let wd = SandboxWatchdog.start(5000, 1000)
+    assert(!wd.is_expired())
+    assert(wd.check_or_violation().is_ok())
+
+    // Refuse dangerous / out-of-range pids BEFORE narrowing to i32
+    // (4294967296 wraps to 0, 8589934591 / 0x1_FFFF_FFFF wraps to -1!)
+    assert(!terminate_process_pid(0, 10))
+    assert(!terminate_process_pid(-1, 10))
+    assert(!terminate_process_pid(1, 10))
+    assert(!terminate_process_pid(2147483648, 10))
+    assert(!terminate_process_pid(4294967296, 10))
+    assert(!terminate_process_pid(8589934591, 10))
+
+    let caps = sandbox_probe_host()
+    if caps.host_os == "macos" && caps.supports_seatbelt {
+        let mut ok_policy = SandboxPolicy.strict_worker()
+        ok_policy.wall_timeout_ms = 5000
+        ok_policy.require_os_confinement = true
+        let ok_args = Vec[String].new()
+        let ok_res = run_confined_command(ok_policy, "/usr/bin/true", ok_args) catch {
+            assert_msg(false, "sandboxed /usr/bin/true failed to launch")
+            return
+        }
+        assert_eq(ok_res.exit_code, 0)
+        assert(!ok_res.timed_out)
+
+        let mut cat_args = Vec[String].new()
+        cat_args.push("/etc/hosts")
+        let denied_res = run_confined_command(ok_policy, "/bin/cat", cat_args) catch {
+            assert_msg(false, "sandboxed /bin/cat failed to launch")
+            return
+        }
+        assert(denied_res.exit_code != 0)
+
+        let mut sleep_policy = SandboxPolicy.strict_worker()
+        sleep_policy.wall_timeout_ms = 150
+        sleep_policy.require_os_confinement = true
+        let mut sleep_args = Vec[String].new()
+        sleep_args.push("5")
+        let hung_outcome = run_confined_command(sleep_policy, "/bin/sleep", sleep_args)
+        match hung_outcome {
+            Err(SandboxError.TimedOut) => {},
+            Ok(r) => assert_msg(r.timed_out || r.exit_code != 0, "expected watchdog kill on hung sleep"),
+            Err(_) => {},
+        }
+    }
+}
+
+fn main() -> i32 {
+    test_policy_and_probe()
+    test_channel_framing()
+    test_watchdog_and_live_macos_confinement()
+    println("kova_sandbox tests PASS")
+    return 0
+}

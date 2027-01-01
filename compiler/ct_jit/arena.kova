@@ -1,0 +1,135 @@
+//! CTJIT-5: Invocation-scoped `CtArena` backed by `std.mem.BoundedArena` with
+//! zero-scrub reset, overflow-safe `CtSpan` bounds validation, and generational
+//! `CtHandleTable` built on `std.mem.GenHandleTable`.
+package ct_jit
+
+import host_abi.{CtSpan, CtHandle, CtStatus, CT_STATUS_SUCCESS, CT_STATUS_RESOURCE_LIMIT, CT_STATUS_SEMANTIC_TRAP}
+import std.mem.{BoundedArena, BoundedArenaErr, GenHandle, GenHandleTable}
+
+/// Invocation-scoped bump arena enforcing hard byte quota and zero-scrub resets.
+pub struct CtArena {
+    inner: BoundedArena,
+}
+
+impl CtArena {
+    pub fn try_new(capacity_bytes: i64) -> Result[CtArena, BoundedArenaErr] {
+        let inner = BoundedArena.try_new(capacity_bytes)?
+        return Ok(CtArena { inner: inner })
+    }
+
+    pub fn new(capacity_bytes: i64) -> CtArena {
+        return CtArena { inner: BoundedArena.new(capacity_bytes) }
+    }
+
+    /// Allocate `size` bytes aligned to `align`, returning a validated `CtSpan`.
+    pub fn try_alloc_span(mut self, size: i64, align: i64) -> Result[CtSpan, CtStatus] {
+        if size < 0 || size > 4294967295 {
+            return Err(CtStatus.from_code(CT_STATUS_RESOURCE_LIMIT))
+        }
+        let off = self.inner.try_alloc_offset(size, align) catch {
+            return Err(CtStatus.from_code(CT_STATUS_RESOURCE_LIMIT))
+        }
+        if off < 0 || off > 4294967295 {
+            return Err(CtStatus.from_code(CT_STATUS_RESOURCE_LIMIT))
+        }
+        return Ok(CtSpan.new(builtin.lossy_to[u32](off), builtin.lossy_to[u32](size)))
+    }
+
+    /// Validate that a guest-supplied `CtSpan` lies entirely inside the allocated prefix.
+    pub fn validate_span(self, span: CtSpan) -> Result[void, CtStatus] {
+        let off = builtin.to[i64](span.offset)
+        let length = builtin.to[i64](span.len)
+        if !self.inner.is_allocated_range(off, length) {
+            return Err(CtStatus.from_code(CT_STATUS_SEMANTIC_TRAP))
+        }
+        return Ok(())
+    }
+
+    /// Write a single byte at a validated arena offset.
+    pub fn write_byte(self, span: CtSpan, index: i64, value: u8) -> Result[void, CtStatus] {
+        self.validate_span(span)?
+        if index < 0 || index >= builtin.to[i64](span.len) {
+            return Err(CtStatus.from_code(CT_STATUS_SEMANTIC_TRAP))
+        }
+        let addr = self.inner.base_addr() + builtin.to[i64](span.offset) + index
+        unsafe { ptr_store[u8](addr, 0, value) }
+        return Ok(())
+    }
+
+    /// Read a single byte at a validated arena offset.
+    pub fn read_byte(self, span: CtSpan, index: i64) -> Result[u8, CtStatus] {
+        self.validate_span(span)?
+        if index < 0 || index >= builtin.to[i64](span.len) {
+            return Err(CtStatus.from_code(CT_STATUS_SEMANTIC_TRAP))
+        }
+        let addr = self.inner.base_addr() + builtin.to[i64](span.offset) + index
+        return Ok(unsafe { ptr_load[u8](addr, 0) })
+    }
+
+    /// Reset arena between invocations with mandatory zero-scrub to prevent data leakage.
+    pub fn reset_scrubbed(mut self) -> void {
+        self.inner.reset(true)
+    }
+
+    pub fn base_addr(self) -> u64 { return builtin.bitcast[u64](self.inner.base_addr()) }
+    pub fn capacity_bytes(self) -> i64 { return self.inner.capacity_bytes() }
+    pub fn used_bytes(self) -> i64 { return self.inner.used_bytes() }
+    pub fn peak_bytes(self) -> i64 { return self.inner.peak_bytes() }
+    pub fn generation_id(self) -> u64 { return self.inner.generation_id() }
+    pub fn is_alive(self) -> bool { return self.inner.is_alive() }
+
+    pub fn drop(mut self) -> void {
+        self.inner.drop()
+    }
+}
+
+/// Generational handle table mapping guest `CtHandle` values to worker-owned
+/// integer payload IDs. Rejects null, out-of-range, and stale ABA handles.
+pub struct CtHandleTable {
+    inner: GenHandleTable[u64],
+}
+
+impl CtHandleTable {
+    pub fn new() -> CtHandleTable {
+        return CtHandleTable { inner: GenHandleTable[u64].new() }
+    }
+
+    pub fn insert(mut self, payload: u64) -> CtHandle {
+        let gh: GenHandle = self.inner.insert(payload)
+        return CtHandle.from_gen_handle(gh)
+    }
+
+    pub fn resolve(self, handle: CtHandle) -> Result[u64, CtStatus] {
+        let gh = handle.to_gen_handle()
+        match self.inner.get(gh) {
+            Some(v) => return Ok(v),
+            None => return Err(CtStatus.from_code(CT_STATUS_SEMANTIC_TRAP)),
+        }
+    }
+
+    pub fn is_valid(self, handle: CtHandle) -> bool {
+        return self.inner.is_valid(handle.to_gen_handle())
+    }
+
+    pub fn remove(mut self, handle: CtHandle) -> Result[u64, CtStatus] {
+        match self.inner.remove(handle.to_gen_handle()) {
+            Some(v) => return Ok(v),
+            None => return Err(CtStatus.from_code(CT_STATUS_SEMANTIC_TRAP)),
+        }
+    }
+
+    pub fn len(self) -> i64 { return self.inner.len() }
+
+    pub fn clear(mut self) -> void {
+        self.inner.clear()
+    }
+
+    pub fn drop(mut self) -> void {
+        self.inner.drop()
+    }
+}
+
+/// Sanity helper proving `CT_STATUS_SUCCESS` round-trips through `CtStatus`.
+pub fn ct_arena_status_ok() -> CtStatus {
+    return CtStatus.from_code(CT_STATUS_SUCCESS)
+}
