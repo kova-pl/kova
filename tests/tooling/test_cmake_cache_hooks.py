@@ -565,7 +565,13 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 runtime = self.work / name
                 shutil.copyfile(legacy, runtime)
                 rsp.write_text(f'"{runtime.as_posix()}"\n', encoding="utf-8")
-                self.configure(self.work / f"split-{name}", *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}")
+                build_dir = self.work / f"split-{name}"
+                self.configure(build_dir, *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}")
+                stage1 = self.command(
+                    "ninja", "-C", build_dir, "-t", "commands", f"stage1-bin/kova{'.exe' if os.name == 'nt' else ''}",
+                ).stdout
+                self.assertNotIn("keel_seed_context_compat", stage1.splitlines()[-1])
+                self.assertNotIn("keel_seed_rt_core_compat", stage1.splitlines()[-1])
 
     def test_prebuilt_backend_shim_archive_formats(self):
         shims = (
