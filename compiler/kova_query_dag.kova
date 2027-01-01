@@ -1150,21 +1150,48 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 4), 1)
 }
 
-// A missing generic template can force several complete lowerings. Only
-// the last HIR escapes. ASTs and hydrated providers live across attempts.
-fn dag_lower_hir_attempt(shared: DagSharedContext, inp: DagPkgInput, asts: DomainVec[AstArena],
-                         merged: PkgExports, upstream: DomainVec[TypedHir], mut out: DagPkgFrontendOutput) -> TypedHir {
-    if !shared.scope_frontend {
-        return lower_package_hir_with_file_origins(asts, merged, upstream, shared.target_layout, inp.sdk_origin,
-            dag_collect_file_sdk_origins(shared, inp), Some(inp.dependency_imports))
+// ASTs, merged exports and hydrated providers outlive each speculative HIR.
+// Each successful retry marks at least one previously unloaded provider.
+fn dag_lower_with_templates(shared: DagSharedContext, inp: DagPkgInput, asts: DomainVec[AstArena],
+                            merged: PkgExports, upstream: DomainVec[TypedHir], mut loaded: DomainVec[bool],
+                            hydrated: DomainVec[TypedHir], mut out: DagPkgFrontendOutput) -> TypedHir {
+    while shared.scope_frontend || upstream.len() < inp.upstream.len() {
+        let attempt = ScopeArena.new_package("qdag.hir")
+        let hir = with (mem: attempt.mgr()) {
+            lower_package_hir_with_file_origins(asts, merged, upstream, shared.target_layout, inp.sdk_origin,
+                dag_collect_file_sdk_origins(shared, inp), Some(inp.dependency_imports))
+        }
+        let mut added = false
+        if upstream.len() < inp.upstream.len() {
+            // Discovery borrows the current HIR. Only package IDs cross into
+            // hydration, which must allocate in the enclosing frontend.
+            let scan = ScopeArena.new_pass("qdag.template_scan")
+            let missing = with (mem: scan.mgr()) {
+                let ids = DomainVec[u32].with_capacity(4)
+                dag_find_missing_template_pids(shared, hir, inp.upstream, loaded, ids)
+                ids
+            }
+            for pid in missing {
+                loaded.index_set(qdb_i64(pid), true)
+                if let Some(provider) = dag_hydrate_template_hir_on_demand(shared, pid) {
+                    upstream.push(provider)
+                    hydrated.push(provider)
+                    added = true
+                }
+            }
+        }
+        if !added && shared.scope_frontend {
+            out.hir_arena = Some(attempt.into_raw())
+            return hir
+        }
+        hir.destroy()
+        attempt.close()
+        if !added { break }
     }
-    if let Some(previous) = out.hir_arena { previous.destroy() }
-    let arena = ScopeArena.new_package("qdag.hir").into_raw()
-    out.hir_arena = Some(arena)
-    return with (mem: arena) {
-        lower_package_hir_with_file_origins(asts, merged, upstream, shared.target_layout, inp.sdk_origin,
-            dag_collect_file_sdk_origins(shared, inp), Some(inp.dependency_imports))
-    }
+    // Incremental workspaces have no arena registry. Only materialize the
+    // accepted generation in their domain, never an attempt needing a retry.
+    return lower_package_hir_with_file_origins(asts, merged, upstream, shared.target_layout, inp.sdk_origin,
+        dag_collect_file_sdk_origins(shared, inp), Some(inp.dependency_imports))
 }
 
 fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: DagPkgFrontendOutput,
@@ -1232,11 +1259,10 @@ fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: Da
     }
     // Merge deepest transitive dependencies first, then direct dependencies
     let upstream_hirs = DomainVec[TypedHir].with_capacity(dep_q.len() + 1)
-    let loaded_hir = DomainVec[bool].with_capacity(shared.pkg_count)
+    let mut loaded_hir = DomainVec[bool].with_capacity(shared.pkg_count)
     defer loaded_hir.drop()
     let mut lhi: i64 = 0
     while lhi < shared.pkg_count { loaded_hir.push(false); lhi += 1 }
-    let mut loaded_hir_mut = loaded_hir
     let mut mi = dep_q.len()
     while mi > 0 {
         mi -= 1
@@ -1251,46 +1277,16 @@ fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: Da
         }
         if let Some(nh) = dep_out.new_hir {
             upstream_hirs.push(nh)
-            loaded_hir_mut.index_set(dep_i, true)
+            loaded_hir.index_set(dep_i, true)
         } else if dep_in.had_prev_hir {
             upstream_hirs.push(dep_in.prev_hir)
-            loaded_hir_mut.index_set(dep_i, true)
+            loaded_hir.index_set(dep_i, true)
         }
     }
 
-    // Isolated per-package HIR lowering with on-demand generic template hydration
-    // for green/disk-hydrated upstream providers (ZERO shared mutable state!)
-    let mut hir = dag_lower_hir_attempt(shared, inp, asts, merged_deps, upstream_hirs, mut fe_out)
     let on_demand_hirs = DomainVec[TypedHir].with_capacity(4)
-    let mut tpl_iter: i64 = 0
-    while tpl_iter < dep_q.len() + 1 {
-        let missing_pids = DomainVec[u32].with_capacity(4)
-        dag_find_missing_template_pids(shared, hir, dep_q, loaded_hir, missing_pids)
-        if missing_pids.len() == 0 {
-            missing_pids.drop()
-            break
-        }
-        let mut added_any = false
-        let mut mki: i64 = 0
-        while mki < missing_pids.len() {
-            let mpid = missing_pids.index_get(mki)
-            mki += 1
-            let m_i = qdb_i64(mpid)
-            if m_i >= 0 && m_i < shared.pkg_count && !loaded_hir.index_get(m_i) {
-                loaded_hir_mut.index_set(m_i, true)
-                if let Some(ohir) = dag_hydrate_template_hir_on_demand(shared, mpid) {
-                    upstream_hirs.push(ohir)
-                    on_demand_hirs.push(ohir)
-                    added_any = true
-                }
-            }
-        }
-        missing_pids.drop()
-        if !added_any { break }
-        hir.destroy()
-        hir = dag_lower_hir_attempt(shared, inp, asts, merged_deps, upstream_hirs, mut fe_out)
-        tpl_iter += 1
-    }
+    let mut hir = dag_lower_with_templates(shared, inp, asts, merged_deps, upstream_hirs,
+                                            mut loaded_hir, on_demand_hirs, mut fe_out)
     let mut odi: i64 = 0
     while odi < on_demand_hirs.len() {
         on_demand_hirs.index_get(odi).destroy()
