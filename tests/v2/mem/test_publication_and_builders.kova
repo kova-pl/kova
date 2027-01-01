@@ -1,0 +1,248 @@
+//! SW1 Test 3: Segmented zero-reallocation builders & MutIsland -> FrozenIsland
+//! publication from T4 scratch into T2 immutable buffers, across 1,000 cycles
+//! with T4 zero-scrub reset and steady-state RSS verification.
+
+package test_publication_and_builders
+
+import compiler.v2.mem.ledger.{MemManager, MemoryTier}
+import compiler.v2.mem.publication.{PublishedSlice, PublishedTable, SnapshotLease}
+import compiler.v2.mem.segmented_builder.{SegByteBuilder, SegU32Builder, SegU64Builder}
+import std.mem.{__alloc_state, __free_sized}
+import std.mem.bounded_arena.{BoundedArena}
+
+extern "C" fn getrusage(who: i32, usage: usize) -> i32
+
+fn current_max_rss_bytes() -> i64 {
+    let buf = __alloc_state(256)
+    if buf == 0 { return 0 }
+    let mut i: i64 = 0
+    while i < 256 {
+        unsafe { ptr_store[u64](buf + i, 0, 0) }
+        i += 8
+    }
+    let rc = unsafe { getrusage(0, builtin.lossy_to[usize](buf)) }
+    let rss = if rc == 0 { unsafe { ptr_load[i64](buf + 32, 0) } } else { 0 }
+    __free_sized(buf, 256)
+    // On macOS ru_maxrss is in bytes; on Linux it is in KiB.
+    return rss
+}
+
+fn check_ok(cond: bool, msg: String) -> void {
+    assert_msg(cond, msg)
+}
+
+@test
+fn test_segmented_builders_zero_relocation_and_exact_freeze() -> void {
+    let mgr = MemManager.default() catch {
+        check_ok(false, "MemManager failed")
+        return
+    }
+    let mut scratch = BoundedArena.try_new(262144) catch {
+        check_ok(false, "BoundedArena failed")
+        return
+    }
+    let t2 = mgr.tier_ledger(MemoryTier.T2_QuerySnapshot)
+
+    // SegByteBuilder across multiple small chunks.
+    let mut bb = SegByteBuilder.new(128) catch { check_ok(false, "SegByteBuilder.new"); return }
+    let mut i: i64 = 0
+    while i < 1000 {
+        bb.push(scratch, builtin.truncate[u8]((i * 37 + 13) & 0xff)) catch {
+            check_ok(false, "bb.push")
+            return
+        }
+        i += 1
+    }
+    check_ok(bb.relocation_bytes() == 0, "SegByteBuilder 0 relocation bytes")
+    check_ok(bb.chunk_count() == 8, "1000 bytes / 128 = 8 chunks")
+    let frozen_b = bb.freeze_into_t2(scratch, t2.retain(), 1) catch {
+        check_ok(false, "bb.freeze_into_t2")
+        return
+    }
+    check_ok(frozen_b.charged_bytes() == 1000, "exact T2 byte charge == 1000")
+
+    // SegU32Builder across multiple chunks.
+    let mut b32 = SegU32Builder.new(64) catch { check_ok(false, "SegU32Builder.new"); return }
+    let mut j: i64 = 0
+    while j < 500 {
+        b32.push(scratch, builtin.truncate[u32](j * 17 + 3)) catch {
+            check_ok(false, "b32.push")
+            return
+        }
+        j += 1
+    }
+    check_ok(b32.relocation_bytes() == 0, "SegU32Builder 0 relocation bytes")
+    let frozen_32 = b32.freeze_into_t2(scratch, t2.retain(), 2) catch {
+        check_ok(false, "b32.freeze_into_t2")
+        return
+    }
+    check_ok(frozen_32.charged_bytes() == 2000, "exact T2 charge == 500 * 4")
+
+    // SegU64Builder across multiple chunks.
+    let mut b64 = SegU64Builder.new(32) catch { check_ok(false, "SegU64Builder.new"); return }
+    let mut k: i64 = 0
+    while k < 300 {
+        b64.push(scratch, builtin.lossy_to[u64](k * 1000003 + 7)) catch {
+            check_ok(false, "b64.push")
+            return
+        }
+        k += 1
+    }
+    check_ok(b64.relocation_bytes() == 0, "SegU64Builder 0 relocation bytes")
+    let frozen_64 = b64.freeze_into_t2(scratch, t2.retain(), 3) catch {
+        check_ok(false, "b64.freeze_into_t2")
+        return
+    }
+    check_ok(frozen_64.charged_bytes() == 2400, "exact T2 charge == 300 * 8")
+
+    // Wipe T4 scratch completely with zero-scrub!
+    scratch.reset(true)
+
+    // Verify all 3 published frozen slices survived bit-exact!
+    let bs = frozen_b.as_slice()
+    check_ok(bs.len() == 1000, "frozen_b len")
+    i = 0
+    while i < 1000 {
+        check_ok(bs[i] == builtin.truncate[u8]((i * 37 + 13) & 0xff), "frozen_b bit-exact")
+        i += 1
+    }
+    check_ok(frozen_b.verify_digest(), "frozen_b digest verified")
+
+    let s32 = frozen_32.as_slice()
+    check_ok(s32.len() == 500, "frozen_32 len")
+    j = 0
+    while j < 500 {
+        check_ok(s32[j] == builtin.truncate[u32](j * 17 + 3), "frozen_32 bit-exact")
+        j += 1
+    }
+    check_ok(frozen_32.verify_digest(), "frozen_32 digest verified")
+
+    let s64 = frozen_64.as_slice()
+    check_ok(s64.len() == 300, "frozen_64 len")
+    k = 0
+    while k < 300 {
+        check_ok(s64[k] == builtin.lossy_to[u64](k * 1000003 + 7), "frozen_64 bit-exact")
+        k += 1
+    }
+    check_ok(frozen_64.verify_digest(), "frozen_64 digest verified")
+
+    // Verify retain does NOT double-charge T2!
+    let before_retain = mgr.tier_stats(MemoryTier.T2_QuerySnapshot).used_bytes
+    let retained = frozen_b.retain()
+    check_ok(mgr.tier_stats(MemoryTier.T2_QuerySnapshot).used_bytes == before_retain, "retain does not double-charge")
+    check_ok(retained.strong_count() == 2, "strong_count == 2")
+
+    // Stale arena guard: builder created before reset must reject freeze after reset.
+    let mut stale_b = SegByteBuilder.new(64) catch { check_ok(false, "stale_b.new"); return }
+    stale_b.push(scratch, 42) catch { check_ok(false, "stale_b.push"); return }
+    scratch.reset(true)
+    check_ok(stale_b.freeze_into_t2(scratch, t2.retain(), 9).is_err(), "stale builder rejected after scratch reset")
+
+    scratch.drop()
+}
+
+@test
+fn test_published_table_and_snapshot_lease() -> void {
+    let mgr = MemManager.default() catch {
+        check_ok(false, "MemManager failed")
+        return
+    }
+    let t2 = mgr.tier_ledger(MemoryTier.T2_QuerySnapshot)
+    {
+        let mut keys: [64]u64 = [0; 64]
+        let mut vals: [64]u64 = [0; 64]
+        let mut i: i64 = 0
+        while i < 64 {
+            keys[i] = builtin.lossy_to[u64]((i + 1) * 97)
+            vals[i] = builtin.lossy_to[u64](i * i + 11)
+            i += 1
+        }
+        let tbl = PublishedTable.publish(keys, vals, t2.retain(), 7) catch {
+            check_ok(false, "PublishedTable.publish failed")
+            return
+        }
+        check_ok(tbl.len() == 64, "tbl len 64")
+        check_ok(tbl.generation() == 7, "tbl gen 7")
+        check_ok(tbl.verify_digest(), "tbl digest valid")
+
+        let tbl_ref = tbl.retain()
+        i = 0
+        while i < 64 {
+            let expected = builtin.lossy_to[u64](i * i + 11)
+            let got = tbl_ref.get(builtin.lossy_to[u64]((i + 1) * 97)) ?? 999999
+            check_ok(got == expected, "tbl lookup exact")
+            i += 1
+        }
+        check_ok(tbl_ref.get(123456789).is_none(), "tbl miss returns None")
+
+        let lease = SnapshotLease.publish_from_bytes(101, "snapshot-payload".as_bytes(), t2.retain(), 7) catch {
+            check_ok(false, "SnapshotLease publish failed")
+            return
+        }
+        let lease2 = lease.retain()
+        check_ok(lease2.strong_count() == 2, "lease strong_count == 2")
+        check_ok(lease2.verify_digest(), "lease digest valid")
+        check_ok(lease2.len() == 16, "lease len == 16")
+    }
+    check_ok(mgr.tier_stats(MemoryTier.T2_QuerySnapshot).used_bytes == 0, "T2 zero leak after table & lease drop")
+}
+
+@test
+fn test_1000_publish_reset_cycles_flat_rss() -> void {
+    let mgr = MemManager.default() catch {
+        check_ok(false, "MemManager failed")
+        return
+    }
+    let mut scratch = BoundedArena.try_new(131072) catch {
+        check_ok(false, "BoundedArena failed")
+        return
+    }
+    let t2 = mgr.tier_ledger(MemoryTier.T2_QuerySnapshot)
+    let mut payload: [8192]u8 = [0; 8192]
+    let mut p: i64 = 0
+    while p < 8192 {
+        payload[p] = builtin.truncate[u8]((p * 19 + 5) & 0xff)
+        p += 1
+    }
+
+    let mut rss_after_warmup: i64 = 0
+    let mut cycle: i64 = 0
+    while cycle < 1000 {
+        let mut bb = SegByteBuilder.new(1024) catch { check_ok(false, "bb.new"); return }
+        bb.append(scratch, payload) catch { check_ok(false, "bb.append"); return }
+        let pub_slice = bb.freeze_into_t2(scratch, t2.retain(), builtin.lossy_to[u64](cycle + 1)) catch {
+            check_ok(false, "freeze_into_t2")
+            return
+        }
+        // Reset + zero-scrub T4 scratch BEFORE reading published T2 buffer!
+        scratch.reset(true)
+
+        let s = pub_slice.as_slice()
+        check_ok(s.len() == 8192, "8192 bytes published")
+        check_ok(s[0] == payload[0] && s[4096] == payload[4096] && s[8191] == payload[8191], "bit-exact after T4 scrub")
+        check_ok(pub_slice.verify_digest(), "digest valid across cycles")
+        // Verify single live 8192-byte publication in T2.
+        check_ok(mgr.tier_stats(MemoryTier.T2_QuerySnapshot).used_bytes == 8192, "only 1 live T2 publication")
+
+        if cycle == 50 {
+            rss_after_warmup = current_max_rss_bytes()
+        }
+        cycle += 1
+    }
+    let rss_final = current_max_rss_bytes()
+    scratch.drop()
+
+    // Zero leak in T2 after all 1,000 cycles.
+    check_ok(mgr.tier_stats(MemoryTier.T2_QuerySnapshot).used_bytes == 0, "T2 zero leak after 1000 cycles")
+
+    // Verify RSS did not grow unboundedly across 950 additional cycles (1000 * 8 KiB = 8 MiB would leak if broken).
+    let delta = rss_final - rss_after_warmup
+    print("RSS_WARMUP_BYTES=")
+    println(rss_after_warmup)
+    print("RSS_FINAL_BYTES=")
+    println(rss_final)
+    print("RSS_DELTA_BYTES=")
+    println(delta)
+    // Allow generous 4 MiB headroom for allocator page retention; a leak would be >= 8 MiB.
+    check_ok(delta < 4194304, "steady-state RSS stayed flat across 1,000 cycles")
+}

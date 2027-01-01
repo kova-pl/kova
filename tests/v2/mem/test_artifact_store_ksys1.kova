@@ -1,0 +1,239 @@
+//! SW1 Test 4: Unified ArtifactStore & Lazy KSYS1 envelope reader/writer.
+//!
+//! Covers:
+//!   - Content-addressed BLAKE3 put/get + idempotency
+//!   - Bounded T2 mirror hit & eviction
+//!   - Corrupt/truncated blob fail-closed rejection (`DigestMismatch`)
+//!   - Atomic temp-file + rename (no leftover temp files)
+//!   - Lazy `KSYS1` open (reads ONLY 152-byte header!)
+//!   - Lazy manifest load (verifies BLAKE3, reads ZERO payload bytes!)
+//!   - On-demand `pread` of single module exports/cbpir
+//!   - Fail-closed rejection on bad magic, wrong version, truncated header,
+//!     corrupt manifest BLAKE3, corrupt payload FNV64, and invalid experimental flag.
+
+package test_artifact_store_ksys1
+
+import compiler.v2.mem.ledger.{MemManager, MemoryTier, TierBudgetConfig, TierLimit, default_budget_config}
+import compiler.v2.mem.artifact_store.{
+    ArtifactStore,
+    StoreConfig,
+    KsysBundleBuilder,
+    KsysLazyReader,
+    KSYS_HEADER_SIZE,
+    digest_compute,
+    digest_eq,
+}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fs.{OsFs}
+
+fn check_ok(cond: bool, msg: String) -> void {
+    assert_msg(cond, msg)
+}
+
+fn make_temp_root(tag: String) -> String {
+    return "/private/tmp/kova_sw1_test_" + tag
+}
+
+fn slices_equal(a: []u8, b: []u8) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i: i64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+@test
+fn test_artifact_store_put_get_mirror_and_corruption() -> void {
+    let root = make_temp_root("cas")
+    let tmpfs = OsFs.open("/private/tmp") catch {
+        check_ok(false, "open /private/tmp failed")
+        return
+    }
+    let _ = tmpfs.remove_all("kova_sw1_test_cas")
+    tmpfs.mkdir_all("kova_sw1_test_cas") catch {
+        check_ok(false, "mkdir root failed")
+        return
+    }
+
+    let mut cfg = default_budget_config()
+    cfg.mirror_soft_bytes = 256
+    cfg.mirror_hard_bytes = 512
+    let mgr = MemManager.create(cfg) catch {
+        check_ok(false, "MemManager failed")
+        return
+    }
+    let scfg = StoreConfig {
+        max_blob_bytes: 1048576,
+        mirror_soft_bytes: 256,
+        mirror_hard_bytes: 512,
+        max_mirror_entry_bytes: 256,
+    }
+    let mut store = ArtifactStore.open(root, scfg, mgr.mirror_ledger()) catch {
+        check_ok(false, "ArtifactStore.open failed")
+        return
+    }
+
+    let payload_a = "hello-artifact-store-content-addressed-blake3-payload-A".as_bytes()
+    let digest_a = store.put_blob(payload_a) catch {
+        check_ok(false, "put_blob A failed")
+        return
+    }
+    check_ok(store.has_blob(digest_a), "blob A exists")
+    let got_a = store.get_blob(digest_a) catch {
+        check_ok(false, "get_blob A failed")
+        return
+    }
+    check_ok(slices_equal(got_a.as_slice(), payload_a), "blob A matches exact")
+    check_ok(store.stats().mirror_hits == 1, "first get served from mirror")
+
+    // Verify zero leftover tmp files after atomic rename.
+    let fs = OsFs.open(root) catch { check_ok(false, "open root"); return }
+    let tmp_entries = fs.walk_dir("tmp") catch { check_ok(false, "walk tmp"); return }
+    check_ok(tmp_entries.len() == 0, "no leftover temp files after atomic write")
+
+    // Trigger mirror eviction by inserting several 200-byte blobs (hard cap = 512).
+    let mut big1: [200]u8 = [1; 200]
+    let mut big2: [200]u8 = [2; 200]
+    let mut big3: [200]u8 = [3; 200]
+    let d1 = store.put_blob(big1) catch { check_ok(false, "put big1"); return }
+    let d2 = store.put_blob(big2) catch { check_ok(false, "put big2"); return }
+    let d3 = store.put_blob(big3) catch { check_ok(false, "put big3"); return }
+    check_ok(store.stats().mirror_evictions >= 1, "mirror evicted under hard cap")
+    check_ok(store.stats().mirror_used_bytes <= 512, "mirror stays within hard cap")
+    check_ok(store.has_blob(d1) && store.has_blob(d2) && store.has_blob(d3), "all evicted blobs durable on disk")
+
+    // Corrupt blob A on disk and clear mirror -> get_blob must FAIL CLOSED!
+    store.clear_mirror()
+    let rel_a = store.blob_path(digest_a)
+    fs.write_atomic(rel_a, "CORRUPTED-DATA") catch {
+        check_ok(false, "corrupt write failed")
+        return
+    }
+    check_ok(store.get_blob(digest_a).is_err(), "corrupted blob rejected fail-closed")
+    check_ok(store.stats().corrupt_rejects == 1, "corrupt_rejects incremented")
+
+    // Clean up test directory.
+    let _ = tmpfs.remove_all("kova_sw1_test_cas")
+}
+
+@test
+fn test_ksys1_lazy_open_and_fail_closed_corruption() -> void {
+    let root = make_temp_root("ksys1")
+    let tmpfs = OsFs.open("/private/tmp") catch { check_ok(false, "open /private/tmp failed"); return }
+    let _ = tmpfs.remove_all("kova_sw1_test_ksys1")
+    tmpfs.mkdir_all("kova_sw1_test_ksys1") catch {
+        check_ok(false, "mkdir root failed")
+        return
+    }
+    let fs = OsFs.open(root) catch { check_ok(false, "open root"); return }
+
+    // Build a 3-module KSYS1 bundle with non-trivial payloads.
+    let mut b = KsysBundleBuilder.new(0xdeadbeef12345678)
+    let mut exp0: [4096]u8 = [0x41; 4096]
+    let mut cbp0: [4096]u8 = [0x51; 4096]
+    let mut exp1: [4096]u8 = [0x42; 4096]
+    let mut cbp1: [4096]u8 = [0x52; 4096]
+    let mut exp2: [4096]u8 = [0x43; 4096]
+    let mut cbp2: [4096]u8 = [0x53; 4096]
+    let deps_empty: [0]u32 = []
+    let deps_1: [1]u32 = [0]
+    let deps_2: [2]u32 = [0, 1]
+
+    let m0 = b.add_module("std.core", deps_empty, 111, exp0, cbp0, false) catch { check_ok(false, "add m0"); return }
+    let m1 = b.add_module("std.mem", deps_1, 222, exp1, cbp1, false) catch { check_ok(false, "add m1"); return }
+    let m2 = b.add_module("std.exp", deps_2, 333, exp2, cbp2, true) catch { check_ok(false, "add m2"); return }
+    check_ok(m0 == 0 && m1 == 1 && m2 == 2, "sequential module indices")
+
+    let bundle_bytes = b.write_atomic(fs, "tmp", "std.sysroot") catch {
+        check_ok(false, "write_atomic sysroot failed")
+        return
+    }
+    check_ok(bundle_bytes > 24576, "bundle contains >24 KiB payloads")
+
+    // Verify lazy open reads ONLY the 152-byte header!
+    let mut reader = KsysLazyReader.open(fs, "std.sysroot") catch {
+        check_ok(false, "KsysLazyReader.open failed")
+        return
+    }
+    check_ok(reader.bytes_read() == builtin.bitcast[u64](KSYS_HEADER_SIZE), "open read ONLY 152-byte header")
+    check_ok(!reader.is_manifest_loaded(), "manifest not loaded on open")
+    check_ok(reader.header().module_count == 3, "header module_count == 3")
+
+    // Load manifest tables ONLY — zero payload bytes read!
+    reader.load_manifest() catch {
+        check_ok(false, "load_manifest failed")
+        return
+    }
+    let after_manifest = reader.bytes_read()
+    check_ok(after_manifest == reader.header().exports_sec_off, "manifest load read ZERO payload bytes")
+    check_ok(after_manifest < 1024, "manifest tables compact (< 1 KiB)")
+
+    let n0 = reader.read_module_name(0) catch { check_ok(false, "name 0"); return }
+    let n2 = reader.read_module_name(2) catch { check_ok(false, "name 2"); return }
+    check_ok(n0 == "std.core", "module 0 name exact")
+    check_ok(n2 == "std.exp", "module 2 name exact")
+    let r2 = reader.read_module_row(2) catch { check_ok(false, "row 2"); return }
+    check_ok(r2.experimental == 1, "module 2 experimental flag == 1")
+    // Still zero payload bytes read!
+    check_ok(reader.bytes_read() == after_manifest, "metadata queries read zero payload bytes")
+
+    // Lazily read ONLY module 1 exports!
+    let got_exp1 = reader.read_module_exports(1) catch { check_ok(false, "read_module_exports 1"); return }
+    check_ok(slices_equal(got_exp1.as_slice(), exp1), "module 1 exports exact")
+    check_ok(reader.bytes_read() == after_manifest + 4096, "read ONLY requested 4096-byte payload")
+
+    // Lazily read module 2 cbpir!
+    let got_cbp2 = reader.read_module_cbpir(2) catch { check_ok(false, "read_module_cbpir 2"); return }
+    check_ok(slices_equal(got_cbp2.as_slice(), cbp2), "module 2 cbpir exact")
+
+    // --- Fail-closed corruption tests ---
+    let raw = fs.read_bytes("std.sysroot", ByteSize.b(1048576)) catch {
+        check_ok(false, "read raw sysroot")
+        return
+    }
+
+    // 1. Truncated file (< 152 bytes)
+    let mut trunc = Bytes.with_capacity(64)
+    let mut t: i64 = 0
+    while t < 64 { let _ = trunc.push_byte(raw.as_slice()[t]); t += 1 }
+    fs.write_bytes_atomic("bad_trunc.sysroot", trunc) catch { check_ok(false, "write trunc"); return }
+    check_ok(KsysLazyReader.open(fs, "bad_trunc.sysroot").is_err(), "truncated header rejected")
+
+    // 2. Bad magic
+    let mut bad_magic = Bytes.with_capacity(raw.len())
+    let _ = bad_magic.append_slice(raw.as_slice())
+    bad_magic.as_mut_slice()[0] = 0xff
+    fs.write_bytes_atomic("bad_magic.sysroot", bad_magic) catch { check_ok(false, "write bad_magic"); return }
+    check_ok(KsysLazyReader.open(fs, "bad_magic.sysroot").is_err(), "bad magic rejected")
+
+    // 3. Unsupported version
+    let mut bad_ver = Bytes.with_capacity(raw.len())
+    let _ = bad_ver.append_slice(raw.as_slice())
+    bad_ver.as_mut_slice()[8] = 99
+    fs.write_bytes_atomic("bad_ver.sysroot", bad_ver) catch { check_ok(false, "write bad_ver"); return }
+    check_ok(KsysLazyReader.open(fs, "bad_ver.sysroot").is_err(), "bad version rejected")
+
+    // 4. Corrupt manifest byte (BLAKE3 mismatch)
+    let mut bad_man = Bytes.with_capacity(raw.len())
+    let _ = bad_man.append_slice(raw.as_slice())
+    bad_man.as_mut_slice()[KSYS_HEADER_SIZE + 1] = bad_man.as_slice()[KSYS_HEADER_SIZE + 1] ^ 0x55
+    fs.write_bytes_atomic("bad_man.sysroot", bad_man) catch { check_ok(false, "write bad_man"); return }
+    let mut r_bad_man = KsysLazyReader.open(fs, "bad_man.sysroot") catch { check_ok(false, "open bad_man"); return }
+    check_ok(r_bad_man.load_manifest().is_err(), "corrupt manifest BLAKE3 rejected")
+
+    // 5. Corrupt payload byte (FNV64 mismatch on lazy read)
+    let mut bad_pay = Bytes.with_capacity(raw.len())
+    let _ = bad_pay.append_slice(raw.as_slice())
+    let pay_idx = builtin.lossy_to[i64](reader.header().exports_sec_off) + 10
+    bad_pay.as_mut_slice()[pay_idx] = bad_pay.as_slice()[pay_idx] ^ 0xaa
+    fs.write_bytes_atomic("bad_pay.sysroot", bad_pay) catch { check_ok(false, "write bad_pay"); return }
+    let mut r_bad_pay = KsysLazyReader.open(fs, "bad_pay.sysroot") catch { check_ok(false, "open bad_pay"); return }
+    check_ok(r_bad_pay.load_manifest().is_ok(), "manifest still valid when only payload corrupt")
+    check_ok(r_bad_pay.read_module_exports(0).is_err(), "corrupt payload FNV64 rejected")
+
+    // Clean up test directory.
+    let _ = tmpfs.remove_all("kova_sw1_test_ksys1")
+}

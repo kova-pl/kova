@@ -1,0 +1,665 @@
+//! SDD-02 Compiler v2 Immutable Publication (`MutIsland -> FrozenIsland`).
+//!
+//! Governing invariant: every published compiler result has an immutable owner
+//! independent of the worker, request, or scratch arena that computed it,
+//! surviving `T4_WorkerScratch` reset cleanly.
+//!
+//! Backing design:
+//!   - A `MutIsland[PublishedRoot]` is populated with metadata and frozen via
+//!     `.freeze()` into `FrozenIsland[PublishedRoot]` (true modal transfer).
+//!   - The exact-sized immutable payload lives in a T2-ledger-charged allocation
+//!     owned by an atomic-refcounted `PublishedLease` control block alongside
+//!     the `FrozenIsland`. Retaining a slice/table/lease shares both handles
+//!     with zero double-charging and zero copying.
+//!   - Dropping the final owner releases `FrozenIsland` in O(1), frees the exact
+//!     payload buffer via `__free_sized`, and uncharges `T2_QuerySnapshot`.
+
+package compiler.v2.mem.publication
+
+import rt.atomic.{atomic_fetch_add_u64, atomic_store_u64}
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{__alloc_state, __free_sized, __buffer_copy, __buffer_slice, MutIsland, FrozenIsland}
+import std.mem.ledger.{MemLedger, __ledger_raw_uncharge, __ledger_raw_release}
+import compiler.v2.mem.ledger.{MemErr, LedgerChargeGuard}
+
+// ── Constants & Control Layout ────────────────────────────────────────────────
+
+const U64_DEC_ONE: u64 = 18446744073709551615
+const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325
+const FNV_PRIME: u64 = 0x100000001b3
+
+const ISLAND_META_BUDGET_BYTES: u64 = 4096
+
+// Atomic refcounted payload control block (64 bytes, one cache line):
+//   +0  strong_refs: u64
+//   +8  data_addr: i64
+//   +16 byte_len: i64
+//   +24 elem_count: i64
+//   +32 elem_size: i64
+//   +40 generation: u64
+//   +48 ledger_ctrl: i64 (retained MemLedger control pointer)
+//   +56 charged_bytes: i64
+const CTRL_BYTES: i64 = 64
+const OFF_REFS: i64 = 0
+const OFF_DATA: i64 = 8
+const OFF_BYTE_LEN: i64 = 16
+const OFF_ELEM_COUNT: i64 = 24
+const OFF_ELEM_SIZE: i64 = 32
+const OFF_GEN: i64 = 40
+const OFF_LEDGER_CTRL: i64 = 48
+const OFF_CHARGED: i64 = 56
+
+// PublishedTable header layout at start of payload bytes (32 bytes):
+//   +0  slot_cap: u64 (power of two)
+//   +8  entry_count: u64
+//   +16 generation: u64
+//   +24 reserved: u64
+// Followed by `slot_cap` entries of 24 bytes each:
+//   +0  key: u64
+//   +8  val: u64
+//   +16 occupied: u64 (0 = empty, 1 = occupied)
+const TBL_HDR_BYTES: i64 = 32
+const TBL_ENTRY_BYTES: i64 = 24
+
+// ── Island Root ───────────────────────────────────────────────────────────────
+
+@repr(.c)
+@derive(BitwiseCopy)
+pub struct PublishedRoot {
+    pub ctrl_addr: i64,
+    pub byte_len: i64,
+    pub elem_count: i64,
+    pub elem_size: i64,
+    pub generation: u64,
+    pub digest: u64,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+@pure
+@no_alloc
+@no_suspend
+pub fn fnv64_bytes(data: []u8) -> u64 {
+    let mut h = FNV_OFFSET_BASIS
+    let n = data.len()
+    let mut i: i64 = 0
+    while i < n {
+        h = (h ^ builtin.to[u64](data[i])).wrapping_mul(FNV_PRIME)
+        i += 1
+    }
+    return h
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn fnv64_raw(addr: i64, byte_len: i64) -> u64 {
+    let mut h = FNV_OFFSET_BASIS
+    let mut i: i64 = 0
+    while i < byte_len {
+        let b = unsafe { ptr_load[u8](addr + i, 0) }
+        h = (h ^ builtin.to[u64](b)).wrapping_mul(FNV_PRIME)
+        i += 1
+    }
+    return h
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ctrl_slot(ctrl: i64, off: i64) -> usize {
+    return builtin.lossy_to[usize](ctrl + off)
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ctrl_load_i64(ctrl: i64, off: i64) -> i64 {
+    return unsafe { ptr_load[i64](ctrl + off, 0) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ctrl_store_i64(ctrl: i64, off: i64, v: i64) -> void {
+    unsafe { ptr_store[i64](ctrl + off, 0, v) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ctrl_load_u64(ctrl: i64, off: i64) -> u64 {
+    return unsafe { ptr_load[u64](ctrl + off, 0) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ctrl_store_u64(ctrl: i64, off: i64, v: u64) -> void {
+    unsafe { ptr_store[u64](ctrl + off, 0, v) }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return x ^ (x >> 31)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn next_pow2(mut v: i64) -> i64 {
+    if v <= 16 { return 16 }
+    v -= 1
+    v |= v >> 1
+    v |= v >> 2
+    v |= v >> 4
+    v |= v >> 8
+    v |= v >> 16
+    v |= v >> 32
+    return v + 1
+}
+
+fn ctrl_retain(ctrl: i64) -> i64 {
+    if ctrl != 0 {
+        let _ = atomic_fetch_add_u64(ctrl_slot(ctrl, OFF_REFS), 1)
+    }
+    return ctrl
+}
+
+fn ctrl_release(ctrl: i64) -> void {
+    if ctrl == 0 { return }
+    let prev = atomic_fetch_add_u64(ctrl_slot(ctrl, OFF_REFS), U64_DEC_ONE)
+    if prev != 1 { return }
+
+    let data = ctrl_load_i64(ctrl, OFF_DATA)
+    let byte_len = ctrl_load_i64(ctrl, OFF_BYTE_LEN)
+    let ledger_ctrl = ctrl_load_i64(ctrl, OFF_LEDGER_CTRL)
+    let charged = ctrl_load_i64(ctrl, OFF_CHARGED)
+
+    if data != 0 && byte_len > 0 {
+        __free_sized(data, byte_len)
+    }
+    if ledger_ctrl != 0 && charged > 0 {
+        __ledger_raw_uncharge(ledger_ctrl, charged)
+        __ledger_raw_release(ledger_ctrl)
+    } else if ledger_ctrl != 0 {
+        __ledger_raw_release(ledger_ctrl)
+    }
+    __free_sized(ctrl, CTRL_BYTES)
+}
+
+fn create_frozen_publication(
+    data_addr: i64,
+    byte_len: i64,
+    elem_count: i64,
+    elem_size: i64,
+    generation: u64,
+    move guard: LedgerChargeGuard,
+) -> Result[(FrozenIsland[PublishedRoot], i64), MemErr] {
+    let ctrl = __alloc_state(CTRL_BYTES)
+    if ctrl == 0 {
+        if data_addr != 0 && byte_len > 0 {
+            __free_sized(data_addr, byte_len)
+        }
+        return Err(MemErr.OutOfMemory)
+    }
+
+    let (move ledger, charged_bytes) = guard.into_raw()
+    let ledger_ctrl = ledger.__into_ctrl()
+
+    atomic_store_u64(ctrl_slot(ctrl, OFF_REFS), 1, .Release)
+    ctrl_store_i64(ctrl, OFF_DATA, data_addr)
+    ctrl_store_i64(ctrl, OFF_BYTE_LEN, byte_len)
+    ctrl_store_i64(ctrl, OFF_ELEM_COUNT, elem_count)
+    ctrl_store_i64(ctrl, OFF_ELEM_SIZE, elem_size)
+    ctrl_store_u64(ctrl, OFF_GEN, generation)
+    ctrl_store_i64(ctrl, OFF_LEDGER_CTRL, ledger_ctrl)
+    ctrl_store_i64(ctrl, OFF_CHARGED, charged_bytes)
+
+    let digest = if data_addr != 0 && byte_len > 0 {
+        fnv64_raw(data_addr, byte_len)
+    } else {
+        FNV_OFFSET_BASIS
+    }
+
+    let root = PublishedRoot {
+        ctrl_addr: ctrl,
+        byte_len: byte_len,
+        elem_count: elem_count,
+        elem_size: elem_size,
+        generation: generation,
+        digest: digest,
+    }
+
+    let mut_island = MutIsland[PublishedRoot].try_create_with_budget(
+        ByteSize.b(ISLAND_META_BUDGET_BYTES),
+        root,
+    ) catch {
+        ctrl_release(ctrl)
+        return Err(MemErr.OutOfMemory)
+    }
+    let frozen = mut_island.freeze()
+    return Ok((move frozen, ctrl))
+}
+
+// ── PublishedSlice[T] ─────────────────────────────────────────────────────────
+
+/// Immutable, T2-owned published slice backed by `MutIsland -> FrozenIsland`.
+/// Completely independent of the scratch/worker arena that produced the bytes.
+@unique
+pub struct PublishedSlice[T] {
+    island: FrozenIsland[PublishedRoot],
+    ctrl: i64,
+}
+
+impl[T: Copy] PublishedSlice[T] {
+    /// Publish `src` by copying once into an exact-sized T2 buffer and freezing
+    /// via `MutIsland -> FrozenIsland`.
+    pub fn publish(
+        src: []T,
+        t2_ledger: MemLedger,
+        generation: u64,
+    ) -> Result[PublishedSlice[T], MemErr] {
+        let count = src.len()
+        let elem_size = builtin.size_of[T]()
+        let Some(byte_len) = count.checked_mul(elem_size) else {
+            return Err(MemErr.Overflow)
+        }
+        let guard = LedgerChargeGuard.acquire(t2_ledger, byte_len)?
+        let mut data_addr: i64 = 0
+        if byte_len > 0 {
+            data_addr = __alloc_state(byte_len)
+            if data_addr == 0 {
+                return Err(MemErr.OutOfMemory)
+            }
+            let mut i: i64 = 0
+            while i < count {
+                unsafe { ptr_store[T](data_addr + i * elem_size, 0, src[i]) }
+                i += 1
+            }
+        }
+        let (move island, ctrl) = create_frozen_publication(
+            data_addr,
+            byte_len,
+            count,
+            elem_size,
+            generation,
+            move guard,
+        )?
+        return Ok(PublishedSlice[T] { island: move island, ctrl: ctrl })
+    }
+
+    /// Publish an already-allocated exact-sized T2 raw buffer (adopting its
+    /// `LedgerChargeGuard` with zero extra copy and zero double-charging).
+    /// Used by `SegmentedBuilder.freeze_into_t2`.
+    pub fn from_raw_owned(
+        data_addr: i64,
+        count: i64,
+        generation: u64,
+        move guard: LedgerChargeGuard,
+    ) -> Result[PublishedSlice[T], MemErr] {
+        let elem_size = builtin.size_of[T]()
+        let Some(byte_len) = count.checked_mul(elem_size) else {
+            return Err(MemErr.Overflow)
+        }
+        let (move island, ctrl) = create_frozen_publication(
+            data_addr,
+            byte_len,
+            count,
+            elem_size,
+            generation,
+            move guard,
+        )?
+        return Ok(PublishedSlice[T] { island: move island, ctrl: ctrl })
+    }
+
+    /// Share this immutable publication without copying or double-charging T2.
+    pub fn retain(self) -> PublishedSlice[T] {
+        return PublishedSlice[T] {
+            island: self.island.retain(),
+            ctrl: ctrl_retain(self.ctrl),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_load_i64(self.ctrl, OFF_ELEM_COUNT)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.len() == 0
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn byte_len(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_load_i64(self.ctrl, OFF_BYTE_LEN)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn charged_bytes(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_load_i64(self.ctrl, OFF_CHARGED)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn generation(self) -> u64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_load_u64(self.ctrl, OFF_GEN)
+    }
+
+    @inline(always)
+    pub fn digest(self) -> u64 {
+        if self.ctrl == 0 { return 0 }
+        return self.island.root().digest
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn data_addr(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_load_i64(self.ctrl, OFF_DATA)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn as_slice(self) -> []T {
+        let count = self.len()
+        if count <= 0 {
+            let empty: []mut T = __buffer_slice[T](0, 0)
+            return empty
+        }
+        let s: []mut T = __buffer_slice[T](self.data_addr(), count)
+        return s
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn get(self, index: i64) -> Option[T] {
+        let count = self.len()
+        if index < 0 || index >= count {
+            return None
+        }
+        let elem_size = ctrl_load_i64(self.ctrl, OFF_ELEM_SIZE)
+        let addr = self.data_addr() + index * elem_size
+        return Some(unsafe { ptr_load[T](addr, 0) })
+    }
+
+    pub fn verify_digest(self) -> bool {
+        let r = self.island.root()
+        let data = self.data_addr()
+        let byte_len = self.byte_len()
+        let actual = if data != 0 && byte_len > 0 { fnv64_raw(data, byte_len) } else { FNV_OFFSET_BASIS }
+        return actual == r.digest
+    }
+
+    pub fn strong_count(self) -> u64 {
+        if self.ctrl == 0 { return 0 }
+        return unsafe { ptr_load[u64](self.ctrl + OFF_REFS, 0) }
+    }
+}
+
+impl[T] Drop for PublishedSlice[T] {
+    fn drop(move self) -> void {
+        ctrl_release(self.ctrl)
+    }
+}
+
+// ── PublishedTable (Immutable u64 -> u64 Frozen Hash Table) ──────────────────
+
+/// Immutable open-addressing `u64 -> u64` table published into `T2_QuerySnapshot`
+/// via `MutIsland -> FrozenIsland`.
+@unique
+pub struct PublishedTable {
+    island: FrozenIsland[PublishedRoot],
+    ctrl: i64,
+}
+
+impl PublishedTable {
+    /// Build and immediately freeze an immutable table from parallel `keys` and `vals` slices.
+    pub fn publish(
+        keys: []u64,
+        vals: []u64,
+        t2_ledger: MemLedger,
+        generation: u64,
+    ) -> Result[PublishedTable, MemErr] {
+        let n = keys.len()
+        if n != vals.len() {
+            return Err(MemErr.InvalidPublication)
+        }
+        let cap = next_pow2(if n == 0 { 16 } else { (n * 10) / 7 + 1 })
+        let Some(entries_bytes) = cap.checked_mul(TBL_ENTRY_BYTES) else {
+            return Err(MemErr.Overflow)
+        }
+        let Some(total_bytes) = TBL_HDR_BYTES.checked_add(entries_bytes) else {
+            return Err(MemErr.Overflow)
+        }
+
+        let guard = LedgerChargeGuard.acquire(t2_ledger, total_bytes)?
+        let buf = __alloc_state(total_bytes)
+        if buf == 0 {
+            return Err(MemErr.OutOfMemory)
+        }
+        // Zero-initialize header and all slots.
+        let mut z: i64 = 0
+        while z < total_bytes {
+            unsafe { ptr_store[u64](buf + z, 0, 0) }
+            z += 8
+        }
+
+        // Write table header.
+        unsafe {
+            ptr_store[u64](buf + 0, 0, builtin.lossy_to[u64](cap))
+            ptr_store[u64](buf + 8, 0, builtin.lossy_to[u64](n))
+            ptr_store[u64](buf + 16, 0, generation)
+            ptr_store[u64](buf + 24, 0, 0)
+        }
+
+        // Populate open-addressing slots (dedup last-write-wins for identical keys).
+        let mask = builtin.lossy_to[u64](cap - 1)
+        let mut inserted: i64 = 0
+        let mut i: i64 = 0
+        while i < n {
+            let k = keys[i]
+            let v = vals[i]
+            let mut slot = builtin.lossy_to[i64](mix64(k) & mask)
+            while true {
+                let off = TBL_HDR_BYTES + slot * TBL_ENTRY_BYTES
+                let occ = unsafe { ptr_load[u64](buf + off + 16, 0) }
+                if occ == 0 {
+                    unsafe {
+                        ptr_store[u64](buf + off + 0, 0, k)
+                        ptr_store[u64](buf + off + 8, 0, v)
+                        ptr_store[u64](buf + off + 16, 0, 1)
+                    }
+                    inserted += 1
+                    break
+                }
+                let existing_k = unsafe { ptr_load[u64](buf + off + 0, 0) }
+                if existing_k == k {
+                    unsafe { ptr_store[u64](buf + off + 8, 0, v) }
+                    break
+                }
+                slot = (slot + 1) & (cap - 1)
+            }
+            i += 1
+        }
+        unsafe { ptr_store[u64](buf + 8, 0, builtin.lossy_to[u64](inserted)) }
+
+        let (move island, ctrl) = create_frozen_publication(
+            buf,
+            total_bytes,
+            inserted,
+            TBL_ENTRY_BYTES,
+            generation,
+            move guard,
+        )?
+        return Ok(PublishedTable { island: move island, ctrl: ctrl })
+    }
+
+    pub fn retain(self) -> PublishedTable {
+        return PublishedTable {
+            island: self.island.retain(),
+            ctrl: ctrl_retain(self.ctrl),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        let buf = ctrl_load_i64(self.ctrl, OFF_DATA)
+        return builtin.lossy_to[i64](unsafe { ptr_load[u64](buf + 8, 0) })
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        let buf = ctrl_load_i64(self.ctrl, OFF_DATA)
+        return builtin.lossy_to[i64](unsafe { ptr_load[u64](buf + 0, 0) })
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn generation(self) -> u64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_load_u64(self.ctrl, OFF_GEN)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn charged_bytes(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_load_i64(self.ctrl, OFF_CHARGED)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn get(self, key: u64) -> Option[u64] {
+        if self.ctrl == 0 { return None }
+        let buf = ctrl_load_i64(self.ctrl, OFF_DATA)
+        let cap = builtin.lossy_to[i64](unsafe { ptr_load[u64](buf + 0, 0) })
+        if cap <= 0 { return None }
+        let mask = builtin.lossy_to[u64](cap - 1)
+        let mut slot = builtin.lossy_to[i64](mix64(key) & mask)
+        let mut probes: i64 = 0
+        while probes < cap {
+            let off = TBL_HDR_BYTES + slot * TBL_ENTRY_BYTES
+            let occ = unsafe { ptr_load[u64](buf + off + 16, 0) }
+            if occ == 0 { return None }
+            let k = unsafe { ptr_load[u64](buf + off + 0, 0) }
+            if k == key {
+                return Some(unsafe { ptr_load[u64](buf + off + 8, 0) })
+            }
+            slot = (slot + 1) & (cap - 1)
+            probes += 1
+        }
+        return None
+    }
+
+    pub fn verify_digest(self) -> bool {
+        let r = self.island.root()
+        let buf = ctrl_load_i64(self.ctrl, OFF_DATA)
+        let total = ctrl_load_i64(self.ctrl, OFF_BYTE_LEN)
+        return fnv64_raw(buf, total) == r.digest
+    }
+}
+
+impl Drop for PublishedTable {
+    fn drop(move self) -> void {
+        ctrl_release(self.ctrl)
+    }
+}
+
+// ── SnapshotLease ─────────────────────────────────────────────────────────────
+
+/// Immutable lease pinning a published `T2_QuerySnapshot` artifact across
+/// worker scratch resets and concurrent readers.
+@unique
+pub struct SnapshotLease {
+    pub snapshot_id: u64,
+    pub generation: u64,
+    payload: PublishedSlice[u8],
+}
+
+impl SnapshotLease {
+    pub fn acquire(snapshot_id: u64, move payload: PublishedSlice[u8]) -> SnapshotLease {
+        let gen = payload.generation()
+        return SnapshotLease {
+            snapshot_id: snapshot_id,
+            generation: gen,
+            payload: move payload,
+        }
+    }
+
+    pub fn publish_from_bytes(
+        snapshot_id: u64,
+        bytes: []u8,
+        t2_ledger: MemLedger,
+        generation: u64,
+    ) -> Result[SnapshotLease, MemErr] {
+        let payload = PublishedSlice[u8].publish(bytes, t2_ledger, generation)?
+        return Ok(SnapshotLease {
+            snapshot_id: snapshot_id,
+            generation: generation,
+            payload: move payload,
+        })
+    }
+
+    pub fn retain(self) -> SnapshotLease {
+        return SnapshotLease {
+            snapshot_id: self.snapshot_id,
+            generation: self.generation,
+            payload: self.payload.retain(),
+        }
+    }
+
+    pub fn as_bytes(self) -> []u8 {
+        return self.payload.as_slice()
+    }
+
+    pub fn len(self) -> i64 {
+        return self.payload.len()
+    }
+
+    pub fn charged_bytes(self) -> i64 {
+        return self.payload.charged_bytes()
+    }
+
+    pub fn digest(self) -> u64 {
+        return self.payload.digest()
+    }
+
+    pub fn verify_digest(self) -> bool {
+        return self.payload.verify_digest()
+    }
+
+    pub fn strong_count(self) -> u64 {
+        return self.payload.strong_count()
+    }
+}

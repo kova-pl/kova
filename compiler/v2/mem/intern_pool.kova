@@ -1,0 +1,577 @@
+//! SDD-02 Compiler v2 Structural `InternPool` (`StrId`, `PathId`, `TypeKeyId`, `BytesId`).
+//!
+//! Backed by fixed-size append-only slab segments allocated under the `T1_SessionIntern`
+//! `MemLedger`, paired with an open-addressing hash index (linear probing, 0.7 max load factor,
+//! exact byte comparison).
+//!
+//! Properties:
+//!   - Zero per-entry heap fragmentation (entries pack contiguously in slab segments)
+//!   - Zero relocation of previously interned slices (segments are never resized or moved)
+//!   - Deterministic sequential 0-based `u32` IDs per namespace (`0xffffffff` = invalid)
+//!   - O(1) lookup, deduplication, and zero-copy slice-borrowed access
+//!   - Completely independent of `T3`/`T4` scratch arenas
+
+package compiler.v2.mem.intern_pool
+
+import std.mem.{__alloc_state, __free_sized, __buffer_copy, __buffer_slice}
+import std.mem.ledger.{MemLedger}
+import std.mem.pinned_buffer.{PinnedBuffer}
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+
+pub const INVALID_INTERN_ID: u32 = 0xffffffff
+pub const DEFAULT_INTERN_SEGMENT_BYTES: i64 = 65536  // 64 KiB
+pub const MAX_INTERN_SEGMENT_BYTES: i64 = 4194304    // 4 MiB
+const MIN_HASH_CAP: i64 = 64
+
+const TAG_STR: u8 = 1
+const TAG_PATH: u8 = 2
+const TAG_TYPE_KEY: u8 = 3
+const TAG_BYTES: u8 = 4
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325
+const FNV_PRIME: u64 = 0x100000001b3
+
+// ── Typed Dense IDs ───────────────────────────────────────────────────────────
+
+@repr(.c)
+@derive(PartialEq, Eq, Hash, BitwiseCopy, AnyBitPattern, NoPadding)
+pub struct StrId {
+    pub raw: u32,
+}
+
+@repr(.c)
+@derive(PartialEq, Eq, Hash, BitwiseCopy, AnyBitPattern, NoPadding)
+pub struct PathId {
+    pub raw: u32,
+}
+
+@repr(.c)
+@derive(PartialEq, Eq, Hash, BitwiseCopy, AnyBitPattern, NoPadding)
+pub struct TypeKeyId {
+    pub raw: u32,
+}
+
+@repr(.c)
+@derive(PartialEq, Eq, Hash, BitwiseCopy, AnyBitPattern, NoPadding)
+pub struct BytesId {
+    pub raw: u32,
+}
+
+impl StrId {
+    pub fn invalid() -> StrId { return StrId { raw: INVALID_INTERN_ID } }
+    pub fn is_valid(self) -> bool { return self.raw != INVALID_INTERN_ID }
+}
+
+impl PathId {
+    pub fn invalid() -> PathId { return PathId { raw: INVALID_INTERN_ID } }
+    pub fn is_valid(self) -> bool { return self.raw != INVALID_INTERN_ID }
+}
+
+impl TypeKeyId {
+    pub fn invalid() -> TypeKeyId { return TypeKeyId { raw: INVALID_INTERN_ID } }
+    pub fn is_valid(self) -> bool { return self.raw != INVALID_INTERN_ID }
+}
+
+impl BytesId {
+    pub fn invalid() -> BytesId { return BytesId { raw: INVALID_INTERN_ID } }
+    pub fn is_valid(self) -> bool { return self.raw != INVALID_INTERN_ID }
+}
+
+// ── Error & Telemetry Types ───────────────────────────────────────────────────
+
+pub enum InternErr {
+    InvalidArgument,
+    InvalidId,
+    CapacityExceeded,
+    BudgetExceeded,
+    OutOfMemory,
+}
+
+pub struct InternPoolStats {
+    pub total_entries: u64,
+    pub str_count: u64,
+    pub path_count: u64,
+    pub type_key_count: u64,
+    pub bytes_count: u64,
+    pub segment_count: u64,
+    pub slab_bytes_used: i64,
+    pub slab_bytes_capacity: i64,
+    pub hash_table_cap: i64,
+    pub dedup_hits: u64,
+    pub probe_steps: u64,
+    pub rehash_count: u64,
+}
+
+@repr(.c)
+@derive(BitwiseCopy, AnyBitPattern, NoPadding)
+struct InternEntry {
+    data_addr: i64,
+    len: u32,
+    local_id: u32,
+    tag: u32,
+    reserved: u32,
+    hash: u64,
+}
+
+// ── Hashing & Byte Comparison ─────────────────────────────────────────────────
+
+@pure
+@no_alloc
+@no_suspend
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return x ^ (x >> 31)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn hash_tagged_bytes(tag: u8, data: []u8) -> u64 {
+    let mut h = (FNV_OFFSET_BASIS ^ builtin.to[u64](tag)).wrapping_mul(FNV_PRIME)
+    let len = data.len()
+    let mut i: i64 = 0
+    while i < len {
+        h = (h ^ builtin.to[u64](data[i])).wrapping_mul(FNV_PRIME)
+        i += 1
+    }
+    return mix64(h ^ builtin.lossy_to[u64](len))
+}
+
+@no_alloc
+@no_suspend
+fn bytes_equal_raw(addr: i64, len: i64, target: []u8) -> bool {
+    if len != target.len() { return false }
+    let mut i: i64 = 0
+    while i < len {
+        let b = unsafe { ptr_load[u8](addr + i, 0) }
+        if b != target[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+@no_alloc
+@no_suspend
+fn copy_bytes_to_addr(dst: i64, src: []u8) -> void {
+    let len = src.len()
+    if len <= 0 { return }
+    let mut i: i64 = 0
+    while i < len {
+        unsafe { ptr_store[u8](dst + i, 0, src[i]) }
+        i += 1
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn next_pow2(mut v: i64) -> i64 {
+    if v <= MIN_HASH_CAP { return MIN_HASH_CAP }
+    v -= 1
+    v |= v >> 1
+    v |= v >> 2
+    v |= v >> 4
+    v |= v >> 8
+    v |= v >> 16
+    v |= v >> 32
+    return v + 1
+}
+
+// ── InternPool ────────────────────────────────────────────────────────────────
+
+/// Generation-scoped structural intern pool backed by append-only T1 slab segments
+/// and an open-addressing hash index.
+@unique
+pub struct InternPool {
+    ledger: MemLedger,
+    segment_bytes: i64,
+
+    // Append-only slab segment tracking (owned raw allocations charged to `ledger`).
+    seg_addrs: PinnedBuffer[i64],
+    seg_caps: PinnedBuffer[i64],
+    cur_seg_used: i64,
+    total_slab_used: i64,
+    total_slab_cap: i64,
+
+    // Dense entry metadata table (index = global entry_idx).
+    entries: PinnedBuffer[InternEntry],
+
+    // Open-addressing hash table: stores (entry_idx + 1), or 0 for empty slot.
+    slots: PinnedBuffer[u32],
+    hash_cap: i64,
+
+    // Per-namespace local_id -> global entry_idx mapping.
+    str_map: PinnedBuffer[u32],
+    path_map: PinnedBuffer[u32],
+    type_key_map: PinnedBuffer[u32],
+    bytes_map: PinnedBuffer[u32],
+
+    // Telemetry counters.
+    dedup_hits: u64,
+    probe_steps: u64,
+    rehash_count: u64,
+}
+
+impl InternPool {
+    /// Create a new `InternPool` whose slab segments and index tables are charged to `t1_ledger`.
+    pub fn new(move t1_ledger: MemLedger, segment_bytes: i64) -> Result[InternPool, InternErr] {
+        if segment_bytes < 1024 || segment_bytes > MAX_INTERN_SEGMENT_BYTES {
+            return Err(InternErr.InvalidArgument)
+        }
+        let seg_addrs = PinnedBuffer[i64].with_ledger(t1_ledger.retain(), 16, 0)
+            catch { return Err(InternErr.OutOfMemory) }
+        let seg_caps = PinnedBuffer[i64].with_ledger(t1_ledger.retain(), 16, 0)
+            catch { return Err(InternErr.OutOfMemory) }
+        let entries = PinnedBuffer[InternEntry].with_ledger(t1_ledger.retain(), 64, 0)
+            catch { return Err(InternErr.OutOfMemory) }
+        let slots = PinnedBuffer[u32].try_zeroed_with_ledger(t1_ledger.retain(), MIN_HASH_CAP, 0)
+            catch { return Err(InternErr.OutOfMemory) }
+        let str_map = PinnedBuffer[u32].with_ledger(t1_ledger.retain(), 64, 0)
+            catch { return Err(InternErr.OutOfMemory) }
+        let path_map = PinnedBuffer[u32].with_ledger(t1_ledger.retain(), 32, 0)
+            catch { return Err(InternErr.OutOfMemory) }
+        let type_key_map = PinnedBuffer[u32].with_ledger(t1_ledger.retain(), 32, 0)
+            catch { return Err(InternErr.OutOfMemory) }
+        let bytes_map = PinnedBuffer[u32].with_ledger(t1_ledger.retain(), 32, 0)
+            catch { return Err(InternErr.OutOfMemory) }
+
+        return Ok(InternPool {
+            ledger: move t1_ledger,
+            segment_bytes: segment_bytes,
+            seg_addrs: move seg_addrs,
+            seg_caps: move seg_caps,
+            cur_seg_used: 0,
+            total_slab_used: 0,
+            total_slab_cap: 0,
+            entries: move entries,
+            slots: move slots,
+            hash_cap: MIN_HASH_CAP,
+            str_map: move str_map,
+            path_map: move path_map,
+            type_key_map: move type_key_map,
+            bytes_map: move bytes_map,
+            dedup_hits: 0,
+            probe_steps: 0,
+            rehash_count: 0,
+        })
+    }
+
+    pub fn with_default_segments(move t1_ledger: MemLedger) -> Result[InternPool, InternErr] {
+        return InternPool.new(move t1_ledger, DEFAULT_INTERN_SEGMENT_BYTES)
+    }
+
+    /// Allocate `len` contiguous bytes inside the append-only slab segments.
+    /// Existing segment addresses are never invalidated or moved.
+    fn alloc_slab(mut self, len: i64) -> Result[i64, InternErr] {
+        if len <= 0 { return Ok(0) }
+        let seg_count = self.seg_addrs.len()
+        if seg_count > 0 {
+            let last_idx = seg_count - 1
+            let last_addr = self.seg_addrs.get(last_idx) ?? 0
+            let last_cap = self.seg_caps.get(last_idx) ?? 0
+            if self.cur_seg_used + len <= last_cap {
+                let dst = last_addr + self.cur_seg_used
+                self.cur_seg_used += len
+                self.total_slab_used += len
+                return Ok(dst)
+            }
+        }
+
+        // Need a new slab segment charged to T1 ledger.
+        let new_cap = if len > self.segment_bytes { len } else { self.segment_bytes }
+        let _ = self.ledger.try_charge(new_cap) catch { return Err(InternErr.BudgetExceeded) }
+        let raw = __alloc_state(new_cap)
+        if raw == 0 {
+            self.ledger.uncharge(new_cap)
+            return Err(InternErr.OutOfMemory)
+        }
+        self.seg_addrs.try_push(raw) catch {
+            __free_sized(raw, new_cap)
+            self.ledger.uncharge(new_cap)
+            return Err(InternErr.OutOfMemory)
+        }
+        self.seg_caps.try_push(new_cap) catch {
+            let _ = self.seg_addrs.resize(seg_count, 0)
+            __free_sized(raw, new_cap)
+            self.ledger.uncharge(new_cap)
+            return Err(InternErr.OutOfMemory)
+        }
+        self.cur_seg_used = len
+        self.total_slab_used += len
+        self.total_slab_cap += new_cap
+        return Ok(raw)
+    }
+
+    fn rehash(mut self, new_cap_raw: i64) -> Result[void, InternErr] {
+        let new_cap = next_pow2(new_cap_raw)
+        let mut new_slots = PinnedBuffer[u32].try_zeroed_with_ledger(self.ledger.retain(), new_cap, 0)
+            catch { return Err(InternErr.OutOfMemory) }
+        let mask = builtin.lossy_to[u64](new_cap - 1)
+        let n = self.entries.len()
+        let entry_slice = self.entries.as_slice()
+        let slot_slice = new_slots.as_mut_slice()
+        let mut i: i64 = 0
+        while i < n {
+            let h = entry_slice[i].hash
+            let mut idx = builtin.lossy_to[i64](h & mask)
+            while slot_slice[idx] != 0 {
+                idx = (idx + 1) & (new_cap - 1)
+            }
+            slot_slice[idx] = builtin.truncate[u32](i + 1)
+            i += 1
+        }
+        self.slots = move new_slots
+        self.hash_cap = new_cap
+        self.rehash_count += 1
+        return Ok(void)
+    }
+
+    fn find_slot_with_steps(self, tag: u8, data: []u8, hash: u64) -> (Option[u32], u64) {
+        let mask = builtin.lossy_to[u64](self.hash_cap - 1)
+        let mut idx = builtin.lossy_to[i64](hash & mask)
+        let slots = self.slots.as_slice()
+        let entries = self.entries.as_slice()
+        let tag_u32 = builtin.to[u32](tag)
+        let mut steps: u64 = 0
+        while true {
+            steps += 1
+            let slot_val = slots[idx]
+            if slot_val == 0 {
+                return (None, steps)
+            }
+            let entry_idx = builtin.to[i64](slot_val - 1)
+            let e = entries[entry_idx]
+            if e.tag == tag_u32 && e.hash == hash && bytes_equal_raw(e.data_addr, builtin.to[i64](e.len), data) {
+                return (Some(e.local_id), steps)
+            }
+            idx = (idx + 1) & (self.hash_cap - 1)
+        }
+        return (None, steps)
+    }
+
+    fn lookup_tagged(self, tag: u8, data: []u8) -> Option[u32] {
+        let hash = hash_tagged_bytes(tag, data)
+        let mask = builtin.lossy_to[u64](self.hash_cap - 1)
+        let mut idx = builtin.lossy_to[i64](hash & mask)
+        let slots = self.slots.as_slice()
+        let entries = self.entries.as_slice()
+        let tag_u32 = builtin.to[u32](tag)
+        while true {
+            let slot_val = slots[idx]
+            if slot_val == 0 {
+                return None
+            }
+            let entry_idx = builtin.to[i64](slot_val - 1)
+            let e = entries[entry_idx]
+            if e.tag == tag_u32 && e.hash == hash && bytes_equal_raw(e.data_addr, builtin.to[i64](e.len), data) {
+                return Some(e.local_id)
+            }
+            idx = (idx + 1) & (self.hash_cap - 1)
+        }
+        return None
+    }
+
+    fn intern_tagged(mut self, tag: u8, data: []u8) -> Result[u32, InternErr] {
+        let len = data.len()
+        if len > 0x7fffffff { return Err(InternErr.CapacityExceeded) }
+        let hash = hash_tagged_bytes(tag, data)
+        let (found_opt, steps) = self.find_slot_with_steps(tag, data, hash)
+        self.probe_steps += steps
+        if let Some(existing_id) = found_opt {
+            self.dedup_hits += 1
+            return Ok(existing_id)
+        }
+
+        // Grow hash table before exceeding 0.7 load factor.
+        let next_count = self.entries.len() + 1
+        if next_count * 10 > self.hash_cap * 7 {
+            self.rehash(self.hash_cap * 2)?
+        }
+
+        let global_idx = self.entries.len()
+        if global_idx >= builtin.to[i64](INVALID_INTERN_ID) {
+            return Err(InternErr.CapacityExceeded)
+        }
+
+        // Determine deterministic local ID for this namespace.
+        let local_i64 = match tag {
+            TAG_STR => self.str_map.len(),
+            TAG_PATH => self.path_map.len(),
+            TAG_TYPE_KEY => self.type_key_map.len(),
+            _ => self.bytes_map.len(),
+        }
+        let local_id = builtin.truncate[u32](local_i64)
+        let global_u32 = builtin.truncate[u32](global_idx)
+
+        // Allocate immutable payload bytes inside append-only T1 slab segment.
+        let dst_addr = self.alloc_slab(len)?
+        copy_bytes_to_addr(dst_addr, data)
+
+        let entry = InternEntry {
+            data_addr: dst_addr,
+            len: builtin.truncate[u32](len),
+            local_id: local_id,
+            tag: builtin.to[u32](tag),
+            reserved: 0,
+            hash: hash,
+        }
+        self.entries.try_push(entry) catch { return Err(InternErr.OutOfMemory) }
+
+        let push_res = match tag {
+            TAG_STR => self.str_map.try_push(global_u32),
+            TAG_PATH => self.path_map.try_push(global_u32),
+            TAG_TYPE_KEY => self.type_key_map.try_push(global_u32),
+            _ => self.bytes_map.try_push(global_u32),
+        }
+        push_res catch { return Err(InternErr.OutOfMemory) }
+
+        // Insert into open-addressing hash table.
+        let cap_m1 = self.hash_cap - 1
+        let mask = builtin.lossy_to[u64](cap_m1)
+        let mut idx = builtin.lossy_to[i64](hash & mask)
+        let slot_slice = self.slots.as_mut_slice()
+        while slot_slice[idx] != 0 {
+            idx = (idx + 1) & cap_m1
+        }
+        slot_slice[idx] = global_u32 + 1
+        return Ok(local_id)
+    }
+
+    // ── Public Intern / Lookup API ────────────────────────────────────────────
+
+    pub fn intern_str(mut self, s: String) -> Result[StrId, InternErr] {
+        let raw = self.intern_tagged(TAG_STR, s.as_bytes())?
+        return Ok(StrId { raw: raw })
+    }
+
+    pub fn intern_str_bytes(mut self, b: []u8) -> Result[StrId, InternErr] {
+        let raw = self.intern_tagged(TAG_STR, b)?
+        return Ok(StrId { raw: raw })
+    }
+
+    pub fn intern_path(mut self, p: String) -> Result[PathId, InternErr] {
+        let raw = self.intern_tagged(TAG_PATH, p.as_bytes())?
+        return Ok(PathId { raw: raw })
+    }
+
+    pub fn intern_path_bytes(mut self, b: []u8) -> Result[PathId, InternErr] {
+        let raw = self.intern_tagged(TAG_PATH, b)?
+        return Ok(PathId { raw: raw })
+    }
+
+    pub fn intern_type_key(mut self, key: []u8) -> Result[TypeKeyId, InternErr] {
+        let raw = self.intern_tagged(TAG_TYPE_KEY, key)?
+        return Ok(TypeKeyId { raw: raw })
+    }
+
+    pub fn intern_bytes(mut self, b: []u8) -> Result[BytesId, InternErr] {
+        let raw = self.intern_tagged(TAG_BYTES, b)?
+        return Ok(BytesId { raw: raw })
+    }
+
+    pub fn lookup_str(self, s: String) -> Option[StrId] {
+        return match self.lookup_tagged(TAG_STR, s.as_bytes()) {
+            Some(id) => Some(StrId { raw: id }),
+            None => None,
+        }
+    }
+
+    pub fn lookup_path(self, p: String) -> Option[PathId] {
+        return match self.lookup_tagged(TAG_PATH, p.as_bytes()) {
+            Some(id) => Some(PathId { raw: id }),
+            None => None,
+        }
+    }
+
+    pub fn lookup_type_key(self, key: []u8) -> Option[TypeKeyId] {
+        return match self.lookup_tagged(TAG_TYPE_KEY, key) {
+            Some(id) => Some(TypeKeyId { raw: id }),
+            None => None,
+        }
+    }
+
+    pub fn lookup_bytes(self, b: []u8) -> Option[BytesId] {
+        return match self.lookup_tagged(TAG_BYTES, b) {
+            Some(id) => Some(BytesId { raw: id }),
+            None => None,
+        }
+    }
+
+    // ── Zero-Copy Borrowed Slice Accessors ────────────────────────────────────
+
+    fn get_entry_slice(self, global_idx: u32) -> Result[[]u8, InternErr] {
+        let idx = builtin.to[i64](global_idx)
+        let Some(e) = self.entries.get(idx) else { return Err(InternErr.InvalidId) }
+        let len = builtin.to[i64](e.len)
+        if len == 0 {
+            let empty: []mut u8 = __buffer_slice[u8](0, 0)
+            return Ok(empty)
+        }
+        let s: []mut u8 = __buffer_slice[u8](e.data_addr, len)
+        return Ok(s)
+    }
+
+    pub fn get_str_bytes(self, id: StrId) -> Result[[]u8, InternErr] {
+        if !id.is_valid() { return Err(InternErr.InvalidId) }
+        let Some(g) = self.str_map.get(builtin.to[i64](id.raw)) else { return Err(InternErr.InvalidId) }
+        return self.get_entry_slice(g)
+    }
+
+    pub fn get_path_bytes(self, id: PathId) -> Result[[]u8, InternErr] {
+        if !id.is_valid() { return Err(InternErr.InvalidId) }
+        let Some(g) = self.path_map.get(builtin.to[i64](id.raw)) else { return Err(InternErr.InvalidId) }
+        return self.get_entry_slice(g)
+    }
+
+    pub fn get_type_key_bytes(self, id: TypeKeyId) -> Result[[]u8, InternErr] {
+        if !id.is_valid() { return Err(InternErr.InvalidId) }
+        let Some(g) = self.type_key_map.get(builtin.to[i64](id.raw)) else { return Err(InternErr.InvalidId) }
+        return self.get_entry_slice(g)
+    }
+
+    pub fn get_bytes(self, id: BytesId) -> Result[[]u8, InternErr] {
+        if !id.is_valid() { return Err(InternErr.InvalidId) }
+        let Some(g) = self.bytes_map.get(builtin.to[i64](id.raw)) else { return Err(InternErr.InvalidId) }
+        return self.get_entry_slice(g)
+    }
+
+    pub fn get_str_len(self, id: StrId) -> Result[i64, InternErr] {
+        let s = self.get_str_bytes(id)?
+        return Ok(s.len())
+    }
+
+    pub fn stats(self) -> InternPoolStats {
+        return InternPoolStats {
+            total_entries: builtin.lossy_to[u64](self.entries.len()),
+            str_count: builtin.lossy_to[u64](self.str_map.len()),
+            path_count: builtin.lossy_to[u64](self.path_map.len()),
+            type_key_count: builtin.lossy_to[u64](self.type_key_map.len()),
+            bytes_count: builtin.lossy_to[u64](self.bytes_map.len()),
+            segment_count: builtin.lossy_to[u64](self.seg_addrs.len()),
+            slab_bytes_used: self.total_slab_used,
+            slab_bytes_capacity: self.total_slab_cap,
+            hash_table_cap: self.hash_cap,
+            dedup_hits: self.dedup_hits,
+            probe_steps: self.probe_steps,
+            rehash_count: self.rehash_count,
+        }
+    }
+}
+
+impl Drop for InternPool {
+    fn drop(move self) -> void {
+        let n = self.seg_addrs.len()
+        let mut i: i64 = 0
+        while i < n {
+            let addr = self.seg_addrs.get(i) ?? 0
+            let cap = self.seg_caps.get(i) ?? 0
+            if addr != 0 && cap > 0 {
+                __free_sized(addr, cap)
+                self.ledger.uncharge(cap)
+            }
+            i += 1
+        }
+    }
+}
