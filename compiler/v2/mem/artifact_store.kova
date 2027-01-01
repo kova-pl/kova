@@ -424,6 +424,9 @@ pub fn write_atomic_bytes(
     tag: String,
     data: []u8,
 ) -> Result[void, StoreErr] {
+    if rel_path.len() == 0 || root_dir.len() == 0 {
+        return Err(StoreErr.InvalidKey)
+    }
     let _ = fs.mkdir_all(tmp_dir_rel)
     let tmp_path = tmp_dir_rel + "/" + tag + "." + next_temp_suffix() + ".tmp"
     let file = File.open(fs, tmp_path, open_write_new_exclusive())
@@ -458,9 +461,7 @@ pub fn write_atomic_bytes(
         return Err(StoreErr.Io)
     }
     committed = true
-    if root_dir.len() > 0 {
-        sync_parent_dir(root_dir, rel_path)?
-    }
+    sync_parent_dir(root_dir, rel_path)?
     return Ok(void)
 }
 
@@ -635,10 +636,35 @@ impl ArtifactStore {
         return Ok(move ret)
     }
 
-    /// Convenience retrieve returning an owned `Bytes` copy (backed by `get_blob_lease`).
+    /// Retrieve an owned, BLAKE3-verified `Bytes` copy.
+    /// On mirror miss where T2 mirror admission fails (`BudgetExceeded`), still
+    /// returns the verified disk bytes without failing the read.
     pub fn get_blob(mut self, digest: ContentDigest) -> Result[Bytes, StoreErr] {
-        let lease = self.get_blob_lease(digest)?
-        return bytes_from_slice(lease.as_slice())
+        self.gets += 1
+        if let Some(move lease) = self.mirror_lookup_lease(digest) {
+            self.mirror_hits += 1
+            return bytes_from_slice(lease.as_slice())
+        }
+        self.mirror_misses += 1
+        let rel_path = self.blob_rel_path(digest)
+        let bytes = self.fs.read_bytes(rel_path, ByteSize.b(self.config.max_blob_bytes))
+            catch { return Err(StoreErr.NotFound) }
+        let actual = digest_compute(bytes.as_slice())
+        if !digest_eq(actual, digest) {
+            self.corrupt_rejects += 1
+            return Err(StoreErr.DigestMismatch)
+        }
+        // Best-effort mirror insert; T2 budget exhaustion must NOT fail disk reads.
+        let est_charge = bytes.len() + 4160
+        if est_charge <= self.config.mirror_hard_bytes &&
+           self.mirror_used_bytes + est_charge > self.config.mirror_hard_bytes {
+            let target = self.config.mirror_soft_bytes - est_charge
+            self.evict_mirror_until(if target > 0 { target } else { 0 })
+        }
+        if let Ok(move pub_slice) = PublishedSlice[u8].publish(bytes.as_slice(), self.mirror_ledger.retain(), self.gets) {
+            self.mirror_insert_published(digest, move pub_slice)
+        }
+        return Ok(move bytes)
     }
 
     pub fn has_blob(self, digest: ContentDigest) -> bool {
@@ -806,14 +832,23 @@ pub struct KsysLazyReader {
     file: File,
     file_size: u64,
     header: KsysHeader,
+    full_checksum_verified: bool,
     manifest_loaded: bool,
     manifest_bytes: Bytes,
-    bytes_read: u64,
+    header_bytes_read: u64,
+    manifest_bytes_read: u64,
+    payload_bytes_read: u64,
+    checksum_bytes_read: u64,
 }
 
 impl KsysLazyReader {
-    /// Lazily open a `KSYS1` v2 bundle.
-    /// Reads **ONLY the 152-byte header** from disk and validates section layout.
+    /// Open a `KSYS1` v2 bundle fail-closed:
+    ///   - Reads the 152-byte header and validates section layout + non-zero digests.
+    ///   - Immediately verifies the canonical full-bundle FNV64 `manifest_digest`
+    ///     so any tampered header field (including `std_source_digest`), manifest byte,
+    ///     or payload byte is rejected at `open()`.
+    ///   - Does NOT eagerly deserialize manifest tables or module payloads;
+    ///     `manifest_loaded` remains `false` and `payload_bytes_read == 0`.
     pub fn open(fs: OsFs, rel_path: String) -> Result[KsysLazyReader, StoreErr] {
         let file = File.open(fs, rel_path, open_read_only())
             catch { return Err(StoreErr.NotFound) }
@@ -828,39 +863,60 @@ impl KsysLazyReader {
             return Err(StoreErr.Truncated)
         }
         let header = parse_ksys_header(hdr_bytes.as_slice(), file_size)?
-        return Ok(KsysLazyReader {
+
+        let mut reader = KsysLazyReader {
             file: move file,
             file_size: file_size,
             header: header,
+            full_checksum_verified: false,
             manifest_loaded: false,
             manifest_bytes: Bytes.new(),
-            bytes_read: builtin.lossy_to[u64](hdr_bytes.len()),
-        })
+            header_bytes_read: builtin.lossy_to[u64](hdr_bytes.len()),
+            manifest_bytes_read: 0,
+            payload_bytes_read: 0,
+            checksum_bytes_read: 0,
+        }
+        reader.verify_full_checksum()?
+        reader.full_checksum_verified = true
+        return Ok(move reader)
     }
 
     pub fn header(self) -> KsysHeader { return self.header }
     pub fn file_size(self) -> u64 { return self.file_size }
-    pub fn bytes_read(self) -> u64 { return self.bytes_read }
     pub fn is_manifest_loaded(self) -> bool { return self.manifest_loaded }
+    pub fn is_checksum_verified(self) -> bool { return self.full_checksum_verified }
+    pub fn header_bytes_read(self) -> u64 { return self.header_bytes_read }
+    pub fn manifest_bytes_read(self) -> u64 { return self.manifest_bytes_read }
+    pub fn payload_bytes_read(self) -> u64 { return self.payload_bytes_read }
+    pub fn checksum_bytes_read(self) -> u64 { return self.checksum_bytes_read }
+    /// Deserialized section bytes read (`header + manifest + payload`, excluding checksum scan).
+    pub fn bytes_read(self) -> u64 {
+        return self.header_bytes_read + self.manifest_bytes_read + self.payload_bytes_read
+    }
 
-    /// Stream-verify the canonical full-bundle FNV64 `manifest_digest`
+    /// Verify the canonical full-bundle FNV64 `manifest_digest`
     /// (`compiler/kova_std_sysroot.kova:ksys_compute_manifest_fnv64`).
-    pub fn verify_full_checksum(self) -> Result[void, StoreErr] {
+    pub fn verify_full_checksum(mut self) -> Result[void, StoreErr] {
         let raw = self.file.pread(0, ByteSize.b(self.file_size))
             catch { return Err(StoreErr.Io) }
         if builtin.lossy_to[u64](raw.len()) != self.file_size {
             return Err(StoreErr.Truncated)
         }
+        self.checksum_bytes_read += self.file_size
         let actual = ksys_compute_manifest_fnv64(raw.as_slice())
         if actual != self.header.manifest_digest {
             return Err(StoreErr.DigestMismatch)
         }
+        self.full_checksum_verified = true
         return Ok(void)
     }
 
     /// Lazily read ONLY the manifest tables `[KSYS_HEADER_SIZE .. exports_sec_off]`,
     /// verify the BLAKE3-256 digest, and run full Stage C directory validation.
     pub fn load_manifest(mut self) -> Result[void, StoreErr] {
+        if !self.full_checksum_verified {
+            self.verify_full_checksum()?
+        }
         if self.manifest_loaded { return Ok(void) }
         let start = builtin.bitcast[u64](KSYS_HEADER_SIZE)
         let end = self.header.exports_sec_off
@@ -873,7 +929,7 @@ impl KsysLazyReader {
         if builtin.lossy_to[u64](mbytes.len()) != len {
             return Err(StoreErr.Truncated)
         }
-        self.bytes_read += len
+        self.manifest_bytes_read += len
 
         // Fail-closed BLAKE3-256 verification over manifest tables.
         if (self.header.flags & KSYS_FLAG_HAS_BLAKE3) != 0 {
@@ -1060,8 +1116,11 @@ impl KsysLazyReader {
         return Ok(out.to_str() catch { "" })
     }
 
-    /// Lazily read ONLY the requested module's exports payload via `pread`
-    /// and verify its canonical length-prefixed FNV64 digest.
+    /// Lazily read ONLY the requested module's exports sidecar payload via `pread`.
+    /// Byte integrity is already authenticated by the verified full-bundle KSYS1
+    /// `manifest_digest` (matching `compiler/kova_std_sysroot.kova:1059` where
+    /// `entry.exports_digest` stores the decoded sidecar metadata digest rather than
+    /// the raw payload FNV64).
     pub fn read_module_exports(mut self, mod_idx: u32) -> Result[Bytes, StoreErr] {
         let row = self.read_module_row(mod_idx)?
         let data = self.file.pread(row.exports_offset, ByteSize.b(row.exports_length))
@@ -1069,11 +1128,23 @@ impl KsysLazyReader {
         if builtin.lossy_to[u64](data.len()) != row.exports_length {
             return Err(StoreErr.Truncated)
         }
-        self.bytes_read += row.exports_length
-        if ksys_query_hash_bytes_fnv64(data.as_slice()) != row.exports_digest {
+        self.payload_bytes_read += row.exports_length
+        return Ok(move data)
+    }
+
+    /// Lazily read a module's exports sidecar and verify the decoded sidecar's
+    /// semantic `exports_digest` matches the KSYS1 directory entry
+    /// (exact match with `compiler/kova_std_sysroot.kova:1059`).
+    pub fn read_module_exports_with_expected_digest(
+        mut self,
+        mod_idx: u32,
+        sidecar_exports_digest: u64,
+    ) -> Result[Bytes, StoreErr] {
+        let row = self.read_module_row(mod_idx)?
+        if sidecar_exports_digest == 0 || sidecar_exports_digest != row.exports_digest {
             return Err(StoreErr.DigestMismatch)
         }
-        return Ok(move data)
+        return self.read_module_exports(mod_idx)
     }
 
     /// Lazily read ONLY the requested module's CBPIR payload via `pread`
@@ -1085,7 +1156,7 @@ impl KsysLazyReader {
         if builtin.lossy_to[u64](data.len()) != row.cbpir_length {
             return Err(StoreErr.Truncated)
         }
-        self.bytes_read += row.cbpir_length
+        self.payload_bytes_read += row.cbpir_length
         if ksys_query_hash_bytes_fnv64(data.as_slice()) != row.cbpir_digest {
             return Err(StoreErr.DigestMismatch)
         }
@@ -1139,10 +1210,13 @@ impl KsysBundleBuilder {
         return Ok(void)
     }
 
-    pub fn add_module(
+    /// Add a module with an explicit canonical sidecar `exports_digest`
+    /// (matching `compiler/kova_std_sysroot.kova:976,1059`).
+    pub fn add_module_with_exports_digest(
         mut self,
         name: String,
         dep_indices: []u32,
+        exports_digest: u64,
         hir_digest: u64,
         exports_payload: []u8,
         cbpir_payload: []u8,
@@ -1150,7 +1224,7 @@ impl KsysBundleBuilder {
     ) -> Result[u32, StoreErr] {
         let nb = name.as_bytes()
         validate_module_name_bytes(nb)?
-        if self.std_source_digest == 0 || hir_digest == 0 {
+        if self.std_source_digest == 0 || exports_digest == 0 || hir_digest == 0 {
             return Err(StoreErr.InvalidHeader)
         }
         if exports_payload.len() == 0 || cbpir_payload.len() == 0 {
@@ -1197,7 +1271,6 @@ impl KsysBundleBuilder {
         KsysBundleBuilder.pad8(self.exports_sec)?
         let exp_rel = builtin.lossy_to[u64](self.exports_sec.len())
         let exp_len = builtin.lossy_to[u64](exports_payload.len())
-        let exp_digest = ksys_query_hash_bytes_fnv64(exports_payload)
         self.exports_sec.append_slice(exports_payload) catch { return Err(StoreErr.Io) }
 
         KsysBundleBuilder.pad8(self.cbpir_sec)?
@@ -1214,13 +1287,34 @@ impl KsysBundleBuilder {
             hir_digest: hir_digest,
             exports_off_rel: exp_rel,
             exports_len: exp_len,
-            exports_digest: exp_digest,
+            exports_digest: exports_digest,
             cbpir_off_rel: cbpir_rel,
             cbpir_len: cbpir_len,
             cbpir_digest: cbpir_digest,
             experimental: if experimental { 1 } else { 0 },
         })
         return Ok(idx)
+    }
+
+    pub fn add_module(
+        mut self,
+        name: String,
+        dep_indices: []u32,
+        hir_digest: u64,
+        exports_payload: []u8,
+        cbpir_payload: []u8,
+        experimental: bool,
+    ) -> Result[u32, StoreErr] {
+        let exp_digest = ksys_query_hash_bytes_fnv64(exports_payload)
+        return self.add_module_with_exports_digest(
+            name,
+            dep_indices,
+            exp_digest,
+            hir_digest,
+            exports_payload,
+            cbpir_payload,
+            experimental,
+        )
     }
 
     pub fn build(self) -> Result[Bytes, StoreErr] {
@@ -1363,13 +1457,19 @@ impl KsysBundleBuilder {
         return Ok(move out)
     }
 
-    pub fn write_atomic_with_sync(self, fs: OsFs, root_dir: String, tmp_dir_rel: String, rel_path: String) -> Result[u64, StoreErr] {
+    /// Build and atomically publish the KSYS1 bundle with unconditional parent-dir `fsync`.
+    pub fn write_atomic(
+        self,
+        fs: OsFs,
+        root_dir: String,
+        tmp_dir_rel: String,
+        rel_path: String,
+    ) -> Result[u64, StoreErr] {
+        if root_dir.len() == 0 {
+            return Err(StoreErr.InvalidKey)
+        }
         let bundle = self.build()?
         write_atomic_bytes(fs, root_dir, tmp_dir_rel, rel_path, "ksys1", bundle.as_slice())?
         return Ok(builtin.lossy_to[u64](bundle.len()))
-    }
-
-    pub fn write_atomic(self, fs: OsFs, tmp_dir_rel: String, rel_path: String) -> Result[u64, StoreErr] {
-        return self.write_atomic_with_sync(fs, "", tmp_dir_rel, rel_path)
     }
 }

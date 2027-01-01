@@ -177,10 +177,23 @@ fn test_charge_guard_transfer_and_quota_handoff() -> void {
             return
         }
         check_ok(adopted.charged_bytes() == 2048, "adopted 2048")
+        // Cross-tier mismatch MUST be rejected fail-closed!
+        check_ok(mgr.adopt_quota_charge(MemoryTier.T4_WorkerScratch, q, 0).is_err(), "cross-tier quota adopt rejected")
         let _ = q.release_all()
         check_ok(mgr.tier_stats(MemoryTier.T3_RequestEphemeral).used_bytes == 2048, "adopted charge remains live")
     }
     check_ok(mgr.tier_stats(MemoryTier.T3_RequestEphemeral).used_bytes == 0, "adopted charge dropped cleanly")
+
+    // Cross-manager quota mismatch MUST be rejected fail-closed!
+    let mgr_other = MemManager.default() catch { check_ok(false, "mgr_other failed"); return }
+    let mut q_other = mgr_other.quota_with_quantum(MemoryTier.T3_RequestEphemeral, 4096) catch {
+        check_ok(false, "q_other failed")
+        return
+    }
+    let _ = q_other.try_acquire(512) catch { check_ok(false, "q_other acquire"); return }
+    check_ok(mgr.adopt_quota_charge(MemoryTier.T3_RequestEphemeral, q_other, 512).is_err(), "cross-manager quota adopt rejected")
+    check_ok(q_other.used_bytes() == 512, "rejected cross-manager quota untouched")
+    let _ = q_other.release_all()
 
     // Admission gate.
     mgr.close_admission()

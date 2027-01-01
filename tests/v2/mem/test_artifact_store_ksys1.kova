@@ -133,6 +133,30 @@ fn test_artifact_store_zerocopy_mirror_and_corruption() -> void {
     check_ok(store.get_blob(digest_a).is_err(), "corrupted blob rejected fail-closed")
     check_ok(store.stats().corrupt_rejects == 1, "corrupt_rejects incremented")
 
+    // Fallback disk read: when T2 mirror budget cannot admit an oversized blob,
+    // `get_blob()` STILL returns the verified disk Bytes, while `get_blob_lease()` rejects!
+    let mut big_ok: [3000]u8 = [0x7e; 3000]
+    let d_big = store.put_blob(big_ok) catch { check_ok(false, "put big_ok"); return }
+    let mut tiny_cfg = default_budget_config()
+    tiny_cfg.mirror_soft_bytes = 256
+    tiny_cfg.mirror_hard_bytes = 512
+    let tiny_mgr = MemManager.create(tiny_cfg) catch { check_ok(false, "tiny_mgr"); return }
+    let tiny_scfg = StoreConfig {
+        max_blob_bytes: 1048576,
+        mirror_soft_bytes: 256,
+        mirror_hard_bytes: 512,
+        max_mirror_entry_bytes: 4096,
+    }
+    let mut tiny_store = ArtifactStore.open(root, tiny_scfg, tiny_mgr.mirror_ledger()) catch {
+        check_ok(false, "tiny_store"); return
+    }
+    let fallback_bytes = tiny_store.get_blob(d_big) catch {
+        check_ok(false, "get_blob must succeed via disk fallback when mirror T2 is full")
+        return
+    }
+    check_ok(slices_equal(fallback_bytes.as_slice(), big_ok), "disk fallback bytes exact")
+    check_ok(tiny_store.get_blob_lease(d_big).is_err(), "get_blob_lease rejects when T2 mirror cannot admit")
+
     let _ = tmpfs.remove_all(sub)
 }
 
@@ -179,24 +203,30 @@ fn test_ksys1_canonical_checksums_stage_c_and_lazy_open() -> void {
 
     let m0 = b.add_module("std.core", deps_empty, 111, exp0, cbp0, false) catch { check_ok(false, "add m0"); return }
     let m1 = b.add_module("std.mem", deps_1, 222, exp1, cbp1, false) catch { check_ok(false, "add m1"); return }
-    let m2 = b.add_module("std.exp", deps_2, 333, exp2, cbp2, true) catch { check_ok(false, "add m2"); return }
+    // Explicit canonical sidecar exports_digest (distinct from raw payload FNV64).
+    let sidecar_exp2_digest: u64 = 0xfeedfacecafebabe
+    let m2 = b.add_module_with_exports_digest("std.exp", deps_2, sidecar_exp2_digest, 333, exp2, cbp2, true) catch { check_ok(false, "add m2"); return }
     check_ok(m0 == 0 && m1 == 1 && m2 == 2, "sequential module indices")
 
-    let bundle_bytes = b.write_atomic_with_sync(fs, root, "tmp", "std.sysroot") catch {
+    // Empty root_dir MUST be rejected so parent-dir fsync is never skipped!
+    check_ok(b.write_atomic(fs, "", "tmp", "std.sysroot").is_err(), "empty root_dir rejected")
+    let bundle_bytes = b.write_atomic(fs, root, "tmp", "std.sysroot") catch {
         check_ok(false, "write_atomic sysroot failed")
         return
     }
     check_ok(bundle_bytes > 24576, "bundle contains >24 KiB payloads")
 
-    // Verify lazy open reads ONLY the 152-byte header!
+    // Verify open() enforces full-bundle checksum while staying lazily unhydrated!
     let mut reader = KsysLazyReader.open(fs, "std.sysroot") catch {
         check_ok(false, "KsysLazyReader.open failed")
         return
     }
-    check_ok(reader.bytes_read() == builtin.bitcast[u64](KSYS_HEADER_SIZE), "open read ONLY 152-byte header")
+    check_ok(reader.is_checksum_verified(), "full-bundle checksum verified on open")
+    check_ok(reader.header_bytes_read() == builtin.bitcast[u64](KSYS_HEADER_SIZE), "header read == 152")
+    check_ok(reader.payload_bytes_read() == 0, "zero payload bytes deserialized on open")
+    check_ok(reader.bytes_read() == builtin.bitcast[u64](KSYS_HEADER_SIZE), "open deserialized ONLY 152-byte header")
     check_ok(!reader.is_manifest_loaded(), "manifest not loaded on open")
     check_ok(reader.header().module_count == 3, "header module_count == 3")
-    check_ok(reader.verify_full_checksum().is_ok(), "canonical full-bundle manifest FNV64 verified")
 
     // Load manifest tables ONLY — zero payload bytes read!
     reader.load_manifest() catch {
@@ -205,6 +235,7 @@ fn test_ksys1_canonical_checksums_stage_c_and_lazy_open() -> void {
     }
     let after_manifest = reader.bytes_read()
     check_ok(after_manifest == reader.header().exports_sec_off, "manifest load read ZERO payload bytes")
+    check_ok(reader.payload_bytes_read() == 0, "payload_bytes_read still 0 after manifest load")
     check_ok(after_manifest < 1024, "manifest tables compact (< 1 KiB)")
 
     let n0 = reader.read_module_name(0) catch { check_ok(false, "name 0"); return }
@@ -213,13 +244,22 @@ fn test_ksys1_canonical_checksums_stage_c_and_lazy_open() -> void {
     check_ok(n2 == "std.exp", "module 2 name exact")
     let r2 = reader.read_module_row(2) catch { check_ok(false, "row 2"); return }
     check_ok(r2.experimental == 1, "module 2 experimental flag == 1")
+    check_ok(r2.exports_digest == sidecar_exp2_digest, "explicit sidecar exports_digest preserved")
     check_ok(r2.cbpir_digest == ksys_query_hash_bytes_fnv64(cbp2), "canonical length-prefixed CBPIR digest")
     check_ok(reader.bytes_read() == after_manifest, "metadata queries read zero payload bytes")
+
+    // Verify sidecar exports_digest check parity (matches kova_std_sysroot.kova:1059).
+    let got_exp2 = reader.read_module_exports_with_expected_digest(2, sidecar_exp2_digest) catch {
+        check_ok(false, "read_module_exports_with_expected_digest failed")
+        return
+    }
+    check_ok(slices_equal(got_exp2.as_slice(), exp2), "module 2 sidecar exports exact")
+    check_ok(reader.read_module_exports_with_expected_digest(2, 0x1234).is_err(), "mismatched sidecar exports_digest rejected")
 
     // Lazily read ONLY module 1 exports!
     let got_exp1 = reader.read_module_exports(1) catch { check_ok(false, "read_module_exports 1"); return }
     check_ok(slices_equal(got_exp1.as_slice(), exp1), "module 1 exports exact")
-    check_ok(reader.bytes_read() == after_manifest + 4096, "read ONLY requested 4096-byte payload")
+    check_ok(reader.payload_bytes_read() == 8192, "only 2 requested 4096-byte exports read")
 
     // Lazily read module 2 cbpir!
     let got_cbp2 = reader.read_module_cbpir(2) catch { check_ok(false, "read_module_cbpir 2"); return }
@@ -253,27 +293,29 @@ fn test_ksys1_canonical_checksums_stage_c_and_lazy_open() -> void {
     fs.write_bytes_atomic("bad_ver.sysroot", bad_ver) catch { check_ok(false, "write bad_ver"); return }
     check_ok(KsysLazyReader.open(fs, "bad_ver.sysroot").is_err(), "bad version rejected")
 
-    // 4. Corrupt manifest byte (BLAKE3 + manifest_digest mismatch)
+    // 4. Corrupt manifest byte rejected immediately at open() via full-bundle checksum!
     let mut bad_man = Bytes.with_capacity(raw.len())
     let _ = bad_man.append_slice(raw.as_slice())
     bad_man.as_mut_slice()[KSYS_HEADER_SIZE + 1] = bad_man.as_slice()[KSYS_HEADER_SIZE + 1] ^ 0x55
     fs.write_bytes_atomic("bad_man.sysroot", bad_man) catch { check_ok(false, "write bad_man"); return }
-    let mut r_bad_man = KsysLazyReader.open(fs, "bad_man.sysroot") catch { check_ok(false, "open bad_man"); return }
-    check_ok(r_bad_man.verify_full_checksum().is_err(), "corrupt manifest FNV64 rejected")
-    check_ok(r_bad_man.load_manifest().is_err(), "corrupt manifest BLAKE3 rejected")
+    check_ok(KsysLazyReader.open(fs, "bad_man.sysroot").is_err(), "corrupt manifest rejected at open()")
 
-    // 5. Corrupt payload byte (full-bundle FNV64 + lazy read FNV64 both reject!)
+    // 5. Corrupt payload byte rejected immediately at open() via full-bundle checksum!
     let mut bad_pay = Bytes.with_capacity(raw.len())
     let _ = bad_pay.append_slice(raw.as_slice())
     let pay_idx = builtin.lossy_to[i64](reader.header().exports_sec_off) + 10
     bad_pay.as_mut_slice()[pay_idx] = bad_pay.as_slice()[pay_idx] ^ 0xaa
     fs.write_bytes_atomic("bad_pay.sysroot", bad_pay) catch { check_ok(false, "write bad_pay"); return }
-    let mut r_bad_pay = KsysLazyReader.open(fs, "bad_pay.sysroot") catch { check_ok(false, "open bad_pay"); return }
-    check_ok(r_bad_pay.verify_full_checksum().is_err(), "corrupt payload fails canonical manifest_digest")
-    check_ok(r_bad_pay.load_manifest().is_ok(), "manifest tables still valid when only payload corrupt")
-    check_ok(r_bad_pay.read_module_exports(0).is_err(), "corrupt payload FNV64 rejected")
+    check_ok(KsysLazyReader.open(fs, "bad_pay.sysroot").is_err(), "corrupt payload rejected at open()")
 
-    // 6. Zero manifest_digest rejected fail-closed at open()
+    // 6. Corrupt header field (`std_source_digest` at offset 16) rejected at open()!
+    let mut bad_src = Bytes.with_capacity(raw.len())
+    let _ = bad_src.append_slice(raw.as_slice())
+    bad_src.as_mut_slice()[16] = bad_src.as_slice()[16] ^ 0x01
+    fs.write_bytes_atomic("bad_src.sysroot", bad_src) catch { check_ok(false, "write bad_src"); return }
+    check_ok(KsysLazyReader.open(fs, "bad_src.sysroot").is_err(), "corrupt std_source_digest rejected at open()")
+
+    // 7. Zero manifest_digest rejected fail-closed at open()
     let mut bad_zero = Bytes.with_capacity(raw.len())
     let _ = bad_zero.append_slice(raw.as_slice())
     let mut zi: i64 = 24

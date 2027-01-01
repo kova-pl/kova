@@ -2,6 +2,7 @@
 """CTest runner for Compiler v2 SW1 MemManager & ArtifactStore test suite."""
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,10 +19,50 @@ TESTS = [
 ]
 
 
+def resolve_kova_bin() -> str:
+    exe_name = "kova.exe" if os.name == "nt" else "kova"
+    env_bin = os.environ.get("KOVA_BIN")
+    if env_bin:
+        return env_bin
+    build_dir = os.environ.get("KOVA_BUILD_DIR")
+    if build_dir:
+        cand = Path(build_dir) / exe_name
+        if cand.is_file():
+            return str(cand)
+    which_bin = shutil.which("kova")
+    if which_bin:
+        return which_bin
+    repo_build = REPO_ROOT / "build" / exe_name
+    if repo_build.is_file():
+        return str(repo_build)
+    print(
+        "ERROR: Could not locate kova compiler binary. "
+        "Set KOVA_BIN, set KOVA_BUILD_DIR, or ensure `kova` is on PATH.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+
+def resolve_rt_lib(kova_bin: str) -> str | None:
+    env_rt = os.environ.get("KOVA_RT_LIB")
+    if env_rt:
+        return env_rt
+    rt_name = "kova_rt.lib" if os.name == "nt" else "libkova_rt.a"
+    build_dir = os.environ.get("KOVA_BUILD_DIR")
+    if build_dir:
+        cand = Path(build_dir) / rt_name
+        if cand.is_file():
+            return str(cand)
+    beside = Path(kova_bin).resolve().parent / rt_name
+    if beside.is_file():
+        return str(beside)
+    return None
+
+
 def main() -> int:
-    kova_bin = os.environ.get("KOVA_BIN", "/tmp/bld-053-int/kova")
+    kova_bin = resolve_kova_bin()
     std_dir = os.environ.get("KOVA_STD_DIR", str(REPO_ROOT / "std"))
-    rt_lib = os.environ.get("KOVA_RT_LIB", "/tmp/bld-053-int/libkova_rt.a")
+    rt_lib = resolve_rt_lib(kova_bin)
 
     failures = 0
     with tempfile.TemporaryDirectory(prefix="kova_sw1_") as tmpdir:
@@ -29,7 +70,8 @@ def main() -> int:
         env = os.environ.copy()
         env["KOVA_SOURCE_ROOT"] = str(REPO_ROOT)
         env["KOVA_STD_DIR"] = std_dir
-        env["KOVA_RT_LIB"] = rt_lib
+        if rt_lib:
+            env["KOVA_RT_LIB"] = rt_lib
         env["KOVA_TEST_TMPDIR"] = canonical_tmp
 
         for name in TESTS:

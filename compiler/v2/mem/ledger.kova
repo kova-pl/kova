@@ -14,6 +14,7 @@ package compiler.v2.mem.ledger
 
 import rt.atomic.{atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
 import std.bytes.bytesize.{ByteSize}
+import std.internal.rt.{keel_resource_next_incarnation}
 import std.mem.ledger.{MemLedger, LedgerQuota, LedgerErr, LedgerStats, PressureLevel as StdPressureLevel}
 import std.mem.pinned_buffer.{PinnedBuffer}
 
@@ -489,10 +490,48 @@ impl RequestMemory {
     pub fn scratch_ledger(self) -> MemLedger { return self.scratch.retain() }
 }
 
+// ── Tier-Bound Wholesale Quota Ticket ─────────────────────────────────────────
+
+/// Wholesale `LedgerQuota` unforgeably bound to a specific `MemManager` instance
+/// and `MemoryTier`. Prevents cross-manager or cross-tier `adopt_quota_charge` misuse.
+@unique
+pub struct TierQuota {
+    manager_id: u64,
+    tier: MemoryTier,
+    inner: LedgerQuota,
+}
+
+impl TierQuota {
+    pub fn tier(self) -> MemoryTier { return self.tier }
+    pub fn manager_id(self) -> u64 { return self.manager_id }
+    pub fn reserved_bytes(self) -> i64 { return self.inner.reserved_bytes() }
+    pub fn used_bytes(self) -> i64 { return self.inner.used_bytes() }
+    pub fn slack_bytes(self) -> i64 { return self.inner.slack_bytes() }
+    pub fn base_quantum_bytes(self) -> i64 { return self.inner.base_quantum_bytes() }
+
+    pub fn try_acquire(mut self, bytes: i64) -> Result[void, MemErr] {
+        let _ = self.inner.try_acquire(bytes) catch |e| { return Err(map_ledger_err(e)) }
+        return Ok(void)
+    }
+
+    pub fn release(mut self, bytes: i64) -> void {
+        self.inner.release(bytes)
+    }
+
+    pub fn flush_unused(mut self) -> i64 {
+        return self.inner.flush_unused()
+    }
+
+    pub fn release_all(mut self) -> i64 {
+        return self.inner.release_all()
+    }
+}
+
 // ── Five-Tier MemManager ──────────────────────────────────────────────────────
 
 @unique
 pub struct MemManager {
+    manager_id: u64,
     config: TierBudgetConfig,
     root: MemLedger,
     t0: MemLedger,
@@ -599,6 +638,7 @@ impl MemManager {
         let init_cooldown: [6]u32 = [0; 6]
 
         return Ok(MemManager {
+            manager_id: unsafe { keel_resource_next_incarnation() },
             config: config,
             root: move root,
             t0: move t0,
@@ -756,31 +796,44 @@ impl MemManager {
         return LedgerChargeGuard.from_transferred_charge(ledger, bytes)
     }
 
-    /// Safely adopt `bytes` transferred out of a `LedgerQuota` backed by `tier`
-    /// into an RAII `LedgerChargeGuard` without double-charging.
+    /// Safely adopt `bytes` transferred out of a `TierQuota` into an RAII
+    /// `LedgerChargeGuard` without double-charging. Rejects cross-manager or
+    /// cross-tier quotas fail-closed BEFORE calling `transfer_out()`.
     pub fn adopt_quota_charge(
         self,
         tier: MemoryTier,
-        mut quota: LedgerQuota,
+        mut quota: TierQuota,
         bytes: i64,
     ) -> Result[LedgerChargeGuard, MemErr] {
         if self.closed { return Err(MemErr.Closed) }
-        let transferred = quota.transfer_out(bytes) catch |e| { return Err(map_ledger_err(e)) }
+        if quota.manager_id != self.manager_id ||
+           tier_domain_index(quota.tier) != tier_domain_index(tier) {
+            return Err(MemErr.GenerationMismatch)
+        }
+        let transferred = quota.inner.transfer_out(bytes) catch |e| { return Err(map_ledger_err(e)) }
         let ledger = self.tier_ledger(tier)
         return LedgerChargeGuard.from_transferred_charge(ledger, transferred)
     }
 
-    /// Create a worker-local wholesale `LedgerQuota` ticket for `tier`.
-    pub fn quota(self, tier: MemoryTier) -> Result[LedgerQuota, MemErr] {
+    /// Create a worker-local wholesale `TierQuota` ticket bound to `self` and `tier`.
+    pub fn quota(self, tier: MemoryTier) -> Result[TierQuota, MemErr] {
         if self.closed { return Err(MemErr.Closed) }
-        return Ok(self.tier_ledger(tier).quota())
+        return Ok(TierQuota {
+            manager_id: self.manager_id,
+            tier: tier,
+            inner: self.tier_ledger(tier).quota(),
+        })
     }
 
-    pub fn quota_with_quantum(self, tier: MemoryTier, quantum: i64) -> Result[LedgerQuota, MemErr] {
+    pub fn quota_with_quantum(self, tier: MemoryTier, quantum: i64) -> Result[TierQuota, MemErr] {
         if self.closed { return Err(MemErr.Closed) }
         let q = self.tier_ledger(tier).quota_with_quantum(to_byte_size(quantum)?)
             catch |e| { return Err(map_ledger_err(e)) }
-        return Ok(move q)
+        return Ok(TierQuota {
+            manager_id: self.manager_id,
+            tier: tier,
+            inner: move q,
+        })
     }
 
     pub fn open_workspace(self, id: u64) -> Result[WorkspaceMemory, MemErr] {
