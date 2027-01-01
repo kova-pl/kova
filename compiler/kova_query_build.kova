@@ -19,7 +19,9 @@ import llvm_ir_tv.{tv_resolve_effective_target}
 import stage1.pgo.kpgo_catalog.{kpgo_target, kpgo_add_runtime}
 import stage1.pgo.kpgo_codec_v2.{Profile, kpgo_encode_v2}
 import stage1.pgo.kpgo_codec_v2.{Target, kpgo_decode_v2}
-import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, cbpir_pgo_layout}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan}
+import stage1.pir.pgo_plan.{backend_pgo_plan}
+import stage1.pir.pgo_catalog.{pgo_read_header}
 import stage1.pgo.kpgo_ir.{match_image, PackagePgo, image_catalog, add_package, index_catalog, training_catalog, distribute}
 import stage1.opt.compiler_pgo_layout.{NativePgoLayout, native_linker, native_pgo_order}
 import stage1.direct_common.direct_types.{NativePlan}
@@ -5185,11 +5187,9 @@ fn qbuild_prepare_pgo(mut cfg: QbuildBackendConfig, db: QueryDb, graph: QbuildGr
     if let Some(wire) = cfg.pgo_use {
         let matched = match_image(wire, target, all)?
         defer matched.destroy()
-        image.mode = 3
-        for e in matched.evidence {
-            if !e.absent && e.lost == 0 && e.source == 1 { image.mode = 2; break }
-        }
-        let placements = cbpir_pgo_layout(all, matched, CBPIR_NONE)?
+        let backend = backend_pgo_plan(all, matched, CBPIR_NONE)?
+        image.mode = backend.image_mode()
+        let placements = backend.placements
         defer placements.drop()
         for row in placements {
             let f = all.functions.index_get(qdb_i64(row.id))
@@ -5206,6 +5206,10 @@ fn qbuild_prepare_pgo(mut cfg: QbuildBackendConfig, db: QueryDb, graph: QbuildGr
         }
     } else {
         let (catalog, caches) = training_catalog(all, offsets, target, cfg.pgo_build_id)?
+        let header = pgo_read_header(catalog)?
+        if header.size != catalog.len() || header.functions != all.functions.len() || header.sites != all.sites.len() {
+            return Err("kpgo: training catalog mismatch")
+        }
         image.catalog = catalog
         image.relocations = relocations
         image.caches = caches
