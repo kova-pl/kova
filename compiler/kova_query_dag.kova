@@ -261,6 +261,7 @@ struct DagPkgFrontendOutput {
     hir_arena: Option[ArenaMgr],
     exports_arena: Option[ArenaMgr],
     hir_private: bool,
+    exported_attrs: Option[DomainMap[String, String]],
     was_green: bool,
     upstream_verified_green: bool,
     hydrated_from_disk: bool,
@@ -1044,6 +1045,15 @@ fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32,
         if d_i >= 0 && d_i < loaded_hir_map.len() {
             if let Some(dh) = loaded_hir_map.index_get(d_i) {
                 u_up.push(dh)
+            } else {
+                let dout = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + d_i * fe_out_stride, 0) }
+                if dout.hir_private {
+                    if let Some(attrs) = dout.exported_attrs {
+                        let mut shell = TypedHir.new("")
+                        shell.attributes = attrs
+                        u_up.push(shell)
+                    }
+                }
             }
         }
     }
@@ -1346,6 +1356,10 @@ fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: Da
                 loaded_hir.index_set(dep_i, true)
                 loaded_hir_map_mut.index_set(dep_i, Some(dep_in.prev_hir))
             }
+        } else if let Some(attrs) = dep_out.exported_attrs {
+            let mut shell = TypedHir.new("")
+            shell.attributes = attrs
+            upstream_hirs.push(shell)
         }
     }
 
@@ -1468,6 +1482,44 @@ fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: Da
                     sidecar.cgus.drop()
                     exp_clone.destroy()
                     exp_clone = sidecar.exports
+                    // Detach non-inherited transferable attrs (and `$siv_coh$`) into `exp_arena`
+                    // so `hir_arena` + `frontend_arena` (multi-MiB) reclaim immediately in backend!
+                    if inp.rdep_len > 0 {
+                        let akeys = hir.attributes.keys()
+                        defer akeys.drop()
+                        let mut detached_opt: Option[DomainMap[String, String]] = None
+                        for ak in akeys {
+                            if !hir_attr_is_transferable_from_upstream(ak) && !starts_with(ak, "$siv_coh$") {
+                                continue
+                            }
+                            let val_opt = hir.attributes.get(ak)
+                            let mut inherited = false
+                            let mut ui: i64 = 0
+                            while ui < upstream_hirs.len() {
+                                let src = upstream_hirs.index_get(ui)
+                                ui += 1
+                                if src.attributes.get(ak) == val_opt {
+                                    inherited = true
+                                    break
+                                }
+                            }
+                            if inherited { continue }
+                            if let Some(val) = val_opt {
+                                with (mem: exp_arena) {
+                                    let dm = match detached_opt {
+                                        Some(existing) => existing,
+                                        None => {
+                                            let created = DomainMap[String, String].with_capacity(16)
+                                            detached_opt = Some(created)
+                                            created
+                                        },
+                                    }
+                                    let _ = dm.insert(copy_string(ak), copy_string(val))
+                                }
+                            }
+                        }
+                        fe_out.exported_attrs = detached_opt
+                    }
                     fe_out.exports_arena = Some(exp_arena)
                     fe_out.hir_private = true
                 },
@@ -1490,7 +1542,7 @@ fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: Da
     fe_out.error_count = hir.error_count()
 }
 
-fn dag_hir_needed_by_downstream(hir: TypedHir, upstream_hirs: DomainVec[TypedHir]) -> bool {
+fn dag_hir_needed_by_downstream(hir: TypedHir, _upstream_hirs: DomainVec[TypedHir]) -> bool {
     let pkg = hir.module.pkg_name
     if starts_with(pkg, "std.") || starts_with(pkg, "rt.") { return true }
     if hir.meta_templates.len() > 0 { return true }
@@ -1517,22 +1569,8 @@ fn dag_hir_needed_by_downstream(hir: TypedHir, upstream_hirs: DomainVec[TypedHir
             return true
         }
     }
-    let akeys = hir.attributes.keys()
-    for ak in akeys {
-        if !hir_attr_is_transferable_from_upstream(ak) { continue }
-        let val_opt = hir.attributes.get(ak)
-        let mut inherited = false
-        let mut ui: i64 = 0
-        while ui < upstream_hirs.len() {
-            let src = upstream_hirs.index_get(ui)
-            ui += 1
-            if src.attributes.get(ak) == val_opt {
-                inherited = true
-                break
-            }
-        }
-        if !inherited { return true }
-    }
+    // Transferable `hir.attributes` (and `$siv_coh$`) are detached into `fe_out.exported_attrs`
+    // inside `fe_out.exports_arena` so `hir_arena` + `frontend_arena` can be reclaimed immediately.
     return false
 }
 
@@ -2301,6 +2339,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 hir_arena: None,
                 exports_arena: None,
                 hir_private: false,
+                exported_attrs: None,
                 new_hir: None,
                 new_hir_digest: 0,
                 error_count: 0,
