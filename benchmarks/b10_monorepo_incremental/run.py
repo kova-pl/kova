@@ -18,6 +18,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 if __package__:
@@ -185,6 +186,80 @@ def host_provenance() -> dict:
     }
 
 
+def _process_table() -> list[tuple[int, int, int]]:
+    """Return (pid, ppid, rss_bytes) entries for live host processes."""
+    entries: list[tuple[int, int, int]] = []
+    if sys.platform == "linux":
+        proc = Path("/proc")
+        for child in proc.iterdir():
+            if not child.name.isdigit():
+                continue
+            try:
+                stat_text = (child / "stat").read_text(encoding="ascii", errors="ignore")
+                rparen = stat_text.rfind(")")
+                if rparen < 0:
+                    continue
+                ppid = int(stat_text[rparen + 2:].split()[1])
+                rss_bytes = 0
+                for line in (child / "status").read_text(encoding="ascii", errors="ignore").splitlines():
+                    if line.startswith("VmRSS:"):
+                        rss_bytes = int(line.split()[1]) * 1024
+                        break
+                entries.append((int(child.name), ppid, rss_bytes))
+            except (OSError, ValueError, IndexError):
+                continue
+        return entries
+    try:
+        output = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid=,rss="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return entries
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        try:
+            entries.append((int(parts[0]), int(parts[1]), int(parts[2]) * 1024))
+        except ValueError:
+            continue
+    return entries
+
+
+def sample_process_tree_rss(root_pid: int, *, exclude_root: bool = False) -> int:
+    """Sum resident memory across root_pid and its live descendants."""
+    entries = _process_table()
+    if not entries:
+        return 0
+    children: dict[int, list[int]] = {}
+    rss_by_pid: dict[int, int] = {}
+    for pid, ppid, rss in entries:
+        rss_by_pid[pid] = rss
+        children.setdefault(ppid, []).append(pid)
+    if root_pid not in rss_by_pid and root_pid not in children:
+        return 0
+    seen: set[int] = set()
+    stack = [root_pid]
+    total = 0
+    descendant_count = 0
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if pid != root_pid:
+            descendant_count += 1
+            total += rss_by_pid.get(pid, 0)
+        elif not exclude_root:
+            total += rss_by_pid.get(pid, 0)
+        stack.extend(children.get(pid, ()))
+    if exclude_root and descendant_count == 0:
+        return rss_by_pid.get(root_pid, 0)
+    return total
+
+
 def measure_build(
     args: list[str], workspace: Path, env: dict[str, str], *, keel: bool,
 ) -> dict[str, int | float]:
@@ -197,14 +272,47 @@ def measure_build(
         rss_pattern = r"^b10_peak_rss_kib=(\d+)$"
         rss_scale = 1024
     start_ns = time.perf_counter_ns()
-    result = command([*timer, *args], cwd=workspace, env=env)
+    proc = subprocess.Popen(
+        [*timer, *args], cwd=workspace, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    peak_tree_rss = 0
+    stop = threading.Event()
+
+    def _poll_rss() -> None:
+        nonlocal peak_tree_rss
+        while not stop.is_set():
+            sample = sample_process_tree_rss(proc.pid, exclude_root=True)
+            if sample > peak_tree_rss:
+                peak_tree_rss = sample
+            stop.wait(0.025)
+
+    sampler = threading.Thread(target=_poll_rss, daemon=True)
+    sampler.start()
+    try:
+        stdout, stderr = proc.communicate()
+    finally:
+        stop.set()
+        sampler.join(timeout=1.0)
     wall_ms = (time.perf_counter_ns() - start_ns) / 1_000_000
-    rss = re.search(rss_pattern, result.stderr, re.M)
+    if proc.returncode != 0:
+        raise ValueError(
+            f"{' '.join(args)} exited {proc.returncode} in {workspace}\n"
+            f"{stdout[-4000:]}{stderr[-8000:]}"
+        )
+    rss = re.search(rss_pattern, stderr, re.M)
     if not rss or int(rss[1]) <= 0:
         raise ValueError(f"/usr/bin/time did not return positive peak RSS for {args[0]}")
-    metrics = {"wall_ms": round(wall_ms, 3), "peak_rss_bytes": int(rss[1]) * rss_scale}
+    time_peak_rss = int(rss[1]) * rss_scale
+    effective_peak_rss = max(time_peak_rss, peak_tree_rss)
+    metrics: dict[str, int | float] = {
+        "wall_ms": round(wall_ms, 3),
+        "peak_rss_bytes": effective_peak_rss,
+        "peak_tree_rss_bytes": effective_peak_rss,
+        "time_peak_rss_bytes": time_peak_rss,
+    }
     if keel:
-        metrics.update(keel_timings(result.stdout))
+        metrics.update(keel_timings(stdout))
     return metrics
 
 
@@ -296,10 +404,17 @@ def benchmark(kova: Path, args: argparse.Namespace) -> dict:
     leaf = generators.leaf_packages(graph)[-1]
     original = generators.expected_checksum(graph)
     edited = generators.expected_checksum(graph, edited_leaf=leaf)
+    edited_root = generators.expected_checksum(graph, edited_leaf=leaf, edited_root=True)
     if edited == original:
         raise ValueError("the leaf edit must change the checksum")
-    expected = dict.fromkeys(SCENARIOS, edited)
-    expected["cold_build"] = original
+    if edited_root == edited:
+        raise ValueError("the root interface edit must change the checksum")
+    expected = {
+        "cold_build": original,
+        "leaf_body_edit": edited,
+        "root_interface_edit": edited_root,
+        "worktree2_cold": edited_root,
+    }
     archive = runtime_archive(kova)
     compiler_hash = sha256_file(kova)
     archive_hash = sha256_file(archive)
@@ -386,7 +501,7 @@ def render_markdown(report: dict, digest: str) -> str:
         "",
         "## Build time and memory",
         "",
-        "Values are medians. Peak RSS is the operating system's /usr/bin/time measurement.",
+        "Values are medians. Peak RSS is the process-tree high-water mark (bounded below by /usr/bin/time).",
         "",
         "| Scenario | Profile | Wall ms | Peak RSS MiB |",
         "| --- | --- | ---: | ---: |",

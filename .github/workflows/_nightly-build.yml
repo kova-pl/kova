@@ -22,17 +22,23 @@ name: Nightly branch build
         required: true
         type: string
       dated_tag:
-        required: true
+        required: false
         type: string
+        default: ''
       semver_tag:
         required: true
         type: string
       rolling_tag:
-        required: true
+        required: false
         type: string
+        default: ''
       artifact_prefix:
         required: true
         type: string
+      bootstrap_checkpoint:
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -56,17 +62,34 @@ jobs:
       semver-tag: ${{ inputs.semver_tag }}
       source-commit: ${{ inputs.source_commit }}
       source-date-epoch: ${{ inputs.source_date_epoch }}
+      bootstrap-checkpoint: ${{ inputs.bootstrap_checkpoint }}
     steps:
       - name: Validate pinned target
         shell: bash
         env:
+          BRANCH: ${{ inputs.branch }}
           BASE_VERSION: ${{ inputs.base_version }}
+          VERSION: ${{ inputs.version }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           SOURCE_DATE_EPOCH: ${{ inputs.source_date_epoch }}
+          DATED_TAG: ${{ inputs.dated_tag }}
+          SEMVER_TAG: ${{ inputs.semver_tag }}
+          ROLLING_TAG: ${{ inputs.rolling_tag }}
+          ARTIFACT_PREFIX: ${{ inputs.artifact_prefix }}
+          BOOTSTRAP_CHECKPOINT: ${{ inputs.bootstrap_checkpoint }}
         run: |
           [[ "$BASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]
+          if [[ "$BOOTSTRAP_CHECKPOINT" == "true" ]]; then
+            [[ "$BRANCH" == "feat/0.5.3-integration" || "$BRANCH" == "dev/0.5.3" ]]
+            [[ "$ARTIFACT_PREFIX" == "bootstrap-053" ]]
+            [[ -z "$DATED_TAG" && -z "$ROLLING_TAG" ]]
+            [[ "$SEMVER_TAG" == "$VERSION" ]]
+            [[ "$VERSION" =~ ^v0\.0\.0-nightly\.[0-9]{12}$ ]]
+          else
+            [[ -n "$DATED_TAG" && -n "$ROLLING_TAG" ]]
+          fi
 
   linux:
     needs: plan
@@ -903,6 +926,7 @@ jobs:
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
       DATED_TAG: ${{ needs.plan.outputs.dated-tag }}
       SEMVER_TAG: ${{ needs.plan.outputs.semver-tag }}
+      BOOTSTRAP_CHECKPOINT: ${{ needs.plan.outputs.bootstrap-checkpoint }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -953,12 +977,19 @@ jobs:
           done
           sort -k 2,2 -o release/SHA256SUMS.txt release/SHA256SUMS.txt
           export KOVA_SOURCE_ROOT="$GITHUB_WORKSPACE"
-          NIGHTLY_DATE_STAMP="${{ needs.plan.outputs.date-stamp }}" \
-            NIGHTLY_ROLLING_TAG="${{ inputs.rolling_tag }}" \
-            NIGHTLY_DATED_TAG="${{ inputs.dated_tag }}" \
-            NIGHTLY_MANIFEST_DIR="$PWD/nightly-manifests" \
-            nightly-tooling/scripts/publish_dist.sh --nightly-manifests \
-              "$DIST_REPO" nightly "$RELEASE_VERSION" "$SOURCE_COMMIT" release
+          if [[ "${BOOTSTRAP_CHECKPOINT:-false}" == "true" ]]; then
+            mkdir -p "nightly-manifests/$SEMVER_TAG"
+            RELEASE_TAG="$SEMVER_TAG" MANIFEST_DIST_DIR="$PWD/nightly-manifests/$SEMVER_TAG" \
+              nightly-tooling/scripts/publish_dist.sh --check \
+                "$DIST_REPO" nightly "$RELEASE_VERSION" "$SOURCE_COMMIT" release
+          else
+            NIGHTLY_DATE_STAMP="${{ needs.plan.outputs.date-stamp }}" \
+              NIGHTLY_ROLLING_TAG="${{ inputs.rolling_tag }}" \
+              NIGHTLY_DATED_TAG="${{ inputs.dated_tag }}" \
+              NIGHTLY_MANIFEST_DIR="$PWD/nightly-manifests" \
+              nightly-tooling/scripts/publish_dist.sh --nightly-manifests \
+                "$DIST_REPO" nightly "$RELEASE_VERSION" "$SOURCE_COMMIT" release
+          fi
 
       - name: Smoke test installation from the verified bundle
         shell: bash
@@ -1019,6 +1050,7 @@ jobs:
       SEMVER_TAG: ${{ needs.plan.outputs.semver-tag }}
       SOURCE_COMMIT: ${{ needs.plan.outputs.source-commit }}
       ROLLING_TAG: ${{ inputs.rolling_tag }}
+      BOOTSTRAP_CHECKPOINT: ${{ needs.plan.outputs.bootstrap-checkpoint }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1052,17 +1084,28 @@ jobs:
 
           (cd release && sha256sum --check --strict SHA256SUMS.txt >/dev/null) ||
             fail "Downloaded nightly bundle failed checksum verification."
-          jq -e --arg version "$RELEASE_VERSION" --arg commit "$SOURCE_COMMIT" '
-            .schema_version == 1 and .channel == "nightly"
-              and .version == $version and .source_commit == $commit
-          ' nightly-metadata/"$ROLLING_TAG"/manifest.json >/dev/null ||
-            fail "Nightly manifest metadata is unexpected."
+          manifest_tag="$ROLLING_TAG"
+          if [[ "${BOOTSTRAP_CHECKPOINT:-false}" == "true" ]]; then
+            manifest_tag="$SEMVER_TAG"
+            jq -e --arg version "$RELEASE_VERSION" --arg commit "$SOURCE_COMMIT" --arg tag "$manifest_tag" '
+              .schema_version == 1 and .channel == "nightly"
+                and .version == $version and .source_commit == $commit
+                and .release_tag == $tag
+            ' nightly-metadata/"$manifest_tag"/manifest.json >/dev/null ||
+              fail "Nightly manifest metadata is unexpected."
+          else
+            jq -e --arg version "$RELEASE_VERSION" --arg commit "$SOURCE_COMMIT" '
+              .schema_version == 1 and .channel == "nightly"
+                and .version == $version and .source_commit == $commit
+            ' nightly-metadata/"$manifest_tag"/manifest.json >/dev/null ||
+              fail "Nightly manifest metadata is unexpected."
+          fi
           expected=$(cd release && sha256sum kova-*.tar.gz kova-*.zip |
             jq -Rn '[inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0])}]')
           jq -e --argjson expected "$expected" '
             [.artifacts[] | {name: .filename, digest: ("sha256:" + .sha256)}]
             | sort_by(.name) == ($expected | sort_by(.name))
-          ' nightly-metadata/"$ROLLING_TAG"/manifest.json >/dev/null ||
+          ' nightly-metadata/"$manifest_tag"/manifest.json >/dev/null ||
             fail "Nightly manifest digests do not match the release archives."
 
           release_exists() {
@@ -1114,13 +1157,21 @@ jobs:
               --generate-notes
           }
 
-          for tag in "$SEMVER_TAG" "$DATED_TAG"; do
-            if release_exists "$tag"; then
-              fail "Release $GH_REPO@$tag already exists; dated and semver nightly releases are append-only."
+          if [[ "${BOOTSTRAP_CHECKPOINT:-false}" == "true" ]]; then
+            if release_exists "$SEMVER_TAG"; then
+              fail "Release $GH_REPO@$SEMVER_TAG already exists; bootstrap checkpoint releases are immutable."
             fi
-            verify_immutable_tag "$tag"
-          done
-          for tag in "$SEMVER_TAG" "$DATED_TAG"; do
-            publish_release "$tag"
-          done
-          publish_release "$ROLLING_TAG"
+            verify_immutable_tag "$SEMVER_TAG"
+            publish_release "$SEMVER_TAG"
+          else
+            for tag in "$SEMVER_TAG" "$DATED_TAG"; do
+              if release_exists "$tag"; then
+                fail "Release $GH_REPO@$tag already exists; dated and semver nightly releases are append-only."
+              fi
+              verify_immutable_tag "$tag"
+            done
+            for tag in "$SEMVER_TAG" "$DATED_TAG"; do
+              publish_release "$tag"
+            done
+            publish_release "$ROLLING_TAG"
+          fi

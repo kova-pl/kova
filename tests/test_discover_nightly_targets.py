@@ -103,3 +103,112 @@ class DiscoveryTests(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("not a valid", result.stderr)
+
+    def test_checkpoint_accepts_approved_branches_with_singleton_matrix(self):
+        for target in ("feat/0.5.3-integration", "dev/0.5.3"):
+            with self.subTest(target=target):
+                result = matrix(
+                    [branch("dev/0.4.7", 0)],
+                    SHA,
+                    NOW,
+                    "v0.0.0",
+                    "202701011435",
+                    NOW,
+                    24,
+                    include=False,
+                    target=target,
+                    bootstrap_checkpoint=True,
+                    expected_sha=SHA,
+                    event_name="workflow_dispatch",
+                    event_branch=target,
+                )
+                self.assertEqual(len(result), 1)
+                entry = result[0]
+                self.assertEqual(entry["branch"], target)
+                self.assertEqual(entry["source_commit"], SHA)
+                self.assertEqual(entry["source_date_epoch"], str(NOW))
+                self.assertEqual(entry["base_version"], "v0.0.0")
+                self.assertEqual(entry["date_stamp"], "202701011435")
+                self.assertEqual(entry["version"], "v0.0.0-nightly.202701011435")
+                self.assertEqual(entry["semver_tag"], "v0.0.0-nightly.202701011435")
+                self.assertEqual(entry["dated_tag"], "")
+                self.assertEqual(entry["rolling_tag"], "")
+                self.assertEqual(entry["artifact_prefix"], "bootstrap-053")
+                self.assertTrue(entry["bootstrap_checkpoint"])
+
+    def test_checkpoint_rejects_unrelated_branches_and_bad_inputs(self):
+        common = dict(
+            base="v0.0.0",
+            stamp="202701011435",
+            now=NOW,
+            hours=24,
+            include=False,
+            target="feat/0.5.3-integration",
+            bootstrap_checkpoint=True,
+            expected_sha=SHA,
+            event_name="workflow_dispatch",
+            event_branch="feat/0.5.3-integration",
+        )
+        for bad_branch in ("main", "dev/0.4.7", "feat/other"):
+            with self.subTest(branch=bad_branch):
+                with self.assertRaisesRegex(ValueError, "target_branch must be one of"):
+                    matrix([], SHA, NOW, **{**common, "target": bad_branch, "event_branch": bad_branch})
+        with self.assertRaisesRegex(ValueError, "include_dev_branches=false"):
+            matrix([], SHA, NOW, **{**common, "include": True})
+        with self.assertRaisesRegex(ValueError, "workflow_dispatch"):
+            matrix([], SHA, NOW, **{**common, "event_name": "schedule"})
+        with self.assertRaisesRegex(ValueError, "branch mismatch"):
+            matrix([], SHA, NOW, **{**common, "event_branch": "dev/0.5.3"})
+        with self.assertRaisesRegex(ValueError, "expected_sha mismatch"):
+            matrix([], SHA, NOW, **{**common, "expected_sha": "b" * 40})
+        for bad_sha in ("", "A" * 40, "a" * 39):
+            with self.subTest(sha=bad_sha):
+                with self.assertRaisesRegex(ValueError, "40-char lowercase hex SHA"):
+                    matrix([], SHA, NOW, **{**common, "expected_sha": bad_sha})
+        for bad_stamp in ("20270101", "202702301200", "202701012400", "189912312359"):
+            with self.subTest(stamp=bad_stamp):
+                with self.assertRaises(ValueError):
+                    matrix([], SHA, NOW, **{**common, "stamp": bad_stamp})
+
+    def test_checkpoint_discover_remote_makes_no_api_calls(self):
+        with patch("scripts.discover_nightly_targets.subprocess.check_output") as api:
+            branches, sha, epoch = discover_remote(
+                "org/repo",
+                SHA,
+                "feat/0.5.3-integration",
+                NOW,
+                "feat/0.5.3-integration",
+                False,
+                NOW,
+                24,
+                bootstrap_checkpoint=True,
+                expected_sha=SHA,
+            )
+        api.assert_not_called()
+        self.assertEqual((branches, sha, epoch), ([], SHA, NOW))
+
+    def test_checkpoint_cli_accepts_and_rejects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "branches.json"
+            path.write_text(json.dumps([]))
+            ok = subprocess.run(
+                [
+                    "python3", "scripts/discover_nightly_targets.py",
+                    "--branches-json", str(path),
+                    "--main-sha", SHA,
+                    "--main-epoch", str(NOW),
+                    "--date-stamp", "202701011435",
+                    "--include-dev-branches", "false",
+                    "--target-branch", "feat/0.5.3-integration",
+                    "--event-branch", "feat/0.5.3-integration",
+                    "--bootstrap-checkpoint",
+                    "--expected-sha", SHA,
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            payload = json.loads(ok.stdout)
+            self.assertEqual(len(payload), 1)
+            self.assertEqual(payload[0]["artifact_prefix"], "bootstrap-053")
+            self.assertEqual(payload[0]["rolling_tag"], "")
+            self.assertEqual(payload[0]["dated_tag"], "")

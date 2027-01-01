@@ -776,13 +776,17 @@ esac
         fake.chmod(0o755)
 
     def publish(self, *, semver="404", dated="404", rolling="200", fail_create="",
-                ref_tag="", ref_mode="", annotated_commit=COMMIT):
+                ref_tag="", ref_mode="", annotated_commit=COMMIT, bootstrap_checkpoint=False):
         calls = self.root / "gh-calls"
         calls.unlink(missing_ok=True)
         script = extract_step("Publish the dated, semver, and rolling nightly releases", NIGHTLY_WORKFLOW)
         env = dict(self.env, SEMVER_LOOKUP=semver, DATED_LOOKUP=dated,
                    ROLLING_LOOKUP=rolling, FAIL_CREATE=fail_create, REF_TAG=ref_tag,
-                   REF_MODE=ref_mode, ANNOTATED_COMMIT=annotated_commit)
+                   REF_MODE=ref_mode, ANNOTATED_COMMIT=annotated_commit,
+                   BOOTSTRAP_CHECKPOINT="true" if bootstrap_checkpoint else "false")
+        if bootstrap_checkpoint:
+            env["ROLLING_TAG"] = ""
+            env["DATED_TAG"] = ""
         result = subprocess.run(["bash", "-eo", "pipefail", "-c", script],
                                 cwd=self.root, env=env, capture_output=True, text=True)
         return result, calls.read_text().splitlines() if calls.exists() else []
@@ -847,6 +851,15 @@ esac
                 if tag == self.dated:
                     expected.append(f"create {self.dated}")
                 self.assertEqual(calls, expected)
+
+    def test_bootstrap_checkpoint_publishes_only_single_immutable_release(self):
+        result, calls = self.publish(bootstrap_checkpoint=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [f"lookup {self.version}", f"create {self.version}"])
+        result, calls = self.publish(semver="200", bootstrap_checkpoint=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bootstrap checkpoint releases are immutable", result.stdout)
+        self.assertEqual(calls, [f"lookup {self.version}"])
 
 
 FAKE_GH = r'''#!/usr/bin/env python3

@@ -184,12 +184,26 @@ class GeneratorTest(unittest.TestCase):
         self.assertEqual(generators.leaf_packages(graph), [10, 12, 14, 15, 16, 17, 18, 19])
         self.assertEqual(generators.expected_checksum(graph), 4644)
         self.assertEqual(generators.expected_checksum(graph, edited_leaf=19), 4646)
+        root_sum = generators.expected_checksum(graph, edited_leaf=19, edited_root=True)
+        self.assertNotEqual(root_sum, 4646)
+        self.assertGreater(root_sum, 4646)
         full = generators.package_graph(500)
         self.assertEqual(full[35], [17, 32, 33])
         self.assertEqual(generators.expected_checksum(full), 347809)
         self.assertEqual(generators.expected_checksum(full, edited_leaf=499), 347811)
+        self.assertGreater(
+            generators.expected_checksum(full, edited_leaf=499, edited_root=True),
+            347811,
+        )
         with self.assertRaisesRegex(ValueError, "expected checksum 4646"):
             generators.verify_checksum("4644\n", 4646, "test")
+
+    def test_process_tree_rss_sums_descendants(self):
+        table = [(10, 1, 1024), (20, 10, 4096), (21, 10, 8192), (30, 20, 2048), (99, 1, 65536)]
+        with patch.object(run, "_process_table", return_value=table):
+            self.assertEqual(run.sample_process_tree_rss(10, exclude_root=True), 4096 + 8192 + 2048)
+            self.assertEqual(run.sample_process_tree_rss(10, exclude_root=False), 1024 + 4096 + 8192 + 2048)
+            self.assertEqual(run.sample_process_tree_rss(99, exclude_root=True), 65536)
 
     def test_edit_scope_in_all_workspaces(self):
         graph = generators.package_graph(20)
@@ -209,6 +223,8 @@ class GeneratorTest(unittest.TestCase):
                     root_edit = [path.read_text() for path in workspace.package_files]
                     self.assertEqual(after[1:], root_edit[1:])
                     self.assertEqual(root_edit[0].count("\n"), after[0].count("\n") + 1)
+                    self.assertIn("extra" if language != "go" else "Extra", root_edit[0])
+                    self.assertIn("a * 3 + 11", root_edit[0])
 
 
 if __name__ == "__main__":
