@@ -25,6 +25,7 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     resource = None  # type: ignore[assignment]
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -864,15 +865,15 @@ def _run_lane(
                 )
                 if st.returncode == 0 and sock_path.exists():
                     reported_pid = _extract_daemon_pid(st.stdout)
-                    if reported_pid is not None and reported_pid != daemon_proc.pid:
+                    if reported_pid is None or reported_pid != daemon_proc.pid:
                         commands.append({
                             "cmd": ["daemon", "status", "pid-check"],
                             "returncode": 1,
                             "elapsed_ms": 0.0,
-                            "stderr_tail": f"daemon PID mismatch: launched={daemon_proc.pid} status={reported_pid}",
+                            "stderr_tail": f"daemon PID missing or mismatch: launched={daemon_proc.pid} status={reported_pid}",
                         })
                         break
-                    pid_verified = (reported_pid == daemon_proc.pid) or (daemon_proc.poll() is None and reported_pid is None)
+                    pid_verified = True
                     ready = True
                     commands.append({
                         "cmd": ["daemon", "status"],
@@ -895,6 +896,7 @@ def _run_lane(
                 client_env = dict(base_env)
                 client_env["KOVA_DAEMON"] = "1"
                 client_env["KOVA_DAEMON_STRICT"] = "1"
+                client_env["KOVA_DAEMON_ALLOW_REPLACE"] = "0"
                 client_env["KOVA_DAEMON_SOCK"] = str(sock_path)
                 client_env.pop("KOVA_PGO_OUT", None)
                 files = sorted(lane_dir.glob("*.kova"))
@@ -910,6 +912,20 @@ def _run_lane(
                         break
                     src = files[idx % len(files)]
                     commands.append(_run_cmd([str(kova), "check", str(src)], env=client_env))
+                # Confirm the exact same daemon PID is still serving before shutdown.
+                post_st = subprocess.run(
+                    [str(kova), "daemon", "status", "--socket", str(sock_path), "--json"],
+                    env=status_env, capture_output=True, text=True, timeout=5, check=False,
+                )
+                post_pid = _extract_daemon_pid(post_st.stdout) if post_st.returncode == 0 else None
+                if daemon_proc.poll() is not None or post_pid != daemon_proc.pid:
+                    pid_verified = False
+                    commands.append({
+                        "cmd": ["daemon", "status", "post-pid-check"],
+                        "returncode": 1,
+                        "elapsed_ms": 0.0,
+                        "stderr_tail": f"daemon PID changed or exited before shutdown: launched={daemon_proc.pid} post={post_pid}",
+                    })
                 stop_res = _run_cmd(
                     [str(kova), "daemon", "stop", "--socket", str(sock_path), "--json"],
                     env=status_env,
@@ -1041,8 +1057,78 @@ def _run_lane(
     return receipt
 
 
+KPGO_V2_HEADER = 160
+KPGO_V2_FLAG_INCOMPLETE = 16
+KPGO_V2_FLAG_OVERFLOW = 32
+
+
+def parse_kpgo_v2_stats(path: Path) -> dict[str, int]:
+    """Parse exact entry mass & loss counters directly from a KPGO v2 binary file.
+
+    Matches compiler/pgo/kpgo_codec_v2.kova header/record layout without relying
+    on truncated JSON `top` summaries.
+    """
+    data = path.read_bytes()
+    if len(data) < KPGO_V2_HEADER or data[0:4] != b"KPGO":
+        raise ValueError(f"invalid KPGO v2 magic/header: {path}")
+    version, hdr_size, flags, fmt2, endian, ptr_bytes = struct.unpack_from("<HHIBBB", data, 4)
+    total_size = struct.unpack_from("<Q", data, 16)[0]
+    if version != 2 or hdr_size != KPGO_V2_HEADER or fmt2 != 2 or endian != 1 or ptr_bytes not in (4, 8):
+        raise ValueError(f"unsupported KPGO v2 header fields in {path}")
+    if total_size != len(data):
+        raise ValueError(f"KPGO v2 size mismatch in {path}: header={total_size} actual={len(data)}")
+    nf, ns, nr, nslow, triple_len, abi_len = struct.unpack_from("<IIIIHH", data, 24)
+    dropped = struct.unpack_from("<Q", data, 144)[0]
+    pos = KPGO_V2_HEADER + triple_len + abi_len
+    # Skip runs (fixed 112 bytes each).
+    pos += nr * 112
+    # Skip variable-length function records: 108 + pkg_len(u16@104) + sym_len(u16@106).
+    for _ in range(nf):
+        if len(data) - pos < 108:
+            raise ValueError(f"truncated KPGO v2 function record in {path}")
+        pkg_len, sym_len = struct.unpack_from("<HH", data, pos + 104)
+        pos += 108 + pkg_len + sym_len
+    total_entry_mass = 0
+    lost_entry_mass = 0
+    for _ in range(ns):
+        if len(data) - pos < 48:
+            raise ValueError(f"truncated KPGO v2 site record in {path}")
+        _fn_idx, _ord_idx, kind, source, _qual, payload_len = struct.unpack_from("<IIBBHI", data, pos)
+        _obs, lost = struct.unpack_from("<QQ", data, pos + 32)
+        payload_start = pos + 48
+        if len(data) - payload_start < payload_len:
+            raise ValueError(f"truncated KPGO v2 site payload in {path}")
+        if kind == 1 and source == 1 and payload_len == 8:
+            total_entry_mass += struct.unpack_from("<Q", data, payload_start)[0]
+            lost_entry_mass += lost
+        pos = payload_start + payload_len
+    expected_tail = nslow * 112
+    if len(data) - pos != expected_tail:
+        raise ValueError(f"unexpected KPGO v2 trailing bytes in {path}: remaining={len(data) - pos} expected={expected_tail}")
+    return {
+        "flags": int(flags),
+        "dropped": int(dropped),
+        "runs": int(nr),
+        "functions": int(nf),
+        "sites": int(ns),
+        "total_entry_mass": int(total_entry_mass),
+        "lost_entry_mass": int(lost_entry_mass),
+        "profile_partial": 1 if (flags & (KPGO_V2_FLAG_INCOMPLETE | KPGO_V2_FLAG_OVERFLOW)) else 0,
+    }
+
+
 def _inspect_profile_entry_mass(kova: Path, profile_path: Path) -> int:
-    """Query `kova pgo inspect <profile> --format=json` for total entry mass."""
+    """Extract exact total instrumented entry mass from a `.kpgo` v2 file.
+
+    Prefers direct binary parsing (exact, untruncated). Falls back to parsing
+    `kova pgo inspect --format=json` `top[].entries` (`kova.kpgo-inspect.v2`).
+    """
+    try:
+        stats = parse_kpgo_v2_stats(profile_path)
+        if stats["total_entry_mass"] > 0:
+            return stats["total_entry_mass"]
+    except (OSError, ValueError, struct.error):
+        pass
     try:
         proc = subprocess.run(
             [str(kova), "pgo", "inspect", str(profile_path), "--format=json"],
@@ -1054,13 +1140,88 @@ def _inspect_profile_entry_mass(kova: Path, profile_path: Path) -> int:
         if proc.returncode != 0:
             return 0
         payload = json.loads(proc.stdout)
-        for key in ("entry_mass", "total_entry_mass", "hot_mass_total", "total_count"):
-            val = payload.get(key)
-            if _is_strict_int(val) and val > 0:
-                return val
+        top = payload.get("top")
+        if isinstance(top, list):
+            total = sum(
+                row["entries"]
+                for row in top
+                if isinstance(row, Mapping) and row.get("source") == 1 and _is_strict_int(row.get("entries")) and row["entries"] > 0
+            )
+            if total > 0:
+                return int(total)
     except (OSError, json.JSONDecodeError):
         pass
     return 0
+
+
+def apply_match_report_to_provenance(
+    *,
+    merged_dir: Path,
+    match_report_path: Path,
+    out_dir: Path,
+    min_hot_mass_pct: int = 90,
+    target_triple: str | None = None,
+    llvm_major: str | None = None,
+) -> dict[str, Any]:
+    """Populate real match counters & exact `.kpgo` binary stats into kpgo_provenance.json."""
+    profile_path = merged_dir / "compiler.kpgo"
+    if not profile_path.is_file():
+        raise FileNotFoundError(f"canonical merged profile missing: {profile_path}")
+    match_data = json.loads(match_report_path.read_text(encoding="utf-8"))
+    if match_data.get("schema") != "kova.kpgo-match.v2":
+        raise ValueError(f"unexpected match report schema: {match_data.get('schema')!r}")
+    overall = match_data.get("overall")
+    if not isinstance(overall, Mapping):
+        raise ValueError("match report missing 'overall' object")
+
+    stats = parse_kpgo_v2_stats(profile_path)
+    total_mass = stats["total_entry_mass"]
+    lost_mass = stats["lost_entry_mass"]
+    partial = bool(stats["profile_partial"])
+    matched_fns = int(overall.get("matched_fns", 0) or 0)
+    matched_entries = int(overall.get("matched_entries", 0) or 0)
+    edge_pct = overall.get("edge_match_pct")
+    hot_pct = overall.get("hot_coverage_pct")
+    if total_mass <= 0 or hot_pct is None:
+        raise ValueError(f"match report/profile lacks hot mass coverage: total={total_mass} hot_pct={hot_pct!r}")
+    # Round DOWN so floating percentage conversion can never overstate matched mass.
+    hot_mass_matched = int((float(hot_pct) * total_mass) // 100.0)
+    hot_mass_matched = max(0, min(total_mass, hot_mass_matched))
+    matched_edges = int(overall["matched_edges"]) if _is_strict_int(overall.get("matched_edges")) else (
+        int((float(edge_pct) * max(1, stats["sites"])) // 100.0) if edge_pct is not None else 0
+    )
+
+    prov_path = merged_dir / "kpgo_provenance.json"
+    prov: dict[str, Any] = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.is_file() else {
+        "schema": 2,
+        "compiler_git_sha": detect_git_sha(),
+        "source_sha": detect_git_sha(),
+        "target_triple": detect_target_triple(target_triple),
+        "target": detect_target_triple(target_triple),
+        "llvm_major": detect_llvm_major(override=llvm_major),
+        "training_lane_manifest": [],
+    }
+    prov["profile_path"] = str(profile_path.resolve())
+    prov["profile_sha256"] = sha256_file(profile_path)
+    prov["match_report_path"] = str(match_report_path.resolve())
+    prov["match_report_sha256"] = sha256_file(match_report_path)
+    prov["hot_mass_total"] = total_mass
+    prov["hot_mass_matched"] = hot_mass_matched
+    prov["matched_functions"] = matched_fns
+    prov["matched_entries"] = matched_entries
+    prov["matched_edges"] = matched_edges
+    prov["lost_entry_mass"] = lost_mass
+    prov["profile_partial"] = partial
+    prov["complete"] = (
+        not partial
+        and lost_mass == 0
+        and matched_fns > 0
+        and matched_edges > 0
+        and 0 < hot_mass_matched <= total_mass
+        and 100 * hot_mass_matched >= min_hot_mass_pct * total_mass
+    )
+    prov_path.write_text(json.dumps(prov, indent=2) + "\n", encoding="utf-8")
+    return prov
 
 
 def _merge_profiles(
@@ -1263,6 +1424,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--generate-only", action="store_true", help="Generate manifests & fixtures without executing compiler")
     parser.add_argument("--no-merge", action="store_true", help="Run selected lanes and emit receipts without merging")
     parser.add_argument("--merge-only", action="store_true", help="Merge existing per-lane receipts from --out-dir/receipts")
+    parser.add_argument("--apply-match-report", type=Path, help="Update provenance in --merged-dir from kova.kpgo-match.v2 JSON")
+    parser.add_argument("--min-hot-mass", type=int, default=90, help="Required hot-mass match percentage (default: 90)")
     parser.add_argument("--llvm-profdata", type=Path, help="Optional llvm-profdata executable for .profraw merging")
     parser.add_argument("--target-triple", help="Explicit target triple override (e.g. from CMake)")
     parser.add_argument("--llvm-major", help="Explicit LLVM major version override (e.g. from CMake)")
@@ -1280,17 +1443,60 @@ def main(argv: Sequence[str] | None = None) -> int:
     merged_dir = (args.merged_dir or (out_dir / "merged")).resolve()
     merged_dir.mkdir(parents=True, exist_ok=True)
 
-    train_manifest, holdout_manifest, train_fx, holdout_fx = generate_manifests(
-        args.train_seed, args.holdout_seed, smoke=args.smoke
-    )
-    if args.split in ("train", "both"):
-        _write_fixtures(out_dir, train_fx)
-        (out_dir / "train_manifest.json").write_text(json.dumps(train_manifest, indent=2) + "\n", encoding="utf-8")
-    if args.split in ("holdout", "both"):
-        _write_fixtures(out_dir, holdout_fx)
-        (out_dir / "holdout_manifest.json").write_text(json.dumps(holdout_manifest, indent=2) + "\n", encoding="utf-8")
-    if args.split == "both":
-        verify_disjointness(train_manifest, holdout_manifest, train_root=out_dir, holdout_root=out_dir)
+    if args.apply_match_report is not None:
+        try:
+            prov = apply_match_report_to_provenance(
+                merged_dir=merged_dir,
+                match_report_path=args.apply_match_report.resolve(),
+                out_dir=out_dir,
+                min_hot_mass_pct=args.min_hot_mass,
+                target_triple=args.target_triple,
+                llvm_major=args.llvm_major,
+            )
+        except (OSError, ValueError, json.JSONDecodeError, struct.error) as err:
+            print(f"error: failed to apply match report: {err}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(prov, indent=2))
+        else:
+            print(
+                f"kpgo_training_corpus: match_applied complete={prov['complete']} "
+                f"hot_mass={prov['hot_mass_matched']}/{prov['hot_mass_total']} "
+                f"fns={prov['matched_functions']} edges={prov['matched_edges']}"
+            )
+        return 0 if prov["complete"] else 1
+
+    train_manifest_path = out_dir / "train_manifest.json"
+    if args.merge_only:
+        # Never regenerate training manifest in --merge-only: load actual on-disk manifest.
+        if not train_manifest_path.is_file():
+            print(f"error: missing training manifest for --merge-only: {train_manifest_path}", file=sys.stderr)
+            return 1
+        train_manifest = json.loads(train_manifest_path.read_text(encoding="utf-8"))
+        _, holdout_manifest, _, holdout_fx = generate_manifests(
+            args.train_seed, args.holdout_seed, smoke=args.smoke
+        )
+        if args.split in ("holdout", "both"):
+            _write_fixtures(out_dir, holdout_fx)
+            (out_dir / "holdout_manifest.json").write_text(json.dumps(holdout_manifest, indent=2) + "\n", encoding="utf-8")
+        try:
+            collect_manifest_disk_digests(train_manifest, out_dir)
+        except ValueError as err:
+            print(f"error: training manifest verification failed: {err}", file=sys.stderr)
+            return 1
+        train_fx = {}
+    else:
+        train_manifest, holdout_manifest, train_fx, holdout_fx = generate_manifests(
+            args.train_seed, args.holdout_seed, smoke=args.smoke
+        )
+        if args.split in ("train", "both"):
+            _write_fixtures(out_dir, train_fx)
+            train_manifest_path.write_text(json.dumps(train_manifest, indent=2) + "\n", encoding="utf-8")
+        if args.split in ("holdout", "both"):
+            _write_fixtures(out_dir, holdout_fx)
+            (out_dir / "holdout_manifest.json").write_text(json.dumps(holdout_manifest, indent=2) + "\n", encoding="utf-8")
+        if args.split == "both":
+            verify_disjointness(train_manifest, holdout_manifest, train_root=out_dir, holdout_root=out_dir)
 
     selected_lanes = list(REQUIRED_LANE_IDS)
     if args.lanes:
@@ -1381,6 +1587,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     git_sha = detect_git_sha()
     triple = detect_target_triple(args.target_triple)
     llvm_major = detect_llvm_major(args.llvm_profdata, args.llvm_major)
+    training_files = [
+        {"realpath": os.path.realpath(str(out_dir / f["relpath"])), "sha256": f["sha256"]}
+        for w in train_manifest.get("workloads", ())
+        for f in w.get("files", ())
+        if (out_dir / f["relpath"]).is_file()
+    ]
     provenance = {
         "schema": 2,
         "compiler_git_sha": git_sha,
@@ -1390,6 +1602,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "llvm_major": llvm_major,
         "corpus_digest": train_manifest["corpus_digest"],
         "holdout_digest": holdout_manifest["corpus_digest"],
+        "training_manifest_path": str(train_manifest_path.resolve()),
+        "training_files": training_files,
         "training_content_digests": train_manifest["content_digests"],
         "disjoint_verified": args.split == "both",
         "profile_mode": merge_info["profile_mode"],

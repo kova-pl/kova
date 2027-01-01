@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -107,16 +108,45 @@ def _valid_provenance(profile_path: Path, *, hot_matched: int = 95, hot_total: i
     }
 
 
-def _valid_receipts(profile_sha: str) -> dict[str, dict]:
+def _build_synthetic_kpgo_v2(entries: list[tuple[int, int]], *, flags: int = 1) -> bytes:
+    """Build a minimal valid KPGO v2 binary matching kpgo_codec_v2.kova layout."""
+    triple = b"aarch64-apple-darwin"
+    abi = b"macho"
+    nf = len(entries)
+    ns = len(entries)
+    nr = 0
+    nslow = 0
+    fn_buf = bytearray()
+    site_buf = bytearray()
+    for idx, (count, lost) in enumerate(entries):
+        pkg = f"pkg{idx}".encode()
+        sym = f"fn{idx}".encode()
+        fn_buf += b"\x00" * 96
+        fn_buf += struct.pack("<IIHH", idx, 1, len(pkg), len(sym))
+        fn_buf += pkg + sym
+        site_buf += struct.pack("<IIBBHI", idx, 0, 1, 1, 0, 8)
+        site_buf += b"\x00" * 16
+        site_buf += struct.pack("<QQQ", count, lost, count)
+    total = 160 + len(triple) + len(abi) + len(fn_buf) + len(site_buf)
+    hdr = bytearray(160)
+    hdr[0:4] = b"KPGO"
+    struct.pack_into("<HHIBBB", hdr, 4, 2, 160, flags, 2, 1, 8)
+    struct.pack_into("<QIIIIHH", hdr, 16, total, nf, ns, nr, nslow, len(triple), len(abi))
+    return bytes(hdr) + triple + abi + bytes(fn_buf) + bytes(site_buf)
+
+
+def _valid_receipts(profile_sha: str, data: dict[str, dict] | None = None) -> dict[str, dict]:
+    def bsha(vid: str, fallback: str) -> str:
+        return data[vid]["binary_sha256"] if data and vid in data else fallback
     return {
-        "A": {"variant": "A", "binary_sha256": "1" * 64, "thinlto": False, "applied_profile": False},
-        "B": {"variant": "B", "binary_sha256": "2" * 64, "thinlto": True, "thinlto_shards": 4, "applied_profile": False},
+        "A": {"variant": "A", "binary_sha256": bsha("A", "1" * 64), "thinlto": False, "applied_profile": False},
+        "B": {"variant": "B", "binary_sha256": bsha("B", "2" * 64), "thinlto": True, "thinlto_shards": 4, "applied_profile": False},
         "C": {
-            "variant": "C", "binary_sha256": "3" * 64, "thinlto": False,
+            "variant": "C", "binary_sha256": bsha("C", "3" * 64), "thinlto": False,
             "applied_profile": True, "matched_sites": 50, "profile_sha256": profile_sha,
         },
         "D": {
-            "variant": "D", "binary_sha256": "4" * 64, "thinlto": True, "thinlto_shards": 4,
+            "variant": "D", "binary_sha256": bsha("D", "4" * 64), "thinlto": True, "thinlto_shards": 4,
             "applied_profile": True, "matched_sites": 50, "profile_sha256": profile_sha,
         },
     }
@@ -244,6 +274,41 @@ class KpgoCorpusTest(unittest.TestCase):
         self.assertIsNone(corpus._extract_daemon_pid('{"pid": true}'))
         self.assertIsNone(corpus._extract_daemon_pid("not-json"))
 
+    def test_kpgo_v2_binary_entry_mass_and_apply_match_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            merged = root / "merged"
+            merged.mkdir()
+            prof = merged / "compiler.kpgo"
+            prof.write_bytes(_build_synthetic_kpgo_v2([(1200, 0), (800, 0), (500, 0)], flags=1))
+            stats = corpus.parse_kpgo_v2_stats(prof)
+            self.assertEqual(stats["total_entry_mass"], 2500)
+            self.assertEqual(stats["lost_entry_mass"], 0)
+            self.assertEqual(stats["functions"], 3)
+            self.assertEqual(stats["sites"], 3)
+            self.assertEqual(stats["profile_partial"], 0)
+
+            match_file = merged / "match_report.json"
+            match_file.write_text(json.dumps({
+                "schema": "kova.kpgo-match.v2",
+                "overall": {
+                    "matched_fns": 3,
+                    "eligible_profile_fns": 3,
+                    "matched_entries": 3,
+                    "edge_match_pct": 100.0,
+                    "hot_coverage_pct": 94.5,
+                },
+            }))
+            prov = corpus.apply_match_report_to_provenance(
+                merged_dir=merged, match_report_path=match_file, out_dir=root, min_hot_mass_pct=90,
+            )
+            self.assertTrue(prov["complete"])
+            self.assertEqual(prov["hot_mass_total"], 2500)
+            self.assertEqual(prov["hot_mass_matched"], 2362)  # floor(0.945 * 2500)
+            self.assertEqual(prov["matched_functions"], 3)
+            self.assertEqual(prov["lost_entry_mass"], 0)
+            self.assertFalse(prov["profile_partial"])
+
     def test_provenance_validation_mandatory_hot_mass_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             prof = Path(tmp) / "compiler.kpgo"
@@ -290,11 +355,17 @@ class KpgoQualificationGatesTest(unittest.TestCase):
         self.receipts = _valid_receipts(self.prov["profile_sha256"])
 
     def _eval(self, data, **overrides):
+        d_sha = data["D"]["binary_sha256"] if "D" in data else "4" * 64
         kwargs = dict(
             provenance=self.prov,
             profile_path=self.prof,
-            variant_receipts=self.receipts,
-            fixed_point_verified=True,
+            variant_receipts=_valid_receipts(self.prov["profile_sha256"], data),
+            fixed_point_receipt={
+                "candidate_sha256": d_sha,
+                "stage2_sha256": "f" * 64,
+                "stage3_sha256": "f" * 64,
+                "fixed_point_verified": True,
+            },
             holdout_disjoint_verified=True,
         )
         kwargs.update(overrides)
@@ -330,17 +401,27 @@ class KpgoQualificationGatesTest(unittest.TestCase):
         no_rss = _make_full_variant_data(a_rss=None, d_rss=None)
         self.assertFalse(self._eval(no_rss)["gates"]["rss_geomean_ratio"]["passed"])
 
-        # Missing fixed-point receipt
+        # Missing fixed-point receipt & mismatched candidate SHA binding
         good = _make_full_variant_data()
-        self.assertFalse(self._eval(good, fixed_point_verified=False)["gates"]["fixed_point_verified"]["passed"])
+        self.assertFalse(self._eval(good, fixed_point_receipt=None, fixed_point_verified=False)["gates"]["fixed_point_verified"]["passed"])
+        wrong_fp = {
+            "candidate_sha256": "9" * 64,
+            "stage2_sha256": "f" * 64,
+            "stage3_sha256": "f" * 64,
+            "fixed_point_verified": True,
+        }
+        self.assertFalse(self._eval(good, fixed_point_receipt=wrong_fp)["gates"]["fixed_point_verified"]["passed"])
 
         # Unverified holdout disjointness
         self.assertFalse(self._eval(good, holdout_disjoint_verified=False)["gates"]["holdout_disjoint"]["passed"])
 
-        # Bad ThinLTO / KPGO variant receipt
-        bad_receipts = _valid_receipts(self.prov["profile_sha256"])
+        # Bad ThinLTO / KPGO variant receipt & mismatched binary SHA
+        bad_receipts = _valid_receipts(self.prov["profile_sha256"], good)
         bad_receipts["D"]["thinlto_shards"] = 0
         self.assertFalse(self._eval(good, variant_receipts=bad_receipts)["gates"]["variant_receipts_verified"]["passed"])
+        bad_sha_receipts = _valid_receipts(self.prov["profile_sha256"], good)
+        bad_sha_receipts["D"]["binary_sha256"] = "0" * 64
+        self.assertFalse(self._eval(good, variant_receipts=bad_sha_receipts)["gates"]["variant_receipts_verified"]["passed"])
 
     def test_promotion_rejects_speedup_slowdown_rss_size_pmu_and_hot_mass(self):
         slow = _make_full_variant_data(d_wall={h: 98.0 for h in HOLDOUT_IDS})
@@ -365,15 +446,30 @@ class KpgoQualificationGatesTest(unittest.TestCase):
 
         # Missing SHA-256 must fail closed!
         dec_nosha = self.base / "dec_nosha.json"
-        dec_nosha.write_text(json.dumps({"promote": True, "decision": "PROMOTE", "candidate_binary": str(cand)}))
+        dec_nosha.write_text(json.dumps({
+            "promote": True, "decision": "PROMOTE", "candidate_binary": str(cand),
+            "gates": {g: {"passed": True} for g in qual.MANDATORY_PROMOTION_GATES},
+        }))
         with self.assertRaisesRegex(RuntimeError, "candidate_sha256"):
             qual.promote_binary(dec_nosha, self.base / "out1")
+
+        # Missing mandatory gate in decision.json must fail closed!
+        dec_missing_gate = self.base / "dec_missing_gate.json"
+        partial_gates = {g: {"passed": True} for g in qual.MANDATORY_PROMOTION_GATES if g != "fixed_point_verified"}
+        dec_missing_gate.write_text(json.dumps({
+            "promote": True, "decision": "PROMOTE",
+            "candidate_binary": str(cand), "candidate_sha256": cand_sha,
+            "gates": partial_gates,
+        }))
+        with self.assertRaisesRegex(RuntimeError, "fixed_point_verified"):
+            qual.promote_binary(dec_missing_gate, self.base / "out_mg")
 
         # Symlinked destination must fail closed!
         dec_ok = self.base / "dec_ok.json"
         dec_ok.write_text(json.dumps({
             "promote": True, "decision": "PROMOTE",
             "candidate_binary": str(cand), "candidate_sha256": cand_sha,
+            "gates": {g: {"passed": True} for g in qual.MANDATORY_PROMOTION_GATES},
         }))
         out_sym = self.base / "out_sym"
         out_sym.mkdir()
@@ -432,6 +528,7 @@ class KovaSelfPgoCmakeTest(unittest.TestCase):
         self.assertIn("string(LENGTH", self.text)
 
     def test_required_options_variants_canonical_path_and_forwarding(self):
+        self.assertNotIn("KOVA_SELF_PGO_REQUIRE_PROVENANCE", self.text)
         for token in (
             "KOVA_SELF_PGO",
             "KOVA_SELF_THINLTO",
@@ -442,6 +539,11 @@ class KovaSelfPgoCmakeTest(unittest.TestCase):
             "--merged-dir",
             "--merge-only",
             "--no-merge",
+            "--apply-match-report",
+            "kova_pgo_match",
+            "kova_pgo_fixed_point",
+            "fixed_point_receipt.json",
+            "build_log_sha256",
             "kova_pgo_baseline_a",
             "kova_pgo_baseline_b",
             "kova_pgo_opt_c",

@@ -25,8 +25,6 @@ set(KOVA_SELF_PGO_MIN_HOT_MASS "90"
     CACHE STRING "Required matched entry hot-mass percentage (0..100)")
 set(KOVA_SELF_PGO_LLVM_PROFDATA ""
     CACHE FILEPATH "Optional path to llvm-profdata executable for .profraw/.profdata merging")
-option(KOVA_SELF_PGO_REQUIRE_PROVENANCE
-    "Require verified kpgo_provenance.json before qualification promotion" ON)
 
 function(_kova_self_pgo_detect_triple out_var)
     if(CMAKE_C_COMPILER_TARGET)
@@ -104,91 +102,11 @@ function(_kova_self_pgo_git_sha out_var)
     set(${out_var} "${_sha}" PARENT_SCOPE)
 endfunction()
 
-function(_kova_self_pgo_write_provenance_script script_path)
-    file(WRITE "${script_path}" [=[
-# Build-time provenance writer invoked via `cmake -D... -P write_provenance.cmake`.
-foreach(_req OUT_FILE SOURCE_SHA TARGET_TRIPLE LLVM_MAJOR PROFILE_PATH LANE_MANIFEST STAGE THINLTO)
-    if(NOT DEFINED ${_req})
-        message(FATAL_ERROR "Missing required variable ${_req}")
-    endif()
-endforeach()
-
-set(_profile_sha "")
-if(NOT "${PROFILE_PATH}" STREQUAL "" AND EXISTS "${PROFILE_PATH}")
-    file(SHA256 "${PROFILE_PATH}" _profile_sha)
-endif()
-
-set(_manifest_json "[]")
-if(NOT "${LANE_MANIFEST}" STREQUAL "" AND EXISTS "${LANE_MANIFEST}")
-    file(READ "${LANE_MANIFEST}" _manifest_json)
-    string(STRIP "${_manifest_json}" _manifest_json)
-    if("${_manifest_json}" STREQUAL "")
-        set(_manifest_json "[]")
-    endif()
-endif()
-
-if(NOT DEFINED HOT_MASS_MATCHED)
-    set(HOT_MASS_MATCHED 0)
-endif()
-if(NOT DEFINED HOT_MASS_TOTAL)
-    set(HOT_MASS_TOTAL 0)
-endif()
-if(NOT DEFINED MATCHED_FUNCTIONS)
-    set(MATCHED_FUNCTIONS 0)
-endif()
-if(NOT DEFINED MATCHED_EDGES)
-    set(MATCHED_EDGES 0)
-endif()
-if(NOT DEFINED LOST_ENTRY_MASS)
-    set(LOST_ENTRY_MASS 0)
-endif()
-if(NOT DEFINED PROFILE_PARTIAL)
-    set(PROFILE_PARTIAL "false")
-endif()
-
-string(REPLACE "\\" "\\\\" _esc_profile "${PROFILE_PATH}")
-string(REPLACE "\"" "\\\"" _esc_profile "${_esc_profile}")
-
-get_filename_component(_out_dir "${OUT_FILE}" DIRECTORY)
-file(MAKE_DIRECTORY "${_out_dir}")
-
-set(_complete "false")
-if(NOT "${_profile_sha}" STREQUAL "" AND "${PROFILE_PARTIAL}" STREQUAL "false"
-        AND HOT_MASS_TOTAL GREATER 0 AND LOST_ENTRY_MASS EQUAL 0)
-    set(_complete "true")
-endif()
-
-set(_thin_bool "false")
-if(THINLTO)
-    set(_thin_bool "true")
-endif()
-
-file(WRITE "${OUT_FILE}" "{\n"
-    "  \"schema\": 2,\n"
-    "  \"compiler_git_sha\": \"${SOURCE_SHA}\",\n"
-    "  \"source_sha\": \"${SOURCE_SHA}\",\n"
-    "  \"target_triple\": \"${TARGET_TRIPLE}\",\n"
-    "  \"target\": \"${TARGET_TRIPLE}\",\n"
-    "  \"llvm_major\": \"${LLVM_MAJOR}\",\n"
-    "  \"profile_path\": \"${_esc_profile}\",\n"
-    "  \"profile_sha256\": \"${_profile_sha}\",\n"
-    "  \"stage\": \"${STAGE}\",\n"
-    "  \"thinlto\": ${_thin_bool},\n"
-    "  \"complete\": ${_complete},\n"
-    "  \"profile_partial\": ${PROFILE_PARTIAL},\n"
-    "  \"hot_mass_matched\": ${HOT_MASS_MATCHED},\n"
-    "  \"hot_mass_total\": ${HOT_MASS_TOTAL},\n"
-    "  \"matched_functions\": ${MATCHED_FUNCTIONS},\n"
-    "  \"matched_edges\": ${MATCHED_EDGES},\n"
-    "  \"lost_entry_mass\": ${LOST_ENTRY_MASS},\n"
-    "  \"training_lane_manifest\": ${_manifest_json}\n"
-    "}\n")
-]=])
-endfunction()
-
 function(_kova_self_pgo_write_variant_receipt_script script_path)
     file(WRITE "${script_path}" [=[
-foreach(_req OUT_FILE VARIANT BINARY THINLTO PROFILE_PATH SOURCE_SHA TARGET_TRIPLE LLVM_MAJOR)
+# Build-time variant receipt writer that captures real compiler/linker log
+# telemetry and match-report JSON instead of fabricating counts.
+foreach(_req OUT_FILE VARIANT BINARY BUILD_LOG THINLTO PROFILE_PATH MATCH_REPORT SOURCE_SHA TARGET_TRIPLE LLVM_MAJOR)
     if(NOT DEFINED ${_req})
         message(FATAL_ERROR "Missing required variable ${_req}")
     endif()
@@ -200,14 +118,46 @@ endif()
 file(SHA256 "${BINARY}" _bin_sha)
 file(SIZE "${BINARY}" _bin_size)
 
+set(_log_sha "")
+set(_thinlto_shards 0)
+set(_log_strip_warn "false")
+if(NOT "${BUILD_LOG}" STREQUAL "" AND EXISTS "${BUILD_LOG}")
+    file(SHA256 "${BUILD_LOG}" _log_sha)
+    file(READ "${BUILD_LOG}" _log_text)
+    string(REGEX MATCHALL "thinlto_shards=([0-9]+)" _shard_kv "${_log_text}")
+    if(_shard_kv)
+        list(GET _shard_kv -1 _last_kv)
+        string(REGEX REPLACE ".*=([0-9]+)" "\\1" _thinlto_shards "${_last_kv}")
+    else()
+        string(REGEX MATCHALL "ThinLTO" _thin_hits "${_log_text}")
+        if(_thin_hits)
+            list(LENGTH _thin_hits _thinlto_shards)
+        endif()
+    endif()
+    if(_log_text MATCHES "does not apply v2 code generation")
+        set(_log_strip_warn "true")
+    endif()
+endif()
+
 set(_prof_sha "")
 set(_applied_profile "false")
+set(_matched_sites 0)
 if(NOT "${PROFILE_PATH}" STREQUAL "")
     if(NOT EXISTS "${PROFILE_PATH}")
         message(FATAL_ERROR "Variant ${VARIANT} requires profile ${PROFILE_PATH}")
     endif()
     file(SHA256 "${PROFILE_PATH}" _prof_sha)
-    set(_applied_profile "true")
+    if("${_log_strip_warn}" STREQUAL "false")
+        set(_applied_profile "true")
+    endif()
+    if(NOT "${MATCH_REPORT}" STREQUAL "" AND EXISTS "${MATCH_REPORT}")
+        file(READ "${MATCH_REPORT}" _match_text)
+        if(_match_text MATCHES "\"matched_entries\"[ \t\r\n]*:[ \t\r\n]*([0-9]+)")
+            set(_matched_sites "${CMAKE_MATCH_1}")
+        elseif(_match_text MATCHES "\"matched_fns\"[ \t\r\n]*:[ \t\r\n]*([0-9]+)")
+            set(_matched_sites "${CMAKE_MATCH_1}")
+        endif()
+    endif()
 endif()
 
 set(_thin_bool "false")
@@ -215,17 +165,12 @@ if(THINLTO)
     set(_thin_bool "true")
 endif()
 
-if(NOT DEFINED THINLTO_SHARDS)
-    set(THINLTO_SHARDS 0)
-endif()
-if(NOT DEFINED MATCHED_SITES)
-    set(MATCHED_SITES 0)
-endif()
-
 string(REPLACE "\\" "\\\\" _esc_bin "${BINARY}")
 string(REPLACE "\"" "\\\"" _esc_bin "${_esc_bin}")
 string(REPLACE "\\" "\\\\" _esc_prof "${PROFILE_PATH}")
 string(REPLACE "\"" "\\\"" _esc_prof "${_esc_prof}")
+string(REPLACE "\\" "\\\\" _esc_log "${BUILD_LOG}")
+string(REPLACE "\"" "\\\"" _esc_log "${_esc_log}")
 
 get_filename_component(_out_dir "${OUT_FILE}" DIRECTORY)
 file(MAKE_DIRECTORY "${_out_dir}")
@@ -235,10 +180,12 @@ file(WRITE "${OUT_FILE}" "{\n"
     "  \"binary\": \"${_esc_bin}\",\n"
     "  \"binary_sha256\": \"${_bin_sha}\",\n"
     "  \"binary_size_bytes\": ${_bin_size},\n"
+    "  \"build_log\": \"${_esc_log}\",\n"
+    "  \"build_log_sha256\": \"${_log_sha}\",\n"
     "  \"thinlto\": ${_thin_bool},\n"
-    "  \"thinlto_shards\": ${THINLTO_SHARDS},\n"
+    "  \"thinlto_shards\": ${_thinlto_shards},\n"
     "  \"applied_profile\": ${_applied_profile},\n"
-    "  \"matched_sites\": ${MATCHED_SITES},\n"
+    "  \"matched_sites\": ${_matched_sites},\n"
     "  \"profile_path\": \"${_esc_prof}\",\n"
     "  \"profile_sha256\": \"${_prof_sha}\",\n"
     "  \"compiler_git_sha\": \"${SOURCE_SHA}\",\n"
@@ -248,10 +195,74 @@ file(WRITE "${OUT_FILE}" "{\n"
 ]=])
 endfunction()
 
-function(kova_self_pgo_add_variant id thinlto profile runtime_env base root source env
+function(_kova_self_pgo_write_fixed_point_script script_path)
+    file(WRITE "${script_path}" [=[
+# Build-time Stage-2/Stage-3 fixed-point check bound strictly to Variant D's SHA-256.
+foreach(_req OUT_FILE CANDIDATE_BIN SOURCE_ROOT WORK_DIR SOURCE_ENTRY RT_LIB_ENV EXE_SUFFIX)
+    if(NOT DEFINED ${_req})
+        message(FATAL_ERROR "Missing required variable ${_req}")
+    endif()
+endforeach()
+
+if(NOT EXISTS "${CANDIDATE_BIN}")
+    message(FATAL_ERROR "Candidate D binary missing: ${CANDIDATE_BIN}")
+endif()
+file(SHA256 "${CANDIDATE_BIN}" _cand_sha)
+file(MAKE_DIRECTORY "${WORK_DIR}")
+
+set(_stage2 "${WORK_DIR}/kova_stage2${EXE_SUFFIX}")
+set(_stage3 "${WORK_DIR}/kova_stage3${EXE_SUFFIX}")
+
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_DEBUG_STATIC_RT=1" "KOVA_DAEMON=0"
+        "KOVA_CGU_JOBS=2" "KOVA_NO_CACHE=1" "${RT_LIB_ENV}"
+        "${CANDIDATE_BIN}" build "${SOURCE_ENTRY}" --release -O3 --self-link -o "${_stage2}"
+    WORKING_DIRECTORY "${SOURCE_ROOT}"
+    RESULT_VARIABLE _s2_rc)
+if(NOT _s2_rc EQUAL 0 OR NOT EXISTS "${_stage2}")
+    message(FATAL_ERROR "Stage-2 build from Variant D failed (rc=${_s2_rc})")
+endif()
+file(SHA256 "${_stage2}" _s2_sha)
+
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_DEBUG_STATIC_RT=1" "KOVA_DAEMON=0"
+        "KOVA_CGU_JOBS=2" "KOVA_NO_CACHE=1" "${RT_LIB_ENV}"
+        "${_stage2}" build "${SOURCE_ENTRY}" --release -O3 --self-link -o "${_stage3}"
+    WORKING_DIRECTORY "${SOURCE_ROOT}"
+    RESULT_VARIABLE _s3_rc)
+if(NOT _s3_rc EQUAL 0 OR NOT EXISTS "${_stage3}")
+    message(FATAL_ERROR "Stage-3 build from Stage-2 failed (rc=${_s3_rc})")
+endif()
+file(SHA256 "${_stage3}" _s3_sha)
+
+set(_verified "false")
+if("${_s2_sha}" STREQUAL "${_s3_sha}")
+    set(_verified "true")
+endif()
+
+string(REPLACE "\\" "\\\\" _esc_cand "${CANDIDATE_BIN}")
+string(REPLACE "\"" "\\\"" _esc_cand "${_esc_cand}")
+get_filename_component(_out_dir "${OUT_FILE}" DIRECTORY)
+file(MAKE_DIRECTORY "${_out_dir}")
+file(WRITE "${OUT_FILE}" "{\n"
+    "  \"schema\": 1,\n"
+    "  \"candidate_binary\": \"${_esc_cand}\",\n"
+    "  \"candidate_sha256\": \"${_cand_sha}\",\n"
+    "  \"stage2_sha256\": \"${_s2_sha}\",\n"
+    "  \"stage3_sha256\": \"${_s3_sha}\",\n"
+    "  \"fixed_point_verified\": ${_verified}\n"
+    "}\n")
+if(NOT "${_verified}" STREQUAL "true")
+    message(FATAL_ERROR "Stage-2/3 fixed-point mismatch: s2=${_s2_sha} s3=${_s3_sha}")
+endif()
+]=])
+endfunction()
+
+function(kova_self_pgo_add_variant id thinlto profile match_report runtime_env base root source env
         deps target_name source_sha target_triple llvm_major receipt_script)
     set(_vdir "${root}/variants/${id}")
     set(_output "${_vdir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+    set(_build_log "${_vdir}/build.log")
     set(_receipt "${_vdir}/receipt.json")
     set(_args build "${source}" --release -O3 --self-link)
     set(_profile_dep)
@@ -264,25 +275,29 @@ function(kova_self_pgo_add_variant id thinlto profile runtime_env base root sour
         list(APPEND _cmd_env "${runtime_env}")
     endif()
     set(_cmd_deps "${base}" ${_keel_stage1_sources} ${_profile_dep} "${receipt_script}")
+    if(NOT "${match_report}" STREQUAL "")
+        list(APPEND _cmd_deps "${match_report}")
+    endif()
     add_custom_command(
-        OUTPUT "${_output}" "${_receipt}"
+        OUTPUT "${_output}" "${_build_log}" "${_receipt}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_vdir}"
-        COMMAND ${_cmd_env} "${base}" ${_args} -o "${_output}"
+        COMMAND ${_cmd_env} "${base}" ${_args} -o "${_output}" > "${_build_log}" 2>&1
         COMMAND "${CMAKE_COMMAND}"
             "-DOUT_FILE=${_receipt}"
             "-DVARIANT=${id}"
             "-DBINARY=${_output}"
+            "-DBUILD_LOG=${_build_log}"
             "-DTHINLTO=${thinlto}"
             "-DPROFILE_PATH=${profile}"
+            "-DMATCH_REPORT=${match_report}"
             "-DSOURCE_SHA=${source_sha}"
             "-DTARGET_TRIPLE=${target_triple}"
             "-DLLVM_MAJOR=${llvm_major}"
             -P "${receipt_script}"
         DEPENDS ${_cmd_deps}
         WORKING_DIRECTORY "${_kova_query_root}"
-        JOB_POOL keel_stage1_compile
-        VERBATIM)
-    add_custom_target("${target_name}" DEPENDS "${_output}" "${_receipt}")
+        JOB_POOL keel_stage1_compile)
+    add_custom_target("${target_name}" DEPENDS "${_output}" "${_build_log}" "${_receipt}")
     if(deps)
         add_dependencies("${target_name}" ${deps})
     endif()
@@ -346,10 +361,10 @@ function(kova_self_pgo)
     _kova_self_pgo_llvm_major(_llvm_major)
     _kova_self_pgo_git_sha(_source_sha)
 
-    set(_prov_script "${root}/write_provenance.cmake")
     set(_receipt_script "${root}/write_variant_receipt.cmake")
-    _kova_self_pgo_write_provenance_script("${_prov_script}")
+    set(_fp_script "${root}/write_fixed_point_receipt.cmake")
     _kova_self_pgo_write_variant_receipt_script("${_receipt_script}")
+    _kova_self_pgo_write_fixed_point_script("${_fp_script}")
 
     find_package(Python3 COMPONENTS Interpreter QUIET)
     set(_python "${Python3_EXECUTABLE}")
@@ -361,16 +376,17 @@ function(kova_self_pgo)
     set(_qual_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_kpgo_qual.py")
     set(_train "${root}/trainer/kova${CMAKE_EXECUTABLE_SUFFIX}")
 
-    # Single canonical merged-profile & provenance location used across all stages.
+    # Single canonical merged-profile, match-report & provenance location.
     set(_merged_dir "${root}/merged")
     set(_merged "${_merged_dir}/compiler.kpgo")
+    set(_match_report "${_merged_dir}/match_report.json")
     set(_provenance "${_merged_dir}/kpgo_provenance.json")
     set(_lane_manifest "${root}/corpus/lane_manifest.json")
+    set(_fp_receipt "${root}/qualification/fixed_point_receipt.json")
     set(_base "${_keel_public_alias}")
     set(_source compiler/kova_s1.kova)
     list(GET runtime 0 _normal_runtime)
 
-    # Canonical active profile for USE mode.
     set(_use_profile "${_merged}")
     if(NOT "${KOVA_SELF_PGO_PROFDATA}" STREQUAL "")
         get_filename_component(_requested_profile "${KOVA_SELF_PGO_PROFDATA}" ABSOLUTE)
@@ -381,14 +397,12 @@ function(kova_self_pgo)
         endif()
     endif()
 
-    # Keep Darwin's debug dylib out of both the runtime map and self-linked targets.
-    # KOVA_NO_CACHE=1 satisfies the ThinLTO prelink guard in llvm_bridge.cpp.
     set(_static_rt "KOVA_DEBUG_STATIC_RT=1")
     set(_base_env ${_keel_stage1_bootstrap_env} ${_kova_public_env} "${_static_rt}"
         "KOVA_DAEMON=0" "KOVA_CGU_JOBS=2" "KOVA_NO_CACHE=1")
     set(_rt_normal_env "KOVA_RT_LIB=${_normal_runtime}")
 
-    # Collect all producer/bootstrap paths so promotion can never overwrite them.
+    # Protect ALL producer/bootstrap binaries from promotion overwrite.
     set(_forbid_overwrite_args --forbid-overwrite "${_base}" --forbid-overwrite "${_train}")
     foreach(_prod_var _keel_stage1_exe KOVA_BOOTSTRAP KEEL_PREBUILT_STAGE1_COMPILER)
         if(DEFINED ${_prod_var} AND NOT "${${_prod_var}}" STREQUAL "")
@@ -396,13 +410,11 @@ function(kova_self_pgo)
         endif()
     endforeach()
 
-    # Persist static source/toolchain metadata for reproducibility audits.
     file(WRITE "${root}/metadata/source.json"
         "{\n  \"schema\": 1,\n  \"compiler_git_sha\": \"${_source_sha}\",\n  \"source_sha\": \"${_source_sha}\"\n}\n")
     file(WRITE "${root}/metadata/toolchain.json"
         "{\n  \"schema\": 1,\n  \"target_triple\": \"${_target_triple}\",\n  \"llvm_major\": \"${_llvm_major}\",\n  \"system_name\": \"${CMAKE_SYSTEM_NAME}\",\n  \"system_processor\": \"${CMAKE_SYSTEM_PROCESSOR}\",\n  \"c_compiler_id\": \"${CMAKE_C_COMPILER_ID}\",\n  \"generator\": \"${CMAKE_GENERATOR}\"\n}\n")
 
-    # Determine which workflow stages are enabled.
     set(_enable_gen OFF)
     set(_enable_use OFF)
     set(_enable_thin_variants OFF)
@@ -420,24 +432,21 @@ function(kova_self_pgo)
         set(_enable_thin_variants ON)
     endif()
 
-    # Build Variant A (Baseline -O3) and optionally Variant B (-O3 + ThinLTO).
     set(_verify_deps)
     set(_variant_list "A")
-    kova_self_pgo_add_variant(A 0 "" "${_rt_normal_env}" "${_base}" "${root}" "${_source}"
+    kova_self_pgo_add_variant(A 0 "" "" "${_rt_normal_env}" "${_base}" "${root}" "${_source}"
         "${_base_env}" "kova" "kova_pgo_baseline_a"
         "${_source_sha}" "${_target_triple}" "${_llvm_major}" "${_receipt_script}")
     list(APPEND _verify_deps kova_pgo_baseline_a)
 
     if(_enable_thin_variants)
-        kova_self_pgo_add_variant(B 1 "" "${_rt_normal_env}" "${_base}" "${root}" "${_source}"
+        kova_self_pgo_add_variant(B 1 "" "" "${_rt_normal_env}" "${_base}" "${root}" "${_source}"
             "${_base_env}" "kova" "kova_pgo_baseline_b"
             "${_source_sha}" "${_target_triple}" "${_llvm_major}" "${_receipt_script}")
         list(APPEND _verify_deps kova_pgo_baseline_b)
         list(APPEND _variant_list "B")
     endif()
 
-    # Isolated runtime sub-builds: forward platform/toolchain/sysroot/CRT settings
-    # while explicitly clearing CMAKE_PROJECT_kova_INCLUDE and disabling self-PGO/ThinLTO.
     set(_runtime_common_cfg
         "-DCMAKE_BUILD_TYPE=Release"
         "-DKEEL_PREBUILT_STAGE1_COMPILER=${_base}"
@@ -474,7 +483,6 @@ function(kova_self_pgo)
             JOB_POOL keel_stage1_compile VERBATIM)
         add_dependencies(kova_pgo_runtime_train kova)
 
-        # Omit fixed --pgo-profile so each trainer process writes to its own unique KOVA_PGO_OUT.
         add_custom_target(kova_pgo_train
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${root}/trainer"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${collector}" "${_rt_train_dir}"
@@ -532,7 +540,7 @@ function(kova_self_pgo)
                 --out-dir "${root}/corpus"
                 --merged-dir "${_merged_dir}"
                 --merge-only
-                --split both
+                --split train
                 --target-triple "${_target_triple}"
                 --llvm-major "${_llvm_major}"
                 ${_profdata_args}
@@ -540,10 +548,23 @@ function(kova_self_pgo)
             JOB_POOL keel_stage1_compile VERBATIM)
         add_dependencies(kova_pgo_merge kova_pgo_collect)
 
-        add_custom_target(kova_pgo_match
+        # Emit real kova.kpgo-match.v2 JSON and apply its exact match counters into provenance.
+        add_custom_command(
+            OUTPUT "${_match_report}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${_merged_dir}"
-            COMMAND ${_base_env} "${_base}" pgo inspect "${_merged}" --format=json
-            JOB_POOL keel_stage1_compile VERBATIM)
+            COMMAND ${_base_env} "${_base}" pgo inspect "${_merged}" --against "${_source}" --format=json > "${_match_report}"
+            COMMAND "${_python}" -B "${_corpus_script}"
+                --kova "${_base}"
+                --out-dir "${root}/corpus"
+                --merged-dir "${_merged_dir}"
+                --apply-match-report "${_match_report}"
+                --min-hot-mass "${KOVA_SELF_PGO_MIN_HOT_MASS}"
+                --target-triple "${_target_triple}"
+                --llvm-major "${_llvm_major}"
+            DEPENDS "${_merged}"
+            WORKING_DIRECTORY "${_kova_query_root}"
+            JOB_POOL keel_stage1_compile)
+        add_custom_target(kova_pgo_match DEPENDS "${_match_report}")
         add_dependencies(kova_pgo_match kova_pgo_merge)
     endif()
 
@@ -555,8 +576,6 @@ function(kova_self_pgo)
             set(_rt_use_dep kova_pgo_match)
         endif()
 
-        # Copy explicit external profile into the canonical merged location if distinct
-        # so matching, runtime-use, variants C/D, and provenance all bind to one path.
         if(NOT _enable_gen AND NOT "${_use_profile}" STREQUAL "${_merged}")
             add_custom_target(kova_pgo_stage_profile
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${_merged_dir}"
@@ -568,6 +587,31 @@ function(kova_self_pgo)
             set(_rt_use_dep kova_pgo_stage_profile)
         else()
             set(_active_profile "${_merged}")
+        endif()
+
+        if(NOT _enable_gen)
+            if(NOT _python OR NOT EXISTS "${_corpus_script}")
+                message(FATAL_ERROR
+                    "Python3 and scripts/kpgo_training_corpus.py are required for KOVA_SELF_PGO_STAGE=USE")
+            endif()
+            add_custom_command(
+                OUTPUT "${_match_report}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${_merged_dir}"
+                COMMAND ${_base_env} "${_base}" pgo inspect "${_active_profile}" --against "${_source}" --format=json > "${_match_report}"
+                COMMAND "${_python}" -B "${_corpus_script}"
+                    --kova "${_base}"
+                    --out-dir "${root}/corpus"
+                    --merged-dir "${_merged_dir}"
+                    --apply-match-report "${_match_report}"
+                    --min-hot-mass "${KOVA_SELF_PGO_MIN_HOT_MASS}"
+                    --target-triple "${_target_triple}"
+                    --llvm-major "${_llvm_major}"
+                DEPENDS "${_active_profile}"
+                WORKING_DIRECTORY "${_kova_query_root}"
+                JOB_POOL keel_stage1_compile)
+            add_custom_target(kova_pgo_match DEPENDS "${_match_report}")
+            add_dependencies(kova_pgo_match ${_rt_use_dep})
+            set(_rt_use_dep kova_pgo_match)
         endif()
 
         add_custom_target(kova_pgo_runtime_use
@@ -584,44 +628,39 @@ function(kova_self_pgo)
             JOB_POOL keel_stage1_compile VERBATIM)
         add_dependencies(kova_pgo_runtime_use ${_rt_use_dep})
 
-        if(NOT _enable_gen)
-            add_custom_target(kova_pgo_provenance
-                COMMAND "${CMAKE_COMMAND}"
-                    "-DOUT_FILE=${_provenance}"
-                    "-DSOURCE_SHA=${_source_sha}"
-                    "-DTARGET_TRIPLE=${_target_triple}"
-                    "-DLLVM_MAJOR=${_llvm_major}"
-                    "-DPROFILE_PATH=${_active_profile}"
-                    "-DLANE_MANIFEST=${_lane_manifest}"
-                    "-DSTAGE=USE"
-                    "-DTHINLTO=${_enable_thin_variants}"
-                    -P "${_prov_script}"
-                BYPRODUCTS "${_provenance}"
-                JOB_POOL keel_stage1_compile VERBATIM)
-            add_dependencies(kova_pgo_provenance ${_rt_use_dep})
-        endif()
-
-        # Variant C: -O3 + KPGO
-        kova_self_pgo_add_variant(C 0 "${_active_profile}" "${_rt_use_env}" "${_base}" "${root}" "${_source}"
+        kova_self_pgo_add_variant(C 0 "${_active_profile}" "${_match_report}" "${_rt_use_env}" "${_base}" "${root}" "${_source}"
             "${_base_env}" "kova_pgo_runtime_use" "kova_pgo_opt_c"
             "${_source_sha}" "${_target_triple}" "${_llvm_major}" "${_receipt_script}")
         list(APPEND _verify_deps kova_pgo_opt_c)
         list(APPEND _variant_list "C")
 
-        # Variant D: -O3 + ThinLTO + KPGO (final production candidate)
         if(_enable_thin_variants)
-            kova_self_pgo_add_variant(D 1 "${_active_profile}" "${_rt_use_env}" "${_base}" "${root}" "${_source}"
+            kova_self_pgo_add_variant(D 1 "${_active_profile}" "${_match_report}" "${_rt_use_env}" "${_base}" "${root}" "${_source}"
                 "${_base_env}" "kova_pgo_runtime_use" "kova_pgo_opt_d"
                 "${_source_sha}" "${_target_triple}" "${_llvm_major}" "${_receipt_script}")
             list(APPEND _verify_deps kova_pgo_opt_d)
             list(APPEND _variant_list "D")
             add_custom_target(kova_pgo_opt DEPENDS kova_pgo_opt_d)
+
+            # Stage-2/Stage-3 fixed-point check bound strictly to Variant D's SHA-256.
+            add_custom_target(kova_pgo_fixed_point
+                COMMAND "${CMAKE_COMMAND}"
+                    "-DOUT_FILE=${_fp_receipt}"
+                    "-DCANDIDATE_BIN=${root}/variants/D/kova${CMAKE_EXECUTABLE_SUFFIX}"
+                    "-DSOURCE_ROOT=${_kova_query_root}"
+                    "-DWORK_DIR=${root}/qualification/fixed-point"
+                    "-DSOURCE_ENTRY=${_source}"
+                    "-DRT_LIB_ENV=${_rt_use_env}"
+                    "-DEXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}"
+                    -P "${_fp_script}"
+                BYPRODUCTS "${_fp_receipt}"
+                JOB_POOL keel_stage1_compile VERBATIM)
+            add_dependencies(kova_pgo_fixed_point kova_pgo_opt_d)
         else()
             add_custom_target(kova_pgo_opt DEPENDS kova_pgo_opt_c)
         endif()
     endif()
 
-    # Verification, Qualification & Promotion targets
     add_custom_target(kova_pgo_verify
         COMMAND "${CMAKE_COMMAND}" -E echo "Verified variants: ${_variant_list}"
         JOB_POOL keel_stage1_compile VERBATIM)
@@ -631,6 +670,7 @@ function(kova_self_pgo)
 
     if(_python AND EXISTS "${_qual_script}")
         string(JOIN "," _variants_csv ${_variant_list})
+        # Provenance & hot-mass validation are unconditionally mandatory.
         set(_qual_args
             --build-root "${root}"
             --variants "${_variants_csv}"
@@ -641,14 +681,14 @@ function(kova_self_pgo)
         if(NOT "${KOVA_SELF_PGO_LLVM_PROFDATA}" STREQUAL "")
             list(APPEND _qual_args --llvm-profdata "${KOVA_SELF_PGO_LLVM_PROFDATA}")
         endif()
-        if(KOVA_SELF_PGO_REQUIRE_PROVENANCE)
-            list(APPEND _qual_args --require-provenance)
-        endif()
         add_custom_target(kova_pgo_qualify
             COMMAND "${_python}" -B "${_qual_script}" ${_qual_args}
             BYPRODUCTS "${root}/qualification/decision.json" "${root}/qualification/summary.json"
             JOB_POOL keel_stage1_compile VERBATIM)
         add_dependencies(kova_pgo_qualify kova_pgo_verify)
+        if(_enable_use AND _enable_thin_variants)
+            add_dependencies(kova_pgo_qualify kova_pgo_fixed_point)
+        endif()
 
         add_custom_target(kova_pgo_promote
             COMMAND "${_python}" -B "${_qual_script}"

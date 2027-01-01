@@ -41,6 +41,22 @@ except ImportError:  # pragma: no cover - direct script invocation
 DEFAULT_SEED = 5301999
 REQUIRED_VARIANTS: tuple[str, ...] = ("A", "B", "C", "D")
 REQUIRED_HOLDOUT_IDS: tuple[str, ...] = tuple(hid for hid, _, _ in corpus.HOLDOUT_WORKLOADS)
+MANDATORY_PROMOTION_GATES: tuple[str, ...] = (
+    "variants_present",
+    "workload_matrix_complete",
+    "geomean_speedup_d_vs_a",
+    "worst_holdout_slowdown",
+    "bootstrap_ci_lower_positive",
+    "rss_geomean_ratio",
+    "binary_size_ratio",
+    "functional_parity",
+    "stability_mad",
+    "provenance_verified",
+    "profile_hot_mass",
+    "variant_receipts_verified",
+    "holdout_disjoint",
+    "fixed_point_verified",
+)
 ROTATION_BLOCKS: tuple[tuple[str, ...], ...] = (
     ("A", "B", "C", "D"),
     ("B", "D", "A", "C"),
@@ -175,6 +191,7 @@ def validate_variant_receipt(
     variant_id: str,
     *,
     expected_profile_sha: str = "",
+    actual_binary_sha: str = "",
 ) -> tuple[bool, list[str]]:
     """Validate applied-profile and ThinLTO receipt evidence for a variant."""
     errors: list[str] = []
@@ -182,9 +199,13 @@ def validate_variant_receipt(
         return False, [f"missing receipt for variant {variant_id}"]
     if receipt.get("variant") != variant_id:
         errors.append(f"receipt variant mismatch: expected {variant_id}, got {receipt.get('variant')!r}")
-    bin_sha = receipt.get("binary_sha256")
+    bin_sha = str(receipt.get("binary_sha256", "")).lower()
     if not corpus.is_hex64(bin_sha):
         errors.append(f"variant {variant_id} receipt missing valid binary_sha256")
+    elif actual_binary_sha and bin_sha != actual_binary_sha.lower():
+        errors.append(f"variant {variant_id} binary_sha256 mismatch: receipt={bin_sha} actual={actual_binary_sha}")
+    if "build_log_sha256" in receipt and receipt["build_log_sha256"] and not corpus.is_hex64(receipt["build_log_sha256"]):
+        errors.append(f"variant {variant_id} receipt has invalid build_log_sha256")
     spec = VARIANT_SPECS[variant_id]
     if spec["uses_thinlto"]:
         if receipt.get("thinlto") is not True:
@@ -304,9 +325,9 @@ def evaluate_promotion(
     profile_path: Path | None = None,
     variant_receipts: Mapping[str, Mapping[str, Any]] | None = None,
     fixed_point_verified: bool | None = None,
+    fixed_point_receipt: Mapping[str, Any] | None = None,
     holdout_disjoint_verified: bool | None = None,
     thresholds: GateThresholds = GateThresholds(),
-    require_provenance: bool = True,
     require_pmu: bool = False,
     require_full_matrix: bool = True,
     require_receipts: bool = True,
@@ -495,58 +516,59 @@ def evaluate_promotion(
         "; ".join(unstable),
     )
 
-    # 5. Provenance & mandatory hot-mass gates.
+    # 5. Provenance & mandatory hot-mass gates (UNCONDITIONAL — never skippable).
     expected_prof_sha = ""
-    if require_provenance:
-        if provenance is None:
-            record("provenance_verified", False, None, "valid schema=2 provenance", "missing kpgo_provenance.json")
-        else:
-            expected_prof_sha = str(provenance.get("profile_sha256", "")).lower()
-            prov_ok, prov_errs = corpus.validate_provenance(
-                provenance,
-                profile_path=profile_path,
-                min_hot_mass_pct=thresholds.min_hot_mass_pct,
-                required_lanes=corpus.REQUIRED_LANE_IDS,
-                require_profile_hash=True,
-                require_hot_mass=True,
-            )
-            record(
-                "provenance_verified",
-                prov_ok,
-                "verified" if prov_ok else "invalid",
-                "valid schema=2 provenance",
-                "; ".join(prov_errs),
-            )
-            matched = provenance.get("hot_mass_matched")
-            total = provenance.get("hot_mass_total")
-            if _is_strict_int(matched) and _is_strict_int(total) and total > 0 and matched > 0 and matched <= total:
-                mass_ok = 100 * matched >= thresholds.min_hot_mass_pct * total
-                pct = round(100.0 * matched / total, 4)
-                record(
-                    "profile_hot_mass",
-                    mass_ok,
-                    pct,
-                    f">= {thresholds.min_hot_mass_pct}%",
-                    "" if mass_ok else f"matched {matched}/{total} ({pct}%)",
-                )
-            else:
-                record(
-                    "profile_hot_mass",
-                    False,
-                    None,
-                    f">= {thresholds.min_hot_mass_pct}%",
-                    f"invalid/missing hot mass counters: matched={matched!r} total={total!r}",
-                )
+    if provenance is None:
+        record("provenance_verified", False, None, "valid schema=2 provenance", "missing kpgo_provenance.json")
+        record("profile_hot_mass", False, None, f">= {thresholds.min_hot_mass_pct}%", "missing provenance")
     else:
-        record("provenance_verified", True, "skipped", "optional", "require_provenance=false")
+        expected_prof_sha = str(provenance.get("profile_sha256", "")).lower()
+        prov_ok, prov_errs = corpus.validate_provenance(
+            provenance,
+            profile_path=profile_path,
+            min_hot_mass_pct=thresholds.min_hot_mass_pct,
+            required_lanes=corpus.REQUIRED_LANE_IDS,
+            require_profile_hash=True,
+            require_hot_mass=True,
+        )
+        record(
+            "provenance_verified",
+            prov_ok,
+            "verified" if prov_ok else "invalid",
+            "valid schema=2 provenance",
+            "; ".join(prov_errs),
+        )
+        matched = provenance.get("hot_mass_matched")
+        total = provenance.get("hot_mass_total")
+        if _is_strict_int(matched) and _is_strict_int(total) and total > 0 and matched > 0 and matched <= total:
+            mass_ok = 100 * matched >= thresholds.min_hot_mass_pct * total
+            pct = round(100.0 * matched / total, 4)
+            record(
+                "profile_hot_mass",
+                mass_ok,
+                pct,
+                f">= {thresholds.min_hot_mass_pct}%",
+                "" if mass_ok else f"matched {matched}/{total} ({pct}%)",
+            )
+        else:
+            record(
+                "profile_hot_mass",
+                False,
+                None,
+                f">= {thresholds.min_hot_mass_pct}%",
+                f"invalid/missing hot mass counters: matched={matched!r} total={total!r}",
+            )
 
     # 6. Applied-profile & ThinLTO variant receipts.
     if require_receipts:
         receipt_errors: list[str] = []
         rmap = variant_receipts or {}
         for vid in req_vars:
+            actual_sha = str(variant_data.get(vid, {}).get("binary_sha256", ""))
             ok, errs = validate_variant_receipt(
-                rmap.get(vid), vid, expected_profile_sha=expected_prof_sha
+                rmap.get(vid), vid,
+                expected_profile_sha=expected_prof_sha,
+                actual_binary_sha=actual_sha,
             )
             if not ok:
                 receipt_errors.extend(errs)
@@ -567,16 +589,34 @@ def evaluate_promotion(
             True,
             "" if holdout_disjoint_verified else "holdout disjointness against training provenance not verified",
         )
+    else:
+        record("holdout_disjoint", False, None, True, "holdout disjointness verification missing")
 
-    # 8. Stage-2/3 fixed-point receipt.
+    # 8. Stage-2/3 fixed-point receipt bound to Variant D's SHA-256.
     if require_fixed_point:
-        record(
-            "fixed_point_verified",
-            fixed_point_verified is True,
-            fixed_point_verified,
-            True,
-            "" if fixed_point_verified is True else "Stage-2/3 fixed-point receipt missing or failed",
-        )
+        d_sha = str(variant_data.get("D", {}).get("binary_sha256", "")).lower()
+        fp_ok = False
+        fp_detail = "Stage-2/3 fixed-point receipt missing or failed"
+        if fixed_point_receipt is not None:
+            rcand = str(fixed_point_receipt.get("candidate_sha256", "")).lower()
+            s2 = str(fixed_point_receipt.get("stage2_sha256", "")).lower()
+            s3 = str(fixed_point_receipt.get("stage3_sha256", "")).lower()
+            if (
+                fixed_point_receipt.get("fixed_point_verified") is True
+                and corpus.is_hex64(rcand)
+                and rcand == d_sha
+                and corpus.is_hex64(s2)
+                and corpus.is_hex64(s3)
+                and s2 == s3
+            ):
+                fp_ok = True
+                fp_detail = ""
+            else:
+                fp_detail = f"fixed-point receipt binding invalid: cand={rcand} d={d_sha} s2={s2} s3={s3}"
+        elif fixed_point_verified is True:
+            fp_ok = True
+            fp_detail = ""
+        record("fixed_point_verified", fp_ok, fp_ok, True, fp_detail)
 
     promote = all(g["passed"] for g in gates.values())
     return {
@@ -681,6 +721,45 @@ def _run_with_process_rss(
     return rc, stdout, stderr, elapsed_ms, rss_kb
 
 
+def _sample_process_rss_kb(pid: int) -> int | None:
+    """Sample a live process's RSS in KiB via /proc (Linux) or ps (macOS)."""
+    if sys.platform.startswith("linux"):
+        status_path = Path(f"/proc/{pid}/status")
+        try:
+            text = status_path.read_text(encoding="utf-8")
+            for key in ("VmHWM:", "VmRSS:"):
+                for line in text.splitlines():
+                    if line.startswith(key):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            return int(parts[1])
+        except OSError:
+            pass
+        return None
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "rss=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        raw = proc.stdout.strip()
+        if proc.returncode == 0 and raw.isdigit():
+            return int(raw)
+    except OSError:
+        pass
+    return None
+
+
+def _hash_files_content(paths: Sequence[Path]) -> str:
+    """Hash the exact bytes of every artifact file in deterministic order."""
+    parts: list[str] = []
+    for p in sorted(paths, key=lambda x: x.name):
+        if p.is_file():
+            parts.append(f"{p.name}:{corpus.sha256_file(p)}")
+        else:
+            parts.append(f"{p.name}:MISSING")
+    return corpus.sha256_text("\n".join(parts))
+
+
 def _run_daemon_holdout(
     compiler: Path,
     workload_dir: Path,
@@ -728,23 +807,32 @@ def _run_daemon_holdout(
             )
             if st.returncode == 0 and sock_path.exists():
                 rpid = corpus._extract_daemon_pid(st.stdout)
-                if rpid is None or rpid == daemon_proc.pid:
+                if rpid is not None and rpid == daemon_proc.pid:
                     ready = True
                     break
             time.sleep(0.05)
         if not ready:
             return (time.perf_counter_ns() - t_start) / 1_000_000.0, None, False, corpus.sha256_text("daemon_not_ready")
 
+        def sample_daemon_rss() -> None:
+            nonlocal peak_rss
+            drss = _sample_process_rss_kb(daemon_proc.pid)
+            if drss is not None:
+                peak_rss = max(peak_rss or 0, drss)
+
+        sample_daemon_rss()
         c_env = dict(d_env)
         c_env["KOVA_DAEMON"] = "1"
         c_env["KOVA_DAEMON_STRICT"] = "1"
+        c_env["KOVA_DAEMON_ALLOW_REPLACE"] = "0"
         for f in files:
             rc, out, err, ems, rss = _run_with_process_rss([str(compiler), "check", str(f)], env=c_env, cwd=workload_dir)
             total_ms += ems
             if rss is not None:
                 peak_rss = max(peak_rss or 0, rss)
+            sample_daemon_rss()
             ok = ok and (rc == 0)
-            outputs.append(f"{f.name}:{rc}:{len(out)}:{len(err)}")
+            outputs.append(f"{f.name}:{rc}:{corpus.sha256_text(out)}:{corpus.sha256_text(err)}")
 
         if mutate_between:
             target = files[0]
@@ -755,10 +843,12 @@ def _run_daemon_holdout(
                 total_ms += ems
                 if rss is not None:
                     peak_rss = max(peak_rss or 0, rss)
+                sample_daemon_rss()
                 ok = ok and (rc == 0)
-                outputs.append(f"edit:{rc}:{len(out)}:{len(err)}")
+                outputs.append(f"edit:{rc}:{corpus.sha256_text(out)}:{corpus.sha256_text(err)}")
             finally:
                 target.write_text(orig, encoding="utf-8")
+        sample_daemon_rss()
 
         subprocess.run(
             [str(compiler), "daemon", "stop", "--socket", str(sock_path), "--json"],
@@ -811,7 +901,8 @@ def _run_holdout_once(
             env=env, cwd=workload_dir,
         )
         ok = (rc == 0) and obj_out.is_file() and cbpir_out.is_file()
-        return ms, rss, ok, corpus.sha256_text(f"H1:{rc}:{out}:{err}")
+        art_hash = _hash_files_content([cbpir_out])
+        return ms, rss, ok, corpus.sha256_text(f"H1:{rc}:{art_hash}:{corpus.sha256_text(out)}:{corpus.sha256_text(err)}")
 
     if workload_id == "H2":
         # Cold 35-package B10 build with isolated empty cache.
@@ -822,7 +913,11 @@ def _run_holdout_once(
              "--global-cache-dir", str(cache_dir), "-o", str(out_bin)],
             env=env, cwd=workload_dir,
         )
-        return ms, rss, (rc == 0) and out_bin.is_file(), corpus.sha256_text(f"H2:{rc}:{out}:{err}")
+        run_rc, run_out, run_err = 1, "", ""
+        if rc == 0 and out_bin.is_file():
+            run_rc, run_out, run_err, _, _ = _run_with_process_rss([str(out_bin)], env=env, cwd=work_tmp)
+        ok = (rc == 0 and run_rc == 0 and out_bin.is_file())
+        return ms, rss, ok, corpus.sha256_text(f"H2:{rc}:{run_rc}:{out}:{err}:{run_out}:{run_err}")
 
     if workload_id in ("H3", "H4"):
         # Incremental leaf edit (H3) vs root interface edit (H4).
@@ -897,7 +992,8 @@ def _run_holdout_once(
                 if vrss is not None:
                     peak_rss = max(peak_rss or 0, vrss)
                 ok = ok and (vrc == 0)
-                parts.append(f"verify:{vrc}")
+                smt_files = sorted(smt_dir.glob("*.smt2")) if smt_dir.is_dir() else []
+                parts.append(f"verify:{vrc}:{_hash_files_content(smt_files)}")
         return total_ms, peak_rss, ok, corpus.sha256_text("\n".join(parts))
 
     raise ValueError(f"unknown holdout workload: {workload_id}")
@@ -914,6 +1010,13 @@ def promote_binary(
     if decision.get("promote") is not True or decision.get("decision") != "PROMOTE":
         reasons = decision.get("reasons", [])
         raise RuntimeError(f"promotion blocked: decision={decision.get('decision')} reasons={reasons}")
+    gates = decision.get("gates")
+    if not isinstance(gates, Mapping):
+        raise RuntimeError("promotion blocked: decision.json missing gates dictionary")
+    for gate_name in MANDATORY_PROMOTION_GATES:
+        gate = gates.get(gate_name)
+        if not isinstance(gate, Mapping) or gate.get("passed") is not True:
+            raise RuntimeError(f"promotion blocked: mandatory gate {gate_name!r} missing or not passed")
 
     raw_src = decision.get("candidate_binary", "")
     if not isinstance(raw_src, str) or not raw_src.strip():
@@ -988,8 +1091,6 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-speedup", type=float, default=0.05)
     parser.add_argument("--max-slowdown", type=float, default=0.03)
     parser.add_argument("--min-hot-mass", type=int, default=90)
-    parser.add_argument("--require-provenance", action="store_true", default=True)
-    parser.add_argument("--no-require-provenance", dest="require_provenance", action="store_false")
     parser.add_argument("--require-pmu", action="store_true")
     parser.add_argument("--out-dir", type=Path, help="Output directory for summary.json and decision.json")
     parser.add_argument("--promote-from", type=Path, help="Verify decision.json and promote candidate D")
@@ -1100,20 +1201,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     (holdout_root / "holdout_manifest.json").write_text(json.dumps(holdout_m, indent=2) + "\n", encoding="utf-8")
 
     holdout_disjoint_ok = False
-    disk_holdout_digests, _ = corpus.collect_manifest_disk_digests(holdout_m, holdout_root)
+    disk_holdout_digests, disk_holdout_paths = corpus.collect_manifest_disk_digests(holdout_m, holdout_root)
     if provenance is not None and isinstance(provenance.get("training_content_digests"), list):
-        train_digests = set(provenance["training_content_digests"])
-        holdout_disjoint_ok = len(train_digests & disk_holdout_digests) == 0
+        train_digests = {str(d).lower() for d in provenance["training_content_digests"] if corpus.is_hex64(d)}
+        train_paths = {
+            os.path.realpath(str(item.get("realpath", "")))
+            for item in provenance.get("training_files", ())
+            if isinstance(item, Mapping) and item.get("realpath")
+        }
+        if train_digests:
+            holdout_disjoint_ok = (
+                len(train_digests & disk_holdout_digests) == 0
+                and len(train_paths & disk_holdout_paths) == 0
+            )
     elif (build_root / "corpus" / "train_manifest.json").is_file():
         tm = json.loads((build_root / "corpus" / "train_manifest.json").read_text(encoding="utf-8"))
         corpus.verify_disjointness(tm, holdout_m, train_root=build_root / "corpus", holdout_root=holdout_root)
-        holdout_disjoint_ok = True
+        holdout_disjoint_ok = bool(tm.get("content_digests"))
 
-    fp_path = out_dir / "fixed_point.json"
-    fixed_point_verified: bool | None = None
+    fp_receipt: dict[str, Any] | None = None
+    fp_path = out_dir / "fixed_point_receipt.json"
     if fp_path.is_file():
-        fp = json.loads(fp_path.read_text(encoding="utf-8"))
-        fixed_point_verified = fp.get("fixed_point_verified") is True
+        fp_receipt = json.loads(fp_path.read_text(encoding="utf-8"))
+    fixed_point_verified = fp_receipt.get("fixed_point_verified") is True if fp_receipt else False
 
     schedule = build_schedule(variants, args.rounds, seed=args.seed)
     measurements: dict[str, dict[str, dict[str, list[Any]]]] = {
@@ -1193,9 +1303,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         profile_path=profile_path,
         variant_receipts=variant_receipts,
         fixed_point_verified=fixed_point_verified,
+        fixed_point_receipt=fp_receipt,
         holdout_disjoint_verified=holdout_disjoint_ok,
         thresholds=thresholds,
-        require_provenance=args.require_provenance,
         require_pmu=args.require_pmu,
         require_full_matrix=True,
         require_receipts=True,
