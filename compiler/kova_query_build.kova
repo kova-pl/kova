@@ -41,6 +41,8 @@ import stage1.direct_aarch64.arm64_hotpatch.{DispatchSymbol, collect_dispatch, e
 import stage1.direct_aarch64.arm64_lower.{DebugLineCache, arm64_object_bytes_with_cache, emit_patch_impl_only}
 import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
 import build_cas
+import build_dag.{build_digest_valid}
+import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete}
 import build_fetch
 import driver_android.{ANDROID_RUNTIME_ARCHIVE_NAME, android_shared_link_plan_for_target, is_android_triple}
 import driver_cli
@@ -99,14 +101,15 @@ import stage1.pir.pco_verified_facts.{pco_parse_verified_facts_json}
 import stage1.pir.pir_range_bce.{pir_proof_stats}
 import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
 import stage1.pir.cbpir_cgu.{
-    CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
-    cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_is_local_inline, cbpir_partition_view, cbpir_partition_cgus_filtered,
-    cbpir_shard_body_digest, cbpir_body_neutral_owner_digest,
+    CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguPkgIndex, CbpirCguShard, cbpir_cgu_pkg_index_build,
+    cbpir_compute_whole_program_reachability, cbpir_cluster_hot, cbpir_destroy_cgu_shards,
+    cbpir_is_local_inline, cbpir_partition_view, cbpir_partition_cgus_filtered,
+    cbpir_shard_body_digest, cbpir_shard_body_digest_indexed, cbpir_body_neutral_owner_digest,
 }
 import stage1.pir.cbpir_format.{
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE,
     CBPIR_MOD_HAS_TLS, CBPIR_MOD_HAS_CORO, cbpir_read_sym_str,
-    cbpir_read_func, cbpir_read_section_dir, cbpir_validate_blob, CbpirView, cbpir_validate_view, cbpir_view_func,
+    cbpir_read_func, cbpir_read_section_dir, cbpir_validate_blob, CbpirView, ValidatedCbpirView, cbpir_validate_view, cbpir_view_func,
 }
 import stage1.storage.text.{domain_split}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
@@ -1282,7 +1285,7 @@ fn qbuild_canonical_output_path(output: String) -> String {
 pub const QBUILD_LINK_TOOL_VERSION: String = "0.5.2"
 
 pub fn qbuild_link_content_digest(content: DomainBytes) -> String {
-    return blake3_hex_bytes(domain_byte_string(content))
+    return content.blake3_hex()
 }
 
 pub fn qbuild_link_content_digest_text(content: String) -> String {
@@ -1728,8 +1731,37 @@ fn qbuild_resolve_all_link_archives(cfg: QbuildBackendConfig, link_kind: u32, li
     return Ok((archives, ext_dirs, runtime_profile, uncacheable))
 }
 
+struct QbuildObjectDigest {
+    digest: String,
+    expected_path: String,
+    stamp: QueryFileStat,
+}
+
+fn qbuild_empty_file_stat() -> QueryFileStat {
+    return QueryFileStat {
+        exists: false, size: 0, mtime_ns: 0, device: 0, inode: 0,
+        ctime_ns: 0, mode: 0, has_identity: false,
+    }
+}
+
+fn qbuild_object_digest_empty() -> QbuildObjectDigest {
+    return QbuildObjectDigest { digest: "", expected_path: "", stamp: qbuild_empty_file_stat() }
+}
+
+fn qbuild_object_digest_matches(entry: QbuildObjectDigest, path: String) -> bool {
+    if !entry.stamp.has_identity || !entry.stamp.exists || entry.stamp.inode == 0 ||
+       !build_digest_valid(entry.digest) || !str_eq(entry.expected_path, path) {
+        return false
+    }
+    let st = query_stat_file(path)
+    return st.exists && st.has_identity && st.inode != 0 &&
+        st.device == entry.stamp.device && st.inode == entry.stamp.inode &&
+        st.size == entry.stamp.size && st.mtime_ns == entry.stamp.mtime_ns
+}
+
 fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
-                           direct_tag: String, cfg: QbuildBackendConfig, objects: DomainVec[String]) -> Result[String, String] {
+                           direct_tag: String, cfg: QbuildBackendConfig, objects: DomainVec[String],
+                           precomputed_digests: DomainVec[QbuildObjectDigest]) -> Result[String, String] {
     let roots = host_llvm_default_roots_for(cfg.session)
     let (ext_files, ext_dirs, uncacheable) = qbuild_collect_external_link_inputs(
         backend_opts.libraries, "", backend_opts.target, roots, cfg.shared
@@ -1750,9 +1782,14 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
     defer object_digests.drop()
     let mut i: i64 = 0
     while i < objects.len() {
-        let bytes = qbuild_read_file_bytes(objects.index_get(i)) catch err { return Err(err) }
-        defer bytes.drop()
-        object_digests.push(qbuild_link_content_digest(bytes))
+        let obj_path = objects.index_get(i)
+        if i < precomputed_digests.len() && qbuild_object_digest_matches(precomputed_digests.index_get(i), obj_path) {
+            object_digests.push(precomputed_digests.index_get(i).digest)
+        } else {
+            let bytes = qbuild_read_file_bytes(obj_path) catch err { return Err(err) }
+            defer bytes.drop()
+            object_digests.push(qbuild_link_content_digest(bytes))
+        }
         i += 1
     }
     let archive_digests = DomainVec[String].new()
@@ -3401,31 +3438,48 @@ pub fn qbuild_is_sysroot_pkg(db: QueryDb, pid: u32) -> bool {
     return starts_with(db.files.index_get(qdb_i64(rec.file_ids.index_get(0))).path, "<sysroot>:")
 }
 
-fn qbuild_load_lazy_bpir(qdb_cache_dir: String, db: QueryDb, pid: u32, expected_digest: u64) -> Result[DomainBytes, String] {
-    let rec = db.pkgs.index_get(qdb_i64(pid))
+struct QbuildLazyBpirLocator {
+    rel_path: String,
+    expected_digest: u64,
+    pkg_name: String,
+}
+
+fn qbuild_load_lazy_bpir(qdb_cache_dir: String, db: QueryDb, pid: u32, expected_digest: u64,
+                         locators: DomainMap[u32, QbuildLazyBpirLocator]) -> Result[ValidatedCbpirView, String] {
+    let mut pkg_name = ""
+    let mut bpir_rel = ""
+    let mut want_digest = expected_digest
+    if let Some(loc) = locators.get(pid) {
+        pkg_name = loc.pkg_name
+        bpir_rel = loc.rel_path
+        want_digest = loc.expected_digest
+    } else {
+        let rec = db.pkgs.index_get(qdb_i64(pid))
+        pkg_name = rec.pkg_name
+        let Some(input_digest) = compute_pkg_cache_input_digest(db, pid) else {
+            return Err("missing upstream exports loading cached CBPIR for " + pkg_name)
+        }
+        bpir_rel = cache_pkg_stem_for_test(pkg_name, input_digest, db.config().target.test_package) + ".bpir"
+    }
     if str_eq(qdb_cache_dir, "") {
-        return Err("missing CBPIR bytes and no cache dir for package " + rec.pkg_name)
+        return Err("missing CBPIR bytes and no cache dir for package " + pkg_name)
     }
-    let Some(input_digest) = compute_pkg_cache_input_digest(db, pid) else {
-        return Err("missing upstream exports loading cached CBPIR for " + rec.pkg_name)
-    }
-    let bpir_rel = cache_pkg_stem_for_test(rec.pkg_name, input_digest, db.config().target.test_package) + ".bpir"
     let fs = BuildCacheFs.open(qdb_cache_dir) catch {
-        return Err("cannot open qdb cache dir for " + rec.pkg_name)
+        return Err("cannot open qdb cache dir for " + pkg_name)
     }
     defer fs.destroy()
     let bpir = fs.read_bytes(bpir_rel, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) catch {
         return Err("cannot read cached CBPIR " + bpir_rel)
     }
-    let _hdr = cbpir_validate_blob(bpir) catch verr {
+    let view = cbpir_validate_view(bpir) catch verr {
         bpir.drop()
         return Err(verr)
     }
-    if expected_digest != 0 && query_hash_bytes_fnv64(bpir) != expected_digest {
+    if want_digest != 0 && query_hash_bytes_fnv64(bpir) != want_digest {
         bpir.drop()
-        return Err("cached CBPIR digest mismatch for " + rec.pkg_name)
+        return Err("cached CBPIR digest mismatch for " + pkg_name)
     }
-    return Ok(bpir)
+    return Ok(ValidatedCbpirView { view: view, owned_blob: true })
 }
 
 // ── Whole-Program Cross-Package Reachability Pruning + Global Parallel Shard Pool ──
@@ -3441,8 +3495,11 @@ struct QbuildPrunedPkg {
 
 struct QbuildShardTask {
     out_slot: i64,
+    pkg_index: i64,
     pkg_name: String,
     blob: DomainBytes,
+    pkg_lifetime_addr: i64,
+    pkg_mutex: *mut void,
     is_entry: bool,
     defines_vtables: bool,
     mono: bool,
@@ -3453,10 +3510,18 @@ struct QbuildShardTask {
     use_cas: bool,
 }
 
+struct QbuildShardEmitResult {
+    path: String,
+    content_digest: String,
+    content_stamp: QueryFileStat,
+}
+
 // A worker owns one result slot per ticket. Publish timings on the driver
 // after joining so a parallel build needs only one compiler recording.
 struct KovaObsShardResult {
     path: Option[Result[DomainBytes, BytesErr]],
+    content_digest: Option[Result[DomainBytes, BytesErr]],
+    content_stamp: QueryFileStat,
     elapsed_ns: u64,
 }
 
@@ -3469,26 +3534,13 @@ struct QbuildShardWorkerRow {
     error: Option[Result[DomainBytes, BytesErr]],
 }
 
+fn qbuild_shard_task_before(a: QbuildShardTask, b: QbuildShardTask) -> bool {
+    if a.weight != b.weight { return a.weight > b.weight }
+    return a.out_slot < b.out_slot
+}
+
 fn qbuild_sort_shard_tasks_lpt(mut tasks: DomainVec[QbuildShardTask]) -> void {
-    let n = tasks.len()
-    let mut i: i64 = 1
-    while i < n {
-        let key = tasks.index_get(i)
-        let mut j = i - 1
-        while j >= 0 {
-            let cur = tasks.index_get(j)
-            let before = if key.weight != cur.weight {
-                key.weight > cur.weight
-            } else {
-                key.out_slot < cur.out_slot
-            }
-            if !before { break }
-            let _ = tasks.set(j + 1, cur)
-            j -= 1
-        }
-        let _ = tasks.set(j + 1, key)
-        i += 1
-    }
+    tasks.sort_by(qbuild_shard_task_before)
 }
 
 fn qbuild_fallback_slot_name(slot: i64) -> String {
@@ -3499,7 +3551,7 @@ fn qbuild_fallback_slot_name(slot: i64) -> String {
 
 fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask,
                                 mut debug_cache: DebugLineCache,
-                                worker_pass: Option[LilWorkerPass]) -> Result[String, String] {
+                                worker_pass: Option[LilWorkerPass]) -> Result[QbuildShardEmitResult, String] {
     let shard_fns: Option[DomainVec[u32]] = if task.use_shard_filter { Some(task.fn_ids) } else { None }
     if task.use_cas {
         let rel = qbuild_cas_rel_obj(task.key, task.mono)
@@ -3508,12 +3560,12 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask,
             defer build_cas_close(cas)
             if cas.fs.is_file(rel) && qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
                 cas.fs.touch_cache_hit(rel)
-                return Ok(full_obj)
+                return Ok(QbuildShardEmitResult { path: full_obj, content_digest: "", content_stamp: qbuild_empty_file_stat() })
             }
             let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
             if str_eq(scratch, "") { return Err("cannot create temp dir for object") }
             let tmp_obj = host_path_join(scratch, "cgu.o")
-            let emitted = qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, tmp_obj, debug_cache, cfg.obs_ticket)
+            let emitted = qbuild_emit_one_shard_object_with_lifetime(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, tmp_obj, debug_cache, cfg.obs_ticket, task.pkg_lifetime_addr, task.pkg_mutex)
             if let Err(emsg) = emitted {
                 unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                 return Err(emsg)
@@ -3538,10 +3590,11 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask,
                     return Err(msg)
                 }
             }
-            let _dig = build_cas_put(cas, obj_bytes) catch perr {
+            let dig = build_cas_put(cas, obj_bytes) catch perr {
+                if let Some(dwo) = dwo_bytes { dwo.drop() }
                 obj_bytes.drop(); return Err(perr)
             }
-            cas.fs.publish_cache_file(rel, obj_bytes) catch perr {
+            let st = qbuild_publish_cache_file_stamped(cfg.cache_root, cas.fs, rel, obj_bytes) catch perr {
                 if let Some(dwo) = dwo_bytes { dwo.drop() }
                 obj_bytes.drop(); return Err("cannot publish cached object: " + perr)
             }
@@ -3552,12 +3605,13 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask,
                 }
                 dwo.drop()
             }
-            return Ok(full_obj)
+            let bound_dig = if st.exists && st.has_identity && st.inode != 0 { dig } else { "" }
+            return Ok(QbuildShardEmitResult { path: full_obj, content_digest: bound_dig, content_stamp: st })
         }
     }
     let fallback_path = host_path_join(cfg.fallback_obj_dir, qbuild_fallback_slot_name(task.out_slot))
-    qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path, debug_cache, cfg.obs_ticket)?
-    return Ok(fallback_path)
+    qbuild_emit_one_shard_object_with_lifetime(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path, debug_cache, cfg.obs_ticket, task.pkg_lifetime_addr, task.pkg_mutex)?
+    return Ok(QbuildShardEmitResult { path: fallback_path, content_digest: "", content_stamp: qbuild_empty_file_stat() })
 }
 
 fn qbuild_run_shard_worker(arg: *mut void) -> void {
@@ -3575,6 +3629,7 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
         if ticket < 0 { break }
         let task = row.tasks.index_get(ticket)
         let scratch = lil_open_worker_pass(budget, ticket, task.blob.len()) catch message {
+            qbuild_pkg_lifetime_release_one(task.pkg_lifetime_addr, task.pkg_mutex)
             unsafe { cancel(scope.queue) }
             row.failed_ticket = ticket
             row.error = Some(DomainBytes.owned_from_str(message))
@@ -3583,20 +3638,24 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
         let arena = scratch.arena
         defer arena.destroy()
         let started = unsafe { kova_obs_mono_ns() }
-        let status: Result[Option[Result[DomainBytes, BytesErr]], String] = with (mem: arena) {
+        let status: Result[KovaObsShardResult, String] = with (mem: arena) {
             match qbuild_emit_and_publish_task(row.cfg, task, debug_cache, Some(scratch)) {
-                Ok(path) => match scratch.check() {
-                    Ok(_) => Ok(Some(DomainBytes.owned_from_str(path))),
+                Ok(emitted) => match scratch.check() {
+                    Ok(_) => Ok(KovaObsShardResult {
+                        path: Some(DomainBytes.owned_from_str(emitted.path)),
+                        content_digest: if str_eq(emitted.content_digest, "") { None } else { Some(DomainBytes.owned_from_str(emitted.content_digest)) },
+                        content_stamp: emitted.content_stamp,
+                        elapsed_ns: unsafe { kova_obs_mono_ns() } - started,
+                    }),
                     Err(msg) => Err(msg),
                 },
                 Err(msg) => Err(msg),
             }
         }
+        qbuild_pkg_lifetime_release_one(task.pkg_lifetime_addr, task.pkg_mutex)
         match status {
-            Ok(owned_path) => {
-                if owned_path.is_some() {
-                    let result = KovaObsShardResult { path: owned_path,
-                        elapsed_ns: unsafe { kova_obs_mono_ns() } - started }
+            Ok(result) => {
+                if result.path.is_some() {
                     unsafe {
                         ptr_store[KovaObsShardResult](
                             row.out_paths_addr + task.out_slot * slot_stride, 0, result)
@@ -3616,10 +3675,12 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
 }
 
 fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[QbuildShardTask],
-                                    mut all_paths: DomainVec[String]) -> Result[void, String] {
+                                    mut all_paths: DomainVec[String],
+                                    mut all_digests: DomainVec[QbuildObjectDigest],
+                                    force_serial: bool) -> Result[void, String] {
     let count = tasks.len()
     if count == 0 { return Ok(void) }
-    let workers = qbuild_worker_count(count, cfg.session)
+    let workers = if force_serial { 1 } else { qbuild_worker_count(count, cfg.session) }
     if workers <= 1 {
         let mut debug_cache = DebugLineCache.create()
         let mut ti: i64 = 0
@@ -3628,18 +3689,25 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
             let shard_region = ScopeArena.new_pass("qbuild.shard.task")
             let mut ok = false
             let mut res_raw = ""
+            let mut dig_raw = ""
+            let mut dig_stamp = qbuild_empty_file_stat()
             let started = unsafe { kova_obs_mono_ns() }
             with (mem: shard_region.mgr()) {
                 match qbuild_emit_and_publish_task(cfg, task, debug_cache, None) {
-                    Ok(p) => { ok = true; res_raw = p },
+                    Ok(emitted) => { ok = true; res_raw = emitted.path; dig_raw = emitted.content_digest; dig_stamp = emitted.content_stamp },
                     Err(e) => { ok = false; res_raw = e },
                 }
             }
+            qbuild_pkg_lifetime_release_one(task.pkg_lifetime_addr, task.pkg_mutex)
             kova_obs_slow_unit(task.key, unsafe { kova_obs_mono_ns() } - started)
             let detached = copy_string(res_raw)
+            let detached_dig = if ok && !str_eq(dig_raw, "") && dig_stamp.has_identity {
+                QbuildObjectDigest { digest: copy_string(dig_raw), expected_path: copy_string(detached), stamp: dig_stamp }
+            } else { qbuild_object_digest_empty() }
             shard_region.close()
             if !ok { return Err(detached) }
             let _ = all_paths.set(task.out_slot, detached)
+            let _ = all_digests.set(task.out_slot, detached_dig)
             ti += 1
         }
         return Ok(void)
@@ -3655,7 +3723,7 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
     defer { if rows_addr != 0 { allocator.free(rows_addr, rows_lay) } }
     let paths_addr = if rows_addr != 0 { allocator.alloc(paths_lay) catch { 0 } } else { 0 }
     if paths_addr != 0 {
-        let none_slot = KovaObsShardResult { path: None, elapsed_ns: 0 }
+        let none_slot = KovaObsShardResult { path: None, content_digest: None, content_stamp: qbuild_empty_file_stat(), elapsed_ns: 0 }
         let mut si: i64 = 0
         while si < total_slots {
             unsafe { ptr_store[KovaObsShardResult](paths_addr + si * slot_stride, 0, none_slot) }
@@ -3668,6 +3736,9 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
             while si < total_slots {
                 let slot = unsafe { ptr_load[KovaObsShardResult](paths_addr + si * slot_stride, 0) }
                 if let Some(entry) = slot.path {
+                    match entry { Ok(b) => { b.drop() }, Err(_) => {}, }
+                }
+                if let Some(entry) = slot.content_digest {
                     match entry { Ok(b) => { b.drop() }, Err(_) => {}, }
                 }
                 si += 1
@@ -3700,18 +3771,25 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
             let shard_region = ScopeArena.new_pass("qbuild.shard.task")
             let mut ok = false
             let mut res_raw = ""
+            let mut dig_raw = ""
+            let mut dig_stamp = qbuild_empty_file_stat()
             let started = unsafe { kova_obs_mono_ns() }
             with (mem: shard_region.mgr()) {
                 match qbuild_emit_and_publish_task(cfg, task, debug_cache, None) {
-                    Ok(p) => { ok = true; res_raw = p },
+                    Ok(emitted) => { ok = true; res_raw = emitted.path; dig_raw = emitted.content_digest; dig_stamp = emitted.content_stamp },
                     Err(e) => { ok = false; res_raw = e },
                 }
             }
+            qbuild_pkg_lifetime_release_one(task.pkg_lifetime_addr, task.pkg_mutex)
             kova_obs_slow_unit(task.key, unsafe { kova_obs_mono_ns() } - started)
             let detached = copy_string(res_raw)
+            let detached_dig = if ok && !str_eq(dig_raw, "") && dig_stamp.has_identity {
+                QbuildObjectDigest { digest: copy_string(dig_raw), expected_path: copy_string(detached), stamp: dig_stamp }
+            } else { qbuild_object_digest_empty() }
             shard_region.close()
             if !ok { return Err(detached) }
             let _ = all_paths.set(task.out_slot, detached)
+            let _ = all_digests.set(task.out_slot, detached_dig)
             ti += 1
         }
         return Ok(void)
@@ -3756,7 +3834,17 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
                 Err(_) => { return Err("cannot retain emitted shard object path") },
             }
         } else { return Err("missing emitted shard object path") }
+        let dig = if let Some(entry) = slot.content_digest {
+            match entry {
+                Ok(bytes) => bytes.to_str() catch { return Err("cannot read emitted shard content digest") },
+                Err(_) => { return Err("cannot retain emitted shard content digest") },
+            }
+        } else { "" }
+        let bound = if !str_eq(dig, "") && slot.content_stamp.has_identity {
+            QbuildObjectDigest { digest: dig, expected_path: path, stamp: slot.content_stamp }
+        } else { qbuild_object_digest_empty() }
         let _ = all_paths.set(out_slot, path)
+        let _ = all_digests.set(out_slot, bound)
         ti += 1
     }
     return Ok(void)
@@ -3764,25 +3852,31 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
 
 fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: QbuildBackendConfig,
                                  qdb_cache_dir: String, is_test_cmd: bool, base: QbuildStaticBase, packages: DomainVec[QbuildWasmPackage],
-                                 out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
+                                 locators: DomainMap[u32, QbuildLazyBpirLocator],
+                                 out_objects: DomainVec[String],
+                                 out_object_digests: DomainVec[QbuildObjectDigest]) -> Result[(i64, i64), String] {
     let fingerprints = DomainMap[String, String].create()
     defer fingerprints.drop()
     let pkgs = DomainVec[QbuildPrunedPkg].new()
     pkgs.reserve(graph.topo_order.len())
-    defer {
-        let mut pi: i64 = 0
-        while pi < pkgs.len() {
-            let pp = pkgs.index_get(pi)
-            if pp.owned_blob { pp.blob.drop() }
-            pi += 1
-        }
-    }
     let views = DomainVec[CbpirView].new()
     views.reserve(graph.topo_order.len())
     defer views.drop()
     let is_entries = DomainVec[bool].new()
     is_entries.reserve(graph.topo_order.len())
     defer is_entries.drop()
+    let mut lifetimes_transferred = false
+    defer {
+        if !lifetimes_transferred {
+            let mut pi: i64 = 0
+            while pi < pkgs.len() {
+                let pp = pkgs.index_get(pi)
+                if pp.owned_blob { pp.blob.drop() }
+                pi += 1
+            }
+        }
+        pkgs.drop()
+    }
 
     let mut i: i64 = 0
     while i < graph.topo_order.len() {
@@ -3792,24 +3886,20 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let rec = db.pkgs.index_get(qdb_i64(pid))
         let ae = db.pkg_artifacts.index_get(qdb_i64(pid))
         if !ae.has_artifact { return Err("missing CBPIR artifact for package " + rec.pkg_name) }
-        let lazy_loaded = ae.cbpir_bytes.len() == 0
-        let blob = if lazy_loaded {
-            qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest)?
+        let validated = if ae.cbpir_bytes.len() == 0 {
+            qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest, locators)?
         } else {
-            ae.cbpir_bytes
-        }
-        let view = cbpir_validate_view(blob) catch verr {
-            if lazy_loaded { blob.drop() }
-            return Err(verr)
+            ValidatedCbpirView { view: cbpir_validate_view(ae.cbpir_bytes)?, owned_blob: false }
         }
         // Imported packages may define their own main. Only the selected entry
         // package supplies executable roots for whole-program reachability.
         let is_entry = pid == graph.entry_pkg_id
         pkgs.push(QbuildPrunedPkg {
             pid: pid, pkg_name: rec.pkg_name, is_entry: is_entry,
-            blob: blob, owned_blob: lazy_loaded, module_flags: view.header.module_flags
+            blob: validated.view.blob, owned_blob: validated.owned_blob,
+            module_flags: validated.view.header.module_flags
         })
-        views.push(view)
+        views.push(validated.view)
         is_entries.push(is_entry)
     }
 
@@ -3832,11 +3922,71 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         )
     }
 
+    let pkg_count = pkgs.len()
+    let lt_stride = builtin.size_of[QbuildPkgLifetime]()
+    let gate_stride = builtin.size_of[*mut void]()
+    let mut allocator = SystemAllocator.create()
+    let lt_lay = Layout { size: lt_stride * pkg_count, align: builtin.align_of[QbuildPkgLifetime]() }
+    let gates_lay = Layout { size: gate_stride * pkg_count, align: builtin.align_of[*mut void]() }
+    let lifetimes_addr = if pkg_count > 0 { allocator.alloc(lt_lay) catch { 0 } } else { 0 }
+    if pkg_count > 0 && lifetimes_addr == 0 {
+        return Err("cannot allocate package lifetime table")
+    }
+    let gates_addr = if pkg_count > 0 { allocator.alloc(gates_lay) catch { 0 } } else { 0 }
+    if gates_addr != 0 {
+        let mut gi: i64 = 0
+        while gi < pkg_count {
+            unsafe { ptr_store[*mut void](gates_addr + gi * gate_stride, 0, qbuild_null_mutex()) }
+            gi += 1
+        }
+    }
+    if lifetimes_addr != 0 {
+        let mut li: i64 = 0
+        while li < pkg_count {
+            let pp = pkgs.index_get(li)
+            unsafe {
+                ptr_store[QbuildPkgLifetime](lifetimes_addr + li * lt_stride, 0, QbuildPkgLifetime {
+                    pkg_name: pp.pkg_name, blob: pp.blob, owned_blob: pp.owned_blob,
+                    remaining: 0, analysis_tried: false, analysis_blob_addr: 0, analysis_blob_len: 0,
+                    analysis_addr: 0, analysis: None, analysis_err: None, released: false,
+                    trace: cfg.session.cgu_timings,
+                })
+            }
+            li += 1
+        }
+        lifetimes_transferred = true
+    }
+    defer {
+        if lifetimes_addr != 0 {
+            let mut li: i64 = 0
+            while li < pkg_count {
+                qbuild_pkg_lifetime_release_at(lifetimes_addr + li * lt_stride, "exit")
+                li += 1
+            }
+            allocator.free(lifetimes_addr, lt_lay)
+        }
+        if gates_addr != 0 {
+            let mut gi: i64 = 0
+            while gi < pkg_count {
+                let gate = unsafe { ptr_load[*mut void](gates_addr + gi * gate_stride, 0) }
+                if qbuild_has_mutex(gate) {
+                    keel_os_mutex_delete(gate)
+                    unsafe { ptr_store[*mut void](gates_addr + gi * gate_stride, 0, qbuild_null_mutex()) }
+                }
+                gi += 1
+            }
+            allocator.free(gates_addr, gates_lay)
+        }
+    }
+
     let use_cas = qbuild_cgu_cache_enabled(cfg)
+    let mut force_serial = gates_addr == 0
     let mut all_paths = DomainVec[String].new()
-    all_paths.reserve(pkgs.len() * 2 + 8)
+    all_paths.reserve(pkg_count * 2 + 8)
+    let mut all_digests = DomainVec[QbuildObjectDigest].new()
+    all_digests.reserve(pkg_count * 2 + 8)
     let mut miss_tasks = DomainVec[QbuildShardTask].new()
-    miss_tasks.reserve(pkgs.len() * 2 + 8)
+    miss_tasks.reserve(pkg_count * 2 + 8)
     defer {
         let mut ti: i64 = 0
         while ti < miss_tasks.len() {
@@ -3849,14 +3999,20 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
     let mut cas_misses: i64 = 0
     let owners = DomainMap[String, bool].with_capacity(16)
     let mut pi: i64 = 0
-    while pi < pkgs.len() {
+    while pi < pkg_count {
         let pkg = pkgs.index_get(pi)
+        let pkg_lt_addr = if lifetimes_addr != 0 { lifetimes_addr + pi * lt_stride } else { 0 }
+        let mut pkg_misses: i64 = 0
         if let Some(pack) = base.packs.get(pkg.pkg_name) {
             if pkg.is_entry { return Err("Wasm entry cannot be supplied by a static manifest") }
             if reach.pkg_live.index_get(pi) {
                 qbuild_check_abi(fingerprints, cfg, pkg.blob, false, false)?
                 qbuild_static_symbols(pkg.blob, pack.id, base.providers)?
                 packages.push(QbuildWasmPackage { pid: pkg.pid, start: all_paths.len(), end: all_paths.len() })
+            }
+            // M05: static manifest package no longer needs its lazy blob.
+            if pkg_lt_addr != 0 {
+                qbuild_pkg_lifetime_release_at(pkg_lt_addr, "early")
             }
             pi += 1
             continue
@@ -3865,7 +4021,11 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
             // Generic-only packages own a logical module even when all
             // specializations are emitted in their consumers.
             if cfg.wasm_layered && reach.pkg_total_defined.index_get(pi) == 0 {
-                packages.push(QbuildWasmPackage { pid: pkgs.index_get(pi).pid, start: all_paths.len(), end: all_paths.len() })
+                packages.push(QbuildWasmPackage { pid: pkg.pid, start: all_paths.len(), end: all_paths.len() })
+            }
+            // M05: unreachable package releases lazy blob immediately.
+            if pkg_lt_addr != 0 {
+                qbuild_pkg_lifetime_release_at(pkg_lt_addr, "early")
             }
             pi += 1
             continue
@@ -3878,16 +4038,19 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let reach_def = reach.pkg_reachable_defined.index_get(pi)
         let is_pruned = reach_def < total_def
         let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, reach_def)
-        let shards = cbpir_partition_cgus_filtered(views.index_get(pi), eff_max_cgus, cgu_opts, allowed)?
+        let view = views.index_get(pi)
+        let shards = cbpir_partition_cgus_filtered(view, eff_max_cgus, cgu_opts, allowed)?
         qbuild_cluster(cfg, pkg.pkg_name, pkg.is_entry, pkg.blob, shards)?
         let split = (pkg.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 &&
             qbuild_batch_monos(pkg.blob, shards, owners)?
         let shard_count = shards.len()
         qbuild_check_abi(fingerprints, cfg, pkg.blob, pkg.is_entry, shard_count > 1 || is_pruned || split)?
+        let mut cgu_idx = cbpir_cgu_pkg_index_build(view)?
+        defer cgu_idx.drop()
         let mut si: i64 = 0
         while si < shard_count {
             let sh = shards.index_get(si)
-            let fn_dig = qbuild_shard_body_digest_scoped(views.index_get(pi), sh)?
+            let fn_dig = cbpir_shard_body_digest_indexed(view, mut cgu_idx, sh)?
             let mono = sh.shard_id == QBUILD_MONO_SHARD
             let key = if mono {
                 let subset = buf_new()
@@ -3908,15 +4071,21 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
             if !str_eq(hit_path, "") {
                 cas_hits += 1
                 all_paths.push(hit_path)
+                all_digests.push(qbuild_object_digest_empty())
                 sh.destroy()
             } else {
                 cas_misses += 1
+                pkg_misses += 1
                 let slot = all_paths.len()
                 all_paths.push("")
+                all_digests.push(qbuild_object_digest_empty())
                 miss_tasks.push(QbuildShardTask {
                     out_slot: slot,
+                    pkg_index: pi,
                     pkg_name: pkg.pkg_name,
                     blob: pkg.blob,
+                    pkg_lifetime_addr: pkg_lt_addr,
+                    pkg_mutex: qbuild_null_mutex(),
                     is_entry: pkg.is_entry,
                     defines_vtables: sh.defines_vtables,
                     mono: mono,
@@ -3929,21 +4098,67 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
             }
             si += 1
         }
+        if pkg_lt_addr != 0 {
+            if pkg_misses == 0 {
+                // M05: 100% CAS hit package releases its lazy blob BEFORE LLVM emission starts!
+                qbuild_pkg_lifetime_release_at(pkg_lt_addr, "early")
+            } else {
+                let mut lt = unsafe { ptr_load[QbuildPkgLifetime](pkg_lt_addr, 0) }
+                lt.remaining = pkg_misses
+                unsafe { ptr_store[QbuildPkgLifetime](pkg_lt_addr, 0, lt) }
+                if !force_serial && gates_addr != 0 {
+                    let gate = keel_os_mutex_create()
+                    if !qbuild_has_mutex(gate) {
+                        // Never spawn parallel workers with a null mutex; fall back to serial execution.
+                        force_serial = true
+                    } else {
+                        unsafe { ptr_store[*mut void](gates_addr + pi * gate_stride, 0, gate) }
+                    }
+                }
+            }
+        }
         if cfg.wasm_layered { packages.push(QbuildWasmPackage { pid: pkg.pid, start: start, end: all_paths.len() }) }
         shards.drop()
         pi += 1
     }
+    // Attach immutable per-package mutex handles strictly before worker spawn.
+    if !force_serial && gates_addr != 0 {
+        let mut ti: i64 = 0
+        while ti < miss_tasks.len() {
+            let mut task = miss_tasks.index_get(ti)
+            let gate = unsafe { ptr_load[*mut void](gates_addr + task.pkg_index * gate_stride, 0) }
+            if !qbuild_has_mutex(gate) {
+                force_serial = true
+                break
+            }
+            task.pkg_mutex = gate
+            let _ = miss_tasks.set(ti, task)
+            ti += 1
+        }
+    }
+    if force_serial {
+        let mut ti: i64 = 0
+        while ti < miss_tasks.len() {
+            let mut task = miss_tasks.index_get(ti)
+            task.pkg_mutex = qbuild_null_mutex()
+            let _ = miss_tasks.set(ti, task)
+            ti += 1
+        }
+    }
+    // Clear all borrowed CbpirViews before parallel shard workers can release lazy blobs.
+    views.clear()
 
     if miss_tasks.len() > 1 {
         qbuild_sort_shard_tasks_lpt(mut miss_tasks)
     }
-    if let Some(path) = cfg.obs_path { path.prepare(qbuild_worker_count(miss_tasks.len(), cfg.session)) }
-    qbuild_exec_shard_tasks_parallel(cfg, miss_tasks, mut all_paths)?
+    if let Some(path) = cfg.obs_path { path.prepare(if force_serial { 1 } else { qbuild_worker_count(miss_tasks.len(), cfg.session) }) }
+    qbuild_exec_shard_tasks_parallel(cfg, miss_tasks, mut all_paths, mut all_digests, force_serial)?
     if let Some(path) = cfg.obs_path { path.join_shards() }
 
     let mut oi: i64 = 0
     while oi < all_paths.len() {
         out_objects.push(all_paths.index_get(oi))
+        out_object_digests.push(all_digests.index_get(oi))
         oi += 1
     }
     return Ok((cas_hits, cas_misses))
@@ -3953,7 +4168,9 @@ struct QbuildWasmPackage { pid: u32, start: i64, end: i64 }
 
 fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecReport, library_object: bool,
                               cfg: QbuildBackendConfig, qdb_cache_dir: String, packages: DomainVec[QbuildWasmPackage],
-                              out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
+                              locators: DomainMap[u32, QbuildLazyBpirLocator],
+                              out_objects: DomainVec[String],
+                              out_object_digests: DomainVec[QbuildObjectDigest]) -> Result[(i64, i64), String] {
     let fingerprints = DomainMap[String, String].create()
     defer fingerprints.drop()
     let dispatch = DomainVec[DispatchSymbol].new()
@@ -3979,17 +4196,19 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         let pkg_rep = rep.pkgs.index_get(report_index)
         if !ae.has_artifact { return Err("missing CBPIR artifact for package " + rec.pkg_name) }
         let is_entry = !library_object && pid == graph.entry_pkg_id
-        let lazy_loaded = ae.cbpir_bytes.len() == 0
-        let blob = if lazy_loaded {
-            qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest)?
-        } else { ae.cbpir_bytes }
-        defer { if lazy_loaded { blob.drop() } }
+        let validated = if ae.cbpir_bytes.len() == 0 {
+            qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest, locators)?
+        } else {
+            ValidatedCbpirView { view: cbpir_validate_view(ae.cbpir_bytes)?, owned_blob: false }
+        }
+        defer validated.drop_if_owned()
+        let view = validated.view
+        let blob = view.blob
         if cfg.hot_reload {
             let linked = hotpatch_linked(blob)?
             defer linked.drop()
             collect_dispatch(blob, rec.pkg_name, linked, dispatch) catch e { return Err(e.message()) }
         }
-        let view = cbpir_validate_view(blob)?
         let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(view))
         let expected_shards = cbpir_partition_view(view, eff_max_cgus, cgu_opts)?
         defer cbpir_destroy_cgu_shards(expected_shards)
@@ -4004,6 +4223,8 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         let start = out_objects.len()
         if all_valid {
             let owner_digest = qbuild_body_neutral_owner_digest(blob)
+            let mut cgu_idx = cbpir_cgu_pkg_index_build(view)?
+            defer cgu_idx.drop()
             let mut ci: i64 = 0
             while ci < ae.cgu_handles.len() {
                 let h = ae.cgu_handles.index_get(ci)
@@ -4014,7 +4235,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
                 while si2 < expected_shards.len() {
                     let sh = expected_shards.index_get(si2)
                     if sh.shard_id == h.cgu_index {
-                        sh_digest = qbuild_shard_body_digest_scoped(view, sh)?
+                        sh_digest = cbpir_shard_body_digest_indexed(view, mut cgu_idx, sh)?
                         mono = sh.shard_id == QBUILD_MONO_SHARD
                         if mono {
                             let ids = buf_new()
@@ -4041,16 +4262,32 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         let start = out_objects.len()
         if all_valid {
             let mut ci: i64 = 0
-            while ci < ae.cgu_handles.len() { out_objects.push(ae.cgu_handles.index_get(ci).object_path); ci += 1 }
+            while ci < ae.cgu_handles.len() {
+                out_objects.push(ae.cgu_handles.index_get(ci).object_path)
+                out_object_digests.push(qbuild_object_digest_empty())
+                ci += 1
+            }
             if pkg_rep.was_green { extra_hits += ae.cgu_handles.len() }
         } else {
+            let fresh_digests = DomainVec[String].new()
+            defer fresh_digests.drop()
+            let fresh_stamps = DomainVec[QueryFileStat].new()
+            defer fresh_stamps.drop()
             if let Some(path) = cfg.obs_path { path.prepare(1) }
-            let lower_res = qbuild_lower_view_to_cas(cfg, rec.pkg_name, view, is_entry)
+            let lower_res = qbuild_lower_view_to_cas(cfg, rec.pkg_name, view, is_entry, fresh_digests, fresh_stamps)
             if let Some(path) = cfg.obs_path { path.join_shards() }
             let (fresh_handles, h, m) = lower_res?
             extra_hits += h; extra_misses += m
             let mut ci: i64 = 0
-            while ci < fresh_handles.len() { out_objects.push(fresh_handles.index_get(ci).object_path); ci += 1 }
+            while ci < fresh_handles.len() {
+                let path = fresh_handles.index_get(ci).object_path
+                out_objects.push(path)
+                let bound = if ci < fresh_digests.len() && ci < fresh_stamps.len() && fresh_stamps.index_get(ci).has_identity {
+                    QbuildObjectDigest { digest: fresh_digests.index_get(ci), expected_path: path, stamp: fresh_stamps.index_get(ci) }
+                } else { qbuild_object_digest_empty() }
+                out_object_digests.push(bound)
+                ci += 1
+            }
             fresh_handles.drop()
         }
         if cfg.wasm_layered { packages.push(QbuildWasmPackage { pid: pid, start: start, end: out_objects.len() }) }
@@ -6551,26 +6788,65 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         return 0
     }
 
-    // Cache writes, inspection and validation are finished. Lazy BPIR
-    // lookup still needs export digests, so keep those databases intact.
-    let mut eager = true
-    for artifact in db.pkg_artifacts {
-        if artifact.has_artifact && artifact.cbpir_bytes.len() == 0 { eager = false; break }
+    // Cache writes, inspection and validation are finished. Materialize
+    // persistent lazy BPIR locators so mixed eager/lazy builds can still
+    // release frontend arenas early (preserving them only for post-run RTS).
+    let keep_frontend_for_rts = is_test_cmd &&
+        (driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts"))
+    let lazy_locators = DomainMap[u32, QbuildLazyBpirLocator].new()
+    defer lazy_locators.drop()
+    let mut can_release_frontend = !keep_frontend_for_rts
+    if can_release_frontend && !str_eq(qdb_cache_dir, "") {
+        for pid in graph.user_pkg_ids {
+            if qbuild_is_sysroot_pkg(db, pid) { continue }
+            let ae = db.pkg_artifacts.index_get(qdb_i64(pid))
+            if !ae.has_artifact || ae.cbpir_bytes.len() > 0 { continue }
+            let rec = db.pkgs.index_get(qdb_i64(pid))
+            let Some(input_digest) = compute_pkg_cache_input_digest(db, pid) else {
+                can_release_frontend = false
+                break
+            }
+            let rel_path = copy_string(
+                cache_pkg_stem_for_test(rec.pkg_name, input_digest, db.config().target.test_package) + ".bpir"
+            )
+            let _ = lazy_locators.insert(pid, QbuildLazyBpirLocator {
+                rel_path: rel_path,
+                expected_digest: ae.cbpir_digest,
+                pkg_name: copy_string(rec.pkg_name),
+            })
+        }
+    } else if !keep_frontend_for_rts {
+        for artifact in db.pkg_artifacts {
+            if artifact.has_artifact && artifact.cbpir_bytes.len() == 0 {
+                can_release_frontend = false
+                break
+            }
+        }
     }
-    if eager {
+    if can_release_frontend {
         db.release_frontend()
         for arena in frontend_arenas { arena.destroy() }
         frontend_arenas.clear()
     }
+    if sess.cgu_timings {
+        let _ = stage1_stderr(
+            "[c04-lazy] locators=" + i64_text(lazy_locators.len()) +
+            " frontend_released=" + (if can_release_frontend { "1" } else { "0" }) +
+            " rts_keep=" + (if keep_frontend_for_rts { "1" } else { "0" }) + "\n"
+        )
+    }
 
     let objects = DomainVec[String].new()
     objects.reserve(graph.user_pkg_ids.len() + 2)
+    let object_digests = DomainVec[QbuildObjectDigest].new()
+    object_digests.reserve(graph.user_pkg_ids.len() + 2)
+    defer object_digests.drop()
     let packages = DomainVec[QbuildWasmPackage].new(); defer packages.drop()
     let lower_start_ns = if started_ns != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let (extra_hits, extra_misses) = if whole_program_prune {
-        qbuild_collect_pruned_objects(db, graph, cfg, qdb_cache_dir, is_test_cmd, base, packages, objects) catch cerr { return qbuild_err(cerr) }
+        qbuild_collect_pruned_objects(db, graph, cfg, qdb_cache_dir, is_test_cmd, base, packages, lazy_locators, objects, object_digests) catch cerr { return qbuild_err(cerr) }
     } else {
-        qbuild_collect_pkg_objects(db, graph, rep, library_object, cfg, qdb_cache_dir, packages, objects) catch cerr { return qbuild_err(cerr) }
+        qbuild_collect_pkg_objects(db, graph, rep, library_object, cfg, qdb_cache_dir, packages, lazy_locators, objects, object_digests) catch cerr { return qbuild_err(cerr) }
     }
     if started_ns != 0 { host_set_build_timing_metric(timings, 4, (unsafe { keel_monotonic_now_ns() } - lower_start_ns) / 1000) }
     let total_hits = rep.cas_hits + extra_hits
@@ -6769,7 +7045,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if objects.len() != 1 || manifest.objects.len() != 1 { return qbuild_err("unexpected native evidence shard") }
         let published = qbuild_read_file_bytes(objects.index_get(0)) catch err { return qbuild_err(err) }
         defer published.drop()
-        if blake3_hex_bytes(domain_byte_string(published)) != manifest.objects.index_get(0) {
+        if qbuild_link_content_digest(published) != manifest.objects.index_get(0) {
             return qbuild_err("native receipt does not match produced object")
         }
     }
@@ -6780,7 +7056,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qbuild_noop_manifest_key(input, out_abs, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
     } else { "" }
     let link_fp = if cache_link {
-        qbuild_link_fingerprint(out_abs, link_kind, backend_opts, qbuild_direct_tag(cfg), cfg, objects) catch err {
+        qbuild_link_fingerprint(out_abs, link_kind, backend_opts, qbuild_direct_tag(cfg), cfg, objects, object_digests) catch err {
             return qbuild_err(err)
         }
     } else { "" }
@@ -6818,6 +7094,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if objects.len() == 1 {
             let kbytes = qbuild_read_file_bytes(objects.index_get(0)) catch rerr { return qbuild_err(rerr) }
             defer kbytes.drop()
+            if manifest.objects.len() > 0 && qbuild_link_content_digest(kbytes) != manifest.objects.index_get(0) {
+                return qbuild_err("native receipt does not match kept object")
+            }
             qbuild_write_file_bytes(keep_obj_path, kbytes) catch werr { return qbuild_err(werr) }
         } else {
             let keep_backend_opts = LilBackendOptions {
@@ -6853,6 +7132,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if emit_obj && objects.len() == 1 {
         let obj_bytes = qbuild_read_file_bytes(objects.index_get(0)) catch rerr { return qbuild_err(rerr) }
         defer obj_bytes.drop()
+        if manifest.objects.len() > 0 && qbuild_link_content_digest(obj_bytes) != manifest.objects.index_get(0) {
+            return qbuild_err("native receipt does not match installed object")
+        }
         let (stage_dir, tmp_out) = qbuild_make_staged_output(output, link_fp) catch serr { return qbuild_err(serr) }
         defer qbuild_cleanup_staged_dir(stage_dir)
         qbuild_write_file_bytes(tmp_out, obj_bytes) catch werr { return qbuild_err(werr) }

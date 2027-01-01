@@ -29,14 +29,18 @@ import kova_query_graph
 import kova_query_model
 import kova_query_scan
 import llvm_ir_lower
+import llvm_cgu_analysis.{CguAnalysisOwner, build_cgu_analysis}
 import llvm_lower_cgu
 import llvm_lower_link
 import runtime_abi
+import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock, keel_os_mutex_unlock}
+import std.alloc.{Layout, SystemAllocator}
+import std.bytes.{BytesErr}
 import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
 import stage1.pir.cbpir_cgu.{
-    CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard,
-    cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_is_local_inline, cbpir_partition_view,
-    cbpir_shard_body_digest, cbpir_body_neutral_owner_digest,
+    CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguPkgIndex, CbpirCguShard,
+    cbpir_cgu_pkg_index_build, cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_is_local_inline, cbpir_partition_view,
+    cbpir_shard_body_digest, cbpir_shard_body_digest_indexed, cbpir_body_neutral_owner_digest,
 }
 import stage1.pir.cbpir_format.{
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE,
@@ -46,7 +50,7 @@ import stage1.pir.cbpir_format.{
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
-import std.crypto.{sha256_hex_bytes, blake3_hex, blake3_hex_bytes}
+import std.crypto.{sha256_hex_bytes, blake3_hex}
 import stage1.storage.region.{ScopeArena}
 import std.process.{env_get}
 import std.text.{parse_i64, copy_string, starts_with}
@@ -423,6 +427,39 @@ fn qbuild_cached_object_valid(path: String, want_split_dwarf: bool) -> bool {
     return true
 }
 
+extern "C" fn keel_crypto_random_buffer(out: i64) -> i32
+
+fn qbuild_publish_cache_file_stamped(cache_root: String, fs: BuildCacheFs, rel: String, bytes: DomainBytes) -> Result[QueryFileStat, String] {
+    let empty_st = QueryFileStat { exists: false, size: 0, mtime_ns: 0, device: 0, inode: 0, ctime_ns: 0, mode: 0, has_identity: false }
+    let rand_buf = DomainBytes.owned_from_str("0123456789abcdef") catch {
+        fs.publish_cache_file(rel, bytes)?
+        return Ok(empty_st)
+    }
+    defer rand_buf.drop()
+    if unsafe { keel_crypto_random_buffer(rand_buf.runtime_handle()) } != 0 {
+        fs.publish_cache_file(rel, bytes)?
+        return Ok(empty_st)
+    }
+    let stage_rel = "cas/v2/tmp/stage/pub-" + rand_buf.blake3_hex() + ".tmp"
+    let stage_full = host_path_join(cache_root, stage_rel)
+    fs.mkdir_all(host_path_dirname(rel))?
+    fs.mkdir_all("cas/v2/tmp/stage")?
+    fs.write_bytes_atomic(stage_rel, bytes)?
+    let st = query_stat_file(stage_full)
+    let valid_stamp = st.exists && st.has_identity && st.inode != 0 && st.size == bytes.len() && st.mtime_ns != 0
+    if !valid_stamp {
+        unsafe { keel_remove_file(stage_full) }
+        fs.publish_cache_file(rel, bytes)?
+        return Ok(empty_st)
+    }
+    fs.rename_file(stage_rel, rel) catch rerr {
+        unsafe { keel_remove_file(stage_full) }
+        return Err(rerr)
+    }
+    let _ = unsafe { keel_fs_os_cache_sync_parent(fs.handle, rel) }
+    return Ok(st)
+}
+
 pub fn qbuild_patch_object(blob: DomainBytes, shard_fns: DomainVec[u32]) -> Result[ObjUnit, String] {
     let unit = emit_patch_impl_only(lil_bytes_addr(blob), blob.len(), shard_fns) catch e { return Err(e.message()) }
     return Ok(unit)
@@ -498,9 +535,129 @@ fn qbuild_cluster(cfg: QbuildBackendConfig, pkg: String, is_entry: bool, blob: D
     return cbpir_cluster_hot(blob, shards, hot)
 }
 
+// Shared per-package lifetime owner coordinating C01 (lazy CguAnalysisOwner
+// built once on first actual LLVM miss shard) and M05 (early release of lazy
+// CBPIR blob right after last consumer finishes).
+// NOTE: The protecting mutex handle is NEVER stored inside this struct; it is
+// stored in a separate immutable slot and passed into every helper so no
+// `ptr_load[QbuildPkgLifetime]` can ever execute before `keel_os_mutex_lock`.
+struct QbuildPkgLifetime {
+    pkg_name: String,
+    blob: DomainBytes,
+    owned_blob: bool,
+    remaining: i64,
+    analysis_tried: bool,
+    analysis_blob_addr: i64,
+    analysis_blob_len: i64,
+    analysis_addr: i64,
+    analysis: Option[CguAnalysisOwner],
+    analysis_err: Option[Result[DomainBytes, BytesErr]],
+    released: bool,
+    trace: bool,
+}
+
+fn qbuild_null_mutex() -> *mut void {
+    return unsafe { ptr.from_addr[*mut void](0) }
+}
+
+fn qbuild_has_mutex(gate: *mut void) -> bool {
+    return unsafe { builtin.addr(gate) } != 0
+}
+
+fn qbuild_pkg_lifetime_get_analysis(lifetime_addr: i64, gate: *mut void,
+                                    blob_addr: i64, blob_len: i64) -> Result[i64, String] {
+    if lifetime_addr == 0 { return Ok(0) }
+    if qbuild_has_mutex(gate) { unsafe { keel_os_mutex_lock(gate) } }
+    let mut lt = unsafe { ptr_load[QbuildPkgLifetime](lifetime_addr, 0) }
+    if lt.released || lil_bytes_addr(lt.blob) != blob_addr || lt.blob.len() != blob_len {
+        if qbuild_has_mutex(gate) { unsafe { keel_os_mutex_unlock(gate) } }
+        return Err("package CBPIR lifetime invalidated before LLVM lowering")
+    }
+    if !lt.analysis_tried {
+        lt.analysis_tried = true
+        lt.analysis_blob_addr = blob_addr
+        lt.analysis_blob_len = blob_len
+        match build_cgu_analysis(blob_addr, blob_len) {
+            Ok(owner) => {
+                lt.analysis_addr = owner.ptr_addr()
+                lt.analysis = Some(owner)
+                if lt.trace {
+                    let _ = stage1_stderr("[c01-analysis] pkg=" + lt.pkg_name + " build=1 blob_len=" + i64_text(blob_len) + "\n")
+                }
+            },
+            Err(err) => {
+                lt.analysis_addr = 0
+                lt.analysis_err = Some(DomainBytes.owned_from_str(err))
+            },
+        }
+        unsafe { ptr_store[QbuildPkgLifetime](lifetime_addr, 0, lt) }
+    }
+    let addr = lt.analysis_addr
+    let err_copy = if addr == 0 {
+        if let Some(res) = lt.analysis_err {
+            match res {
+                Ok(b) => b.to_str() catch { "cannot read CGU analysis error" },
+                Err(_) => "cannot retain CGU analysis error",
+            }
+        } else { "cannot build shared CGU analysis" }
+    } else { "" }
+    if qbuild_has_mutex(gate) { unsafe { keel_os_mutex_unlock(gate) } }
+    if addr != 0 { return Ok(addr) }
+    return Err(err_copy)
+}
+
+// Caller MUST hold the package mutex or be strictly single-threaded
+// (before worker spawn / after worker join).
+fn qbuild_pkg_lifetime_release_at(lifetime_addr: i64, stage: String) -> void {
+    if lifetime_addr == 0 { return }
+    let mut lt = unsafe { ptr_load[QbuildPkgLifetime](lifetime_addr, 0) }
+    if !lt.released {
+        lt.released = true
+        if let Some(owner) = lt.analysis {
+            owner.drop()
+            lt.analysis = None
+        }
+        lt.analysis_addr = 0
+        if let Some(err_opt) = lt.analysis_err {
+            match err_opt {
+                Ok(b) => { b.drop() },
+                Err(_) => {},
+            }
+            lt.analysis_err = None
+        }
+        if lt.owned_blob {
+            if lt.trace {
+                let _ = stage1_stderr("[m05-blob] pkg=" + lt.pkg_name + " stage=" + stage + " bytes=" + i64_text(lt.blob.len()) + "\n")
+            }
+            lt.blob.drop()
+            lt.owned_blob = false
+        }
+        unsafe { ptr_store[QbuildPkgLifetime](lifetime_addr, 0, lt) }
+    }
+}
+
+fn qbuild_pkg_lifetime_release_one(lifetime_addr: i64, gate: *mut void) -> void {
+    if lifetime_addr == 0 { return }
+    if qbuild_has_mutex(gate) { unsafe { keel_os_mutex_lock(gate) } }
+    let mut lt = unsafe { ptr_load[QbuildPkgLifetime](lifetime_addr, 0) }
+    if lt.remaining > 0 { lt.remaining -= 1 }
+    unsafe { ptr_store[QbuildPkgLifetime](lifetime_addr, 0, lt) }
+    if lt.remaining == 0 && !lt.released {
+        qbuild_pkg_lifetime_release_at(lifetime_addr, "last_consumer")
+    }
+    if qbuild_has_mutex(gate) { unsafe { keel_os_mutex_unlock(gate) } }
+}
+
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String, mut debug_cache: DebugLineCache, ticket: i64) -> Result[void, String] {
+    return qbuild_emit_one_shard_object_with_lifetime(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path, debug_cache, ticket, 0, qbuild_null_mutex())
+}
+
+fn qbuild_emit_one_shard_object_with_lifetime(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
+                                defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
+                                out_obj_path: String, mut debug_cache: DebugLineCache, ticket: i64,
+                                pkg_lifetime_addr: i64, pkg_gate: *mut void) -> Result[void, String] {
     let want_split_dwarf = qbuild_want_split_dwarf(cfg)
     let direct_mode = qbuild_direct_mode(cfg)
     let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
@@ -578,15 +735,25 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     let t_low0 = obs_clock(direct_trace || cfg.obs_path.is_some())
     let typed = qbuild_profile(cfg, pkg_name, shard_fns, is_entry && defines_vtables)?
     defer { if let Some(p) = typed { p.bytes.drop() } }
-    let need_opt = lil_cgu_lower_profiled(cgu, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
-        cfg.shared, legacy_spawn, defines_vtables, shard_fns, typed)?
+    let mut effective_analysis_addr: i64 = 0
+    let mut local_analysis: Option[CguAnalysisOwner] = None
+    defer { if let Some(a) = local_analysis { a.drop() } }
+    if pkg_lifetime_addr != 0 {
+        effective_analysis_addr = qbuild_pkg_lifetime_get_analysis(pkg_lifetime_addr, pkg_gate, lil_bytes_addr(blob), blob.len())?
+    } else {
+        let built = build_cgu_analysis(lil_bytes_addr(blob), blob.len())?
+        effective_analysis_addr = built.ptr_addr()
+        local_analysis = Some(built)
+    }
+    let need_opt = lil_cgu_lower_profiled_with_analysis(cgu, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
+        cfg.shared, legacy_spawn, defines_vtables, shard_fns, effective_analysis_addr, typed)?
     if cfg.validate_pgo {
         let expected = qbuild_profile(cfg, pkg_name, shard_fns, is_entry && defines_vtables)?
         defer { if let Some(p) = expected { p.bytes.drop() } }
         let replay = lil_cgu_open(backend_opts, pic, storage)?
         defer { unsafe { kova_llvm_bridge_cgu_destroy(replay.handle) } }
-        let _ = lil_cgu_lower_profiled(replay, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
-            cfg.shared, legacy_spawn, defines_vtables, shard_fns, expected)?
+        let _ = lil_cgu_lower_profiled_with_analysis(replay, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
+            cfg.shared, legacy_spawn, defines_vtables, shard_fns, effective_analysis_addr, expected)?
         if lil_cgu_render_ir(cgu)? != lil_cgu_render_ir(replay)? { return Err("TV: object shard differs from replay") }
     }
     let t_opt0 = if direct_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
@@ -615,7 +782,8 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
 fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String, unit_key: String,
-                                mut debug_cache: DebugLineCache) -> Result[void, String] {
+                                mut debug_cache: DebugLineCache, pkg_lifetime_addr: i64,
+                                pkg_gate: *mut void) -> Result[void, String] {
     let cgu_start = unsafe { kova_obs_mono_ns() }
     defer { kova_obs_slow_unit(unit_key, unsafe { kova_obs_mono_ns() } - cgu_start) }
     // Reclaim per-shard backend scratch (direct_aarch64 IR, bridge buffers, strings)
@@ -624,7 +792,7 @@ fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob
     let mut ok = true
     let mut err_raw = ""
     with (mem: shard_region.mgr()) {
-        match qbuild_emit_one_shard_object(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path, debug_cache, cfg.obs_ticket) {
+        match qbuild_emit_one_shard_object_with_lifetime(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path, debug_cache, cfg.obs_ticket, pkg_lifetime_addr, pkg_gate) {
             Ok(_) => { ok = true },
             Err(e) => { ok = false; err_raw = e },
         }
@@ -679,11 +847,17 @@ fn qbuild_resolve_cgu_options(cfg: QbuildBackendConfig, defined_fns: i64) -> (Cb
 fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
                            cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
     let view = cbpir_validate_view(cbpir_bytes)?
-    return qbuild_lower_view_to_cas(cfg, pkg_name, view, is_entry_pkg)
+    let out_digests = DomainVec[String].new()
+    defer out_digests.drop()
+    let out_stamps = DomainVec[QueryFileStat].new()
+    defer out_stamps.drop()
+    return qbuild_lower_view_to_cas(cfg, pkg_name, view, is_entry_pkg, out_digests, out_stamps)
 }
 
 fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
-                            view: CbpirView, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
+                            view: CbpirView, is_entry_pkg: bool,
+                            out_digests: DomainVec[String],
+                            out_stamps: DomainVec[QueryFileStat]) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
     let cbpir_bytes = view.blob
     let hdr = view.header
     // The erased axiom kernel has no runtime object. Even an empty Mach-O
@@ -709,6 +883,28 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
     defer fingerprints.drop()
     qbuild_check_abi(fingerprints, cfg, cbpir_bytes, is_entry, cfg.hot_reload || shards.len() > 1)?
 
+    let mut cgu_idx = cbpir_cgu_pkg_index_build(view)?
+    defer cgu_idx.drop()
+    let mut allocator = SystemAllocator.create()
+    let lt_lay = Layout { size: builtin.size_of[QbuildPkgLifetime](), align: builtin.align_of[QbuildPkgLifetime]() }
+    let lt_addr = allocator.alloc(lt_lay) catch { 0 }
+    if lt_addr != 0 {
+        unsafe {
+            ptr_store[QbuildPkgLifetime](lt_addr, 0, QbuildPkgLifetime {
+                pkg_name: pkg_name, blob: cbpir_bytes, owned_blob: false,
+                remaining: 0, analysis_tried: false, analysis_blob_addr: 0, analysis_blob_len: 0,
+                analysis_addr: 0, analysis: None, analysis_err: None, released: false,
+                trace: cfg.session.cgu_timings,
+            })
+        }
+    }
+    defer {
+        if lt_addr != 0 {
+            qbuild_pkg_lifetime_release_at(lt_addr, "exit")
+            allocator.free(lt_addr, lt_lay)
+        }
+    }
+
     let handles = DomainVec[CguObjectHandle].new()
     handles.reserve(shards.len())
     let mut cas_hits: i64 = 0
@@ -720,7 +916,7 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
     let owner_digest = qbuild_body_neutral_owner_digest(cbpir_bytes)
     while si < shards.len() {
         let sh = shards.index_get(si)
-        let fn_dig = qbuild_shard_body_digest_scoped(view, sh)?
+        let fn_dig = cbpir_shard_body_digest_indexed(view, mut cgu_idx, sh)?
         let subset = if sh.shard_id == QBUILD_MONO_SHARD {
             let ids = buf_new()
             defer { unsafe { keel_buf_free(ids) } }
@@ -734,6 +930,8 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
         }
         let shard_fns: Option[DomainVec[u32]] = if cfg.hot_reload || shards.len() > 1 { Some(sh.fn_ids) } else { None }
         let mut stored_path = ""
+        let mut verified_digest = ""
+        let mut verified_stamp = QueryFileStat { exists: false, size: 0, mtime_ns: 0, device: 0, inode: 0, ctime_ns: 0, mode: 0, has_identity: false }
 
         if use_cas {
             let rel = qbuild_cas_rel_obj(key, sh.shard_id == QBUILD_MONO_SHARD)
@@ -749,7 +947,7 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
                     let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
                     if str_eq(scratch, "") { return Err("cannot create temp dir for object") }
                     let tmp_obj = host_path_join(scratch, "cgu.o")
-                    let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj, key, debug_cache)
+                    let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj, key, debug_cache, lt_addr, qbuild_null_mutex())
                     if let Err(emsg) = emitted {
                         unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                         return Err(emsg)
@@ -766,10 +964,11 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
                         })
                     } else { None }
                     unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
-                    let _dig = build_cas_put(cas, obj_bytes) catch perr {
+                    let dig = build_cas_put(cas, obj_bytes) catch perr {
+                        if let Some(dwo) = dwo_bytes { dwo.drop() }
                         obj_bytes.drop(); return Err(perr)
                     }
-                    cas.fs.publish_cache_file(rel, obj_bytes) catch perr {
+                    let st = qbuild_publish_cache_file_stamped(cfg.cache_root, cas.fs, rel, obj_bytes) catch perr {
                         if let Some(dwo) = dwo_bytes { dwo.drop() }
                         obj_bytes.drop(); return Err("cannot publish cached object: " + perr)
                     }
@@ -781,6 +980,10 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
                         dwo.drop()
                     }
                     stored_path = full_obj
+                    if st.exists && st.has_identity && st.inode != 0 {
+                        verified_digest = dig
+                        verified_stamp = st
+                    }
                 }
             }
         }
@@ -789,7 +992,7 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
             cas_misses += 1
             let fallback_name = "pkg-" + blake3_hex(pkg_name + "\n" + i64_text(qdb_i64(sh.shard_id))) + ".o"
             let fallback_path = host_path_join(cfg.fallback_obj_dir, fallback_name)
-            let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path, key, debug_cache)
+            let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path, key, debug_cache, lt_addr, qbuild_null_mutex())
             if let Err(emsg) = emitted { return Err(emsg) }
             stored_path = fallback_path
         }
@@ -800,6 +1003,8 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
             fn_count: qdb_u32(sh.fn_ids.len()),
             object_path: stored_path
         })
+        out_digests.push(verified_digest)
+        out_stamps.push(verified_stamp)
         si += 1
     }
     return Ok((handles, cas_hits, cas_misses))

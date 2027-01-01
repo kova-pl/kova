@@ -8,7 +8,7 @@ import stage1.pir.cbpir_probe_cost.{PROBE_PREFIX,probe_le}
 import stage1.pir.optimization_evidence.{EvidenceTrace}
 import stage1.pir.pco_plan.{EntryVariantPlan, EntryVariant}
 import stage1.pir.cbpir_emit.{PCO_VIEW}
-import stage1.pir.pco_verified_facts.{pco_hir_fn_fingerprint}
+import stage1.pir.pco_verified_facts.{pco_hir_fn_fingerprint_cached}
 import stage1.kova_hir_region_effect.{HirVisit, WriteSetSummary, effect_walk, empty_write_set, walk_hir_effects}
 import stage1.kova_hir_model.{HIR_CONTRACT_REQUIRES, HIR_EXPR_CALL, HIR_EFLAG_BUILTIN}
 import stage1.pir.cbpir_format.{CBPIR_FN_MULTIVERSION, CBPIR_FN_SL_ENTRY, CBPIR_FN_NOINLINE, CBPIR_LOCAL_SHARED_MONO,
@@ -1375,36 +1375,121 @@ fn h2c_regular_body(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead],
     return h2c_commit_places(mut ctx, rb.1, f.span, guards, scratch)
 }
 
+struct H2cEntryEdge {
+    caller_body_fn_id: u32,
+    expr_id: u32,
+}
+
+fn h2c_parse_pco_view_fid(key: String, prefix_len: i64) -> Option[u32] {
+    if !starts_with(key, PCO_VIEW) { return None }
+    let total = byte_len(key)
+    let slash_opt = find_byte_offset(key, "/", prefix_len)
+    let abs_slash = slash_opt ?? { return None }
+    if abs_slash <= prefix_len { return None }
+    let fid_text = byte_slice(key, prefix_len, abs_slash)
+    let flen = byte_len(fid_text)
+    if flen > 10 { return None }
+    let mut val: u64 = 0
+    let mut i: i64 = 0
+    while i < flen {
+        let ch = unsafe { keel_str_byte_at(fid_text, i) }
+        if ch < 48 || ch > 57 { return None }
+        if i == 0 && ch == 48 && flen > 1 { return None }
+        val = val * 10 + builtin.bitcast[u64](ch - 48)
+        if val > 4294967295 { return None }
+        i += 1
+    }
+    return Some(builtin.truncate[u32](val))
+}
+
 // S5 publishes only a private single-use slot map. For a private @requires
 // entry without runtime guards its admission covers every incoming direct
 // call. Reconstruct that set from the very same authenticated HIR view.
 fn h2c_plan_entries(ctx: H2cCtx, entry: u32) -> Result[void, String] {
     let hir = ctx.hir
     if ctx.emit_contract_checks || !hir.attributes.contains(PCO_VIEW) { return Ok(void) }
+
+    // Single-pass index: fid -> authorized PCO_VIEW operation keys (preserving attribute order).
+    let prefix_len = byte_len(PCO_VIEW)
+    let ops_by_fid = DomainMap[u32, DomainVec[String]].new()
+    defer {
+        for i in 0..ops_by_fid.iter_len() {
+            ops_by_fid.iter_get(i).value.drop()
+        }
+        ops_by_fid.drop()
+    }
+    for i in 0..hir.attributes.iter_len() {
+        let key = hir.attributes.iter_get(i).key
+        let Some(fid) = h2c_parse_pco_view_fid(key, prefix_len) else { continue }
+        if let Some(list) = ops_by_fid.get(fid) {
+            list.push(key)
+        } else {
+            let list = DomainVec[String].new()
+            list.push(key)
+            let _ = ops_by_fid.insert(fid, list)
+        }
+    }
+
     // Reserve caller variants before planning edges, including forward and recursive calls.
     let entries = DomainVec[u32].new()
     defer entries.drop()
+    let entry_set = DomainMap[u32, bool].new()
+    defer entry_set.drop()
     for c in hir.contracts {
         let fid = c.owner_id
         if c.kind != HIR_CONTRACT_REQUIRES || ctx.discharged.contains(hir_i64(fid)) { continue }
         if !hir.concrete_instances.contains(hir_i64(fid)) { continue }
-        for i in 0..hir.attributes.iter_len() {
-            if starts_with(hir.attributes.iter_get(i).key, PCO_VIEW + hir_fmt_u32(fid) + "/") {
-                let _ = ctx.discharged.insert(hir_i64(fid), h2c_u32(ctx.pool.funcs.len() + entries.len()))
-                entries.push(fid)
-                break
+        if !ops_by_fid.contains(fid) { continue }
+        let _ = ctx.discharged.insert(hir_i64(fid), h2c_u32(ctx.pool.funcs.len() + entries.len()))
+        let _ = entry_set.insert(fid, true)
+        entries.push(fid)
+    }
+    if entries.len() == 0 { return Ok(void) }
+
+    // Single-pass walk over HIR bodies building reverse call-edges and escape flags.
+    // Preserves exact body/trace edge order and duplicate edge multiplicity.
+    let edges_by_fid = DomainMap[u32, DomainVec[H2cEntryEdge]].new()
+    defer {
+        for i in 0..edges_by_fid.iter_len() {
+            edges_by_fid.iter_get(i).value.drop()
+        }
+        edges_by_fid.drop()
+    }
+    let escaped_fids = DomainMap[u32, bool].new()
+    defer escaped_fids.drop()
+    let summaries = DomainVec[WriteSetSummary].new()
+    defer summaries.drop()
+    for body in hir.bodies {
+        let walk = effect_walk()
+        let mut effects = empty_write_set()
+        walk_hir_effects(hir, body.fn_id, walk, HirVisit { kind: 1, id: body.root_block }, summaries, mut effects)
+        for node in walk.trace {
+            if node.kind != 0 { continue }
+            let ex = hir.exprs.index_get(hir_i64(node.id))
+            let target = ex.data0
+            if !entry_set.contains(target) { continue }
+            if ex.kind == HIR_EXPR_FN_REF {
+                let _ = escaped_fids.insert(target, true)
+                continue
+            }
+            if ex.kind != HIR_EXPR_CALL || (ex.flags & HIR_EFLAG_BUILTIN) != 0 { continue }
+            if let Some(list) = edges_by_fid.get(target) {
+                list.push(H2cEntryEdge { caller_body_fn_id: body.fn_id, expr_id: node.id })
+            } else {
+                let list = DomainVec[H2cEntryEdge].new()
+                list.push(H2cEntryEdge { caller_body_fn_id: body.fn_id, expr_id: node.id })
+                let _ = edges_by_fid.insert(target, list)
             }
         }
     }
+
+    // Cache only complete root invocations of `pco_hir_fn_fingerprint` for this immutable HIR generation.
+    let fp_cache = DomainMap[u32, String].new()
+    defer fp_cache.drop()
     for fid in entries {
         // Rule A discharges the original entry. S5 selects Rule C only
         // for private concrete instantiations with their own link symbol.
-        let ops = DomainVec[String].new()
-        defer ops.drop()
-        for i in 0..hir.attributes.iter_len() {
-            let item = hir.attributes.iter_get(i)
-            if starts_with(item.key, PCO_VIEW + hir_fmt_u32(fid) + "/") { ops.push(item.key) }
-        }
+        let ops = ops_by_fid.get(fid) ?? DomainVec[String].new()
         let original = ctx.fn_map.index_get(hir_i64(fid))
         let fd = ctx.pool.funcs.index_get(hir_i64(original))
         let f = hir.funcs.index_get(hir_i64(fid))
@@ -1412,24 +1497,15 @@ fn h2c_plan_entries(ctx: H2cCtx, entry: u32) -> Result[void, String] {
            (fd.flags & (CBPIR_FN_MULTIVERSION | CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY |
             CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_IMPORTED | CBPIR_FN_EXTERN |
             CBPIR_FN_PINNED | CBPIR_FN_NOINLINE | CBPIR_LOCAL_SHARED_MONO)) != 0 { return Err("unsupported discharged entry") }
+        if escaped_fids.contains(fid) { return Err("escaping discharged entry") }
         let edges = DomainVec[String].new()
         defer edges.drop()
-        let summaries = DomainVec[WriteSetSummary].new()
-        defer summaries.drop()
-        let mut digest = pco_hir_fn_fingerprint(hir, hir.contracts, fid)
-        for body in hir.bodies {
-            let walk = effect_walk()
-            let mut effects = empty_write_set()
-            walk_hir_effects(hir, body.fn_id, walk, HirVisit { kind: 1, id: body.root_block }, summaries, mut effects)
-            for node in walk.trace {
-                if node.kind != 0 { continue }
-                let ex = hir.exprs.index_get(hir_i64(node.id))
-                if ex.data0 != fid { continue }
-                if ex.kind == HIR_EXPR_FN_REF { return Err("escaping discharged entry") }
-                if ex.kind != HIR_EXPR_CALL || (ex.flags & HIR_EFLAG_BUILTIN) != 0 { continue }
-                let caller = ctx.discharged.get(hir_i64(body.fn_id)) ?? ctx.fn_map.index_get(hir_i64(body.fn_id))
-                edges.push(f"{caller}/{node.id}/{original}")
-                digest = blake3_hex(digest + pco_hir_fn_fingerprint(hir, hir.contracts, body.fn_id))
+        let mut digest = pco_hir_fn_fingerprint_cached(hir, hir.contracts, fid, fp_cache)
+        if let Some(edge_list) = edges_by_fid.get(fid) {
+            for edge in edge_list {
+                let caller = ctx.discharged.get(hir_i64(edge.caller_body_fn_id)) ?? ctx.fn_map.index_get(hir_i64(edge.caller_body_fn_id))
+                edges.push(f"{caller}/{edge.expr_id}/{original}")
+                digest = blake3_hex(digest + pco_hir_fn_fingerprint_cached(hir, hir.contracts, edge.caller_body_fn_id, fp_cache))
             }
         }
         let link = ctx.pool.sym_str(fd.link_sym)
