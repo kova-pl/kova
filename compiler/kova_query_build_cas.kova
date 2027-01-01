@@ -505,8 +505,10 @@ fn qbuild_cluster(cfg: QbuildBackendConfig, pkg: String, is_entry: bool, blob: D
 // Shared per-package lifetime owner coordinating C01 (lazy CguAnalysisOwner
 // built once on first actual LLVM miss shard) and M05 (early release of lazy
 // CBPIR blob right after last consumer finishes).
+// NOTE: The protecting mutex handle is NEVER stored inside this struct; it is
+// stored in a separate immutable slot and passed into every helper so no
+// `ptr_load[QbuildPkgLifetime]` can ever execute before `keel_os_mutex_lock`.
 struct QbuildPkgLifetime {
-    gate: *mut void,
     pkg_name: String,
     blob: DomainBytes,
     owned_blob: bool,
@@ -529,10 +531,9 @@ fn qbuild_has_mutex(gate: *mut void) -> bool {
     return unsafe { builtin.addr(gate) } != 0
 }
 
-fn qbuild_pkg_lifetime_get_analysis(lifetime_addr: i64, blob_addr: i64, blob_len: i64) -> Result[i64, String] {
+fn qbuild_pkg_lifetime_get_analysis(lifetime_addr: i64, gate: *mut void,
+                                    blob_addr: i64, blob_len: i64) -> Result[i64, String] {
     if lifetime_addr == 0 { return Ok(0) }
-    let init_lt = unsafe { ptr_load[QbuildPkgLifetime](lifetime_addr, 0) }
-    let gate = init_lt.gate
     if qbuild_has_mutex(gate) { unsafe { keel_os_mutex_lock(gate) } }
     let mut lt = unsafe { ptr_load[QbuildPkgLifetime](lifetime_addr, 0) }
     if lt.released || lil_bytes_addr(lt.blob) != blob_addr || lt.blob.len() != blob_len {
@@ -572,6 +573,8 @@ fn qbuild_pkg_lifetime_get_analysis(lifetime_addr: i64, blob_addr: i64, blob_len
     return Err(err_copy)
 }
 
+// Caller MUST hold the package mutex or be strictly single-threaded
+// (before worker spawn / after worker join).
 fn qbuild_pkg_lifetime_release_at(lifetime_addr: i64, stage: String) -> void {
     if lifetime_addr == 0 { return }
     let mut lt = unsafe { ptr_load[QbuildPkgLifetime](lifetime_addr, 0) }
@@ -600,10 +603,8 @@ fn qbuild_pkg_lifetime_release_at(lifetime_addr: i64, stage: String) -> void {
     }
 }
 
-fn qbuild_pkg_lifetime_release_one(lifetime_addr: i64) -> void {
+fn qbuild_pkg_lifetime_release_one(lifetime_addr: i64, gate: *mut void) -> void {
     if lifetime_addr == 0 { return }
-    let init_lt = unsafe { ptr_load[QbuildPkgLifetime](lifetime_addr, 0) }
-    let gate = init_lt.gate
     if qbuild_has_mutex(gate) { unsafe { keel_os_mutex_lock(gate) } }
     let mut lt = unsafe { ptr_load[QbuildPkgLifetime](lifetime_addr, 0) }
     if lt.remaining > 0 { lt.remaining -= 1 }
@@ -617,13 +618,13 @@ fn qbuild_pkg_lifetime_release_one(lifetime_addr: i64) -> void {
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String, mut debug_cache: DebugLineCache, ticket: i64) -> Result[void, String] {
-    return qbuild_emit_one_shard_object_with_lifetime(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path, debug_cache, ticket, 0)
+    return qbuild_emit_one_shard_object_with_lifetime(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path, debug_cache, ticket, 0, qbuild_null_mutex())
 }
 
 fn qbuild_emit_one_shard_object_with_lifetime(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String, mut debug_cache: DebugLineCache, ticket: i64,
-                                pkg_lifetime_addr: i64) -> Result[void, String] {
+                                pkg_lifetime_addr: i64, pkg_gate: *mut void) -> Result[void, String] {
     let want_split_dwarf = qbuild_want_split_dwarf(cfg)
     let direct_mode = qbuild_direct_mode(cfg)
     let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
@@ -705,7 +706,7 @@ fn qbuild_emit_one_shard_object_with_lifetime(cfg: QbuildBackendConfig, pkg_name
     let mut local_analysis: Option[CguAnalysisOwner] = None
     defer { if let Some(a) = local_analysis { a.drop() } }
     if pkg_lifetime_addr != 0 {
-        effective_analysis_addr = qbuild_pkg_lifetime_get_analysis(pkg_lifetime_addr, lil_bytes_addr(blob), blob.len())?
+        effective_analysis_addr = qbuild_pkg_lifetime_get_analysis(pkg_lifetime_addr, pkg_gate, lil_bytes_addr(blob), blob.len())?
     } else {
         let built = build_cgu_analysis(lil_bytes_addr(blob), blob.len())?
         effective_analysis_addr = built.ptr_addr()
@@ -748,7 +749,8 @@ fn qbuild_emit_one_shard_object_with_lifetime(cfg: QbuildBackendConfig, pkg_name
 fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String, unit_key: String,
-                                mut debug_cache: DebugLineCache, pkg_lifetime_addr: i64) -> Result[void, String] {
+                                mut debug_cache: DebugLineCache, pkg_lifetime_addr: i64,
+                                pkg_gate: *mut void) -> Result[void, String] {
     let cgu_start = unsafe { kova_obs_mono_ns() }
     defer { kova_obs_slow_unit(unit_key, unsafe { kova_obs_mono_ns() } - cgu_start) }
     // Reclaim per-shard backend scratch (direct_aarch64 IR, bridge buffers, strings)
@@ -757,7 +759,7 @@ fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob
     let mut ok = true
     let mut err_raw = ""
     with (mem: shard_region.mgr()) {
-        match qbuild_emit_one_shard_object_with_lifetime(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path, debug_cache, cfg.obs_ticket, pkg_lifetime_addr) {
+        match qbuild_emit_one_shard_object_with_lifetime(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path, debug_cache, cfg.obs_ticket, pkg_lifetime_addr, pkg_gate) {
             Ok(_) => { ok = true },
             Err(e) => { ok = false; err_raw = e },
         }
@@ -814,12 +816,15 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
     let view = cbpir_validate_view(cbpir_bytes)?
     let out_digests = DomainVec[String].new()
     defer out_digests.drop()
-    return qbuild_lower_view_to_cas(cfg, pkg_name, view, is_entry_pkg, out_digests)
+    let out_stamps = DomainVec[QueryFileStat].new()
+    defer out_stamps.drop()
+    return qbuild_lower_view_to_cas(cfg, pkg_name, view, is_entry_pkg, out_digests, out_stamps)
 }
 
 fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
                             view: CbpirView, is_entry_pkg: bool,
-                            out_digests: DomainVec[String]) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
+                            out_digests: DomainVec[String],
+                            out_stamps: DomainVec[QueryFileStat]) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
     let cbpir_bytes = view.blob
     let hdr = view.header
     // The erased axiom kernel has no runtime object. Even an empty Mach-O
@@ -853,7 +858,7 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
     if lt_addr != 0 {
         unsafe {
             ptr_store[QbuildPkgLifetime](lt_addr, 0, QbuildPkgLifetime {
-                gate: qbuild_null_mutex(), pkg_name: pkg_name, blob: cbpir_bytes, owned_blob: false,
+                pkg_name: pkg_name, blob: cbpir_bytes, owned_blob: false,
                 remaining: 0, analysis_tried: false, analysis_blob_addr: 0, analysis_blob_len: 0,
                 analysis_addr: 0, analysis: None, analysis_err: None, released: false,
                 trace: cfg.session.cgu_timings,
@@ -893,6 +898,7 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
         let shard_fns: Option[DomainVec[u32]] = if cfg.hot_reload || shards.len() > 1 { Some(sh.fn_ids) } else { None }
         let mut stored_path = ""
         let mut verified_digest = ""
+        let mut verified_stamp = QueryFileStat { exists: false, size: 0, mtime_ns: 0, device: 0, inode: 0, ctime_ns: 0, mode: 0, has_identity: false }
 
         if use_cas {
             let rel = qbuild_cas_rel_obj(key, sh.shard_id == QBUILD_MONO_SHARD)
@@ -908,7 +914,7 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
                     let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
                     if str_eq(scratch, "") { return Err("cannot create temp dir for object") }
                     let tmp_obj = host_path_join(scratch, "cgu.o")
-                    let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj, key, debug_cache, lt_addr)
+                    let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj, key, debug_cache, lt_addr, qbuild_null_mutex())
                     if let Err(emsg) = emitted {
                         unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                         return Err(emsg)
@@ -941,7 +947,11 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
                         dwo.drop()
                     }
                     stored_path = full_obj
-                    verified_digest = dig
+                    let st = query_stat_file(full_obj)
+                    if st.exists && st.has_identity {
+                        verified_digest = dig
+                        verified_stamp = st
+                    }
                 }
             }
         }
@@ -950,7 +960,7 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
             cas_misses += 1
             let fallback_name = "pkg-" + blake3_hex(pkg_name + "\n" + i64_text(qdb_i64(sh.shard_id))) + ".o"
             let fallback_path = host_path_join(cfg.fallback_obj_dir, fallback_name)
-            let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path, key, debug_cache, lt_addr)
+            let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path, key, debug_cache, lt_addr, qbuild_null_mutex())
             if let Err(emsg) = emitted { return Err(emsg) }
             stored_path = fallback_path
         }
@@ -962,6 +972,7 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
             object_path: stored_path
         })
         out_digests.push(verified_digest)
+        out_stamps.push(verified_stamp)
         si += 1
     }
     return Ok((handles, cas_hits, cas_misses))

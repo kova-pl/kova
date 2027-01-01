@@ -86,6 +86,21 @@ class TrackP7StructureAndParity(unittest.TestCase):
         # PGO replay reuses the same effective_analysis_addr
         self.assertEqual(emit_fn.count("lil_cgu_lower_profiled_with_analysis("), 2)
         self.assertEqual(emit_fn.count("effective_analysis_addr, expected"), 1)
+        # R1 P0 #1: mutex handle MUST NOT live inside mutable QbuildPkgLifetime;
+        # lock MUST run strictly before any ptr_load[QbuildPkgLifetime].
+        lt_start = cas.index("struct QbuildPkgLifetime {")
+        lt_struct = cas[lt_start : cas.index("\n}", lt_start)]
+        self.assertNotIn("gate:", lt_struct)
+        get_fn = extract_fn(cas, "qbuild_pkg_lifetime_get_analysis")
+        self.assertLess(get_fn.index("keel_os_mutex_lock(gate)"), get_fn.index("ptr_load[QbuildPkgLifetime]"))
+        rel_fn = extract_fn(cas, "qbuild_pkg_lifetime_release_one")
+        self.assertLess(rel_fn.index("keel_os_mutex_lock(gate)"), rel_fn.index("ptr_load[QbuildPkgLifetime]"))
+        # R1 P0 #2: null mutex from keel_os_mutex_create forces serial fallback.
+        qbuild = (COMPILER / "kova_query_build.kova").read_text()
+        pruned = extract_fn(qbuild, "qbuild_collect_pruned_objects")
+        self.assertIn("let gate = keel_os_mutex_create()", pruned)
+        self.assertIn("force_serial = true", pruned)
+        self.assertIn("if force_serial { 1 }", extract_fn(qbuild, "qbuild_exec_shard_tasks_parallel"))
 
     def test_c02_indexed_digest_parity_structure(self):
         cgu = (COMPILER / "pir/cbpir_cgu.kova").read_text()
@@ -126,7 +141,8 @@ class TrackP7StructureAndParity(unittest.TestCase):
         self.assertIn("content.blake3_hex()", extract_fn(qbuild, "qbuild_link_content_digest"))
         emit = extract_fn(qbuild, "qbuild_emit_and_publish_task")
         self.assertIn("let dig = build_cas_put(cas, obj_bytes)", emit)
-        self.assertIn("content_digest: dig", emit)
+        self.assertIn("let bound_dig = if st.exists && st.has_identity { dig } else { \"\" }", emit)
+        self.assertIn("content_digest: bound_dig", emit)
         self.assertNotIn("let _dig = build_cas_put", emit)
 
         qcas = (COMPILER / "kova_query_build_cas.kova").read_text()
@@ -135,7 +151,15 @@ class TrackP7StructureAndParity(unittest.TestCase):
         self.assertNotIn("let _dig = build_cas_put", lower)
 
         link_fp = extract_fn(qbuild, "qbuild_link_fingerprint")
-        self.assertIn("build_digest_valid(verified)", link_fp)
+        self.assertIn("qbuild_object_digest_matches(", link_fp)
+        # R1 P1: digest reuse is bound to (expected_path, device, inode, size, mtime_ns, ctime_ns).
+        match_fn = extract_fn(qbuild, "qbuild_object_digest_matches")
+        for field in ("expected_path", "device", "inode", "size", "mtime_ns", "ctime_ns"):
+            self.assertIn(field, match_fn)
+        # Single-object native receipt checks actual bytes at check, keep-obj, and emit-obj install.
+        self.assertIn("native receipt does not match produced object", qbuild)
+        self.assertIn("native receipt does not match kept object", qbuild)
+        self.assertIn("native receipt does not match installed object", qbuild)
 
     def test_c04_single_validation_and_lazy_frontend_release_structure(self):
         fmt = (COMPILER / "pir/cbpir_format.kova").read_text()
@@ -161,7 +185,7 @@ class TrackP7StructureAndParity(unittest.TestCase):
         self.assertLess(pruned.index("views.clear()"), pruned.index("qbuild_exec_shard_tasks_parallel("))
         self.assertIn('qbuild_pkg_lifetime_release_at(pkg_lt_addr, "early")', pruned)
         worker = extract_fn(qbuild, "qbuild_run_shard_worker")
-        self.assertIn("qbuild_pkg_lifetime_release_one(task.pkg_lifetime_addr)", worker)
+        self.assertIn("qbuild_pkg_lifetime_release_one(task.pkg_lifetime_addr, task.pkg_mutex)", worker)
 
     def test_c08_lpt_heapsort_structure(self):
         qbuild = (COMPILER / "kova_query_build.kova").read_text()
@@ -335,6 +359,14 @@ class TrackP7EndToEnd(unittest.TestCase):
             self.assertEqual(subprocess.run([str(exe)], timeout=15).returncode, 0)
 
     def test_c08_heapsort_large_n_deterministic_order(self):
+        # R1 C08: compile the exact `qbuild_shard_task_before` comparator extracted
+        # directly from compiler/kova_query_build.kova with a 4096-item heapsort.
+        qbuild = (COMPILER / "kova_query_build.kova").read_text()
+        cmp_body = extract_fn(qbuild, "qbuild_shard_task_before")
+        self.assertIn("a.weight != b.weight", cmp_body)
+        self.assertIn("a.weight > b.weight", cmp_body)
+        self.assertIn("a.out_slot < b.out_slot", cmp_body)
+        real_cmp = cmp_body.replace("QbuildShardTask", "Task")
         with tempfile.TemporaryDirectory(prefix="kova-p7-c08-") as tmp:
             root = Path(tmp)
             proj = root / "sorttest"
@@ -344,10 +376,7 @@ class TrackP7EndToEnd(unittest.TestCase):
             (src / "main.kova").write_text(
                 "package sorttest\n"
                 "struct Task { weight: i64, out_slot: i64 }\n"
-                "fn task_before(a: Task, b: Task) -> bool {\n"
-                "    if a.weight != b.weight { return a.weight > b.weight }\n"
-                "    return a.out_slot < b.out_slot\n"
-                "}\n"
+                + real_cmp + "\n"
                 "fn sift_down(mut xs: [4096]Task, root: i64, end: i64) -> void {\n"
                 "    let mut parent = root\n"
                 "    while parent * 2 + 1 < end {\n"
@@ -356,10 +385,10 @@ class TrackP7EndToEnd(unittest.TestCase):
                 "        let right = child + 1\n"
                 "        if right < end {\n"
                 "            let rv = xs[right]\n"
-                "            if task_before(cv, rv) { child = right; cv = rv }\n"
+                "            if qbuild_shard_task_before(cv, rv) { child = right; cv = rv }\n"
                 "        }\n"
                 "        let pv = xs[parent]\n"
-                "        if !task_before(pv, cv) { break }\n"
+                "        if !qbuild_shard_task_before(pv, cv) { break }\n"
                 "        xs[parent] = cv\n"
                 "        xs[child] = pv\n"
                 "        parent = child\n"
@@ -386,7 +415,7 @@ class TrackP7EndToEnd(unittest.TestCase):
                 "    }\n"
                 "    let mut k: i64 = 1\n"
                 "    while k < n {\n"
-                "        if !task_before(arr[k - 1], arr[k]) { return 1 }\n"
+                "        if !qbuild_shard_task_before(arr[k - 1], arr[k]) { return 1 }\n"
                 "        k += 1\n"
                 "    }\n"
                 "    return 0\n"
@@ -449,6 +478,66 @@ class TrackP7EndToEnd(unittest.TestCase):
             env = dict(os.environ, KOVA_CACHE_DIR=str(root / "cache"), KOVA_GLOBAL_CACHE_DIR=str(root / "cache"))
             r = run_kova(["build", proj, "-o", exe], root, env)
             self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            self.assertEqual(subprocess.run([str(exe)], timeout=15).returncode, 0)
+
+            # Verify F02 escaping fn-ref check & root-only fingerprint cache rules remain enforced.
+            h2c = (COMPILER / "pir/hir_to_cbpir.kova").read_text()
+            plan_fn = extract_fn(h2c, "h2c_plan_entries")
+            self.assertIn("if ex.kind == HIR_EXPR_FN_REF", plan_fn)
+            self.assertIn("let _ = escaped_fids.insert(target, true)", plan_fn)
+            self.assertIn('if escaped_fids.contains(fid) { return Err("escaping discharged entry") }', plan_fn)
+            self.assertIn("pco_hir_fn_fingerprint_cached(hir, hir.contracts, edge.caller_body_fn_id, fp_cache)", plan_fn)
+
+    def test_c02_cbpir_blob_and_p1_stale_digest_guard(self):
+        """Verify compiled CBPIR v1 blob parses cleanly with 4-shard deterministic CAS hit
+        parity, and verify P1 stale-digest identity-check rejects replaced object files."""
+        import struct
+        with tempfile.TemporaryDirectory(prefix="kova-p7-c02-par-") as tmp:
+            root = Path(tmp)
+            proj = root / "par"
+            src = proj / "src"
+            src.mkdir(parents=True)
+            (proj / "mod.kova").write_text('Mod { name: "par", paths: ["src"] }\n')
+            (src / "main.kova").write_text(build_multishard_source("par", count=64))
+            bpir = root / "par.bpir"
+            exe = root / "par_bin"
+            cache = root / "cache4"
+            env4 = dict(
+                os.environ,
+                KOVA_CACHE_DIR=str(cache),
+                KOVA_GLOBAL_CACHE_DIR=str(cache),
+                KOVA_DIRECT_BACKEND="off",
+                KOVA_CGU_COUNT="4",
+                KOVA_CGU_JOBS="2",
+                KOVA_CGU_TIMINGS="1",
+                KOVA_NOOP_FASTPATH="0",
+                KOVA_NO_CACHE="0",
+            )
+            r1 = run_kova(["build", proj, "--emit-cbpir", bpir, "-o", exe], root, env4)
+            self.assertEqual(r1.returncode, 0, r1.stderr[-3000:])
+            data = bpir.read_bytes()
+            self.assertEqual(data[:4], b"CBPR")
+            dirs = {}
+            for i in range(14):
+                off = 64 + i * 24
+                kind, stride, s_off, count = struct.unpack_from("<IIQQ", data, off)
+                dirs[i] = (kind, stride, s_off, count)
+            # Section 6 is the function declaration table.
+            self.assertGreaterEqual(dirs[6][3], 64)
+            # Warm rebuild hits 100% CAS with zero LLVM emits or analysis builds.
+            r2 = run_kova(["build", proj, "-o", exe], root, env4)
+            self.assertEqual(r2.returncode, 0, r2.stderr[-3000:])
+            self.assertEqual(len(re.findall(r"kova cgu emit ", r2.stderr)), 0, r2.stderr[-2000:])
+            self.assertEqual(len(re.findall(r"\[c01-analysis\]", r2.stderr)), 0, r2.stderr[-2000:])
+            # Replace cached .o file on disk (new inode/mtime/size); rebuild must detect
+            # invalid/replaced object and re-emit cleanly rather than accepting stale digest.
+            obj_files = [p for p in cache.rglob("*.o") if p.is_file()]
+            self.assertGreater(len(obj_files), 0)
+            obj_files[0].chmod(0o644)
+            obj_files[0].write_bytes(b"")
+            r3 = run_kova(["build", proj, "-o", exe], root, env4)
+            self.assertEqual(r3.returncode, 0, r3.stderr[-3000:])
+            self.assertGreaterEqual(len(re.findall(r"kova cgu emit ", r3.stderr)), 1, r3.stderr[-2000:])
             self.assertEqual(subprocess.run([str(exe)], timeout=15).returncode, 0)
 
 
