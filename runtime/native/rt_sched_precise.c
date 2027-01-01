@@ -25,8 +25,8 @@ typedef struct timer_slot {
  * requests. Only the physical owner ever edits heap or wheel linkage. */
 typedef struct {
     keel_os_mutex_t gate;
-    timer_slot_t *slots, *free, *head, *tail;
-    uint32_t reserved;
+    timer_slot_t *slots, *free_head, *head, *tail;
+    uint32_t reserved, next_unused;
     bool prefer_pending, closed;
     uint64_t (*clock)(void);
     kova_precise_item_t items[];
@@ -179,6 +179,10 @@ static void unlink_far(kova_timer_wheel_t* tw, kova_tw_entry_t* e) {
 }
 
 #ifdef KOVA_RT_TEST_HOOKS
+uint32_t kova_precise_next_unused(ws_worker_t* w) {
+    return pool_of(&w->precise)->next_unused;
+}
+
 void kova_precise_set_clock(ws_worker_t* w, uint64_t (*clock)(void)) {
     pool_of(&w->precise)->clock = clock;
 }
@@ -199,10 +203,6 @@ bool kova_precise_init(ws_worker_t* w, uint32_t capacity) {
         free(p->slots);
         free(p);
         return false;
-    }
-    for (uint32_t i = 0; i < capacity; ++i) {
-        p->slots[i].next = p->free;
-        p->free = &p->slots[i];
     }
     p->clock = keel_monotonic_now_ns;
     w->precise = (kova_precise_queue_t){.items=p->items, .capacity=capacity};
@@ -230,13 +230,15 @@ keel_io_err_t kova_precise_arm(ws_worker_t* w, kova_tw_entry_t* e, uint64_t dead
     kova_precise_queue_t* q = &w->precise;
     timer_pool_t* p = pool_of(q);
     keel_os_mutex_lock(&p->gate);
-    timer_slot_t* s = p->free;
-    if (p->closed || !s || q->sequence == UINT64_MAX) {
+    timer_slot_t* s = p->free_head;
+    if (p->closed || (!s && p->next_unused == q->capacity) || q->sequence == UINT64_MAX) {
         ++q->rejected;
         keel_os_mutex_unlock(&p->gate);
         return KEEL_IO_LIMIT_EXCEEDED;
     }
-    p->free = s->next;
+    // Touch fresh backing only after admission, preferring recycled slots.
+    if (s) p->free_head = s->next;
+    else s = &p->slots[p->next_unused++];
     ++p->reserved;
     s->target = e;
     s->meta = (kova_precise_meta_t){UINT32_MAX, (uint16_t)w->index, REMOTE_PENDING,
@@ -257,7 +259,8 @@ bool kova_precise_cancel(ws_worker_t* w, kova_precise_ticket_t ticket) {
     timer_pool_t* p = pool_of(&w->precise);
     keel_os_mutex_lock(&p->gate);
     timer_slot_t* s = &p->slots[ticket.slot];
-    bool won = s->meta.timer_generation == ticket.generation && s->meta.location &&
+    bool won = ticket.slot < p->next_unused &&
+               s->meta.timer_generation == ticket.generation && s->meta.location &&
                s->meta.location < FIRING && kova_timer_wheel_cancel(s->target);
     if (won) {
         if (s->meta.location != REMOTE_PENDING) {
@@ -329,8 +332,8 @@ bool kova_precise_service(ws_worker_t* w, uint64_t now) {
     for (unsigned i = 0; i < count; ++i) {
         timer_slot_t* s = batch[i];
         s->meta.location = RETIRED;
-        s->next = p->free;
-        p->free = s;
+        s->next = p->free_head;
+        p->free_head = s;
         --p->reserved;
     }
     bool more = p->head || (q->count && q->items[0].deadline_ns <= now);
@@ -344,7 +347,7 @@ void kova_precise_shutdown(ws_worker_t* w) {
     timer_pool_t* p = pool_of(&w->precise);
     keel_os_mutex_lock(&p->gate);
     p->closed = true;
-    for (uint32_t i = 0; i < w->precise.capacity && p->reserved; ++i) {
+    for (uint32_t i = 0; i < p->next_unused && p->reserved; ++i) {
         timer_slot_t* s = &p->slots[i];
         if (s->meta.location < REMOTE_PENDING || s->meta.location >= FIRING) continue;
         kova_timer_wheel_cancel(s->target);
