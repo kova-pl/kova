@@ -4392,11 +4392,13 @@ fn subslice_step_overlaps(hir: TypedHir, sub: HirPlaceStep, other: HirPlaceStep)
                eb.kind == HIR_EXPR_INDEX && (eb.flags & HIR_EFLAG_SUBSLICE) != 0 {
                 let incl_mask = hir_u32(builtin.to[i64](AST_FLAG_INCLUSIVE))
                 if ea.data2 != HIR_NONE && eb.data1 != HIR_NONE && (ea.data3 & incl_mask) == 0 &&
-                   hir_exprs_structurally_equal(hir, ea.data2, eb.data1, 0) {
+                   hir_exprs_structurally_equal(hir, ea.data2, eb.data1, 0) &&
+                   expr_uses_only_immutable_locals(hir, ea.data2, 0) {
                     return false
                 }
                 if eb.data2 != HIR_NONE && ea.data1 != HIR_NONE && (eb.data3 & incl_mask) == 0 &&
-                   hir_exprs_structurally_equal(hir, eb.data2, ea.data1, 0) {
+                   hir_exprs_structurally_equal(hir, eb.data2, ea.data1, 0) &&
+                   expr_uses_only_immutable_locals(hir, eb.data2, 0) {
                     return false
                 }
             }
@@ -4418,7 +4420,8 @@ fn subslice_steps_equal_start(hir: TypedHir, sa: HirPlaceStep, sb: HirPlaceStep)
            eb.kind == HIR_EXPR_INDEX && (eb.flags & HIR_EFLAG_SUBSLICE) != 0 {
             if ea.data1 == HIR_NONE && eb.data1 == HIR_NONE { return true }
             if ea.data1 != HIR_NONE && eb.data1 != HIR_NONE {
-                return hir_exprs_structurally_equal(hir, ea.data1, eb.data1, 0)
+                return hir_exprs_structurally_equal(hir, ea.data1, eb.data1, 0) &&
+                    expr_uses_only_immutable_locals(hir, ea.data1, 0)
             }
         }
     }
@@ -5073,9 +5076,16 @@ fn extract_slice_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec
         if e.data2 != HIR_NONE {
             let (ok_e, ve) = extract_const_int_expr(hir, e.data2)
             if ok_e {
-                has_e = true
                 let is_incl = (e.data3 & hir_u32(builtin.to[i64](AST_FLAG_INCLUSIVE))) != 0
-                e_val = if is_incl { ve + 1 } else { ve }
+                if is_incl {
+                    if let Some(end_v) = hir_checked_add_i64(ve, 1) {
+                        has_e = true
+                        e_val = end_v
+                    }
+                } else {
+                    has_e = true
+                    e_val = ve
+                }
             }
         }
         steps_out.push(HirPlaceStep {
@@ -8395,7 +8405,7 @@ fn emit_loop_drops(hir: TypedHir, bs: BorrowState, target_loop_depth: i64, span:
 }
 
 fn expr_uses_only_immutable_locals(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
-    if depth > 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return true }
+    if depth > 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
     let e = hir.exprs.index_get(hir_i64(eid))
     if e.kind == HIR_EXPR_INT { return true }
     if e.kind == HIR_EXPR_GLOBAL {
@@ -8428,8 +8438,8 @@ fn is_disjoint_inplace_subslice_advance(hir: TypedHir, bs: BorrowState, op_tok: 
     if hir.pool.type_row(lhs.type_id).kind != HIR_TY_SLICE_MUT { return false }
     if rhs.kind != HIR_EXPR_INDEX || (rhs.flags & HIR_EFLAG_SUBSLICE) == 0 { return false }
     if !hir_exprs_structurally_equal(hir, lhs_e, rhs.data0, 0) { return false }
-    if !expr_uses_only_immutable_locals(hir, rhs.data1, 0) ||
-       !expr_uses_only_immutable_locals(hir, rhs.data2, 0) {
+    if (rhs.data1 != HIR_NONE && !expr_uses_only_immutable_locals(hir, rhs.data1, 0)) ||
+       (rhs.data2 != HIR_NONE && !expr_uses_only_immutable_locals(hir, rhs.data2, 0)) {
         return false
     }
     let lhs_root = extract_assign_root_local(hir, lhs_e)
@@ -8456,8 +8466,8 @@ fn is_disjoint_inplace_subslice_advance(hir: TypedHir, bs: BorrowState, op_tok: 
             if h_init == HIR_NONE || hir_i64(h_init) >= hir.exprs.len() { return false }
             let he = hir.exprs.index_get(hir_i64(h_init))
             if he.kind != HIR_EXPR_INDEX || (he.flags & HIR_EFLAG_SUBSLICE) == 0 { return false }
-            if !expr_uses_only_immutable_locals(hir, he.data1, 0) ||
-               !expr_uses_only_immutable_locals(hir, he.data2, 0) {
+            if (he.data1 != HIR_NONE && !expr_uses_only_immutable_locals(hir, he.data1, 0)) ||
+               (he.data2 != HIR_NONE && !expr_uses_only_immutable_locals(hir, he.data2, 0)) {
                 return false
             }
             let hs = steps.len()
