@@ -1,0 +1,208 @@
+package tests.conformance.net_purefix_regression_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.net.{NetErr, TcpListener, TcpStream, UdpSocket, dns_resolve, dns_resolve_all}
+import std.net.address.{Ipv6Addr}
+import std.text.scan.{byte_len}
+
+fn is_connect_failed(res: Result[TcpStream, NetErr]) -> bool {
+    return match res {
+        Err(NetErr.ConnectFailed) => true,
+        Ok(mut s) => {
+            s.close()
+            false
+        },
+        _ => false,
+    }
+}
+
+fn is_tcp_bind_failed(res: Result[TcpListener, NetErr]) -> bool {
+    return match res {
+        Err(NetErr.BindFailed) => true,
+        Ok(mut l) => {
+            l.close()
+            false
+        },
+        _ => false,
+    }
+}
+
+fn is_udp_bind_failed(move res: Result[UdpSocket, NetErr]) -> bool {
+    return match res {
+        Err(NetErr.BindFailed) => true,
+        _ => false,
+    }
+}
+
+fn is_io_failed(res: Result[i64, NetErr]) -> bool {
+    return match res {
+        Err(NetErr.IoFailed) => true,
+        _ => false,
+    }
+}
+
+fn is_bad_dns(res: Result[String, NetErr]) -> bool {
+    return match res {
+        Err(NetErr.BadDns) => true,
+        _ => false,
+    }
+}
+
+fn recv_exact_bytes(stream: TcpStream, expected_len: i64) -> Result[Bytes, NetErr] {
+    let mut acc = Bytes.new()
+    while acc.len() < expected_len {
+        let remaining = expected_len - acc.len()
+        let chunk = stream.recv_bytes(ByteSize.b(builtin.lossy_to[u64](remaining)))?
+        defer chunk.drop()
+        if chunk.len() == 0 {
+            acc.drop()
+            return Err(NetErr.IoFailed)
+        }
+        acc.append_bytes(chunk.as_slice()) catch {
+            acc.drop()
+            return Err(NetErr.OutOfMemory)
+        }
+    }
+    return Ok(acc)
+}
+
+fn assert_loopback_endpoints(host: String) {
+    let mut listener = TcpListener.bind(host, 0) catch { assert(false); return }
+    defer listener.close()
+    let mut client = TcpStream.connect(host, listener.port) catch { assert(false); return }
+    defer client.close()
+    let mut server = listener.accept() catch { assert(false); return }
+    defer server.close()
+
+    let local = client.local_addr() catch { assert(false); return }
+    let peer = client.peer_addr() catch { assert(false); return }
+    let accepted_peer = server.peer_addr() catch { assert(false); return }
+    let accepted_local = server.local_addr() catch { assert(false); return }
+
+    assert(local.port() != 0)
+    assert(local.addr().to_string() == host)
+    assert(peer.addr().to_string() == host)
+    assert(peer.port() == listener.port)
+    assert(accepted_peer.eq(local))
+    assert(accepted_local.eq(peer))
+
+    if host == "::1" {
+        let Some(v6) = peer.addr().to_ipv6() else { assert(false); return }
+        assert(v6.scope_id() == 0)
+    }
+}
+
+fn assert_tcp_send_roundtrip(client: TcpStream, server: TcpStream, msg: String) {
+    let expected_len = byte_len(msg)
+    let sent = client.send(msg) catch { assert(false); return }
+    assert(sent == expected_len)
+    let got = recv_exact_bytes(server, expected_len) catch { assert(false); return }
+    defer got.drop()
+    assert(got.len() == expected_len)
+    assert(got.eq(msg.as_bytes()))
+}
+
+fn assert_bad_host_rejected(
+    bad: String,
+    tcp_port: u16,
+    udp_sender: UdpSocket,
+    udp_port: u16,
+    payload: []u8,
+) {
+    assert(is_connect_failed(TcpStream.connect(bad, tcp_port)))
+    assert(is_connect_failed(TcpStream.new(bad, tcp_port)))
+    assert(is_tcp_bind_failed(TcpListener.bind(bad, 0)))
+    assert(is_tcp_bind_failed(TcpListener.new(bad, 0)))
+    assert(is_udp_bind_failed(UdpSocket.bind(bad, 0)))
+    assert(is_udp_bind_failed(UdpSocket.new(bad, 0)))
+    assert(is_io_failed(udp_sender.send_to(bad, udp_port, payload)))
+    assert(is_bad_dns(dns_resolve_all(bad)))
+    assert(is_bad_dns(dns_resolve(bad)))
+}
+
+@test("TcpStream local_addr/peer_addr and stack_addr scope_id writeback")
+fn test_tcp_socket_addr_and_scope_id_slot() {
+    assert_loopback_endpoints("127.0.0.1")
+    assert_loopback_endpoints("::1")
+
+    // Verify stack_addr yields a real writable stack slot for scope_id output.
+    let mut scope_id: u32 = 0
+    let slot_addr = unsafe { builtin.addr(builtin.stack_addr(scope_id)) }
+    assert(slot_addr != 0)
+    let slot_ptr = unsafe { ptr.from_addr[*mut u32](slot_addr) }
+    unsafe { *slot_ptr = builtin.truncate[u32](42) }
+    assert(scope_id == builtin.truncate[u32](42))
+
+    let bytes: [16]u8 = [builtin.truncate[u8](0); 16]
+    let v6 = Ipv6Addr.from_bytes(bytes).with_scope_id(scope_id)
+    assert(v6.scope_id() == builtin.truncate[u32](42))
+}
+
+@test("TcpStream.send preserves embedded NUL bytes and handles empty/invalid fd")
+fn test_tcp_send_embedded_nul_and_boundaries() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    defer listener.close()
+    let mut client = TcpStream.connect("127.0.0.1", listener.port) catch { assert(false); return }
+    let mut server = listener.accept() catch {
+        client.close()
+        assert(false)
+        return
+    }
+    defer server.close()
+
+    assert_tcp_send_roundtrip(client, server, "abc\0def")
+    assert_tcp_send_roundtrip(client, server, "\0")
+    assert_tcp_send_roundtrip(client, server, "a\0b\0c")
+
+    // Empty string on a valid connection returns Ok(0).
+    let empty_sent = client.send("") catch {
+        client.close()
+        assert(false)
+        return
+    }
+    assert(empty_sent == 0)
+
+    // Closed / invalid fd returns Err(NetErr.IoFailed).
+    client.close()
+    assert(is_io_failed(client.send("after-close")))
+    let invalid = TcpStream.__from_fd_value(-1)
+    assert(is_io_failed(invalid.send("invalid-fd")))
+}
+
+@test("std.net hostname FFI entrypoints reject embedded NUL bytes")
+fn test_net_host_rejects_embedded_nul() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    defer listener.close()
+    let udp_receiver = UdpSocket.bind("127.0.0.1", 0) catch { assert(false); return }
+    defer udp_receiver.close()
+    let udp_sender = UdpSocket.bind("127.0.0.1", 0) catch { assert(false); return }
+    defer udp_sender.close()
+
+    let payload = Bytes.from_str("ping") catch { assert(false); return }
+    defer payload.drop()
+
+    assert_bad_host_rejected("127.0.0.1\0evil.example", listener.port, udp_sender, udp_receiver.local_port(), payload.as_slice())
+    assert_bad_host_rejected("localhost\0", listener.port, udp_sender, udp_receiver.local_port(), payload.as_slice())
+    assert_bad_host_rejected("\0", listener.port, udp_sender, udp_receiver.local_port(), payload.as_slice())
+
+    // Positive controls: valid loopback hostnames continue to work.
+    let mut ok_client = TcpStream.connect("127.0.0.1", listener.port) catch { assert(false); return }
+    defer ok_client.close()
+    let mut ok_server = listener.accept() catch { assert(false); return }
+    defer ok_server.close()
+
+    let udp_sent = udp_sender.send_to("127.0.0.1", udp_receiver.local_port(), payload.as_slice()) catch {
+        assert(false)
+        return
+    }
+    assert(udp_sent == 4)
+    let udp_got = udp_receiver.recv_from(ByteSize.b(64)) catch { assert(false); return }
+    defer udp_got.drop()
+    assert(udp_got.eq(payload.as_slice()))
+
+    let resolved = dns_resolve("127.0.0.1") catch { assert(false); return }
+    assert(resolved == "127.0.0.1")
+    let resolved_all = dns_resolve_all("127.0.0.1") catch { assert(false); return }
+    assert(resolved_all == "127.0.0.1")
+}
