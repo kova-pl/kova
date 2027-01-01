@@ -1,29 +1,50 @@
 //! Runtime unit-test driver exercising ALL 8 Kova 0.5.3 Compiler v2 shared
-//! verification kernels across normal, boundary, overflow, ABA, FSM, and
-//! fuel-exhaustion cases.
+//! verification kernels across normal, boundary, overflow, ABA, FSM,
+//! authoritative cleanup barriers, and separated spent/reserved fuel accounting.
 package verify_cores_runtime_driver
 
 import kova.v2.verify_cores.cursor_bounds.{Cursor, cursor_new, remaining, at_end, take, advance, subslice, align_pow2, align8}
 import kova.v2.verify_cores.alloc_sizing.{FrameCursor, Capacity, is_valid_frame_align, align_pad, bump_aligned, round_up_checked, append_field, checked_grow_capacity, admit, release, subtract_charge, available}
-import kova.v2.verify_cores.gen_handle.{Slot, Handle, pack_handle, unpack_index, unpack_generation, handle_is_valid, handle_is_active, next_generation, validate_slot, validate_packed, occupy_slot, remove_slot, aba_rejected_after_recycle}
-import kova.v2.verify_cores.request_fsm.{RequestState, state_tag, is_terminal, is_cancelling_or_later, request_transition_allowed, step_state, new_request_record, step_cancel, step_pin_snapshot, step_publish}
+import kova.v2.verify_cores.gen_handle.{Slot, Handle, pack_handle, unpack_index, unpack_generation, handle_is_active, next_generation, validate_slot, validate_packed, occupy_slot, remove_slot, aba_rejected_after_recycle}
+import kova.v2.verify_cores.request_fsm.{RequestState, RequestRecord, state_tag, is_terminal, is_cancelling_or_later, request_transition_allowed, step_state, new_request_record, step_cancel, step_pin_snapshot, step_publish}
 import kova.v2.verify_cores.worker_slot_fsm.{SlotPhase, WorkerError, SlotKey, SlotControl, QuiescenceEvidence, phase_tag, valid_generation, reusable, reserve_control, commit_dispatch_control, complete_or_fault_control, release_control}
 import kova.v2.verify_cores.kqex_bounds.{DirectoryCursor, accept_section, accept_packed_section, valid_element_end, element_span, exact_table_size, table_entry_offset}
 import kova.v2.verify_cores.ag2_reloc_bounds.{RelativeRange, admits_relative, admits_relative_spec, arm64_b26_fits, arm64_b19_fits, arm64_b14_fits, arm64_adr21_fits, arm64_adrp21_fits, arm64_page_off12_fits, x64_rel32_fits, patch_fits, abs_u32_fits}
-import kova.v2.verify_cores.ct_fuel_schedule.{FuelSchedule, new_budget, has_fuel, consume_fuel, consume_exact, charge_frame_step, split_child_budget, refund_unused_child}
+import kova.v2.verify_cores.ct_fuel_schedule.{FuelSchedule, new_budget, has_fuel, consume_fuel, consume_exact, charge_frame_step, split_child_budget, settle_child_budget, refund_unused_child}
+
+fn state_from_idx(i: i64) -> RequestState {
+    return match i {
+        0 => RequestState.Received,
+        1 => RequestState.Admitted,
+        2 => RequestState.Pinned,
+        3 => RequestState.Running,
+        4 => RequestState.Committing,
+        5 => RequestState.Cancelling,
+        6 => RequestState.Draining,
+        _ => RequestState.Finished,
+    }
+}
+
+fn expected_legal_edge(f: i64, t: i64) -> bool {
+    return (f == 0 && (t == 1 || t == 5 || t == 6)) ||
+        (f == 1 && (t == 2 || t == 5)) ||
+        (f == 2 && (t == 3 || t == 5)) ||
+        (f == 3 && (t == 4 || t == 5)) ||
+        (f == 4 && (t == 6 || t == 5)) ||
+        (f == 5 && t == 6) ||
+        (f == 6 && t == 7)
+}
 
 fn test_cursor_bounds() -> void {
     let c0 = cursor_new(16)
     assert_eq(remaining(c0), 16)
     assert(!at_end(c0))
 
-    // Zero-count with positive width succeeds; zero width fails.
     let s0 = take(c0, 0, 4)
     assert(s0.ok && s0.next == 0)
     let sz = take(c0, 2, 0)
     assert(!sz.ok && sz.next == 0)
 
-    // Exact-end succeeds; one-past-end fails preserving pos.
     let c8 = Cursor { pos: 8, limit: 16 }
     let ok_exact = take(c8, 2, 4)
     assert(ok_exact.ok && ok_exact.next == 16)
@@ -31,27 +52,25 @@ fn test_cursor_bounds() -> void {
     let bad_short = take(c8_short, 2, 4)
     assert(!bad_short.ok && bad_short.next == 8)
 
-    // Overflow multiplication rejected cleanly.
     let max_cur = Cursor { pos: 0, limit: 18446744073709551615 }
     let bad_mul = take(max_cur, 9223372036854775808, 2)
     assert(!bad_mul.ok && bad_mul.next == 0)
 
-    // Advance & subslice bounds.
     let adv = advance(c8, 8)
     assert(adv.ok && adv.next == 16)
     assert(at_end(Cursor { pos: adv.next, limit: 16 }))
     let max_end_cur = Cursor { pos: 18446744073709551615, limit: 18446744073709551615 }
     let bad_adv = advance(max_end_cur, 1)
     assert(!bad_adv.ok && bad_adv.next == 18446744073709551615)
+
     let sub = subslice(c8, 2, 6)
     assert(sub.ok && sub.start == 10 && sub.len == 6 && sub.end == 16)
     let bad_sub = subslice(c8, 2, 7)
     assert(!bad_sub.ok && bad_sub.start == 8 && bad_sub.len == 0)
 
-    // Power-of-two alignment & wrap rejection.
     let a1 = align8(Cursor { pos: 9, limit: 20 })
     assert(a1.ok && a1.next == 16)
-    let a_bad_wrap = align8(Cursor { pos: 18446744073709551615, limit: 18446744073709551615 })
+    let a_bad_wrap = align8(max_end_cur)
     assert(!a_bad_wrap.ok)
     let ap = align_pow2(Cursor { pos: 3, limit: 32 }, 16)
     assert(ap.ok && ap.next == 16)
@@ -132,7 +151,6 @@ fn test_gen_handle() -> void {
     assert(reocc.accepted && reocc.next.occupied && reocc.next.generation == 4)
     assert(!validate_slot(reocc.next, h))
 
-    // Max generation retires permanently to generation 0.
     let smax = Slot { index: 1, generation: 4294967295, occupied: true }
     let hmax = Handle { index: 1, generation: 4294967295 }
     let rmax = remove_slot(smax, hmax)
@@ -149,17 +167,26 @@ fn test_request_fsm() -> void {
     assert_eq(state_tag(RequestState.Received), 0)
     assert_eq(state_tag(RequestState.Finished), 7)
 
-    assert(request_transition_allowed(RequestState.Received, RequestState.Admitted))
-    assert(request_transition_allowed(RequestState.Admitted, RequestState.Pinned))
-    assert(request_transition_allowed(RequestState.Pinned, RequestState.Running))
-    assert(request_transition_allowed(RequestState.Running, RequestState.Committing))
-    assert(request_transition_allowed(RequestState.Committing, RequestState.Draining))
-    assert(request_transition_allowed(RequestState.Draining, RequestState.Finished))
-    assert(!request_transition_allowed(RequestState.Finished, RequestState.Received))
-    assert(!request_transition_allowed(RequestState.Cancelling, RequestState.Running))
-
-    let st = step_state(RequestState.Finished, RequestState.Admitted)
-    assert(!st.accepted && state_tag(st.next) == 7)
+    // Exhaustively verify all 64 (from, to) state pairs against SDD-01 §9.2.
+    let mut legal_count: i64 = 0
+    for f in 0..8 {
+        for t in 0..8 {
+            let from_s = state_from_idx(f)
+            let to_s = state_from_idx(t)
+            let expect_ok = expected_legal_edge(f, t)
+            if expect_ok { legal_count = legal_count + 1 }
+            let allowed = request_transition_allowed(from_s, to_s)
+            assert(allowed == expect_ok)
+            let st = step_state(from_s, to_s)
+            assert(st.accepted == expect_ok)
+            if expect_ok {
+                assert(state_tag(st.next) == state_tag(to_s))
+            } else {
+                assert(state_tag(st.next) == state_tag(from_s))
+            }
+        }
+    }
+    assert_eq(legal_count, 13)
 
     let r0 = new_request_record()
     assert(r0.state_code == 0 && !r0.published)
@@ -168,19 +195,18 @@ fn test_request_fsm() -> void {
     let c1 = step_cancel(c0.next)
     assert(!c1.accepted && c1.next.cancelled && c1.next.state_code == 5)
 
-    // Pin & publish gating.
-    let admitted = kova.v2.verify_cores.request_fsm.RequestRecord {
+    let admitted = RequestRecord {
         state: RequestState.Admitted, state_code: 1, cancelled: false,
         snapshot_pinned: false, snapshot_verified: false, published: false,
     }
     let pinned_unver = step_pin_snapshot(admitted, false)
     assert(pinned_unver.accepted && pinned_unver.next.snapshot_pinned && !pinned_unver.next.snapshot_verified)
-    let commit_unver = kova.v2.verify_cores.request_fsm.RequestRecord {
+    let commit_unver = RequestRecord {
         state: RequestState.Committing, state_code: 4, cancelled: false,
         snapshot_pinned: true, snapshot_verified: false, published: false,
     }
     assert(!step_publish(commit_unver).accepted)
-    let commit_ver = kova.v2.verify_cores.request_fsm.RequestRecord {
+    let commit_ver = RequestRecord {
         state: RequestState.Committing, state_code: 4, cancelled: false,
         snapshot_pinned: true, snapshot_verified: true, published: false,
     }
@@ -194,10 +220,23 @@ fn test_worker_slot_fsm() -> void {
         pool: 1, index: 3, phase: SlotPhase.Free, generation: 1,
         has_owner: false, owner: 0, operation: 0, batch: 0, completion_record: 0,
         cleanup_armed: false, dispatch_committed: false, retirement_requested: false,
+        child_stopped: false, external_quiesced: false, ownership_reclaimed: false,
+        storage_reset: false, accounting_released: false,
         borrowers: 0, external_writers: 0,
     }
     assert(valid_generation(s0.phase, s0.generation, 1))
     assert(!valid_generation(SlotPhase.Retired, 1, 1))
+
+    // Reject reservation if stale barrier flags remain set.
+    let dirty_free = SlotControl {
+        pool: 1, index: 3, phase: SlotPhase.Free, generation: 1,
+        has_owner: false, owner: 0, operation: 0, batch: 0, completion_record: 0,
+        cleanup_armed: false, dispatch_committed: false, retirement_requested: false,
+        child_stopped: true, external_quiesced: false, ownership_reclaimed: false,
+        storage_reset: false, accounting_released: false,
+        borrowers: 0, external_writers: 0,
+    }
+    assert(phase_tag(reserve_control(dirty_free, key1, 100, 200, 300).next.phase) == 0)
 
     let r1 = reserve_control(s0, key1, 100, 200, 300)
     assert(phase_tag(r1.next.phase) == 1 && r1.next.owner == 100)
@@ -211,35 +250,53 @@ fn test_worker_slot_fsm() -> void {
     let f1 = complete_or_fault_control(d1.next, key1, 100, false)
     assert(phase_tag(f1.next.phase) == 3 && !f1.next.retirement_requested)
 
-    let ev_bad = QuiescenceEvidence {
-        request: 100, slot: key1, child_stopped: false, batch_returned: true,
-        external_quiesced: true, ownership_reclaimed: true, storage_reset: true,
-        accounting_released: true, active_borrowers: 0, external_writers: 0,
-    }
-    assert(!reusable(ev_bad))
-    let rel_bad = release_control(f1.next, ev_bad)
-    assert(phase_tag(rel_bad.next.phase) == 3)
-
     let ev_ok = QuiescenceEvidence {
         request: 100, slot: key1, child_stopped: true, batch_returned: true,
         external_quiesced: true, ownership_reclaimed: true, storage_reset: true,
         accounting_released: true, active_borrowers: 0, external_writers: 0,
     }
     assert(reusable(ev_ok))
-    let rel_ok = release_control(f1.next, ev_ok)
-    assert(phase_tag(rel_ok.next.phase) == 0 && rel_ok.has_reused_key && rel_ok.reused_generation == 2)
+    // Even with reusable evidence, release MUST reject when authoritative slot barriers are NOT cleared!
+    let rel_missing_barriers = release_control(f1.next, ev_ok)
+    assert(phase_tag(rel_missing_barriers.next.phase) == 3)
 
-    // Fault forces retirement on release.
+    // With all 5 slot barriers cleared, release bumps generation AND resets all barriers to false!
+    let cleared = SlotControl {
+        pool: f1.next.pool, index: f1.next.index, phase: f1.next.phase, generation: f1.next.generation,
+        has_owner: f1.next.has_owner, owner: f1.next.owner, operation: f1.next.operation,
+        batch: f1.next.batch, completion_record: f1.next.completion_record,
+        cleanup_armed: false, dispatch_committed: f1.next.dispatch_committed,
+        retirement_requested: f1.next.retirement_requested,
+        child_stopped: true, external_quiesced: true, ownership_reclaimed: true,
+        storage_reset: true, accounting_released: true,
+        borrowers: 0, external_writers: 0,
+    }
+    let rel_ok = release_control(cleared, ev_ok)
+    assert(phase_tag(rel_ok.next.phase) == 0 && rel_ok.has_reused_key && rel_ok.reused_generation == 2)
+    assert(!rel_ok.next.child_stopped && !rel_ok.next.external_quiesced && !rel_ok.next.ownership_reclaimed && !rel_ok.next.storage_reset && !rel_ok.next.accounting_released)
+
+    // Fault forces retirement on release (and clears barriers).
     let key2 = SlotKey { pool: 1, index: 3, generation: 2 }
     let r2 = reserve_control(rel_ok.next, key2, 102, 202, 302)
     let f2 = complete_or_fault_control(r2.next, key2, 102, true)
+    let cleared2 = SlotControl {
+        pool: f2.next.pool, index: f2.next.index, phase: f2.next.phase, generation: f2.next.generation,
+        has_owner: f2.next.has_owner, owner: f2.next.owner, operation: f2.next.operation,
+        batch: f2.next.batch, completion_record: f2.next.completion_record,
+        cleanup_armed: false, dispatch_committed: f2.next.dispatch_committed,
+        retirement_requested: f2.next.retirement_requested,
+        child_stopped: true, external_quiesced: true, ownership_reclaimed: true,
+        storage_reset: true, accounting_released: true,
+        borrowers: 0, external_writers: 0,
+    }
     let ev2 = QuiescenceEvidence {
         request: 102, slot: key2, child_stopped: true, batch_returned: true,
         external_quiesced: true, ownership_reclaimed: true, storage_reset: true,
         accounting_released: true, active_borrowers: 0, external_writers: 0,
     }
-    let ret = release_control(f2.next, ev2)
+    let ret = release_control(cleared2, ev2)
     assert(phase_tag(ret.next.phase) == 4 && !ret.has_reused_key)
+    assert(!ret.next.child_stopped && !ret.next.accounting_released)
     let after_ret = reserve_control(ret.next, key2, 103, 203, 303)
     assert(phase_tag(after_ret.next.phase) == 4)
 }
@@ -268,7 +325,6 @@ fn test_kqex_bounds() -> void {
 }
 
 fn test_ag2_reloc_bounds() -> void {
-    // ARM64 B26: [-33554432*4, +33554431*4] = [-134217728, +134217724].
     let base: u64 = 8589934592
     assert(arm64_b26_fits(base, base + 134217724))
     assert(!arm64_b26_fits(base, base + 134217728))
@@ -283,14 +339,12 @@ fn test_ag2_reloc_bounds() -> void {
     assert(arm64_adr21_fits(base, base + 1048575))
     assert(!arm64_adr21_fits(base, base + 1048576))
 
-    // ADRP21: page-shifted ±1048576 pages (±4 GiB).
     assert(arm64_adrp21_fits(8589934592, 8589934592 + 4294963200))
     assert(!arm64_adrp21_fits(8589934592, 8589934592 + 4294967296))
     assert(arm64_page_off12_fits(4096 + 16, 4))
     assert(!arm64_page_off12_fits(4096 + 10, 4))
     assert(!arm64_page_off12_fits(4096, 5))
 
-    // x86-64 REL32: relative to pc + 4, rejects pc wrap.
     assert(x64_rel32_fits(base, base + 4 + 2147483647))
     assert(!x64_rel32_fits(base, base + 4 + 2147483648))
     assert(x64_rel32_fits(base, base + 4 - 2147483648))
@@ -307,33 +361,55 @@ fn test_ag2_reloc_bounds() -> void {
 fn test_ct_fuel_schedule() -> void {
     let b0 = new_budget(100)
     assert(has_fuel(b0, 100) && !has_fuel(b0, 101))
+    assert(b0.spent == 0 && b0.reserved == 0)
     let b_zero = new_budget(0)
     assert(b_zero.exhausted && !has_fuel(b_zero, 0))
 
+    // Spend 40: spent=40, reserved=0, remaining=60.
     let s1 = consume_fuel(b0, 40)
-    assert(s1.ok && !s1.exhausted && s1.next.remaining == 60 && s1.next.consumed == 40)
+    assert(s1.ok && !s1.exhausted && s1.next.remaining == 60 && s1.next.spent == 40 && s1.next.reserved == 0)
     let s_exact_bad = consume_exact(s1.next, 70)
-    assert(!s_exact_bad.ok && s_exact_bad.exhausted && s_exact_bad.next.remaining == 60)
+    assert(!s_exact_bad.ok && s_exact_bad.exhausted && s_exact_bad.next.remaining == 60 && s_exact_bad.next.spent == 40)
 
+    // Frame step charges into spent + frame_consumed only.
     let sched = FuelSchedule { global: s1.next, per_frame_limit: 50, frame_consumed: 0 }
     let fs1 = charge_frame_step(sched, 30)
-    assert(fs1.ok && fs1.next.frame_consumed == 30 && fs1.next.global.remaining == 30)
+    assert(fs1.ok && fs1.next.frame_consumed == 30 && fs1.next.global.remaining == 30 && fs1.next.global.spent == 70 && fs1.next.global.reserved == 0)
     let fs_bad = charge_frame_step(fs1.next, 21)
     assert(!fs_bad.ok && fs_bad.exhausted && fs_bad.next.frame_consumed == 30)
 
+    // Reserve 25 for a child: remaining=35, spent=40, reserved=25.
     let sp = split_child_budget(s1.next, 25)
-    assert(sp.ok && sp.next.remaining == 35 && sp.next.consumed == 65)
-    let sp0 = split_child_budget(sp.next, 0)
-    assert(!sp0.ok)
+    assert(sp.ok && sp.next.remaining == 35 && sp.next.spent == 40 && sp.next.reserved == 25)
+    assert(!split_child_budget(sp.next, 0).ok)
 
-    let ref1 = refund_unused_child(sp.next, 20)
-    assert(ref1.remaining == 55 && ref1.consumed == 45)
-    // Clamps refund to consumed (cannot mint fuel above initial).
-    let ref_clamp = refund_unused_child(ref1, 9999)
-    assert(ref_clamp.remaining == 100 && ref_clamp.consumed == 0)
+    // Reject restoring already-spent fuel via refund_unused_child or settle_child_budget!
+    let bad_refund_spent = refund_unused_child(sp.next, 26)
+    assert(!bad_refund_spent.ok && bad_refund_spent.next.remaining == 35 && bad_refund_spent.next.spent == 40 && bad_refund_spent.next.reserved == 25)
+    let bad_settle_over = settle_child_budget(sp.next, 25, 26)
+    assert(!bad_settle_over.ok && bad_settle_over.next.reserved == 25 && bad_settle_over.next.spent == 40)
+    let bad_settle_res = settle_child_budget(sp.next, 30, 5)
+    assert(!bad_settle_res.ok && bad_settle_res.next.reserved == 25 && bad_settle_res.next.spent == 40)
 
-    let s_end = consume_fuel(ref_clamp, 101)
-    assert(!s_end.ok && s_end.exhausted && s_end.next.remaining == 0 && s_end.next.consumed == 100)
+    // Settle matching reservation ONCE (child used 5, returns 20 unused):
+    // remaining=55, spent=45, reserved=0.
+    let settled = settle_child_budget(sp.next, 25, 20)
+    assert(settled.ok && settled.next.remaining == 55 && settled.next.spent == 45 && settled.next.reserved == 0)
+
+    // Double-settlement / post-settlement refund MUST be rejected!
+    let dbl_settle = settle_child_budget(settled.next, 25, 20)
+    assert(!dbl_settle.ok && dbl_settle.next.remaining == 55 && dbl_settle.next.spent == 45 && dbl_settle.next.reserved == 0)
+    let bad_refund_after = refund_unused_child(settled.next, 1)
+    assert(!bad_refund_after.ok && bad_refund_after.next.remaining == 55 && bad_refund_after.next.spent == 45)
+
+    // Direct refund from an active reservation never touches spent.
+    let sp2 = split_child_budget(settled.next, 10)
+    assert(sp2.ok && sp2.next.remaining == 45 && sp2.next.spent == 45 && sp2.next.reserved == 10)
+    let rf2 = refund_unused_child(sp2.next, 10)
+    assert(rf2.ok && rf2.next.remaining == 55 && rf2.next.spent == 45 && rf2.next.reserved == 0)
+
+    let s_end = consume_fuel(rf2.next, 56)
+    assert(!s_end.ok && s_end.exhausted && s_end.next.remaining == 0 && s_end.next.spent == 100 && s_end.next.reserved == 0)
 }
 
 fn main() -> i64 {

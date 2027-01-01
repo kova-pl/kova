@@ -43,13 +43,45 @@ fn valid_u64_pow2(a: u64) -> bool {
 }
 
 @spec
+fn pow2_pad(offset: u64, alignment: u64) -> u64 {
+    if alignment == 0 {
+        return 0
+    }
+    let rem = offset & (alignment - 1)
+    return if rem == 0 { 0 } else { alignment - rem }
+}
+
+@spec
+fn bump_fits(used: u64, limit: u64, size: u64, alignment: u64) -> bool {
+    if used > limit || !valid_u64_pow2(alignment) {
+        return false
+    }
+    let pad = pow2_pad(used, alignment)
+    return pad <= limit - used && size <= (limit - used) - pad
+}
+
+@spec
 fn valid_frame(c: FrameCursor) -> bool {
     return c.used <= c.limit && c.limit <= 4294967295 && valid_alignment(c.max_align)
 }
 
 @spec
+fn frame_fits(used: u64, limit: u64, size: u64, alignment: u64) -> bool {
+    if used > limit || !valid_alignment(alignment) {
+        return false
+    }
+    let pad = pow2_pad(used, alignment)
+    return pad <= limit - used && size <= (limit - used) - pad
+}
+
+@spec
 fn conserved(c: Capacity) -> bool {
     return c.used <= c.capacity && c.free == c.capacity - c.used
+}
+
+@spec
+fn subtract_charge_spec(remaining: u64, charge: u64) -> u64 {
+    return if charge >= remaining { 0 } else { remaining - charge }
 }
 
 @pure
@@ -64,7 +96,7 @@ pub fn is_valid_frame_align(a: u64) -> bool {
 @no_alloc
 @no_suspend
 @requires(valid_u64_pow2(alignment))
-@ensures(result < alignment)
+@ensures(result < alignment && result == (alignment - offset % alignment) % alignment)
 pub fn align_pad(offset: u64, alignment: u64) -> u64 {
     let rem = offset & (alignment - 1)
     return if rem == 0 { 0 } else { alignment - rem }
@@ -74,10 +106,13 @@ pub fn align_pad(offset: u64, alignment: u64) -> u64 {
 @no_alloc
 @no_suspend
 @requires(used <= limit)
+@ensures(result.ok == bump_fits(used, limit, size, alignment))
 @ensures(result.ok || (result.aligned_offset == used && result.next_offset == used))
 @ensures(!result.ok || valid_u64_pow2(alignment))
 @ensures(!result.ok || result.aligned_offset >= used)
-@ensures(!result.ok || result.next_offset >= result.aligned_offset)
+@ensures(!result.ok || result.aligned_offset % alignment == 0)
+@ensures(!result.ok || result.aligned_offset - used < alignment)
+@ensures(!result.ok || (result.next_offset >= result.aligned_offset && result.next_offset - result.aligned_offset == size))
 @ensures(!result.ok || result.next_offset <= limit)
 pub fn bump_aligned(used: u64, limit: u64, size: u64, alignment: u64) -> BumpStep {
     if alignment == 0 || (alignment & (alignment - 1)) != 0 {
@@ -85,15 +120,12 @@ pub fn bump_aligned(used: u64, limit: u64, size: u64, alignment: u64) -> BumpSte
     }
     let rem = used & (alignment - 1)
     let pad = if rem == 0 { 0 } else { alignment - rem }
-    let Some(aligned) = builtin.checked_add(used, pad) else {
+    let room = limit - used
+    if pad > room || size > room - pad {
         return BumpStep { ok: false, aligned_offset: used, next_offset: used }
     }
-    let Some(next) = builtin.checked_add(aligned, size) else {
-        return BumpStep { ok: false, aligned_offset: used, next_offset: used }
-    }
-    if next > limit {
-        return BumpStep { ok: false, aligned_offset: used, next_offset: used }
-    }
+    let aligned = used + pad
+    let next = aligned + size
     return BumpStep { ok: true, aligned_offset: aligned, next_offset: next }
 }
 
@@ -101,9 +133,11 @@ pub fn bump_aligned(used: u64, limit: u64, size: u64, alignment: u64) -> BumpSte
 @no_alloc
 @no_suspend
 @requires(value <= limit)
+@ensures(result.ok == bump_fits(value, limit, 0, alignment))
 @ensures(result.ok || result.next_offset == value)
 @ensures(!result.ok || valid_u64_pow2(alignment))
-@ensures(!result.ok || result.next_offset >= value)
+@ensures(!result.ok || (result.next_offset >= value && result.next_offset - value < alignment))
+@ensures(!result.ok || result.next_offset % alignment == 0)
 @ensures(!result.ok || result.next_offset <= limit)
 @ensures(!result.ok || result.next_offset == result.aligned_offset)
 pub fn round_up_checked(value: u64, alignment: u64, limit: u64) -> BumpStep {
@@ -114,10 +148,13 @@ pub fn round_up_checked(value: u64, alignment: u64, limit: u64) -> BumpStep {
 @no_alloc
 @no_suspend
 @requires(valid_frame(c))
-@ensures(result.ok || (result.next == c.used && result.max_align == c.max_align))
+@ensures(result.ok == frame_fits(c.used, c.limit, size, alignment))
+@ensures(result.ok || (result.field_offset == c.used && result.next == c.used && result.max_align == c.max_align))
 @ensures(!result.ok || valid_alignment(alignment))
 @ensures(!result.ok || result.field_offset >= c.used)
-@ensures(!result.ok || result.next >= result.field_offset)
+@ensures(!result.ok || result.field_offset % alignment == 0)
+@ensures(!result.ok || result.field_offset - c.used < alignment)
+@ensures(!result.ok || (result.next >= result.field_offset && result.next - result.field_offset == size))
 @ensures(!result.ok || result.next <= c.limit)
 @ensures(!result.ok || result.max_align == (if alignment > c.max_align { alignment } else { c.max_align }))
 pub fn append_field(c: FrameCursor, size: u64, alignment: u64) -> FrameStep {
@@ -167,21 +204,18 @@ pub fn checked_grow_capacity(current: u64, min_needed: u64, hard_limit: u64) -> 
 @no_alloc
 @no_suspend
 @requires(conserved(c))
+@ensures(result.accepted == (requested <= c.free))
+@ensures(result.next.used <= c.capacity && result.next.free == c.capacity - result.next.used)
 @ensures(result.next.capacity == c.capacity)
-@ensures(result.next.used <= c.capacity)
 @ensures(result.accepted || (result.next.used == c.used && result.next.free == c.free))
-@ensures(!result.accepted || result.next.used >= c.used)
-@ensures(!result.accepted || result.next.free <= c.free)
+@ensures(!result.accepted || (result.next.used == c.used + requested && result.next.free == c.free - requested))
+@ensures(!result.accepted || (result.next.used >= c.used && result.next.free <= c.free))
 pub fn admit(c: Capacity, requested: u64) -> Admission {
-    let Some(next_free) = builtin.checked_sub(c.free, requested) else {
+    if requested > c.free {
         return Admission { accepted: false, next: c }
     }
-    let Some(next_used) = builtin.checked_add(c.used, requested) else {
-        return Admission { accepted: false, next: c }
-    }
-    if next_used > c.capacity {
-        return Admission { accepted: false, next: c }
-    }
+    let next_free = c.free - requested
+    let next_used = c.capacity - next_free
     return Admission {
         accepted: true,
         next: Capacity { capacity: c.capacity, used: next_used, free: next_free },
@@ -192,21 +226,18 @@ pub fn admit(c: Capacity, requested: u64) -> Admission {
 @no_alloc
 @no_suspend
 @requires(conserved(c))
+@ensures(result.accepted == (amount <= c.used))
+@ensures(result.next.used <= c.capacity && result.next.free == c.capacity - result.next.used)
 @ensures(result.next.capacity == c.capacity)
-@ensures(result.next.used <= c.capacity)
 @ensures(result.accepted || (result.next.used == c.used && result.next.free == c.free))
-@ensures(!result.accepted || result.next.used <= c.used)
-@ensures(!result.accepted || result.next.free >= c.free)
+@ensures(!result.accepted || (result.next.used == c.used - amount && result.next.free == c.free + amount))
+@ensures(!result.accepted || (result.next.used <= c.used && result.next.free >= c.free))
 pub fn release(c: Capacity, amount: u64) -> Admission {
-    let Some(next_used) = builtin.checked_sub(c.used, amount) else {
+    if amount > c.used {
         return Admission { accepted: false, next: c }
     }
-    let Some(next_free) = builtin.checked_add(c.free, amount) else {
-        return Admission { accepted: false, next: c }
-    }
-    if next_free > c.capacity {
-        return Admission { accepted: false, next: c }
-    }
+    let next_used = c.used - amount
+    let next_free = c.capacity - next_used
     return Admission {
         accepted: true,
         next: Capacity { capacity: c.capacity, used: next_used, free: next_free },
@@ -216,9 +247,7 @@ pub fn release(c: Capacity, amount: u64) -> Admission {
 @pure
 @no_alloc
 @no_suspend
-@ensures(result <= remaining)
-@ensures(charge >= remaining || result == remaining - charge)
-@ensures(charge < remaining || result == 0)
+@ensures(result <= remaining && result == subtract_charge_spec(remaining, charge))
 pub fn subtract_charge(remaining: u64, charge: u64) -> u64 {
     return if charge >= remaining { 0 } else { remaining - charge }
 }
@@ -227,6 +256,7 @@ pub fn subtract_charge(remaining: u64, charge: u64) -> u64 {
 @no_alloc
 @no_suspend
 @ensures(result <= desired)
+@ensures(result == subtract_charge_spec(subtract_charge_spec(subtract_charge_spec(subtract_charge_spec(desired, committed), draining), quarantined), debt))
 pub fn available(
     desired: u64,
     committed: u64,

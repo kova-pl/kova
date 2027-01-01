@@ -26,6 +26,25 @@ fn is_pow2(a: u64) -> bool {
     return a > 0 && (a & (a - 1)) == 0
 }
 
+@spec
+fn fits_table(pos: u64, limit: u64, count: u64, width: u64) -> bool {
+    return pos <= limit && width > 0 && count <= (limit - pos) / width
+}
+
+@spec
+fn fits_subslice(pos: u64, limit: u64, offset: u64, len: u64) -> bool {
+    return pos <= limit && offset <= limit - pos && len <= (limit - pos) - offset
+}
+
+@spec
+fn pow2_pad(pos: u64, alignment: u64) -> u64 {
+    if alignment == 0 {
+        return 0
+    }
+    let rem = pos & (alignment - 1)
+    return if rem == 0 { 0 } else { alignment - rem }
+}
+
 @pure
 @no_alloc
 @no_suspend
@@ -60,6 +79,7 @@ pub fn at_end(c: Cursor) -> bool {
 @ensures(!result.ok || width > 0)
 @ensures(!result.ok || result.next >= c.pos)
 @ensures(!result.ok || result.next <= c.limit)
+@ensures(!result.ok || result.next == c.pos + count * width)
 pub fn take(c: Cursor, count: u64, width: u64) -> CursorStep {
     if width == 0 {
         return CursorStep { ok: false, next: c.pos }
@@ -80,10 +100,9 @@ pub fn take(c: Cursor, count: u64, width: u64) -> CursorStep {
 @no_alloc
 @no_suspend
 @requires(c.pos <= c.limit)
+@ensures(result.ok == (n <= c.limit - c.pos))
 @ensures(result.ok || result.next == c.pos)
-@ensures(!result.ok || result.next >= c.pos)
-@ensures(!result.ok || result.next <= c.limit)
-@ensures(!result.ok || result.next - c.pos == n)
+@ensures(!result.ok || (result.next >= c.pos && result.next - c.pos == n && result.next <= c.limit))
 pub fn advance(c: Cursor, n: u64) -> CursorStep {
     let Some(next) = builtin.checked_add(c.pos, n) else {
         return CursorStep { ok: false, next: c.pos }
@@ -98,12 +117,17 @@ pub fn advance(c: Cursor, n: u64) -> CursorStep {
 @no_alloc
 @no_suspend
 @requires(c.pos <= c.limit)
+@ensures(result.ok == fits_subslice(c.pos, c.limit, offset, len))
 @ensures(result.ok || (result.start == c.pos && result.len == 0 && result.end == c.pos))
-@ensures(!result.ok || result.start >= c.pos)
+@ensures(!result.ok || (result.start >= c.pos && result.start - c.pos == offset))
 @ensures(!result.ok || result.len == len)
-@ensures(!result.ok || result.end >= result.start)
+@ensures(!result.ok || (result.end >= result.start && result.end - result.start == len))
 @ensures(!result.ok || result.end <= c.limit)
 pub fn subslice(c: Cursor, offset: u64, len: u64) -> SubsliceRange {
+    let room = c.limit - c.pos
+    if offset > room || len > room - offset {
+        return SubsliceRange { ok: false, start: c.pos, len: 0, end: c.pos }
+    }
     let Some(start) = builtin.checked_add(c.pos, offset) else {
         return SubsliceRange { ok: false, start: c.pos, len: 0, end: c.pos }
     }
@@ -120,11 +144,13 @@ pub fn subslice(c: Cursor, offset: u64, len: u64) -> SubsliceRange {
 @no_alloc
 @no_suspend
 @requires(c.pos <= c.limit)
+@ensures(result.ok == (is_pow2(alignment) && pow2_pad(c.pos, alignment) <= c.limit - c.pos))
 @ensures(result.ok || result.next == c.pos)
 @ensures(!result.ok || is_pow2(alignment))
 @ensures(!result.ok || result.next >= c.pos)
 @ensures(!result.ok || result.next <= c.limit)
-@ensures(!result.ok || (result.next & (alignment - 1)) == 0)
+@ensures(!result.ok || result.next - c.pos < alignment)
+@ensures(!result.ok || result.next % alignment == 0)
 pub fn align_pow2(c: Cursor, alignment: u64) -> CursorStep {
     if alignment == 0 || (alignment & (alignment - 1)) != 0 {
         return CursorStep { ok: false, next: c.pos }
@@ -144,11 +170,12 @@ pub fn align_pow2(c: Cursor, alignment: u64) -> CursorStep {
 @no_alloc
 @no_suspend
 @requires(c.pos <= c.limit)
+@ensures(result.ok == (pow2_pad(c.pos, 8) <= c.limit - c.pos))
 @ensures(result.ok || result.next == c.pos)
 @ensures(!result.ok || result.next >= c.pos)
 @ensures(!result.ok || result.next <= c.limit)
 @ensures(!result.ok || result.next - c.pos < 8)
-@ensures(!result.ok || (result.next & 7) == 0)
+@ensures(!result.ok || result.next % 8 == 0)
 pub fn align8(c: Cursor) -> CursorStep {
     let rem = c.pos & 7
     let pad = if rem == 0 { 0 } else { 8 - rem }

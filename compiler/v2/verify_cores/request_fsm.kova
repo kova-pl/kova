@@ -1,6 +1,7 @@
 //! Kova 0.5.3 Compiler v2 — SDD-01 §9.2: RequestState Pure Transition Kernel.
-//! Enforces legal transitions, terminal absorption (`Finished`), cancellation
-//! monotonicity, and verified-snapshot publication gating.
+//! Enforces legal transitions against an independent complete edge relation,
+//! terminal absorption (`Finished`), cancellation monotonicity, and
+//! verified-snapshot publication gating.
 package kova.v2.verify_cores.request_fsm
 
 pub enum RequestState {
@@ -45,6 +46,28 @@ fn state_tag_spec(s: RequestState) -> u8 {
         RequestState.Draining => 6,
         RequestState.Finished => 7,
     }
+}
+
+/// Independent normative SDD-01 §9.2 edge relation enumerating all 13 legal edges:
+///   Received   (0) -> Admitted (1) | Cancelling (5) | Draining (6)
+///   Admitted   (1) -> Pinned   (2) | Cancelling (5)
+///   Pinned     (2) -> Running  (3) | Cancelling (5)
+///   Running    (3) -> Committing (4) | Cancelling (5)
+///   Committing (4) -> Draining (6) | Cancelling (5)
+///   Cancelling (5) -> Draining (6)
+///   Draining   (6) -> Finished (7)
+///   Finished   (7) -> (none — terminal absorbing)
+@spec
+fn legal_edge(from: RequestState, to: RequestState) -> bool {
+    let f = state_tag_spec(from)
+    let t = state_tag_spec(to)
+    return (f == 0 && (t == 1 || t == 5 || t == 6)) ||
+        (f == 1 && (t == 2 || t == 5)) ||
+        (f == 2 && (t == 3 || t == 5)) ||
+        (f == 3 && (t == 4 || t == 5)) ||
+        (f == 4 && (t == 6 || t == 5)) ||
+        (f == 5 && t == 6) ||
+        (f == 6 && t == 7)
 }
 
 @spec
@@ -93,9 +116,8 @@ pub fn is_cancelling_or_later(s: RequestState) -> bool {
 @pure
 @no_alloc
 @no_suspend
+@ensures(result == legal_edge(from, to))
 @ensures(state_tag_spec(from) != 7 || result == false)
-@ensures(state_tag_spec(from) != 5 || (result == (state_tag_spec(to) == 6)))
-@ensures(state_tag_spec(from) != 6 || (result == (state_tag_spec(to) == 7)))
 @ensures(state_tag_spec(from) < 5 || !result || state_tag_spec(to) >= 5)
 @ensures(state_tag_spec(to) != 0 || result == false)
 pub fn request_transition_allowed(from: RequestState, to: RequestState) -> bool {
@@ -115,7 +137,7 @@ pub fn request_transition_allowed(from: RequestState, to: RequestState) -> bool 
 @pure
 @no_alloc
 @no_suspend
-@ensures(result.accepted == request_transition_allowed(from, to))
+@ensures(result.accepted == legal_edge(from, to))
 @ensures(!result.accepted || state_tag_spec(result.next) == state_tag_spec(to))
 @ensures(result.accepted || state_tag_spec(result.next) == state_tag_spec(from))
 @ensures(state_tag_spec(from) != 7 || (!result.accepted && state_tag_spec(result.next) == 7))
