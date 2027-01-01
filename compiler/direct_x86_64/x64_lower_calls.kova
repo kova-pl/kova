@@ -38,7 +38,7 @@ import stage1.direct_x86_64.x64_lower_ops.{
 }
 import stage1.direct_x86_64.x64_sysv_plan.{
     X64UnifiedCallPlan, X64UnifiedParamMode, X64UnifiedParamPlan,
-    X64_PARAM_IDX_ENV, x64_plan_unified_call, x64_plan_unified_func,
+    X64_PARAM_IDX_ENV, x64_plan_unified_call, x64_plan_unified_call_with_ptrs, x64_plan_unified_func,
 }
 import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT,
@@ -278,6 +278,26 @@ pub fn x64_emit_unified_call(
     fn_ptr_slot: Option[i64],
     env_ptr_slot: Option[i64],
 ) -> Result[X64Val, DirectError] {
+    let empty_byref = DomainVec[bool].new()
+    defer empty_byref.drop()
+    return x64_emit_unified_call_ex(
+        cur, unit, code, frame, plan, dst_tid, arg_vals, empty_byref, target_sym, fn_ptr_slot, env_ptr_slot,
+    )
+}
+
+fn x64_emit_unified_call_ex(
+    cur: CbpirCursor,
+    unit: ObjUnit,
+    code: X64CodeBuf,
+    frame: X64FramePlan,
+    plan: X64UnifiedCallPlan,
+    dst_tid: u32,
+    arg_vals: DomainVec[X64Val],
+    arg_is_byref: DomainVec[bool],
+    target_sym: Option[u32],
+    fn_ptr_slot: Option[i64],
+    env_ptr_slot: Option[i64],
+) -> Result[X64Val, DirectError] {
     let abi = plan.abi
     let is_c = plan.policy.sig_kind == X64SigKind.CAbi
 
@@ -326,6 +346,14 @@ pub fn x64_emit_unified_call(
     defer arg_slots.drop()
     for i in 0..arg_vals.len() {
         let av = arg_vals.index_get(i)
+        let is_byref_arg = i < arg_is_byref.len() && arg_is_byref.index_get(i)
+        if is_byref_arg {
+            let aslot = frame.alloc_slot(8, 8)
+            x64_val_load_gp(code, unit, abi, av, reg_rax())
+            x64_store_gp_slot(code, reg_rax(), aslot, 8)
+            arg_slots.push(aslot)
+            continue
+        }
         if av.type_id == CBPIR_NONE || cur.is_void(av.type_id) {
             arg_slots.push(0)
             continue
@@ -375,8 +403,9 @@ pub fn x64_emit_unified_call(
             continue
         }
         if p.param_idx < 0 || p.param_idx >= arg_slots.len() { continue }
+        let is_byref_p = p.param_idx < arg_is_byref.len() && arg_is_byref.index_get(p.param_idx)
         // P0 #2: Void placeholder emits deterministic 0 without reading `[RBP + 0]`.
-        if is_void_placeholder_param(cur, p) {
+        if !is_byref_p && is_void_placeholder_param(cur, p) {
             for li in 0..p.leaf_len {
                 let loc = plan.param_leaves.index_get(p.leaf_start + li)
                 if let X64FcaLeafLoc.Stack(off, _, _) = loc {
@@ -413,7 +442,11 @@ pub fn x64_emit_unified_call(
             X64UnifiedParamMode.IndirectPtr => {
                 let loc = plan.param_leaves.index_get(p.leaf_start)
                 if let X64FcaLeafLoc.Stack(off, _, _) = loc {
-                    code.lea_mem(reg_r11(), reg_rbp(), aslot)
+                    if is_byref_p {
+                        code.load_mem(reg_r11(), reg_rbp(), aslot, 8, false)
+                    } else {
+                        code.lea_mem(reg_r11(), reg_rbp(), aslot)
+                    }
                     code.store_mem(reg_r11(), reg_rsp(), off, 8)
                 }
             },
@@ -511,8 +544,9 @@ pub fn x64_emit_unified_call(
             continue
         }
         if p.param_idx < 0 || p.param_idx >= arg_slots.len() { continue }
+        let is_byref_p = p.param_idx < arg_is_byref.len() && arg_is_byref.index_get(p.param_idx)
         // P0 #2: Void placeholder emits deterministic 0 without reading `[RBP + 0]`.
-        if is_void_placeholder_param(cur, p) {
+        if !is_byref_p && is_void_placeholder_param(cur, p) {
             for li in 0..p.leaf_len {
                 let loc = plan.param_leaves.index_get(p.leaf_start + li)
                 if let X64FcaLeafLoc.Gpr(gr) = loc {
@@ -526,7 +560,11 @@ pub fn x64_emit_unified_call(
             X64UnifiedParamMode.IndirectPtr => {
                 let loc = plan.param_leaves.index_get(p.leaf_start)
                 if let X64FcaLeafLoc.Gpr(gr) = loc {
-                    code.lea_mem(gr, reg_rbp(), aslot)
+                    if is_byref_p {
+                        code.load_mem(gr, reg_rbp(), aslot, 8, false)
+                    } else {
+                        code.lea_mem(gr, reg_rbp(), aslot)
+                    }
                 }
             },
             X64UnifiedParamMode.DirectLeaf => {
@@ -626,6 +664,8 @@ pub fn x64_emit_call_inst(
 
     let call_args = DomainVec[X64Val].new()
     defer call_args.drop()
+    let arg_is_byref = DomainVec[bool].new()
+    defer arg_is_byref.drop()
 
     let mut call_name = ""
     if is_invoke {
@@ -671,25 +711,20 @@ pub fn x64_emit_call_inst(
         if (f.flags & CBPIR_FN_DPS_SRET) != 0 {
             return Err(DirectError.Fallback("direct_x86_64: explicit dps_sret"))
         }
-        if (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0 {
-            return Err(DirectError.Fallback("direct_x86_64: call to mutable/byref parameter"))
-        }
-        let fp_start = u32_to_i64(f.params_start)
-        let fp_len = u32_to_i64(f.params_len)
-        for pi in 0..fp_len {
-            let pf = cur.field_row(fp_start + pi)?
-            if (pf.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 {
-                return Err(DirectError.Fallback("direct_x86_64: call to mutable/byref parameter"))
-            }
-        }
         call_name = x64_func_link_name(cur, f)?
         if x64_is_unsupported_call_name(call_name) {
             return Err(DirectError.Fallback("direct_x86_64: special call " + call_name))
         }
         is_extern = (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY)) == CBPIR_FN_EXTERN
         kova_large = direct_fn_uses_large_agg_abi(cur, f)?
+        let fp_start = u32_to_i64(f.params_start)
+        let fp_len = u32_to_i64(f.params_len)
+        let f_borrowed = (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
         for i in 0..all_args.len() {
             call_args.push(all_args.index_get(i))
+            let byref = !is_extern && ((i == 0 && f_borrowed) ||
+                (i < fp_len && ((cur.field_row(fp_start + i)?).flags & CBPIR_FIELDF_SCOPED_MUT) != 0))
+            arg_is_byref.push(byref)
         }
         let decl_params = u32_to_i64(f.params_len)
         if is_extern && call_args.len() > decl_params {
@@ -735,11 +770,13 @@ pub fn x64_emit_call_inst(
 
     let sig_kind = if is_extern { X64SigKind.CAbi } else { X64SigKind.LlvmFca }
     let policy = x64_policy(abi, sig_kind, is_variadic, is_closure)
-    let plan = x64_plan_unified_call(cur, policy, fixed_tids, vararg_tids, dst_tid, kova_large)?
+    let plan = x64_plan_unified_call_with_ptrs(
+        cur, policy, fixed_tids, arg_is_byref, vararg_tids, dst_tid, kova_large,
+    )?
     defer plan.destroy()
 
-    return x64_emit_unified_call(cur, unit, code, frame, plan, dst_tid, call_args,
-                                 target_sym, fn_ptr_slot, env_ptr_slot)
+    return x64_emit_unified_call_ex(cur, unit, code, frame, plan, dst_tid, call_args, arg_is_byref,
+                                    target_sym, fn_ptr_slot, env_ptr_slot)
 }
 
 // ---------------------------------------------------------------------------

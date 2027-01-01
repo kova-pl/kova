@@ -43,6 +43,7 @@ DIRECT_EMIT = re.compile(r"^kova cgu emit pkg=(?P<pkg>\S+) backend=(?P<backend>[
 DIRECT_STRICT_HOSTS = {
     ("Darwin", "arm64"), ("Darwin", "aarch64"),
     ("Linux", "aarch64"), ("Linux", "arm64"),
+    ("Linux", "x86_64"), ("Linux", "amd64"),
     ("Windows", "AMD64"), ("Windows", "x86_64"), ("Windows", "amd64"),
 }
 
