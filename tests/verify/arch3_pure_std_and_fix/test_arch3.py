@@ -54,7 +54,7 @@ class Arch3Tests(unittest.TestCase):
         for core, functions in CORES.items():
             with self.subTest(core=core):
                 source = ROOT / "std" / core
-                report = json.loads(self.kova("verify", "--json", source))
+                report = json.loads(self.kova("verify", "--json", "--timeout-ms", "30000", source))
                 # NO_GOALS and PREMISED also exit successfully.
                 self.assertEqual(report["verdict"], "PROVED")
                 summary = report["summary"]
