@@ -1108,6 +1108,8 @@ typedef struct scope_cache {
     /* Two 64 KiB slots and one 256 KiB slot. A concurrent drain can take
      * a slot, but only the owner publishes into it. No shared stack/ABA. */
     _Atomic(scope_idle_t*) slots[POOL_SLOTS];
+    // Single writer, sampled concurrently under the registry lifetime lock.
+    _Atomic uint64_t hits, misses;
 } scope_cache_t;
 
 static struct {
@@ -1116,8 +1118,21 @@ static struct {
 } pool_shards[POOL_SHARDS];
 static keel_lightlock_t pool_registry_lock;
 static scope_cache_t* pool_caches;
-static _Atomic int64_t g_pool_idle_bytes, pool_tls_bytes, pool_global[POOL_CLASSES];
-static _Atomic int64_t pool_hits, pool_misses, pool_frees;
+static _Atomic int64_t g_pool_idle_bytes, pool_global[POOL_CLASSES];
+static _Atomic int64_t pool_frees;
+// Also count calls that cannot attach a cache (e.g. late TLS destructors).
+static _Atomic uint64_t pool_retired_hits, pool_retired_misses;
+
+static void pool_record(scope_cache_t* cache, bool hit) {
+    if (!cache) {
+        atomic_fetch_add_explicit(hit ? &pool_retired_hits : &pool_retired_misses,
+                                  1, memory_order_relaxed);
+        return;
+    }
+    _Atomic uint64_t* count = hit ? &cache->hits : &cache->misses;
+    uint64_t n = atomic_load_explicit(count, memory_order_relaxed);
+    atomic_store_explicit(count, n + 1, memory_order_relaxed);
+}
 
 static unsigned pool_preferred(void) {
 #if defined(_WIN32)
@@ -1162,9 +1177,7 @@ static void pool_dispose_list(scope_idle_t* list) {
 }
 
 static scope_idle_t* pool_take_slot(scope_cache_t* cache, unsigned slot) {
-    scope_idle_t* block = atomic_exchange(&cache->slots[slot], NULL);
-    if (block) atomic_fetch_sub(&pool_tls_bytes, block->bytes);
-    return block;
+    return atomic_exchange(&cache->slots[slot], NULL);
 }
 
 static void pool_detach(scope_cache_t* cache, bool migrate, scope_idle_t** retired) {
@@ -1183,6 +1196,10 @@ static void pool_exit_cache(scope_cache_t* cache) {
     scope_cache_t** link = &pool_caches;
     while (*link != cache) link = &(*link)->next;
     *link = cache->next;
+    atomic_fetch_add_explicit(&pool_retired_hits, atomic_load_explicit(&cache->hits, memory_order_relaxed),
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&pool_retired_misses, atomic_load_explicit(&cache->misses, memory_order_relaxed),
+                              memory_order_relaxed);
     pool_detach(cache, true, &retired);
     keel_lightlock_unlock(&pool_registry_lock);
     free(cache);
@@ -1336,11 +1353,12 @@ static scope_cache_t* pool_local(void) {
 int64_t keel_scope_pool_acquire(int64_t cls) {
     if ((uint64_t)cls >= POOL_CLASSES) return 0;
     if (!pool_ready()) {
-        atomic_fetch_add(&pool_misses, 1);
+        pool_record(NULL, false);
         return 0;
     }
     scope_idle_t* block = NULL;
-    scope_cache_t* cache = pool_current();
+    scope_cache_t* cache = atomic_load_explicit(&pool_process_exiting, memory_order_acquire)
+        ? NULL : pool_local();
     if (cache && cls < 2) {
         block = pool_take_slot(cache, cls == 0 ? 0 : 2);
         if (!block && cls == 0) block = pool_take_slot(cache, 1);
@@ -1356,12 +1374,9 @@ int64_t keel_scope_pool_acquire(int64_t cls) {
         }
         if (block) atomic_fetch_sub(&pool_global[cls], block->bytes);
     }
-    if (!block) {
-        atomic_fetch_add(&pool_misses, 1);
-        return 0;
-    }
+    pool_record(cache, block != NULL);
+    if (!block) return 0;
     atomic_fetch_sub(&g_pool_idle_bytes, block->bytes);
-    atomic_fetch_add(&pool_hits, 1);
 #if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
     if (keel_mem_asan_active() && (size_t)block->bytes > sizeof(scope_idle_t)) {
         keel_mem_asan_unpoison((char*)block + sizeof(scope_idle_t),
@@ -1420,7 +1435,6 @@ void keel_scope_pool_release(int64_t cls, int64_t addr, int64_t root, keel_pool_
             if (cache) {
                 for (unsigned slot = cls == 0 ? 0 : 2; slot < (cls == 0 ? 2 : 3); ++slot) {
                     if (atomic_load(&cache->slots[slot])) continue;
-                    atomic_fetch_add(&pool_tls_bytes, bytes);
                     atomic_store(&cache->slots[slot], block);
                     return;
                 }
@@ -1437,13 +1451,35 @@ void keel_scope_pool_release(int64_t cls, int64_t addr, int64_t root, keel_pool_
 
 void keel_chunk_pool_drain_all(void) { pool_trim_to(0); }
 
+static int64_t pool_cache_stat(int64_t field) {
+    bool ready = pool_ready();
+    if (ready) keel_lightlock_lock(&pool_registry_lock);
+    uint64_t n = 0;
+    if (field == 1) n = atomic_load_explicit(&pool_retired_hits, memory_order_relaxed);
+    if (field == 2) n = atomic_load_explicit(&pool_retired_misses, memory_order_relaxed);
+    // Unlink and folding share this lock, so a cache contributes exactly
+    // once. Count occupied slots by class without borrowing a block that
+    // a concurrent acquire or drain can immediately free.
+    for (scope_cache_t* c = pool_caches; c; c = c->next) {
+        if (field == 4) {
+            for (unsigned i = 0; i < POOL_SLOTS; ++i)
+                if (atomic_load_explicit(&c->slots[i], memory_order_relaxed))
+                    n += pool_sizes[i == 2];
+        } else {
+            n += atomic_load_explicit(field == 1 ? &c->hits : &c->misses, memory_order_relaxed);
+        }
+    }
+    if (ready) keel_lightlock_unlock(&pool_registry_lock);
+    return (int64_t)n;
+}
+
 int64_t keel_scope_pool_stat(int64_t field) {
     switch (field) {
         case 0: return atomic_load(&g_pool_idle_bytes);
-        case 1: return atomic_load(&pool_hits);
-        case 2: return atomic_load(&pool_misses);
+        case 1:
+        case 2:
+        case 4: return pool_cache_stat(field);
         case 3: return atomic_load(&pool_frees);
-        case 4: return atomic_load(&pool_tls_bytes);
         case 5: return atomic_load(&pool_global[0]) + atomic_load(&pool_global[1]) + atomic_load(&pool_global[2]);
         default: return 0;
     }
