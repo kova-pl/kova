@@ -313,12 +313,16 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
             run_build(self.kova, proj, exe, env)
             self.assertEqual(run_exe(exe, proj, env), "42")
 
-            # Overwrite every cached .o in place with non-empty garbage (size > 0).
+            # Overwrite every cached .o in place preserving exact inode, size, and mtime_ns.
             objs = list((cache / "m22-obj").rglob("*.o"))
             self.assertGreaterEqual(len(objs), 1)
-            garbage = b"NOT_A_VALID_OBJECT_FILE_" * 16
             for obj in objs:
-                obj.write_bytes(garbage)
+                st = obj.stat()
+                corrupt = (b"X" * st.st_size) if st.st_size > 0 else b"X"
+                with obj.open("r+b") as f:
+                    f.seek(0)
+                    f.write(corrupt)
+                os.utime(obj, ns=(st.st_atime_ns, st.st_mtime_ns))
 
             # Edit leaf so Tier-A final-bin CAS misses and reach-plan validates clean .o files.
             leaf_path.write_text(

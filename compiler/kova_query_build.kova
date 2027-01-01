@@ -5052,23 +5052,34 @@ fn qbuild_reach_plan_try_fastpath(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbui
                 let obj = objs.index_get(ovi)
                 let full_obj = host_path_join(cfg.cache_root, obj.rel_path)
                 let cur_st = query_stat_file(full_obj)
-                if !qbuild_obj_stamp_matches(cur_st, obj.stamp) {
-                    let mut digest_ok = false
-                    if cur_st.exists && cur_st.size > 0 {
-                        if let Ok(cur_bytes) = qbuild_read_file_bytes(full_obj) {
-                            digest_ok = qbuild_link_content_digest(cur_bytes) == obj.digest
-                            cur_bytes.drop()
-                        }
-                    }
-                    if !digest_ok {
-                        // Invalidate tampered/corrupt .o so fallback object collection cannot reuse it!
-                        let _ = unsafe { keel_remove_file(full_obj) }
-                        let _ = unsafe { keel_remove_file(full_obj + ".dwo") }
-                        let dig_rel = "m22-obj-dig/" + blake3_hex(full_obj) + ".v1"
-                        let _ = unsafe { keel_remove_file(host_path_join(cfg.cache_root, dig_rel)) }
-                    }
+                if !cur_st.exists || cur_st.size <= 0 {
+                    let _ = unsafe { keel_remove_file(full_obj) }
+                    let _ = unsafe { keel_remove_file(full_obj + ".dwo") }
+                    let dig_rel = "m22-obj-dig/" + blake3_hex(full_obj) + ".v1"
+                    let _ = unsafe { keel_remove_file(host_path_join(cfg.cache_root, dig_rel)) }
+                    clean_invalid = true
+                    ovi += 1
+                    continue
+                }
+                let mut digest_ok = false
+                if let Ok(cur_bytes) = qbuild_read_file_bytes(full_obj) {
+                    digest_ok = qbuild_link_content_digest(cur_bytes) == obj.digest
+                    cur_bytes.drop()
+                }
+                if !digest_ok {
+                    // Invalidate tampered/corrupt .o (even if size and mtime match the recorded stamp)
+                    // so fallback object collection cannot reuse it!
+                    let _ = unsafe { keel_remove_file(full_obj) }
+                    let _ = unsafe { keel_remove_file(full_obj + ".dwo") }
+                    let dig_rel = "m22-obj-dig/" + blake3_hex(full_obj) + ".v1"
+                    let _ = unsafe { keel_remove_file(host_path_join(cfg.cache_root, dig_rel)) }
                     // Continue scanning all remaining clean packages before returning None so
                     // every tampered .o in the plan is invalidated before fallback collection.
+                    clean_invalid = true
+                    ovi += 1
+                    continue
+                }
+                if !qbuild_obj_stamp_matches(cur_st, obj.stamp) {
                     clean_invalid = true
                     ovi += 1
                     continue
