@@ -937,6 +937,55 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
                 self.assertNotEqual(proc_unsup.returncode, 0, f"unsupported const fn must fail closed on --ct-jit={mode}!")
                 self.assertIn("CT-JIT:", proc_unsup.stderr)
 
+            # Terra R6 [P1 #1]: Non-CT-IR scalar const (`u8`) MUST fail closed with E0202 on on/diff, pass on off!
+            src_u8 = td / "u8_const.kova"
+            src_u8.write_text(
+                "package main\n"
+                "const fn byte_val() -> u8 { return 7 }\n"
+                "const X: u8 = byte_val()\n"
+                "fn main() -> i32 { println(f\"{X}\"); return 0 }\n",
+                encoding="utf-8",
+            )
+            proc_u8_off = subprocess.run(
+                [str(u7_kova), "check", "--ct-jit=off", str(src_u8)],
+                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+            )
+            self.assertEqual(proc_u8_off.returncode, 0, proc_u8_off.stderr)
+            for mode in ("on", "diff"):
+                proc_u8 = subprocess.run(
+                    [str(u7_kova), "check", f"--ct-jit={mode}", str(src_u8)],
+                    cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+                )
+                self.assertNotEqual(proc_u8.returncode, 0, f"u8 const must fail closed on --ct-jit={mode}!")
+                self.assertIn("E0202", proc_u8.stderr)
+                self.assertIn("CT-JIT:", proc_u8.stderr)
+
+            # Terra R6 [P1 #2]: Nested `return` inside a `let` initializer MUST fail closed on on/diff, pass on off!
+            src_nested_ret = td / "nested_ret.kova"
+            src_nested_ret.write_text(
+                "package main\n"
+                "const fn early_in_let(cond: bool) -> i64 {\n"
+                "    let x = if cond { return 7 } else { 1 }\n"
+                "    return x + 1\n"
+                "}\n"
+                "const R: i64 = early_in_let(true)\n"
+                "fn main() -> i32 { println(f\"{R}\"); return 0 }\n",
+                encoding="utf-8",
+            )
+            proc_nr_off = subprocess.run(
+                [str(u7_kova), "check", "--ct-jit=off", str(src_nested_ret)],
+                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+            )
+            self.assertEqual(proc_nr_off.returncode, 0, proc_nr_off.stderr)
+            for mode in ("on", "diff"):
+                proc_nr = subprocess.run(
+                    [str(u7_kova), "check", f"--ct-jit={mode}", str(src_nested_ret)],
+                    cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+                )
+                self.assertNotEqual(proc_nr.returncode, 0, f"nested return in let must fail closed on --ct-jit={mode}!")
+                self.assertIn("E0202", proc_nr.stderr)
+                self.assertIn("nested return", proc_nr.stderr)
+
             # 4. Tampered worker (valid canonical 104B CTJ1 EVAL_RESULT returning 999):
             #    - diff MUST FAIL CLOSED with differential mismatch!
             #    - on ACTUALLY consumes worker output (ANS=999 ANS2=999 ANS3=999)!

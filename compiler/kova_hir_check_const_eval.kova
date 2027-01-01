@@ -1367,7 +1367,7 @@ fn ctir_restore_locals(mut b: HirCtIrBuf, saved_len: i64) -> void {
     }
 }
 
-fn ctir_lower_block(hir: TypedHir, getters: DomainVec[u32], bid: u32, mut b: HirCtIrBuf, depth: i64) -> Result[u32, String] {
+fn ctir_lower_block(hir: TypedHir, getters: DomainVec[u32], bid: u32, mut b: HirCtIrBuf, depth: i64, allow_return: bool) -> Result[u32, String] {
     let block = hir.blocks.index_get(hir_i64(bid))
     let saved_len = b.param_locals.len()
     let mut si: i64 = 0
@@ -1383,7 +1383,7 @@ fn ctir_lower_block(hir: TypedHir, getters: DomainVec[u32], bid: u32, mut b: Hir
                 ctir_restore_locals(mut b, saved_len)
                 return Err("let binding without initializer in CT-IR lowering")
             }
-            let vr = ctir_lower_expr(hir, getters, stmt.data1, mut b, depth + 1) catch |e| {
+            let vr = ctir_lower_expr(hir, getters, stmt.data1, mut b, depth + 1, false) catch |e| {
                 ctir_restore_locals(mut b, saved_len)
                 return Err(e)
             }
@@ -1407,7 +1407,11 @@ fn ctir_lower_block(hir: TypedHir, getters: DomainVec[u32], bid: u32, mut b: Hir
             continue
         }
         if stmt.kind == HIR_STMT_RETURN && stmt.data0 != HIR_NONE {
-            let res = ctir_lower_expr(hir, getters, stmt.data0, mut b, depth)
+            if !allow_return {
+                ctir_restore_locals(mut b, saved_len)
+                return Err("nested return inside expression is not supported in CT-IR")
+            }
+            let res = ctir_lower_expr(hir, getters, stmt.data0, mut b, depth, false)
             ctir_restore_locals(mut b, saved_len)
             return res
         }
@@ -1415,7 +1419,7 @@ fn ctir_lower_block(hir: TypedHir, getters: DomainVec[u32], bid: u32, mut b: Hir
         return Err("block statement not eligible for direct CT-IR lowering")
     }
     if block.tail_expr != HIR_NONE {
-        let res = ctir_lower_expr(hir, getters, block.tail_expr, mut b, depth)
+        let res = ctir_lower_expr(hir, getters, block.tail_expr, mut b, depth, allow_return)
         ctir_restore_locals(mut b, saved_len)
         return res
     }
@@ -1423,7 +1427,7 @@ fn ctir_lower_block(hir: TypedHir, getters: DomainVec[u32], bid: u32, mut b: Hir
     return Err("block has no return/tail expression for CT-IR lowering")
 }
 
-fn ctir_lower_expr(hir: TypedHir, getters: DomainVec[u32], eid: ExprId, mut b: HirCtIrBuf, depth: i64) -> Result[u32, String] {
+fn ctir_lower_expr(hir: TypedHir, getters: DomainVec[u32], eid: ExprId, mut b: HirCtIrBuf, depth: i64, allow_return: bool) -> Result[u32, String] {
     if eid == HIR_NONE || depth > 8 { return Err("CT-IR lowering depth exceeded") }
     let e = hir.exprs.index_get(hir_i64(eid))
     let k = e.kind
@@ -1456,14 +1460,14 @@ fn ctir_lower_expr(hir: TypedHir, getters: DomainVec[u32], eid: ExprId, mut b: H
         return Err("global not scalar const")
     }
     if k == HIR_EXPR_BLOCK {
-        return ctir_lower_block(hir, getters, e.data0, mut b, depth + 1)
+        return ctir_lower_block(hir, getters, e.data0, mut b, depth + 1, allow_return)
     }
     if k == HIR_EXPR_UNARY {
         let op = hir_i64(e.data0)
         if e.type_id != HIR_TID_I64 && e.type_id != HIR_TID_I32 && e.type_id != HIR_TID_BOOL {
             return Err("unsupported unary type")
         }
-        let a = ctir_lower_expr(hir, getters, e.data1, mut b, depth + 1)?
+        let a = ctir_lower_expr(hir, getters, e.data1, mut b, depth + 1, false)?
         if op == TOK_PLUS { return Ok(a) }
         let r = ctir_alloc_reg(mut b)?
         if op == TOK_MINUS {
@@ -1489,7 +1493,7 @@ fn ctir_lower_expr(hir: TypedHir, getters: DomainVec[u32], eid: ExprId, mut b: H
             return Err("unsupported binary type")
         }
         if op == TOK_ANDAND || op == TOK_OROR {
-            let a = ctir_lower_expr(hir, getters, e.data1, mut b, depth + 1)?
+            let a = ctir_lower_expr(hir, getters, e.data1, mut b, depth + 1, false)?
             let r = ctir_alloc_reg(mut b)?
             let rhs_lbl = ctir_alloc_label(mut b)
             let end_lbl = ctir_alloc_label(mut b)
@@ -1511,13 +1515,13 @@ fn ctir_lower_expr(hir: TypedHir, getters: DomainVec[u32], eid: ExprId, mut b: H
             ctir_emit(mut b, 1, r, 0, 0, 0, short_val)
             ctir_emit(mut b, 27, end_lbl, 0, 0, 0, 0) // JUMP
             ctir_emit(mut b, 26, rhs_lbl, 0, 0, 0, 0) // LABEL
-            let bv = ctir_lower_expr(hir, getters, e.data2, mut b, depth + 1)?
+            let bv = ctir_lower_expr(hir, getters, e.data2, mut b, depth + 1, false)?
             ctir_emit(mut b, 3, r, bv, 0, 0, 0) // MOVE
             ctir_emit(mut b, 26, end_lbl, 0, 0, 0, 0) // LABEL
             return Ok(r)
         }
-        let a = ctir_lower_expr(hir, getters, e.data1, mut b, depth + 1)?
-        let bv = ctir_lower_expr(hir, getters, e.data2, mut b, depth + 1)?
+        let a = ctir_lower_expr(hir, getters, e.data1, mut b, depth + 1, false)?
+        let bv = ctir_lower_expr(hir, getters, e.data2, mut b, depth + 1, false)?
         let r = ctir_alloc_reg(mut b)?
         let is_i32 = lhs_ty == HIR_TID_I32
         let is_uns = ct_unsigned(lhs_ty)
@@ -1552,16 +1556,16 @@ fn ctir_lower_expr(hir: TypedHir, getters: DomainVec[u32], eid: ExprId, mut b: H
         return Ok(r)
     }
     if k == HIR_EXPR_IF {
-        let cond = ctir_lower_expr(hir, getters, e.data0, mut b, depth + 1)?
+        let cond = ctir_lower_expr(hir, getters, e.data0, mut b, depth + 1, false)?
         let then_lbl = ctir_alloc_label(mut b)
         let end_lbl = ctir_alloc_label(mut b)
         let r = ctir_alloc_reg(mut b)?
         ctir_emit(mut b, 28, then_lbl, cond, 0, 0, 0) // BRANCH_IF
-        let ev = ctir_lower_expr(hir, getters, e.data2, mut b, depth + 1)?
+        let ev = ctir_lower_expr(hir, getters, e.data2, mut b, depth + 1, allow_return)?
         ctir_emit(mut b, 3, r, ev, 0, 0, 0)
         ctir_emit(mut b, 27, end_lbl, 0, 0, 0, 0)
         ctir_emit(mut b, 26, then_lbl, 0, 0, 0, 0)
-        let tv = ctir_lower_block(hir, getters, e.data1, mut b, depth + 1)?
+        let tv = ctir_lower_block(hir, getters, e.data1, mut b, depth + 1, allow_return)?
         ctir_emit(mut b, 3, r, tv, 0, 0, 0)
         ctir_emit(mut b, 26, end_lbl, 0, 0, 0, 0)
         return Ok(r)
@@ -1577,13 +1581,13 @@ fn ctir_lower_expr(hir: TypedHir, getters: DomainVec[u32], eid: ExprId, mut b: H
             let p = hir.params.index_get(hir_i64(f.param_start) + pi)
             if p.is_mut { return Err("mut param unsupported") }
             let arg_id = hir.extra_u32.index_get(hir_i64(e.data1) + pi)
-            let ar = ctir_lower_expr(hir, getters, arg_id, mut b, depth + 1)?
+            let ar = ctir_lower_expr(hir, getters, arg_id, mut b, depth + 1, false)?
             b.param_locals.push(p.local_id)
             b.param_regs.push(ar)
             pi += 1
         }
         let body = hir.bodies.index_get(hir_i64(f.body_id))
-        let res = ctir_lower_block(hir, getters, body.root_block, mut b, depth + 1)
+        let res = ctir_lower_block(hir, getters, body.root_block, mut b, depth + 1, true)
         while b.param_locals.len() > saved_len {
             let _ = b.param_locals.pop()
             let _ = b.param_regs.pop()
@@ -1608,7 +1612,7 @@ fn ctir_lower_global_to_hex(hir: TypedHir, getters: DomainVec[u32], g: HirGlobal
     // Placeholder 32-byte CTIR v1 header (magic, ver, entry, nfuncs, fid, nparams, nlocals, ninsts).
     let mut hi: i64 = 0
     while hi < 32 { b.bytes.push(0); hi += 1 }
-    let res_reg = ctir_lower_expr(hir, getters, g.init_expr, mut b, 0)?
+    let res_reg = ctir_lower_expr(hir, getters, g.init_expr, mut b, 0, true)?
     let vtag: u32 = if g.type_id == HIR_TID_BOOL { 1 } else if g.type_id == HIR_TID_U64 { 3 } else { 2 }
     ctir_emit(mut b, 42, res_reg, vtag, 0, 0, 0) // CTOP_RETURN
     let mut hdr = DomainVec[u8].with_capacity(32)
@@ -1682,16 +1686,18 @@ pub fn hir_eval_const_fn_globals(mut hir: TypedHir, ctx: HirResolveContext, prov
                 || folded.type_id == HIR_TID_I32
                 || folded.type_id == HIR_TID_U64
                 || folded.type_id == HIR_TID_BOOL
-            if is_ctir_scalar {
-                let hex = ctir_lower_global_to_hex(hir, getters, folded) catch |lower_err| {
-                    hir.diags.error("E0202", folded.span, "CT-JIT: failed to lower const global to CT-IR: " + lower_err)
-                    continue
-                }
-                let k_str = ctir_i64_to_dec(ct_jit_count)
-                let _ = hir.attributes.insert("$ctjit_gid$" + k_str, ctir_i64_to_dec(i))
-                let _ = hir.attributes.insert("$ctjit_hex$" + k_str, hex)
-                ct_jit_count += 1
+            if !is_ctir_scalar {
+                hir.diags.error("E0202", folded.span, "CT-JIT: unsupported scalar type for native const evaluation")
+                continue
             }
+            let hex = ctir_lower_global_to_hex(hir, getters, folded) catch |lower_err| {
+                hir.diags.error("E0202", folded.span, "CT-JIT: failed to lower const global to CT-IR: " + lower_err)
+                continue
+            }
+            let k_str = ctir_i64_to_dec(ct_jit_count)
+            let _ = hir.attributes.insert("$ctjit_gid$" + k_str, ctir_i64_to_dec(i))
+            let _ = hir.attributes.insert("$ctjit_hex$" + k_str, hex)
+            ct_jit_count += 1
         }
     }
     if ct_jit_count > 0 {
