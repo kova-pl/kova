@@ -1,9 +1,63 @@
 //! KHP2 Transactional Live Hot-Reload wire protocol (revision 3), atomic
-//! dispatch generation switch, bounded transaction journal, and explicit
-//! ACK-loss recovery / rollback (SDD-06 §5.10–§5.11).
+//! dispatch-generation root publication with reader acquire-pin & deferred
+//! reclamation, non-overwritable staging, and bounded journal with mandatory
+//! unacknowledged-record retention (SDD-06 §5.10–§5.11).
+//!
+//! ## Exact C ABI Contract for `runtime/native/rt_hotpatch.c` rev-3 Integration
+//!
+//! ```c
+//! // All wire integers are little-endian. Zero raw addresses cross IPC.
+//! #define KOVA_KHP2_MAGIC         0x3250484Bu  // "KHP2"
+//! #define KOVA_KHP2_REVISION      3u
+//! #define KOVA_KHP2_SLOT_UPD_SIZE 104u
+//!
+//! typedef struct kova_khp2_header_t {
+//!     uint32_t magic;        // KOVA_KHP2_MAGIC
+//!     uint16_t opcode;       // 7=HELLO, 9=COMMIT_BATCH, 10=BEGIN, 11=PUT_GRAPH,
+//!                            // 12=PREPARE, 13=STATUS, 14=ABORT
+//!     uint16_t revision;     // MUST be 3 (rev 0 / address-bearing rejected)
+//!     uint32_t payload_len;
+//! } kova_khp2_header_t;      // 12 bytes
+//!
+//! typedef struct kova_khp2_reply_header_t {
+//!     uint32_t status;       // 0=OK, 1=ERR, 2=UNAUTH, 3=BUDGET_EXCEEDED
+//!     uint32_t payload_len;
+//!     uint64_t active_epoch; // Current committed atomic generation epoch
+//! } kova_khp2_reply_header_t; // 16 bytes
+//!
+//! typedef struct kova_khp2_slot_update_t {
+//!     uint32_t slot_id;
+//!     uint32_t flags;
+//!     uint8_t  graph_digest[32];
+//!     uint8_t  entry_symbol[32];
+//!     uint8_t  abi_digest[32];
+//! } kova_khp2_slot_update_t; // 104 bytes
+//!
+//! // In-process atomic publication (child-only, replaces sequential cell stores):
+//! typedef struct kova_dispatch_generation_t {
+//!     uint64_t                epoch;
+//!     uint32_t                slot_count;
+//!     uint32_t                reserved;
+//!     _Atomic uint64_t        pin_count;
+//!     void * const           *slot_table; // Immutable once published
+//!     struct kova_dispatch_generation_t *retired_next;
+//! } kova_dispatch_generation_t;
+//!
+//! typedef struct kova_dispatch_root_t {
+//!     _Atomic(kova_dispatch_generation_t *) active; // ONE release-store per batch
+//! } kova_dispatch_root_t;
+//! // Readers: loop { g = atomic_load_explicit(&root->active, memory_order_acquire);
+//! //   atomic_fetch_add_explicit(&g->pin_count, 1, memory_order_acq_rel);
+//! //   if (atomic_load_explicit(&root->active, memory_order_acquire) == g) break;
+//! //   atomic_fetch_sub_explicit(&g->pin_count, 1, memory_order_release); }
+//! // Writers: publish complete immutable `next`, then ONE
+//! //   atomic_store_explicit(&root->active, next, memory_order_release);
+//! //   retire `old` only when `atomic_load(&old->pin_count) == 0`.
+//! ```
 package v2_jit
 
 import std.collections.{Vec}
+import std.sync.atomic.{SyncAtomicU64, SyncMemoryOrder}
 
 pub const KHP2_MAGIC: u32 = 0x3250484B // little-endian "KHP2"
 pub const KHP2_REVISION: u16 = 3
@@ -29,7 +83,10 @@ pub enum Khp2Error {
     DigestConflict,
     EpochMismatch,
     InvalidState,
+    StagingBusy,
+    JournalFull,
     IndeterminateTransaction,
+    InvalidPin,
 }
 
 pub enum PatchState {
@@ -72,7 +129,7 @@ pub fn khp2_encode_request(opcode: u16, payload: Vec[u8]) -> Result[Vec[u8], Khp
         && opcode != KHP2_OP_COMMIT_BATCH
         && opcode != KHP2_OP_STATUS
         && opcode != KHP2_OP_ABORT {
-        return Err(KHP2_OP_UNKNOWN())
+        return Err(Khp2Error.UnknownOpcode)
     }
     let mut out = Vec[u8].with_capacity(12 + payload.len())
     le_push_u32(out, KHP2_MAGIC)
@@ -82,10 +139,6 @@ pub fn khp2_encode_request(opcode: u16, payload: Vec[u8]) -> Result[Vec[u8], Khp
     let mut i: i64 = 0
     while i < payload.len() { out.push(payload[i]); i += 1 }
     return Ok(out)
-}
-
-fn KHP2_OP_UNKNOWN() -> Khp2Error {
-    return Khp2Error.UnknownOpcode
 }
 
 pub fn khp2_decode_request(buf: Vec[u8]) -> Result[(Khp2Header, Vec[u8]), Khp2Error] {
@@ -160,11 +213,11 @@ pub fn khp2_decode_commit_batch(buf: Vec[u8]) -> Result[Khp2CommitBatch, Khp2Err
 }
 
 // ---------------------------------------------------------------------------
-// Atomic Dispatch Generation Root & Transactional Journal (SDD-06 §5.10-5.11)
+// Atomic Dispatch Generation Root with Reader Acquire-Pin & Deferred Reclaim
 // ---------------------------------------------------------------------------
 pub struct DispatchGeneration {
     pub epoch: u64,
-    pub slot_impls: Vec[u64], // opaque implementation version IDs per slot
+    pub slot_impls: Vec[u64], // immutable once published
 }
 
 impl DispatchGeneration {
@@ -178,8 +231,6 @@ impl DispatchGeneration {
         return DispatchGeneration { epoch: new_epoch, slot_impls: copy }
     }
 
-    /// True iff every slot in this generation shares the exact same version ID
-    /// (used to verify zero mixed-generation observation in atomic multi-fn patches).
     pub fn is_homogeneous(self) -> bool {
         if self.slot_impls.len() == 0 { return true }
         let first = self.slot_impls[0]
@@ -192,6 +243,186 @@ impl DispatchGeneration {
     }
 }
 
+pub struct PublishedGeneration {
+    pub epoch: u64,
+    pub slot_impls: Vec[u64],
+    pub pin_count: u64,
+    pub retired: bool,
+    pub reclaimed: bool,
+}
+
+pub struct ReaderPin {
+    pub gen_idx: i64,
+    pub epoch: u64,
+}
+
+/// Holds the immutable generation table and publishes every batch through ONE
+/// atomic `SyncAtomicU64.store(..., SyncMemoryOrder.Release)`. Retired
+/// generations are NEVER reclaimed while any reader pin remains held.
+pub struct ActiveDispatchRoot {
+    pub active_idx: SyncAtomicU64,
+    pub generations: Vec[PublishedGeneration],
+    pub reclaimed_count: u64,
+}
+
+impl ActiveDispatchRoot {
+    pub fn new(slot_count: i64) -> ActiveDispatchRoot {
+        let mut slots = Vec[u64].with_capacity(slot_count)
+        let mut i: i64 = 0
+        while i < slot_count { slots.push(0); i += 1 }
+        let mut gens = Vec[PublishedGeneration].new()
+        gens.push(PublishedGeneration {
+            epoch: 0,
+            slot_impls: slots,
+            pin_count: 0,
+            retired: false,
+            reclaimed: false,
+        })
+        return ActiveDispatchRoot {
+            active_idx: SyncAtomicU64.new(0),
+            generations: gens,
+            reclaimed_count: 0,
+        }
+    }
+
+    pub fn active_index(self) -> i64 {
+        let v = self.active_idx.load(SyncMemoryOrder.Acquire) catch { 0 }
+        return builtin.lossy_to[i64](v)
+    }
+
+    pub fn active_epoch(self) -> u64 {
+        let idx = self.active_index()
+        return self.generations[idx].epoch
+    }
+
+    pub fn slot_count(self) -> i64 {
+        let idx = self.active_index()
+        return self.generations[idx].slot_impls.len()
+    }
+
+    pub fn clone_active_gen(self, new_epoch: u64) -> DispatchGeneration {
+        let idx = self.active_index()
+        let len = self.generations[idx].slot_impls.len()
+        let mut copy = Vec[u64].with_capacity(len)
+        let mut i: i64 = 0
+        while i < len {
+            copy.push(self.generations[idx].slot_impls[i])
+            i += 1
+        }
+        return DispatchGeneration { epoch: new_epoch, slot_impls: copy }
+    }
+
+    /// Acquire-pin the currently active generation, retrying if a concurrent
+    /// release-store swaps the root between load and pin increment.
+    pub fn acquire_pin(mut self) -> ReaderPin {
+        while true {
+            let idx = self.active_index()
+            self.generations[idx].pin_count += 1
+            let verify_idx = self.active_index()
+            if verify_idx == idx && !self.generations[idx].reclaimed {
+                return ReaderPin { gen_idx: idx, epoch: self.generations[idx].epoch }
+            }
+            if self.generations[idx].pin_count > 0 {
+                self.generations[idx].pin_count -= 1
+            }
+        }
+        return ReaderPin { gen_idx: 0, epoch: 0 }
+    }
+
+    pub fn release_pin(mut self, pin: ReaderPin) -> Result[void, Khp2Error] {
+        if pin.gen_idx < 0 || pin.gen_idx >= self.generations.len() {
+            return Err(Khp2Error.InvalidPin)
+        }
+        if self.generations[pin.gen_idx].pin_count == 0 {
+            return Err(Khp2Error.InvalidPin)
+        }
+        self.generations[pin.gen_idx].pin_count -= 1
+        self.drain_reclaimable()
+        return Ok(())
+    }
+
+    pub fn read_slot(self, pin: ReaderPin, slot_idx: i64) -> Result[u64, Khp2Error] {
+        if pin.gen_idx < 0 || pin.gen_idx >= self.generations.len() {
+            return Err(Khp2Error.InvalidPin)
+        }
+        if self.generations[pin.gen_idx].reclaimed {
+            return Err(Khp2Error.InvalidState)
+        }
+        if slot_idx < 0 || slot_idx >= self.generations[pin.gen_idx].slot_impls.len() {
+            return Err(Khp2Error.InvalidPayload)
+        }
+        return Ok(self.generations[pin.gen_idx].slot_impls[slot_idx])
+    }
+
+    pub fn is_gen_homogeneous(self, pin: ReaderPin) -> bool {
+        if pin.gen_idx < 0 || pin.gen_idx >= self.generations.len() { return false }
+        let len = self.generations[pin.gen_idx].slot_impls.len()
+        if len == 0 { return true }
+        let first = self.generations[pin.gen_idx].slot_impls[0]
+        let mut i: i64 = 1
+        while i < len {
+            if self.generations[pin.gen_idx].slot_impls[i] != first { return false }
+            i += 1
+        }
+        return true
+    }
+
+    pub fn active_is_homogeneous(self) -> bool {
+        let idx = self.active_index()
+        let len = self.generations[idx].slot_impls.len()
+        if len == 0 { return true }
+        let first = self.generations[idx].slot_impls[0]
+        let mut i: i64 = 1
+        while i < len {
+            if self.generations[idx].slot_impls[i] != first { return false }
+            i += 1
+        }
+        return true
+    }
+
+    pub fn is_reclaimed(self, gen_idx: i64) -> bool {
+        if gen_idx < 0 || gen_idx >= self.generations.len() { return false }
+        return self.generations[gen_idx].reclaimed
+    }
+
+    /// Publish a complete immutable generation via ONE atomic release-store.
+    /// Marks the prior generation retired and defers reclamation until pinned
+    /// readers drain to zero.
+    pub fn publish_next(mut self, move next_gen: DispatchGeneration) -> u64 {
+        let old_idx = self.active_index()
+        let new_idx = self.generations.len()
+        let new_epoch = next_gen.epoch
+        self.generations.push(PublishedGeneration {
+            epoch: new_epoch,
+            slot_impls: move next_gen.slot_impls,
+            pin_count: 0,
+            retired: false,
+            reclaimed: false,
+        })
+        // Single atomic release-store switches all slots simultaneously!
+        let _ = self.active_idx.store(builtin.lossy_to[u64](new_idx), SyncMemoryOrder.Release)
+        self.generations[old_idx].retired = true
+        self.drain_reclaimable()
+        return new_epoch
+    }
+
+    pub fn drain_reclaimable(mut self) -> void {
+        let cur = self.active_index()
+        let mut i: i64 = 0
+        while i < self.generations.len() {
+            if i != cur && self.generations[i].retired && !self.generations[i].reclaimed && self.generations[i].pin_count == 0 {
+                self.generations[i].reclaimed = true
+                self.generations[i].slot_impls.clear()
+                self.reclaimed_count += 1
+            }
+            i += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transactional Journal with Unacknowledged Retention & Host Engine
+// ---------------------------------------------------------------------------
 pub struct Khp2JournalEntry {
     pub session_id: u64,
     pub generation_id: u64,
@@ -200,6 +431,7 @@ pub struct Khp2JournalEntry {
     pub expected_epoch: u64,
     pub committed_epoch: u64,
     pub state: PatchState,
+    pub acknowledged: bool,
 }
 
 pub struct Khp2TxUpdate {
@@ -215,17 +447,13 @@ pub struct Khp2StagedTx {
     pub state: PatchState,
 }
 
-/// Child-side transactional hotpatch engine guaranteeing:
-///   - Single atomic generation switch (zero mixed-generation observation)
-///   - Bounded 1,024-entry terminal transaction journal
-///   - Idempotent replay on identical (session, generation, tx, batch_digest)
-///   - Explicit ACK-loss recovery (`STATUS`) and safe pre-commit rollback
 pub struct Khp2HostEngine {
     pub session_id: u64,
     pub generation_id: u64,
-    pub active_root: DispatchGeneration,
+    pub root: ActiveDispatchRoot,
     pub staged: Option[Khp2StagedTx],
     pub journal: Vec[Khp2JournalEntry],
+    pub journal_cap: i64,
     pub committed_count: u64,
     pub aborted_count: u64,
     pub recovered_ack_count: u64,
@@ -233,26 +461,43 @@ pub struct Khp2HostEngine {
 
 impl Khp2HostEngine {
     pub fn new(session_id: u64, generation_id: u64, slot_count: i64) -> Khp2HostEngine {
-        let mut slots = Vec[u64].with_capacity(slot_count)
-        let mut i: i64 = 0
-        while i < slot_count {
-            slots.push(0) // initial epoch 0 across all slots
-            i += 1
-        }
+        return Khp2HostEngine.new_with_journal_cap(session_id, generation_id, slot_count, KHP2_JOURNAL_MAX_ENTRIES)
+    }
+
+    pub fn new_with_journal_cap(
+        session_id: u64,
+        generation_id: u64,
+        slot_count: i64,
+        journal_cap: i64,
+    ) -> Khp2HostEngine {
+        let cap = if journal_cap > 0 { journal_cap } else { KHP2_JOURNAL_MAX_ENTRIES }
         return Khp2HostEngine {
             session_id: session_id,
             generation_id: generation_id,
-            active_root: DispatchGeneration { epoch: 0, slot_impls: slots },
+            root: ActiveDispatchRoot.new(slot_count),
             staged: None,
             journal: Vec[Khp2JournalEntry].new(),
+            journal_cap: cap,
             committed_count: 0,
             aborted_count: 0,
             recovered_ack_count: 0,
         }
     }
 
+    pub fn active_epoch(self) -> u64 {
+        return self.root.active_epoch()
+    }
+
     pub fn snapshot_active_root(self) -> DispatchGeneration {
-        return self.active_root.clone_gen(self.active_root.epoch)
+        return self.root.clone_active_gen(self.root.active_epoch())
+    }
+
+    pub fn acquire_reader_pin(mut self) -> ReaderPin {
+        return self.root.acquire_pin()
+    }
+
+    pub fn release_reader_pin(mut self, pin: ReaderPin) -> Result[void, Khp2Error] {
+        return self.root.release_pin(pin)
     }
 
     fn find_journal_idx(self, tx_id: u64) -> i64 {
@@ -268,19 +513,56 @@ impl Khp2HostEngine {
         return -1
     }
 
-    fn append_journal(mut self, entry: Khp2JournalEntry) -> void {
+    /// Reserve journal capacity BEFORE publication.
+    /// NEVER evicts unacknowledged entries: only the oldest acknowledged entry
+    /// may be evicted; otherwise returns `Err(Khp2Error.JournalFull)`.
+    fn ensure_journal_capacity(mut self) -> Result[void, Khp2Error] {
+        if self.journal.len() < self.journal_cap {
+            return Ok(())
+        }
+        let mut evict_idx: i64 = -1
+        let mut i: i64 = 0
+        while i < self.journal.len() {
+            if self.journal[i].acknowledged {
+                evict_idx = i
+                break
+            }
+            i += 1
+        }
+        if evict_idx < 0 {
+            return Err(Khp2Error.JournalFull)
+        }
+        let _ = self.journal.remove(evict_idx)
+        return Ok(())
+    }
+
+    fn record_journal_pre_reserved(mut self, entry: Khp2JournalEntry) -> void {
         let existing = self.find_journal_idx(entry.tx_id)
         if existing >= 0 {
             self.journal.set(existing, entry)
             return
         }
-        if self.journal.len() >= KHP2_JOURNAL_MAX_ENTRIES {
-            self.journal.remove(0)
-        }
         self.journal.push(entry)
     }
 
+    /// Explicit broker acknowledgement allowing terminal journal compaction.
+    pub fn ack_tx(mut self, tx_id: u64, batch_digest: Digest256) -> Result[void, Khp2Error] {
+        let jidx = self.find_journal_idx(tx_id)
+        if jidx < 0 {
+            return Err(Khp2Error.InvalidState)
+        }
+        if !digest256_eq(self.journal[jidx].batch_digest, batch_digest) {
+            return Err(Khp2Error.DigestConflict)
+        }
+        let mut e = self.journal[jidx]
+        e.acknowledged = true
+        self.journal.set(jidx, e)
+        return Ok(())
+    }
+
     /// Stage a multi-function atomic patch without mutating `active_root`.
+    /// Rejects overwriting an existing staged transaction for another `tx_id`
+    /// (`StagingBusy`) and rejects journal exhaustion (`JournalFull`).
     pub fn begin_and_stage(
         mut self,
         tx_id: u64,
@@ -288,6 +570,7 @@ impl Khp2HostEngine {
         batch_digest: Digest256,
         move updates: Vec[Khp2TxUpdate],
     ) -> Result[void, Khp2Error] {
+        // 1. Check terminal journal first (idempotent replay vs digest conflict).
         let jidx = self.find_journal_idx(tx_id)
         if jidx >= 0 {
             if !digest256_eq(self.journal[jidx].batch_digest, batch_digest) {
@@ -295,15 +578,40 @@ impl Khp2HostEngine {
             }
             return Ok(())
         }
-        if expected_epoch != self.active_root.epoch {
+        // 2. Check existing `self.staged` BEFORE mutating anything!
+        let mut staged_hit = false
+        let mut staged_same_tx = false
+        let mut staged_same_digest = false
+        match self.staged {
+            Some(s) => {
+                staged_hit = true
+                staged_same_tx = s.tx_id == tx_id
+                staged_same_digest = digest256_eq(s.batch_digest, batch_digest)
+            },
+            None => {},
+        }
+        if staged_hit {
+            if staged_same_tx {
+                if !staged_same_digest {
+                    return Err(Khp2Error.DigestConflict)
+                }
+                return Ok(())
+            }
+            return Err(Khp2Error.StagingBusy)
+        }
+        // 3. Reserve journal capacity BEFORE staging/publication.
+        self.ensure_journal_capacity()?
+        // 4. Validate epoch & updates.
+        if expected_epoch != self.root.active_epoch() {
             return Err(Khp2Error.EpochMismatch)
         }
         if updates.len() == 0 {
             return Err(Khp2Error.InvalidPayload)
         }
+        let scount = self.root.slot_count()
         let mut i: i64 = 0
         while i < updates.len() {
-            if updates[i].slot_idx < 0 || updates[i].slot_idx >= self.active_root.slot_impls.len() {
+            if updates[i].slot_idx < 0 || updates[i].slot_idx >= scount {
                 return Err(Khp2Error.InvalidPayload)
             }
             i += 1
@@ -318,8 +626,9 @@ impl Khp2HostEngine {
         return Ok(())
     }
 
-    /// Commit staged batch via ONE atomic root swap.
-    /// Duplicate `(session, generation, tx_id, identical digest)` replays original ACK.
+    /// Commit staged batch via ONE atomic release-store root swap.
+    /// Pre-reserves journal capacity BEFORE the atomic switch so no fallible
+    /// operation remains between publication and journal recording.
     pub fn commit_batch(
         mut self,
         tx_id: u64,
@@ -338,8 +647,12 @@ impl Khp2HostEngine {
                 _ => return Err(Khp2Error.IndeterminateTransaction),
             }
         }
-        let next_epoch = self.active_root.epoch + 1
-        let mut next_gen = self.active_root.clone_gen(next_epoch)
+        // Pre-reserve journal slot BEFORE the atomic generation switch.
+        self.ensure_journal_capacity()?
+
+        let cur_epoch = self.root.active_epoch()
+        let next_epoch = cur_epoch + 1
+        let mut next_gen = self.root.clone_active_gen(next_epoch)
         let mut have_staged = false
         let mut digest_ok = false
         let mut epoch_ok = false
@@ -347,7 +660,7 @@ impl Khp2HostEngine {
             Some(s) => {
                 have_staged = true
                 digest_ok = s.tx_id == tx_id && digest256_eq(s.batch_digest, batch_digest)
-                epoch_ok = s.expected_epoch == expected_epoch && expected_epoch == self.active_root.epoch
+                epoch_ok = s.expected_epoch == expected_epoch && expected_epoch == cur_epoch
                 if digest_ok && epoch_ok {
                     let mut i: i64 = 0
                     while i < s.updates.len() {
@@ -362,20 +675,22 @@ impl Khp2HostEngine {
         if !have_staged { return Err(Khp2Error.InvalidState) }
         if !digest_ok { return Err(Khp2Error.DigestConflict) }
         if !epoch_ok { return Err(Khp2Error.EpochMismatch) }
-        // Single atomic root switch + pre-reserved journal completion entry.
-        self.active_root = move next_gen
+
+        // Infallible atomic release-store switch + pre-reserved unacked journal record.
+        let published_epoch = self.root.publish_next(move next_gen)
         self.staged = None
-        self.append_journal(Khp2JournalEntry {
+        self.record_journal_pre_reserved(Khp2JournalEntry {
             session_id: self.session_id,
             generation_id: self.generation_id,
             tx_id: tx_id,
             batch_digest: batch_digest,
             expected_epoch: expected_epoch,
-            committed_epoch: next_epoch,
+            committed_epoch: published_epoch,
             state: PatchState.Committed,
+            acknowledged: false,
         })
         self.committed_count += 1
-        return Ok(next_epoch)
+        return Ok(published_epoch)
     }
 
     /// Abort and roll back a staged (uncommitted) transaction. Leaves `active_root` untouched.
@@ -388,6 +703,7 @@ impl Khp2HostEngine {
             }
             return Ok(())
         }
+        self.ensure_journal_capacity()?
         let mut have_staged = false
         let mut digest_ok = false
         let mut exp_epoch: u64 = 0
@@ -402,14 +718,15 @@ impl Khp2HostEngine {
         if !have_staged { return Err(Khp2Error.InvalidState) }
         if !digest_ok { return Err(Khp2Error.DigestConflict) }
         self.staged = None
-        self.append_journal(Khp2JournalEntry {
+        self.record_journal_pre_reserved(Khp2JournalEntry {
             session_id: self.session_id,
             generation_id: self.generation_id,
             tx_id: tx_id,
             batch_digest: batch_digest,
             expected_epoch: exp_epoch,
-            committed_epoch: self.active_root.epoch,
+            committed_epoch: self.root.active_epoch(),
             state: PatchState.Aborted,
+            acknowledged: false,
         })
         self.aborted_count += 1
         return Ok(())
@@ -432,11 +749,11 @@ impl Khp2HostEngine {
                     if !digest256_eq(s.batch_digest, batch_digest) {
                         return Err(Khp2Error.DigestConflict)
                     }
-                    return Ok((PatchState.Staged, self.active_root.epoch))
+                    return Ok((PatchState.Staged, self.root.active_epoch()))
                 }
             },
             None => {},
         }
-        return Ok((PatchState.Indeterminate, self.active_root.epoch))
+        return Ok((PatchState.Indeterminate, self.root.active_epoch()))
     }
 }

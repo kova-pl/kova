@@ -43,6 +43,10 @@ import v2_jit.ctj2_protocol.{
     Ctj2InvokeReq,
     Ctj2HostQueryReq,
     Ctj2HostQueryResp,
+    Ctj2HygieneScope,
+    Ctj2Token,
+    Ctj2DiagLabel,
+    Ctj2Diagnostic,
     Ctj2InvokeResp,
     Ctj2PingPayload,
     Ctj2ResetPayload,
@@ -282,7 +286,46 @@ fn test_ctj2_round_trips() -> void {
     assert_eq(hq_resp_dec.present, 1)
     assert_eq(hq_resp_dec.observation.dependency_kind, 1)
 
-    // 5. INVOKE_RESP (plus verify tag-7 authority ref leak is REJECTED)
+    // 5. INVOKE_RESP with ALL 4 SDD-06 §4.6 variable vectors (hygiene, tokens, diagnostics, reads)
+    let mut hygiene = Vec[Ctj2HygieneScope].new()
+    hygiene.push(Ctj2HygieneScope {
+        scope_id: 0,
+        parent_id: 0,
+        flavor: 0,
+        definition_site: CtSourceSpan { source_digest: digest256_from_byte(50), byte_start: 0, byte_length: 4 },
+        expansion_ordinal: 0,
+    })
+    hygiene.push(Ctj2HygieneScope {
+        scope_id: 1,
+        parent_id: 0,
+        flavor: 3, // fresh generated scope: parent (0) < scope_id (1)
+        definition_site: CtSourceSpan { source_digest: digest256_from_byte(50), byte_start: 4, byte_length: 4 },
+        expansion_ordinal: 1,
+    })
+    let mut tokens = Vec[Ctj2Token].new()
+    tokens.push(Ctj2Token {
+        kind: 17,
+        flags: 1,
+        scope_id: 1,
+        origin: CtSourceSpan { source_digest: digest256_from_byte(50), byte_start: 10, byte_length: 3 },
+        spelling: "foo",
+    })
+    let mut labels = Vec[Ctj2DiagLabel].new()
+    labels.push(Ctj2DiagLabel {
+        span: CtSourceSpan { source_digest: digest256_from_byte(50), byte_start: 10, byte_length: 3 },
+        text: "defined here",
+    })
+    let mut notes = Vec[String].new()
+    notes.push("macro expansion note")
+    let mut diagnostics = Vec[Ctj2Diagnostic].new()
+    diagnostics.push(Ctj2Diagnostic {
+        severity: 1,
+        code: 901,
+        primary: CtSourceSpan { source_digest: digest256_from_byte(50), byte_start: 10, byte_length: 8 },
+        message: "comptime warning",
+        labels: move labels,
+        notes: move notes,
+    })
     let mut reads = Vec[CtReadDep].new()
     reads.push(dep)
     let inv_resp = Ctj2InvokeResp {
@@ -295,7 +338,10 @@ fn test_ctj2_round_trips() -> void {
         read_set_digest: digest256_from_byte(51),
         revision_id: 5,
         result: CtWireValue.from_i64(-12345),
-        reads: reads,
+        hygiene: move hygiene,
+        tokens: move tokens,
+        diagnostics: move diagnostics,
+        reads: move reads,
     }
     let inv_resp_b = ctj2_encode_invoke_resp(inv_resp) catch {
         assert_msg(false, "encode INVOKE_RESP failed"); return
@@ -305,8 +351,52 @@ fn test_ctj2_round_trips() -> void {
     }
     assert_eq(ct_status_code(inv_resp_dec.status), 0)
     assert_eq(inv_resp_dec.fuel_used, 312)
+    assert_eq(inv_resp_dec.hygiene.len(), 2)
+    assert_eq(inv_resp_dec.hygiene[1].parent_id, 0)
+    assert_eq(inv_resp_dec.hygiene[1].scope_id, 1)
+    assert_eq(inv_resp_dec.tokens.len(), 1)
+    assert_eq(inv_resp_dec.tokens[0].spelling, "foo")
+    assert_eq(inv_resp_dec.diagnostics.len(), 1)
+    assert_eq(inv_resp_dec.diagnostics[0].message, "comptime warning")
+    assert_eq(inv_resp_dec.diagnostics[0].labels.len(), 1)
+    assert_eq(inv_resp_dec.diagnostics[0].labels[0].text, "defined here")
+    assert_eq(inv_resp_dec.diagnostics[0].notes.len(), 1)
+    assert_eq(inv_resp_dec.diagnostics[0].notes[0], "macro expansion note")
     assert_eq(inv_resp_dec.reads.len(), 1)
 
+    // Trailing byte after the 4 variable vectors MUST be rejected!
+    let mut inv_resp_trailing = Vec[u8].new()
+    for i in 0..inv_resp_b.len() { inv_resp_trailing.push(inv_resp_b[i]) }
+    inv_resp_trailing.push(0x99)
+    assert_msg(ctj2_decode_invoke_resp(inv_resp_trailing).is_err(), "must reject trailing bytes in INVOKE_RESP")
+
+    // Invalid generated hygiene scope order (parent_id >= scope_id) MUST be rejected!
+    let mut bad_hygiene = Vec[Ctj2HygieneScope].new()
+    bad_hygiene.push(Ctj2HygieneScope {
+        scope_id: 2,
+        parent_id: 5,
+        flavor: 3,
+        definition_site: CtSourceSpan.empty(),
+        expansion_ordinal: 1,
+    })
+    let bad_scope_resp = Ctj2InvokeResp {
+        status: CtTerminalStatus.Success,
+        peak_depth: 1,
+        fuel_used: 1,
+        peak_scratch_bytes: 0,
+        trap_code: 0,
+        primary_span: CtSourceSpan.empty(),
+        read_set_digest: digest256_zero(),
+        revision_id: 1,
+        result: CtWireValue.unit(),
+        hygiene: move bad_hygiene,
+        tokens: Vec[Ctj2Token].new(),
+        diagnostics: Vec[Ctj2Diagnostic].new(),
+        reads: Vec[CtReadDep].new(),
+    }
+    assert_msg(ctj2_encode_invoke_resp(bad_scope_resp).is_err(), "must reject invalid hygiene scope order")
+
+    // Tag-7 authority leak MUST be rejected!
     let leak_resp = Ctj2InvokeResp {
         status: CtTerminalStatus.Success,
         peak_depth: 1,
@@ -317,6 +407,9 @@ fn test_ctj2_round_trips() -> void {
         read_set_digest: digest256_zero(),
         revision_id: 1,
         result: CtWireValue { tag: 7, flags: 0, payload: Vec[u8].new() },
+        hygiene: Vec[Ctj2HygieneScope].new(),
+        tokens: Vec[Ctj2Token].new(),
+        diagnostics: Vec[Ctj2Diagnostic].new(),
         reads: Vec[CtReadDep].new(),
     }
     assert_msg(ctj2_encode_invoke_resp(leak_resp).is_err(), "must reject tag-7 authority leak")
@@ -434,26 +527,27 @@ fn base_env(mode: CtDispatchMode) -> CtDispatchEnv {
 }
 
 fn test_five_tier_dispatch_and_fuel_parity() -> void {
-    // T0_ConstFold
-    let mut p0 = base_plan()
-    p0.is_pure_const_foldable = true
-    p0.semantic_op_count = 4
-    let d0 = select_ct_tier(base_env(CtDispatchMode.Auto), p0)
+    // T0_SemanticCache (authorized validated semantic cache hit)
+    let p_scalar = base_plan()
+    let mut e0 = base_env(CtDispatchMode.Auto)
+    e0.semantic_cache_hit = true
+    let d0 = select_ct_tier(e0, p_scalar)
     assert(d0.ok)
-    assert_eq(ct_tier_id(d0.tier), ct_tier_id(CtTier.T0_ConstFold))
+    assert_eq(ct_tier_id(d0.tier), ct_tier_id(CtTier.T0_SemanticCache))
 
-    // T1_Interpreter
-    let p1 = base_plan()
-    let d1 = select_ct_tier(base_env(CtDispatchMode.Auto), p1)
+    // T1_InlineInterpreter (pure scalar <= 64 ops)
+    let d1 = select_ct_tier(base_env(CtDispatchMode.Auto), p_scalar)
     assert(d1.ok)
-    assert_eq(ct_tier_id(d1.tier), ct_tier_id(CtTier.T1_Interpreter))
+    assert_eq(ct_tier_id(d1.tier), ct_tier_id(CtTier.T1_InlineInterpreter))
 
-    // T2_CachedSemantic
-    let mut e2 = base_env(CtDispatchMode.Auto)
-    e2.semantic_cache_hit = true
-    let d2 = select_ct_tier(e2, p1)
+    // T2_Interpreter (ordinary CT evaluation below native break-even)
+    let mut p2 = base_plan()
+    p2.semantic_op_count = 200
+    p2.estimated_dynamic_ops = 200
+    p2.has_host_queries = true
+    let d2 = select_ct_tier(base_env(CtDispatchMode.Auto), p2)
     assert(d2.ok)
-    assert_eq(ct_tier_id(d2.tier), ct_tier_id(CtTier.T2_CachedSemantic))
+    assert_eq(ct_tier_id(d2.tier), ct_tier_id(CtTier.T2_Interpreter))
 
     // T3_SandboxedCtJit (heavy loop exceeding break-even)
     let mut p3 = base_plan()
@@ -467,12 +561,26 @@ fn test_five_tier_dispatch_and_fuel_parity() -> void {
     assert(d3.ok)
     assert_eq(ct_tier_id(d3.tier), ct_tier_id(CtTier.T3_SandboxedCtJit))
 
-    // Fail-closed under Require when confinement not verified
+    // Finding #7 regression: `mode == Require` checks confinement/target eligibility
+    // BEFORE any scalar inline shortcut — even for a tiny 4-op const-foldable plan!
+    let mut p_tiny = base_plan()
+    p_tiny.is_pure_const_foldable = true
+    p_tiny.semantic_op_count = 4
     let mut e_unconf = base_env(CtDispatchMode.Require)
     e_unconf.confinement_verified = false
-    let d_fail = select_ct_tier(e_unconf, p3)
-    assert(!d_fail.ok)
-    assert_eq(ct_status_code(d_fail.failure_status), ct_status_code(CtTerminalStatus.SandboxViolation))
+    let d_tiny_fail = select_ct_tier(e_unconf, p_tiny)
+    assert_msg(!d_tiny_fail.ok, "Require mode MUST fail closed even for tiny scalar plan when unconfined")
+    assert_eq(ct_status_code(d_tiny_fail.failure_status), ct_status_code(CtTerminalStatus.SandboxViolation))
+
+    let mut p_tiny_unsup = p_tiny
+    p_tiny_unsup.native_supported = false
+    let d_tiny_unsup = select_ct_tier(base_env(CtDispatchMode.Require), p_tiny_unsup)
+    assert_msg(!d_tiny_unsup.ok, "Require mode MUST fail closed even for tiny scalar plan when native unsupported")
+    assert_eq(ct_status_code(d_tiny_unsup.failure_status), ct_status_code(CtTerminalStatus.Unsupported))
+
+    let d_tiny_req_ok = select_ct_tier(base_env(CtDispatchMode.Require), p_tiny)
+    assert(d_tiny_req_ok.ok)
+    assert_eq(ct_tier_id(d_tiny_req_ok.tier), ct_tier_id(CtTier.T3_SandboxedCtJit))
 
     // T4_ExplicitTrustedPlugin: untrusted fails closed, trusted routes T4
     let mut p4 = base_plan()
@@ -596,6 +704,8 @@ fn test_caches_and_worker_pool_state_machine() -> void {
         key: sk1,
         value: CtWireValue.from_i64(1),
         fuel_used: 10,
+        peak_depth: 1,
+        output_bytes: 8,
         read_set_digest: digest256_from_byte(99),
         reads: Vec[CtReadDep].new(),
     }
@@ -603,18 +713,37 @@ fn test_caches_and_worker_pool_state_machine() -> void {
     assert(pool.semantic_cache.insert_if_cacheable(CtTerminalStatus.Success, SemanticCacheEntry {
         key: sk1,
         value: CtWireValue.from_i64(7),
-        fuel_used: 10,
+        fuel_used: 500,
+        peak_depth: 12,
+        output_bytes: 64,
         read_set_digest: digest256_from_byte(99),
         reads: Vec[CtReadDep].new(),
     }))
-    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(99), 100).is_some())
+    // Default (0, 0) normalizes to (1_000_000, 128) and hits!
+    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(99), 0, 0, 1024).is_some())
     // Mismatched read-set invalidates semantic cache lookup
-    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(88), 100).is_none())
+    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(88), 0, 0, 1024).is_none())
+    // Finding #8 regression: tighter fuel, depth, or output limits MUST miss!
+    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(99), 499, 0, 1024).is_none())
+    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(99), 500, 11, 1024).is_none())
+    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(99), 500, 12, 63).is_none())
+    // Entry exceeding default fuel (1_000_000) MUST miss when caller passes `fuel = 0` (NOT unlimited!)
+    assert(pool.semantic_cache.insert_if_cacheable(CtTerminalStatus.Success, SemanticCacheEntry {
+        key: sk2,
+        value: CtWireValue.from_i64(9),
+        fuel_used: 1000001,
+        peak_depth: 2,
+        output_bytes: 8,
+        read_set_digest: digest256_from_byte(99),
+        reads: Vec[CtReadDep].new(),
+    }))
+    assert_msg(pool.semantic_cache.lookup(sk2, digest256_from_byte(99), 0, 0, 0).is_none(), "fuel=0 must normalize to 1M, not unlimited")
+    assert(pool.semantic_cache.lookup(sk2, digest256_from_byte(99), 2000000, 0, 0).is_some())
 
     let idx = pool.spawn_slot(digest256_from_byte(10)) catch { assert_msg(false, "spawn"); return }
     assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Spawning))
-    // Illegal jump Spawning -> Idle rejected
-    assert(pool.begin_execute(idx).is_err())
+    // Illegal jump Spawning -> Executing rejected
+    assert(pool.begin_execute(idx, 1).is_err())
     assert(pool.begin_handshake(idx).is_ok())
     assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Handshaking))
     // Unverified confinement MUST poison slot and fail closed!
@@ -623,7 +752,7 @@ fn test_caches_and_worker_pool_state_machine() -> void {
     let _ = pool.reap_slot(idx)
     assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Reaped))
 
-    // Respawn fresh generation and run full happy path + LRU eviction + poison-and-reap
+    // Respawn fresh generation and run full happy path + pinned-image LRU guard
     let gen2 = pool.respawn_slot(idx, digest256_from_byte(10)) catch { assert_msg(false, "respawn"); return }
     assert_msg(gen2 > 1, "respawn must increment generation")
     assert(pool.begin_handshake(idx).is_ok())
@@ -634,26 +763,42 @@ fn test_caches_and_worker_pool_state_machine() -> void {
     let img1_hit = pool.install_image(idx, ck, 4096) catch { assert_msg(false, "hit img1"); return }
     assert_eq(img1, img1_hit)
 
-    // Inserting 2 more 4096B images into 8192B cap triggers LRU eviction
     let ck2 = digest256_from_byte(21)
     let ck3 = digest256_from_byte(22)
-    assert(pool.install_image(idx, ck2, 4096).is_ok())
-    assert(pool.install_image(idx, ck3, 4096).is_ok())
-    assert(pool.native_cache.evictions >= 1)
+    let img2 = pool.install_image(idx, ck2, 4096) catch { assert_msg(false, "install img2"); return }
 
-    let inv = pool.begin_execute(idx) catch { assert_msg(false, "begin_execute"); return }
+    // Finding #9 regression: pin img1 by executing it; inserting img3 into full 8192B cache
+    // MUST evict unpinned img2 (NEVER older-but-pinned img1!).
+    let inv = pool.begin_execute(idx, img1) catch { assert_msg(false, "begin_execute"); return }
     assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Executing))
+    assert_eq(pool.native_cache.image_pin_count(gen2, img1), 1)
     // Double-execute while Executing is rejected
-    assert(pool.begin_execute(idx).is_err())
+    assert(pool.begin_execute(idx, img1).is_err())
+
+    // Simulate cache pressure while img1 is actively executing:
+    let mut cache_evicted = pool.native_cache.evict_lru_one()
+    assert_msg(cache_evicted, "should evict unpinned img2")
+    assert_msg(pool.native_cache.contains_image(gen2, img1), "pinned img1 MUST NOT be evicted")
+    assert_msg(!pool.native_cache.contains_image(gen2, img2), "unpinned img2 should have been evicted")
+
+    // Re-insert img2 directly into cache while Executing, pin it too -> evict MUST fail!
+    assert(pool.native_cache.insert(gen2, ck2, 99, 4096))
+    assert(pool.native_cache.pin_image(gen2, 99))
+    assert_msg(!pool.native_cache.evict_lru_one(), "must refuse to evict when all images are pinned")
+    assert_msg(!pool.native_cache.insert(gen2, ck3, 100, 4096), "insert must reject when cache is full of pinned images")
+    assert(pool.native_cache.unpin_image(gen2, 99))
+
+    // Complete execution -> unpins img1
     assert(pool.complete_execute(idx, inv, true).is_ok())
+    assert_eq(pool.native_cache.image_pin_count(gen2, img1), 0)
     assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Idle))
 
     // Poison during execution -> Reaped purges worker-local native cache
-    let inv2 = pool.begin_execute(idx) catch { assert_msg(false, "begin_execute 2"); return }
+    let inv2 = pool.begin_execute(idx, img1) catch { assert_msg(false, "begin_execute 2"); return }
     let _ = inv2
     assert(pool.poison_slot(idx, "simulated trap/cancel").is_ok())
     assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Poisoned))
-    assert(pool.begin_execute(idx).is_err())
+    assert(pool.begin_execute(idx, img1).is_err())
     let reclaimed = pool.reap_slot(idx) catch { assert_msg(false, "reap"); return }
     assert_eq(reclaimed, 8192)
     assert_eq(pool.native_cache.used_code_bytes, 0)

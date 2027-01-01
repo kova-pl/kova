@@ -137,17 +137,30 @@ pub fn ct_is_t1_scalar_fast(plan: CtEvalPlan) -> bool {
         && !plan.is_workspace_plugin
 }
 
-/// Five-tier dispatch policy:
-///   T0_ConstFold -> trivial pure constant fold
-///   T1_Interpreter -> pure scalar <= 64 ops, no loops/recursion/queries/tokens
-///   T2_CachedSemantic -> authorized semantic cache hit (or interpreter fallback)
-///   T3_SandboxedCtJit -> heavy/repeated/loop/macro/derive with verified OS confinement
-///   T4_ExplicitTrustedPlugin -> explicitly trusted workspace plugin with T4 confinement
+/// Normalize fuel/depth budgets so `0` always resolves to the default schedule
+/// cap (never treated as unlimited).
+pub fn normalize_fuel_budget(fuel_budget: u64) -> u64 {
+    return if fuel_budget == 0 { CT_DEFAULT_MAX_FUEL } else { fuel_budget }
+}
+
+pub fn normalize_depth_budget(depth_budget: u32) -> u32 {
+    return if depth_budget == 0 { CT_DEFAULT_MAX_DEPTH } else { depth_budget }
+}
+
+/// Five-tier dispatch policy strictly matching SDD-06 §4.9 precedence:
+///   T0_SemanticCache         - authorized validated semantic cache hit
+///   T1_InlineInterpreter     - pure scalar <= 64 ops, no loops/recursion/queries/tokens
+///   T2_Interpreter           - ordinary CT evaluation below native break-even
+///   T3_SandboxedCtJit        - heavy/repeated/loop/macro/derive (or mode=Require)
+///   T4_ExplicitTrustedPlugin - explicitly trusted confined workspace plugin
+///
+/// In `Require` mode, mandatory native confinement & target eligibility are
+/// evaluated BEFORE any scalar/inline shortcut.
 pub fn select_ct_tier(env: CtDispatchEnv, plan: CtEvalPlan) -> CtDispatchDecision {
     if !env.is_authorized {
         return CtDispatchDecision {
             ok: false,
-            tier: CtTier.T1_Interpreter,
+            tier: CtTier.T1_InlineInterpreter,
             failure_status: CtTerminalStatus.SandboxViolation,
             reason: "unauthorized CT invocation",
         }
@@ -156,9 +169,9 @@ pub fn select_ct_tier(env: CtDispatchEnv, plan: CtEvalPlan) -> CtDispatchDecisio
     if env.semantic_cache_hit {
         return CtDispatchDecision {
             ok: true,
-            tier: CtTier.T2_CachedSemantic,
+            tier: CtTier.T0_SemanticCache,
             failure_status: CtTerminalStatus.Success,
-            reason: "authorized semantic cache hit",
+            reason: "authorized validated semantic cache hit",
         }
     }
 
@@ -179,20 +192,11 @@ pub fn select_ct_tier(env: CtDispatchEnv, plan: CtEvalPlan) -> CtDispatchDecisio
         }
     }
 
-    if plan.is_pure_const_foldable && ct_is_t1_scalar_fast(plan) && plan.semantic_op_count <= 8 {
-        return CtDispatchDecision {
-            ok: true,
-            tier: CtTier.T0_ConstFold,
-            failure_status: CtTerminalStatus.Success,
-            reason: "trivial pure constant fold",
-        }
-    }
-
     match env.mode {
         CtDispatchMode.Off => {
             return CtDispatchDecision {
                 ok: true,
-                tier: CtTier.T1_Interpreter,
+                tier: if ct_is_t1_scalar_fast(plan) { CtTier.T1_InlineInterpreter } else { CtTier.T2_Interpreter },
                 failure_status: CtTerminalStatus.Success,
                 reason: "native CT-JIT mode off",
             }
@@ -200,7 +204,8 @@ pub fn select_ct_tier(env: CtDispatchEnv, plan: CtEvalPlan) -> CtDispatchDecisio
         _ => {},
     }
 
-    // Disqualifying host/build conditions
+    // Check disqualifying host/build/confinement conditions BEFORE any scalar
+    // fast-path shortcut so `mode == Require` always fails closed!
     let mut disq_reason = ""
     let mut disq_status = CtTerminalStatus.RuntimeUnavailable
     if env.is_bootstrap {
@@ -227,7 +232,7 @@ pub fn select_ct_tier(env: CtDispatchEnv, plan: CtEvalPlan) -> CtDispatchDecisio
             },
             _ => CtDispatchDecision {
                 ok: true,
-                tier: CtTier.T1_Interpreter,
+                tier: if ct_is_t1_scalar_fast(plan) { CtTier.T1_InlineInterpreter } else { CtTier.T2_Interpreter },
                 failure_status: CtTerminalStatus.Success,
                 reason: disq_reason,
             },
@@ -249,9 +254,9 @@ pub fn select_ct_tier(env: CtDispatchEnv, plan: CtEvalPlan) -> CtDispatchDecisio
     if ct_is_t1_scalar_fast(plan) {
         return CtDispatchDecision {
             ok: true,
-            tier: CtTier.T1_Interpreter,
+            tier: CtTier.T1_InlineInterpreter,
             failure_status: CtTerminalStatus.Success,
-            reason: "pure scalar below fast-path threshold",
+            reason: "pure scalar inline fast-path",
         }
     }
 
@@ -267,9 +272,9 @@ pub fn select_ct_tier(env: CtDispatchEnv, plan: CtEvalPlan) -> CtDispatchDecisio
 
     return CtDispatchDecision {
         ok: true,
-        tier: CtTier.T1_Interpreter,
+        tier: CtTier.T2_Interpreter,
         failure_status: CtTerminalStatus.Success,
-        reason: "below native break-even threshold",
+        reason: "ordinary interpreter below native break-even threshold",
     }
 }
 

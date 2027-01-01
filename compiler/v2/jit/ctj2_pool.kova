@@ -45,6 +45,8 @@ pub struct SemanticCacheEntry {
     pub key: Digest256,
     pub value: CtWireValue,
     pub fuel_used: u64,
+    pub peak_depth: u32,
+    pub output_bytes: u64,
     pub read_set_digest: Digest256,
     pub reads: Vec[CtReadDep],
 }
@@ -90,13 +92,19 @@ impl SemanticResultCache {
         return true
     }
 
-    /// Revalidate read-set digest and budget before returning a cached semantic result.
+    /// Revalidate read-set digest and normalized fuel/depth/output limits before
+    /// returning a cached semantic result. `0` for fuel/depth normalizes to the
+    /// default schedule cap (`1_000_000` / `128`), NEVER unlimited.
     pub fn lookup(
         mut self,
         key: Digest256,
         expected_read_set_digest: Digest256,
         fuel_budget: u64,
+        depth_budget: u32,
+        max_output_bytes: u64,
     ) -> Option[CtWireValue] {
+        let eff_fuel = normalize_fuel_budget(fuel_budget)
+        let eff_depth = normalize_depth_budget(depth_budget)
         let mut i: i64 = 0
         while i < self.entries.len() {
             if digest256_eq(self.entries[i].key, key) {
@@ -104,7 +112,15 @@ impl SemanticResultCache {
                     self.misses += 1
                     return None
                 }
-                if fuel_budget > 0 && self.entries[i].fuel_used > fuel_budget {
+                if self.entries[i].fuel_used > eff_fuel {
+                    self.misses += 1
+                    return None
+                }
+                if self.entries[i].peak_depth > eff_depth {
+                    self.misses += 1
+                    return None
+                }
+                if max_output_bytes > 0 && self.entries[i].output_bytes > max_output_bytes {
                     self.misses += 1
                     return None
                 }
@@ -164,7 +180,7 @@ pub struct NativeCodeEntry {
     pub image_id: u64,
     pub code_bytes: u64,
     pub last_used_tick: u64,
-    pub pinned: bool,
+    pub pin_count: u32,
 }
 
 pub struct NativeCodeCache {
@@ -207,12 +223,65 @@ impl NativeCodeCache {
         return None
     }
 
+    pub fn contains_image(self, worker_gen: u64, image_id: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries[i].worker_generation == worker_gen && self.entries[i].image_id == image_id {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn pin_image(mut self, worker_gen: u64, image_id: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries[i].worker_generation == worker_gen && self.entries[i].image_id == image_id {
+                let mut e = self.entries[i]
+                e.pin_count += 1
+                self.entries.set(i, e)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn unpin_image(mut self, worker_gen: u64, image_id: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries[i].worker_generation == worker_gen && self.entries[i].image_id == image_id {
+                let mut e = self.entries[i]
+                if e.pin_count > 0 {
+                    e.pin_count -= 1
+                }
+                self.entries.set(i, e)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn image_pin_count(self, worker_gen: u64, image_id: u64) -> u32 {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries[i].worker_generation == worker_gen && self.entries[i].image_id == image_id {
+                return self.entries[i].pin_count
+            }
+            i += 1
+        }
+        return 0
+    }
+
     pub fn evict_lru_one(mut self) -> bool {
         let mut best: i64 = -1
         let mut best_tick: u64 = 0xFFFFFFFFFFFFFFFF
         let mut i: i64 = 0
         while i < self.entries.len() {
-            if !self.entries[i].pinned && self.entries[i].last_used_tick < best_tick {
+            // NEVER evict any pinned / actively executing image.
+            if self.entries[i].pin_count == 0 && self.entries[i].last_used_tick < best_tick {
                 best_tick = self.entries[i].last_used_tick
                 best = i
             }
@@ -244,7 +313,7 @@ impl NativeCodeCache {
             image_id: image_id,
             code_bytes: code_bytes,
             last_used_tick: self.tick,
-            pinned: false,
+            pin_count: 0,
         })
         self.used_code_bytes += code_bytes
         return true
@@ -287,6 +356,7 @@ pub struct CtWorkerSlot {
     pub state: CtWorkerState,
     pub confinement_verified: bool,
     pub active_invocation: u64,
+    pub active_image_id: u64,
     pub completed_calls: u64,
     pub poison_code: u32,
     pub policy_digest: Digest256,
@@ -327,6 +397,7 @@ impl CtWorkerPool {
             state: CtWorkerState.Spawning,
             confinement_verified: false,
             active_invocation: 0,
+            active_image_id: 0,
             completed_calls: 0,
             poison_code: 0,
             policy_digest: policy_digest,
@@ -395,7 +466,9 @@ impl CtWorkerPool {
         return Ok(img_id)
     }
 
-    pub fn begin_execute(mut self, idx: i64) -> Result[u64, CtPoolError] {
+    /// Transition `Idle -> Executing`, pinning `(generation, image_id)` against
+    /// LRU eviction for the full execution + scrub window.
+    pub fn begin_execute(mut self, idx: i64, image_id: u64) -> Result[u64, CtPoolError] {
         if idx < 0 || idx >= self.slots.len() { return Err(CtPoolError.SlotOutOfRange) }
         let mut s = self.slots[idx]
         match s.state {
@@ -407,9 +480,13 @@ impl CtWorkerPool {
         if !s.confinement_verified {
             return Err(CtPoolError.ConfinementNotVerified)
         }
+        if !self.native_cache.pin_image(s.generation, image_id) {
+            return Err(CtPoolError.ImageRejected)
+        }
         let inv = self.next_invocation
         self.next_invocation += 1
         s.active_invocation = inv
+        s.active_image_id = image_id
         s.state = CtWorkerState.Executing
         self.slots.set(idx, s)
         return Ok(inv)
@@ -427,6 +504,10 @@ impl CtWorkerPool {
             s.poison_code = 2 // invocation_id mismatch
             self.slots.set(idx, s)
             return Err(CtPoolError.GenerationMismatch)
+        }
+        if s.active_image_id != 0 {
+            let _ = self.native_cache.unpin_image(s.generation, s.active_image_id)
+            s.active_image_id = 0
         }
         s.active_invocation = 0
         s.completed_calls += 1
@@ -469,6 +550,7 @@ impl CtWorkerPool {
         s.state = CtWorkerState.Reaped
         s.confinement_verified = false
         s.active_invocation = 0
+        s.active_image_id = 0
         self.slots.set(idx, s)
         return Ok(reclaimed)
     }
@@ -487,6 +569,7 @@ impl CtWorkerPool {
         s.state = CtWorkerState.Spawning
         s.confinement_verified = false
         s.active_invocation = 0
+        s.active_image_id = 0
         s.completed_calls = 0
         s.poison_code = 0
         s.policy_digest = policy_digest
