@@ -71,7 +71,7 @@ class Rfc05RtsActivationTests(unittest.TestCase):
             self.assertFalse(list(cache.rglob("pkg-nodes/*.hex")))
 
             verify = self.run_kova(root, "test", source, "--affected", "--verify-rts", "--json")
-            self.assertEqual(verify["total_tests"], 6)
+            self.assertEqual(verify["total_tests"], 7)
             self.assertEqual(verify["false_negatives"], 0)
             self.assertTrue(verify["gate_passed"])
             self.assertEqual(len(list(cache.rglob("pkg-nodes/*.hex"))), 1)

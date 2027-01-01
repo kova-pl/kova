@@ -763,6 +763,31 @@ fn x64_is_ptr_val(cur: CbpirCursor, tid: u32) -> bool {
     return t.kind == CBPIR_TY_PTR || t.kind == CBPIR_TY_PTR_MUT || t.kind == CBPIR_TY_REF
 }
 
+fn lower_defer_block_isolated[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
+                                               defer_blk: u32) -> Result[void, DirectError] {
+    // A single defer block may be emitted at multiple exits (early returns,
+    // breaks, and fallthrough). Keep its SSA cache local to this emission so
+    // side-effecting ops (such as Drop calls) are not elided on later exits.
+    let saved_ssa = DomainVec[Option[X64Val]].try_with_capacity(ctx.ssa_vals.len()) catch {
+        return Err(DirectError.Encode("oom x64 defer ssa snapshot"))
+    }
+    for si in 0..ctx.ssa_vals.len() {
+        saved_ssa.push(ctx.ssa_vals.index_get(si))
+    }
+    defer {
+        let mut sv = ctx.ssa_vals
+        for si in 0..saved_ssa.len() {
+            sv.index_set(si, saved_ssa.index_get(si))
+        }
+        saved_ssa.drop()
+    }
+    let saved_term = ctx.is_terminated()
+    ctx.set_terminated(false)
+    let _ = lower_structured_block(ctx, call_em, defer_blk, false)?
+    ctx.set_terminated(saved_term)
+    return Ok(void)
+}
+
 fn emit_cleanups_to[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, target_depth: i64,
                                      error_slot: Option[i64]) -> Result[void, DirectError] {
     let mut i = ctx.cleanups.len()
@@ -780,16 +805,10 @@ fn emit_cleanups_to[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, target_depth
                 let Some(err_s) = error_slot else { continue }
                 let skip_lbl = ctx.code.new_label()
                 branch_tag(ctx, ctx.ret_type, err_s, 1, skip_lbl)?
-                let saved_term = ctx.is_terminated()
-                ctx.set_terminated(false)
-                let _ = lower_structured_block(ctx, call_em, ent.defer_block, false)?
-                ctx.set_terminated(saved_term)
+                lower_defer_block_isolated(ctx, call_em, ent.defer_block)?
                 ctx.code.bind_label(skip_lbl)
             } else {
-                let saved_term = ctx.is_terminated()
-                ctx.set_terminated(false)
-                let _ = lower_structured_block(ctx, call_em, ent.defer_block, false)?
-                ctx.set_terminated(saved_term)
+                lower_defer_block_isolated(ctx, call_em, ent.defer_block)?
             }
         }
     }
