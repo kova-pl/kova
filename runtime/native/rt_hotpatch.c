@@ -1110,19 +1110,18 @@ static bool hp_rev3_cleanup_ctx(keel_dev_ctx_t *ctx);
 void keel_hp_shutdown(keel_dev_ctx_t *ctx, const char *uds_path) {
     if (!ctx) return;
     hp_drop_client_and_rollback(ctx);
-    if (!hp_rev3_cleanup_ctx(ctx)) {
-        /* Drain timed out while rev-3 operations remain active: leave
-         * ctx->exports, blocks, and slabs intact rather than risking UAF. */
-        if (ctx->listen_fd >= 0) close(ctx->listen_fd);
-        ctx->listen_fd = -1;
-        return;
-    }
     if (ctx->listen_fd >= 0) close(ctx->listen_fd);
     ctx->listen_fd = -1;
     if (ctx->lock_fd >= 0) {
         if (uds_path && uds_path[0]) unlink(uds_path);
         close(ctx->lock_fd);
         ctx->lock_fd = -1;
+    }
+    if (!hp_rev3_cleanup_ctx(ctx)) {
+        /* Drain timed out while rev-3 operations remain active: listener and
+         * socket lock are released above, while ctx->exports, blocks, and
+         * slabs stay intact rather than risking UAF. */
+        return;
     }
     while (ctx->blocks) {
         struct hp_block *b = ctx->blocks;
