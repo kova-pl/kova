@@ -1361,46 +1361,15 @@ fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) 
             fpaths.push(f.path)
             fi += 1
         }
-        // Per-package ephemeral scratch ArenaMgr for HIR->CBPIR emission:
-        // destroys all temporary CbpirInternPool / PodBuilder / coro-split buffers
-        // immediately after serializing the owned CBPIR blob instead of retaining
-        // 39 packages of temporaries in the long-lived worker arena!
-        // Per-package ephemeral arena (destroyed right after serializing the owned
-        // CBPIR blob): monolithic packages (e.g. 425-module stage1) strand 123
-        // per-expr/stmt/match DomainVec/DomainMap bump-arena temps across pods and
-        // exceed the 512 MiB pass budget even with CbpirInternPool pre-sizing.
+        // Both the normal and coroutine serializers allocate their final
+        // buffer independently. Only diagnostics borrow the encoding region.
         let cbpir_region = ScopeArena.new_package("qdag.cbpir.encode")
-        let mut enc_ok = false
-        let mut enc_err_raw = ""
-        let mut enc_blob = DomainBytes.owned_with_capacity(0) catch { DomainBytes.new() }
-        enc_blob.drop()
-        with (mem: cbpir_region.mgr()) {
-            match query_encode_with_plan(nh, fpaths, shared.emit_contracts, inp.pco) {
-                Ok(b) => {
-                    enc_ok = true
-                    enc_blob = b
-                },
-                Err(e) => {
-                    enc_err_raw = e
-                },
-            }
+        let encoded = with (mem: cbpir_region.mgr()) {
+            query_encode_with_plan(nh, fpaths, shared.emit_contracts, inp.pco)
         }
-        let enc_err = if enc_ok { "" } else { copy_string(enc_err_raw) }
-        if enc_ok && enc_blob.is_arena_backed() {
-            match DomainBytes.owned_with_capacity(enc_blob.len()) {
-                Ok(detached) => {
-                    match detached.append_bytes(enc_blob) {
-                        Ok(_) => { enc_blob = detached },
-                        Err(_) => { detached.drop(); enc_ok = false },
-                    }
-                },
-                Err(_) => { enc_ok = false },
-            }
-        }
-        cbpir_region.close()
-
-        if enc_ok {
-            let blob = enc_blob
+        if let Ok(blob) = encoded {
+            assert_msg(!blob.is_arena_backed(), "CBPIR serializer returned scoped storage")
+            cbpir_region.close()
             let cdigest = query_hash_bytes_fnv64(blob)
             cbpir_len = blob.len()
             if shared.has_lower_cb {
@@ -1468,7 +1437,9 @@ fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) 
                 be_out.cgu_handles = cgus
             }
         } else {
-            be_out.backend_error = if str_eq(enc_err, "") { "dag: cbpir encode failed" } else { enc_err }
+            if let Err(msg) = encoded {
+                be_out.backend_error = if str_eq(msg, "") { "dag: cbpir encode failed" } else { copy_string(msg) }
+            }
         }
         }
     }
