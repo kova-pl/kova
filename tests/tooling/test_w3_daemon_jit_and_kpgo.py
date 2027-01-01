@@ -86,7 +86,8 @@ class W3RuntimeDaemonJitKpgoTests(unittest.TestCase):
         proc = subprocess.run([str(bin_path)], text=True, capture_output=True, timeout=60)
         self.assertEqual(proc.returncode, 0, f"kova_hotpatch_v2 failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("KHP2-rev3", proc.stdout)
-        self.assertIn("torn=0 OK", proc.stdout)
+        self.assertIn("torn=0", proc.stdout)
+        self.assertIn("token_exhaust+drain OK", proc.stdout)
 
     def test_daemon_allow_replace_zero_fails_closed_and_status_pid(self) -> None:
         if not KOVA_BIN.is_file():
@@ -255,6 +256,75 @@ class W3RuntimeDaemonJitKpgoTests(unittest.TestCase):
             self.assertFalse(doc2["profile_partial"], doc2)
             self.assertIn("matched_edges", doc2["overall"])
             self.assertIsInstance(doc2["overall"]["matched_edges"], int)
+
+    def test_thin_client_allow_replace_zero_fails_closed(self) -> None:
+        thin_bin = BUILD_DIR / "kova-thin"
+        if not thin_bin.is_file():
+            self.skipTest(f"kova-thin not built at {thin_bin}")
+        with tempfile.TemporaryDirectory(prefix="kova-w3-thin-") as td:
+            td_path = Path(td)
+            cache = td_path / "cache"
+            sock = td_path / "missing.sock"
+            src = td_path / "hello.kova"
+            src.write_text("fn main() -> i32 { return 0 }\n", encoding="utf-8")
+            env = _clean_env(
+                cache,
+                KOVA_CORE_BIN=str(KOVA_BIN),
+                KOVA_DAEMON="1",
+                KOVA_DAEMON_SOCK=str(sock),
+                KOVA_DAEMON_ALLOW_REPLACE="0",
+            )
+            res = subprocess.run(
+                [str(thin_bin), "check", str(src)],
+                cwd=str(td_path),
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(res.returncode, 0, f"thin client bypassed KOVA_DAEMON_ALLOW_REPLACE=0: {res.stdout} {res.stderr}")
+            self.assertIn("KOVA_DAEMON_ALLOW_REPLACE=0", res.stderr)
+            self.assertFalse(sock.exists(), "thin client MUST NOT spawn daemon socket when KOVA_DAEMON_ALLOW_REPLACE=0")
+
+    def test_kpgo_inspect_exact_u64_above_2_pow_53(self) -> None:
+        if not KOVA_BIN.is_file():
+            self.skipTest(f"Kova binary not found at {KOVA_BIN}")
+        exact_count = (1 << 53) + 1234567  # 9007199255975559 — rounds in IEEE-754 f64!
+        self.assertNotEqual(int(float(exact_count)), exact_count)
+        with tempfile.TemporaryDirectory(prefix="kova-w3-kpgo53-") as td:
+            td_path = Path(td)
+            env = _clean_env(td_path / "cache")
+            helper = td_path / "high_mass.kova"
+            helper.write_text(
+                "import stage1.pgo.kpgo_codec_v2.{Profile, Function, Site, Target}\n"
+                "import stage1.pgo.kpgo_inspect.{profile_summary}\n"
+                "import stage1.pir.cbpir_pgo_hash.{Frame, pgo_digest}\n"
+                "fn main() -> i32 {\n"
+                "    let d = pgo_digest(\"build\")\n"
+                "    let mut p = Profile.create(Target { triple: \"arm64-apple-darwin\", abi: \"1\", pointer_bytes: 8, compatibility: \"\" }, \"\")\n"
+                "    defer p.destroy()\n"
+                "    p.functions.push(Function { pkg: \"app\", symbol: \"big_hot\", signature: d, cfg: d, sym_hash: d, first: 0, count: 1 })\n"
+                "    let f = Frame.start(\"\")\n"
+                "    defer f.drop()\n"
+                f"    let exact: u64 = {exact_count}u64\n"
+                "    f.number(exact, 8)\n"
+                "    p.sites.push(Site { function: 0, ordinal: 0, kind: 1, source: 1, quality: 0, shape: \"0123456789abcdef\", observations: exact, lost: 0, payload: f.snapshot() })\n"
+                "    println(profile_summary(p, 1, |s: String| { return \"\\\"\" + s + \"\\\"\" }))\n"
+                "    return 0\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            exe = td_path / "high_mass"
+            bld = subprocess.run([str(KOVA_BIN), "build", str(helper), "-o", str(exe)],
+                                 cwd=str(ROOT), env=env, text=True, capture_output=True, timeout=120)
+            self.assertEqual(bld.returncode, 0, f"high_mass build failed:\n{bld.stdout}\n{bld.stderr}")
+            run = subprocess.run([str(exe)], cwd=str(td_path), env=env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(run.returncode, 0, f"high_mass run failed:\n{run.stdout}\n{run.stderr}")
+            doc = json.loads(run.stdout)
+            self.assertEqual(doc["total_entry_mass"], exact_count, doc)
+            self.assertEqual(doc["hot_mass_total"], exact_count, doc)
+            self.assertEqual(doc["lost_entry_mass"], 0, doc)
+            self.assertFalse(doc["profile_partial"], doc)
 
 
 if __name__ == "__main__":

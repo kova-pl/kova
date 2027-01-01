@@ -2298,6 +2298,8 @@ int main(int argc, char **argv) {
 
     const char *env_strict = getenv("KOVA_DAEMON_STRICT");
     bool strict = (env_strict && strcmp(env_strict, "1") == 0);
+    const char *env_allow_replace = getenv("KOVA_DAEMON_ALLOW_REPLACE");
+    bool allow_replace = !(env_allow_replace && strcmp(env_allow_replace, "0") == 0);
 
     char cache_root[PATH_MAX];
     resolve_cache_root(cache_root, sizeof(cache_root));
@@ -2309,6 +2311,12 @@ int main(int argc, char **argv) {
     resolve_socket_path(NULL, cache_root, compiler_digest, sock_path, sizeof(sock_path));
 
     thin_sock_t fd = uds_connect_timeout(sock_path, KOVA_DAEMON_CONNECT_MS);
+    if (!thin_sock_valid(fd) && !allow_replace) {
+        free(daemon_argv);
+        free(fallback_argv);
+        fprintf(stderr, "kova: daemon unavailable or incompatible at %s (KOVA_DAEMON_ALLOW_REPLACE=0 forbids spawning a replacement)\n", sock_path);
+        return 1;
+    }
     if (!thin_sock_valid(fd)) {
         thin_proc_t child = spawn_daemon_detached(core_bin, sock_path);
         if (thin_proc_valid(child)) {

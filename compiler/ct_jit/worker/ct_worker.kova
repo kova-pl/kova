@@ -304,6 +304,7 @@ pub struct CtWorkerRuntime {
     pub vtable: CtHostVtable,
     pub allowlist: SymbolAllowlist,
     pub policy: SandboxPolicy,
+    pub confinement_installed: bool,
     pub eval_count: u64,
     pub compiled_count: u64,
     pub retired_count: u64,
@@ -322,10 +323,24 @@ impl CtWorkerRuntime {
             vtable: vt,
             allowlist: al,
             policy: SandboxPolicy.ct_jit_worker(),
+            confinement_installed: false,
             eval_count: 0,
             compiled_count: 0,
             retired_count: 0,
         })
+    }
+
+    /// Test-only constructor for intentionally unconfined in-process unit tests.
+    pub fn new_unconfined_for_test(slab_bytes: i64) -> Result[CtWorkerRuntime, String] {
+        let mut rt = CtWorkerRuntime.new(slab_bytes)?
+        rt.policy.require_os_confinement = false
+        rt.confinement_installed = false
+        return Ok(rt)
+    }
+
+    /// Mark OS confinement as installed ONLY after `apply_self_confinement` succeeded.
+    pub fn mark_confinement_installed(mut self) -> void {
+        self.confinement_installed = true
     }
 
     /// Compile a `CtIrProgram` into a sealed, validated `ExecImage` for ANY
@@ -418,8 +433,8 @@ impl CtWorkerRuntime {
         sched: CtFuelSchedule,
         fingerprint: u64,
     ) -> Result[PublishedCodeLease, String] {
-        if !self.policy.require_os_confinement {
-            return Err("CT-JIT worker requires require_os_confinement == true")
+        if self.policy.require_os_confinement && !self.confinement_installed {
+            return Err("CT-JIT worker refused publication: OS confinement not installed")
         }
         let image = CtWorkerRuntime.compile_image_for_target(prog, sched, host_target(), fingerprint)?
         let linker = RelocLinker.new(LinkPolicy.fail_closed_default())

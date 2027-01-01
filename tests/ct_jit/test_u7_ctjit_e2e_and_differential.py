@@ -196,7 +196,7 @@ fn run_native_live(
     sched: CtFuelSchedule,
     kind_id: u32,
 ) -> Result[CtEvalTrace, String] {
-    let mut rt = CtWorkerRuntime.new(1048576)?
+    let mut rt = CtWorkerRuntime.new_unconfined_for_test(1048576)?
     return rt.compile_and_execute(prog, args, hs, snaps, sched, kind_id, 0xCAFEBABE)
 }
 
@@ -327,7 +327,7 @@ fn xorshift64(mut state: Vec[u64]) -> u64 {
 fn main() -> i32 {
     assert(ct_abi_verify_sizes())
     let sched = CtFuelSchedule.v1()
-    let mut rt = CtWorkerRuntime.new(4194304) catch |e| { println("RT FAIL: " + e); return 1 }
+    let mut rt = CtWorkerRuntime.new_unconfined_for_test(4194304) catch |e| { println("RT FAIL: " + e); return 1 }
     let mut engine = CtEvalEngine.new(CtJitCliMode.Diff, make_host_env(), true)
     defer engine.drop()
     let mut world = DomainVec[ComptimeWorldEntry].new()
@@ -687,7 +687,7 @@ fn main() -> i32 {
     // --- P1 #10: Overlapping LSP revisions + automatic retire on on_document_edit()
     //             + out-of-order pin release! ---
     let mut lsp = CtLspSession.new(2097152, 67108864) catch { return 40 }
-    let mut lsp_rt = CtWorkerRuntime.new(1048576) catch { return 41 }
+    let mut lsp_rt = CtWorkerRuntime.new_unconfined_for_test(1048576) catch { return 41 }
     let _ = lsp.on_document_edit() // rev 2
     let img2 = CtWorkerRuntime.compile_image_for_target(build_loop_sum_prog(), sched, x.isa.host_target(), 2) catch { return 42 }
     let l2 = RelocLinker.default().link_and_publish(lsp.slab, img2, lsp_rt.allowlist) catch { return 43 }
@@ -1191,6 +1191,7 @@ fn main() -> i32 {
     pol.memory_limit_mib = 0
     pol.require_os_confinement = true
     let _ = apply_self_confinement(pol) catch { return 2 }
+    rt.mark_confinement_installed()
     let probe_path = "/etc/hosts".as_bytes()
     if unsafe {
         kova_ct_pal_probe_open_ro(

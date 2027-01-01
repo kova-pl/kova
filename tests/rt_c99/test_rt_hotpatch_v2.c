@@ -21,6 +21,7 @@
 #define KOVA_KHP2_OP_PREPARE 12u
 #define KOVA_KHP2_OP_STATUS 13u
 #define KOVA_KHP2_OP_ABORT 14u
+#define KOVA_KHP2_OP_ACK 15u
 #define KOVA_KHP2_MAX_HAZARD_SLOTS 64u
 #define KOVA_KHP2_MAX_GENERATIONS 64u
 #define KOVA_KHP2_MAX_PIN_TOKEN 0x01FFFFFFFFFFFFFFULL
@@ -74,9 +75,19 @@ typedef struct {
 } khp2_r3_pin_t;
 typedef struct kova_dispatch_root kova_dispatch_root_t;
 
+typedef void *(*khp2_r3_resolve_fn)(const khp2_r3_slot_upd_t *upd, void *user_ctx);
 extern int kova_khp2_ctx_init_rev3(keel_dev_ctx_t *ctx, uint32_t slot_count);
 extern kova_dispatch_root_t *kova_khp2_ctx_get_root(keel_dev_ctx_t *ctx);
 extern int kova_khp2_ctx_ack_tx(keel_dev_ctx_t *ctx, uint64_t tx_id, const uint8_t digest[32]);
+extern int kova_khp2_ctx_set_resolver(keel_dev_ctx_t *ctx, khp2_r3_resolve_fn fn, void *user_ctx);
+extern int kova_khp2_ctx_register_target(keel_dev_ctx_t *ctx, uint32_t slot_id,
+                                         const uint8_t graph_digest[32],
+                                         const uint8_t entry_symbol[32],
+                                         const uint8_t abi_digest[32],
+                                         void *fn_ptr);
+extern int kova_khp2_ctx_call_i32(keel_dev_ctx_t *ctx, uint32_t slot_id, int32_t *out_val);
+extern int kova_khp2_root_advance_token(kova_dispatch_root_t *root, uint64_t new_next_token);
+extern int kova_khp2_root_begin_close_and_drain(kova_dispatch_root_t *root, uint32_t timeout_ms);
 extern int kova_khp2_root_acquire_pin(kova_dispatch_root_t *root, khp2_r3_pin_t *out_pin);
 extern int kova_khp2_root_acquire_pin_in_slot(kova_dispatch_root_t *root, uint32_t slot, khp2_r3_pin_t *out_pin);
 extern int kova_khp2_root_release_pin(kova_dispatch_root_t *root, const khp2_r3_pin_t *pin);
@@ -340,12 +351,46 @@ static void fill_batch_upds(uint8_t *buf, uint64_t tx_id, uint64_t gen_seed) {
     }
 }
 
+static int32_t r3_fn_gen_a(void) { return 111; }
+static int32_t r3_fn_gen_b(void) { return 222; }
+
+static void *r3_test_resolver(const khp2_r3_slot_upd_t *u, void *user_ctx) {
+    (void)user_ctx;
+    uint64_t seed = 0u;
+    memcpy(&seed, u->graph_digest, 8u);
+    if (seed == 0xDEADu) return NULL; /* Force unresolved target rejection test */
+    return (seed & 1u) ? (void *)&r3_fn_gen_a : (void *)&r3_fn_gen_b;
+}
+
+struct r3_drain_arg {
+    kova_dispatch_root_t *root;
+    khp2_r3_pin_t pin;
+    _Atomic(bool) holding;
+    _Atomic(bool) released;
+    _Atomic(int32_t) observed_val;
+};
+
+static void *r3_drain_holder(void *vp) {
+    struct r3_drain_arg *a = vp;
+    atomic_store_explicit(&a->holding, true, memory_order_release);
+    usleep(30000);
+    void *entry = NULL;
+    assert(kova_khp2_root_read_slot(a->root, &a->pin, 0u, &entry) == (int)KOVA_KHP2_OK);
+    assert(entry != NULL);
+    int32_t (*fn)(void) = (int32_t (*)(void))(uintptr_t)entry;
+    atomic_store_explicit(&a->observed_val, fn(), memory_order_relaxed);
+    atomic_store_explicit(&a->released, true, memory_order_release);
+    assert(kova_khp2_root_release_pin(a->root, &a->pin) == (int)KOVA_KHP2_OK);
+    return NULL;
+}
+
 static void test_rev3_and_hazard_dispatch(void) {
     char r3_path[96];
     snprintf(r3_path, sizeof r3_path, "/tmp/kova-hp3-%d.sock", getpid());
     keel_dev_ctx_t r3_ctx;
     assert(!keel_hp_init_v2(&r3_ctx, r3_path, cookie, NULL));
     assert(kova_khp2_ctx_init_rev3(&r3_ctx, 16u) == (int)KOVA_KHP2_OK);
+    assert(kova_khp2_ctx_set_resolver(&r3_ctx, r3_test_resolver, NULL) == (int)KOVA_KHP2_OK);
     kova_dispatch_root_t *root = kova_khp2_ctx_get_root(&r3_ctx);
     assert(root != NULL);
     r3_ctx_ptr = &r3_ctx;
@@ -355,10 +400,18 @@ static void test_rev3_and_hazard_dispatch(void) {
     memcpy(saved_path, path, sizeof path);
     memcpy(path, r3_path, sizeof path);
 
-    /* 1. Invalid revision (e.g. 2) must be rejected fail-closed */
+    /* 1. Invalid revision (e.g. 2) must be rejected fail-closed (no rev-2/rev-3 mixing) */
     fd = dial();
     keel_hp_poll_once(r3_ctx_ptr, 1000);
     send_r3(KOVA_KHP2_OP_HELLO, 2u, cookie, 16u);
+    assert(keel_hp_poll_once(r3_ctx_ptr, 1000) == -1);
+    assert(r3_ctx_ptr->client_fd == -1);
+    close(fd);
+
+    /* Incompatible rev-2 (reserved=0) on a rev-3 ctx must also be rejected */
+    fd = dial();
+    keel_hp_poll_once(r3_ctx_ptr, 1000);
+    send_r3(KOVA_KHP2_OP_HELLO, 0u, cookie, 16u);
     assert(keel_hp_poll_once(r3_ctx_ptr, 1000) == -1);
     assert(r3_ctx_ptr->client_fd == -1);
     close(fd);
@@ -390,7 +443,7 @@ static void test_rev3_and_hazard_dispatch(void) {
     khp2_r3_begin_t beg1 = {1u, 0u};
     assert(rpc_r3(KOVA_KHP2_OP_BEGIN, &beg1, sizeof beg1, NULL, 0u).status == KOVA_KHP2_OK);
     uint8_t put_buf[sizeof(khp2_r3_put_hdr_t) + 16u * sizeof(khp2_r3_slot_upd_t)];
-    fill_batch_upds(put_buf, 1u, 0xA001u);
+    fill_batch_upds(put_buf, 1u, 0xA001u); /* odd -> r3_fn_gen_a (111) */
     assert(rpc_r3(KOVA_KHP2_OP_PUT_GRAPH, put_buf, sizeof put_buf, NULL, 0u).status == KOVA_KHP2_OK);
     khp2_r3_tx_digest_t prep1 = {1u};
     memcpy(prep1.batch_digest, digest1, 32u);
@@ -399,6 +452,12 @@ static void test_rev3_and_hazard_dispatch(void) {
     memcpy(com1.batch_digest, digest1, 32u);
     khp2_r3_reply_t cr1 = rpc_r3(KOVA_KHP2_OP_COMMIT_BATCH, &com1, sizeof com1, NULL, 0u);
     assert(cr1.status == KOVA_KHP2_OK && cr1.active_epoch == 1u);
+    /* P0 #2: Legacy ctx->epoch MUST remain 0 (completely isolated from rev3_epoch!) */
+    assert(atomic_load(&r3_ctx_ptr->epoch) == 0u);
+    /* P0 #1: Real executable dispatch returns 111 AND keel_hp_slot_entry matches! */
+    int32_t call_out = 0;
+    assert(kova_khp2_ctx_call_i32(r3_ctx_ptr, 0u, &call_out) == (int)KOVA_KHP2_OK && call_out == 111);
+    assert(keel_hp_slot_entry(r3_ctx_ptr, 0u) == (uintptr_t)&r3_fn_gen_a);
     assert(kova_khp2_root_is_gen_protected(root, pin0.gen_idx));
     assert(kova_khp2_root_reclaimed_count(root) == rec_before);
 
@@ -408,12 +467,15 @@ static void test_rev3_and_hazard_dispatch(void) {
     bad_com1.batch_digest[0] ^= 0xFF;
     assert(rpc_r3(KOVA_KHP2_OP_COMMIT_BATCH, &bad_com1, sizeof bad_com1, NULL, 0u).status == KOVA_KHP2_ERR);
 
-    /* STATUS recovery reports COMMITTED (5) and epoch 1 */
+    /* STATUS recovery reports COMMITTED (5) and epoch 1; wire OP_ACK marks acknowledged */
     khp2_r3_status_t srep;
     khp2_r3_reply_t sr = rpc_r3(KOVA_KHP2_OP_STATUS, &prep1, sizeof prep1, &srep, sizeof srep);
     assert(sr.status == KOVA_KHP2_OK && sr.payload_len == sizeof srep);
     assert(srep.state == 5u && srep.epoch == 1u && srep.flags == 0u);
-    assert(kova_khp2_ctx_ack_tx(r3_ctx_ptr, 1u, digest1) == (int)KOVA_KHP2_OK);
+    khp2_r3_tx_digest_t bad_ack = prep1;
+    bad_ack.batch_digest[0] ^= 1u;
+    assert(rpc_r3(KOVA_KHP2_OP_ACK, &bad_ack, sizeof bad_ack, NULL, 0u).status == KOVA_KHP2_ERR);
+    assert(rpc_r3(KOVA_KHP2_OP_ACK, &prep1, sizeof prep1, NULL, 0u).status == KOVA_KHP2_OK);
     sr = rpc_r3(KOVA_KHP2_OP_STATUS, &prep1, sizeof prep1, &srep, sizeof srep);
     assert(sr.status == KOVA_KHP2_OK && srep.flags == 1u);
 
@@ -425,6 +487,23 @@ static void test_rev3_and_hazard_dispatch(void) {
     assert(kova_khp2_root_acquire_pin_in_slot(root, 0u, &pin0_new) == (int)KOVA_KHP2_OK);
     assert(kova_khp2_root_release_pin(root, &pin0) == (int)KOVA_KHP2_INVALID_PIN);
     assert(kova_khp2_root_release_pin(root, &pin0_new) == (int)KOVA_KHP2_OK);
+
+    /* Unresolved target (seed=0xDEAD) MUST fail closed without changing epoch */
+    khp2_r3_begin_t beg_dead = {9999u, 1u};
+    assert(rpc_r3(KOVA_KHP2_OP_BEGIN, &beg_dead, sizeof beg_dead, NULL, 0u).status == KOVA_KHP2_OK);
+    fill_batch_upds(put_buf, 9999u, 0xDEADu);
+    assert(rpc_r3(KOVA_KHP2_OP_PUT_GRAPH, put_buf, sizeof put_buf, NULL, 0u).status == KOVA_KHP2_OK);
+    uint8_t d_dead[32] = {0xDE};
+    khp2_r3_commit_t c_dead = {9999u, 1u};
+    memcpy(c_dead.batch_digest, d_dead, 32u);
+    assert(rpc_r3(KOVA_KHP2_OP_COMMIT_BATCH, &c_dead, sizeof c_dead, NULL, 0u).status == KOVA_KHP2_ERR);
+    assert(kova_khp2_root_active_epoch(root) == 1u);
+    /* Disconnect mid-staging must abort & free staging so next client succeeds! */
+    close(fd);
+    keel_hp_poll_once(r3_ctx_ptr, 1000);
+    fd = dial();
+    keel_hp_poll_once(r3_ctx_ptr, 1000);
+    assert(rpc_r3(KOVA_KHP2_OP_HELLO, cookie, 16u, &hello, sizeof hello).status == KOVA_KHP2_OK);
 
     /* 6. ABORT leaves active epoch untouched */
     uint8_t digest2[32] = {0x22};
@@ -466,6 +545,69 @@ static void test_rev3_and_hazard_dispatch(void) {
     pthread_join(rthr, NULL);
     assert(atomic_load(&rarg.torn_reads) == 0u);
     assert(atomic_load(&rarg.checks) > 0u);
+    assert(atomic_load(&r3_ctx_ptr->epoch) == 0u);
+
+    /* Last commit was step=99 (0xC063, odd -> 111) */
+    assert(kova_khp2_ctx_call_i32(r3_ctx_ptr, 0u, &call_out) == (int)KOVA_KHP2_OK && call_out == 111);
+
+    /* P2(b): Full 1,024+ journal IPC ack & recovery cycle!
+     * Currently journal has 2 entries (tx=1 acked, tx=2 unacked) + 100 entries (tx=10..109 unacked) = 102. */
+    uint64_t next_tx = 200u;
+    uint64_t cur_ep = kova_khp2_root_active_epoch(root);
+    for (uint32_t j = 102u; j < 1024u; ++j) {
+        uint8_t d[32] = {0};
+        memcpy(d, &next_tx, 8u);
+        khp2_r3_begin_t b = {next_tx, cur_ep};
+        assert(rpc_r3(KOVA_KHP2_OP_BEGIN, &b, sizeof b, NULL, 0u).status == KOVA_KHP2_OK);
+        fill_batch_upds(put_buf, next_tx, 0xD000u + j);
+        assert(rpc_r3(KOVA_KHP2_OP_PUT_GRAPH, put_buf, sizeof put_buf, NULL, 0u).status == KOVA_KHP2_OK);
+        khp2_r3_commit_t c = {next_tx, cur_ep};
+        memcpy(c.batch_digest, d, 32u);
+        khp2_r3_reply_t cr = rpc_r3(KOVA_KHP2_OP_COMMIT_BATCH, &c, sizeof c, NULL, 0u);
+        assert(cr.status == KOVA_KHP2_OK && cr.active_epoch == cur_ep + 1u);
+        cur_ep++;
+        next_tx++;
+    }
+    /* Journal is full with 1,023 unacked + 1 acked (tx=1). Next tx evicts acked tx=1! */
+    {
+        uint8_t d[32] = {0};
+        memcpy(d, &next_tx, 8u);
+        khp2_r3_begin_t b = {next_tx, cur_ep};
+        assert(rpc_r3(KOVA_KHP2_OP_BEGIN, &b, sizeof b, NULL, 0u).status == KOVA_KHP2_OK);
+        fill_batch_upds(put_buf, next_tx, 0xE000u);
+        assert(rpc_r3(KOVA_KHP2_OP_PUT_GRAPH, put_buf, sizeof put_buf, NULL, 0u).status == KOVA_KHP2_OK);
+        khp2_r3_commit_t c = {next_tx, cur_ep};
+        memcpy(c.batch_digest, d, 32u);
+        assert(rpc_r3(KOVA_KHP2_OP_COMMIT_BATCH, &c, sizeof c, NULL, 0u).status == KOVA_KHP2_OK);
+        cur_ep++;
+        next_tx++;
+    }
+    /* Now ALL 1,024 entries are unacked -> next BEGIN MUST return BUDGET_EXCEEDED! */
+    {
+        khp2_r3_begin_t b = {next_tx, cur_ep};
+        assert(rpc_r3(KOVA_KHP2_OP_BEGIN, &b, sizeof b, NULL, 0u).status == KOVA_KHP2_BUDGET_EXCEEDED);
+    }
+    /* Wire OP_ACK for tx=2 allows tx 1,025+ to proceed while unacked tx=next_tx-1 stays retained! */
+    assert(rpc_r3(KOVA_KHP2_OP_ACK, &ab2, sizeof ab2, NULL, 0u).status == KOVA_KHP2_OK);
+    {
+        uint64_t retained_tx = next_tx - 1u;
+        uint8_t rd[32] = {0};
+        memcpy(rd, &retained_tx, 8u);
+        uint8_t d[32] = {0};
+        memcpy(d, &next_tx, 8u);
+        khp2_r3_begin_t b = {next_tx, cur_ep};
+        assert(rpc_r3(KOVA_KHP2_OP_BEGIN, &b, sizeof b, NULL, 0u).status == KOVA_KHP2_OK);
+        fill_batch_upds(put_buf, next_tx, 0xE002u); /* even -> r3_fn_gen_b (222) */
+        assert(rpc_r3(KOVA_KHP2_OP_PUT_GRAPH, put_buf, sizeof put_buf, NULL, 0u).status == KOVA_KHP2_OK);
+        khp2_r3_commit_t c = {next_tx, cur_ep};
+        memcpy(c.batch_digest, d, 32u);
+        assert(rpc_r3(KOVA_KHP2_OP_COMMIT_BATCH, &c, sizeof c, NULL, 0u).status == KOVA_KHP2_OK);
+        assert(kova_khp2_ctx_call_i32(r3_ctx_ptr, 0u, &call_out) == (int)KOVA_KHP2_OK && call_out == 222);
+        khp2_r3_tx_digest_t rq = {retained_tx};
+        memcpy(rq.batch_digest, rd, 32u);
+        sr = rpc_r3(KOVA_KHP2_OP_STATUS, &rq, sizeof rq, &srep, sizeof srep);
+        assert(sr.status == KOVA_KHP2_OK && srep.state == 5u && srep.flags == 0u);
+    }
 
     /* 8. HAZARD_SLOTS_FULL & GEN_TABLE_FULL bounds */
     khp2_r3_pin_t all_pins[KOVA_KHP2_MAX_HAZARD_SLOTS];
@@ -485,6 +627,7 @@ static void test_rev3_and_hazard_dispatch(void) {
         assert(kova_khp2_root_acquire_pin_in_slot(root, i, &gen_pins[i]) == (int)KOVA_KHP2_OK);
         void **tbl = calloc(16u, sizeof(void *));
         assert(tbl != NULL);
+        tbl[0] = (void *)&r3_fn_gen_b;
         assert(kova_khp2_root_publish_next(root, base_ep + 1u + i, tbl, 16u) == (int)KOVA_KHP2_OK);
     }
     void **extra_tbl = calloc(16u, sizeof(void *));
@@ -495,6 +638,41 @@ static void test_rev3_and_hazard_dispatch(void) {
         assert(kova_khp2_root_release_pin(root, &gen_pins[i]) == (int)KOVA_KHP2_OK);
     }
 
+    /* P2(a): 57-bit saturating token exhaustion */
+    assert(kova_khp2_root_advance_token(root, KOVA_KHP2_MAX_PIN_TOKEN) == (int)KOVA_KHP2_OK);
+    khp2_r3_pin_t last_pin;
+    assert(kova_khp2_root_acquire_pin(root, &last_pin) == (int)KOVA_KHP2_OK);
+    khp2_r3_pin_t exhaust_pin;
+    assert(kova_khp2_root_acquire_pin(root, &exhaust_pin) == (int)KOVA_KHP2_TOKEN_EXHAUSTED);
+    assert(kova_khp2_root_release_pin(root, &last_pin) == (int)KOVA_KHP2_OK);
+
+    /* P2(c): Shutdown drains a live reader hazard pin before freeing generations! */
+    char drain_path[96];
+    snprintf(drain_path, sizeof drain_path, "/tmp/kova-hp3-drain-%d.sock", getpid());
+    keel_dev_ctx_t drain_ctx;
+    assert(!keel_hp_init_v2(&drain_ctx, drain_path, cookie, NULL));
+    assert(kova_khp2_ctx_init_rev3(&drain_ctx, 16u) == (int)KOVA_KHP2_OK);
+    kova_dispatch_root_t *droot = kova_khp2_ctx_get_root(&drain_ctx);
+    void **dtbl = calloc(16u, sizeof(void *));
+    assert(dtbl != NULL);
+    dtbl[0] = (void *)&r3_fn_gen_a;
+    assert(kova_khp2_root_publish_next(droot, 1u, dtbl, 16u) == (int)KOVA_KHP2_OK);
+    struct r3_drain_arg darg = {.root = droot};
+    assert(kova_khp2_root_acquire_pin(droot, &darg.pin) == (int)KOVA_KHP2_OK);
+    atomic_init(&darg.holding, false);
+    atomic_init(&darg.released, false);
+    atomic_init(&darg.observed_val, 0);
+    pthread_t dthr;
+    assert(pthread_create(&dthr, NULL, r3_drain_holder, &darg) == 0);
+    while (!atomic_load_explicit(&darg.holding, memory_order_acquire)) sched_yield();
+    keel_hp_shutdown(&drain_ctx, drain_path);
+    assert(atomic_load_explicit(&darg.released, memory_order_acquire));
+    assert(atomic_load(&darg.observed_val) == 111);
+    pthread_join(dthr, NULL);
+    char dlock_p[128];
+    snprintf(dlock_p, sizeof dlock_p, "%s.lock", drain_path);
+    unlink(dlock_p);
+
     close(fd);
     keel_hp_shutdown(r3_ctx_ptr, r3_path);
     char lock_p[128];
@@ -502,7 +680,7 @@ static void test_rev3_and_hazard_dispatch(void) {
     unlink(lock_p);
 
     memcpy(path, saved_path, sizeof path);
-    printf("KHP2-rev3 hazards=64 gens=64 commits=100 reader_checks=%llu torn=0 OK\n",
+    printf("KHP2-rev3 hazards=64 gens=64 journal=1024+ack commits=100+1024 reader_checks=%llu torn=0 token_exhaust+drain OK\n",
            (unsigned long long)atomic_load(&rarg.checks));
 }
 int main(void) {

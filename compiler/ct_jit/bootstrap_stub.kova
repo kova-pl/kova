@@ -247,37 +247,32 @@ pub fn ct_jit_bootstrap_route_check(raw_mode: String, worker_bin: String) -> Res
 extern "C" fn kova_ct_pal_spawn_worker(path: *const u8, path_len: u64, out_in_fd: *mut i32, out_out_fd: *mut i32) -> i32
 extern "C" fn kova_ct_pal_poll_read(fd: i32, timeout_ms: i32) -> i32
 extern "C" fn kova_ct_pal_read(fd: i32, buf: *mut u8, n: u64) -> i64
-extern "C" fn kova_ct_pal_write(fd: i32, buf: *const u8, n: u64) -> i64
+extern "C" fn kova_ct_pal_write_timeout(fd: i32, buf: *const u8, n: u64, timeout_ms: i32) -> i64
 extern "C" fn kova_ct_pal_close(fd: i32) -> i32
-extern "C" fn kova_ct_pal_waitpid(pid: i32, nohang: i32) -> i32
+extern "C" fn kova_ct_pal_waitpid_timeout(pid: i32, timeout_ms: i32) -> i32
 extern "C" fn kova_ct_pal_kill_sigkill(pid: i32) -> i32
-extern "C" fn kova_ct_pal_sleep_us(usec: u32) -> void
 extern "C" fn keel_monotonic_now_ns() -> i64
 
 const STUB_WAIT_DEADLINE_NS: i64 = 2000000000
 const STUB_SHUTDOWN_DEADLINE_NS: i64 = 250000000
 
+fn stub_remaining_ms(deadline_ns: i64) -> i32 {
+    let rem_ns = deadline_ns - unsafe { keel_monotonic_now_ns() }
+    if rem_ns <= 0 { return 0 }
+    let rem_ms = (rem_ns + 999999) / 1000000
+    if rem_ms > 2000 { return 2000 }
+    return builtin.lossy_to[i32](rem_ms)
+}
+
 fn stub_kill_and_reap(pid: i32) -> void {
     let _ = unsafe { kova_ct_pal_kill_sigkill(pid) }
-    let deadline = unsafe { keel_monotonic_now_ns() } + 500000000
-    while true {
-        let wp = unsafe { kova_ct_pal_waitpid(pid, 1) }
-        if wp == pid || wp < 0 { return }
-        if unsafe { keel_monotonic_now_ns() } >= deadline { return }
-        unsafe { kova_ct_pal_sleep_us(5000) }
-    }
+    let _ = unsafe { kova_ct_pal_waitpid_timeout(pid, 500) }
 }
 
 fn stub_wait_graceful(pid: i32) -> void {
-    let deadline = unsafe { keel_monotonic_now_ns() } + STUB_SHUTDOWN_DEADLINE_NS
-    while true {
-        let wp = unsafe { kova_ct_pal_waitpid(pid, 1) }
-        if wp == pid || wp < 0 { return }
-        if unsafe { keel_monotonic_now_ns() } >= deadline {
-            stub_kill_and_reap(pid)
-            return
-        }
-        unsafe { kova_ct_pal_sleep_us(5000) }
+    let wp = unsafe { kova_ct_pal_waitpid_timeout(pid, 250) }
+    if wp == 0 {
+        stub_kill_and_reap(pid)
     }
 }
 
@@ -305,13 +300,20 @@ fn stub_read_u64(buf: Vec[u8], off: i64) -> u64 {
         | (builtin.to[u64](stub_read_u32(buf, off + 4)) << 32)
 }
 
-fn stub_write_all(fd: i32, buf: Vec[u8]) -> Result[void, String] {
+fn stub_write_all(fd: i32, buf: Vec[u8], deadline_ns: i64) -> Result[void, String] {
     let total = buf.len()
     let mut sent: i64 = 0
     while sent < total {
+        let rem_ms = stub_remaining_ms(deadline_ns)
+        if rem_ms <= 0 { return Err("worker watchdog deadline expired") }
         let p = unsafe { ptr.from_addr[*const u8](builtin.addr(&buf[sent])) }
-        let w = unsafe { kova_ct_pal_write(fd, p, builtin.lossy_to[u64](total - sent)) }
-        if w <= 0 { return Err("worker pipe write failed") }
+        let w = unsafe { kova_ct_pal_write_timeout(fd, p, builtin.lossy_to[u64](total - sent), rem_ms) }
+        if w <= 0 {
+            if unsafe { keel_monotonic_now_ns() } >= deadline_ns {
+                return Err("worker watchdog deadline expired")
+            }
+            return Err("worker pipe write failed")
+        }
         sent += w
     }
     return Ok(())
@@ -378,14 +380,14 @@ fn stub_build_ctir_eval_payload(ctir_bytes: Vec[u8]) -> Vec[u8] {
     return p
 }
 
-fn stub_send_ksbx(fd: i32, kind: u32, payload: Vec[u8]) -> Result[void, String] {
+fn stub_send_ksbx(fd: i32, kind: u32, payload: Vec[u8], deadline_ns: i64) -> Result[void, String] {
     let mut raw = Vec[u8].with_capacity(12 + payload.len())
     raw.push(0x4B); raw.push(0x53); raw.push(0x42); raw.push(0x58)
     stub_push_u32(raw, kind)
     stub_push_u32(raw, builtin.lossy_to[u32](payload.len()))
     let mut i: i64 = 0
     while i < payload.len() { raw.push(payload[i]); i += 1 }
-    return stub_write_all(fd, raw)
+    return stub_write_all(fd, raw, deadline_ns)
 }
 
 fn stub_recv_ksbx(fd: i32, deadline_ns: i64) -> Result[(u32, Vec[u8]), String] {
@@ -429,14 +431,14 @@ fn stub_spawn_and_eval_ctir(
     let mut err_msg = ""
     let mut worker_val: i64 = 0
     if err_msg == "" {
-        stub_send_ksbx(w_in, 10, Vec[u8].new()) catch |e| { err_msg = e }
+        stub_send_ksbx(w_in, 10, Vec[u8].new(), deadline_ns) catch |e| { err_msg = e }
     }
     if err_msg == "" {
         let (hk, _) = stub_recv_ksbx(w_out, deadline_ns) catch |e| { err_msg = e; (0, Vec[u8].new()) }
         if err_msg == "" && hk != 11 { err_msg = "unexpected HELLO_ACK from worker" }
     }
     if err_msg == "" {
-        stub_send_ksbx(w_in, 12, stub_build_ctir_eval_payload(ctir_bytes)) catch |e| { err_msg = e }
+        stub_send_ksbx(w_in, 12, stub_build_ctir_eval_payload(ctir_bytes), deadline_ns) catch |e| { err_msg = e }
     }
     if err_msg == "" {
         let (rk, rp) = stub_recv_ksbx(w_out, deadline_ns) catch |e| { err_msg = e; (0, Vec[u8].new()) }
@@ -505,7 +507,7 @@ fn stub_spawn_and_eval_ctir(
         return Err(err_msg)
     }
     let shut_deadline = unsafe { keel_monotonic_now_ns() } + STUB_SHUTDOWN_DEADLINE_NS
-    let _ = stub_send_ksbx(w_in, 18, Vec[u8].new())
+    let _ = stub_send_ksbx(w_in, 18, Vec[u8].new(), shut_deadline)
     let _ = stub_recv_ksbx(w_out, shut_deadline)
     let _ = unsafe { kova_ct_pal_close(w_in) }
     let _ = unsafe { kova_ct_pal_close(w_out) }
