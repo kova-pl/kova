@@ -417,10 +417,12 @@ class TestU8FastIncAndFinalBinaryCas(unittest.TestCase):
             # Seed a normal (non-rsp) cache entry so the sidecar check hits a real matching entry
             out_seed = base / "app_seed"
             run_build(self.kova, src, out_seed, env, ["--backend=direct"])
-            # Unremovable stale sidecar (directory) MUST block Final-Binary CAS restore
+            # Unremovable stale sidecar (non-empty directory; POSIX remove() deletes empty dirs)
+            # MUST block Final-Binary CAS restore
             out4 = base / "app4"
             blocking_kprb = Path(str(out4) + ".kprb")
             blocking_kprb.mkdir()
+            (blocking_kprb / "keep").write_text("x", encoding="utf-8")
             t4 = run_build(self.kova, src, out4, env, ["--backend=direct"])
             self.assertEqual(t4.get("noop_restored"), False)
             self.assertTrue(blocking_kprb.is_dir())
