@@ -287,6 +287,9 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
         f'pub const CBPIR_MAX_BYTES: i64 = {wf["max_bytes"]}',
         f'pub const CBPIR_BLAKE3_OFFSET: i64 = {wf["blake3_offset"]}',
         f'pub const CBPIR_BLAKE3_LEN: i64 = {wf["blake3_len"]}',
+        f'pub const CBPIR_TYLAYOUT_MAGIC: u32 = {wf["tylayout_magic_hex"]} // "CLYT" little-endian',
+        f'pub const CBPIR_TYLAYOUT_VERSION: u32 = {wf["tylayout_version"]}',
+        f'pub const CBPIR_TYLAYOUT_FOOTER_WORDS: i64 = {wf["tylayout_footer_words"]}',
         "",
         "// Section Directory Kinds (1..14)",
     ]
@@ -334,6 +337,22 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
                 lines.append(f'// {b["comment"]}')
             if "kova" in b.get("emit", ["kova", "cpp"]):
                 lines.append(f'pub const {b["name"]}: {gs["type"]} = {_fmt_hex(1 << b["bit"], gs["type"])}')
+        lines.append(f'pub const {gs["mask_name"]}: {gs["type"]} = {_fmt_hex(_flag_group_mask(gs), gs["type"])}')
+        lines.append("")
+
+    for gname, title in [
+        ("type_layout_flags", "Type Layout Flags (CbpirTypeLayout.layout_flags)"),
+        ("field_layout_flags", "Field Layout Flags (CbpirFieldLayout.flags)"),
+    ]:
+        if gname not in flags:
+            continue
+        gs = flags[gname]
+        lines.append(f"// {title}")
+        for b in gs["bits"]:
+            lines.append(f'pub const {b["name"]}: {gs["type"]} = {_fmt_hex(1 << b["bit"], gs["type"])}')
+        for fld in gs.get("fields", []):
+            val_str = str(fld["value"]) if fld.get("decimal") else _fmt_hex(fld["value"], gs["type"])
+            lines.append(f'pub const {fld["name"]}: {gs["type"]} = {val_str}')
         lines.append(f'pub const {gs["mask_name"]}: {gs["type"]} = {_fmt_hex(_flag_group_mask(gs), gs["type"])}')
         lines.append("")
 
@@ -475,6 +494,9 @@ def render_cpp(schema: dict, digest: str, fp64: int) -> str:
         "inline constexpr uint32_t CBPIR_PAYLOAD_OFFSET =",
         "    CBPIR_HEADER_SIZE + CBPIR_SECTION_COUNT * CBPIR_DIR_ENTRY_SIZE;",
         f'inline constexpr uint32_t CBPIR_NONE = 0x{wf["none_sentinel"]:08X}u;',
+        f'inline constexpr uint32_t CBPIR_TYLAYOUT_MAGIC = {wf["tylayout_magic_hex"]}u;',
+        f'inline constexpr uint32_t CBPIR_TYLAYOUT_VERSION = {wf["tylayout_version"]}u;',
+        f'inline constexpr uint32_t CBPIR_TYLAYOUT_FOOTER_WORDS = {wf["tylayout_footer_words"]}u;',
     ]
 
     sec_entries = [(s["name"], f'{s["id"]}u') for s in sections]
@@ -501,6 +523,19 @@ def render_cpp(schema: dict, digest: str, fp64: int) -> str:
     for b in fdf["bits"]:
         lines.append(f'inline constexpr uint32_t {b["name"]} = 1u << {b["bit"]};')
     lines.append(f'inline constexpr uint32_t {fdf["mask_name"]} = {_fmt_hex(_flag_group_mask(fdf), "u32")}u;')
+
+    for gname in ("type_layout_flags", "field_layout_flags"):
+        if gname not in flags:
+            continue
+        gs = flags[gname]
+        for b in gs["bits"]:
+            lines.append(f'inline constexpr uint32_t {b["name"]} = 1u << {b["bit"]};')
+        for fld in gs.get("fields", []):
+            if fld.get("decimal"):
+                lines.append(f'inline constexpr uint32_t {fld["name"]} = {fld["value"]}u;')
+            else:
+                lines.append(f'inline constexpr uint32_t {fld["name"]} = {_fmt_hex(fld["value"], "u32")}u;')
+        lines.append(f'inline constexpr uint32_t {gs["mask_name"]} = {_fmt_hex(_flag_group_mask(gs), "u32")}u;')
 
     gk = enums["global_kind"]
     lines.extend(_cpp_enum(gk["cpp_name"], CPP_TYPES[gk["type"]], [(e["name"], f'{e["value"]}u') for e in gk["values"]]))
