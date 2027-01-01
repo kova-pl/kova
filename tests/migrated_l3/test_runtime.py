@@ -490,6 +490,32 @@ static void test_cold_error_task_group_allocation_failure(void) {
     CHECK(keel_cold_err_test_alloc_failures() == 1 && keel_cold_err_live_count() == 0);
     keel_cold_err_test_fail_alloc(-1);
 }
+
+static void test_cold_error_task_group_shared_owner_and_oom_sentinel(void) {
+    // 1. Two views sharing the same owner packet linked in a cause chain under OOM.
+    keel_cold_err_t root = keel_cold_err_new("SHARED_GRP", "shared root", 60);
+    keel_cold_err_t v1 = keel_cold_err_context(root, "VIEW1", "first view", 61);
+    keel_cold_err_t v2 = keel_cold_err_context(root, "VIEW2", "second view", 62);
+    keel_cold_err_link_cause(v1, v2);
+    keel_cold_err_test_fail_alloc(0);
+    keel_cold_err_t err = keel_cold_err_group(v1);
+    keel_cold_err_test_fail_alloc(-1);
+    CHECK(strcmp(keel_cold_err_code(err), "OUT_OF_MEMORY") == 0);
+    CHECK(keel_cold_err_live_count() == 0);
+
+    // 2. Cause chain containing explicit KOVA_COLD_OOM (-1) sentinel: v1 -> v2(same owner) -> -1.
+    keel_cold_err_t root2 = keel_cold_err_new("SHARED_OOM", "shared root 2", 63);
+    keel_cold_err_t w1 = keel_cold_err_context(root2, "W1", "view 1", 64);
+    keel_cold_err_t w2 = keel_cold_err_context(root2, "W2", "view 2", 65);
+    keel_cold_err_link_cause(w1, w2);
+    keel_cold_err_link_cause(w2, (keel_cold_err_t)-1);
+    keel_cold_err_test_fail_alloc(0);
+    keel_cold_err_t err2 = keel_cold_err_group(w1);
+    keel_cold_err_test_fail_alloc(-1);
+    CHECK(strcmp(keel_cold_err_code(err2), "OUT_OF_MEMORY") == 0);
+    CHECK(keel_cold_err_live_count() == 0);
+}
+
 static int64_t aggregate_shared_views_with_fault(void* arg) {
     ColdGuardFaultScene* scene = arg;
     scene->root = keel_cold_err_new("SHARED", "original packet", 40);
@@ -794,6 +820,39 @@ static void test_rt_std_fs_path_mem_embed_sim_mount(void) {
     CHECK(sf.write_atomic(sf.ctx, sf.read_only, "state.bin", 9, hello, 7) == KEEL_IO_OK);
     keel_sim_storage_crash_and_reboot(st);
     CHECK(sf.read_bounded(sf.ctx, "state.bin", 9, buf, 7, &n) == KEEL_IO_OK && memcmp(buf, "keel-fs", 7) == 0);
+
+    // Overwrite same path: "v1" -> "v2" must return "v2" with zero-initialized tail.
+    CHECK(sf.write_atomic(sf.ctx, sf.read_only, "doc.txt", 7, (const uint8_t*)"v1", 2) == KEEL_IO_OK);
+    CHECK(sf.write_atomic(sf.ctx, sf.read_only, "doc.txt", 7, (const uint8_t*)"v2", 2) == KEEL_IO_OK);
+    uint8_t ov[8];
+    memset(ov, 0xAA, sizeof(ov));
+    CHECK(sf.read_bounded(sf.ctx, "doc.txt", 7, ov, 4, &n) == KEEL_IO_OK && n == 4);
+    CHECK(ov[0] == 'v' && ov[1] == '2' && ov[2] == 0 && ov[3] == 0);
+
+    // >16 overwrites on the same path must reuse the existing slot without exhausting table.
+    const size_t count_before = st->file_count;
+    for (int iter = 0; iter < 20; ++iter) {
+        char payload[8];
+        snprintf(payload, sizeof(payload), "rev-%02d", iter);
+        CHECK(sf.write_atomic(sf.ctx, sf.read_only, "doc.txt", 7, (const uint8_t*)payload, 6) == KEEL_IO_OK);
+        memset(ov, 0, sizeof(ov));
+        CHECK(sf.read_bounded(sf.ctx, "doc.txt", 7, ov, 6, &n) == KEEL_IO_OK && n == 6);
+        CHECK(memcmp(ov, payload, 6) == 0);
+    }
+    CHECK(st->file_count == count_before);
+
+    // Exhaust remaining distinct slots (16 max) and verify 17th distinct file returns KEEL_IO_OTHER.
+    for (size_t idx = st->file_count; idx < 16; ++idx) {
+        char name[16];
+        snprintf(name, sizeof(name), "slot-%zu.bin", idx);
+        CHECK(sf.write_atomic(sf.ctx, sf.read_only, name, strlen(name), (const uint8_t*)"x", 1) == KEEL_IO_OK);
+    }
+    CHECK(sf.write_atomic(sf.ctx, sf.read_only, "overflow.bin", 12, (const uint8_t*)"x", 1) == KEEL_IO_OTHER);
+    // Missing file returns KEEL_IO_NOT_FOUND and does not overwrite caller buffer.
+    memset(ov, 0x55, sizeof(ov));
+    CHECK(sf.read_bounded(sf.ctx, "missing.bin", 11, ov, 4, &n) == KEEL_IO_NOT_FOUND);
+    CHECK(ov[0] == 0x55 && ov[1] == 0x55 && ov[2] == 0x55 && ov[3] == 0x55);
+
     free(st);
     keel_memfs_destroy(&mfs);
 }
@@ -1026,6 +1085,7 @@ int64_t keel_test_runtime_cases(void) {
     test_cold_error_overlapping_guarded_trees();
     test_cold_error_task_group();
     test_cold_error_task_group_allocation_failure();
+    test_cold_error_task_group_shared_owner_and_oom_sentinel();
     test_cold_error_guard_allocation_failure();
     test_issue15_stackful_coro_and_task_mgr();
     test_rt_atomic_mutex_rwlock();

@@ -1,0 +1,51 @@
+//! Regression test for kova_track_heap_resize colliding new_id count drift.
+package main
+
+import rt.core.allocation.{
+    KOVA_TRACK_HEAP,
+    kova_track_disable,
+    kova_track_domain_release,
+    kova_track_enable,
+    kova_track_heap_resize,
+    kova_track_lock,
+    kova_track_read,
+    kova_track_record_locked,
+    kova_track_reset,
+    kova_track_storage,
+    kova_track_unlock,
+}
+
+@io
+fn main() -> i32 {
+    kova_track_disable()
+    kova_track_reset()
+    let mut name: [5]u8 = [104, 101, 97, 112, 0]
+    let ok = kova_track_enable(builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(name))))
+    if !ok { return 10 }
+    let storage = kova_track_storage()
+    kova_track_lock(storage)
+    // Seed old_id (0x1001) and a colliding stale new_id (0x2002).
+    kova_track_record_locked(storage, 0, 0x1001, KOVA_TRACK_HEAP, 64)
+    kova_track_record_locked(storage, 0, 0x2002, KOVA_TRACK_HEAP, 128)
+    let before_count = kova_track_read[i64](storage + 8)
+    if before_count != 2 {
+        kova_track_unlock(storage)
+        return 1
+    }
+    // Moving resize from old_id -> colliding new_id must NOT double-increment live count.
+    kova_track_heap_resize(storage, 0x1001, 0x2002, 512)
+    let after_count = kova_track_read[i64](storage + 8)
+    kova_track_unlock(storage)
+    if after_count != 1 {
+        return 2
+    }
+    // Releasing new_id must bring live count cleanly back to 0 (no ghost leak).
+    kova_track_domain_release(0x2002, KOVA_TRACK_HEAP)
+    let final_count = kova_track_read[i64](storage + 8)
+    kova_track_disable()
+    kova_track_reset()
+    if final_count != 0 {
+        return 3
+    }
+    return 0
+}

@@ -301,26 +301,32 @@ const SIM_NAME: usize = 32
 const SIM_PAGE: usize = 4096
 const SIM_ENTRY: usize = 32 + 2 + 2 * 16 * 4096 + 16
 
-fn sim_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size: usize) -> i32 {
-    let status = validate_read(path)
-    if status != OK { return status }
-    if path.size >= SIM_NAME { return INVALID }
-    let storage = load[usize](fs)
+fn sim_find(storage: usize, path: PathView) -> i32 {
     let count = load[usize](storage + SIM_ENTRY * 16)
     let mut i: usize = 0
     while i < count {
         let entry = storage + i * SIM_ENTRY
         if (load[bool](entry + SIM_NAME) || load[bool](entry + SIM_NAME + 1)) && matches(path, entry) {
-            let page = unsafe { malloc(SIM_PAGE) }
-            if page == 0 { return OTHER }
-            defer unsafe { free(page) }
-            unsafe { let _ = keel_sim_storage_read_page(storage, builtin.lossy_to[i32](i), 0, page) }
-            let size = if capacity < SIM_PAGE { capacity } else { SIM_PAGE }
-            return read_bytes(page, size, out, capacity, out_size)
+            return builtin.lossy_to[i32](i)
         }
         i += 1
     }
-    return MISSING
+    return -1
+}
+
+fn sim_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size: usize) -> i32 {
+    let status = validate_read(path)
+    if status != OK { return status }
+    if path.size >= SIM_NAME { return INVALID }
+    let storage = load[usize](fs)
+    let file = sim_find(storage, path)
+    if file < 0 { return MISSING }
+    let page = unsafe { calloc(1, SIM_PAGE) }
+    if page == 0 { return OTHER }
+    defer unsafe { free(page) }
+    if !unsafe { keel_sim_storage_read_page(storage, file, 0, page) } { return OTHER }
+    let size = if capacity < SIM_PAGE { capacity } else { SIM_PAGE }
+    return read_bytes(page, size, out, capacity, out_size)
 }
 
 fn sim_write(fs: usize, ro: bool, path: PathView, data: usize, size: usize) -> i32 {
@@ -332,11 +338,14 @@ fn sim_write(fs: usize, ro: bool, path: PathView, data: usize, size: usize) -> i
     defer unsafe { free(buffer) }
     let storage = load[usize](fs)
     unsafe {
-        let _ = memcpy(buffer, path.address, path.size)
-        let file = keel_sim_storage_create(storage, buffer)
-        if file < 0 { return OTHER }
+        let mut file = sim_find(storage, path)
+        if file < 0 {
+            let _ = memcpy(buffer, path.address, path.size)
+            file = keel_sim_storage_create(storage, buffer)
+            if file < 0 { return OTHER }
+        }
         if size > 0 { let _ = memcpy(buffer + SIM_NAME, data, size) }
-        let _ = keel_sim_storage_write_page(storage, file, 0, buffer + SIM_NAME)
+        if !keel_sim_storage_write_page(storage, file, 0, buffer + SIM_NAME) { return OTHER }
         keel_sim_storage_fsync_file(storage, file)
         keel_sim_storage_fsync_dir(storage)
     }

@@ -377,6 +377,46 @@ static void test_private_arena_reuse(void) {
 #endif
 }
 
+
+extern uintptr_t kova_mem_acquire_raw_chunk(void);
+extern void kova_mem_release_raw_chunk(uintptr_t base);
+
+static void test_raw_chunk_release_guards(void) {
+    const size_t baseline = checked_out_chunks();
+    uintptr_t p = kova_mem_acquire_raw_chunk();
+    assert(p != 0 && checked_out_chunks() == baseline + 1);
+    kova_mem_release_raw_chunk(p);
+    assert(checked_out_chunks() == baseline);
+    // Double-free must be safely ignored without underflowing checked_out or duplicating free_chunks.
+    kova_mem_release_raw_chunk(p);
+    assert(checked_out_chunks() == baseline);
+    uintptr_t a = kova_mem_acquire_raw_chunk();
+    uintptr_t b = kova_mem_acquire_raw_chunk();
+    assert(a != 0 && b != 0 && a != b && checked_out_chunks() == baseline + 2);
+    kova_mem_release_raw_chunk(a);
+    kova_mem_release_raw_chunk(b);
+    assert(checked_out_chunks() == baseline);
+
+    // Cross-kind mis-release of an ARENA chunk must be ignored and must not alias the global pool.
+    keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    keel_managed_ref_t ref = keel_chunk_mgr_alloc(arena, 64);
+    assert(arena && ref.ptr);
+    *(int*)ref.ptr = 0x12345678;
+    keel_chunk_hdr_t* hdr = keel_chunk_from_ptr(ref.ptr);
+    assert(hdr != NULL);
+    const size_t before_misrelease = checked_out_chunks();
+    kova_mem_release_raw_chunk((uintptr_t)hdr);
+    assert(checked_out_chunks() == before_misrelease);
+    assert(*(int*)ref.ptr == 0x12345678);
+    *(int*)ref.ptr = 0x2468ACE0;
+    uintptr_t raw = kova_mem_acquire_raw_chunk();
+    assert(raw != 0 && raw != (uintptr_t)hdr);
+    assert(*(int*)ref.ptr == 0x2468ACE0);
+    kova_mem_release_raw_chunk(raw);
+    keel_chunk_mgr_dispose(arena);
+    assert(checked_out_chunks() == baseline);
+}
+
 static void test_private_arena_promotion(void) {
     for (int first_use = 0; first_use < 3; ++first_use) {
         const size_t baseline = checked_out_chunks(); keel_chunk_mgr_t* arena = keel_chunk_mgr_create(3 * KEEL_CHUNK_SIZE); keel_managed_ref_t first = keel_chunk_mgr_alloc(arena, 60 * 1024);
@@ -2300,7 +2340,7 @@ int main(void) {
         test_thread_exit_with_cached_and_live_arenas, test_atomic_budget, test_budget_ledger_rolls_back_ancestors,
         test_exhausted_scopes_leave_domain_capacity,
         test_domain_shutdown, test_concurrent_allocator_audit, test_fatal_packet,
-        test_fatal_emission, test_private_arena_reuse, test_private_arena_promotion,
+        test_fatal_emission, test_private_arena_reuse, test_raw_chunk_release_guards, test_private_arena_promotion,
         test_private_arena_thread_caches, test_cross_thread_arena_sharing, test_private_retirement_race,
         test_chunk_and_budget_race, test_chunk_watermark_and_freeze, test_chunk_pool_idle_reclaim,
         test_scoped_strings, test_json_string_runs, test_coroutine_scoped_arena_churn,
