@@ -201,6 +201,9 @@ static void test_ewma_adaptive_poll(void) {
     for (int i = 0; i < 600; ++i) {
         CHECK(keel_ws_sched_spawn(pool, ewma_short_fn, &done) == KEEL_SPAWN_OK);
     }
+    /* Wait for the burst to complete before sampling; otherwise LIFO deque
+     * drain can execute ewma_sample_fn ahead of queued burst tasks. */
+    CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 10000000000ULL));
     CHECK(keel_ws_sched_spawn(pool, ewma_sample_fn, &done) == KEEL_SPAWN_OK);
     CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 10000000000ULL));
     uint32_t short_iv = atomic_load_explicit(&g_ewma_sampled_iv, memory_order_acquire);
@@ -210,6 +213,7 @@ static void test_ewma_adaptive_poll(void) {
     for (int i = 0; i < 400; ++i) {
         CHECK(keel_ws_sched_spawn(pool, ewma_long_fn, &done) == KEEL_SPAWN_OK);
     }
+    CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 10000000000ULL));
     CHECK(keel_ws_sched_spawn(pool, ewma_sample_fn, &done) == KEEL_SPAWN_OK);
     CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 10000000000ULL));
     uint32_t long_iv = atomic_load_explicit(&g_ewma_sampled_iv, memory_order_acquire);
