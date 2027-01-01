@@ -1,6 +1,7 @@
 package tests.std_units.err.report_test
 
-import std.err.{AnyError, ErrorDisplay, ErrorStatus, Report, report_aggregate}
+import std.err.{AnyError, ErrorDisplay, ErrorStatus, ErrorStatusProvider, Report, or_raise, or_raise_from, report_aggregate}
+import std.sync.atomic.{SyncAtomicI64, SyncMemoryOrder}
 import std.text.{contains}
 
 struct TestError { code: String, message: String }
@@ -49,5 +50,167 @@ fn report_aggregate_status() {
     let aggregate = report_aggregate(test_error("ROOT", "several failures"), [move child_any])
     assert(aggregate.is_persistent())
     aggregate.into_any().drop()
+    assert_eq(AnyError.live_count(), 0)
+}
+
+@unique
+struct CustomUniqueErr {
+    code: String,
+    message: String,
+    status: ErrorStatus,
+    drops: SyncAtomicI64,
+}
+
+impl ErrorDisplay for CustomUniqueErr {
+    pub fn error_code(self) -> String { return self.code }
+    pub fn error_message(self) -> String { return self.message }
+}
+
+impl ErrorStatusProvider for CustomUniqueErr {
+    pub fn error_status(self) -> ErrorStatus { return self.status }
+}
+
+impl Drop for CustomUniqueErr {
+    fn drop(move self) -> void {
+        let _ = self.drops.fetch_add(1, SyncMemoryOrder.AcqRel)
+    }
+}
+
+@unique
+struct UniqueOkVal {
+    value: i64,
+    drops: SyncAtomicI64,
+}
+
+impl Drop for UniqueOkVal {
+    fn drop(move self) -> void {
+        let _ = self.drops.fetch_add(1, SyncMemoryOrder.AcqRel)
+    }
+}
+
+@test("Report[AnyError] ownership chain has zero leaks and zero double drops")
+fn report_anyerror_ownership_chain() {
+    assert_eq(AnyError.live_count(), 0)
+
+    let e1 = AnyError.coded("E1", "first")
+    assert_eq(AnyError.live_count(), 1)
+    let r1 = Report[AnyError].new(move e1).with_status(ErrorStatus.Temporary).with_field("k", "v")
+    assert_eq(AnyError.live_count(), 2)
+    assert(r1.is_temporary())
+
+    let e2 = AnyError.coded("E2", "second")
+    assert_eq(AnyError.live_count(), 3)
+    let r2 = r1.raise(move e2)
+    // r1.current (e1) dropped, r1.packet moved into aggregate child, e2 moved into r2.current
+    assert_eq(AnyError.live_count(), 2)
+    assert(r2.has_code("E2"))
+    assert(r2.has_code("E1"))
+
+    let extracted = r2.current()
+    assert_eq(extracted.code(), "E2")
+    assert_eq(AnyError.live_count(), 1)
+    extracted.drop()
+    assert_eq(AnyError.live_count(), 0)
+
+    let e3 = Report[TestError].new(test_error("E3", "status_err")).into_persistent().into_any()
+    let r3 = Report[AnyError].from_status(move e3)
+    assert(r3.is_persistent())
+    assert_eq(AnyError.live_count(), 2)
+    let any3 = r3.into_any()
+    assert_eq(AnyError.live_count(), 1)
+    any3.drop()
+    assert_eq(AnyError.live_count(), 0)
+
+    let child = AnyError.coded("CHILD", "c")
+    let root = AnyError.coded("ROOT", "r")
+    let agg = report_aggregate(move root, [move child])
+    assert_eq(AnyError.live_count(), 2)
+    agg.drop()
+    assert_eq(AnyError.live_count(), 0)
+
+    let base_err = Report[AnyError].new(AnyError.coded("BASE", "b"))
+    let res_err: Result[i64, Report[AnyError]] = Err(move base_err)
+    let raised = or_raise(move res_err, AnyError.coded("TOP", "t"))
+    match move raised {
+        Ok(_) => assert(false),
+        Err(rep) => {
+            assert(rep.has_code("TOP"))
+            assert(rep.has_code("BASE"))
+            rep.drop()
+        }
+    }
+    assert_eq(AnyError.live_count(), 0)
+
+    let raw_err: Result[i64, AnyError] = Err(AnyError.coded("RAW", "raw"))
+    let raised_from = or_raise_from(move raw_err, AnyError.coded("WRAP", "wrap"))
+    match move raised_from {
+        Ok(_) => assert(false),
+        Err(rep) => {
+            assert(rep.has_code("WRAP"))
+            assert(rep.has_code("RAW"))
+            rep.drop()
+        }
+    }
+    assert_eq(AnyError.live_count(), 0)
+}
+
+@test("Report[CustomUniqueErr] and or_raise/or_raise_from drop each instance once")
+fn report_custom_unique_drop_counts() {
+    assert_eq(AnyError.live_count(), 0)
+
+    let d1 = SyncAtomicI64.new(0)
+    let d2 = SyncAtomicI64.new(0)
+    let d3 = SyncAtomicI64.new(0)
+    let d4 = SyncAtomicI64.new(0)
+    let d_ok1 = SyncAtomicI64.new(0)
+    let d_ok2 = SyncAtomicI64.new(0)
+
+    {
+        let e1 = CustomUniqueErr { code: "U1", message: "m1", status: ErrorStatus.Temporary, drops: d1.retain() }
+        let r1 = Report[CustomUniqueErr].from_status(move e1)
+        assert(r1.is_temporary())
+        assert_eq(d1.load(SyncMemoryOrder.Acquire) catch { -1 }, 0)
+
+        let e2 = CustomUniqueErr { code: "U2", message: "m2", status: ErrorStatus.Permanent, drops: d2.retain() }
+        let r2 = r1.raise(move e2)
+        assert_eq(d1.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+        assert_eq(d2.load(SyncMemoryOrder.Acquire) catch { -1 }, 0)
+        r2.drop()
+        assert_eq(d2.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    }
+
+    // Non-Copy Ok branch for or_raise
+    {
+        let ok1 = UniqueOkVal { value: 42, drops: d_ok1.retain() }
+        let unused_err = CustomUniqueErr { code: "UNUSED1", message: "u1", status: ErrorStatus.Permanent, drops: d3.retain() }
+        let res: Result[UniqueOkVal, Report[CustomUniqueErr]] = Ok(move ok1)
+        let out = or_raise(move res, move unused_err)
+        match move out {
+            Ok(v) => {
+                assert_eq(v.value, 42)
+                assert_eq(d_ok1.load(SyncMemoryOrder.Acquire) catch { -1 }, 0)
+            }
+            Err(_) => assert(false),
+        }
+    }
+    assert_eq(d_ok1.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    assert_eq(d3.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+
+    // Non-Copy Ok branch for or_raise_from
+    {
+        let ok2 = UniqueOkVal { value: 99, drops: d_ok2.retain() }
+        let unused_err2 = CustomUniqueErr { code: "UNUSED2", message: "u2", status: ErrorStatus.Permanent, drops: d4.retain() }
+        let res: Result[UniqueOkVal, CustomUniqueErr] = Ok(move ok2)
+        let out = or_raise_from(move res, move unused_err2)
+        match move out {
+            Ok(v) => {
+                assert_eq(v.value, 99)
+                assert_eq(d_ok2.load(SyncMemoryOrder.Acquire) catch { -1 }, 0)
+            }
+            Err(_) => assert(false),
+        }
+    }
+    assert_eq(d_ok2.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+    assert_eq(d4.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
     assert_eq(AnyError.live_count(), 0)
 }

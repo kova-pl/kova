@@ -117,6 +117,10 @@ class TestKovaVerifyV2(unittest.TestCase):
             "buggy_unique_transfer_aliases_sender",
             "buggy_mutex_breaks_invariant",
             "buggy_mutex_lock_order_deadlock",
+            "buggy_split_forges_init",
+            "buggy_split_wrapping_whole",
+            "buggy_ptr_read_wrapping_perm",
+            "buggy_ptr_write_wrapping_perm",
         ]
         for fn_name in buggy_fns:
             with self.subTest(fn=fn_name):

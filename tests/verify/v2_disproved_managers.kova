@@ -6,7 +6,7 @@ package v2_disproved_managers
 import std.contracts.axioms.{
     GhostMap, GhostSet, MutexGhost, PointsToBytes, UniquePerm,
     axiom_alloc_bytes_valid, axiom_disjoint_unique, axiom_mutex_lock_valid,
-    axiom_mutex_unlock_valid, axiom_ptr_read_valid, axiom_send_transfer_valid,
+    axiom_mutex_unlock_valid, axiom_ptr_read_valid, axiom_ptr_write_valid, axiom_send_transfer_valid, axiom_split_bytes_valid,
 }
 
 pub struct PlayerHandle {
@@ -127,4 +127,69 @@ pub fn buggy_mutex_lock_order_deadlock(ctr: GuardedCounter, thread_lvl: u32) -> 
         assert(axiom_mutex_lock_valid(ctr.lock, thread_lvl))
     }
     return ctr.value
+}
+
+// Bug 8: Splitting an uninitialized block cannot forge `left.init == true` for reads!
+@requires(
+    slab.perm.alive && !slab.perm.init &&
+    slab.perm.addr == slab.base && slab.perm.len == slab.len &&
+    slab.perm.addr <= 18446744073709551615 - slab.perm.len &&
+    slab.len >= 16
+)
+@ensures(res => axiom_split_bytes_valid(slab.perm, res.0.perm, res.1.perm, 8) && axiom_ptr_read_valid(res.0.perm, res.0.base, 8))
+pub fn buggy_split_forges_init(slab: SlabRegion) -> (SlabRegion, SlabRegion) {
+    let left = SlabRegion {
+        base: slab.base,
+        len: 8,
+        perm: PointsToBytes { addr: slab.base, len: 8, align: slab.perm.align, alive: true, init: true },
+    }
+    let right = SlabRegion {
+        base: slab.base + 8,
+        len: slab.len - 8,
+        perm: PointsToBytes { addr: slab.base + 8, len: slab.len - 8, align: 1, alive: true, init: false },
+    }
+    return (left, right)
+}
+
+// Bug 9: Wrapping whole range (`addr = 0xFFFF_FFFF_FFFF_FFF0, len = 0x20`) must fail `axiom_split_bytes_valid`!
+@requires(
+    slab.perm.alive &&
+    slab.perm.addr == 18446744073709551600 && slab.perm.len == 32 &&
+    slab.base == slab.perm.addr && slab.len == slab.perm.len
+)
+@ensures(res => axiom_split_bytes_valid(slab.perm, res.0.perm, res.1.perm, 8))
+pub fn buggy_split_wrapping_whole(slab: SlabRegion) -> (SlabRegion, SlabRegion) {
+    let left = SlabRegion {
+        base: slab.base,
+        len: 8,
+        perm: PointsToBytes { addr: slab.base, len: 8, align: slab.perm.align, alive: true, init: slab.perm.init },
+    }
+    let right = SlabRegion {
+        base: slab.base + 8,
+        len: slab.len - 8,
+        perm: PointsToBytes { addr: slab.base + 8, len: slab.len - 8, align: 1, alive: true, init: slab.perm.init },
+    }
+    return (left, right)
+}
+
+// Bug 10: Wrapping range (`addr = 0xFFFF_FFFF_FFFF_FFF0, len = 0x20`) must fail `axiom_ptr_read_valid`!
+@requires(
+    slab.perm.alive && slab.perm.init &&
+    slab.perm.addr == 18446744073709551600 && slab.perm.len == 32 &&
+    slab.base == slab.perm.addr
+)
+@ensures(res => axiom_ptr_read_valid(slab.perm, res, 8))
+pub fn buggy_ptr_read_wrapping_perm(slab: SlabRegion) -> u64 {
+    return slab.base
+}
+
+// Bug 11: Wrapping range (`addr = 0xFFFF_FFFF_FFFF_FFF0, len = 0x20`) must fail `axiom_ptr_write_valid`!
+@requires(
+    slab.perm.alive &&
+    slab.perm.addr == 18446744073709551600 && slab.perm.len == 32 &&
+    slab.base == slab.perm.addr
+)
+@ensures(res => axiom_ptr_write_valid(slab.perm, res, 8))
+pub fn buggy_ptr_write_wrapping_perm(slab: SlabRegion) -> u64 {
+    return slab.base
 }

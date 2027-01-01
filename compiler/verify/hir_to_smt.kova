@@ -2269,7 +2269,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             return (true, SymVal { expr: pfx, len_expr: "", prefix: pfx, ty: ret_ty, hir_tid: e.type_id }, ctx)
         }
         if mname == "axiom_split_bytes_valid" && alen == 4 {
-            ctx.record_used_axiom("A5", "std.contracts.axioms::axiom_split_bytes_valid", "raw_memory_permissions", "std/contracts/axioms.kova:113")
+            ctx.record_used_axiom("A5", "std.contracts.axioms::axiom_split_bytes_valid", "raw_memory_permissions", "std/contracts/axioms.kova:119")
             let (w, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (l, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -2280,22 +2280,31 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             ctx = n4
             if ctx.unsupported != "" { return (true, sym_void(), ctx) }
             let Some(wa) = st.get(field_key(w.prefix, "alive")) else { return (true, sym_void(), ctx.fail_unsupported("missing whole.alive")) }
+            let Some(winit) = st.get(field_key(w.prefix, "init")) else { return (true, sym_void(), ctx.fail_unsupported("missing whole.init")) }
             let Some(waddr) = st.get(field_key(w.prefix, "addr")) else { return (true, sym_void(), ctx.fail_unsupported("missing whole.addr")) }
             let Some(wlen) = st.get(field_key(w.prefix, "len")) else { return (true, sym_void(), ctx.fail_unsupported("missing whole.len")) }
             let Some(la) = st.get(field_key(l.prefix, "alive")) else { return (true, sym_void(), ctx.fail_unsupported("missing left.alive")) }
+            let Some(linit) = st.get(field_key(l.prefix, "init")) else { return (true, sym_void(), ctx.fail_unsupported("missing left.init")) }
             let Some(laddr) = st.get(field_key(l.prefix, "addr")) else { return (true, sym_void(), ctx.fail_unsupported("missing left.addr")) }
             let Some(llen) = st.get(field_key(l.prefix, "len")) else { return (true, sym_void(), ctx.fail_unsupported("missing left.len")) }
             let Some(ra) = st.get(field_key(r.prefix, "alive")) else { return (true, sym_void(), ctx.fail_unsupported("missing right.alive")) }
+            let Some(rinit) = st.get(field_key(r.prefix, "init")) else { return (true, sym_void(), ctx.fail_unsupported("missing right.init")) }
             let Some(raddr) = st.get(field_key(r.prefix, "addr")) else { return (true, sym_void(), ctx.fail_unsupported("missing right.addr")) }
             let Some(rlen) = st.get(field_key(r.prefix, "len")) else { return (true, sym_void(), ctx.fail_unsupported("missing right.len")) }
-            let c1 = smt_and(wa.expr, smt_and("(bvugt " + mid.expr + " " + u64_0 + ")", "(bvult " + mid.expr + " " + wlen.expr + ")"))
-            let c2 = smt_and(la.expr, smt_and(ra.expr, smt_and("(= " + laddr.expr + " " + waddr.expr + ")", "(= " + llen.expr + " " + mid.expr + ")")))
+            let c1 = smt_and(wa.expr, smt_and("(bvugt " + mid.expr + " " + u64_0 + ")",
+                smt_and("(bvult " + mid.expr + " " + wlen.expr + ")",
+                        "(bvule " + waddr.expr + " (bvsub " + u64_max + " " + wlen.expr + "))")))
+            let c2 = smt_and(la.expr, smt_and(ra.expr,
+                smt_and("(= " + linit.expr + " " + winit.expr + ")",
+                smt_and("(= " + rinit.expr + " " + winit.expr + ")",
+                smt_and("(= " + laddr.expr + " " + waddr.expr + ")", "(= " + llen.expr + " " + mid.expr + ")"))))
+            )
             let c3 = smt_and("(= " + raddr.expr + " (bvadd " + waddr.expr + " " + mid.expr + "))", "(= " + rlen.expr + " (bvsub " + wlen.expr + " " + mid.expr + "))")
             return (true, sym_bool(smt_and(c1, smt_and(c2, c3))), ctx)
         }
         if (mname == "axiom_ptr_read_valid" || mname == "axiom_ptr_write_valid") && alen == 3 {
             ctx.record_used_axiom("A6", "std.contracts.axioms::" + mname, "raw_memory_permissions",
-                if mname == "axiom_ptr_read_valid" { "std/contracts/axioms.kova:122" } else { "std/contracts/axioms.kova:128" })
+                if mname == "axiom_ptr_read_valid" { "std/contracts/axioms.kova:130" } else { "std/contracts/axioms.kova:138" })
             let (pv, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
             ctx = n1
             let (addr, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
@@ -2309,9 +2318,10 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             let Some(plen) = st.get(field_key(pv.prefix, "len")) else { return (true, sym_void(), ctx.fail_unsupported("missing PointsToBytes.len")) }
             let hdr = if mname == "axiom_ptr_read_valid" { smt_and(alive.expr, init.expr) } else { alive.expr }
             let bounds = smt_and("(bvugt " + sz.expr + " " + u64_0 + ")",
+                smt_and("(bvule " + paddr.expr + " (bvsub " + u64_max + " " + plen.expr + "))",
                 smt_and("(bvuge " + addr.expr + " " + paddr.expr + ")",
                 smt_and("(bvule " + addr.expr + " (bvsub " + u64_max + " " + sz.expr + "))",
-                        "(bvule (bvadd " + addr.expr + " " + sz.expr + ") (bvadd " + paddr.expr + " " + plen.expr + "))")))
+                        "(bvule (bvadd " + addr.expr + " " + sz.expr + ") (bvadd " + paddr.expr + " " + plen.expr + "))"))))
             return (true, sym_bool(smt_and(hdr, bounds)), ctx)
         }
         if mname == "axiom_bytes_to_t_valid" && alen == 4 {
