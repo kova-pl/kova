@@ -154,6 +154,19 @@ class Dogfood(unittest.TestCase):
         self.assertGreaterEqual(elapsed - report["wall_ns"], 500_000_000)
         self.assertIn("link", report["phases"])
 
+    def test_profile_root_noop_tracks_source_membership(self):
+        (self.work / "mod.kova").write_text('Mod { name: "app", paths: ["."] }\n')
+        self.src.write_text("package app\nfn main() {}\n")
+        self.assertFalse(self.timed_build()["noop_fastpath"])
+        for _ in range(2):
+            self.assertTrue(self.timed_build()["noop_fastpath"])
+            self.assertNotIn("resolve", json.loads(self.profile.read_text())["phases"])
+        added = self.work / "added.kova"
+        added.write_text("package app\nfn added() {}\n")
+        self.assertFalse(self.timed_build()["noop_fastpath"])
+        added.unlink()
+        self.assertFalse(self.timed_build()["noop_fastpath"])
+
     def test_default_off(self):
         self.compile()
         self.assertFalse(self.profile.exists())

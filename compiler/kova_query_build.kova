@@ -2162,7 +2162,7 @@ pub fn qbuild_publish_pgo(stage: String, tmp: String, output: String, extras: Do
 // ── Top-Level Build-Manifest No-op Fastpath (Uniform for Direct & LLVM) ───────
 
 const QBUILD_NOOP_MAGIC: u32 = 0x464e514b // "KQNF"
-const QBUILD_NOOP_VERSION: u32 = 3
+const QBUILD_NOOP_VERSION: u32 = 4
 const QBUILD_NOOP_ID_MAGIC: u32 = 0x3144494b // "KID1" full (dev, ino, ctime, mode) identity trailer
 const QBUILD_NOOP_MAX_BYTES: i64 = 4194304 // 4 MiB
 const QBUILD_RACY_CLEAN_NS: i64 = 2000000000 // 2s racy-clean content hash guard
@@ -2348,6 +2348,21 @@ fn qbuild_noop_manifest_rel(mf_key: String) -> String {
     return "m22-noop/" + mf_key + ".mf"
 }
 
+// Atomic profile publication changes the parent mtime after the manifest
+// is sealed, including on hits. Only that directory needs a fallback:
+// compare sorted membership excluding exactly the non-source output.
+fn qnoop_membership(dir: String, exclude: String) -> Option[String] {
+    let names = DomainVec[String].new()
+    defer names.drop()
+    if !scan_list_dir_names(dir, names) { return None }
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    for name in names {
+        if name != exclude { qnoop_binding_field(b, name) }
+    }
+    return Some(blake3_hex(buf_as_str(b)))
+}
+
 fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cfg: QbuildBackendConfig,
                             link_kind: u32, libraries_str: String, sess: CompileSessionConfig) -> Option[(i64, i64)] {
     if str_eq(cas_root, "") || str_eq(mf_key, "") || str_eq(output, "") { return None }
@@ -2387,14 +2402,21 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
     let Some(dir_cnt_u) = qnoop_read_u32(base, 40, payload_end) else { return None }
     let mut pos: i64 = 44
     let dir_cnt = qdb_i64(dir_cnt_u)
-    if dir_cnt < 0 || dir_cnt > (payload_end - pos) / 12 { return None }
+    if dir_cnt < 0 || dir_cnt > (payload_end - pos) / 16 { return None }
     let mut di: i64 = 0
     while di < dir_cnt {
         let Some((dpath, next_pos)) = qnoop_read_str(data, base, pos, payload_end) else { return None }
         let Some(dmt_u) = qnoop_read_u64(base, next_pos, payload_end) else { return None }
-        pos = next_pos + 8
+        let Some((exclude, after_name)) = qnoop_read_str(data, base, next_pos + 8, payload_end) else { return None }
+        pos = after_name
         let dst = query_stat_file(dpath)
-        if !dst.exists || dst.mtime_ns != builtin.bitcast[i64](dmt_u) { return None }
+        if !dst.exists { return None }
+        let changed = dst.mtime_ns != builtin.bitcast[i64](dmt_u)
+        if exclude != "" {
+            let Some((digest, after_digest)) = qnoop_read_str(data, base, pos, payload_end) else { return None }
+            pos = after_digest
+            if changed && qnoop_membership(dpath, exclude) != Some(digest) { return None }
+        } else if changed { return None }
         di += 1
     }
 
@@ -2662,8 +2684,21 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
     if !qnoop_put_u32(bytes, qdb_u32(valid_dirs.len())) { return }
     i = 0
     while i < valid_dirs.len() {
-        if !qnoop_put_str(bytes, valid_dirs.index_get(i)) { return }
+        let dir = valid_dirs.index_get(i)
+        if !qnoop_put_str(bytes, dir) { return }
         if !qnoop_put_u64(bytes, builtin.bitcast[u64](valid_dmts.index_get(i))) { return }
+        let mut exclude = ""
+        if let Some(path) = cfg.obs_path {
+            let dest = qbuild_canonical_output_path(path.destination)
+            if !ends_with(to_lower(dest), ".kova") && pgo_alias(dir, scan_path_dirname(dest)) {
+                exclude = scan_path_basename(dest)
+            }
+        }
+        if !qnoop_put_str(bytes, exclude) { return }
+        if exclude != "" {
+            let Some(digest) = qnoop_membership(dir, exclude) else { return }
+            if !qnoop_put_str(bytes, digest) { return }
+        }
         i += 1
     }
 
