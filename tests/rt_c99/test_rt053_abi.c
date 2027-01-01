@@ -19,15 +19,17 @@ FIELD(keel_sl_task_layout_t, mail_next, 248);
 FIELD(keel_sl_task_layout_t, bytes, 256);
 LAYOUT(keel_sl_sched_layout_t, 176, 8);
 LAYOUT(kova_worker_group_cell_t, 8, 8);
-LAYOUT(ready_task_t, 256, 8);
+LAYOUT(ready_task_t, 224, 8);
 FIELD(ready_task_t, group, 200);
-FIELD(ready_task_t, resource_ticket, 208);
+FIELD(ready_task_t, admission_ticket, 208);
+FIELD(ready_task_t, admission_start, 216);
 FIELD(kova_tw_entry_t, overflow_node, 0);
-LAYOUT(ws_worker_t, 5760, 64);
+/* Only inbox_gate still has a platform-specific lock width. */
+LAYOUT(ws_worker_t, 5824, 64);
 #ifdef _WIN32
-#define INGRESS 5528
+#define INGRESS 5616
 #else
-#define INGRESS 5512
+#define INGRESS 5608
 #endif
 FIELD(ws_worker_t, ingress_cursor, INGRESS);
 FIELD(ws_worker_t, injection_age, INGRESS + 1);
@@ -35,8 +37,8 @@ FIELD(ws_worker_t, stealable_mail_age, INGRESS + 2);
 FIELD(ws_worker_t, pinned_mail_age, INGRESS + 3);
 FIELD(ws_worker_t, last_ingress_service_ns, INGRESS + 8);
 #undef INGRESS
-FIELD(ws_worker_t, completion_inbox, 5568);
-FIELD(ws_worker_t, precise, 5696);
+FIELD(ws_worker_t, completion_inbox, 5632);
+FIELD(ws_worker_t, precise, 5760);
 _Static_assert(sizeof(((sl_waitop_frame_t *)0)->state) == 440, "scratch capacity");
 _Static_assert(KOVA_TC_GEN_MAX == UINT64_C(0xffffffffffff) &&
                KOVA_TC_INFLIGHT_MAX == 2047, "ctrl limits");

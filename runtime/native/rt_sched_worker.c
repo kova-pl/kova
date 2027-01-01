@@ -1145,7 +1145,7 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
     ready_task_t* cleanup = native ? kova_sched_ready_pop(&sched->cleanup, true) : NULL;
     if (cleanup) return cleanup;
     if (native) {
-        ready_task_t* managed = kova_fair_pick(worker, keel_monotonic_now_ns(), stolen);
+        ready_task_t* managed = kova_fair_pick_now(worker, stolen);
         if (managed) return managed;
     }
     if (sched->edf) {
@@ -1199,7 +1199,7 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
         /* Ingest on behalf of the owner. Only movable lanes can be taken
          * here, and a managed continuation still needs a fair claim. */
         if (kova_completion_drain(target) && native) {
-            task = kova_fair_pick(worker, keel_monotonic_now_ns(), stolen);
+            task = kova_fair_pick_now(worker, stolen);
             if (task) return task;
         }
         uint16_t method = 4;
@@ -1265,13 +1265,16 @@ static uint64_t sync_stackless_timer(ready_sched_t* sched) {
 
 static uint64_t tick_worker_wheel(ws_worker_t* worker) {
     kova_timer_hooks_t* hooks = kova_worker_timer_hooks(worker);
-    if (hooks->dispatch_due) hooks->dispatch_due(worker, keel_monotonic_now_ns());
+    /* 1 denotes remote work which has yet to enter the timer heap. */
+    if (hooks->dispatch_due &&
+        atomic_load_explicit(&worker->precise.next_ns, memory_order_acquire) != UINT64_MAX)
+        hooks->dispatch_due(worker, kova_sched_sample_wall());
     kova_timer_wheel_t* tw = worker->timer_wheel;
     if (!tw || !tw->initialized) return UINT64_MAX;
     uint64_t hint = kova_timer_wheel_next_deadline(tw);
     bool has_remote = atomic_load_explicit(&tw->remote_head, memory_order_acquire) != NULL;
     if (!tw->more_due && !has_remote && hint == UINT64_MAX) return UINT64_MAX;
-    uint64_t now = keel_monotonic_now_ns();
+    uint64_t now = kova_sched_sample_wall();
     if (tw->more_due || has_remote || hint <= now) {
         bool more_due = false;
         (void)kova_timer_wheel_tick_budgeted(tw, now, KOVA_TW_MAX_BATCHES_PER_TICK, &more_due);
@@ -1279,6 +1282,12 @@ static uint64_t tick_worker_wheel(ws_worker_t* worker) {
     }
     return hint;
 }
+
+#ifdef KOVA_RT_TEST_HOOKS
+uint64_t kova_sched_test_tick_worker(ws_worker_t* w) {
+    return tick_worker_wheel(w);
+}
+#endif
 
 static uint64_t merge_deadlines(uint64_t sl_deadline, uint64_t tw_deadline) {
     if (tw_deadline == UINT64_MAX) return sl_deadline;
@@ -1354,7 +1363,9 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
         deadline = merge_deadlines(deadline, tw_deadline);
         ready_task_t* task = worker_take(worker, &stolen, true, true);
         if (!task) {
-            deadline = kova_worker_deadline(worker, keel_monotonic_now_ns(), deadline);
+            /* Re-read both hints after prepare. An expired absolute
+             * deadline already forces the park to return immediately. */
+            deadline = kova_worker_deadline(worker, 0, deadline);
         }
         if (!task && !atomic_load_explicit(&worker->completion_inbox.pending, memory_order_acquire) &&
             !atomic_load_explicit(&sched->stopped, memory_order_acquire)) {

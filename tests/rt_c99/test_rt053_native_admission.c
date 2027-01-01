@@ -10,6 +10,8 @@
             __func__, __LINE__, #x); abort(); \
 } } while (0)
 
+_Static_assert(sizeof(ready_task_t) <= 224, "native ready record size budget");
+
 static kova_resource_group_t policy(kova_resource_group_t *parent, uint64_t id) {
     return (kova_resource_group_t){
         .id = id, .generation = 42, .weight = 1024, .max_parallelism = 2, .parent = parent,
@@ -24,10 +26,10 @@ static void never_run(void *arg) {
 
 static void check_owner(void *arg) {
     ready_task_t *task = kova_sched_current_ready_task();
-    CHECK(task && task->group == arg);
-    CHECK(task->resource_ticket.owner == arg && task->resource_ticket.generation == 42);
-    CHECK(task->resource_ticket.serial == task->task_id);
-    CHECK(atomic_load(&task->resource_ticket.state) == KOVA_TICKET_COMMITTED);
+    CHECK(task && task->group == arg && task->admission_ticket);
+    CHECK(task->admission_ticket->owner == arg && task->admission_ticket->generation == 42);
+    CHECK(task->admission_ticket->serial == task->task_id);
+    CHECK(atomic_load(&task->admission_ticket->state) == KOVA_TICKET_COMMITTED);
 }
 
 static void nested(void *arg) {
@@ -47,7 +49,7 @@ static void admission_and_reuse(void) {
     void *a, *b, *c;
     CHECK(local);
     CHECK(kova_sched_prepare_group(NULL, local, &g, 0, never_run, NULL, &a) == KEEL_SPAWN_OK);
-    CHECK(atomic_load(&((ready_task_t *)a)->resource_ticket.state) == KOVA_TICKET_RESERVED);
+    CHECK(atomic_load(&((ready_task_t *)a)->admission_ticket->state) == KOVA_TICKET_RESERVED);
     CHECK(g.refs == 2 && root_state.live_tasks == 1 && state.live_tasks == 1);
     kova_run_lease_t lease;
     CHECK(kova_credit_reserve(&g, KOVA_CPU_ORDINARY, 50000, 0, &lease));
@@ -57,6 +59,9 @@ static void admission_and_reuse(void) {
     CHECK(a == b && ((ready_task_t *)b)->group == &root);
     kova_credit_settle(&lease, 1, 37);
     CHECK(g.refs == 1 && state.stats[0].cpu_actual_ns == 37 && !state.cpu.running);
+    keel_sched_abort_spawn(b);
+    CHECK(keel_sched_prepare_spawn(NULL, local, never_run, NULL, &b) == KEEL_SPAWN_OK);
+    CHECK(a == b && !((ready_task_t *)b)->group && !((ready_task_t *)b)->admission_ticket);
     keel_sched_abort_spawn(b);
     CHECK(kova_sched_prepare_group(NULL, local, &g, 0, nested, &g, &c) == KEEL_SPAWN_OK);
     keel_sched_commit_spawn(c);
@@ -396,10 +401,10 @@ static void verify_spare(void *arg) {
     CHECK(test->group->shared->active_running == 1);
     keel_lightlock_unlock(&root->cpu.gate);
     if (task->admission_lane) {
-        CHECK(task->resource_ticket.kind == KOVA_RES_CLEANUP);
+        CHECK(task->admission_ticket->kind == KOVA_RES_CLEANUP);
         CHECK(!atomic_exchange(&test->cleanup, true));
     } else {
-        CHECK(task->resource_ticket.kind == KOVA_RES_LIVE_TASK);
+        CHECK(task->admission_ticket->kind == KOVA_RES_LIVE_TASK);
         CHECK(!atomic_exchange(&test->normal, true));
     }
 }

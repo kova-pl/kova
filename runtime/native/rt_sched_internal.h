@@ -1,7 +1,15 @@
 #pragma once
 
+/* The credit implementation includes its resource declarations first
+ * and uses task->resource_ticket as a ticket lvalue. Stackless metadata
+ * (rt053_hooks.h) has a separate resource_ticket field. */
+#if defined(KOVA_RT_LAYOUT) && !defined(RT053_HOOK)
+#define KOVA_CREDIT_TICKET_LVALUE
+#endif
+
 #include "rt_sched_policy.h"
 #include "rt_sched_fair.h"
+#include "rt_sched_credit.h"
 #include "rt_completion.h"
 #include "carrier_heartbeat.h"
 #include "kova/runtime/rt_internal.h"
@@ -14,6 +22,25 @@
 #include "rt_stackless_internal.h"
 #include "task_envelope.h"
 #include "obs_runtime_hooks.h"
+
+#ifdef KOVA_RT_TEST_HOOKS
+typedef struct { unsigned wall, cpu; } kova_sched_clock_counts_t;
+extern KEEL_THREAD_LOCAL kova_sched_clock_counts_t kova_sched_clock_counts;
+#endif
+
+static inline uint64_t kova_sched_sample_wall(void) {
+#ifdef KOVA_RT_TEST_HOOKS
+    ++kova_sched_clock_counts.wall;
+#endif
+    return keel_monotonic_now_ns();
+}
+
+static inline uint64_t kova_sched_sample_cpu(void) {
+#ifdef KOVA_RT_TEST_HOOKS
+    ++kova_sched_clock_counts.cpu;
+#endif
+    return kova_credit_thread_cpu_ns();
+}
 
 typedef struct keel_sched_mail keel_sched_mail_t;
 typedef struct keel_sched_idle keel_sched_idle_t;
@@ -52,12 +79,13 @@ typedef struct ready_task {
     /* Native ready records own their admission. Stackless tasks carry this
      * state in scheduler-owned sidecars, outside the task allocation. */
     kova_resource_group_t* group;
-    kova_resource_ticket_t resource_ticket;
+    kova_resource_ticket_t* admission_ticket;
     uint64_t admission_start;
 } ready_task_t;
-KOVA_RT_LAYOUT(ready_task_t, 264, 8);
+KOVA_RT_LAYOUT(ready_task_t, 224, 8);
 KOVA_RT_OFFSET(ready_task_t, group, 200);
-KOVA_RT_OFFSET(ready_task_t, resource_ticket, 208);
+KOVA_RT_OFFSET(ready_task_t, admission_ticket, 208);
+KOVA_RT_OFFSET(ready_task_t, admission_start, 216);
 
 enum { READY_TASK_CACHE_CAPACITY = 64 };
 
@@ -355,8 +383,7 @@ typedef struct ws_worker {
     kova_completion_inbox_t completion_inbox;
     kova_precise_queue_t precise;
 } ws_worker_t;
-/* The OS lock in obs is pointer-sized on Windows. Anchor the extension
- * after obs so its offsets account for the platform's lock alignment. */
+/* Anchor ingress after obs. The earlier inbox lock is pointer-sized on Windows. */
 #define KOVA_INGRESS_OFFSET (offsetof(ws_worker_t, obs) + sizeof(keel_sched_obs_worker_t))
 KOVA_RT_OFFSET(ws_worker_t, ingress_cursor, KOVA_INGRESS_OFFSET);
 KOVA_RT_OFFSET(ws_worker_t, injection_age, KOVA_INGRESS_OFFSET + 1);
@@ -433,6 +460,12 @@ struct keel_os_sched { admission_t admission; };
  * defaults in rt_sched_extensions.c. Mail is single-consumer per lane.
  * Only the physical owner may take pinned mail or access deque bottom. */
 enum { KEEL_MAIL_STEALABLE, KEEL_MAIL_PINNED };
+ready_task_t* kova_fair_pick_now(ws_worker_t*, bool* stolen);
+#ifdef KOVA_RT_TEST_HOOKS
+size_t kova_fair_storage(ws_worker_t*, size_t* locals);
+uint64_t kova_sched_test_tick_worker(ws_worker_t*);
+#endif
+
 bool kova_sched_mail_init(ws_worker_t* worker);
 void kova_sched_mail_push(ws_worker_t* worker, unsigned lane, keel_sl_task_layout_t* task);
 keel_sl_task_layout_t* kova_sched_mail_try_pop(ws_worker_t* worker, unsigned lane);
@@ -563,3 +596,7 @@ uintptr_t kova_sl_task_tw_take_locked(void* task);
 void kova_sl_task_tw_finish_detach(uintptr_t pending);
 void kova_sl_tw_stats_read(uint64_t* armed, uint64_t* fired, uint64_t* canceled);
 void kova_sl_tw_stats_reset(void);
+
+#ifdef KOVA_CREDIT_TICKET_LVALUE
+#define resource_ticket admission_ticket[0]
+#endif

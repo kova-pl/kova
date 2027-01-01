@@ -31,10 +31,14 @@ typedef struct {
 static entry_t *registry;
 static size_t capacity;
 static _Atomic size_t roots;
+static _Atomic uint64_t retire_epoch;
 static keel_lightlock_t guard = KEEL_LIGHTLOCK_INIT;
 
 void kova_rg_lock(void) { keel_lightlock_lock(&guard); }
 void kova_rg_unlock(void) { keel_lightlock_unlock(&guard); }
+uint64_t kova_rg_retire_epoch(void) {
+  return atomic_load_explicit(&retire_epoch, memory_order_acquire);
+}
 
 static kova_resource_group_t *lookup(uint64_t id, uint64_t gen) {
   if (!id || id > capacity || registry[id - 1].generation != gen)
@@ -93,6 +97,7 @@ static void release_ref(uint64_t id, uint64_t gen, bool handle) {
     if (!g->parent)
       atomic_fetch_sub(&roots, 1);
     atomic_store(&g->lifecycle, KOVA_GROUP_RETIRED);
+    atomic_fetch_add_explicit(&retire_epoch, 1, memory_order_release);
     kova_resource_group_t *parent = g->parent;
     kova_rg_unlock();
     dispose(g);

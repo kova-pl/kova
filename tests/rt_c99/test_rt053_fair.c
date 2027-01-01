@@ -142,6 +142,37 @@ static void teardown(fixture_t* f) {
     }
 }
 
+#ifdef KOVA_RT_TEST_HOOKS
+static void remote_due(ws_worker_t* w, uint64_t now) {
+    CHECK(now && w->precise.next_ns == 1);
+    w->precise.next_ns = UINT64_MAX;
+}
+
+static void idle_clocks(void) {
+    fixture_t f = {0};
+    setup(&f);
+    ready_task_t task = {.group = f.g};
+    kova_run_lease_t lease;
+    CHECK(kova_fair_ingest(f.w, &task, 1));
+    CHECK(kova_fair_take(f.w, 1, &lease) == &task);
+    kova_fair_finish(f.w, &lease, 2, 1);
+    kova_worker_timer_hooks(f.w)->dispatch_due = remote_due;
+    f.w->precise.next_ns = UINT64_MAX;
+    kova_sched_clock_counts = (kova_sched_clock_counts_t){0};
+    for (unsigned i = 0; i < 1024; ++i) {
+        CHECK(kova_sched_test_tick_worker(f.w) == UINT64_MAX);
+        CHECK(!kova_fair_pick_now(f.w, NULL));
+        CHECK(!kova_worker_deadline(f.w, 0, 0));
+    }
+    CHECK(!kova_sched_clock_counts.wall && !kova_sched_clock_counts.cpu);
+    f.w->precise.next_ns = 1;
+    CHECK(kova_worker_deadline(f.w, 0, 0) == 1);
+    CHECK(kova_sched_test_tick_worker(f.w) == UINT64_MAX);
+    CHECK(f.w->precise.next_ns == UINT64_MAX && kova_sched_clock_counts.wall == 1);
+    teardown(&f);
+}
+#endif
+
 static void hierarchy(void) {
     fixture_t f = {0};
     setup(&f);
@@ -268,9 +299,22 @@ static void run_chain(void* arg) {
     chain->start = keel_monotonic_now_ns();
     CHECK(kova_fair_ingest(w, sl_item(&chain->first.task), chain->start));
     for (unsigned i = 0; i < 2; ++i) {
-        ready_task_t* item = kova_fair_pick(w, chain->start + i*5000, &stolen);
+        /* A nested resume uses the real clock. Do not give the second
+         * claim a timestamp in its future on fast machines. */
+        uint64_t now = chain->start + i*5000;
+        while (keel_monotonic_now_ns() < now) keel_wait_spin_yield();
+        ready_task_t* item = kova_fair_pick(w, now, &stolen);
         CHECK(item && !stolen);
+#ifdef KOVA_RT_TEST_HOOKS
+        kova_sched_clock_counts = (kova_sched_clock_counts_t){0};
+#endif
         kova_fair_dispatch(w, &w->obs, item);
+#ifdef KOVA_RT_TEST_HOOKS
+        if (!i) {
+            CHECK(kova_sched_clock_counts.wall == 2);
+            CHECK(kova_sched_clock_counts.cpu == 2);
+        }
+#endif
         CHECK(!kova_sched_stackless_lease());
     }
 }
@@ -303,6 +347,463 @@ static ready_task_t* turn(ws_worker_t* w, uint64_t now, uint64_t cpu) {
     return item;
 }
 
+enum { GROUPS = 1024 };
+
+typedef struct {
+    ws_worker_t* worker;
+    kova_resource_group_t* groups;
+    atomic_uint* published;
+} group_race_t;
+
+static void publish_and_drain(void* arg) {
+    group_race_t* race = arg;
+    ws_worker_t* w = race->worker;
+    ready_task_t* tasks = calloc(GROUPS, sizeof(*tasks));
+    CHECK(tasks);
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        tasks[i].group = race->groups+i;
+        tasks[i].owner_only = true;
+        CHECK(kova_fair_ingest(w, tasks+i, 1));
+    }
+    ++*race->published;
+    while (*race->published != 3) keel_wait_spin_yield();
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        ready_task_t* t = turn(w, i+2, 10000);
+        CHECK(t == &tasks[t->group->id-100] && !t->phase);
+        t->phase = 1;
+    }
+    CHECK(!kova_fair_load(w));
+    free(tasks);
+}
+
+static void sparse_groups(void) {
+    fixture_t f = {0};
+    setup(&f);
+    kova_resource_group_t* groups = keel_task_aligned_alloc(GROUPS * sizeof(*groups));
+    kova_group_shared_t* credits = keel_task_aligned_alloc(GROUPS * sizeof(*credits));
+    ready_task_t* tasks = calloc(GROUPS, sizeof(*tasks));
+    CHECK(groups && credits && tasks);
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        groups[i] = (kova_resource_group_t){
+            .id = 100+i, .generation = 1, .parent = f.g, .refs = 1,
+            .weight = 1024, .max_parallelism = 3, .cpu_rate_ns = UINT64_MAX
+        };
+        CHECK(kova_credit_init(groups+i, credits+i, 0));
+        tasks[i].group = groups+i;
+        CHECK(kova_fair_ingest(f.w+i%3, tasks+i, 1));
+    }
+#ifdef KOVA_RT_TEST_HOOKS
+    size_t locals;
+    CHECK(kova_fair_storage(f.w, &locals) == GROUPS+1 && locals == GROUPS);
+#endif
+    /* Equal shares across all workers, including remote claims. */
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        ready_task_t* task = turn(f.w+(i+1)%3, i+2, 10000);
+        CHECK(task->group->shared->next_lease_id == 1);
+        CHECK(kova_fair_ingest(f.w+(task-tasks)%3, task, i+3));
+    }
+    for (unsigned i = 0; i < GROUPS; ++i)
+        CHECK(turn(f.w+i%3, GROUPS+i+3, 10000)->group->shared->next_lease_id == 2);
+#ifdef KOVA_RT_TEST_HOOKS
+    CHECK(kova_fair_storage(f.w, &locals) <= 65);
+    CHECK(locals <= 64);
+#endif
+    /* Reuse the owner addresses with fresh generations. Race first
+     * publication, shared ancestor updates and the last settlement. */
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        CHECK(groups[i].refs == 1);
+        kova_credit_destroy(groups+i);
+        ++groups[i].generation;
+        CHECK(kova_credit_init(groups+i, credits+i, 0));
+    }
+    atomic_uint published = 0;
+    group_race_t race[3];
+    keel_os_thread_t threads[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        race[i] = (group_race_t){f.w+i, groups, &published};
+        CHECK(keel_os_thread_start(threads+i, publish_and_drain, race+i));
+    }
+    for (unsigned i = 0; i < 3; ++i) keel_os_thread_join(threads[i]);
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        CHECK(groups[i].refs == 1 && credits[i].next_lease_id == 3);
+        kova_credit_destroy(groups+i);
+    }
+#ifdef KOVA_RT_TEST_HOOKS
+    CHECK(kova_fair_storage(f.w, &locals) <= 65 && locals <= 3*64);
+#endif
+    free(tasks);
+    keel_task_aligned_free(credits);
+    keel_task_aligned_free(groups);
+    teardown(&f);
+}
+
+extern kova_resource_group_t* kova_rg_get(uint64_t, uint64_t);
+extern void kova_rg_put(uint64_t, uint64_t);
+
+static void registry_generations(void) {
+    fixture_t f = {0};
+    setup(&f);
+    kova_resource_group_config_t config = {.weight = 1024, .max_parallelism = 3,
+        .cpu_rate_ns = UINT64_MAX, .deadline_rate_ns = UINT64_MAX};
+    kova_resource_group_handle_t root, child;
+    CHECK(!kova_rg_create(&f, 0, 0, &config, &root));
+    uint64_t generation = 0;
+    for (unsigned i = 0; i < 1024; ++i) {
+        CHECK(!kova_rg_create(&f, root.id, root.generation, &config, &child));
+        CHECK(child.generation > generation);
+        generation = child.generation;
+        kova_resource_group_t* g = kova_rg_get(child.id, generation);
+        CHECK(g);
+        managed_t t = {0};
+        init_task(&t, g, 0, i+1, false);
+        ws_worker_t* w = f.w+i%3;
+        t.task.run.pin = (uintptr_t)w;
+        CHECK(kova_fair_ingest(w, sl_item(&t.task), 1));
+        kova_run_lease_t lease;
+        CHECK(kova_fair_take(w, 2, &lease) == sl_item(&t.task));
+        CHECK(lease.group_generation == generation && lease.lease_id == 1);
+        kova_rg_put(child.id, generation);
+        kova_rg_release(child.id, generation);
+        /* The registry owner can disappear before the last lease settles. */
+        kova_fair_finish(w, &lease, 1002, 1000);
+#ifdef KOVA_RT_TEST_HOOKS
+        size_t locals;
+        CHECK(kova_fair_storage(w, &locals) == 1 && locals == 0);
+#endif
+    }
+    kova_rg_release(root.id, root.generation);
+    teardown(&f);
+}
+
+static void native_debt_across_eviction(void) {
+    fixture_t f = {0};
+    setup(&f);
+    enum { DORMANT = 80 };
+    kova_resource_group_t* low = keel_task_aligned_alloc(sizeof(*low));
+    kova_resource_group_t* sib = keel_task_aligned_alloc(sizeof(*sib));
+    kova_resource_group_t* dormant = keel_task_aligned_alloc(DORMANT * sizeof(*dormant));
+    kova_group_shared_t* low_c = keel_task_aligned_alloc(sizeof(*low_c));
+    kova_group_shared_t* sib_c = keel_task_aligned_alloc(sizeof(*sib_c));
+    kova_group_shared_t* dormant_c = keel_task_aligned_alloc(DORMANT * sizeof(*dormant_c));
+    ready_task_t* dormant_t = calloc(DORMANT, sizeof(*dormant_t));
+    CHECK(low && sib && dormant && low_c && sib_c && dormant_c && dormant_t);
+
+    *low = (kova_resource_group_t){
+        .id = 200, .generation = 1, .parent = f.g, .refs = 1,
+        .weight = 256, .max_parallelism = 3, .cpu_rate_ns = UINT64_MAX
+    };
+    *sib = (kova_resource_group_t){
+        .id = 201, .generation = 1, .parent = f.g, .refs = 1,
+        .weight = 1024, .max_parallelism = 3, .cpu_rate_ns = UINT64_MAX
+    };
+    CHECK(kova_credit_init(low, low_c, 0));
+    CHECK(kova_credit_init(sib, sib_c, 0));
+    for (unsigned i = 0; i < DORMANT; ++i) {
+        dormant[i] = (kova_resource_group_t){
+            .id = 300+i, .generation = 1, .parent = f.g, .refs = 1,
+            .weight = 1024, .max_parallelism = 3, .cpu_rate_ns = UINT64_MAX
+        };
+        CHECK(kova_credit_init(dormant+i, dormant_c+i, 0));
+        dormant_t[i].group = dormant+i;
+    }
+
+    ready_task_t low_t = {.group = low};
+    ready_task_t sib_t = {.group = sib}, sib_t2 = {.group = sib};
+    CHECK(kova_fair_ingest(f.w, &low_t, 1));
+    CHECK(kova_fair_ingest(f.w, &sib_t, 1));
+    CHECK(kova_fair_ingest(f.w, &sib_t2, 1));
+    /* Low-weight group consumes 50,000 ns -> 200,000 vns debt while sib stays runnable at 0. */
+    CHECK(turn(f.w, 2, 50000) == &low_t);
+
+    /* Evict low's sparse storage via >64 dormant native groups while sib stays runnable. */
+    for (unsigned i = 0; i < DORMANT; ++i) {
+        CHECK(kova_fair_ingest(f.w, dormant_t+i, 100+i));
+        ready_task_t* picked = turn(f.w, 100+i, 1000);
+        while (picked == &sib_t || picked == &sib_t2) {
+            CHECK(kova_fair_ingest(f.w, picked, 101+i));
+            picked = turn(f.w, 101+i, 1000);
+        }
+        CHECK(picked == dormant_t+i);
+    }
+#ifdef KOVA_RT_TEST_HOOKS
+    size_t locals;
+    /* Heavy sparse storage is bounded even while low's compact debt persists. */
+    CHECK(kova_fair_storage(f.w, &locals) <= 67 && locals <= 65);
+#endif
+
+    /* Republish the live low generation. Because sib remains continuously runnable
+     * (never sleeping), it must receive the full weighted catch-up debt before
+     * low runs again. */
+    CHECK(kova_fair_ingest(f.w, &low_t, 1000));
+    unsigned sib_catchup = 0;
+    for (unsigned i = 0; i < 12; ++i) {
+        ready_task_t* t = turn(f.w, 1001+i*10000, 10000);
+        CHECK(t == &sib_t || t == &sib_t2);
+        ++sib_catchup;
+        CHECK(kova_fair_ingest(f.w, t, 11001+i*10000));
+    }
+    CHECK(sib_catchup == 12);
+
+    /* Now both compete normally: weight 1024 vs 256 -> sib gets ~4x low's turns. */
+    unsigned low_turns = 0, sib_turns = 0;
+    for (unsigned i = 0; i < 40; ++i) {
+        ready_task_t* t = turn(f.w, 200000+i*10000, 10000);
+        if (t == &low_t) ++low_turns;
+        else { CHECK(t == &sib_t || t == &sib_t2); ++sib_turns; }
+        CHECK(kova_fair_ingest(f.w, t, 210000+i*10000));
+    }
+    CHECK(low_turns >= 6 && low_turns <= 10 && sib_turns >= 30 && sib_turns <= 34);
+
+    /* Push low far ahead with 50,000 ns (200,000 vns), evict low again,
+     * then reuse low's address with generation 2: stale gen 1 debt must NOT leak. */
+    ready_task_t* t;
+    while ((t = turn(f.w, 700002, 50000)) != &low_t) {
+        CHECK(t == &sib_t || t == &sib_t2);
+        CHECK(kova_fair_ingest(f.w, t, 700003));
+    }
+    for (unsigned i = 0; i < DORMANT; ++i) {
+        CHECK(kova_fair_ingest(f.w, dormant_t+i, 800000+i));
+        ready_task_t* p = turn(f.w, 800000+i, 1000);
+        while (p == &sib_t || p == &sib_t2) {
+            CHECK(kova_fair_ingest(f.w, p, 800001+i));
+            p = turn(f.w, 800001+i, 1000);
+        }
+        CHECK(p == dormant_t+i);
+    }
+    CHECK(low->refs == 1);
+    kova_credit_destroy(low);
+    low->generation = 2;
+    CHECK(kova_credit_init(low, low_c, 0));
+    CHECK(kova_fair_ingest(f.w, &low_t, 900000));
+    unsigned saw_new_gen = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        ready_task_t* p = turn(f.w, 900001+i*10000, 10000);
+        if (p == &low_t) ++saw_new_gen;
+        CHECK(kova_fair_ingest(f.w, p, 910001+i*10000));
+    }
+    CHECK(saw_new_gen >= 1);
+
+    /* Drain all three tasks cleanly. */
+    for (unsigned i = 0; i < 3; ++i) {
+        ready_task_t* p = turn(f.w, 999999, 1);
+        CHECK(p == &low_t || p == &sib_t || p == &sib_t2);
+    }
+    for (unsigned i = 0; i < DORMANT; ++i) {
+        CHECK(dormant[i].refs == 1);
+        kova_credit_destroy(dormant+i);
+    }
+    CHECK(low->refs == 1 && sib->refs == 1);
+    kova_credit_destroy(low);
+    kova_credit_destroy(sib);
+    free(dormant_t);
+    keel_task_aligned_free(dormant_c);
+    keel_task_aligned_free(sib_c);
+    keel_task_aligned_free(low_c);
+    keel_task_aligned_free(dormant);
+    keel_task_aligned_free(sib);
+    keel_task_aligned_free(low);
+    teardown(&f);
+}
+
+static void native_debt_across_parent_eviction(void) {
+    fixture_t f = {0};
+    setup(&f);
+    enum { DORMANT = 80 };
+    kova_resource_group_t* parent = keel_task_aligned_alloc(sizeof(*parent));
+    kova_resource_group_t* low = keel_task_aligned_alloc(sizeof(*low));
+    kova_resource_group_t* sib = keel_task_aligned_alloc(sizeof(*sib));
+    kova_resource_group_t* dormant = keel_task_aligned_alloc(DORMANT * sizeof(*dormant));
+    kova_group_shared_t* parent_c = keel_task_aligned_alloc(sizeof(*parent_c));
+    kova_group_shared_t* low_c = keel_task_aligned_alloc(sizeof(*low_c));
+    kova_group_shared_t* sib_c = keel_task_aligned_alloc(sizeof(*sib_c));
+    kova_group_shared_t* dormant_c = keel_task_aligned_alloc(DORMANT * sizeof(*dormant_c));
+    ready_task_t* dormant_t = calloc(DORMANT, sizeof(*dormant_t));
+    CHECK(parent && low && sib && dormant && parent_c && low_c && sib_c && dormant_c && dormant_t);
+
+    *parent = (kova_resource_group_t){
+        .id = 400, .generation = 1, .parent = f.g, .refs = 1,
+        .weight = 1024, .max_parallelism = 3, .cpu_rate_ns = UINT64_MAX
+    };
+    *low = (kova_resource_group_t){
+        .id = 401, .generation = 1, .parent = parent, .refs = 1,
+        .weight = 256, .max_parallelism = 3, .cpu_rate_ns = UINT64_MAX
+    };
+    *sib = (kova_resource_group_t){
+        .id = 402, .generation = 1, .parent = parent, .refs = 1,
+        .weight = 1024, .max_parallelism = 3, .cpu_rate_ns = UINT64_MAX
+    };
+    CHECK(kova_credit_init(parent, parent_c, 0));
+    CHECK(kova_credit_init(low, low_c, 0));
+    CHECK(kova_credit_init(sib, sib_c, 0));
+    for (unsigned i = 0; i < DORMANT; ++i) {
+        dormant[i] = (kova_resource_group_t){
+            .id = 500+i, .generation = 1, .parent = f.g, .refs = 1,
+            .weight = 1024, .max_parallelism = 3, .cpu_rate_ns = UINT64_MAX
+        };
+        CHECK(kova_credit_init(dormant+i, dormant_c+i, 0));
+        dormant_t[i].group = dormant+i;
+    }
+
+    ready_task_t low_t = {.group = low};
+    ready_task_t sib_t = {.group = sib}, sib_t2 = {.group = sib};
+    CHECK(kova_fair_ingest(f.w, &low_t, 1));
+    CHECK(kova_fair_ingest(f.w, &sib_t, 1));
+    CHECK(kova_fair_ingest(f.w, &sib_t2, 1));
+    /* Low accumulates 200,000 vns debt while sib stays runnable at 0. */
+    CHECK(turn(f.w, 2, 50000) == &low_t);
+    /* Drain sib so parent becomes idle too while low still owes 200,000 vns. */
+    CHECK(turn(f.w, 3, 1) == &sib_t);
+    CHECK(turn(f.w, 4, 1) == &sib_t2);
+
+    /* Evict low, sib, AND the idle native parent via >64 dormant sibling groups. */
+    for (unsigned i = 0; i < DORMANT; ++i) {
+        CHECK(kova_fair_ingest(f.w, dormant_t+i, 100+i));
+        CHECK(turn(f.w, 100+i, 1000) == dormant_t+i);
+    }
+#ifdef KOVA_RT_TEST_HOOKS
+    size_t locals;
+    CHECK(kova_fair_storage(f.w, &locals) <= 66 && locals <= 64);
+#endif
+
+    /* Republish parent, sib (2 tasks so it stays runnable), and low.
+     * Even though parent itself was evicted, low's ~199,999 vns relative debt
+     * must be reattached and sib must run all 19 catch-up turns before low! */
+    CHECK(kova_fair_ingest(f.w, &sib_t, 1000));
+    CHECK(kova_fair_ingest(f.w, &sib_t2, 1000));
+    CHECK(kova_fair_ingest(f.w, &low_t, 1000));
+    for (unsigned i = 0; i < 19; ++i) {
+        ready_task_t* t = turn(f.w, 1001+i*10000, 10000);
+        CHECK(t == &sib_t || t == &sib_t2);
+        CHECK(kova_fair_ingest(f.w, t, 11001+i*10000));
+    }
+
+    /* Drain all three tasks cleanly. */
+    for (unsigned i = 0; i < 3; ++i) {
+        ready_task_t* p = turn(f.w, 300000, 1);
+        CHECK(p == &low_t || p == &sib_t || p == &sib_t2);
+    }
+
+    /* Also verify parent generation reuse does NOT leak stale child debt. */
+    CHECK(kova_fair_ingest(f.w, &low_t, 400000));
+    CHECK(kova_fair_ingest(f.w, &sib_t, 400000));
+    CHECK(kova_fair_ingest(f.w, &sib_t2, 400000));
+    ready_task_t* first;
+    while ((first = turn(f.w, 400001, 50000)) != &low_t) {
+        CHECK(first == &sib_t || first == &sib_t2);
+        CHECK(kova_fair_ingest(f.w, first, 400002));
+    }
+    CHECK(turn(f.w, 400003, 1));
+    CHECK(turn(f.w, 400004, 1));
+    for (unsigned i = 0; i < DORMANT; ++i) {
+        CHECK(kova_fair_ingest(f.w, dormant_t+i, 500000+i));
+        CHECK(turn(f.w, 500000+i, 1000) == dormant_t+i);
+    }
+    CHECK(low->refs == 1 && sib->refs == 1);
+    kova_credit_destroy(low);
+    kova_credit_destroy(sib);
+    CHECK(parent->refs == 1);
+    kova_credit_destroy(parent);
+    parent->generation = 2;
+    low->generation = 2;
+    sib->generation = 2;
+    CHECK(kova_credit_init(parent, parent_c, 0));
+    CHECK(kova_credit_init(low, low_c, 0));
+    CHECK(kova_credit_init(sib, sib_c, 0));
+    CHECK(kova_fair_ingest(f.w, &sib_t, 600000));
+    CHECK(kova_fair_ingest(f.w, &sib_t2, 600000));
+    CHECK(kova_fair_ingest(f.w, &low_t, 600000));
+    unsigned saw_low = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        ready_task_t* p = turn(f.w, 600001+i*10000, 10000);
+        if (p == &low_t) ++saw_low;
+        CHECK(kova_fair_ingest(f.w, p, 610001+i*10000));
+    }
+    CHECK(saw_low >= 1);
+    for (unsigned i = 0; i < 3; ++i) {
+        ready_task_t* p = turn(f.w, 700000, 1);
+        CHECK(p == &low_t || p == &sib_t || p == &sib_t2);
+    }
+
+    for (unsigned i = 0; i < DORMANT; ++i) {
+        CHECK(dormant[i].refs == 1);
+        kova_credit_destroy(dormant+i);
+    }
+    CHECK(low->refs == 1 && sib->refs == 1);
+    kova_credit_destroy(low);
+    kova_credit_destroy(sib);
+    CHECK(parent->refs == 1);
+    kova_credit_destroy(parent);
+    free(dormant_t);
+    keel_task_aligned_free(dormant_c);
+    keel_task_aligned_free(sib_c);
+    keel_task_aligned_free(low_c);
+    keel_task_aligned_free(parent_c);
+    keel_task_aligned_free(dormant);
+    keel_task_aligned_free(sib);
+    keel_task_aligned_free(low);
+    keel_task_aligned_free(parent);
+    teardown(&f);
+}
+
+static void bulk_registered_retirement(void) {
+    fixture_t f = {0};
+    setup(&f);
+    kova_resource_group_config_t config = {.weight = 1024, .max_parallelism = 3,
+        .cpu_rate_ns = UINT64_MAX, .deadline_rate_ns = UINT64_MAX};
+    kova_resource_group_handle_t root, keep, *children = calloc(GROUPS, sizeof(*children));
+    CHECK(children);
+    CHECK(!kova_rg_create(&f, 0, 0, &config, &root));
+    CHECK(!kova_rg_create(&f, root.id, root.generation, &config, &keep));
+    kova_resource_group_t* keep_g = kova_rg_get(keep.id, keep.generation);
+    CHECK(keep_g);
+
+    managed_t keep_task = {0};
+    init_task(&keep_task, keep_g, 0, 0, false);
+    keep_task.task.run.pin = (uintptr_t)f.w;
+    CHECK(kova_fair_ingest(f.w, sl_item(&keep_task.task), 1));
+    kova_run_lease_t lease;
+    CHECK(kova_fair_take(f.w, 2, &lease) == sl_item(&keep_task.task));
+    kova_fair_finish(f.w, &lease, 1002, 1000);
+
+    /* Publish and drain 1024 registered children while their handles are still live. */
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        CHECK(!kova_rg_create(&f, root.id, root.generation, &config, children+i));
+        kova_resource_group_t* g = kova_rg_get(children[i].id, children[i].generation);
+        CHECK(g);
+        managed_t t = {0};
+        init_task(&t, g, 0, i+1, false);
+        ws_worker_t* w = f.w + (i % 3);
+        t.task.run.pin = (uintptr_t)w;
+        CHECK(kova_fair_ingest(w, sl_item(&t.task), 1));
+        CHECK(kova_fair_take(w, 2, &lease) == sl_item(&t.task));
+        kova_rg_put(children[i].id, children[i].generation);
+        kova_fair_finish(w, &lease, 1002, 1000);
+    }
+#ifdef KOVA_RT_TEST_HOOKS
+    size_t locals;
+    CHECK(kova_fair_storage(f.w, &locals) == GROUPS + 2 && locals == GROUPS + 1);
+#endif
+    /* Now release ALL 1024 child handles, leaving them retired on registered. */
+    for (unsigned i = 0; i < GROUPS; ++i)
+        kova_rg_release(children[i].id, children[i].generation);
+
+    /* Dispatch ONLY the already-indexed keep group (zero lookup misses). */
+    for (unsigned i = 0; i < 200; ++i) {
+        keep_task.hot.ready_since_ns = 0;
+        CHECK(kova_fair_ingest(f.w, sl_item(&keep_task.task), 2000 + i*100));
+        CHECK(kova_fair_take(f.w, 2001 + i*100, &lease) == sl_item(&keep_task.task));
+        kova_fair_finish(f.w, &lease, 2051 + i*100, 50);
+    }
+#ifdef KOVA_RT_TEST_HOOKS
+    CHECK(kova_fair_storage(f.w, &locals) == 2 && locals == 1);
+#endif
+    kova_rg_put(keep.id, keep.generation);
+    kova_rg_release(keep.id, keep.generation);
+    kova_rg_release(root.id, root.generation);
+    free(children);
+    teardown(&f);
+}
+
 static void rejected_native(void) {
     fixture_t f = {0};
     setup(&f);
@@ -310,9 +811,10 @@ static void rejected_native(void) {
     f.g->max_parallelism = 1;
     kova_run_lease_t held;
     CHECK(kova_credit_reserve(f.g, KOVA_CPU_ORDINARY, KOVA_CPU_BASE_NS, 1, &held));
-    ready_task_t task = {.sched = &f.sched};
+    kova_resource_ticket_t ticket;
+    ready_task_t task = {.sched = &f.sched, .admission_ticket = &ticket};
     CHECK(kova_credit_admit(&task, f.g));
-    task.resource_ticket.state = KOVA_TICKET_COMMITTED;
+    ticket.state = KOVA_TICKET_COMMITTED;
     CHECK(kova_fair_ingest(f.w, &task, 1));
     bool stolen = false;
     CHECK(kova_fair_pick(f.w+1, 1, &stolen) == &task && stolen);
@@ -400,6 +902,56 @@ static void promotion(void) {
     teardown(&f);
 }
 
+static void pinned_ancestors(void) {
+    fixture_t f = {0};
+    setup(&f);
+    ready_task_t a = {.group = f.g+3, .owner_only = true};
+    ready_task_t b = {.group = f.g+1, .owner_only = true};
+    ready_task_t peer = {.group = f.g+2};
+    CHECK(kova_fair_ingest(f.w, &a, 1));
+    CHECK(kova_fair_ingest(f.w+1, &b, 1));
+    CHECK(kova_fair_ingest(f.w+2, &peer, 1));
+    kova_run_lease_t held;
+    CHECK(kova_fair_take(f.w, 1, &held) == &a);
+    /* The reservation raises the ancestor's key on the other pin path. */
+    CHECK(turn(f.w+1, 2, 10000) == &peer);
+    CHECK(kova_fair_ingest(f.w+2, &peer, 3));
+    kova_fair_finish(f.w, &held, 4, 3);
+    CHECK(turn(f.w+1, 5, 10000) == &b);
+    CHECK(turn(f.w, 6, 10000) == &peer);
+    teardown(&f);
+}
+
+static void distant_lanes(void) {
+    fixture_t f = {0};
+    setup(&f);
+    f.sched.num_workers = 130;
+    ws_worker_t far = {.sched = &f.sched, .index = 129};
+    ws_worker_t mid = {.sched = &f.sched, .index = 64};
+    managed_t tasks[5] = {0};
+    for (unsigned i = 0; i < 5; ++i)
+        init_task(tasks+i, f.g, i < 2 ? 2 : 0, i < 3 ? 0 : 9-i, false);
+    tasks[2].task.run.pin = (uintptr_t)&far;
+    CHECK(kova_fair_ingest(&far, sl_item(&tasks[0].task), 1));
+    CHECK(kova_fair_ingest(&mid, sl_item(&tasks[1].task), 2));
+    CHECK(kova_fair_ingest(&far, sl_item(&tasks[2].task), 3));
+    CHECK(kova_fair_ingest(&mid, sl_item(&tasks[3].task), 4));
+    CHECK(kova_fair_ingest(&far, sl_item(&tasks[4].task), 5));
+    CHECK(turn(&mid, 6, 1000) == sl_item(&tasks[4].task));
+    CHECK(turn(f.w, 7, 1000) == sl_item(&tasks[3].task));
+    CHECK(turn(&mid, 500001, 1000) == sl_item(&tasks[0].task));
+    CHECK(turn(f.w, 500002, 1000) == sl_item(&tasks[1].task));
+    kova_run_lease_t lease;
+    CHECK(!kova_fair_take(&mid, 500003, &lease));
+    CHECK(turn(&far, 500004, 1000) == sl_item(&tasks[2].task));
+    ready_task_t a = {.group = f.g}, b = {.group = f.g};
+    CHECK(kova_fair_ingest(&mid, &a, 500005));
+    CHECK(kova_fair_ingest(&far, &b, 500005));
+    CHECK(turn(&far, 500006, 1000) == &b);
+    CHECK(turn(&far, 500007, 1000) == &a);
+    teardown(&f);
+}
+
 static void deadline_pages(void) {
     fixture_t f = {0};
     setup(&f);
@@ -434,6 +986,31 @@ static void pinned_deadline_credit(void) {
     CHECK(kova_fair_ingest(f.w, o, 52001));
     CHECK(turn(f.w, 52001, KOVA_CPU_MIN_NS) == d);
     CHECK(turn(f.w, 54001, KOVA_CPU_MIN_NS) == o);
+    teardown(&f);
+}
+
+static void refill_order(void) {
+    fixture_t f = {0};
+    setup(&f);
+    managed_t tasks[4] = {0};
+    for (unsigned i = 0; i < 2; ++i) {
+        kova_resource_group_t* g = f.g+i+1;
+        g->deadline_rate_ns = 1000000 * (i+1);
+        init_task(tasks+i, g, 0, 1, false);
+        init_task(tasks+i+2, g, 0, 2, false);
+        CHECK(kova_fair_ingest(f.w+i, sl_item(&tasks[i].task), 1));
+        CHECK(turn(f.w, 1, 50000) == sl_item(&tasks[i].task));
+    }
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(kova_fair_ingest(f.w+i, sl_item(&tasks[i+2].task), 50001));
+    kova_run_lease_t lease;
+    CHECK(!kova_fair_take(f.w, 50001, &lease));
+    uint64_t first = kova_fair_next_refill(f.w, 50001);
+    CHECK(first != UINT64_MAX && turn(f.w, first, 1000) == sl_item(&tasks[3].task));
+    uint64_t second = kova_fair_next_refill(f.w, first);
+    CHECK(second > first && second != UINT64_MAX);
+    CHECK(turn(f.w, second, 1000) == sl_item(&tasks[2].task));
+    CHECK(kova_fair_next_refill(f.w, second) == UINT64_MAX);
     teardown(&f);
 }
 
@@ -634,6 +1211,9 @@ static void first_poll_under_backlog(bool precise) {
 }
 
 int main(void) {
+#ifdef KOVA_RT_TEST_HOOKS
+    idle_clocks();
+#endif
     first_poll_under_backlog(false);
     if (kova_pal_timer_capability() == KOVA_NANOSECOND_WAIT) first_poll_under_backlog(true);
     lifo_lease();
@@ -644,9 +1224,17 @@ int main(void) {
     CHECK(!kova_lifo_budget(0, 1, 20001));
     bandwidth();
     pinned_deadline_credit();
+    refill_order();
     deadline_rate();
+    pinned_ancestors();
+    distant_lanes();
     deadline_pages();
     promotion();
+    sparse_groups();
+    native_debt_across_eviction();
+    native_debt_across_parent_eviction();
+    registry_generations();
+    bulk_registered_retirement();
     simultaneous();
     rejected_native();
     parent_share();
