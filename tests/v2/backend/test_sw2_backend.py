@@ -260,9 +260,9 @@ fn main() {
             coff_path = td_p / "out_x64.obj"
             src_path = td_p / "dump_bins.kova"
             src_path.write_text(
-                emitter_src.replace("OUT_MACHO", str(macho_path))
-                .replace("OUT_ELF", str(elf_path))
-                .replace("OUT_COFF", str(coff_path)),
+                emitter_src.replace("OUT_MACHO", macho_path.as_posix())
+                .replace("OUT_ELF", elf_path.as_posix())
+                .replace("OUT_COFF", coff_path.as_posix()),
                 encoding="utf-8",
             )
             proc = subprocess.run(

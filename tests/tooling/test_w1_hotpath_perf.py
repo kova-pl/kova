@@ -318,6 +318,7 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
             self.assertGreaterEqual(len(objs), 1)
             for obj in objs:
                 st = obj.stat()
+                os.chmod(obj, st.st_mode | 0o200)
                 corrupt = (b"X" * st.st_size) if st.st_size > 0 else b"X"
                 with obj.open("r+b") as f:
                     f.seek(0)

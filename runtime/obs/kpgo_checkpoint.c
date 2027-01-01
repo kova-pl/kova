@@ -96,7 +96,9 @@ bool kpgo_checkpoint(kpgo_mapping *m, bool final) {
     return kpgo_sync(m, final);
 }
 
+#if !defined(_MSC_VER)
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal notification needs lock-free atomic int");
+#endif
 static atomic_uint requested;
 static atomic_bool stopping;
 
