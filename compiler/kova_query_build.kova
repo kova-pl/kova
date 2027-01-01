@@ -3446,7 +3446,8 @@ fn qbuild_fallback_slot_name(slot: i64) -> String {
 }
 
 fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask,
-                                mut debug_cache: DebugLineCache) -> Result[String, String] {
+                                mut debug_cache: DebugLineCache,
+                                worker_pass: Option[LilWorkerPass]) -> Result[String, String] {
     let shard_fns: Option[DomainVec[u32]] = if task.use_shard_filter { Some(task.fn_ids) } else { None }
     if task.use_cas {
         let rel = qbuild_cas_rel_obj(task.key, task.mono)
@@ -3477,6 +3478,14 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask,
                 })
             } else { None }
             unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
+            // Reject over-budget output before it can become a cache hit.
+            if let Some(worker) = worker_pass {
+                worker.check() catch msg {
+                    if let Some(dwo) = dwo_bytes { dwo.drop() }
+                    obj_bytes.drop()
+                    return Err(msg)
+                }
+            }
             let _dig = build_cas_put(cas, obj_bytes) catch perr {
                 obj_bytes.drop(); return Err(perr)
             }
@@ -3507,19 +3516,26 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
     let slot_stride = builtin.size_of[KovaObsShardResult]()
     let mut row = unsafe { ptr_load[QbuildShardWorkerRow](row_addr, 0) }
     let mut debug_cache = DebugLineCache.create()
+    let budget = lil_worker_pass_budget()
     while true {
         let ticket = unsafe { next(scope.queue) }
         if ticket < 0 { break }
         let task = row.tasks.index_get(ticket)
-        let Some(arena) = ArenaMgr.try_unbounded() else {
+        let scratch = lil_open_worker_pass(budget, ticket, task.blob.len()) catch message {
             unsafe { cancel(scope.queue) }
             row.failed_ticket = ticket
+            row.error = Some(DomainBytes.owned_from_str(message))
             break
         }
+        let arena = scratch.arena
+        defer arena.destroy()
         let started = unsafe { kova_obs_mono_ns() }
         let status: Result[Option[Result[DomainBytes, BytesErr]], String] = with (mem: arena) {
-            match qbuild_emit_and_publish_task(row.cfg, task, debug_cache) {
-                Ok(path) => Ok(Some(DomainBytes.owned_from_str(path))),
+            match qbuild_emit_and_publish_task(row.cfg, task, debug_cache, Some(scratch)) {
+                Ok(path) => match scratch.check() {
+                    Ok(_) => Ok(Some(DomainBytes.owned_from_str(path))),
+                    Err(msg) => Err(msg),
+                },
                 Err(msg) => Err(msg),
             }
         }
@@ -3533,14 +3549,12 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
                             row.out_paths_addr + task.out_slot * slot_stride, 0, result)
                     }
                 }
-                arena.destroy()
                 row.completed += 1
             },
             Err(emsg) => {
                 unsafe { cancel(scope.queue) }
                 row.failed_ticket = ticket
                 row.error = Some(DomainBytes.owned_from_str(emsg))
-                arena.destroy()
                 break
             },
         }
@@ -3563,7 +3577,7 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
             let mut res_raw = ""
             let started = unsafe { kova_obs_mono_ns() }
             with (mem: shard_region.mgr()) {
-                match qbuild_emit_and_publish_task(cfg, task, debug_cache) {
+                match qbuild_emit_and_publish_task(cfg, task, debug_cache, None) {
                     Ok(p) => { ok = true; res_raw = p },
                     Err(e) => { ok = false; res_raw = e },
                 }
@@ -3635,7 +3649,7 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
             let mut res_raw = ""
             let started = unsafe { kova_obs_mono_ns() }
             with (mem: shard_region.mgr()) {
-                match qbuild_emit_and_publish_task(cfg, task, debug_cache) {
+                match qbuild_emit_and_publish_task(cfg, task, debug_cache, None) {
                     Ok(p) => { ok = true; res_raw = p },
                     Err(e) => { ok = false; res_raw = e },
                 }

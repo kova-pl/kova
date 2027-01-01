@@ -66,7 +66,7 @@ import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.encoding.{ByteString, hex_encode_bytes}
 import std.fmt.{fmt_i64}
-import std.text.{parse_i64, byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
+import std.text.{copy_string, parse_i64, byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
 
 // Hex keeps package separators and type punctuation injective through assembly.
 fn h2c_link_component(key: String) -> String {
@@ -772,16 +772,25 @@ fn h2c_guard_path(ctx: H2cCtx, place: CoPlaceHead) -> Result[void, String] {
 
 fn h2c_commit_places(mut ctx: H2cCtx, pb: PodBuilder, span: AstSpan,
                      guards: DomainMap[i64, CoPlaceHead],
-                     owners: DomainMap[i64, u32],
-                     rows: DomainVec[CbpirCleanupBinding],
-                     fields: DomainVec[u32]) -> Result[void, String] {
-    verify_manager_graph(ctx.pool, pb)?
+                     scratch: ScopeArena) -> Result[void, String] {
+    // Guard paths survive until cleanup verification. The write index and
+    // wire bindings are only needed until this pod's rows enter the pool.
+    let checked = with (mem: scratch.mgr()) { verify_manager_graph(ctx.pool, pb) }
+    if let Err(msg) = checked { return Err(copy_string(msg)) }
     cleanup_record_guards(guards, pb.fn_id, pb)
-    // HIR IDs include erased ghost bindings. Keep them in the verification
-    // map and number serialized owners by first use within this pod.
-    owners.clear()
-    rows.clear()
-    fields.clear()
+    let committed = with (mem: scratch.mgr()) {
+        h2c_encode_places(mut ctx, pb, span, guards)
+    }
+    if let Err(msg) = committed { return Err(copy_string(msg)) }
+    return Ok(void)
+}
+
+fn h2c_encode_places(mut ctx: H2cCtx, pb: PodBuilder, span: AstSpan,
+                     guards: DomainMap[i64, CoPlaceHead]) -> Result[void, String] {
+    // Number serialized owners by first use, independently of erased bindings.
+    let owners = DomainMap[i64, u32].with_capacity(16)
+    let rows = DomainVec[CbpirCleanupBinding].with_capacity(64)
+    let fields = DomainVec[u32].with_capacity(64)
     let writes = cbpir_index_writes(pb.insts, pb.blocks, ctx.pool.extra_u32, fields)
     defer writes.drop()
     for i in 0..pb.insts.len() {
@@ -857,18 +866,6 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead]) 
         ei += 1
     }
 
-    // Reuse one PodBuilder and commit-scratch set across all pods/closures to
-    // avoid stranding tens of thousands of dropped container headers in the
-    // per-package bump arena.
-    let mut pb = PodBuilder.create(CBPIR_NONE)
-    defer pb.destroy()
-    let owners = DomainMap[i64, u32].with_capacity(16)
-    defer owners.drop()
-    let rows = DomainVec[CbpirCleanupBinding].with_capacity(64)
-    defer rows.drop()
-    let fields = DomainVec[u32].with_capacity(64)
-    defer fields.drop()
-
     // 1. Emit pods for all regular functions with a HirBody.
     let mut bi: i64 = 0
     while bi < ctx.hir.bodies.len() {
@@ -887,11 +884,11 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead]) 
         if let Some(clone) = ctx.discharged.get(hir_i64(body.fn_id)) {
             // Hide single-use slots while lowering the checked entry.
             let marker = ctx.hir.attributes.remove(PCO_VIEW) ?? { return Err("missing admission view") }
-            h2c_regular_body(mut ctx, guards, owners, rows, fields, bi, cb_fn_id)?
+            h2c_regular_body(mut ctx, guards, bi, cb_fn_id)?
             let _ = ctx.hir.attributes.insert(PCO_VIEW, marker)
-            h2c_regular_body(mut ctx, guards, owners, rows, fields, bi, clone)?
+            h2c_regular_body(mut ctx, guards, bi, clone)?
         } else {
-            h2c_regular_body(mut ctx, guards, owners, rows, fields, bi, cb_fn_id)?
+            h2c_regular_body(mut ctx, guards, bi, cb_fn_id)?
         }
         bi += 1
     }
@@ -933,7 +930,8 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead]) 
             ci += 1
             continue
         }
-        pb.reset(cb_fn_id)
+        let scratch = ScopeArena.new_pass("cbpir.closure")
+        let mut pb = with (mem: scratch.mgr()) { PodBuilder.create(cb_fn_id) }
         pb.hir_fn_id = cl.lifted_fn_id
         pb.lower_expr_hook = Some(h2c_lower_expr_hook_cb)
         if cl.may_suspend { pb.may_suspend = true; pb.has_coro = true }
@@ -941,8 +939,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead]) 
             pb.pinned = true
         }
         let bid = pb.reserve_block(CBPIR_BLKF_ENTRY)
-        let stmt_insts = DomainVec[u32].with_capacity(8)
-        defer stmt_insts.drop()
+        let stmt_insts = with (mem: scratch.mgr()) { DomainVec[u32].with_capacity(8) }
 
         // Read `$env` (param 0) via CBPIR_OP_VAR so pir_lower keeps structured mode (is_raw_ssa == false)
         // and binds all closure params automatically by name_sym.
@@ -953,8 +950,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead]) 
             env_param_val = pb.emit_val(CBPIR_OP_VAR, 0, pf0.type_id, pf0.name_sym, 0, 0, cl.span)
         }
 
-        let cleanups = DomainVec[u32].with_capacity(hir_i64(cl.capture_len))
-        defer cleanups.drop()
+        let cleanups = with (mem: scratch.mgr()) { DomainVec[u32].with_capacity(hir_i64(cl.capture_len)) }
         let binding = ctx.hir.closure_binding(cl)
         pb = h2c_register_owned_params(mut ctx, pb, hir_i64(binding.remaining_start),
             binding.remaining_len, 0, cl.span, stmt_insts, cleanups)?
@@ -1049,7 +1045,8 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead]) 
             cleanups_len: h2c_u32(cleanups.len()),
             flags: CBPIR_BLKF_ENTRY
         })
-        h2c_commit_places(mut ctx, pb, cl.span, guards, owners, rows, fields)?
+        h2c_commit_places(mut ctx, pb, cl.span, guards, scratch)?
+        scratch.close()
         ci += 1
     }
 
@@ -1109,9 +1106,11 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
         // until serialization. Bound each by one package budget.
         let region = ScopeArena.new_package_with_budget("cbpir.large_package",
             ByteSize.b(3 * REGION_BUDGET_PACKAGE))
-        return with (mem: region.mgr()) {
+        let encoded = with (mem: region.mgr()) {
             hir_emit_recorded(hir, file_paths, compute_blake3, emit_contracts, verify_cleanup, consumed, None, false)
         }
+        if let Err(msg) = encoded { return Err(copy_string(msg)) }
+        return encoded
     }
     return hir_emit_recorded(hir, file_paths, compute_blake3, emit_contracts, verify_cleanup, consumed, None, false)
 }
@@ -1296,8 +1295,8 @@ pub fn hir_emit_recorded(hir: TypedHir, file_paths: DomainVec[String], compute_b
             flags: CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_PINNED,
             pod_index: CBPIR_NONE, effect_mask: CBPIR_FN_OBS_DESCRIPTOR
         })
-        let pb = PodBuilder.create(marker_id)
-        defer pb.destroy()
+        let scratch = ScopeArena.new_pass("cbpir.marker")
+        let pb = with (mem: scratch.mgr()) { PodBuilder.create(marker_id) }
         let bid = pb.reserve_block(CBPIR_BLKF_ENTRY)
         let at = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(pb.emit_stmt(CBPIR_OP_RETURN,0,ctx.void_tid,CBPIR_NONE,0,0,f.span))?
@@ -1349,11 +1348,13 @@ pub fn h2c_private_entry(original: CbpirFuncDecl, symbol: u32) -> CbpirFuncDecl 
 }
 
 fn h2c_regular_body(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead],
-                    owners: DomainMap[i64, u32], rows: DomainVec[CbpirCleanupBinding],
-                    fields: DomainVec[u32], bi: i64, target: u32) -> Result[void, String] {
+                    bi: i64, target: u32) -> Result[void, String] {
     let body = ctx.hir.bodies.index_get(bi)
     let f = ctx.hir.funcs.index_get(hir_i64(body.fn_id))
-    let mut pb = PodBuilder.create(target)
+    // Domain buffers retain their creating arena through growth. Limit the
+    // binding to the builder so newly interned strings live with ctx.pool.
+    let scratch = ScopeArena.new_pass("cbpir.function")
+    let mut pb = with (mem: scratch.mgr()) { PodBuilder.create(target) }
     pb.hir_fn_id = body.fn_id
     if ctx.emit_contract_checks && ctx.hir.contracts.len() > 0 {
         let mut hci: i64 = 0
@@ -1370,15 +1371,8 @@ fn h2c_regular_body(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead],
     if body.has_defer || body.has_errdefer || body.drop_len > 0 { pb.has_defer = true }
     if body.may_suspend { pb.may_suspend = true; pb.has_coro = true }
     h2c_infer_incomplete_locals(ctx, pb, body.root_block, f.ret_type)
-    let rb = h2c_lower_block(mut ctx, pb, body.root_block, CBPIR_BLKF_ENTRY, f.ret_type) catch err {
-        pb.destroy()
-        return Err(err)
-    }
-    pb = rb.1
-    let commit_res = h2c_commit_places(mut ctx, pb, f.span, guards, owners, rows, fields)
-    pb.destroy()
-    commit_res?
-    return Ok(void)
+    let rb = h2c_lower_block(mut ctx, pb, body.root_block, CBPIR_BLKF_ENTRY, f.ret_type)?
+    return h2c_commit_places(mut ctx, rb.1, f.span, guards, scratch)
 }
 
 // S5 publishes only a private single-use slot map. For a private @requires
