@@ -2350,15 +2350,18 @@ fn qbuild_noop_manifest_rel(mf_key: String) -> String {
 
 // Atomic profile publication changes the parent mtime after the manifest
 // is sealed, including on hits. Only that directory needs a fallback:
-// compare sorted membership excluding exactly the non-source output.
-fn qnoop_membership(dir: String, exclude: String) -> Option[String] {
+// compare sorted membership excluding the profile and the symbol sidecar
+// that kova_obs_cached_symbols may materialize on the first hit.
+fn qnoop_membership(dir: String, exclude: String, output: String) -> Option[String] {
+    let out = qbuild_canonical_output_path(output)
+    let sidecar = if pgo_alias(dir, scan_path_dirname(out)) { scan_path_basename(out) + ".kova_sym" } else { "" }
     let names = DomainVec[String].new()
     defer names.drop()
     if !scan_list_dir_names(dir, names) { return None }
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
     for name in names {
-        if name != exclude { qnoop_binding_field(b, name) }
+        if name != exclude && name != sidecar { qnoop_binding_field(b, name) }
     }
     return Some(blake3_hex(buf_as_str(b)))
 }
@@ -2415,7 +2418,7 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
         if exclude != "" {
             let Some((digest, after_digest)) = qnoop_read_str(data, base, pos, payload_end) else { return None }
             pos = after_digest
-            if changed && qnoop_membership(dpath, exclude) != Some(digest) { return None }
+            if changed && qnoop_membership(dpath, exclude, output) != Some(digest) { return None }
         } else if changed { return None }
         di += 1
     }
@@ -2696,7 +2699,7 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
         }
         if !qnoop_put_str(bytes, exclude) { return }
         if exclude != "" {
-            let Some(digest) = qnoop_membership(dir, exclude) else { return }
+            let Some(digest) = qnoop_membership(dir, exclude, output) else { return }
             if !qnoop_put_str(bytes, digest) { return }
         }
         i += 1
