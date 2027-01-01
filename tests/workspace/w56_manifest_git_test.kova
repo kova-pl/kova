@@ -1,0 +1,81 @@
+package tests.workspace.w56_manifest_git
+
+import std.sys.workspace.{mod_kova_manifest_destroy, parse_mod_kova}
+import std.text.{contains, starts_with}
+
+fn reject_git(source: String, expected: String) -> void {
+    match parse_mod_kova(source) {
+        Ok(move doc) => {
+            mod_kova_manifest_destroy(move doc)
+            assert_msg(false, "unexpectedly accepted: " + source)
+        },
+        Err(error) => {
+            assert_msg(starts_with(error, "mod.kova:"), error)
+            assert_msg(contains(error, expected), error)
+        },
+    }
+}
+
+@test("git dependencies accept https, git+https, file, and relative URLs while rejecting insecure schemes and invalid revisions")
+fn test_git_dependency_urls_and_revs() -> void {
+    match parse_mod_kova("Mod { name: \"app\", deps: .{ foo: .{ git: \"https://github.com/kova-pl/kova.git\", tag: \"v0.5.0\" } } }") {
+        Ok(move doc) => {
+            let Some(pkg) = doc.package else {
+                assert_msg(false, "missing https package")
+                return
+            }
+            assert_eq(pkg.deps.len(), 1)
+            assert_eq(pkg.deps.as_slice()[0].alias, "foo")
+            assert_eq(pkg.deps.as_slice()[0].git, "https://github.com/kova-pl/kova.git")
+            assert_eq(pkg.deps.as_slice()[0].git_tag, "v0.5.0")
+        },
+        Err(err) => { assert_msg(false, err) },
+    }
+
+    match parse_mod_kova("Mod { name: \"app\", deps: .{ bar: .{ git: \"git+https://github.com/kova-pl/kova.git\", rev: \"1234567\" } } }") {
+        Ok(move doc) => {
+            let Some(pkg) = doc.package else {
+                assert_msg(false, "missing git+https package")
+                return
+            }
+            assert_eq(pkg.deps.len(), 1)
+            assert_eq(pkg.deps.as_slice()[0].alias, "bar")
+            assert_eq(pkg.deps.as_slice()[0].git, "git+https://github.com/kova-pl/kova.git")
+            assert_eq(pkg.deps.as_slice()[0].rev, "1234567")
+        },
+        Err(err) => { assert_msg(false, err) },
+    }
+
+    match parse_mod_kova("Mod { name: \"app\", deps: .{ local_file: .{ git: \"file:///local/repo\", branch: \"main\" } } }") {
+        Ok(move doc) => {
+            let Some(pkg) = doc.package else {
+                assert_msg(false, "missing file package")
+                return
+            }
+            assert_eq(pkg.deps.as_slice()[0].git, "file:///local/repo")
+            assert_eq(pkg.deps.as_slice()[0].git_branch, "main")
+        },
+        Err(err) => { assert_msg(false, err) },
+    }
+
+    match parse_mod_kova("Mod { name: \"app\", deps: .{ rel: .{ git: \"../local/repo\", rev: \"0123456789abcdef0123456789abcdef01234567\" } } }") {
+        Ok(move doc) => {
+            let Some(pkg) = doc.package else {
+                assert_msg(false, "missing relative git package")
+                return
+            }
+            assert_eq(pkg.deps.as_slice()[0].git, "../local/repo")
+            assert_eq(pkg.deps.as_slice()[0].rev, "0123456789abcdef0123456789abcdef01234567")
+        },
+        Err(err) => { assert_msg(false, err) },
+    }
+
+    let expected_err = "invalid Git URL or valid lowercase commit hash"
+    reject_git("Mod { name: \"app\", deps: .{ a: .{ git: \"http://github.com/kova-pl/kova.git\", tag: \"v1\" } } }", expected_err)
+    reject_git("Mod { name: \"app\", deps: .{ a: .{ git: \"ssh://git@github.com/kova-pl/kova.git\", tag: \"v1\" } } }", expected_err)
+    reject_git("Mod { name: \"app\", deps: .{ a: .{ git: \"git://github.com/kova-pl/kova.git\", tag: \"v1\" } } }", expected_err)
+    reject_git("Mod { name: \"app\", deps: .{ a: .{ git: \"https://host/repo.git?x=1\", tag: \"v1\" } } }", expected_err)
+    reject_git("Mod { name: \"app\", deps: .{ a: .{ git: \"https://github.com/kova-pl/kova.git\", rev: \"123456\" } } }", expected_err)
+    reject_git("Mod { name: \"app\", deps: .{ a: .{ git: \"https://github.com/kova-pl/kova.git\", rev: \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0\" } } }", expected_err)
+    reject_git("Mod { name: \"app\", deps: .{ a: .{ git: \"https://github.com/kova-pl/kova.git\", rev: \"123456A\" } } }", expected_err)
+}
