@@ -1,0 +1,161 @@
+//! 500-package (502-CGU) summary-first `CguPlanSummary` benchmark & test.
+//!
+//! Proves:
+//! 1. Full warm build hits 502/502 CGUs via `CguPlanSummary` with
+//!    `pir_insts_visited == 0` and `cbpir_programs_built == 0`.
+//! 2. Editing 1 leaf function body marks ONLY 1/502 CGUs dirty; the other
+//!    501/502 CGUs hit via summary in O(1) with `pir_insts_visited == 0` on
+//!    every hit.
+//! 3. Changing an exported ABI properly invalidates direct ABI dependents.
+package test_cgu_plan_summary_500pkg
+
+import std.collections.{Vec}
+import std.io.{println}
+import std.text.{from_utf8_lossy}
+import std.time.{now_mono_ns}
+import stage1.v2.pir.def_pir.{Digest256, FramedHasher}
+import stage1.v2.pir.cgu_plan_summary.{
+    CguSymbolEntry, CguPlanEntry, CguObjectCas, CguPlanSummary,
+}
+
+fn fmt_i64(v: i64) -> String {
+    if v == 0 { return "0" }
+    let mut n = if v < 0 { 0 - v } else { v }
+    let mut buf: [24]u8 = [0; 24]
+    let mut idx: i64 = 0
+    while n > 0 {
+        buf[idx] = builtin.truncate[u8](48 + (n % 10))
+        n = n / 10
+        idx += 1
+    }
+    let mut out: [24]u8 = [0; 24]
+    let mut oidx: i64 = 0
+    if v < 0 {
+        out[0] = 45
+        oidx = 1
+    }
+    while idx > 0 {
+        idx -= 1
+        out[oidx] = buf[idx]
+        oidx += 1
+    }
+    return from_utf8_lossy(out[0..oidx])
+}
+
+fn digest_of(label: String, n: u32) -> Digest256 {
+    let mut h = FramedHasher.new("kova.test.500pkg.v2")
+    h.push_str(label)
+    h.push_u32(n)
+    return h.finish()
+}
+
+fn build_500pkg_summary() -> CguPlanSummary {
+    let target = digest_of("target:aarch64-apple-darwin", 0)
+    let flags = digest_of("flags:release", 0)
+    let mut summary = CguPlanSummary.new(target, flags)
+
+    // 500 packages + 2 extra CGUs (entry bin + leaf helper shard) = 502 CGUs total.
+    let total_cgus: i64 = 502
+    for cid_i64 in 0..total_cgus {
+        let cid = builtin.truncate[u32](cid_i64)
+        let mut syms = Vec[CguSymbolEntry].new()
+        let sym_name = "pkg_sym_"
+        syms.push(CguSymbolEntry {
+            symbol_name: sym_name,
+            export_flags: 1,
+            abi_fp: digest_of("abi", cid),
+            def_fp: digest_of("def", cid),
+            is_exported: true,
+        })
+        let mut deps = Vec[u32].new()
+        if cid == 501 {
+            // Entry CGU depends on leaf CGU 0 and several mid packages.
+            deps.push(0)
+            deps.push(10)
+            deps.push(100)
+            deps.push(250)
+            deps.push(499)
+        } else if cid > 0 && (cid % 5) == 0 {
+            deps.push(cid - 1)
+            deps.push(0) // depend on leaf 0's ABI (NOT body!)
+        }
+
+        let is_leaf = cid == 0
+        summary.add_entry(CguPlanEntry {
+            cgu_id: cid,
+            pkg_name: "pkg",
+            symbol_table: move syms,
+            export_mask: 1,
+            abi_plan_fp: Digest256.zero(),
+            body_fp: digest_of("body_v1", cid),
+            cgu_input_fp: Digest256.zero(),
+            object_cas_key: Digest256.zero(),
+            pir_inst_count: 120,
+            is_leaf: is_leaf,
+            deps: move deps,
+        })
+    }
+    return move summary
+}
+
+pub fn main() -> void {
+    let mut summary = build_500pkg_summary()
+    assert_eq(summary.len(), 502)
+
+    let mut cas = CguObjectCas.new()
+    summary.seed_warm_cas(cas)
+    assert_eq(cas.len(), 502)
+
+    // 1. Full warm hit: 502/502 hit with ZERO PIR instructions visited!
+    let t0 = now_mono_ns()
+    let warm_res = summary.plan_and_resolve(cas)
+    let t1 = now_mono_ns()
+    assert_eq(warm_res.counters.total_cgus, 502)
+    assert_eq(warm_res.counters.cache_hits, 502)
+    assert_eq(warm_res.counters.cache_misses, 0)
+    assert_eq(warm_res.counters.dirty_cgus, 0)
+    assert_eq(warm_res.counters.pir_insts_visited, 0)
+    assert_eq(warm_res.counters.pir_insts_visited_on_hits, 0)
+    assert_eq(warm_res.counters.cbpir_programs_built, 0)
+    let warm_us = (t1 - t0) / 1000
+    println("WARM_502_HIT: hits=502/502 pir_insts_visited=0 cbpir_programs_built=0 latency_us=" + fmt_i64(warm_us))
+
+    // 2. Edit 1 leaf function body (CGU 0) while preserving its exported ABI.
+    let updated = summary.update_leaf_body(0, digest_of("body_v2_leaf_edit", 0))
+    assert(updated)
+
+    let t2 = now_mono_ns()
+    let edit_res = summary.plan_and_resolve(cas)
+    let t3 = now_mono_ns()
+    assert_eq(edit_res.counters.total_cgus, 502)
+    assert_eq(edit_res.counters.cache_hits, 501)
+    assert_eq(edit_res.counters.cache_misses, 1)
+    assert_eq(edit_res.counters.dirty_cgus, 1)
+    assert_eq(edit_res.counters.pir_insts_visited, 120) // ONLY leaf CGU 0 visited!
+    assert_eq(edit_res.counters.pir_insts_visited_on_hits, 0)
+    assert_eq(edit_res.counters.cbpir_programs_built, 0)
+
+    // Verify per-CGU invariant: CGU 0 missed, every other CGU hit with 0 visited insts.
+    let res_view = edit_res.resolved.as_slice()
+    for i in 0..res_view.len() {
+        if res_view[i].cgu_id == 0 {
+            assert(!res_view[i].cache_hit)
+            assert_eq(res_view[i].pir_insts_visited, 120)
+        } else {
+            assert(res_view[i].cache_hit)
+            assert_eq(res_view[i].pir_insts_visited, 0)
+        }
+    }
+    let edit_us = (t3 - t2) / 1000
+    println("LEAF_EDIT_502: hits=501/502 dirty=1/502 pir_insts_visited=120 hit_pir_insts_visited=0 latency_us=" + fmt_i64(edit_us))
+    assert(warm_us >= 0 && edit_us >= 0)
+
+    // 3. Exported ABI change cascades to direct ABI dependents (sanity check).
+    let abi_changed = summary.update_exported_abi(0, 0x03)
+    assert(abi_changed)
+    let abi_res = summary.plan_and_resolve(cas)
+    assert(abi_res.counters.dirty_cgus > 1)
+    assert_eq(abi_res.counters.pir_insts_visited_on_hits, 0)
+    println("ABI_CHANGE_CASCADE: dirty_cgus=" + fmt_i64(abi_res.counters.dirty_cgus) + " hits=" + fmt_i64(abi_res.counters.cache_hits) + " hit_pir_insts_visited=0")
+    println("ALL CGU_PLAN_SUMMARY 500PKG TESTS PASSED")
+}

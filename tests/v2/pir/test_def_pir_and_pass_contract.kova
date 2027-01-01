@@ -1,0 +1,384 @@
+//! Comprehensive test for immutable `DefPir`, deterministic content hashing,
+//! digest separation, scratch-reset independence, typed `PassContract`
+//! pipeline enforcement, and fail-closed `CoroCert` verification.
+package test_def_pir_and_pass_contract
+
+import std.collections.{Vec}
+import std.io.{println}
+import stage1.v2.pir.def_pir.{
+    DefPir, DefPirBuilder, DefPirError, Digest256, Range32,
+    InstIdx, BlockIdx, LocalIdx,
+    PirType, PirConstant, PirDecl, PirLocal, PirSpan, PirScope, PirInst,
+    PirOrigin, PirProofUse, PirCoroSummary,
+    FramedHasher, hash_pkg_key, hash_def_key, hash_instance_key,
+    PIR_REP_STRUCTURED, ID_NONE,
+    OP_CONST, OP_ADD, OP_LOAD_LOCAL, OP_STORE_LOCAL, OP_RETURN,
+    BLOCK_FLAG_ENTRY, BLOCK_FLAG_EXIT,
+}
+import stage1.v2.pir.pass_contract.{
+    PirPhase, PassId, PassFailure, PassContract, PassPipelineState,
+    CoroCert, CoroStateEdge, PassContractError,
+    FACT_TABLES_VALID, FACT_TYPES_VALID, FACT_CFG_SSA_VALID,
+    FACT_OWNERSHIP_CLEANUP_VALID, FACT_EFFECTS_VALID, FACT_ORIGINS_VALID,
+    FACT_PROOFS_VALID, FACT_RANGE_ANALYSIS_VALID, FACT_DOM_ESCAPE_VALID,
+    FACT_ABI_FINALIZED, FACT_CORO_PLAN_VALID, FACT_CORO_CERT_VALID,
+    FACT_POST_SPLIT_VALID, FACT_IMMUTABLE_OWNERSHIP_VALID,
+    FACT_CONTENT_DIGESTS_VALID, FACT_WIRE_ENCODING_VALID,
+    AUTH_STRUCTURAL, AUTH_LOCAL_RANGE,
+    CORO_HEADER_BYTES_64, CORO_MAX_EMBEDDED_BYTES,
+    standard_pass_contracts, verify_pipeline, validate_contract,
+    apply_pass, verify_coro_cert,
+}
+
+fn make_digest(tag: String) -> Digest256 {
+    let mut h = FramedHasher.new("kova.test.digest.v2")
+    h.push_str(tag)
+    return h.finish()
+}
+
+fn build_sample_builder(span_line: u32) -> DefPirBuilder {
+    let pkg = hash_pkg_key("demo.math", "1.0.0")
+    let def_key = hash_def_key(pkg, "demo.math.add_scaled", 1, 0)
+    let inst_key = hash_instance_key(def_key, make_digest("targs:i64"), 0)
+    let src_digest = make_digest("src:add_scaled:v1")
+
+    let mut b = DefPirBuilder.new(
+        inst_key,
+        def_key,
+        pkg,
+        src_digest,
+        PIR_REP_STRUCTURED,
+        8,
+    )
+
+    let sym_fn = b.intern_symbol("add_scaled")
+    let sym_x = b.intern_symbol("x")
+    let sym_y = b.intern_symbol("y")
+    let ty_i64 = b.add_type(PirType {
+        kind: 6,
+        flags: 0,
+        tag_bits: 0,
+        align: 8,
+        name: sym_fn,
+        package_symbol: sym_fn,
+        first: 0,
+        second: 0,
+        extra: Range32.empty(),
+        structural_key: make_digest("ty:i64"),
+    })
+    let c_two = b.add_constant(PirConstant {
+        bits_or_offset: 2,
+        len_or_high: 0,
+        ty: ty_i64,
+    })
+    let decl_id = b.add_decl(PirDecl {
+        key: inst_key,
+        name: sym_fn,
+        link_name: sym_fn,
+        export_name: sym_fn,
+        ret_ty: ty_i64,
+        params: Range32.empty(),
+        flags: 0,
+        effects: 0,
+        stackless_role: 0,
+        shared_mono: false,
+        abi_digest: make_digest("abi:fn(i64,i64)->i64"),
+    })
+    b.declaration = decl_id
+
+    let sp = b.add_span(PirSpan { line: span_line, column: 4, file: 0 })
+    let sc = b.add_scope(PirScope { parent: ID_NONE, span: sp })
+    let org = b.add_origin(PirOrigin {
+        operation_id: make_digest("op:add_scaled"),
+        source_operation: make_digest("src_op:add_scaled"),
+        transform: 0,
+        ordinal: 0,
+    })
+    b.add_proof(PirProofUse {
+        operation_id: make_digest("op:add_scaled"),
+        site_digest: make_digest("site:0"),
+        vc_digest: make_digest("vc:no_overflow"),
+        environment_digest: make_digest("env:v1"),
+        conclusion_digest: make_digest("ok:exact"),
+        authority_kind: 1,
+        eliminated_flags: 1,
+        certificate_index: 0,
+    })
+
+    let loc_x = b.add_local(PirLocal { ty: ty_i64, name: sym_x, flags: 0, slot_class: 0, scope: sc })
+    let loc_y = b.add_local(PirLocal { ty: ty_i64, name: sym_y, flags: 0, slot_class: 0, scope: sc })
+
+    let mut ops_empty: [0]u32 = []
+    let i0 = b.add_inst(PirInst {
+        opcode: OP_LOAD_LOCAL, flags: 0, result: 0, ty: ty_i64,
+        op0: loc_x.raw, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: sp, scope: sc, origin: org,
+    })
+    let i1 = b.add_inst(PirInst {
+        opcode: OP_LOAD_LOCAL, flags: 0, result: 1, ty: ty_i64,
+        op0: loc_y.raw, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: sp, scope: sc, origin: org,
+    })
+    let i2 = b.add_inst(PirInst {
+        opcode: OP_CONST, flags: 0, result: 2, ty: ty_i64,
+        op0: c_two, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: sp, scope: sc, origin: org,
+    })
+    let mut add_extra: [2]u32 = [i1.raw, i2.raw]
+    let r_add = b.push_operands(add_extra[0..2])
+    let i3 = b.add_inst(PirInst {
+        opcode: OP_ADD, flags: 0, result: 3, ty: ty_i64,
+        op0: i0.raw, op1: i1.raw, op2: ID_NONE,
+        extra: r_add, span: sp, scope: sc, origin: org,
+    })
+    let i4 = b.add_inst(PirInst {
+        opcode: OP_RETURN, flags: 0, result: ID_NONE, ty: ty_i64,
+        op0: i3.raw, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: sp, scope: sc, origin: org,
+    })
+
+    let mut blk_insts: [5]u32 = [i0.raw, i1.raw, i2.raw, i3.raw, i4.raw]
+    let entry = b.add_block(blk_insts[0..5], i4.raw, ops_empty[0..0], BLOCK_FLAG_ENTRY | BLOCK_FLAG_EXIT)
+    b.entry_block = entry
+    return move b
+}
+
+fn make_valid_coro_cert() -> CoroCert {
+    let pkg = hash_pkg_key("demo.async", "1.0.0")
+    let def_key = hash_def_key(pkg, "demo.async.fetch", 1, 0)
+    let inst_key = hash_instance_key(def_key, make_digest("targs:unit"), 1)
+    let mut edges = Vec[CoroStateEdge].new()
+    edges.push(CoroStateEdge {
+        from_state: 0,
+        to_state: 1,
+        has_resume_path: true,
+        has_destroy_cleanup: true,
+        aliased_slot_conflict: false,
+    })
+    edges.push(CoroStateEdge {
+        from_state: 1,
+        to_state: 2,
+        has_resume_path: true,
+        has_destroy_cleanup: true,
+        aliased_slot_conflict: false,
+    })
+    let mut cert = CoroCert {
+        version: 1,
+        original: inst_key,
+        original_ir: make_digest("coro:orig_ir"),
+        suspend_digest: make_digest("coro:suspend"),
+        live_digest: make_digest("coro:live"),
+        layout_digest: make_digest("coro:layout"),
+        embedding_digest: make_digest("coro:embed"),
+        cleanup_digest: make_digest("coro:cleanup"),
+        mapping_digest: make_digest("coro:map"),
+        emitted_cfg_digest: make_digest("coro:cfg"),
+        state_count: 2,
+        checked_frame_bytes: 128,
+        header_bytes: CORO_HEADER_BYTES_64,
+        embedded_bytes: 256,
+        cleanup_word_count: 1,
+        transitions: move edges,
+        verified: false,
+        digest: Digest256.zero(),
+    }
+    return cert.seal()
+}
+
+fn test_def_pir_freeze_and_scratch_survival() -> void {
+    let mut b1 = build_sample_builder(10)
+    let pir1_res = b1.freeze()
+    assert(pir1_res.is_ok())
+    let pir1 = match move pir1_res {
+        Ok(move p) => move p,
+        Err(_) => return,
+    }
+    // Reset scratch builder completely; frozen DefPir must remain intact.
+    b1.reset_scratch()
+    assert_eq(pir1.inst_count(), 5)
+    assert_eq(pir1.block_count(), 1)
+    assert_eq(pir1.local_count(), 2)
+    assert_eq(pir1.operand_count(), 2)
+    assert_eq(pir1.symbol_count(), 3)
+    assert(pir1.verify_integrity().is_ok())
+
+    // Deterministic fingerprint across independent rebuilds.
+    let b2 = build_sample_builder(10)
+    let pir2_res = b2.freeze()
+    assert(pir2_res.is_ok())
+    let pir2 = match move pir2_res {
+        Ok(move p) => move p,
+        Err(_) => return,
+    }
+    assert(pir1.def_pir_fp.equals(pir2.def_pir_fp))
+    assert(pir1.code_digest.equals(pir2.code_digest))
+    assert(pir1.debug_digest.equals(pir2.debug_digest))
+    assert(pir1.abi_digest.equals(pir2.abi_digest))
+    assert(pir1.proof_digest.equals(pir2.proof_digest))
+
+    // Source-location-only edit preserves code_digest, changes debug_digest & ir_digest!
+    let mut b3 = build_sample_builder(10)
+    b3.set_span_line(0, 99)
+    let pir3_res = b3.freeze()
+    assert(pir3_res.is_ok())
+    let pir3 = match move pir3_res {
+        Ok(move p) => move p,
+        Err(_) => return,
+    }
+    assert(pir1.code_digest.equals(pir3.code_digest))
+    assert(pir1.abi_digest.equals(pir3.abi_digest))
+    assert(!pir1.debug_digest.equals(pir3.debug_digest))
+    assert(!pir1.ir_digest.equals(pir3.ir_digest))
+    assert(!pir1.def_pir_fp.equals(pir3.def_pir_fp))
+
+    // Fail-closed rejection of duplicate SSA result ID.
+    let mut bad_builder = build_sample_builder(10)
+    let sp = bad_builder.add_span(PirSpan { line: 20, column: 1, file: 0 })
+    let sc = bad_builder.add_scope(PirScope { parent: ID_NONE, span: sp })
+    let org = bad_builder.add_origin(PirOrigin {
+        operation_id: make_digest("op:dup"),
+        source_operation: make_digest("src:dup"),
+        transform: 0,
+        ordinal: 0,
+    })
+    let _dup = bad_builder.add_inst(PirInst {
+        opcode: OP_CONST, flags: 0, result: 0, ty: 0,
+        op0: 0, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: sp, scope: sc, origin: org,
+    })
+    assert(bad_builder.freeze().is_err())
+
+    // Fail-closed rejection of out-of-bounds LocalIdx.
+    let mut bad_local = build_sample_builder(10)
+    let _bl = bad_local.add_inst(PirInst {
+        opcode: OP_LOAD_LOCAL, flags: 0, result: ID_NONE, ty: 0,
+        op0: 99, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: 0, scope: 0, origin: 0,
+    })
+    assert(bad_local.freeze().is_err())
+
+    println("PASS: DefPir immutable freeze, scratch survival, determinism, digest separation, fail-closed validation")
+}
+
+fn test_pass_contracts_and_coro_cert() -> void {
+    let contracts = standard_pass_contracts()
+    assert_eq(contracts.len(), 13)
+
+    // Full 13-pass standard pipeline verifies cleanly from HIR with facts=0.
+    let vp_res = verify_pipeline(contracts.as_slice(), PirPhase.Hir, 0)
+    assert(vp_res.is_ok())
+    let final_facts = match vp_res {
+        Ok(f) => f,
+        Err(_) => 0,
+    }
+    assert((final_facts & FACT_IMMUTABLE_OWNERSHIP_VALID) != 0)
+    assert((final_facts & FACT_CONTENT_DIGESTS_VALID) != 0)
+    assert((final_facts & FACT_WIRE_ENCODING_VALID) != 0)
+
+    // Step-by-step execution with valid CoroCert succeeds across all 13 passes.
+    let mut state = PassPipelineState.new(PirPhase.Hir, 0, make_digest("ir:hir"))
+    let valid_cert = make_valid_coro_cert()
+    assert(verify_coro_cert(valid_cert).is_ok())
+
+    for i in 0..contracts.len() {
+        let c = contracts[i]
+        let cert_opt: Option[CoroCert] = if c.id == PassId.PostSplitVerify || c.id == PassId.Freeze {
+            Some(make_valid_coro_cert())
+        } else {
+            None
+        }
+        let after = make_digest("ir:step")
+        let deps = make_digest("deps:step")
+        let evid = make_digest("evid:step")
+        assert(apply_pass(state, c, after, deps, evid, move cert_opt).is_ok())
+    }
+    assert_eq(state.receipts.len(), 13)
+    assert(state.phase == PirPhase.Encoded)
+
+    // Fail-closed: broken phase ordering rejected.
+    let mut wrong_phase = PassPipelineState.new(PirPhase.Hir, 0, make_digest("p0"))
+    assert(apply_pass(wrong_phase, contracts[2], make_digest("p1"), make_digest("d"), make_digest("e"), None).is_err())
+
+    // Fail-closed: missing required invariant rejected.
+    let mut missing_fact = PassPipelineState.new(PirPhase.Verified, FACT_TABLES_VALID, make_digest("p0"))
+    assert(apply_pass(missing_fact, contracts[2], make_digest("p1"), make_digest("d"), make_digest("e"), None).is_err())
+
+    // Fail-closed: contradictory provides & invalidates rejected.
+    let bad_overlap = PassContract {
+        id: PassId.Preopt, version: 1, input: PirPhase.ProofApplied, output: PirPhase.Preoptimized,
+        required_invariants: 0,
+        provided_invariants: FACT_RANGE_ANALYSIS_VALID,
+        preserved_invariants: 0,
+        invalidated_invariants: FACT_RANGE_ANALYSIS_VALID,
+        authority_mask: AUTH_STRUCTURAL,
+        failure: PassFailure.Reject,
+        may_change_cfg: false, may_change_abi: false, may_create_defs: false,
+        may_elide_checks: false, deterministic: true, scratch_limit: 1024,
+    }
+    assert(validate_contract(bad_overlap).is_err())
+
+    // Fail-closed: CFG-changing pass claiming stale dominance/range preserved is rejected.
+    let bad_cfg = PassContract {
+        id: PassId.Preopt, version: 1, input: PirPhase.ProofApplied, output: PirPhase.Preoptimized,
+        required_invariants: 0,
+        provided_invariants: 0,
+        preserved_invariants: FACT_RANGE_ANALYSIS_VALID,
+        invalidated_invariants: 0,
+        authority_mask: AUTH_STRUCTURAL,
+        failure: PassFailure.Reject,
+        may_change_cfg: true, may_change_abi: false, may_create_defs: false,
+        may_elide_checks: false, deterministic: true, scratch_limit: 1024,
+    }
+    assert(validate_contract(bad_cfg).is_err())
+
+    // Fail-closed: check-eliding pass without authorized proof domain rejected.
+    let bad_elide = PassContract {
+        id: PassId.Bce, version: 1, input: PirPhase.RangeAnalyzed, output: PirPhase.BoundsOptimized,
+        required_invariants: 0,
+        provided_invariants: 0,
+        preserved_invariants: 0,
+        invalidated_invariants: 0,
+        authority_mask: AUTH_STRUCTURAL,
+        failure: PassFailure.Reject,
+        may_change_cfg: false, may_change_abi: false, may_create_defs: false,
+        may_elide_checks: true, deterministic: true, scratch_limit: 1024,
+    }
+    assert(validate_contract(bad_elide).is_err())
+
+    // Fail-closed: missing CoroCert on PostSplitVerify rejected.
+    let no_cert_facts: u64 = FACT_TABLES_VALID | FACT_TYPES_VALID | FACT_CFG_SSA_VALID | FACT_OWNERSHIP_CLEANUP_VALID | FACT_EFFECTS_VALID | FACT_ORIGINS_VALID | FACT_ABI_FINALIZED | FACT_CORO_PLAN_VALID
+    let mut no_cert_state = PassPipelineState.new(
+        PirPhase.CoroutineSplit,
+        no_cert_facts,
+        make_digest("p0"),
+    )
+    assert(apply_pass(no_cert_state, contracts[10], make_digest("p1"), make_digest("d"), make_digest("e"), None).is_err())
+
+    // Fail-closed: tampered CoroCert (embedded overflow) rejected.
+    let mut bad_embed = make_valid_coro_cert()
+    bad_embed.embedded_bytes = CORO_MAX_EMBEDDED_BYTES + 1
+    assert(verify_coro_cert(bad_embed).is_err())
+
+    // Fail-closed: CoroCert with aliased slot conflict rejected.
+    let mut conflict_cert = make_valid_coro_cert()
+    conflict_cert.transitions[0].aliased_slot_conflict = true
+    assert(verify_coro_cert(conflict_cert).is_err())
+
+    // Fail-closed: CoroCert with missing destroy cleanup rejected.
+    let mut no_cleanup_cert = make_valid_coro_cert()
+    no_cleanup_cert.transitions[0].has_destroy_cleanup = false
+    assert(verify_coro_cert(no_cleanup_cert).is_err())
+
+    // Fail-closed: CoroCert with invalid frame size rejected.
+    let mut bad_frame = make_valid_coro_cert()
+    bad_frame.checked_frame_bytes = 32
+    assert(verify_coro_cert(bad_frame).is_err())
+
+    println("PASS: PassContract 13-pass pipeline, invariant checks, and CoroCert fail-closed verification")
+}
+
+pub fn main() -> void {
+    test_def_pir_freeze_and_scratch_survival()
+    test_pass_contracts_and_coro_cert()
+    println("ALL DEF_PIR + PASS_CONTRACT TESTS PASSED")
+}

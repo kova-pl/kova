@@ -1,0 +1,2231 @@
+//! Kova-native CBPIR v1 schema generator (SDD-05 §1.8, SDD-06 §7.2).
+//!
+//! Reads `compiler/pir/cbpir_schema.json`, validates all structural invariants,
+//! computes the canonical SHA-256 fingerprint matching Python's
+//! `json.dumps(schema, sort_keys=True, separators=(",", ":"))`, and renders
+//! all three marked sections byte-identically to `scripts/gen_cbpir_schema.py`:
+//!   - `compiler/pir/cbpir_format.kova`
+//!   - `compiler/backend/llvm/bridge/cbpir_wire.h`
+//!   - `compiler/direct_common/direct_cbpir.kova`
+//!
+//! Exit codes:
+//!   0  success / exact parity
+//!   1  invalid schema or generated-output drift
+//!   2  invalid command line
+//!   3  I/O failure
+package cbpir_schema_gen
+
+import std.collections.{Vec}
+import std.crypto.{sha256_hex_slice}
+import std.fs.{read_to_string, write_string}
+import std.io.{println, eprintln}
+
+const KOVA_BEGIN: String = "// BEGIN GENERATED CBPIR SCHEMA"
+const KOVA_END: String = "// END GENERATED CBPIR SCHEMA"
+const CPP_BEGIN: String = "/* BEGIN GENERATED CBPIR SCHEMA */"
+const CPP_END: String = "/* END GENERATED CBPIR SCHEMA */"
+const DIRECT_BEGIN: String = "    // BEGIN GENERATED CBPIR DIRECT DECODERS"
+const DIRECT_END: String = "    // END GENERATED CBPIR DIRECT DECODERS"
+
+const DEFAULT_SCHEMA: String = "compiler/pir/cbpir_schema.json"
+const DEFAULT_KOVA: String = "compiler/pir/cbpir_format.kova"
+const DEFAULT_CPP: String = "compiler/backend/llvm/bridge/cbpir_wire.h"
+const DEFAULT_DIRECT: String = "compiler/direct_common/direct_cbpir.kova"
+
+const EXIT_OK: i64 = 0
+const EXIT_DRIFT_OR_INVALID: i64 = 1
+const EXIT_CLI: i64 = 2
+const EXIT_IO: i64 = 3
+
+extern "C" fn keel_exit(code: i64) -> void
+extern "C" fn keel_argc() -> i64
+extern "C" fn keel_argv(i: i64) -> String
+
+// ---------------------------------------------------------------------------
+// Minimal String / Byte Buffer Builder
+// ---------------------------------------------------------------------------
+
+struct StrBuf {
+    data: Vec[u8],
+}
+
+impl StrBuf {
+    fn new() -> StrBuf {
+        return StrBuf { data: Vec[u8].with_capacity(256) }
+    }
+
+    fn with_cap(cap: i64) -> StrBuf {
+        return StrBuf { data: Vec[u8].with_capacity(cap) }
+    }
+
+    fn push_byte(mut self, b: u8) -> void {
+        self.data.push(b)
+    }
+
+    fn push_str(mut self, s: String) -> void {
+        let bs = s.as_bytes()
+        for i in 0..bs.len() {
+            self.data.push(bs[i])
+        }
+    }
+
+    fn push_line(mut self, s: String) -> void {
+        self.push_str(s)
+        self.data.push(10) // '\n'
+    }
+
+    fn push_bytes(mut self, bs: []u8) -> void {
+        for i in 0..bs.len() {
+            self.data.push(bs[i])
+        }
+    }
+
+    fn push_u64(mut self, v: u64) -> void {
+        if v == 0 {
+            self.data.push(48)
+            return
+        }
+        let mut tmp: [24]u8 = [0; 24]
+        let mut n = v
+        let mut idx: i64 = 0
+        while n > 0 {
+            tmp[idx] = builtin.truncate[u8](48 + (n % 10))
+            n = n / 10
+            idx += 1
+        }
+        while idx > 0 {
+            idx -= 1
+            self.data.push(tmp[idx])
+        }
+    }
+
+    fn push_i64(mut self, v: i64) -> void {
+        if v < 0 {
+            self.data.push(45) // '-'
+            let mag = builtin.lossy_to[u64](0 - (v + 1)) + 1
+            self.push_u64(mag)
+            return
+        }
+        self.push_u64(builtin.lossy_to[u64](v))
+    }
+
+    fn push_hex_u64(mut self, v: u64, width: i64, upper: bool) -> void {
+        let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+        let db = digits.as_bytes()
+        let mut tmp: [16]u8 = [0; 16]
+        for i in 0..width {
+            let shift = builtin.lossy_to[u64]((width - 1 - i) * 4)
+            let nib = builtin.lossy_to[i64]((v >> shift) & 0x0f)
+            tmp[i] = db[nib]
+        }
+        self.push_bytes(tmp[0..width])
+    }
+
+    fn push_hex_prefixed(mut self, v: u64, width: i64, upper: bool) -> void {
+        self.push_str("0x")
+        self.push_hex_u64(v, width, upper)
+    }
+
+    fn to_string(self) -> String {
+        return String.from_utf8_lossy(self.data.as_slice())
+    }
+
+    fn as_bytes(self) -> []u8 {
+        return self.data.as_slice()
+    }
+}
+
+fn fmt_u64(v: u64) -> String {
+    let mut b = StrBuf.with_cap(24)
+    b.push_u64(v)
+    return b.to_string()
+}
+
+fn fmt_i64(v: i64) -> String {
+    let mut b = StrBuf.with_cap(24)
+    b.push_i64(v)
+    return b.to_string()
+}
+
+fn fmt_hex_prefixed(v: u64, ftype: String, upper: bool) -> String {
+    let w = hex_digits(ftype)
+    let mut b = StrBuf.with_cap(w + 4)
+    b.push_hex_prefixed(v, w, upper)
+    return b.to_string()
+}
+
+fn str_to_upper(s: String) -> String {
+    let bs = s.as_bytes()
+    let mut out = StrBuf.with_cap(bs.len())
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c >= 97 && c <= 122 {
+            out.push_byte(c - 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    return out.to_string()
+}
+
+fn str_ends_with(s: String, suffix: String) -> bool {
+    let sb = s.as_bytes()
+    let pb = suffix.as_bytes()
+    if pb.len() > sb.len() {
+        return false
+    }
+    let off = sb.len() - pb.len()
+    for i in 0..pb.len() {
+        if sb[off + i] != pb[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn str_find(haystack: String, needle: String) -> i64 {
+    let hb = haystack.as_bytes()
+    let nb = needle.as_bytes()
+    if nb.len() == 0 { return 0 }
+    if nb.len() > hb.len() { return -1 }
+    let limit = hb.len() - nb.len()
+    for i in 0..(limit + 1) {
+        let mut ok = true
+        for j in 0..nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return i }
+    }
+    return -1
+}
+
+fn str_cmp(a: String, b: String) -> i64 {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        if ab[i] < bb[i] { return -1 }
+        if ab[i] > bb[i] { return 1 }
+    }
+    if ab.len() < bb.len() { return -1 }
+    if ab.len() > bb.len() { return 1 }
+    return 0
+}
+
+fn str_substr(s: String, start: i64, end: i64) -> String {
+    let bs = s.as_bytes()
+    let a = if start < 0 { 0 } else { start }
+    let b = if end > bs.len() { bs.len() } else { end }
+    if a >= b { return "" }
+    return String.from_utf8_lossy(bs[a..b])
+}
+
+// ---------------------------------------------------------------------------
+// Schema Type Metadata Helpers
+// ---------------------------------------------------------------------------
+
+fn int_width(t: String) -> i64 {
+    if t == "u8" { return 8 }
+    if t == "u16" { return 16 }
+    if t == "u32" { return 32 }
+    if t == "u64" { return 64 }
+    return -1
+}
+
+fn cpp_type(t: String) -> String {
+    if t == "u8" { return "uint8_t" }
+    if t == "u16" { return "uint16_t" }
+    if t == "u32" { return "uint32_t" }
+    if t == "u64" { return "uint64_t" }
+    return ""
+}
+
+fn hex_digits(t: String) -> i64 {
+    if t == "u8" { return 2 }
+    if t == "u16" { return 4 }
+    if t == "u32" { return 8 }
+    if t == "u64" { return 16 }
+    return 8
+}
+
+struct ParsedFieldType {
+    ok: bool,
+    elem: String,
+    count: i64,
+    total_bytes: i64,
+}
+
+fn parse_field_type(ftype: String) -> ParsedFieldType {
+    let bs = ftype.as_bytes()
+    if bs.len() >= 4 && bs[0] == 91 { // '['
+        let mut close_idx: i64 = -1
+        for i in 1..bs.len() {
+            if bs[i] == 93 { // ']'
+                close_idx = i
+                break
+            }
+        }
+        if close_idx > 1 && close_idx + 1 < bs.len() {
+            let mut count: i64 = 0
+            let mut all_digits = true
+            for i in 1..close_idx {
+                let c = bs[i]
+                if c >= 48 && c <= 57 {
+                    count = count * 10 + builtin.to[i64](c - 48)
+                } else {
+                    all_digits = false
+                    break
+                }
+            }
+            if all_digits && count > 0 {
+                let elem = String.from_utf8_lossy(bs[(close_idx + 1)..bs.len()])
+                let w = int_width(elem)
+                if w > 0 {
+                    return ParsedFieldType {
+                        ok: true,
+                        elem: elem,
+                        count: count,
+                        total_bytes: count * (w / 8),
+                    }
+                }
+            }
+        }
+        return ParsedFieldType { ok: false, elem: "", count: 0, total_bytes: 0 }
+    }
+    let w = int_width(ftype)
+    if w > 0 {
+        return ParsedFieldType {
+            ok: true,
+            elem: ftype,
+            count: 1,
+            total_bytes: w / 8,
+        }
+    }
+    return ParsedFieldType { ok: false, elem: "", count: 0, total_bytes: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Lossless Ordered JSON AST & Strict Parser
+// ---------------------------------------------------------------------------
+
+const JK_NULL: u8 = 0
+const JK_BOOL: u8 = 1
+const JK_INT: u8 = 2
+const JK_STR: u8 = 3
+const JK_ARRAY: u8 = 4
+const JK_OBJECT: u8 = 5
+
+@derive(Clone)
+struct JNode {
+    kind: u8,
+    bool_val: bool,
+    int_val: i64,
+    str_val: String,
+    start: i64,
+    len: i64,
+}
+
+@derive(Clone)
+struct JEntry {
+    key: String,
+    val: i64,
+}
+
+struct JsonDoc {
+    nodes: Vec[JNode],
+    elems: Vec[i64],
+    entries: Vec[JEntry],
+    root: i64,
+}
+
+impl JsonDoc {
+    fn new() -> JsonDoc {
+        return JsonDoc {
+            nodes: Vec[JNode].with_capacity(1024),
+            elems: Vec[i64].with_capacity(1024),
+            entries: Vec[JEntry].with_capacity(2048),
+            root: -1,
+        }
+    }
+
+    fn node(self, id: i64) -> JNode {
+        return self.nodes[id].clone()
+    }
+
+    fn is_null(self, id: i64) -> bool {
+        if id < 0 { return true }
+        return self.nodes[id].kind == JK_NULL
+    }
+
+    fn is_obj(self, id: i64) -> bool {
+        return id >= 0 && self.nodes[id].kind == JK_OBJECT
+    }
+
+    fn is_arr(self, id: i64) -> bool {
+        return id >= 0 && self.nodes[id].kind == JK_ARRAY
+    }
+
+    fn is_str(self, id: i64) -> bool {
+        return id >= 0 && self.nodes[id].kind == JK_STR
+    }
+
+    fn is_int(self, id: i64) -> bool {
+        return id >= 0 && self.nodes[id].kind == JK_INT
+    }
+
+    fn is_bool(self, id: i64) -> bool {
+        return id >= 0 && self.nodes[id].kind == JK_BOOL
+    }
+
+    fn as_str(self, id: i64) -> String {
+        if id < 0 || self.nodes[id].kind != JK_STR { return "" }
+        return self.nodes[id].str_val
+    }
+
+    fn as_int(self, id: i64, default_val: i64) -> i64 {
+        if id < 0 || self.nodes[id].kind != JK_INT { return default_val }
+        return self.nodes[id].int_val
+    }
+
+    fn as_bool(self, id: i64, default_val: bool) -> bool {
+        if id < 0 || self.nodes[id].kind != JK_BOOL { return default_val }
+        return self.nodes[id].bool_val
+    }
+
+    fn arr_len(self, id: i64) -> i64 {
+        if id < 0 || self.nodes[id].kind != JK_ARRAY { return 0 }
+        return self.nodes[id].len
+    }
+
+    fn arr_at(self, id: i64, idx: i64) -> i64 {
+        let n = self.nodes[id].clone()
+        return self.elems[n.start + idx]
+    }
+
+    fn obj_len(self, id: i64) -> i64 {
+        if id < 0 || self.nodes[id].kind != JK_OBJECT { return 0 }
+        return self.nodes[id].len
+    }
+
+    fn obj_entry(self, id: i64, idx: i64) -> JEntry {
+        let n = self.nodes[id].clone()
+        return self.entries[n.start + idx].clone()
+    }
+
+    fn obj_get(self, id: i64, key: String) -> i64 {
+        if id < 0 || self.nodes[id].kind != JK_OBJECT { return -1 }
+        let n = self.nodes[id].clone()
+        for i in 0..n.len {
+            let e = self.entries[n.start + i].clone()
+            if e.key == key {
+                return e.val
+            }
+        }
+        return -1
+    }
+
+    fn obj_get_str(self, id: i64, key: String) -> String {
+        let v = self.obj_get(id, key)
+        return self.as_str(v)
+    }
+
+    fn obj_get_int(self, id: i64, key: String, default_val: i64) -> i64 {
+        let v = self.obj_get(id, key)
+        return self.as_int(v, default_val)
+    }
+
+    fn obj_get_bool(self, id: i64, key: String, default_val: bool) -> bool {
+        let v = self.obj_get(id, key)
+        return self.as_bool(v, default_val)
+    }
+
+    fn obj_has(self, id: i64, key: String) -> bool {
+        return self.obj_get(id, key) >= 0
+    }
+
+    fn has_target_emit(self, entry_id: i64, target: String) -> bool {
+        let emit_id = self.obj_get(entry_id, "emit")
+        if emit_id < 0 {
+            return true // default ["kova", "cpp"]
+        }
+        if !self.is_arr(emit_id) {
+            return false
+        }
+        let n = self.arr_len(emit_id)
+        for i in 0..n {
+            if self.as_str(self.arr_at(emit_id, i)) == target {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+struct JsonParser {
+    src: Vec[u8],
+    pos: i64,
+    doc: JsonDoc,
+    err: String,
+}
+
+impl JsonParser {
+    fn new(input: String) -> JsonParser {
+        let bs = input.as_bytes()
+        let mut src = Vec[u8].with_capacity(bs.len())
+        for i in 0..bs.len() {
+            src.push(bs[i])
+        }
+        return JsonParser {
+            src: move src,
+            pos: 0,
+            doc: JsonDoc.new(),
+            err: "",
+        }
+    }
+
+    fn has_err(self) -> bool {
+        return self.err.len() > 0
+    }
+
+    fn skip_ws(mut self) -> void {
+        while self.pos < self.src.len() {
+            let c = self.src[self.pos]
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                self.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    fn parse_hex4(mut self) -> i64 {
+        if self.pos + 4 > self.src.len() {
+            self.err = "truncated unicode escape"
+            return -1
+        }
+        let mut val: i64 = 0
+        for _ in 0..4 {
+            let c = self.src[self.pos]
+            self.pos += 1
+            let mut d: i64 = -1
+            if c >= 48 && c <= 57 {
+                d = builtin.to[i64](c - 48)
+            } else if c >= 97 && c <= 102 {
+                d = builtin.to[i64](c - 87)
+            } else if c >= 65 && c <= 70 {
+                d = builtin.to[i64](c - 55)
+            } else {
+                self.err = "invalid hex digit in unicode escape"
+                return -1
+            }
+            val = (val << 4) | d
+        }
+        return val
+    }
+
+    fn push_utf8_cp(mut buf: StrBuf, cp: i64) -> void {
+        if cp <= 0x7f {
+            buf.push_byte(builtin.truncate[u8](cp))
+        } else if cp <= 0x7ff {
+            buf.push_byte(builtin.truncate[u8](0xc0 | (cp >> 6)))
+            buf.push_byte(builtin.truncate[u8](0x80 | (cp & 0x3f)))
+        } else if cp <= 0xffff {
+            buf.push_byte(builtin.truncate[u8](0xe0 | (cp >> 12)))
+            buf.push_byte(builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+            buf.push_byte(builtin.truncate[u8](0x80 | (cp & 0x3f)))
+        } else {
+            buf.push_byte(builtin.truncate[u8](0xf0 | (cp >> 18)))
+            buf.push_byte(builtin.truncate[u8](0x80 | ((cp >> 12) & 0x3f)))
+            buf.push_byte(builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+            buf.push_byte(builtin.truncate[u8](0x80 | (cp & 0x3f)))
+        }
+    }
+
+    fn parse_string_raw(mut self) -> String {
+        if self.pos >= self.src.len() || self.src[self.pos] != 34 {
+            self.err = "expected '\"'"
+            return ""
+        }
+        self.pos += 1
+        let mut out = StrBuf.with_cap(32)
+        while self.pos < self.src.len() {
+            let c = self.src[self.pos]
+            self.pos += 1
+            if c == 34 { // '"'
+                return out.to_string()
+            }
+            if c < 0x20 {
+                self.err = "unescaped control character in string"
+                return ""
+            }
+            if c == 92 { // '\\'
+                if self.pos >= self.src.len() {
+                    self.err = "unterminated escape sequence"
+                    return ""
+                }
+                let esc = self.src[self.pos]
+                self.pos += 1
+                if esc == 34 { out.push_byte(34) }
+                else if esc == 92 { out.push_byte(92) }
+                else if esc == 47 { out.push_byte(47) }
+                else if esc == 98 { out.push_byte(8) }
+                else if esc == 102 { out.push_byte(12) }
+                else if esc == 110 { out.push_byte(10) }
+                else if esc == 114 { out.push_byte(13) }
+                else if esc == 116 { out.push_byte(9) }
+                else if esc == 117 {
+                    let cp1 = self.parse_hex4()
+                    if self.has_err() { return "" }
+                    if cp1 >= 0xd800 && cp1 <= 0xdbff {
+                        if self.pos + 2 <= self.src.len() && self.src[self.pos] == 92 && self.src[self.pos + 1] == 117 {
+                            self.pos += 2
+                            let cp2 = self.parse_hex4()
+                            if self.has_err() { return "" }
+                            if cp2 >= 0xdc00 && cp2 <= 0xdfff {
+                                let full = 0x10000 + ((cp1 - 0xd800) << 10) + (cp2 - 0xdc00)
+                                JsonParser.push_utf8_cp(out, full)
+                            } else {
+                                self.err = "invalid low surrogate"
+                                return ""
+                            }
+                        } else {
+                            self.err = "missing low surrogate"
+                            return ""
+                        }
+                    } else if cp1 >= 0xdc00 && cp1 <= 0xdfff {
+                        self.err = "unexpected low surrogate"
+                        return ""
+                    } else {
+                        JsonParser.push_utf8_cp(out, cp1)
+                    }
+                } else {
+                    self.err = "invalid escape character"
+                    return ""
+                }
+            } else {
+                out.push_byte(c)
+            }
+        }
+        self.err = "unterminated string"
+        return ""
+    }
+
+    fn match_lit(mut self, lit: String) -> bool {
+        let lb = lit.as_bytes()
+        if self.pos + lb.len() > self.src.len() {
+            return false
+        }
+        for i in 0..lb.len() {
+            if self.src[self.pos + i] != lb[i] {
+                return false
+            }
+        }
+        self.pos += lb.len()
+        return true
+    }
+
+    fn parse_number(mut self) -> i64 {
+        let mut neg = false
+        if self.pos < self.src.len() && self.src[self.pos] == 45 {
+            neg = true
+            self.pos += 1
+        }
+        if self.pos >= self.src.len() {
+            self.err = "invalid number"
+            return -1
+        }
+        let first = self.src[self.pos]
+        if first < 48 || first > 57 {
+            self.err = "invalid number"
+            return -1
+        }
+        let mut val: u64 = 0
+        if first == 48 {
+            self.pos += 1
+            if self.pos < self.src.len() {
+                let nxt = self.src[self.pos]
+                if nxt >= 48 && nxt <= 57 {
+                    self.err = "leading zero in number"
+                    return -1
+                }
+            }
+        } else {
+            while self.pos < self.src.len() {
+                let c = self.src[self.pos]
+                if c >= 48 && c <= 57 {
+                    let d = builtin.to[u64](c - 48)
+                    val = val * 10 + d
+                    self.pos += 1
+                } else {
+                    break
+                }
+            }
+        }
+        if self.pos < self.src.len() {
+            let c = self.src[self.pos]
+            if c == 46 || c == 101 || c == 69 {
+                self.err = "floating-point numbers are not supported in CBPIR schema"
+                return -1
+            }
+        }
+        let signed = if neg { 0 - builtin.lossy_to[i64](val) } else { builtin.lossy_to[i64](val) }
+        let id = self.doc.nodes.len()
+        self.doc.nodes.push(JNode {
+            kind: JK_INT,
+            bool_val: false,
+            int_val: signed,
+            str_val: "",
+            start: 0,
+            len: 0,
+        })
+        return id
+    }
+
+    fn parse_array(mut self) -> i64 {
+        self.pos += 1 // '['
+        let mut items = Vec[i64].new()
+        self.skip_ws()
+        if self.pos < self.src.len() && self.src[self.pos] == 93 {
+            self.pos += 1
+        } else {
+            while true {
+                self.skip_ws()
+                let elem = self.parse_value()
+                if self.has_err() { return -1 }
+                items.push(elem)
+                self.skip_ws()
+                if self.pos >= self.src.len() {
+                    self.err = "unterminated array"
+                    return -1
+                }
+                let c = self.src[self.pos]
+                if c == 44 { // ','
+                    self.pos += 1
+                } else if c == 93 { // ']'
+                    self.pos += 1
+                    break
+                } else {
+                    self.err = "expected ',' or ']' in array"
+                    return -1
+                }
+            }
+        }
+        let start = self.doc.elems.len()
+        for i in 0..items.len() {
+            self.doc.elems.push(items[i])
+        }
+        let id = self.doc.nodes.len()
+        self.doc.nodes.push(JNode {
+            kind: JK_ARRAY,
+            bool_val: false,
+            int_val: 0,
+            str_val: "",
+            start: start,
+            len: items.len(),
+        })
+        return id
+    }
+
+    fn parse_object(mut self) -> i64 {
+        self.pos += 1 // '{'
+        let mut kvs = Vec[JEntry].new()
+        self.skip_ws()
+        if self.pos < self.src.len() && self.src[self.pos] == 125 {
+            self.pos += 1
+        } else {
+            while true {
+                self.skip_ws()
+                let key = self.parse_string_raw()
+                if self.has_err() { return -1 }
+                // Reject duplicate keys within an object.
+                for i in 0..kvs.len() {
+                    if kvs[i].key == key {
+                        self.err = "duplicate JSON object key: " + key
+                        return -1
+                    }
+                }
+                self.skip_ws()
+                if self.pos >= self.src.len() || self.src[self.pos] != 58 {
+                    self.err = "expected ':' after object key"
+                    return -1
+                }
+                self.pos += 1
+                self.skip_ws()
+                let val = self.parse_value()
+                if self.has_err() { return -1 }
+                kvs.push(JEntry { key: key, val: val })
+                self.skip_ws()
+                if self.pos >= self.src.len() {
+                    self.err = "unterminated object"
+                    return -1
+                }
+                let c = self.src[self.pos]
+                if c == 44 { // ','
+                    self.pos += 1
+                } else if c == 125 { // '}'
+                    self.pos += 1
+                    break
+                } else {
+                    self.err = "expected ',' or '}' in object"
+                    return -1
+                }
+            }
+        }
+        let start = self.doc.entries.len()
+        for i in 0..kvs.len() {
+            self.doc.entries.push(kvs[i].clone())
+        }
+        let id = self.doc.nodes.len()
+        self.doc.nodes.push(JNode {
+            kind: JK_OBJECT,
+            bool_val: false,
+            int_val: 0,
+            str_val: "",
+            start: start,
+            len: kvs.len(),
+        })
+        return id
+    }
+
+    fn parse_value(mut self) -> i64 {
+        self.skip_ws()
+        if self.pos >= self.src.len() {
+            self.err = "unexpected end of JSON"
+            return -1
+        }
+        let c = self.src[self.pos]
+        if c == 123 { return self.parse_object() }
+        if c == 91 { return self.parse_array() }
+        if c == 34 {
+            let s = self.parse_string_raw()
+            if self.has_err() { return -1 }
+            let id = self.doc.nodes.len()
+            self.doc.nodes.push(JNode {
+                kind: JK_STR,
+                bool_val: false,
+                int_val: 0,
+                str_val: s,
+                start: 0,
+                len: 0,
+            })
+            return id
+        }
+        if c == 116 {
+            if self.match_lit("true") {
+                let id = self.doc.nodes.len()
+                self.doc.nodes.push(JNode { kind: JK_BOOL, bool_val: true, int_val: 0, str_val: "", start: 0, len: 0 })
+                return id
+            }
+            self.err = "invalid literal"
+            return -1
+        }
+        if c == 102 {
+            if self.match_lit("false") {
+                let id = self.doc.nodes.len()
+                self.doc.nodes.push(JNode { kind: JK_BOOL, bool_val: false, int_val: 0, str_val: "", start: 0, len: 0 })
+                return id
+            }
+            self.err = "invalid literal"
+            return -1
+        }
+        if c == 110 {
+            if self.match_lit("null") {
+                let id = self.doc.nodes.len()
+                self.doc.nodes.push(JNode { kind: JK_NULL, bool_val: false, int_val: 0, str_val: "", start: 0, len: 0 })
+                return id
+            }
+            self.err = "invalid literal"
+            return -1
+        }
+        if c == 45 || (c >= 48 && c <= 57) {
+            return self.parse_number()
+        }
+        self.err = "unexpected token in JSON"
+        return -1
+    }
+}
+
+fn parse_json(text: String) -> Result[JsonDoc, String] {
+    let mut p = JsonParser.new(text)
+    let root = p.parse_value()
+    if p.has_err() {
+        return Err(p.err)
+    }
+    p.skip_ws()
+    if p.pos != p.src.len() {
+        return Err("trailing bytes after JSON root")
+    }
+    p.doc.root = root
+    return Ok(move p.doc)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON Serialization (Python `json.dumps(..., sort_keys=True, separators=(",", ":"))`)
+// ---------------------------------------------------------------------------
+
+fn write_canonical_str(mut out: StrBuf, s: String) -> void {
+    out.push_byte(34) // '"'
+    let bs = s.as_bytes()
+    let mut i: i64 = 0
+    while i < bs.len() {
+        let c = bs[i]
+        if c == 34 { out.push_str("\\\""); i += 1 }
+        else if c == 92 { out.push_str("\\\\"); i += 1 }
+        else if c == 8 { out.push_str("\\b"); i += 1 }
+        else if c == 12 { out.push_str("\\f"); i += 1 }
+        else if c == 10 { out.push_str("\\n"); i += 1 }
+        else if c == 13 { out.push_str("\\r"); i += 1 }
+        else if c == 9 { out.push_str("\\t"); i += 1 }
+        else if c < 0x20 {
+            out.push_str("\\u")
+            out.push_hex_u64(builtin.to[u64](c), 4, false)
+            i += 1
+        } else if c < 0x80 {
+            out.push_byte(c)
+            i += 1
+        } else {
+            // Decode UTF-8 codepoint and escape as lowercase \uXXXX (or surrogate pair).
+            let mut cp: u64 = 0
+            if (c & 0xe0) == 0xc0 && i + 1 < bs.len() {
+                cp = (builtin.to[u64](c & 0x1f) << 6) | builtin.to[u64](bs[i + 1] & 0x3f)
+                i += 2
+            } else if (c & 0xf0) == 0xe0 && i + 2 < bs.len() {
+                cp = (builtin.to[u64](c & 0x0f) << 12)
+                    | (builtin.to[u64](bs[i + 1] & 0x3f) << 6)
+                    | builtin.to[u64](bs[i + 2] & 0x3f)
+                i += 3
+            } else if (c & 0xf8) == 0xf0 && i + 3 < bs.len() {
+                cp = (builtin.to[u64](c & 0x07) << 18)
+                    | (builtin.to[u64](bs[i + 1] & 0x3f) << 12)
+                    | (builtin.to[u64](bs[i + 2] & 0x3f) << 6)
+                    | builtin.to[u64](bs[i + 3] & 0x3f)
+                i += 4
+            } else {
+                cp = builtin.to[u64](c)
+                i += 1
+            }
+            if cp <= 0xffff {
+                out.push_str("\\u")
+                out.push_hex_u64(cp, 4, false)
+            } else {
+                let adj = cp - 0x10000
+                let hi = 0xd800 + (adj >> 10)
+                let lo = 0xdc00 + (adj & 0x3ff)
+                out.push_str("\\u")
+                out.push_hex_u64(hi, 4, false)
+                out.push_str("\\u")
+                out.push_hex_u64(lo, 4, false)
+            }
+        }
+    }
+    out.push_byte(34) // '"'
+}
+
+fn write_canonical_json(doc: JsonDoc, id: i64, mut out: StrBuf) -> void {
+    let n = doc.node(id)
+    if n.kind == JK_NULL {
+        out.push_str("null")
+    } else if n.kind == JK_BOOL {
+        if n.bool_val { out.push_str("true") } else { out.push_str("false") }
+    } else if n.kind == JK_INT {
+        out.push_i64(n.int_val)
+    } else if n.kind == JK_STR {
+        write_canonical_str(out, n.str_val)
+    } else if n.kind == JK_ARRAY {
+        out.push_byte(91) // '['
+        for i in 0..n.len {
+            if i > 0 { out.push_byte(44) }
+            write_canonical_json(doc, doc.elems[n.start + i], out)
+        }
+        out.push_byte(93) // ']'
+    } else if n.kind == JK_OBJECT {
+        // Insertion-sort entry indices by key lexicographically.
+        let mut order = Vec[i64].with_capacity(n.len)
+        for i in 0..n.len {
+            order.push(n.start + i)
+        }
+        for i in 1..order.len() {
+            let cur = order[i]
+            let cur_key = doc.entries[cur].key
+            let mut j = i
+            while j > 0 && str_cmp(doc.entries[order[j - 1]].key, cur_key) > 0 {
+                order[j] = order[j - 1]
+                j -= 1
+            }
+            order[j] = cur
+        }
+        out.push_byte(123) // '{'
+        for i in 0..order.len() {
+            if i > 0 { out.push_byte(44) }
+            let e = doc.entries[order[i]].clone()
+            write_canonical_str(out, e.key)
+            out.push_byte(58) // ':'
+            write_canonical_json(doc, e.val, out)
+        }
+        out.push_byte(125) // '}'
+    }
+}
+
+fn compute_fingerprint(doc: JsonDoc) -> (String, String) {
+    let mut buf = StrBuf.with_cap(65536)
+    write_canonical_json(doc, doc.root, buf)
+    let hex64 = sha256_hex_slice(buf.as_bytes())
+    let fp16 = "0x" + str_substr(hex64, 0, 16)
+    return (hex64, fp16)
+}
+
+// ---------------------------------------------------------------------------
+// Schema Validation (matches scripts/gen_cbpir_schema.py validate_schema)
+// ---------------------------------------------------------------------------
+
+fn find_record_by_name(doc: JsonDoc, recs_id: i64, name: String) -> i64 {
+    let n = doc.arr_len(recs_id)
+    for i in 0..n {
+        let r = doc.arr_at(recs_id, i)
+        if doc.obj_get_str(r, "name") == name {
+            return r
+        }
+    }
+    return -1
+}
+
+fn is_power_of_two(x: i64) -> bool {
+    return x > 0 && (x & (x - 1)) == 0
+}
+
+fn validate_schema(doc: JsonDoc) -> Vec[String] {
+    let mut errors = Vec[String].new()
+    let root = doc.root
+    if !doc.is_obj(root) {
+        errors.push("schema root must be a JSON object")
+        return move errors
+    }
+    if doc.obj_get_int(root, "schema_version", -1) != 1 {
+        errors.push("unsupported schema_version")
+    }
+
+    let wf = doc.obj_get(root, "wire_format")
+    if doc.obj_get_str(wf, "endianness") != "little" {
+        errors.push("expected little-endian wire format")
+    }
+    let align = doc.obj_get_int(wf, "section_alignment", 0)
+    if !is_power_of_two(align) {
+        errors.push("invalid section_alignment")
+    }
+    let header_size = doc.obj_get_int(wf, "header_size", -1)
+    let dir_entry_size = doc.obj_get_int(wf, "dir_entry_size", -1)
+    let section_count = doc.obj_get_int(wf, "section_count", -1)
+    let payload_offset = doc.obj_get_int(wf, "payload_offset", -1)
+    if payload_offset != header_size + section_count * dir_entry_size {
+        errors.push("payload_offset arithmetic mismatch")
+    }
+    let blake3_off = doc.obj_get_int(wf, "blake3_offset", -1)
+    let blake3_len = doc.obj_get_int(wf, "blake3_len", -1)
+    if blake3_off < 0 || blake3_len <= 0 || blake3_off + blake3_len > header_size {
+        errors.push("invalid blake3 range in header")
+    }
+
+    let records = doc.obj_get(root, "records")
+    let rec_len = doc.arr_len(records)
+    let mut seen_recs = Vec[String].with_capacity(rec_len)
+    for i in 0..rec_len {
+        let rec = doc.arr_at(records, i)
+        let rname = doc.obj_get_str(rec, "name")
+        let mut dup = false
+        for j in 0..seen_recs.len() {
+            if seen_recs[j] == rname { dup = true }
+        }
+        if dup {
+            errors.push("duplicate record name: " + rname)
+            continue
+        }
+        seen_recs.push(rname + "")
+
+        let rsize = doc.obj_get_int(rec, "size", 0)
+        let ralign = doc.obj_get_int(rec, "align", 0)
+        if !is_power_of_two(ralign) {
+            errors.push(rname + ": align must be power of two")
+        }
+        if rsize <= 0 || ralign <= 0 || (rsize % ralign) != 0 {
+            errors.push(rname + ": size must be positive multiple of align")
+        }
+
+        let fields = doc.obj_get(rec, "fields")
+        let flen = doc.arr_len(fields)
+        let mut prev_end: i64 = 0
+        let mut max_align: i64 = 1
+        let mut seen_fields = Vec[String].with_capacity(flen)
+        for fi in 0..flen {
+            let f = doc.arr_at(fields, fi)
+            let fname = doc.obj_get_str(f, "name")
+            for fj in 0..seen_fields.len() {
+                if seen_fields[fj] == fname {
+                    errors.push(rname + ": duplicate field " + fname)
+                }
+            }
+            seen_fields.push(fname + "")
+
+            let pft = parse_field_type(doc.obj_get_str(f, "type"))
+            if !pft.ok {
+                errors.push(rname + "." + fname + ": unsupported field type")
+                continue
+            }
+            let ealign = int_width(pft.elem) / 8
+            if ealign > max_align { max_align = ealign }
+            let foff = doc.obj_get_int(f, "offset", -1)
+            let fsz = doc.obj_get_int(f, "size", -1)
+            if fsz != pft.total_bytes {
+                errors.push(rname + "." + fname + ": size mismatch")
+            }
+            if foff != prev_end {
+                errors.push(rname + "." + fname + ": offset mismatch")
+            }
+            if (foff % ealign) != 0 {
+                errors.push(rname + "." + fname + ": offset misaligned")
+            }
+            prev_end = foff + fsz
+        }
+        if prev_end != rsize {
+            errors.push(rname + ": final field end != record size")
+        }
+        if max_align != ralign {
+            errors.push(rname + ": natural align != declared align")
+        }
+    }
+
+    let hdr = find_record_by_name(doc, records, "CbpirHeader")
+    if hdr >= 0 {
+        if doc.obj_get_int(hdr, "size", -1) != header_size {
+            errors.push("CbpirHeader size mismatch with wire_format.header_size")
+        }
+    }
+    let dir_rec = find_record_by_name(doc, records, "CbpirSectionDir")
+    if dir_rec >= 0 {
+        if doc.obj_get_int(dir_rec, "size", -1) != dir_entry_size {
+            errors.push("CbpirSectionDir size mismatch with wire_format.dir_entry_size")
+        }
+    }
+
+    let sections = doc.obj_get(root, "sections")
+    let sec_len = doc.arr_len(sections)
+    if sec_len != section_count {
+        errors.push("section count mismatch")
+    }
+    for si in 0..sec_len {
+        let sec = doc.arr_at(sections, si)
+        let sname = doc.obj_get_str(sec, "name")
+        if doc.obj_get_int(sec, "id", -1) != si + 1 {
+            errors.push("section " + sname + ": non-contiguous id")
+        }
+        let stride = doc.obj_get_int(sec, "stride", 0)
+        if stride <= 0 {
+            errors.push("section " + sname + ": invalid stride")
+        }
+        let rec_id = doc.obj_get(sec, "record")
+        let elem_id = doc.obj_get(sec, "element_type")
+        let has_rec = rec_id >= 0 && !doc.is_null(rec_id)
+        let has_elem = elem_id >= 0 && !doc.is_null(elem_id)
+        if has_rec && has_elem {
+            errors.push("section " + sname + ": specify record or element_type, not both")
+        } else if has_rec {
+            let r = find_record_by_name(doc, records, doc.as_str(rec_id))
+            if r < 0 {
+                errors.push("section " + sname + ": unknown record")
+            } else if doc.obj_get_int(r, "size", -1) != stride {
+                errors.push("section " + sname + ": stride != record size")
+            }
+        } else if has_elem {
+            let w = int_width(doc.as_str(elem_id))
+            if w <= 0 || stride != w / 8 {
+                errors.push("section " + sname + ": element_type stride mismatch")
+            }
+        } else {
+            errors.push("section " + sname + ": missing record or element_type")
+        }
+    }
+
+    let opcodes = doc.obj_get(root, "opcodes")
+    let op_len = doc.arr_len(opcodes)
+    let op_count = doc.obj_get_int(root, "opcode_count", -1)
+    if op_len != op_count {
+        errors.push("opcode count mismatch")
+    }
+    let mut seen_ops = Vec[String].with_capacity(op_len)
+    for oi in 0..op_len {
+        let op = doc.arr_at(opcodes, oi)
+        let oname = doc.obj_get_str(op, "name")
+        if doc.obj_get_int(op, "id", -1) != oi {
+            errors.push("opcode " + oname + ": non-dense id")
+        }
+        for oj in 0..seen_ops.len() {
+            if seen_ops[oj] == oname {
+                errors.push("duplicate opcode name: " + oname)
+            }
+        }
+        seen_ops.push(oname)
+        if doc.obj_get_str(op, "ops").len() == 0 {
+            errors.push("opcode missing ops description")
+        }
+    }
+
+    let enums = doc.obj_get(root, "enums")
+    for ei in 0..doc.obj_len(enums) {
+        let ee = doc.obj_entry(enums, ei)
+        let espec = ee.val
+        let width = int_width(doc.obj_get_str(espec, "type"))
+        if width <= 0 {
+            errors.push("enum " + ee.key + ": invalid type")
+            continue
+        }
+        let vals = doc.obj_get(espec, "values")
+        let vlen = doc.arr_len(vals)
+        if doc.obj_has(espec, "count") && doc.obj_get_int(espec, "count", -1) != vlen {
+            errors.push("enum " + ee.key + ": count mismatch")
+        }
+        let mut seen_names = Vec[String].with_capacity(vlen)
+        let mut seen_vals = Vec[i64].with_capacity(vlen)
+        for vi in 0..vlen {
+            let entry = doc.arr_at(vals, vi)
+            let n = doc.obj_get_str(entry, "name")
+            let v = doc.obj_get_int(entry, "value", -1)
+            for k in 0..seen_names.len() {
+                if seen_names[k] == n { errors.push("enum " + ee.key + ": duplicate name " + n) }
+                if seen_vals[k] == v { errors.push("enum " + ee.key + ": duplicate value") }
+            }
+            seen_names.push(n)
+            seen_vals.push(v)
+        }
+    }
+
+    let flags = doc.obj_get(root, "flags")
+    for fi in 0..doc.obj_len(flags) {
+        let fe = doc.obj_entry(flags, fi)
+        let gspec = fe.val
+        let width = int_width(doc.obj_get_str(gspec, "type"))
+        if width <= 0 {
+            errors.push("flag " + fe.key + ": invalid type")
+            continue
+        }
+        let bits = doc.obj_get(gspec, "bits")
+        let mut kova_bits: u64 = 0
+        let mut cpp_bits: u64 = 0
+        for bi in 0..doc.arr_len(bits) {
+            let b = doc.arr_at(bits, bi)
+            let bit = doc.obj_get_int(b, "bit", -1)
+            if bit < 0 || bit >= width {
+                errors.push("flag " + fe.key + ": bit out of range")
+                continue
+            }
+            let mask = builtin.lossy_to[u64](1) << builtin.lossy_to[u64](bit)
+            if doc.has_target_emit(b, "kova") {
+                if (kova_bits & mask) != 0 {
+                    errors.push("flag " + fe.key + ": duplicate kova bit")
+                }
+                kova_bits |= mask
+            }
+            if doc.has_target_emit(b, "cpp") {
+                if (cpp_bits & mask) != 0 {
+                    errors.push("flag " + fe.key + ": duplicate cpp bit")
+                }
+                cpp_bits |= mask
+            }
+        }
+    }
+
+    return move errors
+}
+
+// ---------------------------------------------------------------------------
+// Flag Group Mask Calculation
+// ---------------------------------------------------------------------------
+
+fn flag_group_mask(doc: JsonDoc, gspec: i64) -> u64 {
+    let mut mask: u64 = 0
+    let bits = doc.obj_get(gspec, "bits")
+    for i in 0..doc.arr_len(bits) {
+        let b = doc.arr_at(bits, i)
+        let bit = doc.obj_get_int(b, "bit", 0)
+        mask |= builtin.lossy_to[u64](1) << builtin.lossy_to[u64](bit)
+    }
+    let fields = doc.obj_get(gspec, "fields")
+    for i in 0..doc.arr_len(fields) {
+        let f = doc.arr_at(fields, i)
+        if str_ends_with(doc.obj_get_str(f, "name"), "_MASK") {
+            mask |= builtin.lossy_to[u64](doc.obj_get_int(f, "value", 0))
+        }
+    }
+    return mask
+}
+
+// ---------------------------------------------------------------------------
+// Renderer 1: Kova Constants & @repr(.c) Records (cbpir_format.kova)
+// ---------------------------------------------------------------------------
+
+struct StrideGroup {
+    stride: i64,
+    count: i64,
+}
+
+fn render_kova(doc: JsonDoc, digest: String, fp16: String) -> String {
+    let root = doc.root
+    let wf = doc.obj_get(root, "wire_format")
+    let sections = doc.obj_get(root, "sections")
+    let sec_len = doc.arr_len(sections)
+    let flags = doc.obj_get(root, "flags")
+    let enums = doc.obj_get(root, "enums")
+    let opcodes = doc.obj_get(root, "opcodes")
+    let records = doc.obj_get(root, "records")
+
+    let mut out = StrBuf.with_cap(32768)
+    out.push_line(KOVA_BEGIN)
+    out.push_line("// AUTO-GENERATED by scripts/gen_cbpir_schema.py from compiler/pir/cbpir_schema.json.")
+    out.push_line("// Do NOT edit by hand. Regenerate with: python3 -B scripts/gen_cbpir_schema.py")
+    out.push_line("")
+    out.push_line("// ---------------------------------------------------------------------------")
+    out.push_line("// Wire Constants & Schema ABI Fingerprint")
+    out.push_line("// ---------------------------------------------------------------------------")
+    out.push_line("pub const CBPIR_SCHEMA_FINGERPRINT_HEX: String = \"" + digest + "\"")
+    out.push_line("pub const CBPIR_SCHEMA_FINGERPRINT_U64: u64 = " + fp16)
+    out.push_line("pub const CBPIR_MAGIC: u32 = " + doc.obj_get_str(wf, "magic_hex") + " // \"CBPR\" little-endian")
+    out.push_line("pub const CBPIR_VERSION: u16 = " + fmt_i64(doc.obj_get_int(wf, "version", 0)))
+    out.push_line("pub const CBPIR_HEADER_SIZE: u16 = " + fmt_i64(doc.obj_get_int(wf, "header_size", 0)))
+    out.push_line("pub const CBPIR_SECTION_COUNT: u32 = " + fmt_i64(doc.obj_get_int(wf, "section_count", 0)))
+    out.push_line("pub const CBPIR_DIR_ENTRY_SIZE: u32 = " + fmt_i64(doc.obj_get_int(wf, "dir_entry_size", 0)))
+    out.push_line(
+        "pub const CBPIR_PAYLOAD_OFFSET: i64 = "
+        + fmt_i64(doc.obj_get_int(wf, "payload_offset", 0))
+        + " // "
+        + fmt_i64(doc.obj_get_int(wf, "header_size", 0))
+        + " + "
+        + fmt_i64(doc.obj_get_int(wf, "section_count", 0))
+        + " * "
+        + fmt_i64(doc.obj_get_int(wf, "dir_entry_size", 0))
+    )
+    out.push_line("pub const CBPIR_NONE: u32 = " + fmt_hex_prefixed(builtin.lossy_to[u64](doc.obj_get_int(wf, "none_sentinel", 0)), "u32", false))
+    out.push_line("pub const CBPIR_MAX_BYTES: i64 = " + fmt_i64(doc.obj_get_int(wf, "max_bytes", 0)))
+    out.push_line("pub const CBPIR_BLAKE3_OFFSET: i64 = " + fmt_i64(doc.obj_get_int(wf, "blake3_offset", 0)))
+    out.push_line("pub const CBPIR_BLAKE3_LEN: i64 = " + fmt_i64(doc.obj_get_int(wf, "blake3_len", 0)))
+    out.push_line("pub const CBPIR_TYLAYOUT_MAGIC: u32 = " + doc.obj_get_str(wf, "tylayout_magic_hex") + " // \"CLYT\" little-endian")
+    out.push_line("pub const CBPIR_TYLAYOUT_VERSION: u32 = " + fmt_i64(doc.obj_get_int(wf, "tylayout_version", 0)))
+    out.push_line("pub const CBPIR_TYLAYOUT_FOOTER_WORDS: i64 = " + fmt_i64(doc.obj_get_int(wf, "tylayout_footer_words", 0)))
+    out.push_line("")
+    out.push_line("// Section Directory Kinds (1..14)")
+
+    let mut strides_csv = StrBuf.with_cap(64)
+    let mut sec_strides = Vec[i64].with_capacity(sec_len)
+    let mut grp_stride = Vec[i64].new()
+    let mut grp_count = Vec[i64].new()
+    for i in 0..sec_len {
+        let sec = doc.arr_at(sections, i)
+        let sname = doc.obj_get_str(sec, "name")
+        let sid = doc.obj_get_int(sec, "id", 0)
+        let stride = doc.obj_get_int(sec, "stride", 0)
+        sec_strides.push(stride)
+        out.push_line("pub const " + sname + ": u32 = " + fmt_i64(sid))
+        if i > 0 { strides_csv.push_str(", ") }
+        strides_csv.push_i64(stride)
+
+        let mut found: i64 = -1
+        for gi in 0..grp_stride.len() {
+            if grp_stride[gi] == stride {
+                found = gi
+                break
+            }
+        }
+        if found >= 0 {
+            grp_count[found] = grp_count[found] + 1
+        } else {
+            grp_stride.push(stride)
+            grp_count.push(1)
+        }
+    }
+    out.push_line("")
+    out.push_line("pub const CBPIR_SECTION_STRIDES: [" + fmt_i64(sec_len) + "]i64 = [" + strides_csv.to_string() + "]")
+    out.push_line("")
+
+    // Sort groups by (-count, stride).
+    for i in 1..grp_stride.len() {
+        let cs = grp_stride[i]
+        let cc = grp_count[i]
+        let mut j = i
+        while j > 0 {
+            let ps = grp_stride[j - 1]
+            let pc = grp_count[j - 1]
+            let swap = (pc < cc) || (pc == cc && ps > cs)
+            if swap {
+                grp_stride[j] = ps
+                grp_count[j] = pc
+                j -= 1
+            } else {
+                break
+            }
+        }
+        grp_stride[j] = cs
+        grp_count[j] = cc
+    }
+    out.push_line("pub fn cbpir_section_stride(idx: i64) -> i64 {")
+    for gi in 0..(grp_stride.len() - 1) {
+        let target_s = grp_stride[gi]
+        let mut cond = StrBuf.with_cap(64)
+        let mut first = true
+        for k in 0..sec_strides.len() {
+            if sec_strides[k] == target_s {
+                if !first { cond.push_str(" || ") }
+                first = false
+                cond.push_str("idx == ")
+                cond.push_i64(k)
+            }
+        }
+        out.push_line("    if " + cond.to_string() + " { return " + fmt_i64(target_s) + " }")
+    }
+    out.push_line("    return " + fmt_i64(grp_stride[grp_stride.len() - 1]))
+    out.push_line("}")
+    out.push_line("")
+
+    // Module Flags
+    let mf = doc.obj_get(flags, "module_flags")
+    let mf_ty = doc.obj_get_str(mf, "type")
+    out.push_line("// Module Flags (CbpirHeader.module_flags)")
+    let mf_bits = doc.obj_get(mf, "bits")
+    for i in 0..doc.arr_len(mf_bits) {
+        let b = doc.arr_at(mf_bits, i)
+        if doc.has_target_emit(b, "kova") {
+            let val = builtin.lossy_to[u64](1) << builtin.lossy_to[u64](doc.obj_get_int(b, "bit", 0))
+            out.push_line("pub const " + doc.obj_get_str(b, "name") + ": " + mf_ty + " = " + fmt_hex_prefixed(val, mf_ty, false))
+        }
+    }
+    out.push_line("pub const " + doc.obj_get_str(mf, "mask_name") + ": " + mf_ty + " = " + fmt_hex_prefixed(flag_group_mask(doc, mf), mf_ty, false))
+    out.push_line("")
+
+    // Type Kinds
+    let tk = doc.obj_get(enums, "type_kind")
+    let tk_ty = doc.obj_get_str(tk, "type")
+    out.push_line("// Type Kinds (CbpirType.kind — " + tk_ty + ")")
+    let tk_vals = doc.obj_get(tk, "values")
+    for i in 0..doc.arr_len(tk_vals) {
+        let e = doc.arr_at(tk_vals, i)
+        out.push_line("pub const " + doc.obj_get_str(e, "name") + ": " + tk_ty + " = " + fmt_i64(doc.obj_get_int(e, "value", 0)))
+    }
+    out.push_line("pub const " + doc.obj_get_str(tk, "count_name") + ": " + tk_ty + " = " + fmt_i64(doc.obj_get_int(tk, "count", 0)))
+    out.push_line("")
+
+    // Type Flags & Field Flags
+    emit_kova_flag_section(doc, flags, "type_flags", "Type Flags (CbpirType.flags — u8)", out)
+    emit_kova_flag_section(doc, flags, "field_flags", "Field Flags (CbpirField.flags)", out)
+
+    // Type Layout Flags & Field Layout Flags
+    emit_kova_layout_flag_section(doc, flags, "type_layout_flags", "Type Layout Flags (CbpirTypeLayout.layout_flags)", out)
+    emit_kova_layout_flag_section(doc, flags, "field_layout_flags", "Field Layout Flags (CbpirFieldLayout.flags)", out)
+
+    // Global Kinds & Flags
+    let gk = doc.obj_get(enums, "global_kind")
+    let gk_ty = doc.obj_get_str(gk, "type")
+    out.push_line("// Global Kinds & Flags")
+    let gk_vals = doc.obj_get(gk, "values")
+    for i in 0..doc.arr_len(gk_vals) {
+        let e = doc.arr_at(gk_vals, i)
+        out.push_line("pub const " + doc.obj_get_str(e, "name") + ": " + gk_ty + " = " + fmt_i64(doc.obj_get_int(e, "value", 0)))
+    }
+    out.push_line("")
+    let gf = doc.obj_get(flags, "global_flags")
+    let gf_ty = doc.obj_get_str(gf, "type")
+    let gf_bits = doc.obj_get(gf, "bits")
+    for i in 0..doc.arr_len(gf_bits) {
+        let b = doc.arr_at(gf_bits, i)
+        let val = builtin.lossy_to[u64](1) << builtin.lossy_to[u64](doc.obj_get_int(b, "bit", 0))
+        out.push_line("pub const " + doc.obj_get_str(b, "name") + ": " + gf_ty + " = " + fmt_hex_prefixed(val, gf_ty, false))
+    }
+    out.push_line("pub const " + doc.obj_get_str(gf, "mask_name") + ": " + gf_ty + " = " + fmt_hex_prefixed(flag_group_mask(doc, gf), gf_ty, false))
+    out.push_line("")
+
+    // Function Declaration Flags & Effect Bits & SL Role
+    let ff = doc.obj_get(flags, "func_flags")
+    let ff_ty = doc.obj_get_str(ff, "type")
+    out.push_line("// Function Declaration Flags (CbpirFuncDecl.flags)")
+    let ff_bits = doc.obj_get(ff, "bits")
+    for i in 0..doc.arr_len(ff_bits) {
+        let b = doc.arr_at(ff_bits, i)
+        if doc.has_target_emit(b, "kova") {
+            let val = builtin.lossy_to[u64](1) << builtin.lossy_to[u64](doc.obj_get_int(b, "bit", 0))
+            out.push_line("pub const " + doc.obj_get_str(b, "name") + ": " + ff_ty + " = " + fmt_hex_prefixed(val, ff_ty, false))
+        }
+    }
+    let ff_dm = doc.obj_get(ff, "derived_masks")
+    for i in 0..doc.arr_len(ff_dm) {
+        let dm = doc.arr_at(ff_dm, i)
+        let val = builtin.lossy_to[u64](doc.obj_get_int(dm, "value", 0))
+        out.push_line("pub const " + doc.obj_get_str(dm, "name") + ": " + ff_ty + " = " + fmt_hex_prefixed(val, ff_ty, false))
+    }
+    out.push_line("pub const " + doc.obj_get_str(ff, "mask_name") + ": " + ff_ty + " = " + fmt_hex_prefixed(flag_group_mask(doc, ff), ff_ty, false))
+
+    let fe = doc.obj_get(flags, "func_effect_bits")
+    let fe_ty = doc.obj_get_str(fe, "type")
+    let fe_bits = doc.obj_get(fe, "bits")
+    for i in 0..doc.arr_len(fe_bits) {
+        let b = doc.arr_at(fe_bits, i)
+        if doc.has_target_emit(b, "kova") {
+            let priv = doc.obj_get_bool(b, "kova_private", false)
+            let pfx = if priv { "const " } else { "pub const " }
+            let val = builtin.lossy_to[u64](1) << builtin.lossy_to[u64](doc.obj_get_int(b, "bit", 0))
+            out.push_line(pfx + doc.obj_get_str(b, "name") + ": " + fe_ty + " = " + fmt_hex_prefixed(val, fe_ty, false))
+        }
+    }
+    let fe_fields = doc.obj_get(fe, "fields")
+    for i in 0..doc.arr_len(fe_fields) {
+        let fld = doc.arr_at(fe_fields, i)
+        let fname = doc.obj_get_str(fld, "name")
+        let fval = doc.obj_get_int(fld, "value", 0)
+        let vstr = if str_ends_with(fname, "_SHIFT") { fmt_i64(fval) } else { fmt_hex_prefixed(builtin.lossy_to[u64](fval), fe_ty, false) }
+        out.push_line("pub const " + fname + ": " + fe_ty + " = " + vstr)
+    }
+
+    let slr = doc.obj_get(enums, "sl_role")
+    let slr_ty = doc.obj_get_str(slr, "type")
+    let slr_vals = doc.obj_get(slr, "values")
+    for i in 0..doc.arr_len(slr_vals) {
+        let e = doc.arr_at(slr_vals, i)
+        out.push_line("pub const " + doc.obj_get_str(e, "name") + ": " + slr_ty + " = " + fmt_i64(doc.obj_get_int(e, "value", 0)))
+    }
+    out.push_line("")
+
+    // Block Flags
+    let bf = doc.obj_get(flags, "block_flags")
+    let bf_ty = doc.obj_get_str(bf, "type")
+    out.push_line("// Block Flags (CbpirBlock.flags)")
+    let bf_bits = doc.obj_get(bf, "bits")
+    for i in 0..doc.arr_len(bf_bits) {
+        let b = doc.arr_at(bf_bits, i)
+        let val = builtin.lossy_to[u64](1) << builtin.lossy_to[u64](doc.obj_get_int(b, "bit", 0))
+        out.push_line("pub const " + doc.obj_get_str(b, "name") + ": " + bf_ty + " = " + fmt_hex_prefixed(val, bf_ty, false))
+    }
+    out.push_line("pub const " + doc.obj_get_str(bf, "mask_name") + ": " + bf_ty + " = " + fmt_hex_prefixed(flag_group_mask(doc, bf), bf_ty, false))
+    out.push_line("")
+
+    // Dense Numeric Opcodes
+    let op_count = doc.obj_get_int(root, "opcode_count", 0)
+    out.push_line("// ---------------------------------------------------------------------------")
+    out.push_line("// Dense Numeric Opcodes (0.." + fmt_i64(op_count - 1) + " — ZERO string opcodes!)")
+    out.push_line("// ---------------------------------------------------------------------------")
+    let mut cur_group = ""
+    let mut first_group = true
+    for i in 0..doc.arr_len(opcodes) {
+        let op = doc.arr_at(opcodes, i)
+        let g = doc.obj_get_str(op, "group")
+        if first_group || g != cur_group {
+            if !first_group { out.push_line("") }
+            first_group = false
+            cur_group = g
+            out.push_line("// Group " + g)
+        }
+        out.push_line("pub const " + doc.obj_get_str(op, "name") + ": u16 = " + fmt_i64(doc.obj_get_int(op, "id", 0)))
+    }
+    out.push_line("pub const " + doc.obj_get_str(root, "opcode_count_name") + ": u16 = " + fmt_i64(op_count))
+    out.push_line("")
+
+    // SIMD exports for Kova
+    let simd = doc.obj_get(enums, "simd_op")
+    let simd_kova_ty = if doc.obj_has(simd, "kova_type") { doc.obj_get_str(simd, "kova_type") } else { doc.obj_get_str(simd, "type") }
+    let kova_exports = doc.obj_get(simd, "kova_exports")
+    let simd_vals = doc.obj_get(simd, "values")
+    for i in 0..doc.arr_len(simd_vals) {
+        let e = doc.arr_at(simd_vals, i)
+        let ename = doc.obj_get_str(e, "name")
+        let mut keep = false
+        for ki in 0..doc.arr_len(kova_exports) {
+            if doc.as_str(doc.arr_at(kova_exports, ki)) == ename { keep = true }
+        }
+        if keep {
+            out.push_line("pub const " + ename + ": " + simd_kova_ty + " = " + fmt_i64(doc.obj_get_int(e, "value", 0)))
+        }
+    }
+    out.push_line("")
+
+    // Instruction Flags
+    let instf = doc.obj_get(flags, "inst_flags")
+    let instf_ty = doc.obj_get_str(instf, "type")
+    out.push_line("// Instruction Flags (CbpirInst.flags — u16)")
+    let instf_bits = doc.obj_get(instf, "bits")
+    for i in 0..doc.arr_len(instf_bits) {
+        let b = doc.arr_at(instf_bits, i)
+        if doc.has_target_emit(b, "kova") {
+            let val = builtin.lossy_to[u64](1) << builtin.lossy_to[u64](doc.obj_get_int(b, "bit", 0))
+            out.push_line("pub const " + doc.obj_get_str(b, "name") + ": " + instf_ty + " = " + fmt_hex_prefixed(val, instf_ty, false))
+        }
+    }
+    let instf_fields = doc.obj_get(instf, "fields")
+    for i in 0..doc.arr_len(instf_fields) {
+        let fld = doc.arr_at(instf_fields, i)
+        let is_dec = doc.obj_get_bool(fld, "decimal", false)
+        let fval = doc.obj_get_int(fld, "value", 0)
+        let vstr = if is_dec { fmt_i64(fval) } else { fmt_hex_prefixed(builtin.lossy_to[u64](fval), instf_ty, false) }
+        out.push_line("pub const " + doc.obj_get_str(fld, "name") + ": " + instf_ty + " = " + vstr)
+    }
+    let instf_aliases = doc.obj_get(instf, "aliases")
+    for i in 0..doc.arr_len(instf_aliases) {
+        let al = doc.arr_at(instf_aliases, i)
+        if doc.has_target_emit(al, "kova") {
+            out.push_line("pub const " + doc.obj_get_str(al, "name") + ": " + instf_ty + " = " + doc.obj_get_str(al, "target"))
+        }
+    }
+    out.push_line("pub const " + doc.obj_get_str(instf, "mask_name") + ": " + instf_ty + " = " + fmt_hex_prefixed(flag_group_mask(doc, instf), instf_ty, false))
+    out.push_line("")
+
+    // Sub-opcode / Modifier Constants
+    out.push_line("// Sub-opcode / Modifier Constants")
+    emit_kova_enum(doc, enums, "atomic_ord", out)
+    emit_kova_enum(doc, enums, "atomic_rmw_op", out)
+    emit_kova_enum(doc, enums, "intop_kind", out)
+    emit_kova_enum(doc, enums, "update_op", out)
+    emit_kova_enum(doc, enums, "wrap_kind", out)
+    emit_kova_enum(doc, enums, "pattern_kind", out)
+    emit_kova_enum(doc, enums, "box_op", out)
+    emit_kova_enum(doc, enums, "chan_op", out)
+    emit_kova_enum(doc, enums, "mem_op", out)
+    emit_kova_enum(doc, enums, "const_sub_kind", out)
+    emit_kova_enum(doc, enums, "extra_tag", out)
+
+    // Record Sizes & Field Offsets
+    out.push_line("// ---------------------------------------------------------------------------")
+    out.push_line("// Generated Wire Record Sizes & Field Byte Offsets")
+    out.push_line("// ---------------------------------------------------------------------------")
+    for i in 0..doc.arr_len(records) {
+        let rec = doc.arr_at(records, i)
+        let pfx = doc.obj_get_str(rec, "prefix")
+        out.push_line("pub const CBPIR_" + pfx + "_SIZE: i64 = " + fmt_i64(doc.obj_get_int(rec, "size", 0)))
+        let fields = doc.obj_get(rec, "fields")
+        for fi in 0..doc.arr_len(fields) {
+            let f = doc.arr_at(fields, fi)
+            out.push_line("pub const CBPIR_" + pfx + "_OFF_" + str_to_upper(doc.obj_get_str(f, "name")) + ": i64 = " + fmt_i64(doc.obj_get_int(f, "offset", 0)))
+        }
+        out.push_line("")
+    }
+
+    // @repr(.c) Structs
+    out.push_line("// ---------------------------------------------------------------------------")
+    out.push_line("// Fixed-Stride @repr(.c) Wire Records (Byte-Identical to cbpir_wire.h)")
+    out.push_line("// ---------------------------------------------------------------------------")
+    for i in 0..doc.arr_len(records) {
+        let rec = doc.arr_at(records, i)
+        out.push_line("@repr(.c)")
+        out.push_line("pub struct " + doc.obj_get_str(rec, "name") + " {")
+        let fields = doc.obj_get(rec, "fields")
+        for fi in 0..doc.arr_len(fields) {
+            let f = doc.arr_at(fields, fi)
+            out.push_line("    pub " + doc.obj_get_str(f, "name") + ": " + doc.obj_get_str(f, "type") + ",")
+        }
+        out.push_line("}")
+        if i + 1 < doc.arr_len(records) {
+            out.push_line("")
+        }
+    }
+    out.push_str(KOVA_END)
+    return out.to_string()
+}
+
+fn emit_kova_flag_section(doc: JsonDoc, flags: i64, gname: String, title: String, mut out: StrBuf) -> void {
+    let gs = doc.obj_get(flags, gname)
+    let ty = doc.obj_get_str(gs, "type")
+    out.push_line("// " + title)
+    let bits = doc.obj_get(gs, "bits")
+    for i in 0..doc.arr_len(bits) {
+        let b = doc.arr_at(bits, i)
+        if doc.obj_has(b, "comment") {
+            out.push_line("// " + doc.obj_get_str(b, "comment"))
+        }
+        if doc.has_target_emit(b, "kova") {
+            let val = builtin.lossy_to[u64](1) << builtin.lossy_to[u64](doc.obj_get_int(b, "bit", 0))
+            out.push_line("pub const " + doc.obj_get_str(b, "name") + ": " + ty + " = " + fmt_hex_prefixed(val, ty, false))
+        }
+    }
+    out.push_line("pub const " + doc.obj_get_str(gs, "mask_name") + ": " + ty + " = " + fmt_hex_prefixed(flag_group_mask(doc, gs), ty, false))
+    out.push_line("")
+}
+
+fn emit_kova_layout_flag_section(doc: JsonDoc, flags: i64, gname: String, title: String, mut out: StrBuf) -> void {
+    if !doc.obj_has(flags, gname) { return }
+    let gs = doc.obj_get(flags, gname)
+    let ty = doc.obj_get_str(gs, "type")
+    out.push_line("// " + title)
+    let bits = doc.obj_get(gs, "bits")
+    for i in 0..doc.arr_len(bits) {
+        let b = doc.arr_at(bits, i)
+        let val = builtin.lossy_to[u64](1) << builtin.lossy_to[u64](doc.obj_get_int(b, "bit", 0))
+        out.push_line("pub const " + doc.obj_get_str(b, "name") + ": " + ty + " = " + fmt_hex_prefixed(val, ty, false))
+    }
+    let fields = doc.obj_get(gs, "fields")
+    for i in 0..doc.arr_len(fields) {
+        let fld = doc.arr_at(fields, i)
+        let is_dec = doc.obj_get_bool(fld, "decimal", false)
+        let fval = doc.obj_get_int(fld, "value", 0)
+        let vstr = if is_dec { fmt_i64(fval) } else { fmt_hex_prefixed(builtin.lossy_to[u64](fval), ty, false) }
+        out.push_line("pub const " + doc.obj_get_str(fld, "name") + ": " + ty + " = " + vstr)
+    }
+    out.push_line("pub const " + doc.obj_get_str(gs, "mask_name") + ": " + ty + " = " + fmt_hex_prefixed(flag_group_mask(doc, gs), ty, false))
+    out.push_line("")
+}
+
+fn emit_kova_enum(doc: JsonDoc, enums: i64, ename: String, mut out: StrBuf) -> void {
+    let es = doc.obj_get(enums, ename)
+    let ty = doc.obj_get_str(es, "type")
+    let vals = doc.obj_get(es, "values")
+    for i in 0..doc.arr_len(vals) {
+        let e = doc.arr_at(vals, i)
+        out.push_line("pub const " + doc.obj_get_str(e, "name") + ": " + ty + " = " + fmt_i64(doc.obj_get_int(e, "value", 0)))
+    }
+    out.push_line("")
+}
+
+// ---------------------------------------------------------------------------
+// Renderer 2: C++20 Header (cbpir_wire.h)
+// ---------------------------------------------------------------------------
+
+fn render_cpp(doc: JsonDoc, digest: String, fp16: String) -> String {
+    let root = doc.root
+    let wf = doc.obj_get(root, "wire_format")
+    let sections = doc.obj_get(root, "sections")
+    let sec_len = doc.arr_len(sections)
+    let flags = doc.obj_get(root, "flags")
+    let enums = doc.obj_get(root, "enums")
+    let opcodes = doc.obj_get(root, "opcodes")
+    let records = doc.obj_get(root, "records")
+
+    let mut out = StrBuf.with_cap(32768)
+    out.push_line(CPP_BEGIN)
+    out.push_line("// AUTO-GENERATED by scripts/gen_cbpir_schema.py from compiler/pir/cbpir_schema.json.")
+    out.push_line("// Do NOT edit by hand. Regenerate with: python3 -B scripts/gen_cbpir_schema.py")
+    out.push_line("inline constexpr const char *CBPIR_SCHEMA_FINGERPRINT_HEX = \"" + digest + "\";")
+    out.push_line("inline constexpr uint64_t CBPIR_SCHEMA_FINGERPRINT_U64 = UINT64_C(" + fp16 + ");")
+    out.push_line("inline constexpr uint32_t CBPIR_MAGIC = " + doc.obj_get_str(wf, "magic_hex") + "u;")
+    out.push_line("inline constexpr uint16_t CBPIR_VERSION = " + fmt_i64(doc.obj_get_int(wf, "version", 0)) + "u;")
+    out.push_line("inline constexpr uint16_t CBPIR_HEADER_SIZE = " + fmt_i64(doc.obj_get_int(wf, "header_size", 0)) + "u;")
+    out.push_line("inline constexpr uint32_t CBPIR_SECTION_COUNT = " + fmt_i64(doc.obj_get_int(wf, "section_count", 0)) + "u;")
+    out.push_line("inline constexpr uint32_t CBPIR_DIR_ENTRY_SIZE = " + fmt_i64(doc.obj_get_int(wf, "dir_entry_size", 0)) + "u;")
+    out.push_line("inline constexpr uint32_t CBPIR_PAYLOAD_OFFSET =")
+    out.push_line("    CBPIR_HEADER_SIZE + CBPIR_SECTION_COUNT * CBPIR_DIR_ENTRY_SIZE;")
+    out.push_line("inline constexpr uint32_t CBPIR_NONE = " + fmt_hex_prefixed(builtin.lossy_to[u64](doc.obj_get_int(wf, "none_sentinel", 0)), "u32", true) + "u;")
+    out.push_line("inline constexpr uint32_t CBPIR_TYLAYOUT_MAGIC = " + doc.obj_get_str(wf, "tylayout_magic_hex") + "u;")
+    out.push_line("inline constexpr uint32_t CBPIR_TYLAYOUT_VERSION = " + fmt_i64(doc.obj_get_int(wf, "tylayout_version", 0)) + "u;")
+    out.push_line("inline constexpr uint32_t CBPIR_TYLAYOUT_FOOTER_WORDS = " + fmt_i64(doc.obj_get_int(wf, "tylayout_footer_words", 0)) + "u;")
+
+    out.push_line("enum CbpirSectionKind : uint32_t {")
+    let mut strides_csv = StrBuf.with_cap(64)
+    for i in 0..sec_len {
+        let sec = doc.arr_at(sections, i)
+        out.push_line("    " + doc.obj_get_str(sec, "name") + " = " + fmt_i64(doc.obj_get_int(sec, "id", 0)) + "u,")
+        if i > 0 { strides_csv.push_str(", ") }
+        strides_csv.push_i64(doc.obj_get_int(sec, "stride", 0))
+        strides_csv.push_byte(117) // 'u'
+    }
+    out.push_line("};")
+    out.push_line("inline constexpr uint32_t CBPIR_SECTION_STRIDES[CBPIR_SECTION_COUNT] = {")
+    out.push_line("    " + strides_csv.to_string() + ",")
+    out.push_line("};")
+
+    // Module Flags
+    let mf = doc.obj_get(flags, "module_flags")
+    let mf_bits = doc.obj_get(mf, "bits")
+    for i in 0..doc.arr_len(mf_bits) {
+        let b = doc.arr_at(mf_bits, i)
+        out.push_line("inline constexpr uint32_t " + doc.obj_get_str(b, "name") + " = 1u << " + fmt_i64(doc.obj_get_int(b, "bit", 0)) + ";")
+    }
+    out.push_line("inline constexpr uint32_t " + doc.obj_get_str(mf, "mask_name") + " = " + fmt_hex_prefixed(flag_group_mask(doc, mf), "u32", false) + "u;")
+
+    // Type Kind + Type Flags + Field Flags
+    let tk = doc.obj_get(enums, "type_kind")
+    out.push_line("enum " + doc.obj_get_str(tk, "cpp_name") + " : " + cpp_type(doc.obj_get_str(tk, "type")) + " {")
+    let tk_vals = doc.obj_get(tk, "values")
+    for i in 0..doc.arr_len(tk_vals) {
+        let e = doc.arr_at(tk_vals, i)
+        out.push_line("    " + doc.obj_get_str(e, "name") + " = " + fmt_i64(doc.obj_get_int(e, "value", 0)) + "u,")
+    }
+    out.push_line("    " + doc.obj_get_str(tk, "count_name") + " = " + fmt_i64(doc.obj_get_int(tk, "count", 0)) + "u,")
+    out.push_line("};")
+
+    emit_cpp_simple_flags(doc, flags, "type_flags", "uint8_t", "u8", out)
+    emit_cpp_simple_flags(doc, flags, "field_flags", "uint32_t", "u32", out)
+    emit_cpp_layout_flags(doc, flags, "type_layout_flags", out)
+    emit_cpp_layout_flags(doc, flags, "field_layout_flags", out)
+
+    emit_cpp_enum(doc, enums, "global_kind", out)
+    emit_cpp_simple_flags(doc, flags, "global_flags", "uint8_t", "u8", out)
+
+    // Func Flags
+    let ff = doc.obj_get(flags, "func_flags")
+    let ff_ty = doc.obj_get_str(ff, "type")
+    let ff_bits = doc.obj_get(ff, "bits")
+    for i in 0..doc.arr_len(ff_bits) {
+        let b = doc.arr_at(ff_bits, i)
+        if doc.has_target_emit(b, "cpp") {
+            out.push_line("inline constexpr uint32_t " + doc.obj_get_str(b, "name") + " = 1u << " + fmt_i64(doc.obj_get_int(b, "bit", 0)) + ";")
+        }
+    }
+    let ff_dm = doc.obj_get(ff, "derived_masks")
+    for i in 0..doc.arr_len(ff_dm) {
+        let dm = doc.arr_at(ff_dm, i)
+        out.push_line("inline constexpr uint32_t " + doc.obj_get_str(dm, "name") + " = " + fmt_hex_prefixed(builtin.lossy_to[u64](doc.obj_get_int(dm, "value", 0)), ff_ty, false) + "u;")
+    }
+    out.push_line("inline constexpr uint32_t " + doc.obj_get_str(ff, "mask_name") + " = " + fmt_hex_prefixed(flag_group_mask(doc, ff), "u32", false) + "u;")
+
+    // Func Effect Bits
+    let fe = doc.obj_get(flags, "func_effect_bits")
+    let fe_ty = doc.obj_get_str(fe, "type")
+    let fe_bits = doc.obj_get(fe, "bits")
+    for i in 0..doc.arr_len(fe_bits) {
+        let b = doc.arr_at(fe_bits, i)
+        if doc.has_target_emit(b, "cpp") {
+            out.push_line("inline constexpr uint64_t " + doc.obj_get_str(b, "name") + " = 1ull << " + fmt_i64(doc.obj_get_int(b, "bit", 0)) + ";")
+        }
+    }
+    let fe_fields = doc.obj_get(fe, "fields")
+    for i in 0..doc.arr_len(fe_fields) {
+        let fld = doc.arr_at(fe_fields, i)
+        let fname = doc.obj_get_str(fld, "name")
+        let fval = doc.obj_get_int(fld, "value", 0)
+        if str_ends_with(fname, "_SHIFT") {
+            out.push_line("inline constexpr uint64_t " + fname + " = " + fmt_i64(fval) + "u;")
+        } else {
+            out.push_line("inline constexpr uint64_t " + fname + " = " + fmt_hex_prefixed(builtin.lossy_to[u64](fval), fe_ty, false) + "ull;")
+        }
+    }
+
+    emit_cpp_enum(doc, enums, "sl_role", out)
+    emit_cpp_simple_flags(doc, flags, "block_flags", "uint32_t", "u32", out)
+
+    // Opcodes enum
+    out.push_line("enum CbpirOpcode : uint16_t {")
+    for i in 0..doc.arr_len(opcodes) {
+        let op = doc.arr_at(opcodes, i)
+        out.push_line("    " + doc.obj_get_str(op, "name") + " = " + fmt_i64(doc.obj_get_int(op, "id", 0)) + "u,")
+    }
+    out.push_line("    " + doc.obj_get_str(root, "opcode_count_name") + " = " + fmt_i64(doc.obj_get_int(root, "opcode_count", 0)) + "u,")
+    out.push_line("};")
+
+    // Sub-opcode enums
+    emit_cpp_enum(doc, enums, "simd_op", out)
+    emit_cpp_enum(doc, enums, "atomic_ord", out)
+    emit_cpp_enum(doc, enums, "atomic_rmw_op", out)
+    emit_cpp_enum(doc, enums, "intop_kind", out)
+    emit_cpp_enum(doc, enums, "update_op", out)
+    emit_cpp_enum(doc, enums, "wrap_kind", out)
+    emit_cpp_enum(doc, enums, "pattern_kind", out)
+    emit_cpp_enum(doc, enums, "box_op", out)
+    emit_cpp_enum(doc, enums, "chan_op", out)
+    emit_cpp_enum(doc, enums, "mem_op", out)
+    emit_cpp_enum(doc, enums, "const_sub_kind", out)
+    emit_cpp_enum(doc, enums, "extra_tag", out)
+
+    // Inst Flags
+    let instf = doc.obj_get(flags, "inst_flags")
+    let instf_ty = doc.obj_get_str(instf, "type")
+    let instf_bits = doc.obj_get(instf, "bits")
+    for i in 0..doc.arr_len(instf_bits) {
+        let b = doc.arr_at(instf_bits, i)
+        if doc.has_target_emit(b, "cpp") {
+            out.push_line("inline constexpr uint16_t " + doc.obj_get_str(b, "name") + " = 1u << " + fmt_i64(doc.obj_get_int(b, "bit", 0)) + ";")
+        }
+    }
+    let instf_fields = doc.obj_get(instf, "fields")
+    for i in 0..doc.arr_len(instf_fields) {
+        let fld = doc.arr_at(instf_fields, i)
+        let is_dec = doc.obj_get_bool(fld, "decimal", false)
+        let fval = doc.obj_get_int(fld, "value", 0)
+        if is_dec {
+            out.push_line("inline constexpr uint16_t " + doc.obj_get_str(fld, "name") + " = " + fmt_i64(fval) + "u;")
+        } else {
+            out.push_line("inline constexpr uint16_t " + doc.obj_get_str(fld, "name") + " = " + fmt_hex_prefixed(builtin.lossy_to[u64](fval), instf_ty, false) + "u;")
+        }
+    }
+    let instf_aliases = doc.obj_get(instf, "aliases")
+    for i in 0..doc.arr_len(instf_aliases) {
+        let al = doc.arr_at(instf_aliases, i)
+        if doc.has_target_emit(al, "cpp") {
+            out.push_line("inline constexpr uint16_t " + doc.obj_get_str(al, "name") + " = " + doc.obj_get_str(al, "target") + ";")
+        }
+    }
+    out.push_line("inline constexpr uint16_t " + doc.obj_get_str(instf, "mask_name") + " = " + fmt_hex_prefixed(flag_group_mask(doc, instf), "u16", false) + "u;")
+
+    // POD structs + static_asserts
+    for i in 0..doc.arr_len(records) {
+        let rec = doc.arr_at(records, i)
+        let rname = doc.obj_get_str(rec, "name")
+        let fields = doc.obj_get(rec, "fields")
+        out.push_line("struct " + rname + " {")
+        for fi in 0..doc.arr_len(fields) {
+            let f = doc.arr_at(fields, fi)
+            let pft = parse_field_type(doc.obj_get_str(f, "type"))
+            let ct = cpp_type(pft.elem)
+            if pft.count > 1 {
+                out.push_line("    " + ct + " " + doc.obj_get_str(f, "name") + "[" + fmt_i64(pft.count) + "];")
+            } else {
+                out.push_line("    " + ct + " " + doc.obj_get_str(f, "name") + ";")
+            }
+        }
+        out.push_line("};")
+        out.push_line("static_assert(sizeof(" + rname + ") == " + fmt_i64(doc.obj_get_int(rec, "size", 0)) + ");")
+        for fi in 0..doc.arr_len(fields) {
+            let f = doc.arr_at(fields, fi)
+            out.push_line("static_assert(offsetof(" + rname + ", " + doc.obj_get_str(f, "name") + ") == " + fmt_i64(doc.obj_get_int(f, "offset", 0)) + ");")
+        }
+    }
+
+    out.push_line("union CbpirSpanScopeSlot {")
+    out.push_line("    CbpirSpan span;")
+    out.push_line("    CbpirScope scope;")
+    out.push_line("};")
+    out.push_line("static_assert(sizeof(CbpirSpanScopeSlot) == 8);")
+    out.push_str(CPP_END)
+    return out.to_string()
+}
+
+fn emit_cpp_enum(doc: JsonDoc, enums: i64, ename: String, mut out: StrBuf) -> void {
+    let es = doc.obj_get(enums, ename)
+    out.push_line("enum " + doc.obj_get_str(es, "cpp_name") + " : " + cpp_type(doc.obj_get_str(es, "type")) + " {")
+    let vals = doc.obj_get(es, "values")
+    for i in 0..doc.arr_len(vals) {
+        let e = doc.arr_at(vals, i)
+        out.push_line("    " + doc.obj_get_str(e, "name") + " = " + fmt_i64(doc.obj_get_int(e, "value", 0)) + "u,")
+    }
+    out.push_line("};")
+}
+
+fn emit_cpp_simple_flags(doc: JsonDoc, flags: i64, gname: String, ctype: String, ktype: String, mut out: StrBuf) -> void {
+    let gs = doc.obj_get(flags, gname)
+    let bits = doc.obj_get(gs, "bits")
+    for i in 0..doc.arr_len(bits) {
+        let b = doc.arr_at(bits, i)
+        out.push_line("inline constexpr " + ctype + " " + doc.obj_get_str(b, "name") + " = 1u << " + fmt_i64(doc.obj_get_int(b, "bit", 0)) + ";")
+    }
+    out.push_line("inline constexpr " + ctype + " " + doc.obj_get_str(gs, "mask_name") + " = " + fmt_hex_prefixed(flag_group_mask(doc, gs), ktype, false) + "u;")
+}
+
+fn emit_cpp_layout_flags(doc: JsonDoc, flags: i64, gname: String, mut out: StrBuf) -> void {
+    if !doc.obj_has(flags, gname) { return }
+    let gs = doc.obj_get(flags, gname)
+    let bits = doc.obj_get(gs, "bits")
+    for i in 0..doc.arr_len(bits) {
+        let b = doc.arr_at(bits, i)
+        out.push_line("inline constexpr uint32_t " + doc.obj_get_str(b, "name") + " = 1u << " + fmt_i64(doc.obj_get_int(b, "bit", 0)) + ";")
+    }
+    let fields = doc.obj_get(gs, "fields")
+    for i in 0..doc.arr_len(fields) {
+        let fld = doc.arr_at(fields, i)
+        let is_dec = doc.obj_get_bool(fld, "decimal", false)
+        let fval = doc.obj_get_int(fld, "value", 0)
+        if is_dec {
+            out.push_line("inline constexpr uint32_t " + doc.obj_get_str(fld, "name") + " = " + fmt_i64(fval) + "u;")
+        } else {
+            out.push_line("inline constexpr uint32_t " + doc.obj_get_str(fld, "name") + " = " + fmt_hex_prefixed(builtin.lossy_to[u64](fval), "u32", false) + "u;")
+        }
+    }
+    out.push_line("inline constexpr uint32_t " + doc.obj_get_str(gs, "mask_name") + " = " + fmt_hex_prefixed(flag_group_mask(doc, gs), "u32", false) + "u;")
+}
+
+// ---------------------------------------------------------------------------
+// Renderer 3: Direct CBPIR Decoders (direct_cbpir.kova)
+// ---------------------------------------------------------------------------
+
+fn emit_direct_row(
+    doc: JsonDoc,
+    records: i64,
+    rname: String,
+    mname: String,
+    param: String,
+    is_u32: bool,
+    idx_src: String,
+    off_field: String,
+    cnt_field: String,
+    err_expr: String,
+    validate_kind: bool,
+    mut out: StrBuf,
+) -> void {
+    let rec = find_record_by_name(doc, records, rname)
+    let pfx = doc.obj_get_str(rec, "prefix")
+    out.push_line("    pub fn " + mname + "(self, " + param + ") -> Result[" + rname + ", DirectError] {")
+    let use_var = if is_u32 { "idx" } else { idx_src }
+    if is_u32 {
+        out.push_line("        let idx = u32_to_i64(" + idx_src + ")")
+    }
+    out.push_line("        if " + use_var + " < 0 || " + use_var + " >= self." + cnt_field + " {")
+    out.push_line("            return Err(DirectError.InvalidCbpir(" + err_expr + "))")
+    out.push_line("        }")
+    out.push_line("        let at = self." + off_field + " + " + use_var + " * CBPIR_" + pfx + "_SIZE")
+    if validate_kind {
+        out.push_line("        let kind = raw_u8(self.base, at + CBPIR_" + pfx + "_OFF_KIND)")
+        out.push_line("        if kind == CBPIR_TY_INVALID || kind >= CBPIR_TY_COUNT {")
+        out.push_line("            return Err(DirectError.InvalidCbpir(\"invalid type kind\"))")
+        out.push_line("        }")
+    }
+    out.push_line("        return Ok(" + rname + " {")
+    let fields = doc.obj_get(rec, "fields")
+    for fi in 0..doc.arr_len(fields) {
+        let f = doc.arr_at(fields, fi)
+        let fname = doc.obj_get_str(f, "name")
+        let pft = parse_field_type(doc.obj_get_str(f, "type"))
+        if validate_kind && fname == "kind" {
+            out.push_line("            kind: kind,")
+        } else {
+            out.push_line("            " + fname + ": raw_" + pft.elem + "(self.base, at + CBPIR_" + pfx + "_OFF_" + str_to_upper(fname) + "),")
+        }
+    }
+    out.push_line("        })")
+    out.push_line("    }")
+}
+
+fn render_direct(doc: JsonDoc) -> String {
+    let root = doc.root
+    let records = doc.obj_get(root, "records")
+    let sections = doc.obj_get(root, "sections")
+
+    let mut extra_elem = "u32"
+    let mut extra_stride: i64 = 4
+    for i in 0..doc.arr_len(sections) {
+        let sec = doc.arr_at(sections, i)
+        if doc.obj_get_str(sec, "name") == "CBPIR_SEC_EXTRAU32TAB" {
+            extra_elem = doc.obj_get_str(sec, "element_type")
+            extra_stride = doc.obj_get_int(sec, "stride", 4)
+        }
+    }
+
+    let mut out = StrBuf.with_cap(8192)
+    out.push_line(DIRECT_BEGIN)
+    out.push_line("    // AUTO-GENERATED by scripts/gen_cbpir_schema.py from compiler/pir/cbpir_schema.json.")
+    out.push_line("    // Do NOT edit by hand. Regenerate with: python3 -B scripts/gen_cbpir_schema.py")
+
+    emit_direct_row(doc, records, "CbpirType", "type_row", "type_id: u32", true, "type_id", "types_off", "type_count",
+        "\"type_id out of range: \" + fmt_u64(builtin.to[u64](type_id))", true, out)
+    out.push_line("")
+    emit_direct_row(doc, records, "CbpirField", "field_row", "idx: i64", false, "idx", "fields_off", "field_count",
+        "\"field index out of range\"", false, out)
+    out.push_line("")
+    emit_direct_row(doc, records, "CbpirVariant", "variant_row", "idx: i64", false, "idx", "variants_off", "variant_count",
+        "\"variant index out of range\"", false, out)
+    out.push_line("")
+    emit_direct_row(doc, records, "CbpirGlobal", "global_row", "idx: i64", false, "idx", "globals_off", "global_count",
+        "\"global index out of range\"", false, out)
+    out.push_line("")
+    emit_direct_row(doc, records, "CbpirFuncDecl", "func_row", "fn_id: i64", false, "fn_id", "funcs_off", "func_count",
+        "\"fn_id out of range\"", false, out)
+    out.push_line("")
+    emit_direct_row(doc, records, "CbpirPod", "pod_row", "pod_id: i64", false, "pod_id", "pods_off", "pod_count",
+        "\"pod_id out of range\"", false, out)
+    out.push_line("")
+    emit_direct_row(doc, records, "CbpirBlock", "block_row", "block_idx: i64", false, "block_idx", "blocks_off", "block_count",
+        "\"block index out of range\"", false, out)
+    out.push_line("")
+    emit_direct_row(doc, records, "CbpirInst", "inst_row", "inst_idx: i64", false, "inst_idx", "insts_off", "inst_count",
+        "\"inst index out of range\"", false, out)
+    out.push_line("")
+    out.push_line("    pub fn extra_at(self, idx: i64) -> Result[u32, DirectError] {")
+    out.push_line("        if idx < 0 || idx >= self.extra_count {")
+    out.push_line("            return Err(DirectError.InvalidCbpir(\"extra_u32 index out of range\"))")
+    out.push_line("        }")
+    out.push_line("        return Ok(raw_" + extra_elem + "(self.base, self.extra_off + idx * " + fmt_i64(extra_stride) + "))")
+    out.push_line("    }")
+    out.push_line("")
+    emit_direct_row(doc, records, "CbpirConst", "const_row", "cid: u32", true, "cid", "consts_off", "const_count",
+        "\"const_id out of range\"", false, out)
+    out.push_str(DIRECT_END)
+    return out.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Marker Replacement & CLI
+// ---------------------------------------------------------------------------
+
+fn replace_marked_section(text: String, begin: String, end: String, replacement: String, path: String) -> Result[String, String] {
+    let bidx = str_find(text, begin)
+    let eidx = str_find(text, end)
+    if bidx < 0 || eidx < 0 || eidx < bidx {
+        return Err(path + ": missing or malformed markers")
+    }
+    let prefix = str_substr(text, 0, bidx)
+    let suffix = str_substr(text, eidx + end.as_bytes().len(), text.as_bytes().len())
+    return Ok(prefix + replacement + suffix)
+}
+
+fn die(code: i64, msg: String) -> void {
+    eprintln(msg)
+    unsafe { keel_exit(code) }
+}
+
+pub fn main() -> void {
+    let argc = unsafe { keel_argc() }
+    let mut schema_path = DEFAULT_SCHEMA
+    let mut kova_path = DEFAULT_KOVA
+    let mut cpp_path = DEFAULT_CPP
+    let mut direct_path = DEFAULT_DIRECT
+    let mut check_only = false
+    let mut print_fp = false
+    let mut dump_dir = ""
+
+    let mut i: i64 = 1
+    while i < argc {
+        let a = unsafe { keel_argv(i) }
+        if a == "--schema" {
+            if i + 1 >= argc { die(EXIT_CLI, "missing value for --schema") }
+            schema_path = unsafe { keel_argv(i + 1) }
+            i += 2
+        } else if a == "--kova" {
+            if i + 1 >= argc { die(EXIT_CLI, "missing value for --kova") }
+            kova_path = unsafe { keel_argv(i + 1) }
+            i += 2
+        } else if a == "--cpp" {
+            if i + 1 >= argc { die(EXIT_CLI, "missing value for --cpp") }
+            cpp_path = unsafe { keel_argv(i + 1) }
+            i += 2
+        } else if a == "--direct" {
+            if i + 1 >= argc { die(EXIT_CLI, "missing value for --direct") }
+            direct_path = unsafe { keel_argv(i + 1) }
+            i += 2
+        } else if a == "--dump-sections" {
+            if i + 1 >= argc { die(EXIT_CLI, "missing value for --dump-sections") }
+            dump_dir = unsafe { keel_argv(i + 1) }
+            i += 2
+        } else if a == "--check" {
+            check_only = true
+            i += 1
+        } else if a == "--print-fingerprint" {
+            print_fp = true
+            i += 1
+        } else {
+            die(EXIT_CLI, "unknown argument: " + a)
+        }
+    }
+
+    let schema_text = match read_to_string(schema_path) {
+        Ok(t) => t,
+        Err(_) => {
+            die(EXIT_IO, "ERROR: failed to read schema: " + schema_path)
+            return
+        },
+    }
+
+    let doc = match parse_json(schema_text) {
+        Ok(d) => d,
+        Err(e) => {
+            die(EXIT_DRIFT_OR_INVALID, "CBPIR schema JSON parse error: " + e)
+            return
+        },
+    }
+
+    let errors = validate_schema(doc)
+    if errors.len() > 0 {
+        eprintln("CBPIR schema validation failed:")
+        for ei in 0..errors.len() {
+            eprintln("  - " + errors[ei])
+        }
+        unsafe { keel_exit(EXIT_DRIFT_OR_INVALID) }
+        return
+    }
+
+    let (digest, fp16) = compute_fingerprint(doc)
+    if print_fp {
+        println(digest + " " + fp16)
+        return
+    }
+
+    let kova_gen = render_kova(doc, digest, fp16)
+    let cpp_gen = render_cpp(doc, digest, fp16)
+    let direct_gen = render_direct(doc)
+
+    if dump_dir.len() > 0 {
+        match write_string(dump_dir + "/cbpir_format.section.kova", kova_gen) {
+            Ok(_) => {},
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write kova section dump"); return },
+        }
+        match write_string(dump_dir + "/cbpir_wire.section.h", cpp_gen) {
+            Ok(_) => {},
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write cpp section dump"); return },
+        }
+        match write_string(dump_dir + "/direct_cbpir.section.kova", direct_gen) {
+            Ok(_) => {},
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write direct section dump"); return },
+        }
+        match write_string(dump_dir + "/fingerprint.txt", digest + " " + fp16 + "\n") {
+            Ok(_) => {},
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write fingerprint dump"); return },
+        }
+        return
+    }
+
+    let kova_orig = match read_to_string(kova_path) {
+        Ok(t) => t,
+        Err(_) => { die(EXIT_IO, "ERROR: failed to read " + kova_path); return },
+    }
+    let cpp_orig = match read_to_string(cpp_path) {
+        Ok(t) => t,
+        Err(_) => { die(EXIT_IO, "ERROR: failed to read " + cpp_path); return },
+    }
+    let direct_orig = match read_to_string(direct_path) {
+        Ok(t) => t,
+        Err(_) => { die(EXIT_IO, "ERROR: failed to read " + direct_path); return },
+    }
+
+    let kova_upd = match replace_marked_section(kova_orig, KOVA_BEGIN, KOVA_END, kova_gen, kova_path) {
+        Ok(t) => t,
+        Err(e) => { die(EXIT_DRIFT_OR_INVALID, "ERROR: " + e); return },
+    }
+    let cpp_upd = match replace_marked_section(cpp_orig, CPP_BEGIN, CPP_END, cpp_gen, cpp_path) {
+        Ok(t) => t,
+        Err(e) => { die(EXIT_DRIFT_OR_INVALID, "ERROR: " + e); return },
+    }
+    let direct_upd = match replace_marked_section(direct_orig, DIRECT_BEGIN, DIRECT_END, direct_gen, direct_path) {
+        Ok(t) => t,
+        Err(e) => { die(EXIT_DRIFT_OR_INVALID, "ERROR: " + e); return },
+    }
+
+    if check_only {
+        let mut drift = false
+        if kova_upd != kova_orig { eprintln("DRIFT: " + kova_path); drift = true }
+        if cpp_upd != cpp_orig { eprintln("DRIFT: " + cpp_path); drift = true }
+        if direct_upd != direct_orig { eprintln("DRIFT: " + direct_path); drift = true }
+        if drift {
+            eprintln("CBPIR schema parity check FAILED")
+            unsafe { keel_exit(EXIT_DRIFT_OR_INVALID) }
+            return
+        }
+        let sec_n = doc.arr_len(doc.obj_get(doc.root, "sections"))
+        let op_n = doc.obj_get_int(doc.root, "opcode_count", 0)
+        let rec_n = doc.arr_len(doc.obj_get(doc.root, "records"))
+        println(
+            "CBPIR schema parity check PASSED (sections="
+            + fmt_i64(sec_n)
+            + ", opcodes="
+            + fmt_i64(op_n)
+            + ", records="
+            + fmt_i64(rec_n)
+            + ", fp="
+            + fp16
+            + ")"
+        )
+        return
+    }
+
+    if kova_upd != kova_orig {
+        match write_string(kova_path, kova_upd) {
+            Ok(_) => println("updated " + kova_path),
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write " + kova_path); return },
+        }
+    } else {
+        println("unchanged " + kova_path)
+    }
+    if cpp_upd != cpp_orig {
+        match write_string(cpp_path, cpp_upd) {
+            Ok(_) => println("updated " + cpp_path),
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write " + cpp_path); return },
+        }
+    } else {
+        println("unchanged " + cpp_path)
+    }
+    if direct_upd != direct_orig {
+        match write_string(direct_path, direct_upd) {
+            Ok(_) => println("updated " + direct_path),
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write " + direct_path); return },
+        }
+    } else {
+        println("unchanged " + direct_path)
+    }
+}
