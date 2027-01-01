@@ -26,7 +26,10 @@ function(kova_self_pgo)
     set(base "${_keel_public_alias}")
     set(env ${_keel_stage1_bootstrap_env} ${_kova_public_env}
         "KOVA_DAEMON=0" "KOVA_CGU_JOBS=2" "KOVA_NO_CACHE=1")
-    set(source "${_kova_query_root}/compiler/kova_s1.kova")
+    # Keep the entry relative to the query root, just like the regular
+    # self-link. On Darwin the build directory may be a /tmp alias.
+    set(source compiler/kova_s1.kova)
+    list(GET runtime 0 normal_runtime)
     set(KOVA_SELF_PGO_WORKLOAD "${CMAKE_CURRENT_SOURCE_DIR}/tests/pgo/use.kova" CACHE FILEPATH
         "Kova source compiled by the instrumented compiler")
     file(REAL_PATH "${KOVA_SELF_PGO_WORKLOAD}" workload)
@@ -51,7 +54,11 @@ function(kova_self_pgo)
                 "-DLLVM_DIR=${LLVM_DIR}" "-DLLD_DIR=${LLD_DIR}"
                 "-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE=${dir}"
                 "-DKOVA_PGO_RUNTIME=${mode}" ${profile_args}
-            COMMAND "${CMAKE_COMMAND}" --build "${dir}" --config Release --parallel 2 --target kova_rt_core_${mode}
+            # Build the runtime planner with the ordinary SDK. A compiler-only
+            # build does not install runtime archives beside the executable.
+            COMMAND ${_keel_stage1_bootstrap_env} "KOVA_RT_LIB=${normal_runtime}"
+                "KOVA_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KOVA_CGU_JOBS=2" "KOVA_DAEMON=0"
+                "${CMAKE_COMMAND}" --build "${dir}" --config Release --parallel 2 --target kova_rt_core_${mode}
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 ${runtime} "${dir}"
             JOB_POOL keel_stage1_compile VERBATIM)

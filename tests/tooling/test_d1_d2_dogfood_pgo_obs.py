@@ -161,6 +161,7 @@ cmake_minimum_required(VERSION 3.20)
 project(kova NONE)
 set_property(GLOBAL PROPERTY JOB_POOLS keel_stage1_compile=1)
 set(_keel_compiler_only ON)
+set(_keel_stage1_bootstrap_env "${{CMAKE_COMMAND}}" -E env)
 set(_keel_public_alias "{KOVA.as_posix()}")
 set(_kova_query_root "{ROOT.as_posix()}")
 set(KEEL_BOOTSTRAP_BACKEND_RSP "${{CMAKE_BINARY_DIR}}/backend.rsp")
@@ -169,9 +170,16 @@ include("{module.as_posix()}")
 """)
         if os.name == "posix":
             import fcntl
-            lock = open("/tmp/kova-s1-slot1.lock", "a")
-            self.addCleanup(lock.close)
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            for slot in (1, 2):
+                lock = open(f"/tmp/kova-s1-slot{slot}.lock", "a")
+                self.addCleanup(lock.close)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    continue
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX)
         self.invoke("cmake", "-S", ".", "-B", "out", "-G", "Ninja")
         return (self.work / "out/build.ninja").read_text(), KOVA
 
@@ -181,7 +189,8 @@ include("{module.as_posix()}")
         ninja = binary / "build.ninja"
         graph = ninja.read_text() if ninja.exists() else ""
         base = binary / KOVA.name
-        if "KovaSelfPGO.cmake" not in graph:
+        module = ROOT / "cmake/KovaSelfPGO.cmake"
+        if str(module) not in graph or ninja.stat().st_mtime_ns < module.stat().st_mtime_ns:
             graph, base = self.configure_graph()
         prev = "kova"
         for stage in ("runtime_train", "train", "collect", "merge", "runtime_use", "opt", "verify"):
@@ -189,6 +198,9 @@ include("{module.as_posix()}")
             self.assertRegex(graph, rf"(?m)^build {target}: phony .*\b{prev}\b")
             rule = graph.split("build CMakeFiles/" + target + " ", 1)[1].split("\n\n", 1)[0]
             self.assertIn("pool = keel_stage1_compile", rule)
+            if stage.startswith("runtime_"):
+                self.assertRegex(rule, r"KOVA_RT_LIB=.*kova_rt\.(?:a|lib).*--build")
+                self.assertNotIn("kova-pgo-train", rule)
             if stage == "opt":
                 command = re.search(r"COMMAND = (.+)", rule)[1]
                 self.assertEqual(Path(re.search(r"(\S+) build ", command)[1]).resolve(), base)
