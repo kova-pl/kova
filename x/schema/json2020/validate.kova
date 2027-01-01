@@ -482,7 +482,7 @@ fn apply_assertions(mut ctx: ValidationContext,
 
     let const_node = schema.object_member(schema_node, "const")
     if let Some(const_node) = const_node {
-        if !json_equal(schema, const_node, ctx.instance.view(), instance, 0, None)? {
+        if !json_equal(schema, const_node, ctx.instance.view(), instance, 0, Some(ctx.budget))? {
             result.valid = false
             fail_keyword(mut ctx, registry, doc_index, schema_node, "const", instance_path,
                 "instance does not equal the const value",
@@ -499,7 +499,7 @@ fn apply_assertions(mut ctx: ValidationContext,
         let mut index = 0
         while index < schema.array_len(enum_node) {
             let Some(candidate) = schema.array_at(enum_node, index) else { break }
-            if json_equal(schema, candidate, ctx.instance.view(), instance, 0, None)? {
+            if json_equal(schema, candidate, ctx.instance.view(), instance, 0, Some(ctx.budget))? {
                 found = true
                 break
             }
@@ -857,29 +857,39 @@ fn apply_composition(mut ctx: ValidationContext,
         }
         let start = error_checkpoint(mut ctx)
         let mut matches = 0
+        let mut matched_eval = eval_create(true)
         let mut index = 0
         while index < schema.array_len(one_of) {
             let Some(child) = schema.array_at(one_of, index) else {
+                eval_destroy(move matched_eval)
                 return Err(SchemaError.InvalidSchema("oneOf contains an invalid schema"))
             }
             let branch_checkpoint = error_checkpoint(mut ctx)
-            let mut evaluated = visit(mut ctx, registry, doc_index, child, instance, instance_path)?
+            let mut evaluated = visit(mut ctx, registry, doc_index, child, instance, instance_path) catch error {
+                eval_destroy(move matched_eval)
+                return Err(error)
+            }
             if evaluated.valid {
                 matches += 1
-                eval_merge(mut result, mut evaluated)
+                if matches == 1 {
+                    eval_merge(mut matched_eval, mut evaluated)
+                }
             } else {
                 rollback_errors(mut ctx, branch_checkpoint)
             }
             eval_destroy(move evaluated)
             index += 1
         }
-        if matches != 1 {
+        if matches == 1 {
+            eval_merge(mut result, mut matched_eval)
+        } else {
             rollback_errors(mut ctx, start)
             result.valid = false
             fail_keyword(mut ctx, registry, doc_index, schema_node, "oneOf", instance_path,
                 "instance must match exactly one oneOf branch",
             )
         }
+        eval_destroy(move matched_eval)
     }
 
     let not_schema = schema.object_member(schema_node, "not")

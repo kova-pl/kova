@@ -135,34 +135,51 @@ pub fn domain_manifest_cpu(source: String) -> Result[ManifestCpu, String] {
     manifest_skip(mut r)?
     let mut package = manifest_at(mut r, 0) == 123 || manifest_at(mut r, 0) == 46
     let mut section = -1
+    let mut section_has_other = false
     while true {
         manifest_skip(mut r)?
         let start = manifest_pos(mut r)
         let c = manifest_at(mut r, 0)
         if c == -1 { return Ok(unchanged) }
-        if c == 34 { let _literal = manifest_string(mut r)?; continue }
+        if c == 34 {
+            if depth == 0 && section >= 0 { section_has_other = true }
+            let _literal = manifest_string(mut r)?
+            continue
+        }
         if depth == 0 && c == 91 {
             manifest_advance(mut r, 1)
             if manifest_word(mut r)? == "build" { section = start } else { section = -1 }
+            section_has_other = false
             manifest_expect(mut r, 93, "]")?
             continue
         }
-        if c == 123 || c == 91 { depth += 1 }
-        if c == 125 || c == 93 { depth -= 1; if depth == 0 { package = false } }
+        if c == 123 || c == 91 {
+            if depth == 0 && section >= 0 { section_has_other = true }
+            depth += 1
+        }
+        if c == 125 || c == 93 {
+            if depth == 0 { return Ok(unchanged) }
+            depth -= 1
+            if depth == 0 { package = false }
+        }
         if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
             let key = manifest_word(mut r)?
             if depth == 0 && (key == "Mod" || key == "mod" || key == "mod_info") { package = true }
-            if key != "cpu" || !((depth == 1 && package) || (depth == 0 && section >= 0)) { continue }
+            if key != "cpu" || !((depth == 1 && package) || (depth == 0 && section >= 0)) {
+                if depth == 0 && section >= 0 { section_has_other = true }
+                continue
+            }
             if !manifest_take(mut r, 58)? { manifest_expect(mut r, 61, "=")? }
             let cpu = manifest_string(mut r)?
             let _comma = manifest_take(mut r, 44)?
-            let prefix = if depth == 0 { section } else { start }
+            let prefix = if depth == 0 && !section_has_other { section } else { start }
             // Tidy applies the parser's byte offsets to the original source.
             let end = manifest_pos(mut r)
             return Ok(ManifestCpu { cpu: cpu, in_section: depth == 0,
                 source: byte_slice(source, 0, prefix) + repeat(" ", end - prefix) +
                     byte_slice(source, end, source.len()) })
         }
+        if depth == 0 && section >= 0 { section_has_other = true }
         manifest_advance(mut r, 1)
     }
 }

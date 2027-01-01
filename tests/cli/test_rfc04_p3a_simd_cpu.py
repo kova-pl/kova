@@ -127,16 +127,31 @@ let _ = {expr}
         manifest = self.work / "mod.kova"
         target = "--target=x86_64-unknown-linux-gnu"
         for text in ('Mod { name: "probe", cpu: "x86-64-v3" }',
-                     'Mod { name: "probe" }\n[build]\ncpu = "x86-64-v3"'):
+                     'Mod { name: "probe" }\n[build]\ncpu = "x86-64-v3"',
+                     'Mod { name: "probe" }\n[build]\n// comment\ncpu = "x86-64-v3"'):
             with self.subTest(text=text):
                 manifest.write_text(text, encoding="utf-8")
                 self.assertEqual(self.profile("check", target, "--release"), "x86-64-v3")
                 self.assertEqual(self.profile("check", target, "--cpu=generic"), "generic")
 
+    def test_manifest_rejects_preceding_build_fields_and_unmatched_closers(self):
+        manifest = self.work / "mod.kova"
+        for text in (
+            'Mod { name: "probe" }\n[build]\nfoo = "bar"\ncpu = "x86-64-v3"\n',
+            'Mod { name: "probe" }}\ncpu = "x86-64-v3"\n',
+            'Mod { name: "probe" }]\ncpu = "x86-64-v3"\n',
+        ):
+            with self.subTest(text=text):
+                manifest.write_text(text, encoding="utf-8")
+                result = subprocess.run([str(KOVA), "check", str(self.entry)], cwd=self.work,
+                                        capture_output=True, text=True, timeout=300)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_tidy_preserves_cpu_and_suffix(self):
         manifest = self.work / "mod.kova"
         for field, suffix in (('cpu: "native",', '\n// preserved\n'),
-                              ('', '\n[build]\ncpu = "native"\n')):
+                              ('', '\n[build]\ncpu = "native"\n'),
+                              ('', '\n[build]\n// comment\ncpu = "native"\n')):
             with self.subTest(field=field):
                 manifest.write_text('Mod { name: "probe", ' + field +
                                     ' deps: .{ unused: .{ path: "../unused" } }, }' + suffix)

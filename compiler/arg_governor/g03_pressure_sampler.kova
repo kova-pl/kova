@@ -82,6 +82,31 @@ pub fn g03_compute_effective_cpu_capacity_milli(
     return if cap > 0 { cap } else { 0 }
 }
 
+@no_suspend
+fn g03_scaled_permille_saturating(num: i64, den: i64) -> i64 {
+    if num <= 0 || den <= 0 {
+        return 0
+    }
+    if num <= 9223372036854775 {
+        return (num * 1000) / den
+    }
+    let q = num / den
+    let r = num % den
+    if q > 9223372036854775 {
+        return 9223372036854775000
+    }
+    let r_part = if r <= 9223372036854775 {
+        (r * 1000) / den
+    } else {
+        r / (den / 1000)
+    }
+    let base = q * 1000
+    if base > 9223372036854775807 - r_part {
+        return 9223372036854775000
+    }
+    return base + r_part
+}
+
 // Evaluate a single 250ms fast pressure window:
 // - Resets baseline cleanly on sleep/suspend, counter wraparound, or cpuset/quota generation change
 //   so negative deltas or huge synthetic spikes NEVER pollute the controller!
@@ -134,11 +159,11 @@ pub fn g03_sample_pressure_window(inp: CounterWindowInput) -> HostPressureSnapsh
     let dom_delta_ns = inp.cur_domain_busy_ns - inp.prev_domain_busy_ns
     let mgd_delta_ns = inp.cur_managed_busy_ns - inp.prev_managed_busy_ns
 
-    let mut total_milli = (dom_delta_ns * 1000) / window_ns
+    let mut total_milli = g03_scaled_permille_saturating(dom_delta_ns, window_ns)
     if total_milli > cap && inp.same_cpu_domain {
         total_milli = cap
     }
-    let mut mgd_milli = (mgd_delta_ns * 1000) / window_ns
+    let mut mgd_milli = g03_scaled_permille_saturating(mgd_delta_ns, window_ns)
     if mgd_milli > cap {
         mgd_milli = cap
     }

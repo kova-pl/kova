@@ -6,7 +6,7 @@ import hir
 import repl
 import transport
 import std.mem.{ByteSize, ArenaMgr}
-import std.text.{byte_len, find_byte_offset}
+import std.text.{byte_len, find_byte_offset, repeat}
 
 fn tool_request(code: String) -> String {
     let mut request = JsonBuilder.create()
@@ -84,4 +84,26 @@ fn test_mcp_repl_session() {
     let arena = ArenaMgr.create(ByteSize.b(8388608))
     defer arena.destroy()
     with (mem: arena) { check_repl_session() }
+}
+
+@test("Oversized Content-Length frame is measurable before REPL execution")
+fn test_oversized_frame_precheck_leaves_bindings_clean() {
+    let arena = ArenaMgr.create(ByteSize.b(16777216))
+    defer arena.destroy()
+    with (mem: arena) {
+        let workspace = fixture_hir() catch message { assert_msg(false, message); return }
+        defer mcp_hir_close(workspace)
+        let session = mcp_repl_open(workspace)
+        defer mcp_repl_close(session)
+        let base = tool_request("let leaked = k.vars()")
+        let pad = repeat(" ", 1048600)
+        let body = " " + pad + base
+        let wire = mcp_encode_frame(McpFraming.ContentLength, body) catch { "" }
+        let Some(frame) = (mcp_decode_frame(McpFraming.ContentLength, wire) catch { None }) else {
+            assert_msg(false, "expected oversized Content-Length frame to decode")
+            return
+        }
+        assert(frame.consumed > 1048576)
+        assert_eq(cell(session, "k.vars()"), "[]")
+    }
 }
