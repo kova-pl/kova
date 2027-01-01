@@ -160,7 +160,7 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
             exe = base / "app"
             run_build(self.kova, proj, exe, env)
             self.assertEqual(run_exe(exe, proj, env), "18")
-            plans = list((cache / "m22-reach-plan").rglob("*.v1"))
+            plans = list((cache / "m22-reach-plan").rglob("*.v2"))
             self.assertGreaterEqual(len(plans), 1, "expected reachability plan snapshot")
 
             # 1. Pure constant edit in private leaf function -> MUST HIT reachability plan fastpath
@@ -189,7 +189,7 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
             self.assertEqual(run_exe(exe, proj, env), "222")
 
             # 3. Corrupt reachability plan snapshot -> fail closed and rebuild cleanly
-            for p in (cache / "m22-reach-plan").rglob("*.v1"):
+            for p in (cache / "m22-reach-plan").rglob("*.v2"):
                 raw = bytearray(p.read_bytes())
                 raw[len(raw) // 2] ^= 0xFF
                 p.write_bytes(raw)
@@ -216,6 +216,180 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
             )
             run_build(self.kova, proj, exe, env)
             self.assertEqual(run_exe(exe, proj, env), "422")
+
+    def test_reach_plan_successive_dirty_packages_preserve_allowed_bits(self) -> None:
+        """P0 #2 regression: editing pkg A then pkg B must preserve B's allowed_bits."""
+        with tempfile.TemporaryDirectory(prefix="w1-succ-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            proj = base / "proj"
+            (proj / "src" / "pkga").mkdir(parents=True)
+            (proj / "src" / "pkgb").mkdir(parents=True)
+            (proj / "mod.kova").write_text(
+                'Mod { name: "w1succ", version: "0.1.0", paths: ["src"] }\n',
+                encoding="utf-8",
+            )
+            a_path = proj / "src" / "pkga" / "pkga.kova"
+            b_path = proj / "src" / "pkgb" / "pkgb.kova"
+            a_path.write_text(
+                "package w1succ.pkga\n"
+                "fn a_helper() -> i64 { return 10 }\n"
+                "pub fn get_a() -> i64 { return a_helper() }\n",
+                encoding="utf-8",
+            )
+            b_path.write_text(
+                "package w1succ.pkgb\n"
+                "fn b_helper() -> i64 { return 20 }\n"
+                "pub fn get_b() -> i64 { return b_helper() }\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "main.kova").write_text(
+                "package w1succ.app\n"
+                "import pkga\n"
+                "import pkgb\n"
+                "fn main() -> i64 { println(get_a() + get_b()); return 0 }\n",
+                encoding="utf-8",
+            )
+            exe = base / "app"
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "30")
+
+            # Edit pkg A -> reach-plan hit (and re-saves plan!)
+            a_path.write_text(
+                "package w1succ.pkga\n"
+                "fn a_helper() -> i64 { return 100 }\n"
+                "pub fn get_a() -> i64 { return a_helper() }\n",
+                encoding="utf-8",
+            )
+            _, err_a = run_build_with_stderr(self.kova, proj, exe, dict(env, KOVA_CGU_TIMINGS="1"))
+            self.assertIn("[reach-plan] hit=1", err_a)
+            self.assertEqual(run_exe(exe, proj, env), "120")
+
+            # THEN edit pkg B -> MUST STILL hit reach-plan and preserve BOTH A and B!
+            b_path.write_text(
+                "package w1succ.pkgb\n"
+                "fn b_helper() -> i64 { return 200 }\n"
+                "pub fn get_b() -> i64 { return b_helper() }\n",
+                encoding="utf-8",
+            )
+            _, err_b = run_build_with_stderr(self.kova, proj, exe, dict(env, KOVA_CGU_TIMINGS="1"))
+            self.assertIn("[reach-plan] hit=1", err_b)
+            self.assertEqual(run_exe(exe, proj, env), "300")
+
+    def test_reach_plan_tampered_object_rejected_and_rebuilt(self) -> None:
+        """P0 #3 regression: in-place modified clean .o must be rejected, invalidated, and rebuilt."""
+        with tempfile.TemporaryDirectory(prefix="w1-tamper-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            proj = base / "proj"
+            (proj / "src" / "up").mkdir(parents=True)
+            (proj / "src" / "leaf").mkdir(parents=True)
+            (proj / "mod.kova").write_text(
+                'Mod { name: "w1tamp", version: "0.1.0", paths: ["src"] }\n',
+                encoding="utf-8",
+            )
+            (proj / "src" / "up" / "up.kova").write_text(
+                "package w1tamp.up\n"
+                "pub fn base_val() -> i64 { return 40 }\n",
+                encoding="utf-8",
+            )
+            leaf_path = proj / "src" / "leaf" / "leaf.kova"
+            leaf_path.write_text(
+                "package w1tamp.leaf\n"
+                "import up\n"
+                "fn delta() -> i64 { return 2 }\n"
+                "pub fn compute() -> i64 { return base_val() + delta() }\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "main.kova").write_text(
+                "package w1tamp.app\n"
+                "import leaf\n"
+                "fn main() -> i64 { println(compute()); return 0 }\n",
+                encoding="utf-8",
+            )
+            exe = base / "app"
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "42")
+
+            # Overwrite every cached .o in place with non-empty garbage (size > 0).
+            objs = list((cache / "m22-obj").rglob("*.o"))
+            self.assertGreaterEqual(len(objs), 1)
+            garbage = b"NOT_A_VALID_OBJECT_FILE_" * 16
+            for obj in objs:
+                obj.write_bytes(garbage)
+
+            # Edit leaf so Tier-A final-bin CAS misses and reach-plan validates clean .o files.
+            leaf_path.write_text(
+                "package w1tamp.leaf\n"
+                "import up\n"
+                "fn delta() -> i64 { return 7 }\n"
+                "pub fn compute() -> i64 { return base_val() + delta() }\n",
+                encoding="utf-8",
+            )
+            _, err = run_build_with_stderr(self.kova, proj, exe, dict(env, KOVA_CGU_TIMINGS="1"))
+            self.assertNotIn("[reach-plan] hit=1", err)
+            # Both clean packages (`up` and `app`) had tampered .o files and MUST be invalidated and re-emitted.
+            self.assertIn("kova cgu emit pkg=w1tamp.up", err)
+            self.assertIn("kova cgu emit pkg=w1tamp.app", err)
+            self.assertIn("kova cgu emit pkg=w1tamp.leaf", err)
+            self.assertEqual(run_exe(exe, proj, env), "47")
+
+    def test_reach_plan_miss_corrupt_lazy_bpir_recovers(self) -> None:
+        """P1 #7 regression: corrupt lazy .bpir on reach-plan miss must recover cleanly."""
+        with tempfile.TemporaryDirectory(prefix="w1-bpir-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            proj = base / "proj"
+            (proj / "src" / "up").mkdir(parents=True)
+            (proj / "src" / "leaf").mkdir(parents=True)
+            (proj / "mod.kova").write_text(
+                'Mod { name: "w1bpir", version: "0.1.0", paths: ["src"] }\n',
+                encoding="utf-8",
+            )
+            (proj / "src" / "up" / "up.kova").write_text(
+                "package w1bpir.up\n"
+                "pub fn live_v() -> i64 { return 10 }\n"
+                "pub fn dead_v() -> i64 { return 90 }\n",
+                encoding="utf-8",
+            )
+            leaf_path = proj / "src" / "leaf" / "leaf.kova"
+            leaf_path.write_text(
+                "package w1bpir.leaf\n"
+                "import up\n"
+                "fn extra() -> i64 { return 5 }\n"
+                "pub fn total() -> i64 { return live_v() + extra() }\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "main.kova").write_text(
+                "package w1bpir.app\n"
+                "import leaf\n"
+                "fn main() -> i64 { println(total()); return 0 }\n",
+                encoding="utf-8",
+            )
+            exe = base / "app"
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "15")
+
+            # Corrupt ALL cached .bpir files (clean dependency `up` stays lazy under existing reach plan).
+            bpirs = list(cache.rglob("*.bpir"))
+            self.assertGreaterEqual(len(bpirs), 2)
+            for bp in bpirs:
+                bp.write_bytes(b"CORRUPT_BPIR_PAYLOAD")
+
+            # Force reach-plan miss by calling previously dead `dead_v()`.
+            leaf_path.write_text(
+                "package w1bpir.leaf\n"
+                "import up\n"
+                "fn extra() -> i64 { return dead_v() }\n"
+                "pub fn total() -> i64 { return live_v() + extra() }\n",
+                encoding="utf-8",
+            )
+            _, err = run_build_with_stderr(self.kova, proj, exe, dict(env, KOVA_CGU_TIMINGS="1"))
+            self.assertNotIn("[reach-plan] hit=1", err)
+            self.assertEqual(run_exe(exe, proj, env), "100")
 
     def test_b10_20pkg_parity_and_worktree2_pre_dag_restore(self) -> None:
         with tempfile.TemporaryDirectory(prefix="w1-b10-") as td:

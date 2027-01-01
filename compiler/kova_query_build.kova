@@ -1474,6 +1474,22 @@ fn qbuild_append_system_link_dirs(dirs: DomainVec[String], target: String, roots
     if !str_eq(gcc_dir, "") && query_stat_file(gcc_dir).exists { dirs.push(gcc_dir) }
 }
 
+fn qbuild_is_non_file_link_flag(flag: String) -> bool {
+    return str_eq(flag, "-pthread") || str_eq(flag, "-pthreads") ||
+        str_eq(flag, "-static") || str_eq(flag, "-shared") ||
+        str_eq(flag, "-pie") || str_eq(flag, "-no-pie") ||
+        str_eq(flag, "-rdynamic") || str_eq(flag, "-export-dynamic") ||
+        str_eq(flag, "-nostdlib") || str_eq(flag, "-nodefaultlibs") ||
+        str_eq(flag, "-nostartfiles") || str_eq(flag, "-s") || str_eq(flag, "-g") ||
+        str_eq(flag, "-dead_strip") || str_eq(flag, "-ObjC") || str_eq(flag, "-all_load") ||
+        str_eq(flag, "-Wl,-dead_strip") || str_eq(flag, "-Wl,-s") ||
+        str_eq(flag, "-Wl,--gc-sections") || str_eq(flag, "-Wl,--as-needed") ||
+        str_eq(flag, "-Wl,--no-as-needed") || str_eq(flag, "-Wl,--strip-all") ||
+        str_eq(flag, "-Wl,--strip-debug") || str_eq(flag, "-Wl,-z,noexecstack") ||
+        str_eq(flag, "-Wl,-z,relro") || str_eq(flag, "-Wl,-z,now") ||
+        str_eq(flag, "-Wl,-export-dynamic") || str_eq(flag, "-Wl,--export-dynamic")
+}
+
 fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String, target: String,
                                        roots: LilRoots, shared: bool) -> Result[(DomainVec[String], DomainVec[String], bool), String] {
     let entries = DomainVec[String].new()
@@ -1570,7 +1586,21 @@ fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String, ta
             i += 1
             continue
         }
-        if starts_with(entry, "-") { i += 1; continue }
+        if starts_with(entry, "@") {
+            // Response files may pull in arbitrary unhashed inputs; fail closed on caching.
+            uncacheable = true
+            i += 1
+            continue
+        }
+        if starts_with(entry, "-") {
+            // Only allowlist known non-file-backed flags; any unclassified flag
+            // (e.g. -T, --version-script=..., -Wl,-T,...) may reference an external file.
+            if !qbuild_is_non_file_link_flag(entry) {
+                uncacheable = true
+            }
+            i += 1
+            continue
+        }
         if starts_with(entry, "/") {
             let rest = str_slice(entry, 1, str_len(entry))
             if !qbuild_has_path_separator(rest) && !query_stat_file(entry).exists {
@@ -2641,7 +2671,8 @@ pub fn qbuild_cleanup_staged_dir(stage_dir: String) -> void {
     if str_eq(stage_dir, "") { return }
     // Keep any unrecovered backups for manual recovery.
     if scan_file_exists(stage_dir + "/.prev-artifact.bak") || scan_dir_exists(stage_dir + "/.prev-artifact.bak") ||
-       scan_file_exists(stage_dir + "/.prev-evidence.bak") || scan_dir_exists(stage_dir + "/.prev-evidence.bak") { return }
+       scan_file_exists(stage_dir + "/.prev-evidence.bak") || scan_dir_exists(stage_dir + "/.prev-evidence.bak") ||
+       scan_file_exists(stage_dir + "/.prev-kovasym.bak") || scan_dir_exists(stage_dir + "/.prev-kovasym.bak") { return }
     let parent_raw = scan_path_dirname(stage_dir)
     let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
     let stage_name = scan_path_basename(stage_dir)
@@ -4527,7 +4558,7 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
 // ── Sound Whole-Program Reachability & CGU Plan Snapshot (`m22-reach-plan/`) ──
 
 const QBUILD_REACH_PLAN_MAGIC: u32 = 0x3150524b // "KRP1"
-const QBUILD_REACH_PLAN_VERSION: u32 = 1
+const QBUILD_REACH_PLAN_VERSION: u32 = 2
 const QBUILD_REACH_PLAN_MAX_BYTES: i64 = 67108864 // 64 MiB
 
 struct QbuildReachPlanObj {
@@ -4758,7 +4789,7 @@ fn qbuild_cbpir_reach_sig_inner(view: CbpirView, is_entry: bool, is_test_mode: b
 }
 
 fn qbuild_reach_plan_rel(plan_key: String) -> String {
-    return "m22-reach-plan/" + str_slice(plan_key, 0, 2) + "/" + plan_key + ".v1"
+    return "m22-reach-plan/" + str_slice(plan_key, 0, 2) + "/" + plan_key + ".v2"
 }
 
 fn qbuild_reach_plan_key(cfg: QbuildBackendConfig, db: QueryDb, graph: QbuildGraphInfo, is_test_cmd: bool) -> String {
@@ -4842,6 +4873,7 @@ fn qbuild_reach_plan_save(cas_root: String, plan_key: String,
     defer out.drop()
     qbuild_rp_put_u32(out, QBUILD_REACH_PLAN_MAGIC) catch { return }
     qbuild_rp_put_u32(out, QBUILD_REACH_PLAN_VERSION) catch { return }
+    qbuild_rp_put_str(out, plan_key) catch { return }
     let abi_n = abi_fps.iter_len()
     qbuild_rp_put_u32(out, qdb_u32(abi_n)) catch { return }
     let mut ai: i64 = 0
@@ -4915,7 +4947,9 @@ fn qbuild_reach_plan_try_fastpath(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbui
     let Some((magic, p1)) = qbuild_rp_read_u32(base, 0, payload_end) else { return None }
     let Some((ver, p2)) = qbuild_rp_read_u32(base, p1, payload_end) else { return None }
     if magic != QBUILD_REACH_PLAN_MAGIC || ver != QBUILD_REACH_PLAN_VERSION { return None }
-    let Some((abi_n_u, mut pos)) = qbuild_rp_read_u32(base, p2, payload_end) else { return None }
+    let Some((stored_plan_key, p3)) = qbuild_rp_read_str(data, base, p2, payload_end) else { return None }
+    if !str_eq(stored_plan_key, plan_key) { return None }
+    let Some((abi_n_u, mut pos)) = qbuild_rp_read_u32(base, p3, payload_end) else { return None }
     let abi_fps = DomainMap[String, String].with_capacity(qdb_i64(abi_n_u) + 8)
     defer abi_fps.drop()
     let mut ai: i64 = 0
@@ -4949,6 +4983,7 @@ fn qbuild_reach_plan_try_fastpath(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbui
         parsed.drop()
     }
     let mut dirty_count: i64 = 0
+    let mut clean_invalid = false
     let mut pi: i64 = 0
     while pi < active_pids.len() {
         let pid = active_pids.index_get(pi)
@@ -4970,7 +5005,8 @@ fn qbuild_reach_plan_try_fastpath(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbui
         let p_pruned = unsafe { ptr_load[u8](base, q5) } != 0
         let Some((bits_len_u, q6)) = qbuild_rp_read_u32(base, q5 + 1, payload_end) else { return None }
         let bits_len = qdb_i64(bits_len_u)
-        if bits_len < 0 || bits_len > payload_end - q6 { return None }
+        let expected_bits_len = (qdb_i64(p_fncnt) + 7) / 8
+        if bits_len < 0 || bits_len != expected_bits_len || bits_len > payload_end - q6 { return None }
         let mut q7 = q6 + bits_len
         let Some((obj_n_u, q8)) = qbuild_rp_read_u32(base, q7, payload_end) else { return None }
         pos = q8
@@ -4991,37 +5027,67 @@ fn qbuild_reach_plan_try_fastpath(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbui
             oi += 1
         }
 
+        // Always preserve every package's original allowed_bits verbatim so updating
+        // one dirty package never wipes clean packages' bitmasks in the saved plan.
+        let bits = DomainBytes.owned_with_capacity(if bits_len > 0 { bits_len } else { 1 }) catch {
+            objs.drop(); return None
+        }
+        if bits_len > 0 {
+            let mut bi: i64 = 0
+            while bi < bits_len {
+                bits.push_byte(unsafe { ptr_load[u8](base, q6 + bi) }) catch {
+                    bits.drop(); objs.drop(); return None
+                }
+                bi += 1
+            }
+        }
+
         let is_dirty = ae.cbpir_bytes.len() > 0 && ae.cbpir_digest != p_cbpir
         if !is_dirty {
-            if ae.cbpir_digest == 0 || ae.cbpir_digest != p_cbpir { objs.drop(); return None }
+            if ae.cbpir_digest == 0 || ae.cbpir_digest != p_cbpir { bits.drop(); objs.drop(); return None }
+            let want_dwo = qbuild_want_split_dwarf(cfg)
             // Verify every clean object file's identity stamp directly via lstat!
             let mut ovi: i64 = 0
             while ovi < objs.len() {
                 let obj = objs.index_get(ovi)
                 let full_obj = host_path_join(cfg.cache_root, obj.rel_path)
                 let cur_st = query_stat_file(full_obj)
-                if !qbuild_obj_stamp_matches(cur_st, obj.stamp) { objs.drop(); return None }
+                if !qbuild_obj_stamp_matches(cur_st, obj.stamp) {
+                    let mut digest_ok = false
+                    if cur_st.exists && cur_st.size > 0 {
+                        if let Ok(cur_bytes) = qbuild_read_file_bytes(full_obj) {
+                            digest_ok = qbuild_link_content_digest(cur_bytes) == obj.digest
+                            cur_bytes.drop()
+                        }
+                    }
+                    if !digest_ok {
+                        // Invalidate tampered/corrupt .o so fallback object collection cannot reuse it!
+                        let _ = unsafe { keel_remove_file(full_obj) }
+                        let _ = unsafe { keel_remove_file(full_obj + ".dwo") }
+                        let dig_rel = "m22-obj-dig/" + blake3_hex(full_obj) + ".v1"
+                        let _ = unsafe { keel_remove_file(host_path_join(cfg.cache_root, dig_rel)) }
+                    }
+                    // Continue scanning all remaining clean packages before returning None so
+                    // every tampered .o in the plan is invalidated before fallback collection.
+                    clean_invalid = true
+                    ovi += 1
+                    continue
+                }
+                if want_dwo {
+                    let dwo = full_obj + ".dwo"
+                    if !scan_file_exists(dwo) || unsafe { keel_rt_host_file_size(dwo) } <= 0 {
+                        clean_invalid = true
+                    }
+                }
                 ovi += 1
             }
             parsed.push(QbuildReachPlanPkg {
                 pkg_name: p_name, is_entry: p_is_entry, cbpir_digest: p_cbpir, reach_sig: p_sig,
                 fn_count: p_fncnt, is_live: p_live, shard_count: p_scnt, is_pruned: p_pruned,
-                allowed_bits: DomainBytes.new(), objs: objs,
+                allowed_bits: bits, objs: objs,
             })
         } else {
             dirty_count += 1
-            let bits = DomainBytes.owned_with_capacity(if bits_len > 0 { bits_len } else { 1 }) catch {
-                objs.drop(); return None
-            }
-            if bits_len > 0 {
-                let mut bi: i64 = 0
-                while bi < bits_len {
-                    bits.push_byte(unsafe { ptr_load[u8](base, q6 + bi) }) catch {
-                        bits.drop(); objs.drop(); return None
-                    }
-                    bi += 1
-                }
-            }
             parsed.push(QbuildReachPlanPkg {
                 pkg_name: p_name, is_entry: p_is_entry, cbpir_digest: p_cbpir, reach_sig: p_sig,
                 fn_count: p_fncnt, is_live: p_live, shard_count: p_scnt, is_pruned: p_pruned,
@@ -5030,13 +5096,18 @@ fn qbuild_reach_plan_try_fastpath(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbui
         }
         pi += 1
     }
-    if pos != payload_end { return None }
+    if pos != payload_end || clean_invalid { return None }
 
     // Validate every dirty package's reachability signature + ABI fingerprints BEFORE emitting anything!
     let mut cas_hits: i64 = 0
     let mut cas_misses: i64 = 0
     let updated = DomainVec[QbuildReachPlanPkg].with_capacity(active_pids.len())
     defer updated.drop()
+    let dirty_new_objs = DomainVec[DomainVec[QbuildReachPlanObj]].new()
+    defer {
+        for no in dirty_new_objs { no.drop() }
+        dirty_new_objs.drop()
+    }
     let paths_tmp = DomainVec[String].with_capacity(active_pids.len() + 8)
     defer paths_tmp.drop()
     let digs_tmp = DomainVec[QbuildObjectDigest].with_capacity(active_pids.len() + 8)
@@ -5066,6 +5137,7 @@ fn qbuild_reach_plan_try_fastpath(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbui
         }
         let view = cbpir_validate_view(ae.cbpir_bytes) catch { return None }
         if view.counts[6] != qdb_i64(entry.fn_count) { return None }
+        if entry.allowed_bits.len() != (view.counts[6] + 7) / 8 { return None }
         let cur_sig = qbuild_cbpir_reach_sig(view, entry.is_entry, is_test_cmd) catch { return None }
         if cur_sig != entry.reach_sig { return None }
         if !entry.is_live {
@@ -5156,6 +5228,7 @@ fn qbuild_reach_plan_try_fastpath(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbui
         }
         entry.cbpir_digest = ae.cbpir_digest
         entry.objs = new_objs
+        dirty_new_objs.push(new_objs)
         updated.push(entry)
         pi += 1
     }
@@ -6467,25 +6540,102 @@ fn qbuild_build_pkg_maps(db: QueryDb) -> (DomainMap[String, String], DomainMap[S
 }
 
 fn qbuild_persist_and_audit_coherence(db: QueryDb, graph: QbuildGraphInfo) -> Result[String, String] {
+    let pending_buf = DomainBytes.owned_with_capacity(0) catch {
+        return Err("oom coherence record buffer")
+    }
+    defer pending_buf.drop()
     let coh_region = ScopeArena.new_pass("qbuild.coherence")
     let res: Result[String, String] = with (mem: coh_region.mgr()) {
-        qbuild_persist_and_audit_coherence_inner(db, graph)
+        qbuild_persist_and_audit_coherence_inner(db, graph, pending_buf)
     }
-    match res {
-        Ok(s) => {
-            let copied = copy_string(s)
-            coh_region.close()
-            return Ok(copied)
-        },
-        Err(e) => {
-            let copied = copy_string(e)
-            coh_region.close()
-            return Err(copied)
-        },
+    let copied_diag: Result[String, String] = match res {
+        Ok(s) => Ok(copy_string(s)),
+        Err(e) => Err(copy_string(e)),
     }
+    coh_region.close()
+    let diag = copied_diag?
+    // Apply persistent coherence records and digest updates strictly OUTSIDE `coh_region`
+    // so neither strings nor grown `access_keys` buffers ever point into a destroyed pass arena.
+    let ptotal = pending_buf.len()
+    if ptotal > 0 {
+        let pbase = unsafe { builtin.lossy_to[i64](builtin.addr(pending_buf.as_mut_ptr())) }
+        let updated_exports = DomainMap[u32, u64].new()
+        defer updated_exports.drop()
+        let dirty_pids = DomainMap[u32, bool].new()
+        defer dirty_pids.drop()
+        let mut ppos: i64 = 0
+        while ppos < ptotal {
+            let Some((pid_u32, p1)) = qbuild_rp_read_u32(pbase, ppos, ptotal) else { break }
+            let Some((key, p2)) = qbuild_rp_read_str(pending_buf, pbase, p1, ptotal) else { break }
+            ppos = p2
+            let pid = qdb_i64(pid_u32)
+            if pid < 0 || pid >= db.pkg_exports.len() { continue }
+            let mut pe = db.pkg_exports.index_get(pid)
+            if !pe.has_exports { continue }
+            pe.exports.access_keys.push(key)
+            let mut pes = db.pkg_exports
+            pes.index_set(pid, pe)
+            let _ = dirty_pids.insert(pid_u32, true)
+        }
+        let mut di_p: i64 = 0
+        while di_p < dirty_pids.iter_len() {
+            let pid_u32 = dirty_pids.iter_get(di_p).key
+            di_p += 1
+            let pid = qdb_i64(pid_u32)
+            let mut pe = db.pkg_exports.index_get(pid)
+            let new_digest = pe.exports.compute_digest()
+            pe.exports.exports_digest = new_digest
+            pe.meta.value_digest = new_digest
+            let mut pes = db.pkg_exports
+            pes.index_set(pid, pe)
+            let _ = updated_exports.insert(pid_u32, new_digest)
+        }
+        if !updated_exports.is_empty() {
+            for p_idx in 0..db.pkgs.len() {
+                if p_idx < db.pkg_exports.len() && db.pkg_exports.index_get(p_idx).has_exports {
+                    let mut pe_deps = db.pkg_exports.index_get(p_idx).meta.deps
+                    for di in 0..pe_deps.len() {
+                        let mut dep = pe_deps.index_get(di)
+                        if dep.key.kind == QK_PKG_EXPORTS {
+                            if let Some(nd) = updated_exports.get(dep.key.id) {
+                                dep.digest = nd
+                                pe_deps.index_set(di, dep)
+                            }
+                        }
+                    }
+                }
+                if p_idx < db.pkg_hirs.len() && db.pkg_hirs.index_get(p_idx).has_hir {
+                    let mut he_deps = db.pkg_hirs.index_get(p_idx).meta.deps
+                    for di in 0..he_deps.len() {
+                        let mut dep = he_deps.index_get(di)
+                        if dep.key.kind == QK_PKG_EXPORTS {
+                            if let Some(nd) = updated_exports.get(dep.key.id) {
+                                dep.digest = nd
+                                he_deps.index_set(di, dep)
+                            }
+                        }
+                    }
+                }
+                if p_idx < db.pkg_artifacts.len() && db.pkg_artifacts.index_get(p_idx).has_artifact {
+                    let mut ae_deps = db.pkg_artifacts.index_get(p_idx).meta.deps
+                    for di in 0..ae_deps.len() {
+                        let mut dep = ae_deps.index_get(di)
+                        if dep.key.kind == QK_PKG_EXPORTS {
+                            if let Some(nd) = updated_exports.get(dep.key.id) {
+                                dep.digest = nd
+                                ae_deps.index_set(di, dep)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Ok(diag)
 }
 
-fn qbuild_persist_and_audit_coherence_inner(db: QueryDb, graph: QbuildGraphInfo) -> Result[String, String] {
+fn qbuild_persist_and_audit_coherence_inner(db: QueryDb, graph: QbuildGraphInfo,
+                                            pending_buf: DomainBytes) -> Result[String, String] {
     let (pkg_id_map, root_ns_map) = qbuild_build_pkg_maps(db)
     defer pkg_id_map.drop()
     defer root_ns_map.drop()
@@ -6495,8 +6645,6 @@ fn qbuild_persist_and_audit_coherence_inner(db: QueryDb, graph: QbuildGraphInfo)
     defer defining_idx.drop()
     let all_recs = DomainVec[SivImplRecord].new()
     defer all_recs.drop()
-    let updated_exports = DomainMap[u32, u64].new()
-    defer updated_exports.drop()
     let mut has_any_ext = false
     for pid_u32 in graph.topo_order {
         let pid = qdb_i64(pid_u32)
@@ -6547,30 +6695,23 @@ fn qbuild_persist_and_audit_coherence_inner(db: QueryDb, graph: QbuildGraphInfo)
             }
             file_paths.drop()
             file_contents.drop()
-            // Persist canonical local records AND recompute export digest BEFORE cache flush.
+            // Stage canonical local records into heap-owned `pending_buf`; caller applies them
+            // into `db.pkg_exports` outside `coh_region` and recomputes digests before cache flush.
             if local_recs.len() > 0 && pid < db.pkg_exports.len() && db.pkg_exports.index_get(pid).has_exports {
-                let mut pe = db.pkg_exports.index_get(pid)
-                let existing = DomainMap[String, bool].with_capacity(pe.exports.access_keys.len() + 1)
+                let pe = db.pkg_exports.index_get(pid)
+                let existing = DomainMap[String, bool].with_capacity(pe.exports.access_keys.len() + local_recs.len() + 1)
                 for ek in pe.exports.access_keys {
                     if starts_with(ek, "#siv_coh.") { let _ = existing.insert(ek, true) }
                 }
-                let mut changed = false
                 for lr in local_recs {
                     let key = "#siv_coh." + siv_record_to_json(lr)
                     if !existing.contains(key) {
-                        pe.exports.access_keys.push(key)
-                        changed = true
+                        let _ = existing.insert(key, true)
+                        qbuild_rp_put_u32(pending_buf, pid_u32)?
+                        qbuild_rp_put_str(pending_buf, key)?
                     }
                 }
                 existing.drop()
-                if changed {
-                    let new_digest = pe.exports.compute_digest()
-                    pe.exports.exports_digest = new_digest
-                    pe.meta.value_digest = new_digest
-                    let mut pes = db.pkg_exports
-                    pes.index_set(pid, pe)
-                    let _ = updated_exports.insert(pid_u32, new_digest)
-                }
             }
             for lr in local_recs {
                 if !defining_idx.contains(lr.canonical_impl_id) {
@@ -6593,46 +6734,6 @@ fn qbuild_persist_and_audit_coherence_inner(db: QueryDb, graph: QbuildGraphInfo)
                     defining_recs.push(rec_dec)
                 }
                 all_recs.push(rec_dec)
-            }
-        }
-    }
-    if !updated_exports.is_empty() {
-        for p_idx in 0..db.pkgs.len() {
-            if p_idx < db.pkg_exports.len() && db.pkg_exports.index_get(p_idx).has_exports {
-                let mut pe_deps = db.pkg_exports.index_get(p_idx).meta.deps
-                for di in 0..pe_deps.len() {
-                    let mut dep = pe_deps.index_get(di)
-                    if dep.key.kind == QK_PKG_EXPORTS {
-                        if let Some(nd) = updated_exports.get(dep.key.id) {
-                            dep.digest = nd
-                            pe_deps.index_set(di, dep)
-                        }
-                    }
-                }
-            }
-            if p_idx < db.pkg_hirs.len() && db.pkg_hirs.index_get(p_idx).has_hir {
-                let mut he_deps = db.pkg_hirs.index_get(p_idx).meta.deps
-                for di in 0..he_deps.len() {
-                    let mut dep = he_deps.index_get(di)
-                    if dep.key.kind == QK_PKG_EXPORTS {
-                        if let Some(nd) = updated_exports.get(dep.key.id) {
-                            dep.digest = nd
-                            he_deps.index_set(di, dep)
-                        }
-                    }
-                }
-            }
-            if p_idx < db.pkg_artifacts.len() && db.pkg_artifacts.index_get(p_idx).has_artifact {
-                let mut ae_deps = db.pkg_artifacts.index_get(p_idx).meta.deps
-                for di in 0..ae_deps.len() {
-                    let mut dep = ae_deps.index_get(di)
-                    if dep.key.kind == QK_PKG_EXPORTS {
-                        if let Some(nd) = updated_exports.get(dep.key.id) {
-                            dep.digest = nd
-                            ae_deps.index_set(di, dep)
-                        }
-                    }
-                }
             }
         }
     }
@@ -6867,20 +6968,35 @@ fn qbuild_install_artifact(dir: String, tmp: String, output: String, e: Artifact
     defer fs.destroy()
     let out_name = scan_path_basename(output)
     let side_name = out_name + QBUILD_EVIDENCE_SUFFIX
+    let sym_name = out_name + ".kova_sym"
     let stage_name = scan_path_basename(dir)
-    if out_name == ".prev-artifact.bak" || out_name == ".prev-evidence.bak" ||
-       side_name == ".prev-artifact.bak" || side_name == ".prev-evidence.bak" {
+    if out_name == ".prev-artifact.bak" || out_name == ".prev-evidence.bak" || out_name == ".prev-kovasym.bak" ||
+       side_name == ".prev-artifact.bak" || side_name == ".prev-evidence.bak" || side_name == ".prev-kovasym.bak" ||
+       sym_name == ".prev-artifact.bak" || sym_name == ".prev-evidence.bak" || sym_name == ".prev-kovasym.bak" {
         return Err("output name conflicts with publication backup: " + output)
     }
+    let staged_sym = tmp + ".kova_sym"
+    let has_staged_sym = !llvm_only && bundle.is_none() && scan_file_exists(staged_sym)
     let out_backup = stage_name + "/.prev-artifact.bak"
     let side_backup = stage_name + "/.prev-evidence.bak"
+    let sym_backup = stage_name + "/.prev-kovasym.bak"
     let had_sidecar = fs.exists(side_name)
     let had_output = fs.exists(out_name)
+    let had_sym = has_staged_sym && fs.exists(sym_name)
     if had_sidecar {
         fs.rename(side_name, side_backup) catch { return Err("cannot back up prior evidence: " + sidecar) }
     }
+    if had_sym {
+        fs.rename(sym_name, sym_backup) catch {
+            if had_sidecar {
+                fs.rename(side_backup, side_name) catch { return Err("cannot restore prior evidence from " + dir + "/.prev-evidence.bak") }
+            }
+            return Err("cannot back up prior symbol table: " + output + ".kova_sym")
+        }
+    }
     if had_output {
         fs.rename(out_name, out_backup) catch {
+            if had_sym { fs.rename(sym_backup, sym_name) catch {} }
             if had_sidecar {
                 fs.rename(side_backup, side_name) catch { return Err("cannot restore prior evidence from " + dir + "/.prev-evidence.bak") }
             }
@@ -6889,6 +7005,7 @@ fn qbuild_install_artifact(dir: String, tmp: String, output: String, e: Artifact
     }
     let installed: Option[QueryFileStat] = if bundle.is_some() {
         fs.rename(stage_name + "/" + out_name, out_name) catch {
+            if had_sym { fs.rename(sym_backup, sym_name) catch {} }
             if !qbuild_rollback_artifact(fs, out_name, side_name, out_backup, side_backup, had_output, had_sidecar, false) {
                 return Err("cannot restore prior artifact and evidence after bundle install failure; backups in " + dir)
             }
@@ -6897,6 +7014,7 @@ fn qbuild_install_artifact(dir: String, tmp: String, output: String, e: Artifact
         None
     } else {
         qbuild_atomic_install_output(dir, tmp, output) catch err {
+            if had_sym { fs.rename(sym_backup, sym_name) catch {} }
             if !qbuild_rollback_artifact(fs, out_name, side_name, out_backup, side_backup, had_output, had_sidecar, false) {
                 return Err("cannot restore prior artifact and evidence after install failure; backups in " + dir + ": " + err)
             }
@@ -6905,14 +7023,28 @@ fn qbuild_install_artifact(dir: String, tmp: String, output: String, e: Artifact
     }
     if record {
         let _ = qbuild_atomic_install_output(dir, staged, sidecar) catch err {
+            if had_sym { fs.rename(sym_backup, sym_name) catch {} }
             if !qbuild_rollback_artifact(fs, out_name, side_name, out_backup, side_backup, had_output, had_sidecar, true) {
                 return Err("cannot restore prior artifact and evidence after evidence install failure; backups in " + dir + ": " + err)
             }
             return Err(err)
         }
     }
+    if has_staged_sym {
+        let _ = qbuild_atomic_install_output(dir, staged_sym, output + ".kova_sym") catch err {
+            let mut sym_rb_ok = true
+            fs.remove_all(sym_name) catch { sym_rb_ok = false }
+            if had_sym { fs.rename(sym_backup, sym_name) catch { sym_rb_ok = false } }
+            if record { fs.remove_all(side_name) catch { sym_rb_ok = false } }
+            if !qbuild_rollback_artifact(fs, out_name, side_name, out_backup, side_backup, had_output, had_sidecar, true) || !sym_rb_ok {
+                return Err("cannot restore prior bundle after .kova_sym install failure; backups in " + dir + ": " + err)
+            }
+            return Err("cannot install .kova_sym for " + output + ": " + err)
+        }
+    }
     if had_output { fs.remove_all(out_backup) catch {} }
     if had_sidecar { fs.remove_all(side_backup) catch {} }
+    if had_sym { fs.remove_all(sym_backup) catch {} }
     return Ok(installed)
 }
 
@@ -7619,7 +7751,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         !(opt_level > 0 && release_symbols) && !no_cache && !str_eq(cas_root, "") &&
         !sess.noop_fastpath_disabled && cache_manifest
     let final_bin_tier_a_eligible = final_bin_eligible && !qbuild_want_split_dwarf(cfg_early) &&
-        !metadata && !inspect && !driver_has_option(plan, "--emit-sema-json") && !ends_with(input, ".bmeta")
+        !metadata && !inspect && !driver_has_option(plan, "--emit-sema-json") && !ends_with(input, ".bmeta") &&
+        driver_option(plan, "--pgo-layout") != Some("required")
     let graph_bin_key = if final_bin_tier_a_eligible {
         qbuild_final_bin_graph_key_fast(cas_root, compiler_exe, db, graph, cfg_early, link_kind_early, libraries_str, libc_mode) ?? { "" }
     } else { "" }
@@ -8354,6 +8487,87 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         frontend_arenas.clear()
         pair
     } else {
+        // Recover cleanly if a reach-plan miss encounters corrupt/missing lazy `.bpir` blobs.
+        if has_existing_reach_plan && !str_eq(qdb_cache_dir, "") {
+            let probe_locators = DomainMap[u32, QbuildLazyBpirLocator].new()
+            defer probe_locators.drop()
+            let corrupt_pids = DomainVec[u32].new()
+            defer corrupt_pids.drop()
+            for pid in graph.user_pkg_ids {
+                if qbuild_is_sysroot_pkg(db, pid) { continue }
+                let ae = db.pkg_artifacts.index_get(qdb_i64(pid))
+                if !ae.has_artifact || ae.cbpir_bytes.len() > 0 { continue }
+                let rec = db.pkgs.index_get(qdb_i64(pid))
+                let probe_res = qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest, probe_locators)
+                match probe_res {
+                    Ok(validated) => { validated.drop_if_owned() },
+                    Err(_) => {
+                        corrupt_pids.push(pid)
+                        if let Some(in_dig) = compute_pkg_cache_input_digest(db, pid) {
+                            let stem = cache_pkg_stem_for_test(rec.pkg_name, in_dig, db.config().target.test_package)
+                            let _ = unsafe { keel_remove_file(host_path_join(qdb_cache_dir, stem + ".bpir")) }
+                            let _ = unsafe { keel_remove_file(host_path_join(qdb_cache_dir, stem + ".exports")) }
+                        }
+                    },
+                }
+            }
+            if corrupt_pids.len() > 0 {
+                if sess.cgu_timings {
+                    let _ = stage1_stderr("[reach-plan] lazy-bpir recovery corrupt=" + i64_text(corrupt_pids.len()) + "\n")
+                }
+                for cpid in corrupt_pids {
+                    let ci = qdb_i64(cpid)
+                    let mut pe_c = db.pkg_exports.index_get(ci)
+                    pe_c.has_exports = false
+                    let mut pes_c = db.pkg_exports
+                    pes_c.index_set(ci, pe_c)
+                    let mut ae_c = db.pkg_artifacts.index_get(ci)
+                    ae_c.has_artifact = false
+                    ae_c.cbpir_digest = 0
+                    ae_c.cbpir_bytes = DomainBytes.new()
+                    let mut aes_c = db.pkg_artifacts
+                    aes_c.index_set(ci, ae_c)
+                }
+                let mut recov_opts = exec_opts
+                recov_opts.lazy_bpir = false
+                let recov_rep = execute_dag_incremental(db, recov_opts) catch err_msg {
+                    return qbuild_err(err_msg)
+                }
+                if recov_rep.total_errors > 0 {
+                    let mut wi: i64 = 0
+                    while wi < recov_rep.diagnostics.len() {
+                        let _ = stage1_stderr(recov_rep.diagnostics.index_get(wi) + "\n")
+                        wi += 1
+                    }
+                    recov_rep.destroy()
+                    return 1
+                }
+                let recov_coh = qbuild_persist_and_audit_coherence(db, graph) catch cerr {
+                    recov_rep.destroy()
+                    return qbuild_err(cerr)
+                }
+                if recov_coh != "" {
+                    recov_rep.destroy()
+                    return qbuild_err(recov_coh)
+                }
+                if need_artifacts && !has_pco_facts && recov_rep.recomputed_pkgs > 0 {
+                    let mut fi: i64 = 0
+                    while fi < recov_rep.pkgs.len() {
+                        let pr = recov_rep.pkgs.index_get(fi)
+                        fi += 1
+                        if !pr.was_green {
+                            let flush_region = ScopeArena.new_pass("qbuild.cache.flush")
+                            with (mem: flush_region.mgr()) {
+                                match flush_pkg_to_cache(qdb_cache_dir, db, pr.pkg_id) { Ok(_) => {}, Err(_) => {} }
+                            }
+                            flush_region.close()
+                        }
+                    }
+                }
+                rep.destroy()
+                rep = recov_rep
+            }
+        }
         // Cache writes, inspection and validation are finished. Materialize
         // persistent lazy BPIR locators so mixed eager/lazy builds can still
         // release frontend arenas early (preserving them only for post-run RTS).
@@ -8838,9 +9052,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             }
             if scan_file_exists(tmp_out + ".kprb") {
                 let _ = qbuild_atomic_install_output(stage_dir, tmp_out + ".kprb", output + ".kprb") catch { None }
-            }
-            if scan_file_exists(tmp_out + ".kova_sym") {
-                let _ = qbuild_atomic_install_output(stage_dir, tmp_out + ".kova_sym", output + ".kova_sym") catch { None }
             }
             st_res
         }
