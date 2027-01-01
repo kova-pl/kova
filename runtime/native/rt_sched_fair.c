@@ -6,6 +6,67 @@
 enum { NICE_0_WEIGHT = 1024, SLEEPER_BONUS_VNS = 50000 };
 
 typedef struct group group_t;
+
+/* One intrusive node per index. A zero slot means absent. Reserve space
+ * at publication so that settlement and native rollback cannot fail. */
+typedef struct {
+    void* owner;
+    uint64_t key, tie;
+    size_t slot;
+} node_t;
+
+typedef struct {
+    node_t** items;
+    size_t count, capacity;
+} heap_t;
+
+static bool reserve_heap(heap_t* h, size_t needed) {
+    if (needed <= h->capacity) return true;
+    size_t capacity = h->capacity ? 2 * h->capacity : 4;
+    node_t** items = realloc(h->items, (capacity + 1) * sizeof(*items));
+    if (!items) return false;
+    h->items = items;
+    h->capacity = capacity;
+    return true;
+}
+
+static bool less(node_t* a, node_t* b) {
+    return a->key < b->key || (a->key == b->key && a->tie < b->tie);
+}
+
+static void place(heap_t* h, size_t i, node_t* n) {
+    h->items[i] = n;
+    n->slot = i;
+}
+
+static void index_node(heap_t* h, node_t* n, void* owner, uint64_t key, uint64_t tie) {
+    size_t i = n->slot;
+    if (!owner) {
+        if (!i) return;
+        n->slot = 0;
+        if (i == h->count--) return;
+        n = h->items[h->count + 1];
+    } else {
+        if (i && n->key == key && n->tie == tie) return;
+        n->owner = owner;
+        n->key = key;
+        n->tie = tie;
+        if (!i) i = ++h->count;
+    }
+    while (i > 1 && less(n, h->items[i/2])) {
+        place(h, i, h->items[i/2]);
+        i /= 2;
+    }
+    while (2*i <= h->count) {
+        size_t j = 2*i;
+        if (j < h->count && less(h->items[j+1], h->items[j])) ++j;
+        if (!less(h->items[j], n)) break;
+        place(h, i, h->items[j]);
+        i = j;
+    }
+    place(h, i, n);
+}
+
 typedef struct {
     ready_task_t* item;
     uint64_t ns, sequence, generation;
@@ -42,7 +103,10 @@ struct group {
     /* Direct work competes with children here. The aggregate competes
      * with sibling groups one level up and includes all descendants. */
     entity_t self, aggregate;
-    uint64_t minimum_vruntime;
+    uint64_t minimum_vruntime, rebased, parent_rebase;
+    heap_t children;
+    size_t child_count;
+    node_t active_child, refill;
     uint64_t blocked_turn, next_refill, native_retry;
     unsigned cursor, cleanup_bps;
     size_t backlog[NONE];
@@ -82,6 +146,7 @@ struct fair_pool {
     group_t** table;
     size_t group_count, capacity, local_count;
     group_t* root;
+    heap_t refills;
     uint64_t turn;
     _Atomic size_t pending;
     worker_t worker[];
@@ -132,6 +197,7 @@ static void free_group(fair_pool_t* p, group_t* g) {
         }
         free(l);
     }
+    free(g->children.items);
     if (g->policy.shared) kova_credit_destroy(&g->policy);
     keel_task_aligned_free(g);
 }
@@ -145,6 +211,8 @@ void kova_fair_destroy(fair_pool_t* p) {
         free_group(p, g);
     }
     free(p->table);
+    free(p->refills.items);
+    free(p->root->children.items);
     keel_task_aligned_free(p->root);
     keel_lightlock_destroy(&p->gate);
     free(p);
@@ -248,7 +316,9 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
     keel_lightlock_lock(&p->gate);
     --parent->publishers;
     g = lookup(p, owner);
-    if (!g && grow_table(p)) {
+    if (!g && grow_table(p) && reserve_heap(&p->refills, p->group_count + 1) &&
+        reserve_heap(&parent->children, parent->child_count + 1)) {
+        ++parent->child_count;
         p->table[slot(p, owner, fresh->generation)] = fresh;
         ++p->group_count;
         fresh->next = p->groups;
@@ -306,23 +376,40 @@ static void rebase(entity_t* e, uint64_t baseline) {
     e->committed -= e->committed < baseline ? e->committed : baseline;
 }
 
-static void update_min(fair_pool_t* p, group_t* parent, entity_t* last) {
+static void index_child(group_t* g) {
+    index_node(&g->parent->children, &g->active_child, active(&g->aggregate) ? g : NULL,
+               effective(&g->aggregate), 0);
+}
+
+static void index_refill(fair_pool_t* p, group_t* g) {
+    if (!g->self.runnable) g->next_refill = UINT64_MAX;
+    bool queued = g->next_refill && g->next_refill != UINT64_MAX;
+    index_node(&p->refills, &g->refill, queued ? g : NULL, g->next_refill, 0);
+}
+
+static void update_min(group_t* parent, entity_t* last) {
     entity_t* self = &parent->self;
     uint64_t min = active(self) ? effective(self) : UINT64_MAX;
-    for (group_t* g = p->groups; g; g = g->next)
-        if (g->parent == parent && active(&g->aggregate) && effective(&g->aggregate) < min)
-            min = effective(&g->aggregate);
+    heap_t* children = &parent->children;
+    if (children->count && children->items[1]->key < min) min = children->items[1]->key;
     if (min == UINT64_MAX) min = effective(last);
     if (min > parent->minimum_vruntime) parent->minimum_vruntime = min;
     if (effective(last) < (UINT64_C(1) << 62)) return;
     uint64_t baseline = parent->minimum_vruntime;
     if (active(self) && self->committed < baseline) baseline = self->committed;
-    for (group_t* g = p->groups; g; g = g->next)
-        if (g->parent == parent && active(&g->aggregate) && g->aggregate.committed < baseline)
-            baseline = g->aggregate.committed;
+    for (size_t i = 1; i <= children->count; ++i) {
+        group_t* g = children->items[i]->owner;
+        if (g->aggregate.committed < baseline) baseline = g->aggregate.committed;
+    }
+    for (size_t i = 1; i <= children->count; ++i) children->items[i]->key -= baseline;
     rebase(self, baseline);
-    for (group_t* g = p->groups; g; g = g->next)
-        if (g->parent == parent) rebase(&g->aggregate, baseline);
+    /* Sleeping children catch up on activation without a history scan. */
+    parent->rebased += baseline;
+    for (size_t i = 1; i <= children->count; ++i) {
+        group_t* g = children->items[i]->owner;
+        rebase(&g->aggregate, baseline);
+        g->parent_rebase = parent->rebased;
+    }
     parent->minimum_vruntime -= baseline;
 }
 
@@ -332,12 +419,14 @@ static void reserve_entity(entity_t* e, uint64_t ns, uint32_t weight) {
     e->reserved += virtual_ns(ns, weight);
 }
 
-static void settle_entity(fair_pool_t* p, group_t* parent, entity_t* e, uint32_t weight,
-                          uint64_t reserved, uint64_t actual) {
+static void settle_entity(group_t* g, bool aggregate, uint64_t reserved, uint64_t actual) {
+    entity_t* e = aggregate ? &g->aggregate : &g->self;
+    uint32_t weight = g->weight;
     --e->running;
     e->reserved -= virtual_ns(reserved, weight);
     if (actual != UINT64_MAX) e->committed += virtual_ns(actual, weight);
-    update_min(p, parent, e);
+    if (aggregate) index_child(g);
+    update_min(aggregate ? g->parent : g, e);
 }
 
 static void mark(local_t* l) {
@@ -623,8 +712,12 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
         atomic_store_explicit(&worker->published_groups, worker->count, memory_order_relaxed);
     }
     activate(&g->self, g->minimum_vruntime);
-    for (group_t* a = g; a != p->root; a = a->parent)
+    for (group_t* a = g; a != p->root; a = a->parent) {
+        rebase(&a->aggregate, a->parent->rebased - a->parent_rebase);
+        a->parent_rebase = a->parent->rebased;
         activate(&a->aggregate, a->parent->minimum_vruntime);
+        index_child(a);
+    }
     kova_queue_transition(hot, KOVA_QUEUE_NONE, KOVA_QUEUE_GROUP);
     if (hot && !hot->ready_since_ns) hot->ready_since_ns = now;
     if (!g->backlog[lane]++) {
@@ -731,6 +824,7 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
         group_t* g = l->group;
         claim_t c = {.group = g};
         if (!select_lane(p, w, &l, now, !out, &c)) {
+            index_refill(p, g);
             g->blocked_turn = p->turn;
             continue;
         }
@@ -746,8 +840,11 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
         dest->streak = c.lifo ? dest->streak + 1 : 0;
         c.chain_start = c.lifo ? q->lifo_start : now;
         reserve_entity(&g->self, c.lease.reserved_cpu_ns, g->weight);
-        for (group_t* a = g; a != p->root; a = a->parent)
+        index_refill(p, g);
+        for (group_t* a = g; a != p->root; a = a->parent) {
             reserve_entity(&a->aggregate, c.lease.reserved_cpu_ns, a->weight);
+            index_child(a);
+        }
         /* Transfer the sole queue reference directly to the destination
          * claim. No second publication, credit, or ready timestamp. */
         unsigned lane = c.lane;
@@ -817,6 +914,7 @@ static void account(fair_pool_t* p, claim_t c, uint64_t actual) {
             /* A parallelism denial has no token refill time. */
             g->native_retry = retry == UINT64_MAX ? now + KOVA_CPU_BASE_NS : retry;
             if (g->native_retry < g->next_refill) g->next_refill = g->native_retry;
+            index_refill(p, g);
             atomic_fetch_add_explicit(&p->pending, 1, memory_order_release);
         }
         unpublish_empty(p, l);
@@ -834,9 +932,9 @@ static void account(fair_pool_t* p, claim_t c, uint64_t actual) {
         int64_t d = charge(g->deficit[c.lane], c.lease.reserved_cpu_ns, 1, LIMIT);
         g->deficit[c.lane] = charge(d, cpu, -1, LIMIT);
     }
-    settle_entity(p, g, &g->self, g->weight, c.lease.reserved_cpu_ns, actual);
+    settle_entity(g, false, c.lease.reserved_cpu_ns, actual);
     for (group_t* a = g; a != p->root; a = a->parent)
-        settle_entity(p, a->parent, &a->aggregate, a->weight, c.lease.reserved_cpu_ns, actual);
+        settle_entity(a, true, c.lease.reserved_cpu_ns, actual);
     keel_lightlock_unlock(&p->gate);
 }
 
@@ -919,8 +1017,7 @@ uint64_t kova_fair_next_refill(ws_worker_t* w, uint64_t now) {
     uint64_t when = UINT64_MAX;
     if (!p || !atomic_load(&p->pending)) return when;
     keel_lightlock_lock(&p->gate);
-    for (group_t* g = p->groups; g; g = g->next)
-        if (g->self.runnable && g->next_refill && g->next_refill < when) when = g->next_refill;
+    if (p->refills.count) when = p->refills.items[1]->key;
     keel_lightlock_unlock(&p->gate);
     return when < now ? now : when;
 }

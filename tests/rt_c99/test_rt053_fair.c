@@ -517,6 +517,31 @@ static void pinned_deadline_credit(void) {
     teardown(&f);
 }
 
+static void refill_order(void) {
+    fixture_t f = {0};
+    setup(&f);
+    managed_t tasks[4] = {0};
+    for (unsigned i = 0; i < 2; ++i) {
+        kova_resource_group_t* g = f.g+i+1;
+        g->deadline_rate_ns = 1000000 * (i+1);
+        init_task(tasks+i, g, 0, 1, false);
+        init_task(tasks+i+2, g, 0, 2, false);
+        CHECK(kova_fair_ingest(f.w+i, sl_item(&tasks[i].task), 1));
+        CHECK(turn(f.w, 1, 50000) == sl_item(&tasks[i].task));
+    }
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(kova_fair_ingest(f.w+i, sl_item(&tasks[i+2].task), 50001));
+    kova_run_lease_t lease;
+    CHECK(!kova_fair_take(f.w, 50001, &lease));
+    uint64_t first = kova_fair_next_refill(f.w, 50001);
+    CHECK(first != UINT64_MAX && turn(f.w, first, 1000) == sl_item(&tasks[3].task));
+    uint64_t second = kova_fair_next_refill(f.w, first);
+    CHECK(second > first && second != UINT64_MAX);
+    CHECK(turn(f.w, second, 1000) == sl_item(&tasks[2].task));
+    CHECK(kova_fair_next_refill(f.w, second) == UINT64_MAX);
+    teardown(&f);
+}
+
 static void deadline_rate(void) {
     fixture_t f = {0};
     setup(&f);
@@ -727,6 +752,7 @@ int main(void) {
     CHECK(!kova_lifo_budget(0, 1, 20001));
     bandwidth();
     pinned_deadline_credit();
+    refill_order();
     deadline_rate();
     deadline_pages();
     promotion();
