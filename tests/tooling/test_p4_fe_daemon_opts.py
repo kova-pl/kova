@@ -34,6 +34,27 @@ class FrontendDaemonTests(unittest.TestCase):
                                     capture_output=True, timeout=240)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_token_columns(self):
+        self.probe("""package probe
+import stage1.kova_syntax_arena.{SyntaxTokenStream}
+
+fn main() -> i64 {
+    let stream = SyntaxTokenStream.new("generated.kova")
+    let alias = stream
+    stream.push_with_len(-1, "synth", 2147483647, -1, -2147483648, -1)
+    alias.push_with_len(2147483648, "x", 4294967295, 2147483648, 5000000000, 3000000000)
+    stream.push(5, "é", 7, 8, -2147483649)
+    if stream.len() != 3 || alias.kinds.index_get(0) != -1 { return 1 }
+    if stream.lines.index_get(0) != 2147483647 || stream.cols.index_get(0) != -1 { return 2 }
+    if stream.offsets.index_get(0) != -2147483648 || stream.lengths.index_get(0) != 0 { return 3 }
+    if stream.kinds.index_get(1) != 2147483648 || stream.lines.index_get(1) != 4294967295 { return 4 }
+    if stream.cols.index_get(1) != 2147483648 || stream.offsets.index_get(1) != 5000000000 { return 5 }
+    if stream.lengths.index_get(1) != 3000000000 || alias.lengths.index_get(2) != 2 { return 6 }
+    if alias.offsets.index_get(2) != -2147483649 || alias.texts.index_get(2) != "é" { return 7 }
+    return 0
+}
+""")
+
     def test_flight_digest(self):
         # Compile the private production encoder without linking the daemon entry point.
         file = (ROOT / "compiler/daemon_singleflight.kova").read_text()
