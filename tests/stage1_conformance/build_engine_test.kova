@@ -272,6 +272,44 @@ fn test_engine_execution(cache: BuildCas, root: String) {
     let corrupt_retry = engine_test_ok(build_engine_run(engine, cache, "binary", execute))
     assert_msg(!corrupt_retry.index_get(1).hit, "corrupt envelope recompiles"); build_engine_results_destroy(corrupt_retry); engine_test_counts(calls, 8, 12, 12)
 }
+fn test_engine_additive_options() {
+    // Additive bool feature merged to true via build_options_merge must accept consumer requesting false.
+    let a = engine_test_manifest("Mod {name: \"a\", deps: {lib: {path: \"lib\", options: {enabled: false}}}}")
+    let b = engine_test_manifest("Mod {name: \"b\", deps: {lib: {path: \"lib\", options: {enabled: true}}}}")
+    let lib = engine_test_manifest("Mod {name: \"lib\"}")
+    defer build_manifest_destroy(a); defer build_manifest_destroy(b); defer build_manifest_destroy(lib)
+    let empty_opts = build_options_new(); defer build_options_destroy(empty_opts)
+    let lib_opts = build_options_new(); defer build_options_destroy(lib_opts)
+    engine_test_void(build_feature_declare(lib_opts, "enabled", false))
+    let reqs = Vec[BuildOptionRequest].new(); defer reqs.drop()
+    reqs.push(BuildOptionRequest { name: "enabled", value: BuildOptionValue.Bool(false) })
+    reqs.push(BuildOptionRequest { name: "enabled", value: BuildOptionValue.Bool(true) })
+    engine_test_void(build_options_merge(lib_opts, reqs))
+    let engine = engine_test_ok(build_engine_new("compiler-v1", "aarch64-apple-darwin", false, "", "none", false)); defer build_engine_destroy(engine)
+    let lib_id = engine_test_ok(build_engine_add(engine, lib, lib_opts, build_blake3_hex("lib-add"), false))
+    let a_id = engine_test_ok(build_engine_add(engine, a, empty_opts, build_blake3_hex("a-add"), false))
+    let b_id = engine_test_ok(build_engine_add(engine, b, empty_opts, build_blake3_hex("b-add"), false))
+    let plan = engine_test_ok(build_engine_plan(engine, "")); defer build_plan_destroy(plan)
+    assert_eq(plan.order.len(), 3)
+    assert_eq(plan.order.index_get(0), lib_id)
+    assert_eq(plan.batches.len(), 2)
+    assert_eq(plan.batches.index_get(0).len(), 1)
+    assert_eq(plan.batches.index_get(1).len(), 2)
+    assert_msg((plan.order.index_get(1) == a_id && plan.order.index_get(2) == b_id) || (plan.order.index_get(1) == b_id && plan.order.index_get(2) == a_id), "both consumers scheduled after lib")
+    // Reverse conflict on additive feature: current=false while consumer b requests true.
+    engine_test_void(build_option_apply(lib_opts, "enabled", BuildOptionValue.Bool(false)))
+    engine_test_error(build_engine_plan(engine, ""), "dependency option conflict for `lib.enabled`")
+    // Non-additive bool option: current=true while consumer requests false still conflicts.
+    let strict_consumer = engine_test_manifest("Mod {name: \"strict_app\", deps: {lib: {path: \"lib\", options: {strict: false}}}}")
+    defer build_manifest_destroy(strict_consumer)
+    let strict_opts = build_options_new(); defer build_options_destroy(strict_opts)
+    let tags = Vec[String].new()
+    engine_test_void(build_option_declare(strict_opts, BuildOptionDef { name: "strict", description: "", default_value: BuildOptionValue.Bool(true), current_value: BuildOptionValue.Bool(true), enum_tags: tags, additive: false }))
+    let engine2 = engine_test_ok(build_engine_new("compiler-v1", "aarch64-apple-darwin", false, "", "none", false)); defer build_engine_destroy(engine2)
+    let _l2 = engine_test_ok(build_engine_add(engine2, lib, strict_opts, build_blake3_hex("lib-strict"), false))
+    let _c2 = engine_test_ok(build_engine_add(engine2, strict_consumer, empty_opts, build_blake3_hex("strict-app"), false))
+    engine_test_error(build_engine_plan(engine2, ""), "dependency option conflict for `lib.strict`")
+}
 fn main() -> i64 {
     let arena = ArenaMgr.create(ByteSize.b(33554432)); defer arena.destroy()
     with (mem: arena) {
@@ -279,7 +317,7 @@ fn main() -> i64 {
         defer { let _removed = unsafe { keel_remove_dir(root) } }
         let cache = engine_test_ok(build_cas_open(root)); defer build_cas_close(cache)
         test_engine_cache_query(cache)
-        test_engine_manifests(); test_engine_planning(); test_engine_lazy_requirements(cache); test_engine_keys()
+        test_engine_manifests(); test_engine_planning(); test_engine_additive_options(); test_engine_lazy_requirements(cache); test_engine_keys()
         test_engine_execution(cache, root)
     }
     println("build engine conformance PASS")

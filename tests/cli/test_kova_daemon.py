@@ -1033,5 +1033,198 @@ class KovaDaemonTests(unittest.TestCase):
         self.assertNotIn("daemon_unregister_session(", close_body)
 
 
+    def test_w50_dev_attach_delivers_all_ready_watch_paths_in_same_poll(self):
+        sock = self._sock("w50-multiwatch.sock")
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock))
+        start = subprocess.check_output(
+            [KOVA, "daemon", "start", "--socket", str(sock), "--idle-secs", "30", "--json"],
+            cwd=self.root, env=env, timeout=20,
+        )
+        digest = json.loads(start)["compiler_digest"].encode()
+        dir_a = self.root / "watch_multi_a"
+        dir_b = self.root / "watch_multi_b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        expected = {str(dir_a.resolve()), str(dir_b.resolve())}
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5.0)
+            conn.connect(str(sock))
+            conn.sendall(struct.pack("<IBBH", len(digest), 2, 1, 1) + digest)
+            n, version, tag, stream = struct.unpack("<IBBH", conn.recv(8, socket.MSG_WAITALL))
+            _ = conn.recv(n, socket.MSG_WAITALL)
+            self.assertEqual((version, tag, stream), (2, 2, 1))
+            req = json.dumps({
+                "protocol_version": 2,
+                "op": "dev_attach",
+                "session_id": "w50-multi",
+                "workspace_root": str(self.root.resolve()),
+                "watch_paths": [str(dir_a.resolve()), str(dir_b.resolve())],
+            }).encode()
+            conn.sendall(struct.pack("<IBBH", len(req), 2, 3, 1) + req)
+            n, version, tag, stream = struct.unpack("<IBBH", conn.recv(8, socket.MSG_WAITALL))
+            body = json.loads(conn.recv(n, socket.MSG_WAITALL))
+            self.assertEqual((version, tag, stream), (2, 2, 1), body)
+            self.assertTrue(body["ok"], body)
+
+            # Write both watched directories back-to-back so both WatchRoots become ready in one poll.
+            (dir_a / "a.kova").write_text("package a\n")
+            (dir_b / "b.kova").write_text("package b\n")
+
+            received = set()
+            deadline = time.monotonic() + 5.0
+            while len(received) < 2 and time.monotonic() < deadline:
+                n, version, tag, stream = struct.unpack("<IBBH", conn.recv(8, socket.MSG_WAITALL))
+                payload = conn.recv(n, socket.MSG_WAITALL).decode()
+                self.assertEqual((version, tag, stream), (2, 6, 1))
+                received.add(payload)
+            self.assertEqual(received, expected)
+
+    def test_w50_scheduler_rss_throttled_persists_and_est_mb_overflow_fail_closed(self):
+        # 1. Huge KOVA_DAEMON_HEAVY_JOB_EST_MB must fail-closed to heavy_limit == 1 (never overflow).
+        # Use two concurrent uncached multi-function builds so heavy_active >= 1 is reliably observed.
+        heavy_fns = "\n".join(f"fn work_{i}(x: i64) -> i64 {{ return x + {i} }}" for i in range(64))
+        for idx, huge_est in enumerate(("9000000000000", "18446744073709551615")):
+            sock = self._sock(f"w50-est-{idx}.sock")
+            est_cache = self.root / f"cache_est_{idx}"
+            est_cache.mkdir()
+            env = _clean_env(
+                est_cache,
+                KOVA_DAEMON="1",
+                KOVA_DAEMON_STRICT="1",
+                KOVA_DAEMON_SOCK=str(sock),
+                KOVA_DAEMON_HEAVY_SLOTS="3",
+                KOVA_DAEMON_MAX_RSS_MB="4096",
+                KOVA_DAEMON_HEAVY_JOB_EST_MB=huge_est,
+                KOVA_NO_CACHE="1",
+            )
+            start = subprocess.run(
+                [KOVA, "daemon", "start", "--socket", str(sock), "--idle-secs", "30", "--json"],
+                cwd=self.root, env=env, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(start.returncode, 0, start.stdout + start.stderr)
+            try:
+                proj_a = self._make_project(
+                    f"est_{idx}_a",
+                    heavy_fns + f"\nfn main() -> i64 {{ return work_63({idx}) - {idx + 63} }}\n",
+                )
+                proj_b = self._make_project(
+                    f"est_{idx}_b",
+                    heavy_fns + f"\nfn main() -> i64 {{ return work_62({idx}) - {idx + 62} }}\n",
+                )
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fa = pool.submit(
+                        subprocess.run,
+                        [KOVA, "build", str(proj_a), "-o", str(proj_a / "bin_a")],
+                        cwd=proj_a, env=env, text=True, capture_output=True, timeout=120,
+                    )
+                    fb = pool.submit(
+                        subprocess.run,
+                        [KOVA, "build", str(proj_b), "-o", str(proj_b / "bin_b")],
+                        cwd=proj_b, env=env, text=True, capture_output=True, timeout=120,
+                    )
+                    observed_limit = None
+                    deadline = time.monotonic() + 20.0
+                    while time.monotonic() < deadline and not (fa.done() and fb.done()):
+                        st = _uds_rpc(sock, {"op": "status", "protocol_version": 2})
+                        if st.get("heavy_active", 0) >= 1:
+                            observed_limit = st.get("heavy_limit")
+                            break
+                        time.sleep(0.01)
+                    ra = fa.result(timeout=120)
+                    rb = fb.result(timeout=120)
+                self.assertEqual(ra.returncode, 0, ra.stdout + ra.stderr)
+                self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+                self.assertIsNotNone(
+                    observed_limit,
+                    f"failed to observe heavy_active >= 1 for huge est_mb={huge_est}",
+                )
+                self.assertEqual(
+                    observed_limit,
+                    1,
+                    f"huge est_mb={huge_est} must clamp heavy_limit to 1",
+                )
+            finally:
+                subprocess.run(
+                    [KOVA, "daemon", "stop", "--socket", str(sock)],
+                    cwd=self.root, env=env, capture_output=True, timeout=10,
+                )
+
+        # 2. High-watermark RSS throttling (>= 85% watermark, < 100% hard exit) must persist rss_throttled > 0.
+        # Measure baseline daemon RSS on this host so KOVA_DAEMON_MAX_RSS_MB lands in the [85%, 100%) band.
+        sock_probe = self._sock("w50-rss-probe.sock")
+        env_probe = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock_probe))
+        probe_out = subprocess.check_output(
+            [KOVA, "daemon", "start", "--socket", str(sock_probe), "--idle-secs", "30", "--json"],
+            cwd=self.root, env=env_probe, text=True, timeout=30,
+        )
+        rss_bytes = 0
+        try:
+            probe_pid = json.loads(probe_out)["pid"]
+            statm = Path(f"/proc/{probe_pid}/statm")
+            if statm.exists():
+                rss_pages = int(statm.read_text().split()[1])
+                rss_bytes = rss_pages * os.sysconf("SC_PAGE_SIZE")
+            else:
+                ps_out = subprocess.run(
+                    ["ps", "-o", "rss=", "-p", str(probe_pid)],
+                    text=True, capture_output=True, timeout=10,
+                )
+                if ps_out.returncode == 0 and ps_out.stdout.strip().isdigit():
+                    rss_bytes = int(ps_out.stdout.strip()) * 1024
+        finally:
+            subprocess.run(
+                [KOVA, "daemon", "stop", "--socket", str(sock_probe)],
+                cwd=self.root, env=env_probe, capture_output=True, timeout=10,
+            )
+        if rss_bytes > 0:
+            rss_mb = max(1, (rss_bytes + 1048575) // 1048576)
+            # Pick watermark_mb such that rss_bytes >= 0.85 * watermark and rss_bytes <= watermark.
+            # Example: rss_mb=20 -> watermark_mb=21 (85% = 17.85 MiB <= 20 MiB <= 21 MiB).
+            watermark_mb = max(rss_mb + 1, int(rss_mb / 0.92))
+            if rss_bytes < int(watermark_mb * 1048576 * 85 // 100):
+                watermark_mb = rss_mb
+        else:
+            watermark_mb = 16
+        sock_rss = self._sock("w50-rss.sock")
+        env_rss = _clean_env(
+            self.cache,
+            KOVA_DAEMON="1",
+            KOVA_DAEMON_STRICT="1",
+            KOVA_DAEMON_SOCK=str(sock_rss),
+            KOVA_DAEMON_HEAVY_SLOTS="3",
+            KOVA_DAEMON_MAX_RSS_MB=str(watermark_mb),
+        )
+        start_rss = subprocess.run(
+            [KOVA, "daemon", "start", "--socket", str(sock_rss), "--idle-secs", "30", "--json"],
+            cwd=self.root, env=env_rss, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(start_rss.returncode, 0, start_rss.stdout + start_rss.stderr)
+        try:
+            p_a = self._make_project("rss_a", "fn main() -> i64 { return 1 }\n")
+            p_b = self._make_project("rss_b", "fn main() -> i64 { return 2 }\n")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fa = pool.submit(
+                    subprocess.run,
+                    [KOVA, "build", str(p_a), "-o", str(p_a / "a_bin")],
+                    cwd=p_a, env=env_rss, text=True, capture_output=True, timeout=120,
+                )
+                fb = pool.submit(
+                    subprocess.run,
+                    [KOVA, "build", str(p_b), "-o", str(p_b / "b_bin")],
+                    cwd=p_b, env=env_rss, text=True, capture_output=True, timeout=120,
+                )
+                ra = fa.result(timeout=120)
+                rb = fb.result(timeout=120)
+            self.assertEqual(ra.returncode, 0, ra.stdout + ra.stderr)
+            self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+            st_after = _uds_rpc(sock_rss, {"op": "status", "protocol_version": 2})
+            self.assertGreater(st_after.get("rss_throttled", 0), 0, st_after)
+        finally:
+            subprocess.run(
+                [KOVA, "daemon", "stop", "--socket", str(sock_rss)],
+                cwd=self.root, env=env_rss, capture_output=True, timeout=10,
+            )
+
 if __name__ == "__main__":
     unittest.main()

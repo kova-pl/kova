@@ -255,9 +255,42 @@ fn cas_options_test_cas() {
     let Some(empty_hit) = cas_options_ok(build_cas_get(other, empty_key)) else { assert_msg(false, "empty CAS miss"); return }; defer empty_hit.drop()
     assert_eq(empty_hit.len(), 0)
 }
+fn cas_options_test_cache_dir_split() {
+    // Pure cross-platform split matrix (Windows rules tested deterministically on POSIX CI).
+    let s1 = cas_options_ok(build_cache_split_parent("C:\\Users\\me\\.cache\\kova", true))
+    assert_msg(s1.clean == "C:\\Users\\me\\.cache\\kova" && s1.parent == "C:\\Users\\me\\.cache" && s1.leaf == "kova", "win backslash path")
+    let s2 = cas_options_ok(build_cache_split_parent("C:/new_cache", true))
+    assert_msg(s2.clean == "C:/new_cache" && s2.parent == "C:/" && s2.leaf == "new_cache", "win drive child keeps root slash")
+    cas_options_bad(build_cache_split_parent("C:/", true), "cannot open global cache root")
+    cas_options_bad(build_cache_split_parent("C:\\", true), "cannot open global cache root")
+    let s3 = cas_options_ok(build_cache_split_parent("C:/a/b/", true))
+    assert_msg(s3.clean == "C:/a/b" && s3.parent == "C:/a" && s3.leaf == "b", "win trailing slash")
+    let s4 = cas_options_ok(build_cache_split_parent("//server/share/sub", true))
+    assert_msg(s4.clean == "//server/share/sub" && s4.parent == "//server/share" && s4.leaf == "sub", "win UNC slash")
+    cas_options_bad(build_cache_split_parent("//server/share", true), "cannot open global cache root")
+    cas_options_bad(build_cache_split_parent("//server/share/", true), "cannot open global cache root")
+    let s5 = cas_options_ok(build_cache_split_parent("\\\\server\\share\\sub", true))
+    assert_msg(s5.clean == "\\\\server\\share\\sub" && s5.parent == "\\\\server\\share" && s5.leaf == "sub", "win UNC backslash")
+    cas_options_bad(build_cache_split_parent("\\\\server\\share", true), "cannot open global cache root")
+    let s6 = cas_options_ok(build_cache_split_parent("/tmp/cache/", false))
+    assert_msg(s6.clean == "/tmp/cache" && s6.parent == "/tmp" && s6.leaf == "cache", "posix trailing slash")
+    let s7 = cas_options_ok(build_cache_split_parent("kova.lock", false))
+    assert_msg(s7.clean == "kova.lock" && s7.parent == "." && s7.leaf == "kova.lock", "relative path")
+    cas_options_bad(build_cache_split_parent("/", false), "cannot open global cache root")
+    cas_options_bad(build_cache_split_parent(".", false), "cannot open global cache root")
+    cas_options_bad(build_cache_split_parent("", false), "cannot open global cache root")
+    // Real filesystem multi-level directory creation with trailing slash.
+    let tmp = unsafe { keel_make_temp_dir("cas-dir-split-") }
+    assert_msg(tmp != "", "temp dir for build_cache_directory")
+    defer { let _rm = unsafe { keel_remove_dir(tmp) } }
+    let nested_fs = cas_options_ok(build_cache_directory(tmp + "/nested/deep/cache/"))
+    defer nested_fs.destroy()
+    cas_options_void(nested_fs.write_atomic("probe.txt", "ok"))
+    assert_msg(cas_options_ok(nested_fs.read_to_string("probe.txt", 1024)) == "ok", "nested trailing-slash cache writable")
+}
 fn main() -> i64 {
     let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
-    with (mem: arena) { cas_options_test_hash(); cas_options_test_merge(); cas_options_test_validation(); cas_options_test_codec(); cas_options_test_cas(); cas_options_test_legacy() }
+    with (mem: arena) { cas_options_test_hash(); cas_options_test_merge(); cas_options_test_validation(); cas_options_test_codec(); cas_options_test_cas(); cas_options_test_cache_dir_split(); cas_options_test_legacy() }
     println("build CAS and options conformance PASS")
     return 0
 }
