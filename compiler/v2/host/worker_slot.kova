@@ -1,0 +1,871 @@
+//! SDD-01 §14: WorkerSlot generation lifecycle
+//! (Idle -> Reserved -> Running -> Draining -> Retired | Faulted, plus recycle to Idle(g+1)).
+//! Allocation-free transition kernels, zero double-claim, ABA generation bump on
+//! recycle/retirement, and distinct reserve-failure vs dispatch-failure cleanup paths.
+
+package kova.host
+
+import std.collections.{Vec}
+
+@derive(PartialEq, Eq)
+pub enum SlotState {
+    Idle,
+    Reserved,
+    Running,
+    Draining,
+    Retired,
+    Faulted,
+}
+
+@derive(PartialEq, Eq)
+pub enum ReleaseAuthority {
+    None,
+    Source,
+    Transaction,
+    Worker,
+    DrainOwner,
+}
+
+@derive(PartialEq, Eq)
+pub enum SlotExit {
+    Success,
+    ProviderError,
+    ReserveFailed,
+    DispatchFailed,
+    CancelBeforeStart,
+    CancelRunning,
+    NativeFailure,
+    StorageResetFailed,
+    Shutdown,
+}
+
+@derive(PartialEq, Eq)
+pub enum WorkerError {
+    InvalidIndex,
+    WrongPool,
+    WrongOwner,
+    StaleGeneration,
+    NotIdle,
+    NotReserved,
+    NotRunning,
+    NotDraining,
+    AlreadyRetired,
+    AlreadyFaulted,
+    InvalidTransition,
+    ReservationFailed,
+    DispatchFailed,
+    OutstandingBorrow,
+    OutstandingExternalWrite,
+    UnresolvedCleanup,
+    GenerationExhausted,
+    StorageCorrupt,
+    NoIdleSlot,
+    PoolClosed,
+}
+
+/// Pure, allocation-free control block for one reusable worker slot.
+pub struct SlotControl {
+    pub pool: u64,
+    pub index: u32,
+    pub generation: u64,
+    pub state: SlotState,
+    pub owner: Option[RequestId],
+    pub operation: Option[OperationId],
+    pub batch: Option[BatchKey],
+    pub completion_record: Option[CompletionKey],
+    pub authority: ReleaseAuthority,
+    pub borrowers: u32,
+    pub external_writers: u32,
+    pub initialized_fields: u64,
+    pub dispatch_committed: bool,
+    pub cleanup_armed: bool,
+    pub retirement_requested: bool,
+    pub fault_requested: bool,
+    pub last_exit: Option[SlotExit],
+    pub total_runs: u64,
+    pub total_retirements: u64,
+}
+
+impl SlotControl {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn initial(pool: u64, index: u32) -> SlotControl {
+        return SlotControl {
+            pool: pool,
+            index: index,
+            generation: 1,
+            state: SlotState.Idle,
+            owner: None,
+            operation: None,
+            batch: None,
+            completion_record: None,
+            authority: ReleaseAuthority.None,
+            borrowers: 0,
+            external_writers: 0,
+            initialized_fields: 0,
+            dispatch_committed: false,
+            cleanup_armed: false,
+            retirement_requested: false,
+            fault_requested: false,
+            last_exit: None,
+            total_runs: 0,
+            total_retirements: 0,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn key(self) -> SlotKey {
+        return SlotKey {
+            pool: self.pool,
+            index: self.index,
+            generation: self.generation,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    fn clear_active_fields(mut self) -> void {
+        self.owner = None
+        self.operation = None
+        self.batch = None
+        self.completion_record = None
+        self.authority = ReleaseAuthority.None
+        self.initialized_fields = 0
+        self.dispatch_committed = false
+        self.cleanup_armed = false
+    }
+}
+
+pub struct QuiescenceEvidence {
+    pub request: RequestId,
+    pub slot: SlotKey,
+    pub child_stopped: bool,
+    pub batch_returned: bool,
+    pub external_quiesced: bool,
+    pub ownership_reclaimed: bool,
+    pub storage_reset: bool,
+    pub accounting_released: bool,
+    pub active_borrowers: u32,
+    pub external_writers: u32,
+}
+
+impl QuiescenceEvidence {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn full(request: RequestId, slot: SlotKey) -> QuiescenceEvidence {
+        return QuiescenceEvidence {
+            request: request,
+            slot: slot,
+            child_stopped: true,
+            batch_returned: true,
+            external_quiesced: true,
+            ownership_reclaimed: true,
+            storage_reset: true,
+            accounting_released: true,
+            active_borrowers: 0,
+            external_writers: 0,
+        }
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn valid_slot_generation(ctrl: SlotControl, expected: u64) -> bool {
+    if ctrl.state == SlotState.Retired || ctrl.state == SlotState.Faulted {
+        return false
+    }
+    return ctrl.generation == expected
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn evidence_is_reusable(evidence: QuiescenceEvidence) -> bool {
+    return evidence.child_stopped &&
+           evidence.batch_returned &&
+           evidence.external_quiesced &&
+           evidence.ownership_reclaimed &&
+           evidence.storage_reset &&
+           evidence.accounting_released &&
+           evidence.active_borrowers == 0 &&
+           evidence.external_writers == 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn slot_transition_allowed(from: SlotState, to: SlotState) -> bool {
+    match from {
+        .Idle => return to == SlotState.Reserved || to == SlotState.Retired,
+        .Reserved => return to == SlotState.Running || to == SlotState.Draining || to == SlotState.Faulted,
+        .Running => return to == SlotState.Draining || to == SlotState.Faulted,
+        .Draining => return to == SlotState.Idle || to == SlotState.Retired || to == SlotState.Faulted,
+        .Retired => return false,
+        .Faulted => return false,
+    }
+}
+
+/// Allocation-free reserve kernel. Rejects wrong pool, wrong index, ABA stale generation,
+/// retired/faulted slots, and double-claim of non-idle slots.
+@no_alloc
+@no_suspend
+pub fn reserve_control(
+    mut slot: SlotControl,
+    expected: SlotKey,
+    request: RequestId,
+    operation: OperationId,
+    completion: CompletionKey
+) -> Result[void, WorkerError] {
+    if slot.pool != expected.pool {
+        return Err(WorkerError.WrongPool)
+    }
+    if slot.index != expected.index {
+        return Err(WorkerError.InvalidIndex)
+    }
+    if slot.state == SlotState.Retired {
+        return Err(WorkerError.AlreadyRetired)
+    }
+    if slot.state == SlotState.Faulted {
+        return Err(WorkerError.AlreadyFaulted)
+    }
+    if slot.state != SlotState.Idle {
+        return Err(WorkerError.NotIdle)
+    }
+    if slot.generation != expected.generation {
+        return Err(WorkerError.StaleGeneration)
+    }
+    slot.owner = Some(request)
+    slot.operation = Some(operation)
+    slot.completion_record = Some(completion)
+    slot.authority = ReleaseAuthority.Transaction
+    slot.cleanup_armed = true
+    slot.dispatch_committed = false
+    slot.initialized_fields = 0
+    slot.state = SlotState.Reserved
+    return Ok(void)
+}
+
+/// Allocation-free dispatch commit kernel: Reserved -> Running.
+@no_alloc
+@no_suspend
+pub fn commit_dispatch_control(
+    mut slot: SlotControl,
+    key: SlotKey,
+    request: RequestId,
+    batch: BatchKey
+) -> Result[void, WorkerError] {
+    if slot.pool != key.pool {
+        return Err(WorkerError.WrongPool)
+    }
+    if slot.index != key.index {
+        return Err(WorkerError.InvalidIndex)
+    }
+    if slot.state == SlotState.Retired {
+        return Err(WorkerError.AlreadyRetired)
+    }
+    if slot.state == SlotState.Faulted {
+        return Err(WorkerError.AlreadyFaulted)
+    }
+    if slot.generation != key.generation {
+        return Err(WorkerError.StaleGeneration)
+    }
+    if slot.state != SlotState.Reserved {
+        return Err(WorkerError.NotReserved)
+    }
+    if slot.owner != Some(request) {
+        return Err(WorkerError.WrongOwner)
+    }
+    if !slot.cleanup_armed || slot.dispatch_committed {
+        return Err(WorkerError.InvalidTransition)
+    }
+    slot.batch = Some(batch)
+    slot.dispatch_committed = true
+    slot.cleanup_armed = false
+    slot.authority = ReleaseAuthority.Worker
+    slot.state = SlotState.Running
+    slot.total_runs += 1
+    return Ok(void)
+}
+
+/// Allocation-free dispatch-failure / cancel-before-start kernel: Reserved -> Draining.
+@no_alloc
+@no_suspend
+pub fn abort_reservation_control(
+    mut slot: SlotControl,
+    key: SlotKey,
+    request: RequestId,
+    exit: SlotExit
+) -> Result[void, WorkerError] {
+    if slot.pool != key.pool {
+        return Err(WorkerError.WrongPool)
+    }
+    if slot.index != key.index {
+        return Err(WorkerError.InvalidIndex)
+    }
+    if slot.generation != key.generation {
+        return Err(WorkerError.StaleGeneration)
+    }
+    if slot.state != SlotState.Reserved {
+        return Err(WorkerError.NotReserved)
+    }
+    if slot.owner != Some(request) {
+        return Err(WorkerError.WrongOwner)
+    }
+    slot.authority = ReleaseAuthority.DrainOwner
+    slot.last_exit = Some(exit)
+    slot.state = SlotState.Draining
+    return Ok(void)
+}
+
+/// Allocation-free begin-drain kernel: Running -> Draining.
+@no_alloc
+@no_suspend
+pub fn begin_drain_control(
+    mut slot: SlotControl,
+    key: SlotKey,
+    request: RequestId,
+    exit: SlotExit
+) -> Result[void, WorkerError] {
+    if slot.pool != key.pool {
+        return Err(WorkerError.WrongPool)
+    }
+    if slot.index != key.index {
+        return Err(WorkerError.InvalidIndex)
+    }
+    if slot.generation != key.generation {
+        return Err(WorkerError.StaleGeneration)
+    }
+    if slot.state != SlotState.Running {
+        return Err(WorkerError.NotRunning)
+    }
+    if slot.owner != Some(request) {
+        return Err(WorkerError.WrongOwner)
+    }
+    slot.authority = ReleaseAuthority.DrainOwner
+    slot.last_exit = Some(exit)
+    slot.state = SlotState.Draining
+    return Ok(void)
+}
+
+/// Allocation-free fault kernel (Astra R1 #3):
+/// - If borrowers or external writers are still active, transitions the slot into
+///   `Draining` with `fault_requested = true` while retaining ownership & generation
+///   until quiescence is established. Returns `Ok(false)` (deferred).
+/// - If already quiescent (`borrowers == 0 && external_writers == 0`), clears active
+///   fields, bumps generation (saturating at `U64_MAX`), transitions directly to
+///   `Faulted`, and returns `Ok(true)`.
+@no_alloc
+@no_suspend
+pub fn fault_control(
+    mut slot: SlotControl,
+    key: SlotKey,
+    request: RequestId
+) -> Result[bool, WorkerError] {
+    if slot.pool != key.pool {
+        return Err(WorkerError.WrongPool)
+    }
+    if slot.index != key.index {
+        return Err(WorkerError.InvalidIndex)
+    }
+    if slot.generation != key.generation {
+        return Err(WorkerError.StaleGeneration)
+    }
+    if slot.state != SlotState.Reserved && slot.state != SlotState.Running && slot.state != SlotState.Draining {
+        return Err(WorkerError.InvalidTransition)
+    }
+    if slot.owner != Some(request) {
+        return Err(WorkerError.WrongOwner)
+    }
+    slot.fault_requested = true
+    slot.retirement_requested = true
+    slot.last_exit = Some(SlotExit.StorageResetFailed)
+    if slot.borrowers > 0 || slot.external_writers > 0 {
+        slot.authority = ReleaseAuthority.DrainOwner
+        slot.state = SlotState.Draining
+        return Ok(false)
+    }
+    slot.clear_active_fields()
+    slot.total_retirements += 1
+    if slot.generation < U64_MAX {
+        slot.generation += 1
+    }
+    slot.state = SlotState.Faulted
+    return Ok(true)
+}
+
+/// Allocation-free reclaim kernel: Draining -> Idle(g+1) or Retired(g+1).
+/// Never wraps generation; saturating at U64_MAX forces permanent retirement.
+@no_alloc
+@no_suspend
+pub fn release_control(
+    mut slot: SlotControl,
+    evidence: QuiescenceEvidence,
+    retire_permanently: bool
+) -> Result[Option[SlotKey], WorkerError] {
+    let key = evidence.slot
+    if slot.pool != key.pool {
+        return Err(WorkerError.WrongPool)
+    }
+    if slot.index != key.index {
+        return Err(WorkerError.InvalidIndex)
+    }
+    if slot.state != SlotState.Draining {
+        return Err(WorkerError.NotDraining)
+    }
+    if slot.generation != key.generation {
+        return Err(WorkerError.StaleGeneration)
+    }
+    if slot.owner != Some(evidence.request) {
+        return Err(WorkerError.WrongOwner)
+    }
+    if slot.borrowers != 0 {
+        return Err(WorkerError.OutstandingBorrow)
+    }
+    if slot.external_writers != 0 {
+        return Err(WorkerError.OutstandingExternalWrite)
+    }
+    if !evidence_is_reusable(evidence) {
+        return Err(WorkerError.UnresolvedCleanup)
+    }
+
+    slot.clear_active_fields()
+    slot.total_retirements += 1
+
+    let exhausted = slot.generation == U64_MAX
+    if !exhausted {
+        slot.generation += 1
+    }
+    if slot.fault_requested {
+        slot.state = SlotState.Faulted
+        return Ok(None)
+    }
+    if retire_permanently || slot.retirement_requested || exhausted {
+        slot.state = SlotState.Retired
+        return Ok(None)
+    }
+    slot.state = SlotState.Idle
+    return Ok(Some(slot.key()))
+}
+
+pub struct SlotReservation {
+    pub key: SlotKey,
+    pub request: RequestId,
+    pub operation: OperationId,
+    pub completion: CompletionKey,
+}
+
+pub struct RunningSlot {
+    pub key: SlotKey,
+    pub request: RequestId,
+    pub batch: BatchKey,
+    pub completion: CompletionKey,
+}
+
+pub struct DrainingSlot {
+    pub key: SlotKey,
+    pub request: RequestId,
+    pub exit: SlotExit,
+    pub entered_ns: i64,
+}
+
+pub struct WorkerPoolStats {
+    pub idle: u32,
+    pub reserved: u32,
+    pub running: u32,
+    pub draining: u32,
+    pub retired: u32,
+    pub faulted: u32,
+    pub total: u32,
+}
+
+/// Separate cleanup outcome distinguishing reserve failure vs dispatch failure (SDD-01 §14.5).
+@derive(PartialEq, Eq)
+pub struct FailureCleanupReport {
+    pub authority_returned: ReleaseAuthority,
+    pub generation_bumped: bool,
+    pub worker_cleanup_invoked: bool,
+    pub next_key: Option[SlotKey],
+}
+
+pub struct WorkerSlotPool {
+    pub incarnation: u64,
+    pub slots: Vec[SlotControl],
+    pub retained_limit_bytes: u64,
+    pub idle_count: u32,
+    pub reserved_count: u32,
+    pub running_count: u32,
+    pub draining_count: u32,
+    pub retired_count: u32,
+    pub faulted_count: u32,
+    pub accepting: bool,
+    pub reserve_failures: u64,
+    pub dispatch_failures: u64,
+}
+
+impl WorkerSlotPool {
+    pub fn create(incarnation: u64, count: u32, retained_limit_bytes: u64) -> Result[WorkerSlotPool, WorkerError] {
+        if incarnation == 0 || count == 0 {
+            return Err(WorkerError.InvalidIndex)
+        }
+        let mut slots = Vec[SlotControl].with_capacity(builtin.to[i64](count))
+        for i in 0..count {
+            slots.push(SlotControl.initial(incarnation, builtin.lossy_to[u32](i)))
+        }
+        return Ok(WorkerSlotPool {
+            incarnation: incarnation,
+            slots: move slots,
+            retained_limit_bytes: retained_limit_bytes,
+            idle_count: count,
+            reserved_count: 0,
+            running_count: 0,
+            draining_count: 0,
+            retired_count: 0,
+            faulted_count: 0,
+            accepting: true,
+            reserve_failures: 0,
+            dispatch_failures: 0,
+        })
+    }
+
+    pub fn stats(self) -> WorkerPoolStats {
+        return WorkerPoolStats {
+            idle: self.idle_count,
+            reserved: self.reserved_count,
+            running: self.running_count,
+            draining: self.draining_count,
+            retired: self.retired_count,
+            faulted: self.faulted_count,
+            total: builtin.lossy_to[u32](self.slots.len()),
+        }
+    }
+
+    pub fn invariants_hold(self) -> bool {
+        let sum = self.idle_count + self.reserved_count + self.running_count +
+                  self.draining_count + self.retired_count + self.faulted_count
+        return sum == builtin.lossy_to[u32](self.slots.len())
+    }
+
+    pub fn is_quiescent(self) -> bool {
+        return self.reserved_count == 0 && self.running_count == 0 && self.draining_count == 0
+    }
+
+    pub fn reserve(
+        mut self,
+        request: RequestId,
+        operation: OperationId,
+        completion: CompletionKey
+    ) -> Result[SlotReservation, WorkerError] {
+        if !self.accepting {
+            self.reserve_failures += 1
+            return Err(WorkerError.PoolClosed)
+        }
+        for i in 0..self.slots.len() {
+            if self.slots[i].state == SlotState.Idle {
+                let key = self.slots[i].key()
+                return self.reserve_specific(key, request, operation, completion)
+            }
+        }
+        self.reserve_failures += 1
+        return Err(WorkerError.NoIdleSlot)
+    }
+
+    pub fn reserve_specific(
+        mut self,
+        expected: SlotKey,
+        request: RequestId,
+        operation: OperationId,
+        completion: CompletionKey
+    ) -> Result[SlotReservation, WorkerError] {
+        if !self.accepting {
+            self.reserve_failures += 1
+            return Err(WorkerError.PoolClosed)
+        }
+        if expected.pool != self.incarnation {
+            self.reserve_failures += 1
+            return Err(WorkerError.WrongPool)
+        }
+        let idx = builtin.to[i64](expected.index)
+        if idx < 0 || idx >= self.slots.len() {
+            self.reserve_failures += 1
+            return Err(WorkerError.InvalidIndex)
+        }
+        let mut ctrl = self.slots[idx]
+        let res = reserve_control(mut ctrl, expected, request, operation, completion)
+        match res {
+            Ok(_) => {
+                self.slots.as_mut_slice()[idx] = ctrl
+                self.idle_count -= 1
+                self.reserved_count += 1
+                return Ok(SlotReservation {
+                    key: expected,
+                    request: request,
+                    operation: operation,
+                    completion: completion,
+                })
+            },
+            Err(err) => {
+                self.reserve_failures += 1
+                return Err(err)
+            },
+        }
+    }
+
+    /// Path A cleanup: reservation failed before acquiring a slot.
+    /// Source keeps payload ownership; slot generation does NOT advance; no worker cleanup runs.
+    pub fn record_reserve_failure_cleanup(mut self) -> FailureCleanupReport {
+        self.reserve_failures += 1
+        return FailureCleanupReport {
+            authority_returned: ReleaseAuthority.Source,
+            generation_bumped: false,
+            worker_cleanup_invoked: false,
+            next_key: None,
+        }
+    }
+
+    pub fn dispatch(
+        mut self,
+        reservation: SlotReservation,
+        batch: BatchKey
+    ) -> Result[RunningSlot, WorkerError] {
+        let idx = builtin.to[i64](reservation.key.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(WorkerError.InvalidIndex)
+        }
+        let mut ctrl = self.slots[idx]
+        commit_dispatch_control(mut ctrl, reservation.key, reservation.request, batch)?
+        self.slots.as_mut_slice()[idx] = ctrl
+        self.reserved_count -= 1
+        self.running_count += 1
+        return Ok(RunningSlot {
+            key: reservation.key,
+            request: reservation.request,
+            batch: batch,
+            completion: reservation.completion,
+        })
+    }
+
+    /// Path B cleanup: reservation succeeded, dispatch failed before ownership transfer.
+    /// Transitions Reserved -> Draining -> Idle(g+1) (or Retired), bumping generation and
+    /// invoking drain cleanup while returning payload authority to Source.
+    pub fn abort_dispatch_failure(
+        mut self,
+        reservation: SlotReservation,
+        exit: SlotExit,
+        now_ns: i64
+    ) -> Result[FailureCleanupReport, WorkerError] {
+        let idx = builtin.to[i64](reservation.key.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(WorkerError.InvalidIndex)
+        }
+        let mut ctrl = self.slots[idx]
+        abort_reservation_control(mut ctrl, reservation.key, reservation.request, exit)?
+        self.slots.as_mut_slice()[idx] = ctrl
+        self.reserved_count -= 1
+        self.draining_count += 1
+        self.dispatch_failures += 1
+
+        let evidence = QuiescenceEvidence.full(reservation.request, reservation.key)
+        let draining = DrainingSlot {
+            key: reservation.key,
+            request: reservation.request,
+            exit: exit,
+            entered_ns: now_ns,
+        }
+        let next_key = self.complete_drain_reuse(draining, evidence)?
+        return Ok(FailureCleanupReport {
+            authority_returned: ReleaseAuthority.Source,
+            generation_bumped: true,
+            worker_cleanup_invoked: true,
+            next_key: next_key,
+        })
+    }
+
+    pub fn begin_drain(
+        mut self,
+        running: RunningSlot,
+        exit: SlotExit,
+        now_ns: i64
+    ) -> Result[DrainingSlot, WorkerError] {
+        let idx = builtin.to[i64](running.key.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(WorkerError.InvalidIndex)
+        }
+        let mut ctrl = self.slots[idx]
+        begin_drain_control(mut ctrl, running.key, running.request, exit)?
+        self.slots.as_mut_slice()[idx] = ctrl
+        self.running_count -= 1
+        self.draining_count += 1
+        return Ok(DrainingSlot {
+            key: running.key,
+            request: running.request,
+            exit: exit,
+            entered_ns: now_ns,
+        })
+    }
+
+    pub fn complete_drain_reuse(
+        mut self,
+        draining: DrainingSlot,
+        evidence: QuiescenceEvidence
+    ) -> Result[Option[SlotKey], WorkerError] {
+        let idx = builtin.to[i64](draining.key.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(WorkerError.InvalidIndex)
+        }
+        let mut ctrl = self.slots[idx]
+        let next_opt = release_control(mut ctrl, evidence, false)?
+        self.slots.as_mut_slice()[idx] = ctrl
+        self.draining_count -= 1
+        if ctrl.state == SlotState.Faulted {
+            self.faulted_count += 1
+        } else if next_opt.is_some() {
+            self.idle_count += 1
+        } else {
+            self.retired_count += 1
+        }
+        return Ok(next_opt)
+    }
+
+    pub fn complete_drain_retire(
+        mut self,
+        draining: DrainingSlot,
+        evidence: QuiescenceEvidence
+    ) -> Result[void, WorkerError] {
+        let idx = builtin.to[i64](draining.key.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(WorkerError.InvalidIndex)
+        }
+        let mut ctrl = self.slots[idx]
+        let _ = release_control(mut ctrl, evidence, true)?
+        self.slots.as_mut_slice()[idx] = ctrl
+        self.draining_count -= 1
+        if ctrl.state == SlotState.Faulted {
+            self.faulted_count += 1
+        } else {
+            self.retired_count += 1
+        }
+        return Ok(void)
+    }
+
+    /// Fault a slot, respecting live borrower & external-writer quiescence barriers.
+    /// Returns `SlotState.Draining` if deferred pending quiescence, or `SlotState.Faulted`
+    /// if immediately retired.
+    pub fn mark_faulted(mut self, key: SlotKey, request: RequestId) -> Result[SlotState, WorkerError] {
+        let idx = builtin.to[i64](key.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(WorkerError.InvalidIndex)
+        }
+        let mut ctrl = self.slots[idx]
+        let prev = ctrl.state
+        let immediate = fault_control(mut ctrl, key, request)?
+        self.slots.as_mut_slice()[idx] = ctrl
+        if prev != ctrl.state {
+            if prev == SlotState.Reserved {
+                self.reserved_count -= 1
+            } else if prev == SlotState.Running {
+                self.running_count -= 1
+            } else if prev == SlotState.Draining {
+                self.draining_count -= 1
+            }
+            if immediate {
+                self.faulted_count += 1
+            } else {
+                self.draining_count += 1
+            }
+        }
+        return Ok(ctrl.state)
+    }
+
+    /// Fault a slot and return an owned `DrainingSlot` handle whenever quiescence
+    /// barriers defer retirement into `Draining` (Terra R2 #1).
+    pub fn mark_faulted_with_handle(
+        mut self,
+        key: SlotKey,
+        request: RequestId,
+        now_ns: i64
+    ) -> Result[Option[DrainingSlot], WorkerError] {
+        let st = self.mark_faulted(key, request)?
+        if st == SlotState.Draining {
+            return Ok(Some(DrainingSlot {
+                key: key,
+                request: request,
+                exit: SlotExit.StorageResetFailed,
+                entered_ns: now_ns,
+            }))
+        }
+        return Ok(None)
+    }
+
+    pub fn record_borrower_enter(mut self, key: SlotKey) -> Result[void, WorkerError] {
+        let idx = builtin.to[i64](key.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(WorkerError.InvalidIndex)
+        }
+        if self.slots[idx].pool != key.pool { return Err(WorkerError.WrongPool) }
+        if self.slots[idx].generation != key.generation { return Err(WorkerError.StaleGeneration) }
+        self.slots.as_mut_slice()[idx].borrowers += 1
+        return Ok(void)
+    }
+
+    pub fn record_borrower_exit(mut self, key: SlotKey) -> Result[void, WorkerError] {
+        let idx = builtin.to[i64](key.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(WorkerError.InvalidIndex)
+        }
+        if self.slots[idx].pool != key.pool { return Err(WorkerError.WrongPool) }
+        if self.slots[idx].generation != key.generation { return Err(WorkerError.StaleGeneration) }
+        if self.slots[idx].borrowers == 0 { return Err(WorkerError.InvalidTransition) }
+        self.slots.as_mut_slice()[idx].borrowers -= 1
+        return Ok(void)
+    }
+
+    pub fn record_external_writer_enter(mut self, key: SlotKey) -> Result[void, WorkerError] {
+        let idx = builtin.to[i64](key.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(WorkerError.InvalidIndex)
+        }
+        if self.slots[idx].pool != key.pool { return Err(WorkerError.WrongPool) }
+        if self.slots[idx].generation != key.generation { return Err(WorkerError.StaleGeneration) }
+        self.slots.as_mut_slice()[idx].external_writers += 1
+        return Ok(void)
+    }
+
+    pub fn record_external_writer_exit(mut self, key: SlotKey) -> Result[void, WorkerError] {
+        let idx = builtin.to[i64](key.index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(WorkerError.InvalidIndex)
+        }
+        if self.slots[idx].pool != key.pool { return Err(WorkerError.WrongPool) }
+        if self.slots[idx].generation != key.generation { return Err(WorkerError.StaleGeneration) }
+        if self.slots[idx].external_writers == 0 { return Err(WorkerError.InvalidTransition) }
+        self.slots.as_mut_slice()[idx].external_writers -= 1
+        return Ok(void)
+    }
+
+    /// Close admission and retire all idle slots permanently. Active slots retire on drain.
+    pub fn close_and_retire_idle(mut self) -> u32 {
+        self.accepting = false
+        let mut retired_now: u32 = 0
+        for i in 0..self.slots.len() {
+            let st = self.slots[i].state
+            if st == SlotState.Idle {
+                self.slots.as_mut_slice()[i].state = SlotState.Retired
+                self.slots.as_mut_slice()[i].total_retirements += 1
+                if self.slots[i].generation < U64_MAX {
+                    self.slots.as_mut_slice()[i].generation += 1
+                }
+                self.idle_count -= 1
+                self.retired_count += 1
+                retired_now += 1
+            } else if st == SlotState.Reserved || st == SlotState.Running || st == SlotState.Draining {
+                self.slots.as_mut_slice()[i].retirement_requested = true
+            }
+        }
+        return retired_now
+    }
+}

@@ -1,0 +1,1015 @@
+//! SDD-01 §6: Fundamental identities, Command ADT, immutable EnvironmentSnapshot,
+//! and immutable SessionConfig with execution-policy-invariant fingerprints.
+//! Zero runtime `getenv` scatter inside core compiler passes.
+
+package kova.host
+
+import std.collections.{Vec}
+
+pub const U64_MAX: u64 = 18446744073709551615
+pub const U32_MAX: u32 = 4294967295
+pub const I64_MAX: i64 = 9223372036854775807
+pub const CONFIG_SCHEMA_VERSION: u32 = 1
+
+@pure
+@no_alloc
+@no_suspend
+pub fn checked_mul_u32(a: u32, b: u32) -> Option[u32] {
+    if a == 0 || b == 0 {
+        return Some(0)
+    }
+    if a > U32_MAX / b {
+        return None
+    }
+    return Some(a * b)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn checked_mul_u64(a: u64, b: u64) -> Option[u64] {
+    if a == 0 || b == 0 {
+        return Some(0)
+    }
+    if a > U64_MAX / b {
+        return None
+    }
+    return Some(a * b)
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct HostId {
+    pub value: u64,
+}
+
+impl HostId {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.value != 0
+    }
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct RequestId {
+    pub host: u64,
+    pub sequence: u64,
+}
+
+impl RequestId {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn invalid() -> RequestId {
+        return RequestId { host: 0, sequence: 0 }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.host != 0 && self.sequence != 0
+    }
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct WorkspaceId {
+    pub value: u64,
+}
+
+impl WorkspaceId {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.value != 0
+    }
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct RevisionId {
+    pub workspace: WorkspaceId,
+    pub sequence: u64,
+}
+
+impl RevisionId {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn invalid() -> RevisionId {
+        return RevisionId { workspace: WorkspaceId { value: 0 }, sequence: 0 }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.workspace.is_valid() && self.sequence != 0
+    }
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct SnapshotId {
+    pub workspace: WorkspaceId,
+    pub revision: u64,
+    pub generation: u64,
+}
+
+impl SnapshotId {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn invalid() -> SnapshotId {
+        return SnapshotId { workspace: WorkspaceId { value: 0 }, revision: 0, generation: 0 }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.workspace.is_valid() && self.revision != 0 && self.generation != 0
+    }
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct OperationId {
+    pub request: RequestId,
+    pub sequence: u64,
+}
+
+impl OperationId {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.request.is_valid() && self.sequence != 0
+    }
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct WorkerId {
+    pub pool: u64,
+    pub index: u32,
+    pub generation: u64,
+}
+
+impl WorkerId {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.pool != 0 && self.generation != 0
+    }
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct SlotKey {
+    pub pool: u64,
+    pub index: u32,
+    pub generation: u64,
+}
+
+impl SlotKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.pool != 0 && self.generation != 0
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_worker_id(self) -> WorkerId {
+        return WorkerId { pool: self.pool, index: self.index, generation: self.generation }
+    }
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct ProcessKey {
+    pub host: u64,
+    pub index: u32,
+    pub generation: u64,
+}
+
+impl ProcessKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn invalid() -> ProcessKey {
+        return ProcessKey { host: 0, index: 0, generation: 0 }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.host != 0 && self.generation != 0
+    }
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct CompletionKey {
+    pub index: u32,
+    pub generation: u64,
+}
+
+impl CompletionKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.generation != 0
+    }
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct BatchKey {
+    pub request: RequestId,
+    pub sequence: u64,
+}
+
+impl BatchKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.request.is_valid() && self.sequence != 0
+    }
+}
+
+@derive(PartialEq, Eq, Hash)
+pub struct ArtifactId {
+    pub domain: u32,
+    pub slot: u32,
+    pub generation: u64,
+}
+
+impl ArtifactId {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn invalid() -> ArtifactId {
+        return ArtifactId { domain: 0, slot: 0, generation: 0 }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return self.domain != 0 && self.generation != 0
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn checked_next_seq(current: u64) -> Option[u64] {
+    if current == U64_MAX {
+        return None
+    }
+    return Some(current + 1)
+}
+
+@derive(PartialEq, Eq)
+pub enum ModuleState {
+    Init,
+    Ready,
+    Quiesce,
+    Teardown,
+}
+
+@derive(PartialEq, Eq)
+pub enum HostError {
+    InvalidConfiguration,
+    InvalidPath,
+    Unsupported,
+    PermissionDenied,
+    NotFound,
+    OutOfMemory,
+    Io(i64),
+    InvalidHandle,
+    Shutdown,
+    SequenceExhausted,
+    Internal(u32),
+}
+
+@derive(PartialEq, Eq)
+pub enum OutputFormat {
+    Human,
+    Json,
+    Agent,
+}
+
+@derive(PartialEq, Eq)
+pub enum BackendMode {
+    Auto,
+    Direct,
+    DirectStrict,
+    Llvm,
+}
+
+@derive(PartialEq, Eq)
+pub enum Optimization {
+    O0,
+    O1,
+    O2,
+    O3,
+    Size,
+}
+
+@derive(PartialEq, Eq)
+pub enum CoroMode {
+    Auto,
+    Stackless,
+}
+
+@derive(PartialEq, Eq)
+pub enum BuildKind {
+    Executable,
+    Object,
+    StaticLibrary,
+    SharedLibrary,
+    Header,
+    Analysis,
+}
+
+@derive(PartialEq, Eq)
+pub enum CacheMode {
+    Enabled,
+    ReadOnly,
+    Disabled,
+}
+
+@derive(PartialEq, Eq)
+pub enum ObsMode {
+    Off,
+    Lite,
+    Train,
+}
+
+@derive(PartialEq, Eq)
+pub enum DaemonOperation {
+    Start,
+    Serve,
+    Stop,
+    Status,
+    Register,
+    Unregister,
+}
+
+@derive(PartialEq, Eq)
+pub enum TargetLibc {
+    System,
+    Musl,
+    Gnu,
+}
+
+@derive(PartialEq, Eq)
+pub enum TargetCrt {
+    Platform,
+    Static,
+    SystemUcrt,
+}
+
+@derive(PartialEq, Eq)
+pub enum AllocatorMode {
+    Auto,
+    System,
+    Mimalloc,
+}
+
+@derive(PartialEq, Eq)
+pub enum PartitionMode {
+    Auto,
+    Fixed(u32),
+}
+
+@derive(PartialEq, Eq)
+pub enum Lane {
+    Interactive,
+    Diagnostics,
+    Build,
+    Verify,
+    Test,
+    Maintenance,
+}
+
+pub struct BuildCommand {
+    pub inputs: Vec[String],
+    pub output: Option[String],
+    pub kind: BuildKind,
+    pub workspace: bool,
+    pub all_targets: bool,
+    pub syntax_only: bool,
+}
+
+pub struct CheckCommand {
+    pub inputs: Vec[String],
+    pub workspace: bool,
+    pub syntax_only: bool,
+}
+
+pub struct TestCommand {
+    pub inputs: Vec[String],
+    pub filters: Vec[String],
+    pub discover: bool,
+    pub affected: bool,
+    pub dry_run: bool,
+    pub execution_timeout_ms: Option[i64],
+    pub command_deadline_ms: Option[i64],
+    pub shard_index: u32,
+    pub shard_count: u32,
+}
+
+pub struct RunCommand {
+    pub inputs: Vec[String],
+    pub arguments: Vec[String],
+    pub hot_reload: bool,
+}
+
+pub struct VerifyCommand {
+    pub inputs: Vec[String],
+    pub solver: Option[String],
+    pub timeout_ms: i64,
+    pub function_filter: Option[String],
+    pub require_proof: bool,
+    pub reconcile: bool,
+}
+
+pub struct DaemonCommand {
+    pub operation: DaemonOperation,
+    pub socket: String,
+    pub idle_seconds: i64,
+    pub session: Option[String],
+}
+
+pub struct LspCommand {
+    pub workspace_root: String,
+    pub trace_lsp: bool,
+}
+
+pub struct QueryCommand {
+    pub symbol: String,
+    pub workspace: Option[String],
+    pub reindex: bool,
+    pub update_fingerprints: bool,
+}
+
+pub enum Command {
+    Build(BuildCommand),
+    Check(CheckCommand),
+    Test(TestCommand),
+    Run(RunCommand),
+    Verify(VerifyCommand),
+    Daemon(DaemonCommand),
+    Lsp(LspCommand),
+    Query(QueryCommand),
+}
+
+pub fn command_kind_name(cmd: Command) -> String {
+    match cmd {
+        .Build(_) => return "build",
+        .Check(_) => return "check",
+        .Test(_) => return "test",
+        .Run(_) => return "run",
+        .Verify(_) => return "verify",
+        .Daemon(_) => return "daemon",
+        .Lsp(_) => return "lsp",
+        .Query(_) => return "query",
+    }
+}
+
+/// Only idempotent, read-only commands without external side effects may coalesce
+/// through Daemon singleflight (SDD-01 §12.1).
+pub fn command_is_singleflight_eligible(cmd: Command) -> bool {
+    match cmd {
+        .Check(_) => return true,
+        .Query(_) => return true,
+        .Verify(_) => return true,
+        .Build(_) => return false,
+        .Test(_) => return false,
+        .Run(_) => return false,
+        .Daemon(_) => return false,
+        .Lsp(_) => return false,
+    }
+}
+
+pub fn command_default_lane(cmd: Command) -> Lane {
+    match cmd {
+        .Query(_) => return Lane.Interactive,
+        .Lsp(_) => return Lane.Interactive,
+        .Check(_) => return Lane.Diagnostics,
+        .Build(_) => return Lane.Build,
+        .Run(_) => return Lane.Build,
+        .Verify(_) => return Lane.Verify,
+        .Test(_) => return Lane.Test,
+        .Daemon(_) => return Lane.Maintenance,
+    }
+}
+
+pub struct EnvironmentEntry {
+    pub name: String,
+    pub value: String,
+}
+
+/// Bounded, sorted, duplicate-free environment snapshot captured once at bootstrap
+/// or decoded from an RPC request envelope. Core passes must never call getenv().
+pub struct EnvironmentSnapshot {
+    pub entries: Vec[EnvironmentEntry],
+}
+
+pub fn is_allowed_env_key(name: String) -> bool {
+    return name == "KOVA_STD_DIR" ||
+           name == "KOVA_RT_LIB" ||
+           name == "KOVA_SYSROOT" ||
+           name == "KOVA_CACHE_DIR" ||
+           name == "KOVA_TARGET" ||
+           name == "KOVA_CPU" ||
+           name == "KOVA_OPT" ||
+           name == "KOVA_BACKEND" ||
+           name == "KOVA_JOBS" ||
+           name == "KOVA_OFFLINE" ||
+           name == "KOVA_TRACE" ||
+           name == "KOVA_TMPDIR"
+}
+
+fn str_less_than(a: String, b: String) -> bool {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..n {
+        if ab[i] < bb[i] { return true }
+        if ab[i] > bb[i] { return false }
+    }
+    return ab.len() < bb.len()
+}
+
+impl EnvironmentSnapshot {
+    pub fn empty() -> EnvironmentSnapshot {
+        return EnvironmentSnapshot { entries: Vec[EnvironmentEntry].new() }
+    }
+
+    /// Construct a sorted, duplicate-free, allowlist-filtered snapshot.
+    /// If duplicate keys appear, the last entry wins deterministically.
+    pub fn from_entries(raw: []EnvironmentEntry, enforce_allowlist: bool) -> EnvironmentSnapshot {
+        let mut out = Vec[EnvironmentEntry].new()
+        for i in 0..raw.len() {
+            let name = raw[i].name
+            let value = raw[i].value
+            if enforce_allowlist && !is_allowed_env_key(name) {
+                continue
+            }
+            let mut replaced = false
+            for j in 0..out.len() {
+                if out[j].name == name {
+                    out.as_mut_slice()[j] = EnvironmentEntry { name: name, value: value }
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                let mut pos = out.len()
+                for j in 0..out.len() {
+                    if str_less_than(name, out[j].name) {
+                        pos = j
+                        break
+                    }
+                }
+                out.push(EnvironmentEntry { name: name, value: value })
+                let mut k = out.len() - 1
+                while k > pos {
+                    let swapped = out.swap(k, k - 1)
+                    assert(swapped)
+                    k -= 1
+                }
+            }
+        }
+        return EnvironmentSnapshot { entries: move out }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn lookup(self, name: String) -> Option[String] {
+        for i in 0..self.entries.len() {
+            if self.entries[i].name == name {
+                return Some(self.entries[i].value)
+            }
+        }
+        return None
+    }
+
+    pub fn contains(self, name: String) -> bool {
+        return self.lookup(name).is_some()
+    }
+}
+
+pub struct ToolchainPaths {
+    pub executable: String,
+    pub std_dir: String,
+    pub runtime_archive: String,
+    pub sysroot_dir: String,
+    pub llvm_tools_dir: String,
+    pub temporary_root: String,
+}
+
+pub struct TargetConfig {
+    pub triple: String,
+    pub cpu: String,
+    pub libc: TargetLibc,
+    pub crt: TargetCrt,
+    pub allocator: AllocatorMode,
+    pub pointer_bits: u16,
+    pub little_endian: bool,
+    pub abi_digest: String,
+}
+
+pub struct SemanticConfig {
+    pub coro_mode: CoroMode,
+    pub require_type_openness: bool,
+    pub share_generics: bool,
+    pub prune_reachable: bool,
+    pub cleanup_verify: bool,
+    pub verify_required: bool,
+    pub comptime_fuel: u64,
+    pub proof_policy_digest: String,
+    pub comptime_policy_digest: String,
+    pub unsafe_policy_digest: String,
+    pub feature_digest: String,
+}
+
+pub struct CodegenConfig {
+    pub backend: BackendMode,
+    pub optimization: Optimization,
+    pub partition: PartitionMode,
+    pub thin_lto: bool,
+    pub icf: bool,
+    pub debug_symbols: bool,
+    pub sanitize_mask: u32,
+    pub pgo_digest: Option[String],
+    pub codegen_policy_digest: String,
+}
+
+pub struct CacheConfig {
+    pub mode: CacheMode,
+    pub local_dir: String,
+    pub global_dir: String,
+    pub max_bytes: u64,
+}
+
+pub struct TraceConfig {
+    pub cgu_timings: bool,
+    pub direct_trace: bool,
+    pub llvm_ir_trace: bool,
+    pub cache_trace: bool,
+    pub memory_trace: bool,
+    pub format: OutputFormat,
+}
+
+pub struct ExecutionConfig {
+    pub query_workers: u32,
+    pub cgu_workers: u32,
+    pub test_workers: u32,
+    pub max_queue_items: u32,
+    pub max_queue_bytes: u64,
+    pub deadline_ms: Option[i64],
+    pub cleanup_reserve_bytes: u64,
+    pub daemon_socket: Option[String],
+    pub runner_enabled: bool,
+    pub ct_native_enabled: bool,
+}
+
+pub struct HostLimits {
+    pub max_requests: u32,
+    pub max_workers: u32,
+    pub max_external_processes: u32,
+    pub max_snapshot_leases: u32,
+    pub max_queue_items: u32,
+    pub max_queue_bytes: u64,
+    pub root_soft_bytes: u64,
+    pub root_hard_bytes: u64,
+    pub max_snapshot_bytes: u64,
+    pub cleanup_bytes_per_request: u64,
+    pub cleanup_records_per_request: u32,
+    pub terminate_grace_ns: i64,
+    pub kill_grace_ns: i64,
+}
+
+impl HostLimits {
+    pub fn validate(self) -> Result[void, HostError] {
+        if self.max_requests == 0 || self.max_workers == 0 || self.max_external_processes == 0 {
+            return Err(HostError.InvalidConfiguration)
+        }
+        if self.max_snapshot_leases == 0 || self.max_queue_items == 0 || self.max_queue_bytes == 0 {
+            return Err(HostError.InvalidConfiguration)
+        }
+        if self.root_hard_bytes == 0 || self.root_soft_bytes > self.root_hard_bytes {
+            return Err(HostError.InvalidConfiguration)
+        }
+        if self.cleanup_bytes_per_request == 0 || self.cleanup_records_per_request == 0 {
+            return Err(HostError.InvalidConfiguration)
+        }
+        if self.terminate_grace_ns < 0 || self.kill_grace_ns < 0 {
+            return Err(HostError.InvalidConfiguration)
+        }
+        // Check governor product capacities against arithmetic overflow (Astra R1 #10).
+        if checked_mul_u64(builtin.to[u64](self.max_workers), 1000).is_none() {
+            return Err(HostError.InvalidConfiguration)
+        }
+        if checked_mul_u64(self.cleanup_bytes_per_request, builtin.to[u64](self.max_requests)).is_none() {
+            return Err(HostError.InvalidConfiguration)
+        }
+        if checked_mul_u32(self.cleanup_records_per_request, self.max_requests).is_none() {
+            return Err(HostError.InvalidConfiguration)
+        }
+        return Ok(void)
+    }
+}
+
+pub struct HostIdentity {
+    pub id: HostId,
+    pub compiler_digest: String,
+    pub compiler_version: String,
+    pub target_triple: String,
+}
+
+/// Immutable resolved session configuration (SDD-01 §6.4–§6.5).
+/// ExecutionPolicy (`execution`, `cache` placement, `trace`) is strictly excluded
+/// from `semantic_key` and `codegen_key`.
+pub struct SessionConfig {
+    pub schema_version: u32,
+    pub host_id: HostId,
+    pub workspace: WorkspaceId,
+    pub compiler_digest: String,
+    pub toolchain_digest: String,
+    pub cwd: String,
+    pub paths: ToolchainPaths,
+    pub target: TargetConfig,
+    pub semantic: SemanticConfig,
+    pub codegen: CodegenConfig,
+    pub cache: CacheConfig,
+    pub trace: TraceConfig,
+    pub execution: ExecutionConfig,
+    pub limits: HostLimits,
+    pub env_snapshot: EnvironmentSnapshot,
+    pub semantic_key: String,
+    pub codegen_key: String,
+}
+
+fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    let x = h ^ builtin.to[u64](b)
+    return x.wrapping_mul(1099511628211)
+}
+
+fn fnv1a_str(h0: u64, s: String) -> u64 {
+    let mut h = h0
+    let bs = s.as_bytes()
+    for i in 0..bs.len() {
+        h = fnv1a_byte(h, bs[i])
+    }
+    return fnv1a_byte(h, 0)
+}
+
+fn fnv1a_u64(h0: u64, v: u64) -> u64 {
+    let mut h = h0
+    let mut x = v
+    for _ in 0..8 {
+        let low = builtin.lossy_to[u8](x & 255)
+        h = fnv1a_byte(h, low)
+        x = x >> 8
+    }
+    return h
+}
+
+fn fnv1a_bool(h0: u64, b: bool) -> u64 {
+    if b {
+        return fnv1a_byte(h0, 1)
+    }
+    return fnv1a_byte(h0, 0)
+}
+
+fn hex_nibble(n: u64) -> String {
+    let d = n & 15
+    if d == 0 { return "0" }
+    if d == 1 { return "1" }
+    if d == 2 { return "2" }
+    if d == 3 { return "3" }
+    if d == 4 { return "4" }
+    if d == 5 { return "5" }
+    if d == 6 { return "6" }
+    if d == 7 { return "7" }
+    if d == 8 { return "8" }
+    if d == 9 { return "9" }
+    if d == 10 { return "a" }
+    if d == 11 { return "b" }
+    if d == 12 { return "c" }
+    if d == 13 { return "d" }
+    if d == 14 { return "e" }
+    return "f"
+}
+
+pub fn format_hex_u64(v: u64) -> String {
+    return hex_nibble((v >> 60) & 15) +
+           hex_nibble((v >> 56) & 15) +
+           hex_nibble((v >> 52) & 15) +
+           hex_nibble((v >> 48) & 15) +
+           hex_nibble((v >> 44) & 15) +
+           hex_nibble((v >> 40) & 15) +
+           hex_nibble((v >> 36) & 15) +
+           hex_nibble((v >> 32) & 15) +
+           hex_nibble((v >> 28) & 15) +
+           hex_nibble((v >> 24) & 15) +
+           hex_nibble((v >> 20) & 15) +
+           hex_nibble((v >> 16) & 15) +
+           hex_nibble((v >> 12) & 15) +
+           hex_nibble((v >> 8) & 15) +
+           hex_nibble((v >> 4) & 15) +
+           hex_nibble(v & 15)
+}
+
+fn backend_tag(b: BackendMode) -> u64 {
+    match b {
+        .Auto => return 1,
+        .Direct => return 2,
+        .DirectStrict => return 3,
+        .Llvm => return 4,
+    }
+}
+
+fn opt_tag(o: Optimization) -> u64 {
+    match o {
+        .O0 => return 0,
+        .O1 => return 1,
+        .O2 => return 2,
+        .O3 => return 3,
+        .Size => return 4,
+    }
+}
+
+fn coro_tag(c: CoroMode) -> u64 {
+    match c {
+        .Auto => return 1,
+        .Stackless => return 2,
+    }
+}
+
+fn partition_tag(p: PartitionMode) -> u64 {
+    match p {
+        .Auto => return 0,
+        .Fixed(n) => return 1000 + builtin.to[u64](n),
+    }
+}
+
+fn libc_tag(l: TargetLibc) -> u64 {
+    match l {
+        .System => return 1,
+        .Musl => return 2,
+        .Gnu => return 3,
+    }
+}
+
+fn crt_tag(c: TargetCrt) -> u64 {
+    match c {
+        .Platform => return 1,
+        .Static => return 2,
+        .SystemUcrt => return 3,
+    }
+}
+
+fn alloc_tag(a: AllocatorMode) -> u64 {
+    match a {
+        .Auto => return 1,
+        .System => return 2,
+        .Mimalloc => return 3,
+    }
+}
+
+pub fn compute_semantic_key(
+    compiler_digest: String,
+    toolchain_digest: String,
+    target: TargetConfig,
+    semantic: SemanticConfig
+) -> String {
+    let mut h: u64 = 14695981039346656037
+    h = fnv1a_str(h, compiler_digest)
+    h = fnv1a_str(h, toolchain_digest)
+    h = fnv1a_str(h, target.triple)
+    h = fnv1a_str(h, target.abi_digest)
+    h = fnv1a_u64(h, libc_tag(target.libc))
+    h = fnv1a_u64(h, crt_tag(target.crt))
+    h = fnv1a_u64(h, builtin.to[u64](target.pointer_bits))
+    h = fnv1a_bool(h, target.little_endian)
+    h = fnv1a_u64(h, coro_tag(semantic.coro_mode))
+    h = fnv1a_bool(h, semantic.require_type_openness)
+    h = fnv1a_bool(h, semantic.share_generics)
+    h = fnv1a_bool(h, semantic.prune_reachable)
+    h = fnv1a_bool(h, semantic.cleanup_verify)
+    h = fnv1a_bool(h, semantic.verify_required)
+    h = fnv1a_u64(h, semantic.comptime_fuel)
+    h = fnv1a_str(h, semantic.proof_policy_digest)
+    h = fnv1a_str(h, semantic.comptime_policy_digest)
+    h = fnv1a_str(h, semantic.unsafe_policy_digest)
+    h = fnv1a_str(h, semantic.feature_digest)
+    return "sem:" + format_hex_u64(h)
+}
+
+pub fn compute_codegen_key(
+    semantic_key: String,
+    target: TargetConfig,
+    codegen: CodegenConfig
+) -> String {
+    let mut h: u64 = 14695981039346656037
+    h = fnv1a_str(h, semantic_key)
+    h = fnv1a_str(h, target.cpu)
+    h = fnv1a_u64(h, alloc_tag(target.allocator))
+    h = fnv1a_u64(h, backend_tag(codegen.backend))
+    h = fnv1a_u64(h, opt_tag(codegen.optimization))
+    h = fnv1a_u64(h, partition_tag(codegen.partition))
+    h = fnv1a_bool(h, codegen.thin_lto)
+    h = fnv1a_bool(h, codegen.icf)
+    h = fnv1a_bool(h, codegen.debug_symbols)
+    h = fnv1a_u64(h, builtin.to[u64](codegen.sanitize_mask))
+    if let Some(pgo) = codegen.pgo_digest {
+        h = fnv1a_bool(h, true)
+        h = fnv1a_str(h, pgo)
+    } else {
+        h = fnv1a_bool(h, false)
+    }
+    h = fnv1a_str(h, codegen.codegen_policy_digest)
+    return "cg:" + format_hex_u64(h)
+}
+
+impl SessionConfig {
+    pub fn build(
+        host_id: HostId,
+        workspace: WorkspaceId,
+        compiler_digest: String,
+        toolchain_digest: String,
+        cwd: String,
+        paths: ToolchainPaths,
+        target: TargetConfig,
+        semantic: SemanticConfig,
+        codegen: CodegenConfig,
+        cache: CacheConfig,
+        trace: TraceConfig,
+        execution: ExecutionConfig,
+        limits: HostLimits,
+        move env_snapshot: EnvironmentSnapshot
+    ) -> Result[SessionConfig, HostError] {
+        if !host_id.is_valid() || !workspace.is_valid() {
+            return Err(HostError.InvalidConfiguration)
+        }
+        if compiler_digest.len() == 0 || target.triple.len() == 0 {
+            return Err(HostError.InvalidConfiguration)
+        }
+        if target.cpu == "native" {
+            // SDD-01 §6.4: cpu=native must be resolved before fingerprinting.
+            return Err(HostError.InvalidConfiguration)
+        }
+        limits.validate()?
+        if execution.query_workers == 0 || execution.query_workers > limits.max_workers {
+            return Err(HostError.InvalidConfiguration)
+        }
+        let sem_key = compute_semantic_key(compiler_digest, toolchain_digest, target, semantic)
+        let cg_key = compute_codegen_key(sem_key, target, codegen)
+        return Ok(SessionConfig {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            host_id: host_id,
+            workspace: workspace,
+            compiler_digest: compiler_digest,
+            toolchain_digest: toolchain_digest,
+            cwd: cwd,
+            paths: paths,
+            target: target,
+            semantic: semantic,
+            codegen: codegen,
+            cache: cache,
+            trace: trace,
+            execution: execution,
+            limits: limits,
+            env_snapshot: move env_snapshot,
+            semantic_key: sem_key,
+            codegen_key: cg_key,
+        })
+    }
+
+    pub fn host_identity(self) -> HostIdentity {
+        return HostIdentity {
+            id: self.host_id,
+            compiler_digest: self.compiler_digest,
+            compiler_version: "0.5.3",
+            target_triple: self.target.triple,
+        }
+    }
+}
+
+pub struct Invocation {
+    pub command: Command,
+    pub cwd: String,
+    pub format: OutputFormat,
+    pub workspace: WorkspaceId,
+    pub input_revision: Option[RevisionId],
+}

@@ -1,0 +1,733 @@
+//! SW1-Host Tests: ProcessSupervisor 5-step quiescence protocol & DrainRecord
+//! telemetry, follower-safe Daemon singleflight deduplication, LSP foreground
+//! preemption & revision superseding, and full end-to-end CompilerHost lifecycle.
+
+package kova.host
+
+import std.collections.{Vec}
+
+fn make_host_cfg(host_val: u64) -> SessionConfig {
+    let paths = ToolchainPaths {
+        executable: "/opt/kova/bin/kova",
+        std_dir: "/opt/kova/std",
+        runtime_archive: "/opt/kova/lib/libkova_rt.a",
+        sysroot_dir: "/opt/kova/sysroot",
+        llvm_tools_dir: "/opt/llvm/bin",
+        temporary_root: "/tmp",
+    }
+    let target = TargetConfig {
+        triple: "arm64-apple-darwin",
+        cpu: "apple-m1",
+        libc: TargetLibc.System,
+        crt: TargetCrt.Platform,
+        allocator: AllocatorMode.Auto,
+        pointer_bits: 64,
+        little_endian: true,
+        abi_digest: "abi-v1",
+    }
+    let semantic = SemanticConfig {
+        coro_mode: CoroMode.Auto,
+        require_type_openness: true,
+        share_generics: true,
+        prune_reachable: true,
+        cleanup_verify: true,
+        verify_required: false,
+        comptime_fuel: 100000,
+        proof_policy_digest: "proof-v1",
+        comptime_policy_digest: "ct-v1",
+        unsafe_policy_digest: "unsafe-v1",
+        feature_digest: "feat-v1",
+    }
+    let codegen = CodegenConfig {
+        backend: BackendMode.Auto,
+        optimization: Optimization.O2,
+        partition: PartitionMode.Auto,
+        thin_lto: false,
+        icf: false,
+        debug_symbols: false,
+        sanitize_mask: 0,
+        pgo_digest: None,
+        codegen_policy_digest: "cg-v1",
+    }
+    let cache = CacheConfig {
+        mode: CacheMode.Enabled,
+        local_dir: ".kova-cache",
+        global_dir: "/tmp/kova-cache",
+        max_bytes: 1073741824,
+    }
+    let trace = TraceConfig {
+        cgu_timings: false,
+        direct_trace: false,
+        llvm_ir_trace: false,
+        cache_trace: false,
+        memory_trace: false,
+        format: OutputFormat.Agent,
+    }
+    let execution = ExecutionConfig {
+        query_workers: 4,
+        cgu_workers: 4,
+        test_workers: 4,
+        max_queue_items: 32,
+        max_queue_bytes: 134217728,
+        deadline_ms: None,
+        cleanup_reserve_bytes: 65536,
+        daemon_socket: None,
+        runner_enabled: true,
+        ct_native_enabled: true,
+    }
+    let limits = HostLimits {
+        max_requests: 16,
+        max_workers: 4,
+        max_external_processes: 8,
+        max_snapshot_leases: 8,
+        max_queue_items: 32,
+        max_queue_bytes: 134217728,
+        root_soft_bytes: 402653184,
+        root_hard_bytes: 536870912,
+        max_snapshot_bytes: 67108864,
+        cleanup_bytes_per_request: 65536,
+        cleanup_records_per_request: 2,
+        terminate_grace_ns: DEFAULT_TERMINATE_GRACE_NS,
+        kill_grace_ns: DEFAULT_KILL_GRACE_NS,
+    }
+    match SessionConfig.build(
+        HostId { value: host_val },
+        WorkspaceId { value: host_val },
+        "digest-053",
+        "toolchain-v1",
+        "/work",
+        paths,
+        target,
+        semantic,
+        codegen,
+        cache,
+        trace,
+        execution,
+        limits,
+        EnvironmentSnapshot.empty()
+    ) {
+        Ok(move c) => return move c,
+        Err(_) => {
+            assert(false)
+            return make_host_cfg(host_val)
+        },
+    }
+}
+
+fn make_lsp_req(id_seq: u64, rev_seq: u64, lane: LspLaneKind, bg: bool, bytes: u64) -> LspRequest {
+    let ws = WorkspaceId { value: 1 }
+    return LspRequest {
+        id: RequestId { host: 1, sequence: id_seq },
+        rpc_id: "rpc",
+        workspace: ws,
+        revision: RevisionId { workspace: ws, sequence: rev_seq },
+        document_version: 1,
+        uri: "file:///work/main.kova",
+        lane: lane,
+        is_background: bg,
+        bytes: bytes,
+        generation: 0,
+        cancelled: false,
+    }
+}
+
+@test("process_supervisor_five_step_quiescence_and_drain_record")
+fn test_supervisor_five_step_protocol() {
+    let host_id = HostId { value: 1 }
+    let mut sup = ProcessSupervisor.create(host_id, 4)
+    let req = RequestId { host: 1, sequence: 1 }
+    let op = OperationId { request: req, sequence: 1 }
+
+    // CT-JIT without verified confinement MUST be rejected.
+    let bad_ct = ProcessSpec {
+        kind: ProcessKind.CtJit,
+        executable: "/opt/kova/bin/ct-worker",
+        cwd: "/work",
+        limits: default_limits_for(ProcessKind.CtJit),
+        isolation: default_isolation_for(ProcessKind.CtJit),
+        confined_verified: false,
+        protocol_version: 1,
+    }
+    assert(sup.start(req, op, bad_ct, 100) == Err(ProcessError.UnsupportedIsolation))
+
+    // Start Z3 process.
+    let z3_spec = ProcessSpec {
+        kind: ProcessKind.Z3,
+        executable: "/usr/bin/z3",
+        cwd: "/work",
+        limits: default_limits_for(ProcessKind.Z3),
+        isolation: default_isolation_for(ProcessKind.Z3),
+        confined_verified: true,
+        protocol_version: 1,
+    }
+    let key_res = sup.start(req, op, z3_spec, 1000)
+    assert(key_res.is_ok())
+    let key = match key_res { Ok(k) => k, Err(_) => { assert(false); return } }
+    assert_eq(sup.active, 1)
+
+    // Out-of-order steps MUST fail.
+    let o1 = sup.close_channels(key, 1001)
+    assert(match o1 { Err(e) => e == ProcessError.InvalidStepOrder, _ => false })
+    let o2 = sup.force_terminate(key, 1002)
+    assert(match o2 { Err(e) => e == ProcessError.InvalidStepOrder, _ => false })
+
+    // Wrong generation MUST fail.
+    let stale_key = ProcessKey { host: 1, index: key.index, generation: 99 }
+    let wg = sup.signal_cancel(stale_key, CancelReason.DeadlineExceeded, 1010)
+    assert(match wg { Err(e) => e == ProcessError.WrongGeneration, _ => false })
+
+    // Execute exact 5-step protocol:
+    // 1. SignalCancel
+    assert(sup.signal_cancel(key, CancelReason.DeadlineExceeded, 2000).is_ok())
+    // 2. CloseChannels
+    assert(sup.close_channels(key, 2010).is_ok())
+    // 3. GraceDeadline (first check before 250ms elapsed -> not expired; cannot force-kill yet)
+    assert(sup.evaluate_grace_deadline(key, 2000 + 100000000) == Ok(false))
+    let early_kill = sup.force_terminate(key, 2000 + 100000000)
+    assert(match early_kill { Err(e) => e == ProcessError.InvalidStepOrder, _ => false })
+    // 3b. GraceDeadline after 250ms -> expired
+    assert(sup.evaluate_grace_deadline(key, 2000 + DEFAULT_TERMINATE_GRACE_NS) == Ok(true))
+    // 4. ForceTerminate
+    assert(sup.force_terminate(key, 2000 + DEFAULT_TERMINATE_GRACE_NS + 100).is_ok())
+
+    let exit = ProcessExit {
+        exit_code: -1,
+        signal: 9,
+        stdout_bytes: 512,
+        stderr_bytes: 128,
+        tree_cpu_ns: 42000,
+        peak_rss_bytes: 16777216,
+    }
+    // 5a. Cannot release when tree is not yet quiescent.
+    let nq = sup.reap_and_release(key, exit, false, 2000 + DEFAULT_TERMINATE_GRACE_NS + 500)
+    assert(match nq { Err(e) => e == ProcessError.TreeNotQuiescent, _ => false })
+    assert_eq(sup.active, 1)
+
+    // 5b. ReapAndRelease succeeds once tree is quiescent.
+    let drain_res = sup.reap_and_release(key, exit, true, 2000 + DEFAULT_TERMINATE_GRACE_NS + 1000)
+    assert(drain_res.is_ok())
+    let rec = match drain_res { Ok(r) => r, Err(_) => { assert(false); return } }
+    assert(rec.completed_full_five_steps())
+    assert_eq(rec.step_count, 5)
+    assert_eq(rec.step_order[0], 1)
+    assert_eq(rec.step_order[1], 2)
+    assert_eq(rec.step_order[2], 3)
+    assert_eq(rec.step_order[3], 4)
+    assert_eq(rec.step_order[4], 5)
+    assert(rec.signal_sent && rec.channels_closed && rec.grace_expired && rec.force_terminated && rec.reaped)
+    assert(rec.tree_quiescent && rec.accounting_settled)
+    assert(sup.is_quiescent())
+    assert_eq(sup.completed_drains.len(), 1)
+
+    // Z3 normal completion enforces 4 MiB output limit; quarantine retains slot until reaped.
+    let lld_spec = ProcessSpec {
+        kind: ProcessKind.Lld,
+        executable: "/opt/llvm/bin/ld.lld",
+        cwd: "/work",
+        limits: default_limits_for(ProcessKind.Lld),
+        isolation: default_isolation_for(ProcessKind.Lld),
+        confined_verified: true,
+        protocol_version: 1,
+    }
+    let k2 = match sup.start(req, op, lld_spec, 5000) { Ok(k) => k, Err(_) => { assert(false); return } }
+    assert(sup.mark_quarantined(k2, 6000).is_ok())
+    assert(!sup.is_quiescent())
+    assert_eq(sup.quarantined, 1)
+    assert(sup.reap_and_release(k2, exit, true, 7000).is_ok())
+    assert(sup.is_quiescent())
+
+    // R1 #9: OutputLimit on complete_normal MUST still settle the reaped operation & checked arithmetic.
+    let k3 = match sup.start(req, op, z3_spec, 8000) { Ok(k) => k, Err(_) => { assert(false); return } }
+    let huge_exit = ProcessExit {
+        exit_code: 0,
+        signal: 0,
+        stdout_bytes: Z3_MAX_OUTPUT_BYTES,
+        stderr_bytes: 1,
+        tree_cpu_ns: 1000,
+        peak_rss_bytes: 1024,
+    }
+    let ov_res = sup.complete_normal(k3, huge_exit, true, 9000)
+    assert(match ov_res { Err(e) => e == ProcessError.OutputLimit, _ => false })
+    assert(sup.is_quiescent()) // MUST NOT leak supervisor capacity!
+    assert_eq(sup.active, 0)
+    assert(!sup.completed_drains[sup.completed_drains.len() - 1].clean_exit)
+
+    // Negative byte counts on verified-quiescent exit STILL settle the reaped operation (Terra R2 #6).
+    let k4 = match sup.start(req, op, z3_spec, 9100) { Ok(k) => k, Err(_) => { assert(false); return } }
+    let neg_exit = ProcessExit {
+        exit_code: 0,
+        signal: 0,
+        stdout_bytes: -1,
+        stderr_bytes: 0,
+        tree_cpu_ns: 1000,
+        peak_rss_bytes: 1024,
+    }
+    let neg_res = sup.complete_normal(k4, neg_exit, true, 9200)
+    assert(match neg_res { Err(e) => e == ProcessError.InvalidSpec, _ => false })
+    assert(sup.is_quiescent())
+    assert_eq(sup.active, 0)
+    assert(!sup.completed_drains[sup.completed_drains.len() - 1].clean_exit)
+}
+
+@test("daemon_singleflight_follower_safe_cancellation")
+fn test_follower_safe_singleflight() {
+    let mut reg = FlightRegistry.new()
+    let ws = WorkspaceId { value: 1 }
+    let key = FlightKey {
+        compiler_digest: "digest-053",
+        workspace: ws,
+        revision: RevisionId { workspace: ws, sequence: 1 },
+        semantic_key: "sem:abc",
+        demand_digest: "check:all",
+        result_schema: 1,
+    }
+    let r1 = RequestId { host: 1, sequence: 1 }
+    let r2 = RequestId { host: 1, sequence: 2 }
+    let r3 = RequestId { host: 1, sequence: 3 }
+    let r4 = RequestId { host: 1, sequence: 4 }
+
+    // Non-eligible command is rejected from coalescing.
+    assert(reg.join_or_create(key, r1, 1, 0, false) == Ok(FlightJoinOutcome.NotEligible))
+
+    // Leader r1 starts flight gen 1; followers r2 and r3 attach.
+    let j1 = reg.join_or_create(key, r1, 10, 0, true)
+    assert(j1 == Ok(FlightJoinOutcome.StartedLeader(1)))
+    // R1 #6: duplicate registration for same (flight_gen, request_id) is idempotent & does NOT bump live_subscribers!
+    assert(reg.join_or_create(key, r1, 10, 0, true) == Ok(FlightJoinOutcome.AlreadySubscribed(1)))
+    assert_eq(reg.entries[0].live_subscribers, 1)
+    assert(reg.join_or_create(key, r2, 11, 0, true) == Ok(FlightJoinOutcome.JoinedFollower(1)))
+    assert(reg.join_or_create(key, r3, 12, 0, true) == Ok(FlightJoinOutcome.JoinedFollower(1)))
+    assert_eq(reg.entries[0].live_subscribers, 3)
+
+    // Cancelling 1 follower (r2) preserves leader & r3.
+    assert(reg.cancel_subscriber(1, r2) == FlightCancelOutcome.FollowerDetachedLeaderPreserved(1, 2))
+    assert(reg.cancel_subscriber(1, r2) == FlightCancelOutcome.AlreadyDetached)
+    // Detached subscriber cannot re-register duplicate on same flight generation.
+    assert(reg.join_or_create(key, r2, 11, 0, true).is_err())
+    // Cancelling the ORIGINAL leader (r1) STILL preserves shared work for follower r3!
+    assert(reg.cancel_subscriber(1, r1) == FlightCancelOutcome.FollowerDetachedLeaderPreserved(1, 1))
+    assert(reg.entries[0].state == FlightState.Running)
+
+    // Completing flight delivers ONLY to surviving attached subscriber (r3).
+    let delivered = reg.complete_flight(1, ArtifactId { domain: 2, slot: 1, generation: 1 }, "ok-digest")
+    assert(delivered == Ok(1))
+    assert(!reg.entries[0].subscribers[0].replied)
+    assert(!reg.entries[0].subscribers[1].replied)
+    assert(reg.entries[0].subscribers[2].replied)
+    assert(reg.cancel_subscriber(1, r3) == FlightCancelOutcome.TooLate)
+    assert(reg.is_quiescent())
+
+    // Second flight: cancelling last remaining subscriber cancels the flight and closes admission.
+    let key2 = FlightKey {
+        compiler_digest: "digest-053",
+        workspace: ws,
+        revision: RevisionId { workspace: ws, sequence: 2 },
+        semantic_key: "sem:def",
+        demand_digest: "query:Foo",
+        result_schema: 1,
+    }
+    assert(reg.join_or_create(key2, r1, 20, 0, true) == Ok(FlightJoinOutcome.StartedLeader(2)))
+    assert(reg.cancel_subscriber(2, r1) == FlightCancelOutcome.LastSubscriberCancelledFlight(2))
+    assert(reg.entries[1].state == FlightState.Cancelling)
+    // New subscriber racing after cancellation MUST get a fresh flight generation (3)!
+    assert(reg.join_or_create(key2, r4, 21, 0, true) == Ok(FlightJoinOutcome.StartedLeader(3)))
+    assert(reg.drain_flight(2))
+    assert(reg.complete_flight(3, ArtifactId { domain: 2, slot: 2, generation: 1 }, "ok-2") == Ok(1))
+    assert(reg.is_quiescent())
+}
+
+@test("lsp_foreground_preemption_streak_fairness_and_revision_supersede")
+fn test_lsp_lanes() {
+    let ws = WorkspaceId { value: 1 }
+    let mut lsp = LspSchedule.default_for(ws)
+
+    // Queue 4 active diagnostics, 1 background diagnostic, and 1 foreground request.
+    assert(lsp.enqueue(make_lsp_req(1, 1, LspLaneKind.Diagnostics, false, 1024)).is_ok())
+    assert(lsp.enqueue(make_lsp_req(2, 1, LspLaneKind.Diagnostics, false, 1024)).is_ok())
+    assert(lsp.enqueue(make_lsp_req(3, 1, LspLaneKind.Diagnostics, false, 1024)).is_ok())
+    assert(lsp.enqueue(make_lsp_req(4, 1, LspLaneKind.Diagnostics, false, 1024)).is_ok())
+    assert(lsp.enqueue(make_lsp_req(5, 1, LspLaneKind.Diagnostics, true, 1024)).is_ok())
+    assert(lsp.should_yield_diagnostics() == false)
+
+    assert(lsp.enqueue(make_lsp_req(6, 1, LspLaneKind.Foreground, false, 512)).is_ok())
+    assert(lsp.should_yield_diagnostics() == true)
+
+    // Foreground (id=6) MUST preempt all diagnostics!
+    if let Some(d0) = lsp.next_dispatch() {
+        assert_eq(d0.id.sequence, 6)
+        lsp.complete_dispatch(d0.lane)
+    } else { assert(false) }
+    // Next 3 active-document diagnostics run (streak 1, 2, 3), respecting max_inflight=1.
+    if let Some(d1) = lsp.next_dispatch() {
+        assert_eq(d1.id.sequence, 1)
+        // While d1 is in-flight, max_inflight=1 prevents dispatching a second diagnostic!
+        assert(lsp.next_dispatch().is_none())
+        lsp.complete_dispatch(d1.lane)
+    } else { assert(false) }
+    if let Some(d2) = lsp.next_dispatch() {
+        assert_eq(d2.id.sequence, 2)
+        lsp.complete_dispatch(d2.lane)
+    } else { assert(false) }
+    if let Some(d3) = lsp.next_dispatch() {
+        assert_eq(d3.id.sequence, 3)
+        lsp.complete_dispatch(d3.lane)
+    } else { assert(false) }
+    // On 4th dispatch, streak limit (3) yields to background diagnostic (id=5)!
+    if let Some(d4) = lsp.next_dispatch() {
+        assert_eq(d4.id.sequence, 5)
+        lsp.complete_dispatch(d4.lane)
+    } else { assert(false) }
+    // Remaining active diagnostic (id=4).
+    if let Some(d5) = lsp.next_dispatch() {
+        assert_eq(d5.id.sequence, 4)
+        lsp.complete_dispatch(d5.lane)
+    } else { assert(false) }
+    assert(lsp.next_dispatch().is_none())
+
+    // Superseding revision drops stale diagnostics and blocks emission via pre-write guard.
+    assert(lsp.enqueue(make_lsp_req(10, 1, LspLaneKind.Diagnostics, false, 1024)).is_ok())
+    assert(lsp.enqueue(make_lsp_req(11, 1, LspLaneKind.Foreground, false, 1024)).is_ok())
+    let dropped = lsp.supersede_revision(RevisionId { workspace: ws, sequence: 2 })
+    assert_eq(dropped, 1)
+    assert_eq(lsp.cancelled_stale_count, 1)
+    // Foreground request survived superseding.
+    if let Some(f) = lsp.next_dispatch() {
+        assert(f.lane == LspLaneKind.Foreground)
+        // Stale generation cannot emit diagnostics.
+        assert(!lsp.should_emit_diagnostics(f, RevisionId { workspace: ws, sequence: 2 }, 1))
+    } else {
+        assert(false)
+    }
+
+    // Queue byte exhaustion check (diagnostics limit = 32 MiB).
+    let qe = lsp.enqueue(make_lsp_req(20, 2, LspLaneKind.Diagnostics, false, 33554433))
+    assert(match qe { Err(e) => e == LspEnqueueError.QueueBytesExhausted, _ => false })
+
+    // R1 #8: Anti-starvation under continuous foreground traffic & independent diagnostic streak.
+    let mut lsp2 = LspSchedule.default_for(ws)
+    lsp2.foreground.max_inflight = 1
+    assert(lsp2.enqueue(make_lsp_req(100, 1, LspLaneKind.Diagnostics, false, 128)).is_ok())
+    for k in 0..6 {
+        assert(lsp2.enqueue(make_lsp_req(builtin.lossy_to[u64](200 + k), 1, LspLaneKind.Foreground, false, 128)).is_ok())
+    }
+    let mut fg_count: u32 = 0
+    let mut saw_diag_before_fg_empty = false
+    for step in 0..5 {
+        if let Some(item) = lsp2.next_dispatch() {
+            if item.lane == LspLaneKind.Foreground {
+                fg_count += 1
+            } else {
+                saw_diag_before_fg_empty = true
+                assert_eq(fg_count, LSP_FOREGROUND_PREEMPT_LIMIT)
+            }
+            lsp2.complete_dispatch(item.lane)
+        } else {
+            assert(false)
+        }
+    }
+    assert(saw_diag_before_fg_empty)
+
+    // Foreground dispatch MUST NOT reset active_diagnostic_streak!
+    lsp2.active_diagnostic_streak = 2
+    assert(lsp2.enqueue(make_lsp_req(300, 1, LspLaneKind.Foreground, false, 128)).is_ok())
+    if let Some(fg) = lsp2.next_dispatch() {
+        assert(fg.lane == LspLaneKind.Foreground)
+        lsp2.complete_dispatch(fg.lane)
+    }
+    assert_eq(lsp2.active_diagnostic_streak, 2)
+
+    // R2 #5: On a 2-worker host with diagnostics.reserved_workers=1, foreground cannot occupy
+    // the worker reserved for diagnostics even when foreground arrives first!
+    let mut lsp3 = LspSchedule.default_for_workers(ws, 2)
+    assert(!lsp3.is_single_worker_cooperative())
+    assert(lsp3.enqueue(make_lsp_req(401, 1, LspLaneKind.Foreground, false, 128)).is_ok())
+    assert(lsp3.enqueue(make_lsp_req(402, 1, LspLaneKind.Foreground, false, 128)).is_ok())
+    assert(lsp3.enqueue(make_lsp_req(403, 1, LspLaneKind.Diagnostics, false, 128)).is_ok())
+    if let Some(first) = lsp3.next_dispatch() {
+        assert(first.lane == LspLaneKind.Foreground)
+        assert_eq(lsp3.inflight_foreground, 1)
+    } else { assert(false) }
+    // Second dispatch MUST pick diagnostics (NOT the 2nd foreground), preserving reserved worker!
+    if let Some(second) = lsp3.next_dispatch() {
+        assert(second.lane == LspLaneKind.Diagnostics)
+        assert_eq(lsp3.inflight_diagnostics, 1)
+    } else { assert(false) }
+    assert(lsp3.next_dispatch().is_none())
+
+    // R3 #4: Single-worker host explicitly enters cooperative fairness mode.
+    let mut lsp1 = LspSchedule.default_for_workers(ws, 1)
+    assert(lsp1.is_single_worker_cooperative())
+    assert(lsp1.enqueue(make_lsp_req(500, 1, LspLaneKind.Diagnostics, false, 128)).is_ok())
+    for k in 0..5 {
+        assert(lsp1.enqueue(make_lsp_req(builtin.lossy_to[u64](510 + k), 1, LspLaneKind.Foreground, false, 128)).is_ok())
+    }
+    let mut diag_ran = false
+    for s in 0..5 {
+        if let Some(item) = lsp1.next_dispatch() {
+            if item.lane == LspLaneKind.Diagnostics {
+                assert_eq(s, 4) // yielded immediately after fg_preempt_limit == 4
+                diag_ran = true
+            }
+            lsp1.complete_dispatch(item.lane)
+        } else { assert(false) }
+    }
+    assert(diag_ran)
+}
+
+@test("compiler_host_end_to_end_lifecycle_and_isolation")
+fn test_compiler_host_e2e_and_isolation() {
+    let mut h1 = match CompilerHost.create(make_host_cfg(1)) { Ok(move h) => move h, Err(_) => { assert(false); return } }
+    let mut h2 = match CompilerHost.create(make_host_cfg(2)) { Ok(move h) => move h, Err(_) => { assert(false); return } }
+
+    let ws1 = WorkspaceId { value: 1 }
+    let rev1 = RevisionId { workspace: ws1, sequence: 1 }
+    assert(h1.snapshots.try_publish(rev1, "dig1", 2048).is_ok())
+
+    let inv = Invocation {
+        command: Command.Build(BuildCommand {
+            inputs: Vec[String].new(),
+            output: Some("app"),
+            kind: BuildKind.Executable,
+            workspace: false,
+            all_targets: false,
+            syntax_only: false,
+        }),
+        cwd: "/work",
+        format: OutputFormat.Agent,
+        workspace: ws1,
+        input_revision: Some(rev1),
+    }
+    let id = match h1.submit(move inv, BudgetSpec.standard(4096, 1, 0, 1), 100) { Ok(i) => i, Err(_) => { assert(false); return } }
+    assert_eq(id.host, 1)
+    // R1 #5: start before pin when requested_revision is set MUST fail before reserving a worker slot!
+    assert(h1.start_request(id, 105).is_err())
+    assert(h1.workers.is_quiescent())
+    assert(h1.pin_request(id, rev1).is_ok())
+    // R1 #5: duplicate pin MUST fail without acquiring a second reader lease!
+    assert(h1.pin_request(id, rev1).is_err())
+    assert_eq(h1.snapshots.live_leases(), 1)
+    let slot_key = match h1.start_request(id, 110) { Ok(k) => k, Err(_) => { assert(false); return } }
+    assert_eq(slot_key.pool, 1)
+    // R1 #5: duplicate start MUST fail without reserving a second worker slot!
+    assert(h1.start_request(id, 115).is_err())
+    assert_eq(h1.workers.stats().running, 1)
+    // R1 #4: complete_request derives revision strictly from pinned lease + immutable config.
+    let man_gen = match h1.complete_request(id, 200) { Ok(g) => g, Err(_) => { assert(false); return } }
+    assert_eq(man_gen, 1)
+    // Late cancel after commit returns TooLate.
+    assert(h1.cancel_request(id, CancelReason.ClientRequest, 250) == CancelOutcome.TooLate)
+    // Take result exactly once.
+    assert(h1.requests.as_mut_slice()[0].take_result().is_ok())
+    assert(h1.requests.as_mut_slice()[0].take_result().is_err())
+
+    // R1 #4: R1-pinned request MUST NOT commit after workspace advances to R2!
+    let rev2 = RevisionId { workspace: ws1, sequence: 2 }
+    assert(h1.snapshots.try_publish(rev2, "dig2", 2048).is_ok())
+    // Publish back to rev2 and pin an R2 request, then advance to rev3 before commit.
+    let inv_stale = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work",
+        format: OutputFormat.Agent,
+        workspace: ws1,
+        input_revision: Some(rev2),
+    }
+    let stale_id = match h1.submit(move inv_stale, BudgetSpec.standard(2048, 1, 0, 1), 260) { Ok(i) => i, Err(_) => { assert(false); return } }
+    assert(h1.pin_request(stale_id, rev2).is_ok())
+    assert(h1.start_request(stale_id, 265).is_ok())
+    let rev3 = RevisionId { workspace: ws1, sequence: 3 }
+    assert(h1.snapshots.try_publish(rev3, "dig3", 2048).is_ok())
+    let stale_commit = h1.complete_request(stale_id, 270)
+    assert(match stale_commit { Err(RequestError.Publication(PublicationError.StaleRevision)) => true, _ => false })
+    assert(h1.cancel_request(stale_id, CancelReason.Superseded(rev3), 275) == CancelOutcome.Accepted)
+
+    // R1 #2: Draining worker with active borrower persists in DrainRegistry until borrower exits!
+    let inv_drain = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work",
+        format: OutputFormat.Agent,
+        workspace: ws1,
+        input_revision: Some(rev3),
+    }
+    let drain_id = match h1.submit(move inv_drain, BudgetSpec.standard(2048, 1, 0, 1), 280) { Ok(i) => i, Err(_) => { assert(false); return } }
+    assert(h1.pin_request(drain_id, rev3).is_ok())
+    let dk = match h1.start_request(drain_id, 285) { Ok(k) => k, Err(_) => { assert(false); return } }
+    assert(h1.record_borrower_enter(dk).is_ok())
+    assert(h1.cancel_request(drain_id, CancelReason.ClientRequest, 290) == CancelOutcome.Accepted)
+    // Drain MUST be persisted, NOT silently dropped!
+    assert_eq(h1.active_draining_slots.len(), 1)
+    assert_eq(h1.drains.len(), 1)
+    assert(!h1.governor.is_quiescent())
+    assert(h1.governor.memory_draining == 2048)
+    assert(h1.retry_drain_request(drain_id, 292) == Ok(false))
+    // R2 #3: host-level record_borrower_exit automatically drives drain completion!
+    assert(h1.record_borrower_exit(dk, 295).is_ok())
+    assert_eq(h1.active_draining_slots.len(), 0)
+    assert_eq(h1.drains.len(), 0)
+    assert(h1.governor.is_quiescent())
+
+    // R2 #1: Faulting a live running slot with active borrower preserves owned DrainingSlot handle!
+    let inv_flt = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work",
+        format: OutputFormat.Agent,
+        workspace: ws1,
+        input_revision: None, // R2 #2: auto-pin revisionless request!
+    }
+    let flt_id = match h1.submit(move inv_flt, BudgetSpec.standard(2048, 1, 0, 1), 295) { Ok(i) => i, Err(_) => { assert(false); return } }
+    // Auto-pin rev3 during start_request!
+    let fk = match h1.start_request(flt_id, 296) { Ok(k) => k, Err(_) => { assert(false); return } }
+    assert_eq(h1.snapshots.live_leases(), 1)
+    assert(h1.record_borrower_enter(fk).is_ok())
+    let fs = h1.mark_request_slot_faulted(fk, flt_id, 297)
+    assert(match fs { Ok(s) => s == SlotState.Draining, _ => false })
+    // R3 #1: Request itself is immediately transitioned to terminal Failed!
+    if let Some(flt_idx) = h1.find_request_idx(flt_id) {
+        assert(h1.requests[flt_idx].state == RequestState.Failed)
+    } else { assert(false) }
+    assert_eq(h1.active_draining_slots.len(), 1)
+    assert_eq(h1.drains.len(), 1)
+    // Still blocked by borrower -> draining handle & lease remain retained!
+    assert_eq(h1.active_draining_slots.len(), 1)
+    assert_eq(h1.snapshots.live_leases(), 1)
+    // Once borrower exits, host automatically completes drain and retires slot as Faulted!
+    assert(h1.record_borrower_exit(fk, 299).is_ok())
+    assert_eq(h1.active_draining_slots.len(), 0)
+    assert_eq(h1.drains.len(), 0)
+    assert(h1.workers.slots[builtin.to[i64](fk.index)].state == SlotState.Faulted)
+    assert(h1.governor.is_quiescent())
+
+    // R1 #7, R2 #4, R3 #2 & R3 #3: Real submitted RequestScopes attached to a host-owned shared flight!
+    let fkey = FlightKey {
+        compiler_digest: "digest-053",
+        workspace: ws1,
+        revision: rev3,
+        semantic_key: h1.config.semantic_key,
+        demand_digest: "check:shared",
+        result_schema: 1,
+    }
+    let sub1_inv = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work", format: OutputFormat.Agent, workspace: ws1, input_revision: Some(rev3),
+    }
+    let sub2_inv = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work", format: OutputFormat.Agent, workspace: ws1, input_revision: Some(rev3),
+    }
+    let c1 = match h1.submit(move sub1_inv, BudgetSpec.standard(512, 1, 0, 1), 300) { Ok(i) => i, Err(_) => { assert(false); return } }
+    let c2 = match h1.submit(move sub2_inv, BudgetSpec.standard(512, 1, 0, 1), 301) { Ok(i) => i, Err(_) => { assert(false); return } }
+    assert(h1.pin_request(c1, rev3).is_ok())
+    assert(h1.pin_request(c2, rev3).is_ok())
+    assert(h1.submit_daemon_flight(fkey, c1, 1, 0, BudgetSpec.standard(2048, 1, 0, 1), true, 302) == Ok(FlightJoinOutcome.StartedLeader(1)))
+    assert(h1.submit_daemon_flight(fkey, c2, 2, 0, BudgetSpec.standard(2048, 1, 0, 1), true, 303) == Ok(FlightJoinOutcome.JoinedFollower(1)))
+    let flight_slot = match h1.flights.entries[0].host_slot { Some(sk) => sk, None => { assert(false); return } }
+    assert_eq(h1.governor.memory_committed, 3072) // 512 + 512 + 2048
+    assert_eq(h1.workers.stats().running, 1)
+
+    // R3 #2: Cancelling c1 detaches c1 from flight AND settles c1's own RequestScope (512 freed),
+    // while c2 (512) and shared flight (2048 + worker slot) remain live!
+    assert(h1.cancel_request(c1, CancelReason.ClientDisconnected, 304) == CancelOutcome.Accepted)
+    if let Some(i1) = h1.find_request_idx(c1) {
+        assert(h1.requests[i1].state == RequestState.Cancelled)
+        assert(h1.requests[i1].cleanup_complete)
+    } else { assert(false) }
+    assert_eq(h1.governor.memory_committed, 2560) // 512 + 2048
+    assert_eq(h1.workers.stats().running, 1)
+
+    // R3 #3: Block flight slot with active borrower, cancel last subscriber c2 -> flight slot
+    // enters Draining; then record_borrower_exit automatically drives release_flight_resources!
+    assert(h1.record_borrower_enter(flight_slot).is_ok())
+    assert(h1.cancel_request(c2, CancelReason.ClientDisconnected, 305) == CancelOutcome.Accepted)
+    if let Some(i2) = h1.find_request_idx(c2) {
+        assert(h1.requests[i2].state == RequestState.Cancelled)
+        assert(h1.requests[i2].cleanup_complete)
+    } else { assert(false) }
+    assert_eq(h1.active_draining_slots.len(), 1)
+    assert_eq(h1.governor.memory_draining, 2048)
+    assert(h1.record_borrower_exit(flight_slot, 306).is_ok())
+    assert_eq(h1.active_draining_slots.len(), 0)
+    assert(h1.workers.is_quiescent())
+    assert(h1.governor.is_quiescent())
+
+    // R4/R5: Faulting a flight-owned slot with an active borrower immediately faults the flight,
+    // closes follower admission so new followers get a fresh generation, records a failure reply
+    // and settles each live subscriber's RequestScope exactly once, and retains draining slot +
+    // budget until borrower exits.
+    let fsub1_inv = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work", format: OutputFormat.Agent, workspace: ws1, input_revision: Some(rev3),
+    }
+    let fsub2_inv = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work", format: OutputFormat.Agent, workspace: ws1, input_revision: Some(rev3),
+    }
+    let fsub1 = match h1.submit(move fsub1_inv, BudgetSpec.standard(256, 1, 0, 1), 308) { Ok(i) => i, Err(_) => { assert(false); return } }
+    let fsub2 = match h1.submit(move fsub2_inv, BudgetSpec.standard(256, 1, 0, 1), 309) { Ok(i) => i, Err(_) => { assert(false); return } }
+    let fsub3 = RequestId { host: 1, sequence: 953 }
+    assert(h1.submit_daemon_flight(fkey, fsub1, 10, 0, BudgetSpec.standard(1024, 1, 0, 0), true, 310) == Ok(FlightJoinOutcome.StartedLeader(2)))
+    assert(h1.submit_daemon_flight(fkey, fsub2, 11, 0, BudgetSpec.standard(1024, 1, 0, 0), true, 311) == Ok(FlightJoinOutcome.JoinedFollower(2)))
+    let f2_idx = match h1.flights.find_by_gen(2) { Some(idx) => idx, None => { assert(false); return } }
+    let f2_host_req = h1.flights.entries[f2_idx].host_request
+    let f2_slot = match h1.flights.entries[f2_idx].host_slot { Some(sk) => sk, None => { assert(false); return } }
+    assert(h1.record_borrower_enter(f2_slot).is_ok())
+    let ff_res = h1.mark_request_slot_faulted(f2_slot, f2_host_req, 312)
+    assert(match ff_res { Ok(s) => s == SlotState.Draining, _ => false })
+    assert(h1.flights.entries[f2_idx].state == FlightState.Faulted)
+    assert(!h1.flights.entries[f2_idx].accepting_followers)
+    assert_eq(h1.flights.entries[f2_idx].live_subscribers, 0)
+    // Every live subscriber got replied=true and its RequestScope settled to Failed exactly once!
+    assert(h1.flights.entries[f2_idx].subscribers[0].replied)
+    assert(h1.flights.entries[f2_idx].subscribers[1].replied)
+    assert(!h1.flights.entries[f2_idx].subscribers[0].attached)
+    assert(!h1.flights.entries[f2_idx].subscribers[1].attached)
+    if let Some(si1) = h1.find_request_idx(fsub1) {
+        assert(h1.requests[si1].state == RequestState.Failed)
+        assert(h1.requests[si1].cleanup_complete)
+    } else { assert(false) }
+    if let Some(si2) = h1.find_request_idx(fsub2) {
+        assert(h1.requests[si2].state == RequestState.Failed)
+        assert(h1.requests[si2].cleanup_complete)
+    } else { assert(false) }
+    // Calling fail_flight again returns 0 newly notified subscribers (exactly-once settlement).
+    assert_eq(h1.flights.fail_flight(f2_idx).len(), 0)
+    assert_eq(h1.active_draining_slots.len(), 1)
+    assert_eq(h1.governor.memory_draining, 1024)
+    assert(!h1.flights.is_quiescent())
+    // New follower MUST NOT join faulted flight 2 — receives fresh flight generation 3!
+    assert(h1.submit_daemon_flight(fkey, fsub3, 12, 0, BudgetSpec.standard(1024, 1, 0, 0), true, 313) == Ok(FlightJoinOutcome.StartedLeader(3)))
+    assert(h1.cancel_request(fsub3, CancelReason.ClientDisconnected, 314) == CancelOutcome.Accepted)
+    // Exiting borrower on faulted flight 2 releases draining slot & budget cleanly.
+    assert(h1.record_borrower_exit(f2_slot, 315).is_ok())
+    assert(h1.flights.entries[f2_idx].host_slot.is_none())
+    assert(h1.flights.entries[f2_idx].host_budget.is_none())
+    assert_eq(h1.active_draining_slots.len(), 0)
+    assert(h1.workers.is_quiescent())
+    assert(h1.flights.is_quiescent())
+    assert(h1.governor.is_quiescent())
+
+    // Independent host h2 is completely unaffected.
+    assert_eq(h2.next_request_seq, 1)
+    assert(h2.governor.is_quiescent())
+
+    // Quiesce rejects new submissions and verifies teardown gate.
+    h1.begin_quiesce()
+    h1.begin_quiesce() // idempotent
+    let inv2 = Invocation {
+        command: Command.Query(QueryCommand {
+            symbol: "Vec",
+            workspace: None,
+            reindex: false,
+            update_fingerprints: false,
+        }),
+        cwd: "/work",
+        format: OutputFormat.Agent,
+        workspace: ws1,
+        input_revision: None,
+    }
+    assert(h1.submit(move inv2, BudgetSpec.standard(1024, 1, 0, 0), 300) == Err(RequestError.Admission(AdmissionError.HostClosed)))
+    assert(h1.drain_until(310) == ShutdownProgress.Complete)
+    assert(h1.teardown().is_ok())
+    assert(h1.state == ModuleState.Teardown)
+
+    h2.begin_quiesce()
+    assert(h2.teardown().is_ok())
+}
