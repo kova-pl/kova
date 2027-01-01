@@ -779,61 +779,95 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
         if not u7_kova.is_file():
             self.skipTest(f"Rebuilt Stage-1 compiler not found at {u7_kova}")
         with tempfile.TemporaryDirectory(prefix="kova-u7-cli-") as td_s:
-            src = Path(td_s) / "main.kova"
+            td = Path(td_s)
+            src = td / "main.kova"
             src.write_text("package main\nfn main() -> i32 { return 0 }\n", encoding="utf-8")
             env = os.environ.copy()
             env["KOVA_SOURCE_ROOT"] = str(ROOT)
             env["KOVA_STD_DIR"] = str(ROOT / "std")
             env["KOVA_BACKEND_RSP"] = "/tmp/bld-053-u7/keel_backend_libs.rsp"
 
-            # off and auto run cleanly through ct_resolve_engine_policy (interpreter / offline fallback).
+            # 1. Unset worker bin: off/auto succeed; on/diff fail closed.
+            env.pop("KOVA_CT_WORKER_BIN", None)
             for mode in ("off", "auto"):
                 proc = subprocess.run(
                     [str(u7_kova), "check", f"--ct-jit={mode}", str(src)],
-                    cwd=td_s,
-                    env=env,
-                    text=True,
-                    capture_output=True,
-                    timeout=60,
+                    cwd=td_s, env=env, text=True, capture_output=True, timeout=60,
                 )
                 self.assertEqual(proc.returncode, 0, f"--ct-jit={mode} failed: {proc.stderr}")
-
-            # on and diff MUST fail closed when KOVA_CT_WORKER_BIN is unset!
-            env.pop("KOVA_CT_WORKER_BIN", None)
             for mode in ("on", "diff"):
                 proc = subprocess.run(
                     [str(u7_kova), "check", f"--ct-jit={mode}", str(src)],
-                    cwd=td_s,
-                    env=env,
-                    text=True,
-                    capture_output=True,
-                    timeout=60,
+                    cwd=td_s, env=env, text=True, capture_output=True, timeout=60,
                 )
                 self.assertNotEqual(proc.returncode, 0, f"--ct-jit={mode} must fail closed without worker bin!")
                 self.assertIn("CT-JIT:", proc.stderr)
 
-            # Terra R2 [P1 #1]: WITH KOVA_CT_WORKER_BIN configured, auto/on/diff resolve native/diff route!
-            env_with_worker = env.copy()
-            env_with_worker["KOVA_CT_WORKER_BIN"] = "/usr/bin/true"
-            for mode in ("auto", "on", "diff"):
-                proc = subprocess.run(
-                    [str(u7_kova), "check", f"--ct-jit={mode}", str(src)],
-                    cwd=td_s,
-                    env=env_with_worker,
-                    text=True,
-                    capture_output=True,
-                    timeout=60,
+            # 2. Terra R3 [P1 #1]: Nonexistent path AND /usr/bin/true MUST BOTH fail probe!
+            for bad_worker in ("/nonexistent/kova-ct-worker", "/usr/bin/true"):
+                env_bad = env.copy()
+                env_bad["KOVA_CT_WORKER_BIN"] = bad_worker
+                proc_auto = subprocess.run(
+                    [str(u7_kova), "check", "--ct-jit=auto", str(src)],
+                    cwd=td_s, env=env_bad, text=True, capture_output=True, timeout=60,
                 )
-                self.assertEqual(proc.returncode, 0, f"--ct-jit={mode} with KOVA_CT_WORKER_BIN failed: {proc.stderr}")
+                self.assertEqual(proc_auto.returncode, 0, f"auto should fall back for {bad_worker}: {proc_auto.stderr}")
+                for mode in ("on", "diff"):
+                    proc = subprocess.run(
+                        [str(u7_kova), "check", f"--ct-jit={mode}", str(src)],
+                        cwd=td_s, env=env_bad, text=True, capture_output=True, timeout=60,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, f"--ct-jit={mode} must reject {bad_worker}!")
+                    self.assertIn("CT-JIT:", proc.stderr)
 
-            # Invalid value rejected by CLI/policy validation.
+            # 3. Terra R3 [P1 #2]: Real compiled ct_worker_main wrapped with invocation log!
+            w_dir = td / "w"
+            w_dir.mkdir()
+            _stage_u7_workspace(w_dir, entry_src=ROOT / "compiler" / "ct_jit" / "worker" / "ct_worker_main.kova")
+            worker_bin = _build_u7_bin(w_dir, "ct_worker_main")
+            log_file = td / "worker_calls.log"
+            wrapper = td / "worker_wrapper.sh"
+            wrapper.write_text(
+                f"#!/bin/sh\necho \"$1\" >> \"{log_file}\"\nexec \"{worker_bin}\" \"$@\"\n",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+            env_real = env.copy()
+            env_real["KOVA_CT_WORKER_BIN"] = str(wrapper)
+
+            # off: NEVER touches worker wrapper (0 invocations!)
+            if log_file.exists():
+                log_file.unlink()
+            proc_off = subprocess.run(
+                [str(u7_kova), "check", "--ct-jit=off", str(src)],
+                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+            )
+            self.assertEqual(proc_off.returncode, 0, proc_off.stderr)
+            self.assertFalse(log_file.exists(), "off mode MUST NOT invoke worker binary!")
+
+            # on: probes AND dispatches real worker eval!
+            proc_on = subprocess.run(
+                [str(u7_kova), "check", "--ct-jit=on", str(src)],
+                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+            )
+            self.assertEqual(proc_on.returncode, 0, proc_on.stderr)
+            calls_on = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertGreaterEqual(len(calls_on), 2, f"expected --probe + eval invocation, got {calls_on}")
+
+            # diff: probes AND dispatches real worker eval with differential check!
+            log_file.unlink()
+            proc_diff = subprocess.run(
+                [str(u7_kova), "check", "--ct-jit=diff", str(src)],
+                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+            )
+            self.assertEqual(proc_diff.returncode, 0, proc_diff.stderr)
+            calls_diff = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertGreaterEqual(len(calls_diff), 2, f"expected --probe + diff eval invocation, got {calls_diff}")
+
+            # Invalid mode rejected.
             bad = subprocess.run(
                 [str(u7_kova), "check", "--ct-jit=bogus", str(src)],
-                cwd=td_s,
-                env=env,
-                text=True,
-                capture_output=True,
-                timeout=60,
+                cwd=td_s, env=env, text=True, capture_output=True, timeout=60,
             )
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("CT-JIT:", bad.stderr)
@@ -849,6 +883,13 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
             worker_src = ROOT / "compiler" / "ct_jit" / "worker" / "ct_worker_main.kova"
             _stage_u7_workspace(td, entry_src=worker_src)
             worker_bin = _build_u7_bin(td, "ct_worker_main")
+
+            # Verify real --probe contract directly.
+            probe = subprocess.run([str(worker_bin), "--probe"], text=True, capture_output=True, timeout=10)
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            self.assertIn("KOVA_CT_WORKER_V1", probe.stdout)
+            self.assertIn("confined=1", probe.stdout)
+            self.assertIn("wx=1", probe.stdout)
 
             # Tiny silent/stalling worker stub for poll(2) watchdog timeout certification:
             # replies HELLO_ACK to HELLO, then sleeps silently on EVAL_REQUEST.
@@ -943,6 +984,14 @@ fn main() -> i32 {{
     assert_eq(r2.status, CT_STATUS_SUCCESS)
     assert_eq(r2.value_bits, 42)
     broker.shutdown()
+
+    // Terra R3 [P1 #3]: Short deadline (5ms) fast eval succeeds without premature poll(0) timeout!
+    let mut fast_broker = CtBroker.new("{worker_bin}", 5)
+    fast_broker.spawn() catch |e| {{ println("FAST SPAWN ERR: " + e); return 7 }}
+    let r_fast = fast_broker.eval(req1, prog, args1) catch |e| {{ println("FAST EVAL ERR: " + e); return 8 }}
+    assert_eq(r_fast.status, CT_STATUS_SUCCESS)
+    assert_eq(r_fast.value_bits, 70)
+    fast_broker.shutdown()
 
     // Terra R2 [P1 #2]: Stalled silent worker interrupted cleanly by poll(2) watchdog!
     let mut stall_broker = CtBroker.new("{stall_script}", 800)

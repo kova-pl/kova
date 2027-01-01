@@ -10,7 +10,9 @@
 package main
 
 import std.collections.{Vec}
-import kova_sandbox.{SandboxChannel}
+import std.process.{args}
+import std.os.{host_arch}
+import kova_sandbox.{SandboxChannel, sandbox_probe_host}
 import stage1.comptime.contract.{CtFuelSchedule}
 import stage1.ct_jit.host_services.{CtHostState}
 import stage1.ct_jit.ct_ir.{CtHostQuerySnapshot}
@@ -98,7 +100,27 @@ fn worker_read_frame() -> Result[(u32, Vec[u8]), String] {
     return Ok((kind, payload))
 }
 
+fn worker_run_probe() -> i32 {
+    let caps = sandbox_probe_host()
+    let confined = caps.supports_seatbelt
+        || caps.supports_seccomp_bpf
+        || caps.supports_no_new_privs
+        || caps.supports_job_object
+    let wx_ok = match CtWorkerRuntime.new(65536) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let c_bit = if confined && !caps.confinement_denied_by_host { "1" } else { "0" }
+    let w_bit = if wx_ok { "1" } else { "0" }
+    println("KOVA_CT_WORKER_V1 arch=" + host_arch() + " confined=" + c_bit + " wx=" + w_bit)
+    return if confined && !caps.confinement_denied_by_host && wx_ok { 0 } else { 1 }
+}
+
 fn main() -> i32 {
+    let argv = args()
+    if argv.len() >= 2 && argv[1] == "--probe" {
+        return worker_run_probe()
+    }
     let mut rt = CtWorkerRuntime.new(2097152) catch { return 2 }
     let sched = CtFuelSchedule.v1()
     let snaps = Vec[CtHostQuerySnapshot].new()
