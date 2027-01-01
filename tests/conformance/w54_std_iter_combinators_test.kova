@@ -1,0 +1,179 @@
+//! Regression tests for std.iter.generic combinators:
+//! - FINDING-1: ChainIter.next() with non-i64 element types (String, Pair)
+//! - FINDING-2(a): FlatMapIter.next() with non-i64 output types (String, Pair)
+//! - FINDING-4: PeekableIter.next() clearing peeked slot after consumption
+
+import std.iter.generic.{
+    SliceIter, from_slice, chain, flat_map, peekable,
+}
+
+struct Pair {
+    left: i64,
+    right: i64,
+}
+
+@no_suspend
+fn expand_str(value: i64) -> SliceIter[String] {
+    if value == 2 {
+        return from_slice[String](["two", "twenty"])
+    }
+    if value == 3 {
+        return from_slice[String]([])
+    }
+    if value == 1 {
+        return from_slice[String](["one"])
+    }
+    return from_slice[String](["four"])
+}
+
+@no_suspend
+fn expand_pair(value: i64) -> SliceIter[Pair] {
+    if value == 2 {
+        return from_slice[Pair]([Pair { left: 2, right: 20 }, Pair { left: 2, right: 200 }])
+    }
+    if value == 3 {
+        return from_slice[Pair]([])
+    }
+    return from_slice[Pair]([Pair { left: value, right: value * 10 }])
+}
+
+@test("chain handles String and custom struct Pair across boundaries")
+fn chain_non_i64() {
+    let s1: []String = ["alpha", "beta"]
+    let s2: []String = ["gamma"]
+    let empty_s: []String = []
+    let mut chained_str = chain[String, SliceIter[String], SliceIter[String]](
+        from_slice[String](s1),
+        from_slice[String](s2),
+    )
+    let v_0 = chained_str.next() ?? ""
+    assert_eq(v_0, "alpha")
+    let v_1 = chained_str.next() ?? ""
+    assert_eq(v_1, "beta")
+    let v_2 = chained_str.next() ?? ""
+    assert_eq(v_2, "gamma")
+    assert_eq(match chained_str.next() { None => 1, Some(_) => 0 }, 1)
+    assert_eq(match chained_str.next() { None => 1, Some(_) => 0 }, 1)
+
+    let tails: []String = ["tail1", "tail2"]
+    let mut empty_first = chain[String, SliceIter[String], SliceIter[String]](
+        from_slice[String](empty_s),
+        from_slice[String](tails),
+    )
+    let v_3 = empty_first.next() ?? ""
+    assert_eq(v_3, "tail1")
+    let v_4 = empty_first.next() ?? ""
+    assert_eq(v_4, "tail2")
+    assert_eq(match empty_first.next() { None => 1, Some(_) => 0 }, 1)
+    assert_eq(match empty_first.next() { None => 1, Some(_) => 0 }, 1)
+
+    let heads: []String = ["head1"]
+    let mut empty_second = chain[String, SliceIter[String], SliceIter[String]](
+        from_slice[String](heads),
+        from_slice[String](empty_s),
+    )
+    let v_5 = empty_second.next() ?? ""
+    assert_eq(v_5, "head1")
+    assert_eq(match empty_second.next() { None => 1, Some(_) => 0 }, 1)
+    assert_eq(match empty_second.next() { None => 1, Some(_) => 0 }, 1)
+
+    let pa: []Pair = [Pair { left: 1, right: 2 }]
+    let pb: []Pair = [Pair { left: 3, right: 4 }, Pair { left: 5, right: 6 }]
+    let empty_p: []Pair = []
+    let mut chained_pair = chain[Pair, SliceIter[Pair], SliceIter[Pair]](
+        from_slice[Pair](pa),
+        from_slice[Pair](pb),
+    )
+    let p0 = chained_pair.next() ?? Pair { left: -1, right: -1 }
+    assert_eq(p0.left, 1)
+    assert_eq(p0.right, 2)
+    let p1 = chained_pair.next() ?? Pair { left: -1, right: -1 }
+    assert_eq(p1.left, 3)
+    assert_eq(p1.right, 4)
+    let p2 = chained_pair.next() ?? Pair { left: -1, right: -1 }
+    assert_eq(p2.left, 5)
+    assert_eq(p2.right, 6)
+    assert_eq(match chained_pair.next() { None => 1, Some(_) => 0 }, 1)
+    assert_eq(match chained_pair.next() { None => 1, Some(_) => 0 }, 1)
+
+    let p_tail: []Pair = [Pair { left: 9, right: 10 }]
+    let mut pair_empty_first = chain[Pair, SliceIter[Pair], SliceIter[Pair]](
+        from_slice[Pair](empty_p),
+        from_slice[Pair](p_tail),
+    )
+    let pf0 = pair_empty_first.next() ?? Pair { left: -1, right: -1 }
+    assert_eq(pf0.left, 9)
+    assert_eq(pf0.right, 10)
+    assert_eq(match pair_empty_first.next() { None => 1, Some(_) => 0 }, 1)
+
+    let p_head: []Pair = [Pair { left: 7, right: 8 }]
+    let mut pair_empty_second = chain[Pair, SliceIter[Pair], SliceIter[Pair]](
+        from_slice[Pair](p_head),
+        from_slice[Pair](empty_p),
+    )
+    let ps0 = pair_empty_second.next() ?? Pair { left: -1, right: -1 }
+    assert_eq(ps0.left, 7)
+    assert_eq(ps0.right, 8)
+    assert_eq(match pair_empty_second.next() { None => 1, Some(_) => 0 }, 1)
+}
+
+@test("flat_map handles non-i64 output types with empty and multi-element inner iterators")
+fn flat_map_non_i64() {
+    let nums: []i64 = [1, 2, 3, 4]
+    let mut flat_str = flat_map[i64, String, SliceIter[i64], SliceIter[String]](
+        from_slice[i64](nums),
+        expand_str,
+    )
+    let v_6 = flat_str.next() ?? ""
+    assert_eq(v_6, "one")
+    let v_7 = flat_str.next() ?? ""
+    assert_eq(v_7, "two")
+    let v_8 = flat_str.next() ?? ""
+    assert_eq(v_8, "twenty")
+    let v_9 = flat_str.next() ?? ""
+    assert_eq(v_9, "four")
+    assert_eq(match flat_str.next() { None => 1, Some(_) => 0 }, 1)
+    assert_eq(match flat_str.next() { None => 1, Some(_) => 0 }, 1)
+
+    let mut flat_pair = flat_map[i64, Pair, SliceIter[i64], SliceIter[Pair]](
+        from_slice[i64](nums),
+        expand_pair,
+    )
+    let fp0 = flat_pair.next() ?? Pair { left: -1, right: -1 }
+    assert_eq(fp0.left, 1)
+    assert_eq(fp0.right, 10)
+    let fp1 = flat_pair.next() ?? Pair { left: -1, right: -1 }
+    assert_eq(fp1.left, 2)
+    assert_eq(fp1.right, 20)
+    let fp2 = flat_pair.next() ?? Pair { left: -1, right: -1 }
+    assert_eq(fp2.left, 2)
+    assert_eq(fp2.right, 200)
+    let fp3 = flat_pair.next() ?? Pair { left: -1, right: -1 }
+    assert_eq(fp3.left, 4)
+    assert_eq(fp3.right, 40)
+    assert_eq(match flat_pair.next() { None => 1, Some(_) => 0 }, 1)
+    assert_eq(match flat_pair.next() { None => 1, Some(_) => 0 }, 1)
+}
+
+@test("peekable[String] clears peeked slot on next and latches exhaustion")
+fn peekable_string() {
+    let words: []String = ["first", "second", "third"]
+    let mut peeks = peekable[String, SliceIter[String]](
+        from_slice[String](words),
+    )
+    let v_10 = peeks.peek() ?? ""
+    assert_eq(v_10, "first")
+    let v_11 = peeks.peek() ?? ""
+    assert_eq(v_11, "first")
+    let v_12 = peeks.next() ?? ""
+    assert_eq(v_12, "first")
+    let v_13 = peeks.next() ?? ""
+    assert_eq(v_13, "second")
+    let v_14 = peeks.peek() ?? ""
+    assert_eq(v_14, "third")
+    let v_15 = peeks.next() ?? ""
+    assert_eq(v_15, "third")
+    assert_eq(match peeks.peek() { None => 1, Some(_) => 0 }, 1)
+    assert_eq(match peeks.next() { None => 1, Some(_) => 0 }, 1)
+    assert_eq(match peeks.next() { None => 1, Some(_) => 0 }, 1)
+}

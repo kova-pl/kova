@@ -2,8 +2,10 @@ import std.collections.{Vec}
 import std.iter.par.{
     ParErr, ParOptions,
     par_filter, par_filter_with, par_fold, par_for_each, par_for_each_index,
-    par_map, par_map_with, par_reduce, par_sort_i64, par_sort_i64_with,
+    par_map, par_map_into, par_map_with, par_reduce, par_sort_i64, par_sort_i64_with,
+    parallel_map,
 }
+import std.sync.atomic.{SyncAtomicI64, SyncMemoryOrder}
 
 extern "C" fn keel_rt_audit_live_bytes() -> i64
 extern "C" fn keel_rt_audit_live_handles() -> i64
@@ -227,6 +229,206 @@ fn check_for_each_and_errors() -> void {
     data.drop()
 }
 
+
+@unique
+struct TrackedItem {
+    value: i64,
+    drops: SyncAtomicI64,
+}
+
+impl Drop for TrackedItem {
+    fn drop(move self) {
+        let _ = self.drops.fetch_add(1, SyncMemoryOrder.SeqCst)
+    }
+}
+
+@unique
+struct TrackedErr {
+    index: i64,
+    drops: SyncAtomicI64,
+}
+
+impl Drop for TrackedErr {
+    fn drop(move self) {
+        let _ = self.drops.fetch_add(1, SyncMemoryOrder.SeqCst)
+    }
+}
+
+fn check_non_copy_par_map() -> void {
+    let src: []i64 = [1, 2, 3, 4, 5, 6, 7, 8]
+
+    // 1. par_map & par_map_with with Vec[i64] (non-Copy)
+    let vecs = par_map[i64, Vec[i64]](src, |x| {
+        let mut v = Vec[i64].with_capacity(2)
+        v.push(x)
+        v.push(x * 10)
+        return move v
+    }) catch {
+        assert_msg(false, "par_map Vec[i64] failed")
+        return
+    }
+    assert(vecs.len() == 8)
+    {
+        let vs = vecs.as_slice()
+        let mut i = 0
+        while i < 8 {
+            assert(vs[i].len() == 2)
+            assert(vs[i].as_slice()[0] == src[i])
+            assert(vs[i].as_slice()[1] == src[i] * 10)
+            i += 1
+        }
+    }
+    vecs.drop()
+
+    let opts = ParOptions { workers: 4, chunk_size: 2, scratch_bytes: 65536 }
+    let vecs2 = par_map_with[i64, Vec[i64]](src, opts, |x| {
+        let mut v = Vec[i64].with_capacity(1)
+        v.push(x + 100)
+        return move v
+    }) catch {
+        assert_msg(false, "par_map_with Vec[i64] failed")
+        return
+    }
+    assert(vecs2.len() == 8)
+    {
+        let vs = vecs2.as_slice()
+        let mut i = 0
+        while i < 8 {
+            assert(vs[i].len() == 1)
+            assert(vs[i].as_slice()[0] == src[i] + 100)
+            i += 1
+        }
+    }
+    vecs2.drop()
+
+    // 2. par_map / par_map_with with @unique TrackedItem and exact drop accounting
+    let item_drops = SyncAtomicI64.new(0)
+    defer item_drops.drop()
+    {
+        let mapped = par_map_with[i64, TrackedItem](src, opts, |x| {
+            return TrackedItem { value: x * 100, drops: item_drops.retain() }
+        }) catch {
+            assert_msg(false, "par_map_with TrackedItem failed")
+            return
+        }
+        assert(mapped.len() == 8)
+        let ms = mapped.as_slice()
+        let mut i = 0
+        while i < 8 {
+            assert(ms[i].value == src[i] * 100)
+            i += 1
+        }
+        mapped.drop()
+    }
+    let got_drops = item_drops.load(SyncMemoryOrder.SeqCst) catch { assert(false); return }
+    assert(got_drops == 8)
+
+    // 3. parallel_map with @unique U and @unique E: all-success path
+    let ok_item_drops = SyncAtomicI64.new(0)
+    defer ok_item_drops.drop()
+    let ok_err_drops = SyncAtomicI64.new(0)
+    defer ok_err_drops.drop()
+    {
+        let batch = parallel_map[i64, TrackedItem, TrackedErr](src, opts, |x| {
+            return Ok(TrackedItem { value: x * 7, drops: ok_item_drops.retain() })
+        }) catch {
+            assert_msg(false, "parallel_map ok failed")
+            return
+        }
+        let values = batch catch {
+            assert_msg(false, "parallel_map ok unexpected Err")
+            return
+        }
+        assert(values.len() == 8)
+        let vs = values.as_slice()
+        let mut i = 0
+        while i < 8 {
+            assert(vs[i].value == src[i] * 7)
+            i += 1
+        }
+        values.drop()
+    }
+    let ok_id = ok_item_drops.load(SyncMemoryOrder.SeqCst) catch { assert(false); return }
+    let ok_ed = ok_err_drops.load(SyncMemoryOrder.SeqCst) catch { assert(false); return }
+    assert(ok_id == 8)
+    assert(ok_ed == 0)
+
+    // 4. parallel_map with @unique U and @unique E: mid-way Err path
+    for worker in 1..5 {
+        let produced_items = SyncAtomicI64.new(0)
+        defer produced_items.drop()
+        let dropped_items = SyncAtomicI64.new(0)
+        defer dropped_items.drop()
+        let produced_errs = SyncAtomicI64.new(0)
+        defer produced_errs.drop()
+        let dropped_errs = SyncAtomicI64.new(0)
+        defer dropped_errs.drop()
+
+        let wopts = ParOptions { workers: worker, chunk_size: 2, scratch_bytes: 65536 }
+        {
+            let batch = parallel_map[i64, TrackedItem, TrackedErr](src, wopts, |x| {
+                if x == 3 || x == 5 {
+                    let _ = produced_errs.fetch_add(1, SyncMemoryOrder.SeqCst)
+                    return Err(TrackedErr { index: x, drops: dropped_errs.retain() })
+                }
+                let _ = produced_items.fetch_add(1, SyncMemoryOrder.SeqCst)
+                return Ok(TrackedItem { value: x, drops: dropped_items.retain() })
+            }) catch {
+                assert_msg(false, "parallel_map err path ParErr")
+                return
+            }
+            match move batch {
+                Ok(move vals) => {
+                    vals.drop()
+                    assert_msg(false, "expected Err from parallel_map")
+                },
+                Err(move e) => {
+                    assert(e.index == 3)
+                    e.drop()
+                },
+            }
+        }
+        let pi = produced_items.load(SyncMemoryOrder.SeqCst) catch { assert(false); return }
+        let di = dropped_items.load(SyncMemoryOrder.SeqCst) catch { assert(false); return }
+        let pe = produced_errs.load(SyncMemoryOrder.SeqCst) catch { assert(false); return }
+        let de = dropped_errs.load(SyncMemoryOrder.SeqCst) catch { assert(false); return }
+        assert(di == pi)
+        assert(de == pe)
+        assert(pe >= 1)
+    }
+
+    // 5. par_map_into with @unique TrackedItem overwriting pre-initialized output slice
+    let init_drops = SyncAtomicI64.new(0)
+    defer init_drops.drop()
+    let new_drops = SyncAtomicI64.new(0)
+    defer new_drops.drop()
+    {
+        let mut out = Vec[TrackedItem].with_capacity(8)
+        let mut i = 0
+        while i < 8 {
+            out.push(TrackedItem { value: -1 - i, drops: init_drops.retain() })
+            i += 1
+        }
+        par_map_into[i64, TrackedItem](src, out.as_mut_slice(), opts, |x| {
+            return TrackedItem { value: x * 11, drops: new_drops.retain() }
+        }) catch {
+            assert_msg(false, "par_map_into TrackedItem failed")
+            return
+        }
+        let os = out.as_slice()
+        i = 0
+        while i < 8 {
+            assert(os[i].value == src[i] * 11)
+            i += 1
+        }
+        out.drop()
+    }
+    let id_count = init_drops.load(SyncMemoryOrder.SeqCst) catch { assert(false); return }
+    let nd_count = new_drops.load(SyncMemoryOrder.SeqCst) catch { assert(false); return }
+    assert_msg(id_count == 8, "par_map_into must drop overwritten pre-initialized elements")
+    assert_msg(nd_count == 8, "par_map_into must drop newly written elements")
+}
+
 fn main() -> i64 {
     let baseline_bytes = unsafe { keel_rt_audit_live_bytes() }
     let baseline_handles = unsafe { keel_rt_audit_live_handles() }
@@ -237,6 +439,7 @@ fn main() -> i64 {
     check_size(10000)
     check_sort_adversarial()
     check_for_each_and_errors()
+    check_non_copy_par_map()
 
     assert(unsafe { keel_rt_audit_live_bytes() } == baseline_bytes)
     assert(unsafe { keel_rt_audit_live_handles() } == baseline_handles)
