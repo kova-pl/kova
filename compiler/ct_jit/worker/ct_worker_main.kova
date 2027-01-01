@@ -12,7 +12,7 @@ package main
 import std.collections.{Vec}
 import std.process.{args}
 import std.os.{host_arch}
-import kova_sandbox.{SandboxChannel, sandbox_probe_host}
+import kova_sandbox.{SandboxChannel, SandboxPolicy, apply_self_confinement}
 import stage1.comptime.contract.{CtFuelSchedule}
 import stage1.ct_jit.host_services.{CtHostState}
 import stage1.ct_jit.ct_ir.{CtHostQuerySnapshot}
@@ -33,6 +33,10 @@ import stage1.storage.vec.{DomainVec}
 extern "C" fn read(fd: i32, buf: *mut u8, n: usize) -> isize
 @cfg(target_os: "macos")
 extern "C" fn write(fd: i32, buf: *const u8, n: usize) -> isize
+@cfg(target_os: "macos")
+extern "C" fn open(path: String, oflag: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn close(fd: i32) -> i32
 @cfg(target_os: "linux")
 extern "C" fn read(fd: i32, buf: *mut u8, n: usize) -> isize
 @cfg(target_os: "linux")
@@ -100,20 +104,49 @@ fn worker_read_frame() -> Result[(u32, Vec[u8]), String] {
     return Ok((kind, payload))
 }
 
+@cfg(target_os: "macos")
+fn worker_apply_and_verify_confinement() -> bool {
+    let mut pol = SandboxPolicy.ct_jit_worker()
+    // Darwin rejects setrlimit(RLIMIT_AS) below current virtual address space;
+    // per-eval arena memory is enforced by BoundedArena.
+    pol.memory_limit_mib = 0
+    pol.require_os_confinement = true
+    let _ = apply_self_confinement(pol) catch { return false }
+    // Verify Seatbelt (deny default) actually blocks forbidden filesystem reads.
+    let probe_fd = unsafe { open("/etc/hosts", 0) }
+    if probe_fd >= 0 {
+        let _ = unsafe { close(probe_fd) }
+        return false
+    }
+    return true
+}
+
+@cfg(target_os: "linux")
+fn worker_apply_and_verify_confinement() -> bool {
+    let mut pol = SandboxPolicy.ct_jit_worker()
+    pol.require_os_confinement = true
+    let _ = apply_self_confinement(pol) catch { return false }
+    return true
+}
+
+@cfg(target_os: "windows")
+fn worker_apply_and_verify_confinement() -> bool {
+    return false
+}
+
 fn worker_run_probe() -> i32 {
-    let caps = sandbox_probe_host()
-    let confined = caps.supports_seatbelt
-        || caps.supports_seccomp_bpf
-        || caps.supports_no_new_privs
-        || caps.supports_job_object
+    // Pre-allocate ExecArena BEFORE irreversible OS confinement (required by
+    // macOS Seatbelt `(deny default)` which allows RX/RW toggles on an already-
+    // mapped MAP_JIT slab without permitting arbitrary new mappings).
     let wx_ok = match CtWorkerRuntime.new(65536) {
         Ok(_) => true,
         Err(_) => false,
     }
-    let c_bit = if confined && !caps.confinement_denied_by_host { "1" } else { "0" }
+    let confined_ok = if wx_ok { worker_apply_and_verify_confinement() } else { false }
+    let c_bit = if confined_ok { "1" } else { "0" }
     let w_bit = if wx_ok { "1" } else { "0" }
     println("KOVA_CT_WORKER_V1 arch=" + host_arch() + " confined=" + c_bit + " wx=" + w_bit)
-    return if confined && !caps.confinement_denied_by_host && wx_ok { 0 } else { 1 }
+    return if confined_ok && wx_ok { 0 } else { 1 }
 }
 
 fn main() -> i32 {
@@ -121,10 +154,16 @@ fn main() -> i32 {
     if argv.len() >= 2 && argv[1] == "--probe" {
         return worker_run_probe()
     }
+    // Pre-allocate W^X slab and IPC channel BEFORE installing OS confinement.
     let mut rt = CtWorkerRuntime.new(2097152) catch { return 2 }
     let sched = CtFuelSchedule.v1()
     let snaps = Vec[CtHostQuerySnapshot].new()
     let mut ch = SandboxChannel.new(4194304) catch { return 3 }
+    // Fail closed: NEVER enter the IPC eval loop unconfined.
+    if !worker_apply_and_verify_confinement() {
+        ch.drop()
+        return 12
+    }
     let empty = Vec[u8].new()
 
     while true {

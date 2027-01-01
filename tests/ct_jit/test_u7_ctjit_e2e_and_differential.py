@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -781,7 +782,19 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kova-u7-cli-") as td_s:
             td = Path(td_s)
             src = td / "main.kova"
-            src.write_text("package main\nfn main() -> i32 { return 0 }\n", encoding="utf-8")
+            # Real user program with non-trivial const fn globals (zero driver fixtures!).
+            src.write_text(
+                "package main\n"
+                "const fn compute(a: i64, b: i64) -> i64 { return (a + b) * 3 }\n"
+                "const fn compute2(x: i64) -> i64 { return if x > 10 { x * 7 - 5 } else { 0 } }\n"
+                "const ANS: i64 = compute(17, 25)\n"
+                "const ANS2: i64 = compute2(13)\n"
+                "fn main() -> i32 {\n"
+                "    println(f\"ANS={ANS} ANS2={ANS2}\")\n"
+                "    return 0\n"
+                "}\n",
+                encoding="utf-8",
+            )
             env = os.environ.copy()
             env["KOVA_SOURCE_ROOT"] = str(ROOT)
             env["KOVA_STD_DIR"] = str(ROOT / "std")
@@ -803,8 +816,25 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0, f"--ct-jit={mode} must fail closed without worker bin!")
                 self.assertIn("CT-JIT:", proc.stderr)
 
-            # 2. Terra R3 [P1 #1]: Nonexistent path AND /usr/bin/true MUST BOTH fail probe!
-            for bad_worker in ("/nonexistent/kova-ct-worker", "/usr/bin/true"):
+            # 2. Terra R3/R4: Nonexistent path, /usr/bin/true, AND spoofed probe outputs MUST ALL fail!
+            spoof_cases = [
+                ("unconfined", "KOVA_CT_WORKER_V1 arch=aarch64 unconfined=1 wx=1"),
+                ("nowx", "KOVA_CT_WORKER_V1 arch=aarch64 confined=1 nowx=1"),
+                ("extra_key", "KOVA_CT_WORKER_V1 arch=aarch64 confined=1 wx=1 extra=1"),
+                ("dup_key", "KOVA_CT_WORKER_V1 arch=aarch64 confined=1 confined=1 wx=1"),
+                ("multiline", "KOVA_CT_WORKER_V1 arch=aarch64 confined=1 wx=1\\nKOVA_CT_WORKER_V1"),
+                ("double_space", "KOVA_CT_WORKER_V1  arch=aarch64 confined=1 wx=1"),
+                ("confined_0", "KOVA_CT_WORKER_V1 arch=aarch64 confined=0 wx=1"),
+                ("wx_0", "KOVA_CT_WORKER_V1 arch=aarch64 confined=1 wx=0"),
+                ("no_arch", "KOVA_CT_WORKER_V1 confined=1 wx=1"),
+            ]
+            bad_workers = ["/nonexistent/kova-ct-worker", "/usr/bin/true"]
+            for sname, sline in spoof_cases:
+                sp = td / f"spoof_{sname}.sh"
+                sp.write_text(f"#!/bin/sh\nprintf '{sline}\\n'\nexit 0\n", encoding="utf-8")
+                sp.chmod(0o755)
+                bad_workers.append(str(sp))
+            for bad_worker in bad_workers:
                 env_bad = env.copy()
                 env_bad["KOVA_CT_WORKER_BIN"] = bad_worker
                 proc_auto = subprocess.run(
@@ -820,7 +850,7 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
                     self.assertNotEqual(proc.returncode, 0, f"--ct-jit={mode} must reject {bad_worker}!")
                     self.assertIn("CT-JIT:", proc.stderr)
 
-            # 3. Terra R3 [P1 #2]: Real compiled ct_worker_main wrapped with invocation log!
+            # 3. Terra R4 [P1 #1]: Real compiled ct_worker_main evaluates user const fn globals!
             w_dir = td / "w"
             w_dir.mkdir()
             _stage_u7_workspace(w_dir, entry_src=ROOT / "compiler" / "ct_jit" / "worker" / "ct_worker_main.kova")
@@ -835,34 +865,140 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
             env_real = env.copy()
             env_real["KOVA_CT_WORKER_BIN"] = str(wrapper)
 
-            # off: NEVER touches worker wrapper (0 invocations!)
+            # off: NEVER touches worker wrapper (0 invocations!) and computes ANS=126 ANS2=86.
             if log_file.exists():
                 log_file.unlink()
+            exe_off = td / "prog_off"
             proc_off = subprocess.run(
-                [str(u7_kova), "check", "--ct-jit=off", str(src)],
-                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+                [str(u7_kova), "build", "--ct-jit=off", str(src), "-o", str(exe_off)],
+                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=90,
             )
             self.assertEqual(proc_off.returncode, 0, proc_off.stderr)
             self.assertFalse(log_file.exists(), "off mode MUST NOT invoke worker binary!")
+            run_off = subprocess.run([str(exe_off)], text=True, capture_output=True, timeout=10)
+            self.assertEqual(run_off.stdout.strip(), "ANS=126 ANS2=86")
 
-            # on: probes AND dispatches real worker eval!
+            # on: probes AND dispatches real worker evals for both user const globals!
+            exe_on = td / "prog_on"
             proc_on = subprocess.run(
-                [str(u7_kova), "check", "--ct-jit=on", str(src)],
-                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+                [str(u7_kova), "build", "--ct-jit=on", str(src), "-o", str(exe_on)],
+                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=90,
             )
             self.assertEqual(proc_on.returncode, 0, proc_on.stderr)
             calls_on = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertGreaterEqual(len(calls_on), 2, f"expected --probe + eval invocation, got {calls_on}")
+            self.assertGreaterEqual(len(calls_on), 3, f"expected --probe + 2 real const evals, got {calls_on}")
+            run_on = subprocess.run([str(exe_on)], text=True, capture_output=True, timeout=10)
+            self.assertEqual(run_on.stdout.strip(), "ANS=126 ANS2=86")
 
-            # diff: probes AND dispatches real worker eval with differential check!
+            # diff: probes AND dispatches real worker evals with differential verification!
             log_file.unlink()
+            exe_diff = td / "prog_diff"
             proc_diff = subprocess.run(
-                [str(u7_kova), "check", "--ct-jit=diff", str(src)],
-                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+                [str(u7_kova), "build", "--ct-jit=diff", str(src), "-o", str(exe_diff)],
+                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=90,
             )
             self.assertEqual(proc_diff.returncode, 0, proc_diff.stderr)
             calls_diff = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertGreaterEqual(len(calls_diff), 2, f"expected --probe + diff eval invocation, got {calls_diff}")
+            self.assertGreaterEqual(len(calls_diff), 3, f"expected --probe + 2 real diff evals, got {calls_diff}")
+            run_diff = subprocess.run([str(exe_diff)], text=True, capture_output=True, timeout=10)
+            self.assertEqual(run_diff.stdout.strip(), "ANS=126 ANS2=86")
+
+            # 4. Tampered worker (passes --probe, returns 999 instead of real value):
+            #    - diff MUST FAIL CLOSED with differential mismatch!
+            #    - on ACTUALLY consumes worker output (ANS=999 ANS2=999)!
+            tampered = td / "tampered_worker.py"
+            tampered.write_text(
+                "#!/usr/bin/env python3\n"
+                "import struct, sys\n"
+                "if len(sys.argv) >= 2 and sys.argv[1] == '--probe':\n"
+                "    print('KOVA_CT_WORKER_V1 arch=aarch64 confined=1 wx=1')\n"
+                "    sys.exit(0)\n"
+                "inp, out = sys.stdin.buffer, sys.stdout.buffer\n"
+                "def read_exact(n):\n"
+                "    b = b''\n"
+                "    while len(b) < n:\n"
+                "        c = inp.read(n - len(b))\n"
+                "        if not c: sys.exit(0)\n"
+                "        b += c\n"
+                "    return b\n"
+                "def send(kind, payload):\n"
+                "    out.write(b'KSBX' + struct.pack('<II', kind, len(payload)) + payload)\n"
+                "    out.flush()\n"
+                "while True:\n"
+                "    hdr = read_exact(12)\n"
+                "    magic, kind, plen = struct.unpack('<4sII', hdr)\n"
+                "    if plen: read_exact(plen)\n"
+                "    if kind == 10: send(11, b'')\n"
+                "    elif kind == 12:\n"
+                "        rp = struct.pack('<IIIIIIIIQQQQQQQQ',\n"
+                "            0x43544A31, 1, 2, 64, 1, 0, 0, 0,\n"
+                "            2, 999, 0, 0, 0, 0, 0, 0)\n"
+                "        send(15, rp)\n"
+                "    elif kind == 18:\n"
+                "        send(19, b''); sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            tampered.chmod(0o755)
+            env_tamp = env.copy()
+            env_tamp["KOVA_CT_WORKER_BIN"] = str(tampered)
+            proc_tamp_diff = subprocess.run(
+                [str(u7_kova), "check", "--ct-jit=diff", str(src)],
+                cwd=td_s, env=env_tamp, text=True, capture_output=True, timeout=60,
+            )
+            self.assertNotEqual(proc_tamp_diff.returncode, 0, "diff MUST fail closed on tampered worker!")
+            self.assertIn("differential mismatch", proc_tamp_diff.stderr)
+
+            exe_tamp = td / "prog_tamp_on"
+            proc_tamp_on = subprocess.run(
+                [str(u7_kova), "build", "--ct-jit=on", str(src), "-o", str(exe_tamp)],
+                cwd=td_s, env=env_tamp, text=True, capture_output=True, timeout=90,
+            )
+            self.assertEqual(proc_tamp_on.returncode, 0, proc_tamp_on.stderr)
+            run_tamp_on = subprocess.run([str(exe_tamp)], text=True, capture_output=True, timeout=10)
+            self.assertEqual(
+                run_tamp_on.stdout.strip(), "ANS=999 ANS2=999",
+                f"--ct-jit=on must consume worker result, got {run_tamp_on.stdout!r}",
+            )
+
+            # 5. Terra R4 [P1 #3]: Stalled worker passing --probe MUST be SIGKILLed in bounded time!
+            import time as _time
+            for stage in ("hello", "eval"):
+                pid_file = td / f"stall_{stage}.pid"
+                staller = td / f"stall_{stage}.py"
+                staller.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, struct, sys, time\n"
+                    "if len(sys.argv) >= 2 and sys.argv[1] == '--probe':\n"
+                    "    print('KOVA_CT_WORKER_V1 arch=aarch64 confined=1 wx=1')\n"
+                    "    sys.exit(0)\n"
+                    f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                    f"if {stage!r} == 'hello':\n"
+                    "    time.sleep(60)\n"
+                    "inp, out = sys.stdin.buffer, sys.stdout.buffer\n"
+                    "hdr = inp.read(12)\n"
+                    "out.write(b'KSBX' + struct.pack('<II', 11, 0)); out.flush()\n"
+                    "time.sleep(60)\n",
+                    encoding="utf-8",
+                )
+                staller.chmod(0o755)
+                env_st = env.copy()
+                env_st["KOVA_CT_WORKER_BIN"] = str(staller)
+                t0 = _time.monotonic()
+                proc_st = subprocess.run(
+                    [str(u7_kova), "check", "--ct-jit=on", str(src)],
+                    cwd=td_s, env=env_st, text=True, capture_output=True, timeout=15,
+                )
+                elapsed = _time.monotonic() - t0
+                self.assertNotEqual(proc_st.returncode, 0, f"stalled({stage}) worker must fail closed!")
+                self.assertIn("CT-JIT:", proc_st.stderr)
+                self.assertLess(elapsed, 10.0, f"stalled({stage}) worker hung compiler ({elapsed:.2f}s)!")
+                if pid_file.exists():
+                    spid = int(pid_file.read_text(encoding="utf-8").strip())
+                    try:
+                        os.kill(spid, 0)
+                        self.fail(f"stalled({stage}) worker PID {spid} was NOT killed!")
+                    except ProcessLookupError:
+                        pass
 
             # Invalid mode rejected.
             bad = subprocess.run(
@@ -884,12 +1020,54 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
             _stage_u7_workspace(td, entry_src=worker_src)
             worker_bin = _build_u7_bin(td, "ct_worker_main")
 
-            # Verify real --probe contract directly.
+            # Verify real --probe contract directly (exact single-line format).
             probe = subprocess.run([str(worker_bin), "--probe"], text=True, capture_output=True, timeout=10)
             self.assertEqual(probe.returncode, 0, probe.stderr)
-            self.assertIn("KOVA_CT_WORKER_V1", probe.stdout)
-            self.assertIn("confined=1", probe.stdout)
-            self.assertIn("wx=1", probe.stdout)
+            self.assertRegex(probe.stdout, r"^KOVA_CT_WORKER_V1 arch=\S+ confined=1 wx=1\r?\n$")
+
+            # Verify real confinement enforcement: pre-allocated ExecArena works
+            # inside Seatbelt (deny default) while forbidden FS read fails!
+            if sys.platform == "darwin":
+                confine_code = """
+package main
+import std.collections.{Vec}
+import kova_sandbox.{SandboxPolicy, apply_self_confinement}
+import stage1.comptime.contract.{CtFuelSchedule}
+import stage1.ct_jit.host_services.{CtHostState}
+import stage1.ct_jit.ct_ir.{CtIrProgram, CtIrFunc, CtIrInst, CtHostQuerySnapshot, CTOP_LOAD_ARG, CTOP_ADD_CHECKED}
+import stage1.ct_jit.host_abi.{CT_VAL_I64}
+import stage1.ct_jit.worker.ct_worker.{CtWorkerRuntime}
+import stage1.dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
+import stage1.storage.vec.{DomainVec}
+extern "C" fn open(path: String, oflag: i32) -> i32
+extern "C" fn close(fd: i32) -> i32
+fn main() -> i32 {
+    let mut rt = CtWorkerRuntime.new(2097152) catch { return 1 }
+    let mut pol = SandboxPolicy.ct_jit_worker()
+    pol.memory_limit_mib = 0
+    pol.require_os_confinement = true
+    let _ = apply_self_confinement(pol) catch { return 2 }
+    let fd = unsafe { open("/etc/hosts", 0) }
+    if fd >= 0 { let _ = unsafe { close(fd) }; return 3 }
+    let mut f = CtIrFunc.new(1, 2, 3)
+    f.push(CtIrInst.load_arg(0, 0)); f.push(CtIrInst.load_arg(1, 1))
+    f.push(CtIrInst.bin(CTOP_ADD_CHECKED, 2, 0, 1)); f.push(CtIrInst.ret(2, CT_VAL_I64))
+    let mut p = CtIrProgram.new(1); p.add_func(move f)
+    let mut a = Vec[i64].new(); a.push(19); a.push(23)
+    let mut hs = CtHostState.new(1, 0x443, 1000, 16, 65536, 16, 42)
+    let tr = rt.compile_and_execute(p, a, hs, Vec[CtHostQuerySnapshot].new(), CtFuelSchedule.v1(), 2, 1) catch { return 4 }
+    if tr.status != 0 || tr.value_bits != 42 { return 5 }
+    println("SEATBELT_ENFORCED_AND_EXEC_OK")
+    return 0
+}
+"""
+                c_dir = td / "confine_check"
+                c_dir.mkdir()
+                _stage_u7_workspace(c_dir, main_code=confine_code)
+                c_bin = _build_u7_bin(c_dir, "confine_check")
+                c_run = subprocess.run([str(c_bin)], text=True, capture_output=True, timeout=15)
+                self.assertEqual(c_run.returncode, 0, f"confinement check failed: {c_run.stdout} {c_run.stderr}")
+                self.assertIn("SEATBELT_ENFORCED_AND_EXEC_OK", c_run.stdout)
 
             # Tiny silent/stalling worker stub for poll(2) watchdog timeout certification:
             # replies HELLO_ACK to HELLO, then sleeps silently on EVAL_REQUEST.
@@ -986,8 +1164,10 @@ fn main() -> i32 {{
     broker.shutdown()
 
     // Terra R3 [P1 #3]: Short deadline (5ms) fast eval succeeds without premature poll(0) timeout!
-    let mut fast_broker = CtBroker.new("{worker_bin}", 5)
+    // Spawn with normal timeout so fork+exec+Seatbelt sandbox_init finishes (~11ms on Darwin).
+    let mut fast_broker = CtBroker.new("{worker_bin}", 1000)
     fast_broker.spawn() catch |e| {{ println("FAST SPAWN ERR: " + e); return 7 }}
+    fast_broker.watchdog_ms = 5
     let r_fast = fast_broker.eval(req1, prog, args1) catch |e| {{ println("FAST EVAL ERR: " + e); return 8 }}
     assert_eq(r_fast.status, CT_STATUS_SUCCESS)
     assert_eq(r_fast.value_bits, 70)
