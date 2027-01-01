@@ -376,10 +376,52 @@ static void sparse_groups(void) {
     }
     for (unsigned i = 0; i < GROUPS; ++i)
         CHECK(turn(f.w+i%3, GROUPS+i+3, 10000)->group->shared->next_lease_id == 2);
+#ifdef KOVA_RT_TEST_HOOKS
+    CHECK(kova_fair_storage(f.w, &locals) <= 65);
+    CHECK(locals <= 64);
+#endif
     for (unsigned i = 0; i < GROUPS; ++i) kova_credit_destroy(groups+i);
     free(tasks);
     keel_task_aligned_free(credits);
     keel_task_aligned_free(groups);
+    teardown(&f);
+}
+
+extern kova_resource_group_t* kova_rg_get(uint64_t, uint64_t);
+extern void kova_rg_put(uint64_t, uint64_t);
+
+static void registry_generations(void) {
+    fixture_t f = {0};
+    setup(&f);
+    kova_resource_group_config_t config = {.weight = 1024, .max_parallelism = 3,
+        .cpu_rate_ns = UINT64_MAX, .deadline_rate_ns = UINT64_MAX};
+    kova_resource_group_handle_t root, child;
+    CHECK(!kova_rg_create(&f, 0, 0, &config, &root));
+    uint64_t generation = 0;
+    for (unsigned i = 0; i < 1024; ++i) {
+        CHECK(!kova_rg_create(&f, root.id, root.generation, &config, &child));
+        CHECK(child.generation > generation);
+        generation = child.generation;
+        kova_resource_group_t* g = kova_rg_get(child.id, generation);
+        CHECK(g);
+        managed_t t = {0};
+        init_task(&t, g, 0, i+1, false);
+        ws_worker_t* w = f.w+i%3;
+        t.task.run.pin = (uintptr_t)w;
+        CHECK(kova_fair_ingest(w, sl_item(&t.task), 1));
+        kova_run_lease_t lease;
+        CHECK(kova_fair_take(w, 2, &lease) == sl_item(&t.task));
+        CHECK(lease.group_generation == generation && lease.lease_id == 1);
+        kova_rg_put(child.id, generation);
+        kova_rg_release(child.id, generation);
+        /* The registry owner can disappear before the last lease settles. */
+        kova_fair_finish(w, &lease, 1002, 1000);
+#ifdef KOVA_RT_TEST_HOOKS
+        size_t locals;
+        CHECK(kova_fair_storage(w, &locals) == 2 && locals == 1);
+#endif
+    }
+    kova_rg_release(root.id, root.generation);
     teardown(&f);
 }
 
@@ -809,6 +851,7 @@ int main(void) {
     deadline_pages();
     promotion();
     sparse_groups();
+    registry_generations();
     simultaneous();
     rejected_native();
     parent_share();

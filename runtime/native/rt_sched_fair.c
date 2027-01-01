@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { NICE_0_WEIGHT = 1024, SLEEPER_BONUS_VNS = 50000 };
+enum { NICE_0_WEIGHT = 1024, SLEEPER_BONUS_VNS = 50000, IDLE_NATIVE_GROUPS = 64 };
 
 typedef struct group group_t;
 
@@ -83,7 +83,8 @@ typedef struct {
     size_t count;
 } queue_t;
 
-typedef struct {
+typedef struct local {
+    struct local* next;
     group_t* group;
     size_t worker, native_claims;
     node_t head[NONE - BG];
@@ -102,15 +103,17 @@ typedef struct {
 typedef struct route {
     heap_t children;
     node_t link;
-    struct route *parent, *next, **prev;
+    struct route *parent, *next, **prev, *allocated_next;
     size_t slots;
 } route_t;
 
 struct group {
-    group_t *parent, *next;
-    kova_resource_group_t *owner;
+    group_t *parent, *next, **prev;
+    group_t *idle_next, *idle_prev;
+    uint64_t id;
+    uintptr_t address;
     uint64_t generation;
-    uint32_t weight, depth;
+    uint32_t weight;
     /* Direct work competes with children here. The aggregate competes
      * with sibling groups one level up and includes all descendants. */
     entity_t self, aggregate;
@@ -119,7 +122,8 @@ struct group {
     size_t child_count;
     node_t active_child, refill;
     route_t movable;
-    route_t **pins, *active_pins;
+    route_t **pins, *active_pins, *allocated_pins;
+    local_t* allocated_locals;
     group_t* skipped;
     bool blocked;
     uint64_t order, next_refill, native_retry;
@@ -156,6 +160,11 @@ typedef struct {
     unsigned streak;
 } worker_t;
 
+typedef struct {
+    group_t *first, *last;
+    size_t count;
+} idle_list_t;
+
 struct fair_pool {
     keel_lightlock_t gate;
     size_t workers, words;
@@ -163,6 +172,7 @@ struct fair_pool {
     group_t** table;
     size_t group_count, capacity, local_count;
     group_t* root;
+    idle_list_t native, registered;
     heap_t refills;
     uint64_t order;
     _Atomic size_t pending;
@@ -203,12 +213,11 @@ static fair_pool_t* pool(ws_worker_t* w) {
     return atomic_load_explicit(kova_fair_cell(w), memory_order_acquire);
 }
 
-static void free_routes(fair_pool_t* p, group_t* g) {
+static void free_routes(group_t* g) {
     free(g->movable.children.items);
-    if (!g->pins) return;
-    for (size_t i = 0; i < p->workers; ++i) {
-        route_t* r = g->pins[i];
-        if (!r) continue;
+    while (g->allocated_pins) {
+        route_t* r = g->allocated_pins;
+        g->allocated_pins = r->allocated_next;
         if (r->parent) --r->parent->slots;
         free(r->children.items);
         free(r);
@@ -216,11 +225,11 @@ static void free_routes(fair_pool_t* p, group_t* g) {
     free(g->pins);
 }
 
-static void free_group(fair_pool_t* p, group_t* g) {
-    free_routes(p, g);
-    for (size_t i = 0; i < p->workers; ++i) {
-        local_t* l = g->local[i];
-        if (!l) continue;
+static void free_group(group_t* g) {
+    free_routes(g);
+    while (g->allocated_locals) {
+        local_t* l = g->allocated_locals;
+        g->allocated_locals = l->next;
         for (unsigned j = 0; j < 2; ++j) {
             queue_t* q = &l->queue[j];
             for (size_t k = 0; k < q->page_count; ++k) free(q->pages[k]);
@@ -239,11 +248,11 @@ void kova_fair_destroy(fair_pool_t* p) {
     while (p->groups) {
         group_t* g = p->groups;
         p->groups = g->next;
-        free_group(p, g);
+        free_group(g);
     }
     free(p->table);
     free(p->refills.items);
-    free_routes(p, p->root);
+    free_routes(p->root);
     free(p->root->children.items);
     keel_task_aligned_free(p->root);
     keel_lightlock_destroy(&p->gate);
@@ -274,17 +283,18 @@ static fair_pool_t* ensure_pool(ws_worker_t* w) {
 
 /* Keep the linear-probe table at most half full. Addresses alone are
  * insufficient because the resource registry reuses storage. */
-static size_t slot(fair_pool_t* p, kova_resource_group_t* owner, uint64_t generation) {
-    uint64_t key = ((uintptr_t)owner >> 6) ^ (generation * UINT64_C(0x9e3779b97f4a7c15));
+static size_t slot(fair_pool_t* p, uintptr_t owner, uint64_t id, uint64_t generation) {
+    uint64_t key = (owner >> 6) ^ (generation * UINT64_C(0x9e3779b97f4a7c15));
     key = (key ^ (key >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
     size_t i = (key ^ (key >> 27)) & (p->capacity - 1);
-    while (p->table[i] && (p->table[i]->owner != owner || p->table[i]->generation != generation))
+    while (p->table[i] && (p->table[i]->address != owner || p->table[i]->id != id ||
+                           p->table[i]->generation != generation))
         i = (i + 1) & (p->capacity - 1);
     return i;
 }
 
 static group_t* lookup(fair_pool_t* p, kova_resource_group_t* owner) {
-    return p->capacity ? p->table[slot(p, owner, owner->generation)] : NULL;
+    return p->capacity ? p->table[slot(p, (uintptr_t)owner, owner->id, owner->generation)] : NULL;
 }
 
 static bool grow_table(fair_pool_t* p) {
@@ -296,8 +306,75 @@ static bool grow_table(fair_pool_t* p) {
     p->table = table;
     p->capacity = capacity;
     for (group_t* g = p->groups; g; g = g->next)
-        table[slot(p, g->owner, g->generation)] = g;
+        table[slot(p, g->address, g->id, g->generation)] = g;
     return true;
+}
+
+extern kova_resource_group_t* kova_rg_get(uint64_t id, uint64_t generation);
+extern void kova_rg_put(uint64_t id, uint64_t generation);
+
+static void leave_idle(fair_pool_t* p, group_t* g) {
+    idle_list_t* list = g->policy.shared ? &p->registered : &p->native;
+    if (!g->idle_prev && list->first != g) return;
+    if (g->idle_prev) g->idle_prev->idle_next = g->idle_next;
+    else list->first = g->idle_next;
+    if (g->idle_next) g->idle_next->idle_prev = g->idle_prev;
+    else list->last = g->idle_prev;
+    g->idle_prev = g->idle_next = NULL;
+    --list->count;
+}
+
+/* A native claim holds an aggregate running slot until rollback or
+ * completion. The aggregate also covers all descendant reservations. */
+static void note_idle(fair_pool_t* p, group_t* g) {
+    if (!g->parent || g->publishers || g->child_count || g->aggregate.runnable ||
+        g->aggregate.running || g->aggregate.reserved || g->refill.slot ||
+        (g->policy.shared && atomic_load(&g->policy.refs) != 1)) return;
+    idle_list_t* list = g->policy.shared ? &p->registered : &p->native;
+    if (g->idle_prev || list->first == g) return;
+    g->idle_prev = list->last;
+    if (list->last) list->last->idle_next = g;
+    else list->first = g;
+    list->last = g;
+    ++list->count;
+}
+
+static void retire_idle(fair_pool_t* p, group_t* g) {
+    leave_idle(p, g);
+    size_t i = slot(p, g->address, g->id, g->generation);
+    p->table[i] = NULL;
+    /* Close the probe cluster so misses can still stop at an empty slot. */
+    while (p->table[i = (i+1) & (p->capacity-1)]) {
+        group_t* next = p->table[i];
+        p->table[i] = NULL;
+        p->table[slot(p, next->address, next->id, next->generation)] = next;
+    }
+    *g->prev = g->next;
+    if (g->next) g->next->prev = g->prev;
+    --p->group_count;
+    p->local_count -= g->locals;
+    group_t* parent = g->parent;
+    --parent->child_count;
+    free_group(g);
+    note_idle(p, parent);
+}
+
+/* Native credit lives in the caller. Keep recently sleeping entities for
+ * vruntime continuity, but never dereference a dormant caller address.
+ * Registry credit lives here and must survive as long as its generation.
+ * Probe dormant handles outside the arbiter, bounded by publication depth. */
+static void collect_idle(fair_pool_t* p) {
+    group_t* g = p->registered.first;
+    if (!g) return;
+    leave_idle(p, g);
+    ++g->publishers;
+    keel_lightlock_unlock(&p->gate);
+    bool live = kova_rg_get(g->id, g->generation) != NULL;
+    if (live) kova_rg_put(g->id, g->generation);
+    keel_lightlock_lock(&p->gate);
+    --g->publishers;
+    note_idle(p, g);
+    if (!live && (g->idle_prev || p->registered.first == g)) retire_idle(p, g);
 }
 
 /* Enter and return locked. A publisher pins the path while the gate
@@ -305,6 +382,7 @@ static bool grow_table(fair_pool_t* p) {
 static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint64_t now) {
     group_t* g = owner ? lookup(p, owner) : p->root;
     if (g) {
+        leave_idle(p, g);
         ++g->publishers;
         return g;
     }
@@ -318,14 +396,15 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
     if (!fresh) {
         keel_lightlock_lock(&p->gate);
         --parent->publishers;
+        note_idle(p, parent);
         return NULL;
     }
     memset(fresh, 0, bytes);
     fresh->parent = parent;
-    fresh->owner = owner;
+    fresh->address = (uintptr_t)owner;
     fresh->generation = owner->generation;
     fresh->weight = owner->weight;
-    fresh->depth = owner->depth;
+    fresh->id = owner->id;
     fresh->cleanup_bps = owner->cleanup_bps ? owner->cleanup_bps : 625;
     fresh->deadline_credit = KOVA_CPU_BASE_NS;
     fresh->cursor = HIGH;
@@ -344,6 +423,7 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
             keel_task_aligned_free(fresh);
             keel_lightlock_lock(&p->gate);
             --parent->publishers;
+            note_idle(p, parent);
             return NULL;
         }
     }
@@ -356,16 +436,21 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
         fresh->order = ++p->order;
         fresh->movable.parent = &parent->movable;
         ++parent->child_count;
-        p->table[slot(p, owner, fresh->generation)] = fresh;
+        p->table[slot(p, fresh->address, fresh->id, fresh->generation)] = fresh;
         ++p->group_count;
+        fresh->prev = &p->groups;
         fresh->next = p->groups;
+        if (p->groups) p->groups->prev = &fresh->next;
         p->groups = fresh;
         g = fresh;
     } else {
         if (fresh->policy.shared) kova_credit_destroy(&fresh->policy);
         keel_task_aligned_free(fresh);
     }
-    if (g) ++g->publishers;
+    if (g) {
+        leave_idle(p, g);
+        ++g->publishers;
+    } else note_idle(p, parent);
     return g;
 }
 
@@ -384,6 +469,8 @@ static local_t* ensure_local(fair_pool_t* p, group_t* g, size_t worker) {
             ++g->locals;
             l->group = g;
             l->worker = worker;
+            l->next = g->allocated_locals;
+            g->allocated_locals = l;
             g->local[worker] = l;
             ++p->local_count;
         } else free(l);
@@ -709,7 +796,7 @@ static bool select_lane(fair_pool_t* p, ws_worker_t* w, local_t** src, uint64_t 
     bool contested = g->backlog[0] || g->backlog[1] || g->backlog[2] || g->backlog[CLEAN];
     bool due = source[CLEAN] && (g->cleanup >= 0 || atomic_load(&w->sched->stopped) ||
         overdue(selected[CLEAN]->head[CLEAN], now, 250000));
-    kova_resource_group_t* policy = g->policy.shared ? &g->policy : g->owner;
+    kova_resource_group_t* policy = g->policy.shared ? &g->policy : (kova_resource_group_t*)g->address;
     g->next_refill = UINT64_MAX;
     for (unsigned pass = 0; pass < 4; ++pass) {
         unsigned lane;
@@ -784,6 +871,8 @@ static route_t* ensure_pin(fair_pool_t* p, group_t* g, size_t dest) {
     if (!r) return NULL;
     if (parent) ++parent->slots;
     r->parent = parent;
+    r->allocated_next = g->allocated_pins;
+    g->allocated_pins = r;
     return g->pins[dest] = r;
 }
 
@@ -831,6 +920,10 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
     fair_pool_t* p = ensure_pool(w);
     if (!p || w->index >= p->workers) return false;
     keel_lightlock_lock(&p->gate);
+    if (p->registered.first && !lookup(p, owner)) {
+        for (unsigned i = 0; i < owner->depth && p->registered.first; ++i)
+            collect_idle(p);
+    }
     group_t* g = ensure_group(p, owner, now);
     if (!g) {
         keel_lightlock_unlock(&p->gate);
@@ -886,6 +979,7 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
     return true;
 failed:
     --g->publishers;
+    note_idle(p, g);
     keel_lightlock_unlock(&p->gate);
     return false;
 }
@@ -943,7 +1037,7 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
         keel_sl_task_layout_t* sl = stackless(item);
         kova_task_sched_sidecar_t* hot = sl ? kova_sched_sidecar(sl) : NULL;
         kova_resource_group_t* owner = hot ? hot->group : item->group;
-        if (owner != g->owner || owner->generation != g->generation ||
+        if ((uintptr_t)owner != g->address || owner->id != g->id || owner->generation != g->generation ||
             (sl && sl->run.pin && sl->run.pin != (uintptr_t)w))
             keel_rt_fatal_trap("invalid fair queue owner");
         worker_t* dest = &p->worker[w->index];
@@ -1022,7 +1116,7 @@ static void account(fair_pool_t* p, claim_t c, uint64_t actual) {
             for (group_t* a = g; a != p->root; a = a->parent) ++a->aggregate.runnable;
             mark(l, c.lane);
             uint64_t now = kova_sched_sample_wall();
-            uint64_t retry = next_grant(g->owner, c.lane, now);
+            uint64_t retry = next_grant((kova_resource_group_t*)g->address, c.lane, now);
             /* A parallelism denial has no token refill time. */
             g->native_retry = retry == UINT64_MAX ? now + KOVA_CPU_BASE_NS : retry;
             if (g->native_retry < g->next_refill) g->next_refill = g->native_retry;
@@ -1048,6 +1142,8 @@ static void account(fair_pool_t* p, claim_t c, uint64_t actual) {
     for (group_t* a = g; a != p->root; a = a->parent)
         settle_entity(a, true, c.lease.reserved_cpu_ns, actual);
     refresh(g, c.source ? c.source->worker : 0, true);
+    note_idle(p, g);
+    while (p->native.count > IDLE_NATIVE_GROUPS) retire_idle(p, p->native.first);
     keel_lightlock_unlock(&p->gate);
 }
 
@@ -1063,8 +1159,8 @@ static void release_claim(claim_t* c) {
 static void finish(fair_pool_t* p, claim_t c, kova_run_lease_t* lease, uint64_t wall, uint64_t cpu) {
     uint64_t actual = cpu != UINT64_MAX && cpu > lease->start_cpu_ns ? cpu - lease->start_cpu_ns :
                       wall > lease->start_wall_ns ? wall - lease->start_wall_ns : 0;
-    account(p, c, actual);
     if (!c.native_dispatch) kova_fair_settle(NULL, lease, wall, cpu);
+    account(p, c, actual);
 }
 
 void kova_fair_finish(ws_worker_t* w, kova_run_lease_t* lease, uint64_t wall, uint64_t cpu) {
