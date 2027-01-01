@@ -1,0 +1,392 @@
+package tests.v2.backend.inc_disk_linker_and_lld_protocol
+
+import stage1.v2.backend.atom_graph.{
+    AG2_TARGET_LINUX_X86_64, AG2_TARGET_MACOS_ARM64, AG2_TARGET_WINDOWS_X86_64,
+    AtomGraph, AtomId, AtomKind, Digest256, RelocKind, SymbolBinding,
+    SymbolVisibility, read_u16_le, read_u32_le, read_u64_le,
+}
+import stage1.v2.backend.inc_disk_linker.{
+    DiskLinkError, FallbackReason, KLW1_MAGIC, KLW1_MSG_LINK_REQ,
+    KLW1_MSG_LINK_RESP, KLW1_STATUS_OK, KLW1_VERSION, LINK_OUT_NATIVE_EXE,
+    LINK_OUT_NATIVE_SHARED, LINK_OUT_RELOCATABLE, LinkMode, LinkOptions,
+    LldLinkReq, LldLinkResp, LldProtoError, MachoSigningGeometry,
+    classify_link_eligibility, decode_lld_link_req, decode_lld_link_resp,
+    emit_coff_x86_64_object, encode_lld_link_req, encode_lld_link_resp,
+    link_full_from_graph, link_incremental_from_graph,
+    validate_lld_resp_correlation, verify_macho_codesign,
+}
+import stage1.v2.backend.reloc_planner.{ExternalSymAddr}
+import std.collections.{Vec}
+
+fn dzero() -> Digest256 { return Digest256.zero() }
+
+fn sample_digest(v: u8) -> Digest256 {
+    let mut b: [32]u8 = [0; 32]
+    for i in 0..32 { b[i] = v ^ (i as u8) }
+    return Digest256.from_bytes(b)
+}
+
+fn push_u32(mut v: Vec[u8], w: u32) -> void {
+    v.push((w & 0xff) as u8)
+    v.push(((w >> 8) & 0xff) as u8)
+    v.push(((w >> 16) & 0xff) as u8)
+    v.push(((w >> 24) & 0xff) as u8)
+}
+
+fn build_arm64_graph(fn1_word: u32, bss_sz: u64, with_got: bool) -> AtomGraph {
+    let mut g = AtomGraph.new(AG2_TARGET_MACOS_ARM64, dzero(), dzero(), dzero())
+    let mut c1: Vec[u8] = Vec.new()
+    push_u32(c1, fn1_word)     // movz x0, #imm
+    push_u32(c1, 0x90000010)   // adrp x16, :got:ext_fn OR data
+    push_u32(c1, 0xf9400210)   // ldr x16, [x16, :got_lo12:ext_fn]
+    push_u32(c1, 0xd65f03c0)   // ret
+    let mut c2: Vec[u8] = Vec.new()
+    push_u32(c2, 0xd2800040)
+    push_u32(c2, 0xd65f03c0)
+    let ro: [4]u8 = [0x4b, 0x6f, 0x76, 0x61]
+    let da: [8]u8 = [0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a]
+    let _ = g.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, c1.as_slice())
+    let _ = g.add_atom_bytes(AtomId { raw: 2 }, AtomKind.Code, 16, 0, c2.as_slice())
+    let _ = g.add_atom_bytes(AtomId { raw: 3 }, AtomKind.Rodata, 8, 0, ro.as_slice())
+    let _ = g.add_atom_bytes(AtomId { raw: 4 }, AtomKind.Data, 8, 0, da.as_slice())
+    let _ = g.add_bss_atom(AtomId { raw: 5 }, 64, 0, bss_sz)
+    let _ = g.add_symbol(1, "main", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 16, dzero(), 0)
+    let _ = g.add_symbol(2, "helper", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 2 }, 0, 8, dzero(), 0)
+    let _ = g.add_symbol(3, "banner", SymbolBinding.Local, SymbolVisibility.Hidden, AtomId { raw: 3 }, 0, 4, dzero(), 0)
+    let _ = g.add_symbol(4, "global_x", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 4 }, 0, 8, dzero(), 0)
+    let _ = g.add_symbol(5, "bss_buf", SymbolBinding.Local, SymbolVisibility.Hidden, AtomId { raw: 5 }, 0, bss_sz, dzero(), 0)
+    if with_got {
+        let _ = g.add_symbol(6, "ext_fn", SymbolBinding.External, SymbolVisibility.Default, AtomId.none(), 0, 0, dzero(), 0)
+        let _ = g.add_relocation(AtomId { raw: 1 }, 4, 6, RelocKind.GotLoad, 0, 1)
+        let _ = g.add_relocation(AtomId { raw: 1 }, 8, 6, RelocKind.GotLo12, 0, 1)
+    }
+    g.entry_symbol_id = 1
+    return g
+}
+
+fn build_x64_graph(target_id: u32, reloc_kind: RelocKind, reloc_addend: i64) -> AtomGraph {
+    let mut g = AtomGraph.new(target_id, dzero(), dzero(), dzero())
+    let mut c1: Vec[u8] = Vec.new()
+    c1.push(0xe8); push_u32(c1, 0); c1.push(0xc3)
+    let mut c2: Vec[u8] = Vec.new()
+    c2.push(0xb8); push_u32(c2, 42); c2.push(0xc3)
+    let ro: [4]u8 = [0x61, 0x62, 0x63, 0x00]
+    let da: [8]u8 = [1, 0, 0, 0, 2, 0, 0, 0]
+    let _ = g.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, c1.as_slice())
+    let _ = g.add_atom_bytes(AtomId { raw: 2 }, AtomKind.Code, 16, 0, c2.as_slice())
+    let _ = g.add_atom_bytes(AtomId { raw: 3 }, AtomKind.Rodata, 8, 0, ro.as_slice())
+    let _ = g.add_atom_bytes(AtomId { raw: 4 }, AtomKind.Data, 8, 0, da.as_slice())
+    let _ = g.add_bss_atom(AtomId { raw: 5 }, 64, 0, 64)
+    let _ = g.add_symbol(1, "_start", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 6, dzero(), 0)
+    let _ = g.add_symbol(2, "answer_fn", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 2 }, 0, 6, dzero(), 0)
+    let _ = g.add_symbol(3, "ro_msg", SymbolBinding.Local, SymbolVisibility.Hidden, AtomId { raw: 3 }, 0, 4, dzero(), 0)
+    let _ = g.add_symbol(4, "g_data", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 4 }, 0, 8, dzero(), 0)
+    let _ = g.add_symbol(5, "g_zero", SymbolBinding.Local, SymbolVisibility.Hidden, AtomId { raw: 5 }, 0, 64, dzero(), 0)
+    let _ = g.add_relocation(AtomId { raw: 1 }, 1, 2, reloc_kind, reloc_addend, 0)
+    g.entry_symbol_id = 1
+    return g
+}
+
+@test("Eligibility classifier enforces strict target match, output whitelist, and Mach-O signing gate")
+fn test_eligibility_classifier() -> void {
+    let gm = build_arm64_graph(0xd2800020, 128, false)
+    let ge = build_x64_graph(AG2_TARGET_LINUX_X86_64, RelocKind.Rel32, 0)
+    let gc = build_x64_graph(AG2_TARGET_WINDOWS_X86_64, RelocKind.Rel32, 0)
+
+    // [R1 #8] Unsigned Mach-O exe MUST fall back with UnsupportedSigning
+    let d_unsigned = classify_link_eligibility(LinkOptions.debug_exe(AG2_TARGET_MACOS_ARM64), gm)
+    assert(d_unsigned.mode == LinkMode.PersistentLldFallback)
+    assert(d_unsigned.reason == FallbackReason.UnsupportedSigning)
+
+    // Hardened runtime signing rejected
+    let mut bad_sig = MachoSigningGeometry.adhoc_sha256_16k()
+    bad_sig.has_hardened_runtime = true
+    assert(classify_link_eligibility(LinkOptions.debug_macho_signed(bad_sig), gm).reason == FallbackReason.UnsupportedSigning)
+
+    // Valid ad-hoc SHA-256 signed Mach-O exe accepted
+    let d_mac = classify_link_eligibility(LinkOptions.debug_macho_signed(MachoSigningGeometry.adhoc_sha256_16k()), gm)
+    assert(d_mac.mode == LinkMode.DirectMachO)
+    assert(d_mac.reason == FallbackReason.None)
+
+    // [R1 #7] Strict target match required
+    assert(classify_link_eligibility(LinkOptions.debug_exe(AG2_TARGET_LINUX_X86_64), gm).reason == FallbackReason.TargetMismatch)
+
+    // ELF64 exe accepted; ELF64 relocatable rejected
+    assert(classify_link_eligibility(LinkOptions.debug_exe(AG2_TARGET_LINUX_X86_64), ge).mode == LinkMode.DirectElf)
+    let mut elf_rel = LinkOptions.debug_exe(AG2_TARGET_LINUX_X86_64)
+    elf_rel.output_kind = LINK_OUT_RELOCATABLE
+    assert(classify_link_eligibility(elf_rel, ge).reason == FallbackReason.UnsupportedOutput)
+
+    // [R1 #7] Windows exe -> PersistentLldFallback; Windows relocatable .obj -> DirectCoff
+    assert(classify_link_eligibility(LinkOptions.debug_exe(AG2_TARGET_WINDOWS_X86_64), gc).reason == FallbackReason.UnsupportedOutput)
+    assert(classify_link_eligibility(LinkOptions.debug_coff_obj(), gc).mode == LinkMode.DirectCoff)
+
+    // Fallback gates
+    let mut o = LinkOptions.debug_exe(AG2_TARGET_LINUX_X86_64)
+    o.has_lto = true
+    assert(classify_link_eligibility(o, ge).reason == FallbackReason.LtoEnabled)
+    o = LinkOptions.debug_exe(AG2_TARGET_LINUX_X86_64)
+    o.has_sanitizer = true
+    assert(classify_link_eligibility(o, ge).reason == FallbackReason.SanitizerEnabled)
+    o = LinkOptions.debug_exe(AG2_TARGET_LINUX_X86_64)
+    o.has_custom_linker_script = true
+    assert(classify_link_eligibility(o, ge).reason == FallbackReason.CustomLinkerScript)
+    o = LinkOptions.debug_exe(AG2_TARGET_LINUX_X86_64)
+    o.has_dynamic_plugin = true
+    assert(classify_link_eligibility(o, ge).reason == FallbackReason.DynamicPlugin)
+    o = LinkOptions.debug_exe(AG2_TARGET_LINUX_X86_64)
+    o.output_kind = LINK_OUT_NATIVE_SHARED
+    assert(classify_link_eligibility(o, ge).reason == FallbackReason.UnsupportedOutput)
+    o = LinkOptions.debug_exe(AG2_TARGET_LINUX_X86_64)
+    o.is_release = true
+    assert(classify_link_eligibility(o, ge).reason == FallbackReason.ReleaseOptimization)
+}
+
+@test("Pre-relocation VAs, COFF unpatched templates, Mach-O codesign refresh, and incremental dirty closure")
+fn test_incremental_and_correctness_regressions() -> void {
+    let ext_addr: u64 = 0x100004100
+    let exts: [1]ExternalSymAddr = [ExternalSymAddr { sym_id: 6, addr: ext_addr }]
+    let m_opts = LinkOptions.debug_macho_signed(MachoSigningGeometry.adhoc_sha256_16k())
+
+    // 1. [R1 #1, #8] Mach-O ARM64 with GOT + verified LC_CODE_SIGNATURE
+    let g1 = build_arm64_graph(0xd2800020, 128, true)
+    let r1 = link_full_from_graph(g1, exts.as_slice(), m_opts, 0x100000000) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(r1.mode == LinkMode.DirectMachO)
+    assert(r1.full_rebuild)
+    assert((verify_macho_codesign(r1.image_bytes.as_slice()) catch { 0 }) > 0)
+
+    // Incremental 1-atom patch refreshes dirty signing slot & re-verifies signature!
+    let g2 = build_arm64_graph(0xd2800540, 128, true)
+    let r2 = link_incremental_from_graph(g2, exts.as_slice(), r1.state, m_opts) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(!r2.full_rebuild)
+    assert_eq(r2.reused_atoms, 4)
+    assert_eq(r2.dirty_atoms, 1)
+    assert_eq(r2.dirty_signing_slots, 1)
+    assert((verify_macho_codesign(r2.image_bytes.as_slice()) catch { 0 }) > 0)
+
+    // Corrupt a byte in __text -> verify_macho_codesign MUST fail!
+    let mut bad_sig_img: Vec[u8] = Vec.new()
+    for i in 0..r2.image_bytes.len() { bad_sig_img.push(r2.image_bytes[i]) }
+    bad_sig_img[16384] = bad_sig_img[16384] ^ 0xff
+    assert(verify_macho_codesign(bad_sig_img.as_slice()).is_err())
+
+    // [R2 #3] Corrupt scatterOffset (0x20100 header bytes 44..48) -> verify_macho_codesign MUST fail!
+    let mut bad_scatter: Vec[u8] = Vec.new()
+    for i in 0..r2.image_bytes.len() { bad_scatter.push(r2.image_bytes[i]) }
+    let ncmds_s = read_u32_le(bad_scatter.as_slice(), 16) catch { 0 }
+    let mut lc_off: i64 = 32
+    let mut sig_off: i64 = 0
+    for _ in 0..ncmds_s {
+        let cmd = read_u32_le(bad_scatter.as_slice(), lc_off) catch { 0 }
+        let csz = (read_u32_le(bad_scatter.as_slice(), lc_off + 4) catch { 0 }) as i64
+        if cmd == 0x1d {
+            sig_off = (read_u32_le(bad_scatter.as_slice(), lc_off + 8) catch { 0 }) as i64
+        }
+        lc_off = lc_off + csz
+    }
+    assert(sig_off > 0)
+    // SuperBlob header + BlobIndex = 20 bytes -> cd_off = sig_off + 20, scatterOffset = cd_off + 44
+    bad_scatter[sig_off + 20 + 47] = 1
+    assert(verify_macho_codesign(bad_scatter.as_slice()).is_err())
+
+    // [R3 #2] Truncate cd_len below hash_off + n_slots*32 -> verify_macho_codesign MUST fail!
+    let mut bad_cd_len: Vec[u8] = Vec.new()
+    for i in 0..r2.image_bytes.len() { bad_cd_len.push(r2.image_bytes[i]) }
+    let cd_off_t = sig_off + 20
+    // Set cd_len = 64 (valid >= 48 header, but shorter than hash_off + n_slots * 32)
+    bad_cd_len[cd_off_t + 4] = 0
+    bad_cd_len[cd_off_t + 5] = 0
+    bad_cd_len[cd_off_t + 6] = 0
+    bad_cd_len[cd_off_t + 7] = 64
+    assert(verify_macho_codesign(bad_cd_len.as_slice()).is_err())
+
+    // [R1 #4] Corrupt prev.image_digest -> falls back to full rebuild with BaseIdentityMismatch!
+    let r_tamper_base = link_full_from_graph(g2, exts.as_slice(), m_opts, 0x100000000) catch { assert_msg(false, "base"); return }
+    let mut corrupt_state = r_tamper_base.state
+    corrupt_state.image_bytes[16384] = corrupt_state.image_bytes[16384] ^ 0x01
+    let r_corrupt = link_incremental_from_graph(g2, exts.as_slice(), corrupt_state, m_opts) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(r_corrupt.full_rebuild)
+    assert(r_corrupt.fallback_reason == FallbackReason.BaseIdentityMismatch)
+
+    // [R1 #3] Changed external address -> falls back with ImportSetChanged!
+    let exts2: [1]ExternalSymAddr = [ExternalSymAddr { sym_id: 6, addr: 0x100004200 }]
+    let r_ext = link_incremental_from_graph(g2, exts2.as_slice(), r_corrupt.state, m_opts) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(r_ext.full_rebuild)
+    assert(r_ext.fallback_reason == FallbackReason.ImportSetChanged)
+
+    // [R1 #3] Changed BSS size -> falls back with PublicAbiChanged!
+    let g_bss = build_arm64_graph(0xd2800540, 256, true)
+    let r_bss = link_incremental_from_graph(g_bss, exts2.as_slice(), r_ext.state, m_opts) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(r_bss.full_rebuild)
+    assert(r_bss.fallback_reason == FallbackReason.PublicAbiChanged)
+
+    // [R1 #4] Corrupt slot bounds -> falls back with CorruptState!
+    let mut bad_slot_state = r_bss.state
+    let mut bad_slot = bad_slot_state.atom_slots[0]
+    bad_slot.image_file_offset = 0xfffffff0
+    bad_slot_state.atom_slots[0] = bad_slot
+    let r_bad_slot = link_incremental_from_graph(g_bss, exts2.as_slice(), bad_slot_state, m_opts) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(r_bad_slot.full_rebuild)
+    assert(r_bad_slot.fallback_reason == FallbackReason.CorruptState)
+
+    // 2. [R1 #1] ELF64 x86-64 Rel32 encodes EXACT final VA delta (atom1 at 0x401000 -> atom2 at 0x401040)
+    let empty_exts: Vec[ExternalSymAddr] = Vec.new()
+    let ge = build_x64_graph(AG2_TARGET_LINUX_X86_64, RelocKind.Rel32, 0)
+    let re = link_full_from_graph(ge, empty_exts.as_slice(), LinkOptions.debug_exe(AG2_TARGET_LINUX_X86_64), 0x400000) catch e {
+        assert_msg(false, e.message()); return
+    }
+    // Atom 1 at 0x1000 (size 6), cacheline-aligned atom 2 at 0x1040.
+    // E8 field at 0x1001, next IP = 0x1005 -> disp = 0x1040 - 0x1005 = 0x3b!
+    assert_eq(read_u32_le(re.image_bytes.as_slice(), 0x1001) catch { 0 }, 0x3b)
+
+    // 3. [R1 #2] COFF x86-64 MUST NOT double-relocate!
+    //    For ELF PcRel32(-4), inline COFF addend MUST be 0x00000000 (NOT 0x3b!).
+    let gc_pc = build_x64_graph(AG2_TARGET_WINDOWS_X86_64, RelocKind.PcRel32, -4)
+    let rc_pc = link_full_from_graph(gc_pc, empty_exts.as_slice(), LinkOptions.debug_coff_obj(), 0) catch e {
+        assert_msg(false, e.message()); return
+    }
+    // COFF header (20) + 4 section headers (160) = 180 -> .text[1] = byte 181
+    assert_eq(read_u32_le(rc_pc.image_bytes.as_slice(), 181) catch { 99 }, 0)
+
+    //    For Rel32 with addend +8, inline COFF addend MUST be 0x00000008.
+    let gc_r8 = build_x64_graph(AG2_TARGET_WINDOWS_X86_64, RelocKind.Rel32, 8)
+    let rc_r8 = link_full_from_graph(gc_r8, empty_exts.as_slice(), LinkOptions.debug_coff_obj(), 0) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert_eq(read_u32_le(rc_r8.image_bytes.as_slice(), 181) catch { 0 }, 8)
+
+    //    Unsupported GotPcRel in COFF MUST fail closed with UnsupportedRelocation!
+    let gc_got = build_x64_graph(AG2_TARGET_WINDOWS_X86_64, RelocKind.GotPcRel, 0)
+    match emit_coff_x86_64_object(gc_got) {
+        Err(DiskLinkError.FallbackRequired(r)) => assert(r == FallbackReason.UnsupportedRelocation),
+        _ => assert_msg(false, "expected UnsupportedRelocation for GotPcRel in COFF"),
+    }
+
+    // 4. [R2 #1] Changing a symbol's offset inside an otherwise unchanged atom MUST trigger full rebuild!
+    let mut g_sym_shift = build_arm64_graph(0xd2800540, 256, true)
+    assert(g_sym_shift.symbols[1].id == 2)
+    g_sym_shift.symbols[1].offset = 4
+    g_sym_shift.symbols[1].size = 4
+    let r_sym_shift = link_incremental_from_graph(g_sym_shift, exts2.as_slice(), r_bad_slot.state, m_opts) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(r_sym_shift.full_rebuild)
+    assert(r_sym_shift.fallback_reason == FallbackReason.PublicAbiChanged)
+
+    // 5. [R2 #2] Retargeting a COFF relocation (same count & image size!) MUST fall back to full rebuild!
+    let mut gc_retarget = build_x64_graph(AG2_TARGET_WINDOWS_X86_64, RelocKind.Rel32, 0)
+    let mut r0 = gc_retarget.relocations[0]
+    r0.target_symbol = 1 // retarget from callee (sym 2) to _start (sym 1)
+    gc_retarget.relocations[0] = r0
+    let rc_retarget = link_incremental_from_graph(gc_retarget, empty_exts.as_slice(), rc_pc.state, LinkOptions.debug_coff_obj()) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(rc_retarget.full_rebuild)
+    assert(rc_retarget.fallback_reason == FallbackReason.PublicAbiChanged)
+    // Verify the retargeted COFF relocation entry in .text actually references sym_idx 0 (_start)!
+    let text_rel_ptr = (read_u32_le(rc_retarget.image_bytes.as_slice(), 20 + 24) catch { 0 }) as i64
+    let rel_sym_idx = read_u32_le(rc_retarget.image_bytes.as_slice(), text_rel_ptr + 4) catch { 99 }
+    assert_eq(rel_sym_idx, 0)
+
+    // 6. [R3 #1] Renaming a symbol (same ID, offset, size!) MUST trigger full rebuild!
+    let mut g_rename = build_arm64_graph(0xd2800540, 256, true)
+    assert(g_rename.symbols[1].id == 2)
+    g_rename.symbols[1].name = "helper_renamed"
+    let r_rename = link_incremental_from_graph(g_rename, exts2.as_slice(), r_sym_shift.state, m_opts) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(r_rename.full_rebuild)
+    assert(r_rename.fallback_reason == FallbackReason.PublicAbiChanged)
+}
+
+@test("Persistent LLD KLW1 strict status, boolean flags, and request correlation")
+fn test_klw1_framing_and_correlation() -> void {
+    let mut args: Vec[String] = Vec.new()
+    args.push("-arch"); args.push("arm64"); args.push("main.o")
+    let req = LldLinkReq {
+        generation: 7,
+        request_id: 42,
+        budget_ms: 30000,
+        flags: 1,
+        target_kind: 1,
+        driver: 1,
+        output_kind: LINK_OUT_NATIVE_EXE,
+        request_options: 0,
+        diagnostic_limit: 65536,
+        action_digest: sample_digest(0xaa),
+        toolchain_identity: sample_digest(0x55),
+        triple: "arm64-apple-macosx14.0.0",
+        staging_path: "/tmp/out.stage",
+        arguments: args,
+    }
+    let req_wire = encode_lld_link_req(req) catch e { assert_msg(false, e.message()); return }
+    assert_eq(read_u32_le(req_wire.as_slice(), 0) catch { 0 }, KLW1_MAGIC)
+    assert_eq(read_u16_le(req_wire.as_slice(), 4) catch { 0 }, KLW1_VERSION)
+    assert_eq(read_u16_le(req_wire.as_slice(), 6) catch { 0 }, KLW1_MSG_LINK_REQ)
+    let req_dec = decode_lld_link_req(req_wire.as_slice()) catch e { assert_msg(false, e.message()); return }
+    assert_eq(req_dec.request_id, 42)
+
+    let resp = LldLinkResp {
+        generation: 7,
+        request_id: 42,
+        budget_ms: 29900,
+        flags: 0,
+        service_status: KLW1_STATUS_OK,
+        driver_exit_code: 0,
+        can_run_again: 1,
+        resp_flags: 0,
+        worker_rss_bytes: 12345678,
+        driver_ns: 4500000,
+        postprocess_ns: 250000,
+        output_size: 65536,
+        action_digest: sample_digest(0xaa),
+        diagnostic_truncated: 0,
+        completed_requests: 12,
+        diagnostics: "ok",
+    }
+    let resp_wire = encode_lld_link_resp(resp) catch e { assert_msg(false, e.message()); return }
+    let resp_dec = decode_lld_link_resp(resp_wire.as_slice()) catch e { assert_msg(false, e.message()); return }
+    assert(validate_lld_resp_correlation(resp_dec, 7, 42, sample_digest(0xaa)).is_ok())
+    match validate_lld_resp_correlation(resp_dec, 8, 42, sample_digest(0xaa)) {
+        Err(e) => assert(e == LldProtoError.GenerationMismatch),
+        Ok(_) => assert_msg(false, "expected GenerationMismatch"),
+    }
+    match validate_lld_resp_correlation(resp_dec, 7, 43, sample_digest(0xaa)) {
+        Err(e) => assert(e == LldProtoError.RequestIdMismatch),
+        Ok(_) => assert_msg(false, "expected RequestIdMismatch"),
+    }
+    match validate_lld_resp_correlation(resp_dec, 7, 42, sample_digest(0xbb)) {
+        Err(e) => assert(e == LldProtoError.ActionDigestMismatch),
+        Ok(_) => assert_msg(false, "expected ActionDigestMismatch"),
+    }
+
+    // [R1 #10] Unknown status code rejected on decode
+    let mut bad_status: Vec[u8] = Vec.new()
+    for i in 0..resp_wire.len() { bad_status.push(resp_wire[i]) }
+    bad_status[40] = 99
+    match decode_lld_link_resp(bad_status.as_slice()) {
+        Err(e) => assert(e == LldProtoError.UnknownStatus),
+        Ok(_) => assert_msg(false, "expected UnknownStatus"),
+    }
+
+    // [R1 #10] Non-boolean can_run_again rejected on decode
+    let mut bad_bool: Vec[u8] = Vec.new()
+    for i in 0..resp_wire.len() { bad_bool.push(resp_wire[i]) }
+    bad_bool[48] = 2
+    match decode_lld_link_resp(bad_bool.as_slice()) {
+        Err(e) => assert(e == LldProtoError.InvalidBooleanFlag),
+        Ok(_) => assert_msg(false, "expected InvalidBooleanFlag"),
+    }
+}

@@ -1,0 +1,1409 @@
+//! Unified relocation planner, branch-island synthesizer, and writable-image
+//! layout adapter for Kova Compiler v2 (`AtomGraph` -> `ExecImage` / disk image).
+//!
+//! Enforces:
+//! - Deterministic `Text`, `StubIsland`, `Rodata`, `Got`, `Data`, `Bss`, and
+//!   `FunctionSlot` section placement with strict page/cacheline alignment and
+//!   optional container-provided `SectionOffsetsOverride` so final platform
+//!   section virtual addresses are fixed BEFORE relocation patching.
+//! - Separate RW `Data`/`Bss`/`FunctionSlot` region planning (closing the
+//!   `packages/kova_isa/x/isa/linker.kova:50` `Text`/`Rodata`-only gap).
+//! - Range verification for ARM64 B/BL (±128 MiB), ARM64 ADRP (±4 GiB using
+//!   architectural 4 KiB pages), and x86-64 REL32/PC32 (±2 GiB).
+//! - Strict source-section, opcode-class, and ARM64 relocation-pair validation;
+//!   every relocation reads and patches its ACTUAL owning section buffer.
+//! - Control-transfer-only deduplicated veneer synthesis (`StubIsland`):
+//!     - ARM64 16-byte island: `LDR X16, #8; BR X16; .quad eff_target`
+//!     - x86-64 14-byte island: `JMP [RIP+0]; .quad eff_target` (always using
+//!       the normalized effective destination `S + A + 4` for ELF `PcRel32`!).
+
+package stage1.v2.backend.reloc_planner
+
+import stage1.v2.backend.atom_graph.{
+    Ag2Error, AtomGraph, AtomId, AtomKind, ID_NONE, RelocKind,
+    SymbolBinding, ag2_target_is_aarch64, ag2_target_is_x86_64, align_up_u64,
+    checked_add_u64, checked_mul_u64, push_u32_le, push_u64_le, read_u32_le,
+    validate_atom_graph, write_u32_le, write_u64_le,
+}
+import std.collections.{Vec}
+import x.isa.{
+    EncError, fixup_a64_adrp21, fixup_a64_b26, fixup_a64_page_off12,
+    fixup_a64_page_off12_shift, fixup_abs64, fixup_x64_rel32,
+}
+
+// ---------------------------------------------------------------------------
+// Architectural Constants (SDD-05 §3.5 & SDD-06 §5.5–§5.6)
+// ---------------------------------------------------------------------------
+
+pub const PAGE_SIZE_4K: u64 = 4096
+pub const PAGE_SIZE_16K: u64 = 16384
+pub const CACHELINE_BYTES: u64 = 64
+
+pub const ARM64_BRANCH26_MIN: i64 = -134217728
+pub const ARM64_BRANCH26_MAX: i64 = 134217724
+pub const ARM64_ADRP_MIN_PAGES: i64 = -1048576
+pub const ARM64_ADRP_MAX_PAGES: i64 = 1048575
+pub const X64_REL32_MIN: i64 = -2147483648
+pub const X64_REL32_MAX: i64 = 2147483647
+
+pub const ARM64_ISLAND_LDR_X16_8: u32 = 0x58000050
+pub const ARM64_ISLAND_BR_X16: u32 = 0xd61f0200
+pub const ARM64_ISLAND_BYTES: u64 = 16
+
+pub const X64_ISLAND_BYTES: u64 = 14
+pub const FUNCTION_SLOT_BYTES: u64 = 8
+pub const GOT_SLOT_BYTES: u64 = 8
+
+pub const PROT_READ: u32 = 1
+pub const PROT_WRITE: u32 = 2
+pub const PROT_EXEC: u32 = 4
+
+// Separated arena & slab limits (SDD-06 §5.5)
+pub const MAX_SLAB_CAPACITY: u64 = 16777216
+pub const MAX_EXEC_ARENA_CAPACITY: u64 = 268435456
+pub const CT_EXEC_ARENA_CAPACITY: u64 = 33554432
+pub const RUNNER_INITIAL_EXEC_BYTES: u64 = 67108864
+pub const RUNNER_MAX_EXEC_BYTES: u64 = 268435456
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum ExecSectionKind {
+    Text,
+    StubIsland,
+    Rodata,
+    Got,
+    Data,
+    Bss,
+    FunctionSlot,
+}
+
+impl ExecSectionKind {
+    pub fn protection(self) -> u32 {
+        return match self {
+            ExecSectionKind.Text => PROT_READ | PROT_EXEC,
+            ExecSectionKind.StubIsland => PROT_READ | PROT_EXEC,
+            ExecSectionKind.Rodata => PROT_READ,
+            ExecSectionKind.Got => PROT_READ,
+            ExecSectionKind.Data => PROT_READ | PROT_WRITE,
+            ExecSectionKind.Bss => PROT_READ | PROT_WRITE,
+            ExecSectionKind.FunctionSlot => PROT_READ | PROT_WRITE,
+        }
+    }
+
+    pub fn is_executable(self) -> bool {
+        return (self.protection() & PROT_EXEC) != 0
+    }
+
+    pub fn is_writable(self) -> bool {
+        return (self.protection() & PROT_WRITE) != 0
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum RelocPlanError {
+    InvalidGraph,
+    InvalidConfig,
+    UnresolvedExternal,
+    Overflow,
+    InvalidAlignment,
+    BranchOutOfRange,
+    AdrpOutOfRange,
+    Rel32OutOfRange,
+    IslandOutOfRange,
+    InvalidInstruction,
+    PairMismatch,
+    UnsupportedReloc,
+    MissingGotSlot,
+    Addr32NbOverflow,
+}
+
+impl RelocPlanError {
+    pub fn message(self) -> String {
+        return match self {
+            RelocPlanError.InvalidGraph => "reloc planner: invalid AtomGraph",
+            RelocPlanError.InvalidConfig => "reloc planner: invalid PlannerConfig",
+            RelocPlanError.UnresolvedExternal => "reloc planner: unresolved external symbol",
+            RelocPlanError.Overflow => "reloc planner: checked arithmetic overflow",
+            RelocPlanError.InvalidAlignment => "reloc planner: invalid alignment",
+            RelocPlanError.BranchOutOfRange => "reloc planner: ARM64 branch exceeds +/-128 MiB",
+            RelocPlanError.AdrpOutOfRange => "reloc planner: ARM64 ADRP exceeds +/-4 GiB",
+            RelocPlanError.Rel32OutOfRange => "reloc planner: x86-64 REL32 exceeds +/-2 GiB",
+            RelocPlanError.IslandOutOfRange => "reloc planner: stub island itself is out of range",
+            RelocPlanError.InvalidInstruction => "reloc planner: invalid instruction word or opcode for relocation",
+            RelocPlanError.PairMismatch => "reloc planner: paired relocation target/addend mismatch",
+            RelocPlanError.UnsupportedReloc => "reloc planner: unsupported relocation kind or source section",
+            RelocPlanError.MissingGotSlot => "reloc planner: missing GOT slot",
+            RelocPlanError.Addr32NbOverflow => "reloc planner: COFF ADDR32NB RVA exceeds u32",
+        }
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct ExternalSymAddr {
+    pub sym_id: u32,
+    pub addr: u64,
+}
+
+/// Optional exact container-provided section VA offsets relative to `image_base`.
+/// Lets Mach-O / ELF emitters finalize exact segment addresses BEFORE relocation.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct SectionOffsetsOverride {
+    pub enabled: bool,
+    pub text_va_off: u64,
+    pub stub_va_off: u64,
+    pub rodata_va_off: u64,
+    pub got_va_off: u64,
+    pub data_va_off: u64,
+    pub bss_va_off: u64,
+    pub slot_va_off: u64,
+}
+
+impl SectionOffsetsOverride {
+    pub fn none() -> SectionOffsetsOverride {
+        return SectionOffsetsOverride {
+            enabled: false,
+            text_va_off: 0,
+            stub_va_off: 0,
+            rodata_va_off: 0,
+            got_va_off: 0,
+            data_va_off: 0,
+            bss_va_off: 0,
+            slot_va_off: 0,
+        }
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct PlannerConfig {
+    pub image_base: u64,
+    pub page_size: u64,
+    pub code_cacheline_align: u64,
+    pub data_cacheline_align: u64,
+    pub function_slot_count: u32,
+    pub allow_branch_islands: bool,
+    pub reserve_got_for_externals: bool,
+    pub data_section_va_gap: u64,
+    pub section_overrides: SectionOffsetsOverride,
+}
+
+impl PlannerConfig {
+    pub fn default_4k(image_base: u64) -> PlannerConfig {
+        return PlannerConfig {
+            image_base: image_base,
+            page_size: PAGE_SIZE_4K,
+            code_cacheline_align: CACHELINE_BYTES,
+            data_cacheline_align: CACHELINE_BYTES,
+            function_slot_count: 0,
+            allow_branch_islands: true,
+            reserve_got_for_externals: true,
+            data_section_va_gap: 0,
+            section_overrides: SectionOffsetsOverride.none(),
+        }
+    }
+
+    pub fn default_16k(image_base: u64) -> PlannerConfig {
+        return PlannerConfig {
+            image_base: image_base,
+            page_size: PAGE_SIZE_16K,
+            code_cacheline_align: CACHELINE_BYTES,
+            data_cacheline_align: CACHELINE_BYTES,
+            function_slot_count: 0,
+            allow_branch_islands: true,
+            reserve_got_for_externals: true,
+            data_section_va_gap: 0,
+            section_overrides: SectionOffsetsOverride.none(),
+        }
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct SectionLayout {
+    pub kind: ExecSectionKind,
+    pub protection: u32,
+    pub file_offset: u64,
+    pub va_offset: u64,
+    pub file_size: u64,
+    pub memory_size: u64,
+    pub alignment: u64,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct PlannedAtom {
+    pub atom_id: AtomId,
+    pub kind: AtomKind,
+    pub section: ExecSectionKind,
+    pub file_offset: u64,
+    pub va: u64,
+    pub file_size: u64,
+    pub memory_size: u64,
+    pub alignment: u32,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct BranchIsland {
+    pub island_id: u32,
+    pub target_symbol: u32,
+    pub addend: i64,
+    pub target_va: u64,
+    pub stub_va: u64,
+    pub stub_offset_in_pool: u64,
+    pub stub_file_offset: u64,
+    pub is_aarch64: bool,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct GotEntry {
+    pub slot_id: u32,
+    pub target_symbol: u32,
+    pub slot_va: u64,
+    pub slot_file_offset: u64,
+    pub resolved_va: u64,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct PatchedReloc {
+    pub atom_id: AtomId,
+    pub source_offset: u64,
+    pub target_symbol: u32,
+    pub kind: RelocKind,
+    pub pc_va: u64,
+    pub target_va: u64,
+    pub addend: i64,
+    pub used_island: bool,
+    pub island_id: u32,
+    pub patched_value: u64,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct SectionSizes {
+    pub text_bytes: u64,
+    pub pre_island_stub_bytes: u64,
+    pub reserved_stub_bytes: u64,
+    pub rodata_bytes: u64,
+    pub got_bytes: u64,
+    pub data_bytes: u64,
+    pub bss_mem_bytes: u64,
+}
+
+/// Separate RX / RO / RW / FunctionSlot memory-protection layout for `ExecImage`.
+/// Closes the `packages/kova_isa/x/isa/linker.kova:50` `Text`/`Rodata`-only gap.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct WritableImagePlan {
+    pub image_base: u64,
+    pub rx_text_va: u64,
+    pub rx_text_size: u64,
+    pub rx_text_prot: u32,
+    pub stub_va: u64,
+    pub stub_size: u64,
+    pub stub_prot: u32,
+    pub ro_rodata_va: u64,
+    pub ro_rodata_size: u64,
+    pub ro_rodata_prot: u32,
+    pub got_va: u64,
+    pub got_size: u64,
+    pub got_prot: u32,
+    pub rw_data_va: u64,
+    pub rw_data_size: u64,
+    pub rw_data_prot: u32,
+    pub rw_bss_va: u64,
+    pub rw_bss_size: u64,
+    pub rw_bss_prot: u32,
+    pub rw_slot_va: u64,
+    pub rw_slot_size: u64,
+    pub rw_slot_count: u32,
+    pub rw_slot_prot: u32,
+    pub total_rx_bytes: u64,
+    pub total_rw_bytes: u64,
+    pub total_image_bytes: u64,
+}
+
+impl WritableImagePlan {
+    /// Enforce strict W^X separation across every region.
+    pub fn is_wx_clean(self) -> bool {
+        if (self.rx_text_prot & PROT_WRITE) != 0 { return false }
+        if (self.stub_prot & PROT_WRITE) != 0 { return false }
+        if (self.ro_rodata_prot & (PROT_WRITE | PROT_EXEC)) != 0 { return false }
+        if (self.got_prot & (PROT_WRITE | PROT_EXEC)) != 0 { return false }
+        if (self.rw_data_prot & PROT_EXEC) != 0 { return false }
+        if (self.rw_bss_prot & PROT_EXEC) != 0 { return false }
+        if (self.rw_slot_prot & PROT_EXEC) != 0 { return false }
+        return true
+    }
+}
+
+pub struct RelocPlan {
+    pub target_id: u32,
+    pub image_base: u64,
+    pub page_size: u64,
+    pub sections: Vec[SectionLayout],
+    pub atoms: Vec[PlannedAtom],
+    pub symbol_ids: Vec[u32],
+    pub symbol_vas: Vec[u64],
+    pub islands: Vec[BranchIsland],
+    pub got_entries: Vec[GotEntry],
+    pub patches: Vec[PatchedReloc],
+    pub writable_image: WritableImagePlan,
+    pub text_bytes: Vec[u8],
+    pub stub_bytes: Vec[u8],
+    pub rodata_bytes: Vec[u8],
+    pub got_bytes: Vec[u8],
+    pub data_bytes: Vec[u8],
+}
+
+impl RelocPlan {
+    pub fn find_planned_atom(self, id: AtomId) -> i64 {
+        for i in 0..self.atoms.len() {
+            if self.atoms[i].atom_id.raw == id.raw {
+                return i
+            }
+        }
+        return -1
+    }
+
+    pub fn resolve_symbol_va(self, sym_id: u32) -> i64 {
+        for i in 0..self.symbol_ids.len() {
+            if self.symbol_ids[i] == sym_id {
+                return i
+            }
+        }
+        return -1
+    }
+
+    pub fn symbol_va(self, sym_id: u32) -> Result[u64, RelocPlanError] {
+        let idx = self.resolve_symbol_va(sym_id)
+        if idx < 0 { return Err(RelocPlanError.UnresolvedExternal) }
+        return Ok(self.symbol_vas[idx])
+    }
+
+    pub fn section_layout(self, kind: ExecSectionKind) -> SectionLayout {
+        for i in 0..self.sections.len() {
+            if self.sections[i].kind == kind {
+                return self.sections[i]
+            }
+        }
+        return SectionLayout {
+            kind: kind,
+            protection: kind.protection(),
+            file_offset: 0,
+            va_offset: 0,
+            file_size: 0,
+            memory_size: 0,
+            alignment: 1,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Helpers
+// ---------------------------------------------------------------------------
+
+fn map_ag2_err(_e: Ag2Error) -> RelocPlanError {
+    return RelocPlanError.InvalidGraph
+}
+
+fn map_enc_err(e: EncError, fallback: RelocPlanError) -> RelocPlanError {
+    return match e {
+        EncError.InvalidAlignment => RelocPlanError.InvalidAlignment,
+        EncError.RelocationOverflow => fallback,
+        EncError.InvalidOperand => RelocPlanError.InvalidInstruction,
+        _ => fallback,
+    }
+}
+
+fn checked_target_addend(base_va: u64, addend: i64) -> Result[u64, RelocPlanError] {
+    let sum = (base_va as i128) + (addend as i128)
+    if sum < 0 || sum > 0xffffffffffffffff {
+        return Err(RelocPlanError.Overflow)
+    }
+    return Ok(sum as u64)
+}
+
+fn signed_delta_i128(target: u64, pc: u64) -> i128 {
+    return (target as i128) - (pc as i128)
+}
+
+fn find_external_addr(exts: []ExternalSymAddr, sym_id: u32) -> Result[u64, RelocPlanError] {
+    for i in 0..exts.len() {
+        if exts[i].sym_id == sym_id {
+            return Ok(exts[i].addr)
+        }
+    }
+    return Err(RelocPlanError.UnresolvedExternal)
+}
+
+fn section_for_atom(kind: AtomKind) -> ExecSectionKind {
+    return match kind {
+        AtomKind.Code => ExecSectionKind.Text,
+        AtomKind.StubIsland => ExecSectionKind.StubIsland,
+        AtomKind.Rodata => ExecSectionKind.Rodata,
+        AtomKind.GotSlot => ExecSectionKind.Got,
+        AtomKind.Data => ExecSectionKind.Data,
+        AtomKind.Bss => ExecSectionKind.Bss,
+    }
+}
+
+fn effective_align(atom_align: u32, min_align: u64) -> u64 {
+    let a = atom_align as u64
+    return if a > min_align { a } else { min_align }
+}
+
+fn write_arm64_island(mut buf: Vec[u8], target_va: u64) -> void {
+    push_u32_le(buf, ARM64_ISLAND_LDR_X16_8)
+    push_u32_le(buf, ARM64_ISLAND_BR_X16)
+    push_u64_le(buf, target_va)
+}
+
+fn write_x64_island(mut buf: Vec[u8], target_va: u64) -> void {
+    buf.push(0xff)
+    buf.push(0x25)
+    buf.push(0x00)
+    buf.push(0x00)
+    buf.push(0x00)
+    buf.push(0x00)
+    push_u64_le(buf, target_va)
+}
+
+fn find_existing_island_by_target(islands: []BranchIsland, eff_target_va: u64, is_a64: bool) -> i64 {
+    for i in 0..islands.len() {
+        if islands[i].target_va == eff_target_va && islands[i].is_aarch64 == is_a64 {
+            return i
+        }
+    }
+    return -1
+}
+
+fn find_got_entry(entries: []GotEntry, sym_id: u32) -> i64 {
+    for i in 0..entries.len() {
+        if entries[i].target_symbol == sym_id {
+            return i
+        }
+    }
+    return -1
+}
+
+fn patch_bytes_u32(mut sec_bytes: Vec[u8], off: i64, val: u32) -> void {
+    let s = sec_bytes.as_mut_slice()
+    write_u32_le(s, off, val)
+}
+
+fn patch_bytes_u64(mut sec_bytes: Vec[u8], off: i64, val: u64) -> void {
+    let s = sec_bytes.as_mut_slice()
+    write_u64_le(s, off, val)
+}
+
+fn read_sec_word(sec_bytes: []u8, off: i64) -> Result[u32, RelocPlanError] {
+    let w = read_u32_le(sec_bytes, off) catch { return Err(RelocPlanError.Overflow) }
+    return Ok(w)
+}
+
+fn read_owning_u32(
+    sec: ExecSectionKind,
+    off: i64,
+    text_bytes: []u8,
+    stub_bytes: []u8,
+    rodata_bytes: []u8,
+    got_bytes: []u8,
+    data_bytes: []u8,
+) -> Result[u32, RelocPlanError] {
+    return match sec {
+        ExecSectionKind.Text => read_sec_word(text_bytes, off),
+        ExecSectionKind.StubIsland => read_sec_word(stub_bytes, off),
+        ExecSectionKind.Rodata => read_sec_word(rodata_bytes, off),
+        ExecSectionKind.Got => read_sec_word(got_bytes, off),
+        ExecSectionKind.Data => read_sec_word(data_bytes, off),
+        _ => Err(RelocPlanError.UnsupportedReloc),
+    }
+}
+
+fn patch_owning_u32(
+    sec: ExecSectionKind,
+    off: i64,
+    val: u32,
+    mut text_bytes: Vec[u8],
+    mut stub_bytes: Vec[u8],
+    mut rodata_bytes: Vec[u8],
+    mut got_bytes: Vec[u8],
+    mut data_bytes: Vec[u8],
+) -> Result[void, RelocPlanError] {
+    match sec {
+        ExecSectionKind.Text => patch_bytes_u32(text_bytes, off, val),
+        ExecSectionKind.StubIsland => patch_bytes_u32(stub_bytes, off, val),
+        ExecSectionKind.Rodata => patch_bytes_u32(rodata_bytes, off, val),
+        ExecSectionKind.Got => patch_bytes_u32(got_bytes, off, val),
+        ExecSectionKind.Data => patch_bytes_u32(data_bytes, off, val),
+        _ => { return Err(RelocPlanError.UnsupportedReloc) },
+    }
+    return Ok(void)
+}
+
+fn patch_owning_u64(
+    sec: ExecSectionKind,
+    off: i64,
+    val: u64,
+    mut text_bytes: Vec[u8],
+    mut stub_bytes: Vec[u8],
+    mut rodata_bytes: Vec[u8],
+    mut got_bytes: Vec[u8],
+    mut data_bytes: Vec[u8],
+) -> Result[void, RelocPlanError] {
+    match sec {
+        ExecSectionKind.Text => patch_bytes_u64(text_bytes, off, val),
+        ExecSectionKind.StubIsland => patch_bytes_u64(stub_bytes, off, val),
+        ExecSectionKind.Rodata => patch_bytes_u64(rodata_bytes, off, val),
+        ExecSectionKind.Got => patch_bytes_u64(got_bytes, off, val),
+        ExecSectionKind.Data => patch_bytes_u64(data_bytes, off, val),
+        _ => { return Err(RelocPlanError.UnsupportedReloc) },
+    }
+    return Ok(void)
+}
+
+fn is_x64_control_transfer(sec_bytes: []u8, rel_off: i64) -> bool {
+    if rel_off >= 1 {
+        let op = sec_bytes[rel_off - 1]
+        if op == 0xe8 || op == 0xe9 {
+            return true
+        }
+    }
+    if rel_off >= 2 {
+        if sec_bytes[rel_off - 2] == 0x0f {
+            let op2 = sec_bytes[rel_off - 1]
+            if op2 >= 0x80 && op2 <= 0x8f {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn is_code_section(sec: ExecSectionKind) -> bool {
+    return sec == ExecSectionKind.Text || sec == ExecSectionKind.StubIsland
+}
+
+fn validate_reloc_pairs(g: AtomGraph) -> Result[void, RelocPlanError] {
+    for i in 0..g.relocations.len() {
+        let ri = g.relocations[i]
+        if ri.pair_id == 0 { continue }
+        for j in (i + 1)..g.relocations.len() {
+            let rj = g.relocations[j]
+            if rj.atom_id.raw == ri.atom_id.raw && rj.pair_id == ri.pair_id {
+                if rj.target_symbol != ri.target_symbol || rj.addend != ri.addend {
+                    return Err(RelocPlanError.PairMismatch)
+                }
+            }
+        }
+    }
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// Section Range Verification Helpers (Public for Tests & Verifiers)
+// ---------------------------------------------------------------------------
+
+pub fn check_arm64_b26_range(pc_va: u64, target_va: u64) -> Result[bool, RelocPlanError] {
+    let delta = signed_delta_i128(target_va, pc_va)
+    if (delta % 4) != 0 {
+        return Err(RelocPlanError.InvalidAlignment)
+    }
+    return Ok(delta >= (ARM64_BRANCH26_MIN as i128) && delta <= (ARM64_BRANCH26_MAX as i128))
+}
+
+pub fn check_arm64_adrp_range(pc_va: u64, target_va: u64) -> bool {
+    // ADRP always uses architectural 4 KiB pages regardless of OS page size.
+    let pc_page = (pc_va >> 12) as i128
+    let target_page = (target_va >> 12) as i128
+    let page_delta = target_page - pc_page
+    return page_delta >= (ARM64_ADRP_MIN_PAGES as i128) && page_delta <= (ARM64_ADRP_MAX_PAGES as i128)
+}
+
+pub fn check_x64_rel32_range(pc_va: u64, target_va: u64) -> bool {
+    let next_pc = (pc_va as i128) + 4
+    let delta = (target_va as i128) - next_pc
+    return delta >= (X64_REL32_MIN as i128) && delta <= (X64_REL32_MAX as i128)
+}
+
+/// Precompute deterministic section sizes (including worst-case reserved stub
+/// islands and synthesized GOT slots) so container emitters can finalize exact
+/// platform section virtual addresses BEFORE calling `plan_layout_and_relocs`.
+pub fn compute_section_sizes(g: AtomGraph, cfg: PlannerConfig) -> Result[SectionSizes, RelocPlanError] {
+    validate_atom_graph(g) catch e { return Err(map_ag2_err(e)) }
+    let is_a64 = ag2_target_is_aarch64(g.target_id)
+    let island_bytes: u64 = if is_a64 { ARM64_ISLAND_BYTES } else { X64_ISLAND_BYTES }
+
+    let mut text_sz: u64 = 0
+    let mut stub_sz: u64 = 0
+    let mut rodata_sz: u64 = 0
+    let mut got_sz: u64 = 0
+    let mut data_sz: u64 = 0
+    let mut bss_sz: u64 = 0
+
+    for i in 0..g.atoms.len() {
+        let a = g.atoms[i]
+        let sec = section_for_atom(a.kind)
+        let min_al: u64 = match sec {
+            ExecSectionKind.Text => cfg.code_cacheline_align,
+            ExecSectionKind.StubIsland => 16,
+            ExecSectionKind.Got => 8,
+            _ => cfg.data_cacheline_align,
+        }
+        let al = effective_align(a.alignment, min_al)
+        match sec {
+            ExecSectionKind.Text => {
+                let off = align_up_u64(text_sz, al) catch { return Err(RelocPlanError.Overflow) }
+                text_sz = checked_add_u64(off, a.file_size) catch { return Err(RelocPlanError.Overflow) }
+            },
+            ExecSectionKind.StubIsland => {
+                let off = align_up_u64(stub_sz, al) catch { return Err(RelocPlanError.Overflow) }
+                stub_sz = checked_add_u64(off, a.file_size) catch { return Err(RelocPlanError.Overflow) }
+            },
+            ExecSectionKind.Rodata => {
+                let off = align_up_u64(rodata_sz, al) catch { return Err(RelocPlanError.Overflow) }
+                rodata_sz = checked_add_u64(off, a.file_size) catch { return Err(RelocPlanError.Overflow) }
+            },
+            ExecSectionKind.Got => {
+                let off = align_up_u64(got_sz, al) catch { return Err(RelocPlanError.Overflow) }
+                got_sz = checked_add_u64(off, a.file_size) catch { return Err(RelocPlanError.Overflow) }
+            },
+            ExecSectionKind.Data => {
+                let off = align_up_u64(data_sz, al) catch { return Err(RelocPlanError.Overflow) }
+                data_sz = checked_add_u64(off, a.file_size) catch { return Err(RelocPlanError.Overflow) }
+            },
+            ExecSectionKind.Bss => {
+                let off = align_up_u64(bss_sz, al) catch { return Err(RelocPlanError.Overflow) }
+                bss_sz = checked_add_u64(off, a.memory_size) catch { return Err(RelocPlanError.Overflow) }
+            },
+            ExecSectionKind.FunctionSlot => {},
+        }
+    }
+
+    let mut got_sym_ids: Vec[u32] = Vec.new()
+    for i in 0..g.relocations.len() {
+        let r = g.relocations[i]
+        if r.kind.is_got() {
+            let mut seen = false
+            for j in 0..got_sym_ids.len() {
+                if got_sym_ids[j] == r.target_symbol { seen = true }
+            }
+            if !seen { got_sym_ids.push(r.target_symbol) }
+        }
+    }
+    let synth_got_base = align_up_u64(got_sz, 8) catch { return Err(RelocPlanError.Overflow) }
+    let synth_got_bytes = checked_mul_u64(got_sym_ids.len() as u64, GOT_SLOT_BYTES) catch { return Err(RelocPlanError.Overflow) }
+    got_sz = checked_add_u64(synth_got_base, synth_got_bytes) catch { return Err(RelocPlanError.Overflow) }
+
+    let mut max_islands: u64 = 0
+    if cfg.allow_branch_islands {
+        for i in 0..g.relocations.len() {
+            let r = g.relocations[i]
+            if r.kind == RelocKind.Call26 || r.kind == RelocKind.Jump26 ||
+               r.kind == RelocKind.Rel32 || r.kind == RelocKind.PcRel32 ||
+               r.kind == RelocKind.X64Plt32 {
+                max_islands = max_islands + 1
+            }
+        }
+    }
+    let pre_island = align_up_u64(stub_sz, 16) catch { return Err(RelocPlanError.Overflow) }
+    let island_pool = checked_mul_u64(max_islands, island_bytes) catch { return Err(RelocPlanError.Overflow) }
+    let total_stub = checked_add_u64(pre_island, island_pool) catch { return Err(RelocPlanError.Overflow) }
+
+    return Ok(SectionSizes {
+        text_bytes: text_sz,
+        pre_island_stub_bytes: pre_island,
+        reserved_stub_bytes: total_stub,
+        rodata_bytes: rodata_sz,
+        got_bytes: got_sz,
+        data_bytes: data_sz,
+        bss_mem_bytes: bss_sz,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unified Layout & Relocation Planner
+// ---------------------------------------------------------------------------
+
+pub fn plan_layout_and_relocs(
+    g: AtomGraph,
+    externals: []ExternalSymAddr,
+    cfg: PlannerConfig,
+) -> Result[RelocPlan, RelocPlanError] {
+    validate_atom_graph(g) catch e { return Err(map_ag2_err(e)) }
+    validate_reloc_pairs(g)?
+    if cfg.page_size != PAGE_SIZE_4K && cfg.page_size != PAGE_SIZE_16K {
+        return Err(RelocPlanError.InvalidConfig)
+    }
+    if cfg.image_base % cfg.page_size != 0 {
+        return Err(RelocPlanError.InvalidAlignment)
+    }
+    if cfg.code_cacheline_align == 0 || (cfg.code_cacheline_align & (cfg.code_cacheline_align - 1)) != 0 {
+        return Err(RelocPlanError.InvalidAlignment)
+    }
+    if cfg.data_cacheline_align == 0 || (cfg.data_cacheline_align & (cfg.data_cacheline_align - 1)) != 0 {
+        return Err(RelocPlanError.InvalidAlignment)
+    }
+
+    let is_a64 = ag2_target_is_aarch64(g.target_id)
+    let is_x64 = ag2_target_is_x86_64(g.target_id)
+    let island_bytes: u64 = if is_a64 { ARM64_ISLAND_BYTES } else { X64_ISLAND_BYTES }
+
+    // 1. Place atoms within their local section buffers with cacheline alignment.
+    let mut text_bytes: Vec[u8] = Vec.new()
+    let mut stub_bytes: Vec[u8] = Vec.new()
+    let mut rodata_bytes: Vec[u8] = Vec.new()
+    let mut got_bytes: Vec[u8] = Vec.new()
+    let mut data_bytes: Vec[u8] = Vec.new()
+    let mut bss_mem_size: u64 = 0
+
+    let mut local_offsets: Vec[u64] = Vec.new()
+    let mut atom_sections: Vec[ExecSectionKind] = Vec.new()
+    let payload_slice = g.payload.as_slice()
+
+    for i in 0..g.atoms.len() {
+        let a = g.atoms[i]
+        let sec = section_for_atom(a.kind)
+        atom_sections.push(sec)
+        let min_al: u64 = match sec {
+            ExecSectionKind.Text => cfg.code_cacheline_align,
+            ExecSectionKind.StubIsland => 16,
+            ExecSectionKind.Got => 8,
+            _ => cfg.data_cacheline_align,
+        }
+        let al = effective_align(a.alignment, min_al)
+        let mut off: u64 = 0
+        match sec {
+            ExecSectionKind.Text => {
+                off = align_up_u64(text_bytes.len() as u64, al) catch { return Err(RelocPlanError.Overflow) }
+                while (text_bytes.len() as u64) < off {
+                    if is_a64 && (off - (text_bytes.len() as u64)) >= 4 && ((text_bytes.len() as u64) % 4) == 0 {
+                        push_u32_le(text_bytes, 0xd503201f) // ARM64 NOP
+                    } else if is_x64 {
+                        text_bytes.push(0x90) // x86-64 NOP
+                    } else {
+                        text_bytes.push(0)
+                    }
+                }
+                let start = a.data_offset as i64
+                let end = (a.data_offset + a.file_size) as i64
+                for k in start..end { text_bytes.push(payload_slice[k]) }
+            },
+            ExecSectionKind.StubIsland => {
+                off = align_up_u64(stub_bytes.len() as u64, al) catch { return Err(RelocPlanError.Overflow) }
+                while (stub_bytes.len() as u64) < off { stub_bytes.push(0) }
+                let start = a.data_offset as i64
+                let end = (a.data_offset + a.file_size) as i64
+                for k in start..end { stub_bytes.push(payload_slice[k]) }
+            },
+            ExecSectionKind.Rodata => {
+                off = align_up_u64(rodata_bytes.len() as u64, al) catch { return Err(RelocPlanError.Overflow) }
+                while (rodata_bytes.len() as u64) < off { rodata_bytes.push(0) }
+                let start = a.data_offset as i64
+                let end = (a.data_offset + a.file_size) as i64
+                for k in start..end { rodata_bytes.push(payload_slice[k]) }
+            },
+            ExecSectionKind.Got => {
+                off = align_up_u64(got_bytes.len() as u64, al) catch { return Err(RelocPlanError.Overflow) }
+                while (got_bytes.len() as u64) < off { got_bytes.push(0) }
+                let start = a.data_offset as i64
+                let end = (a.data_offset + a.file_size) as i64
+                for k in start..end { got_bytes.push(payload_slice[k]) }
+            },
+            ExecSectionKind.Data => {
+                off = align_up_u64(data_bytes.len() as u64, al) catch { return Err(RelocPlanError.Overflow) }
+                while (data_bytes.len() as u64) < off { data_bytes.push(0) }
+                let start = a.data_offset as i64
+                let end = (a.data_offset + a.file_size) as i64
+                for k in start..end { data_bytes.push(payload_slice[k]) }
+            },
+            ExecSectionKind.Bss => {
+                off = align_up_u64(bss_mem_size, al) catch { return Err(RelocPlanError.Overflow) }
+                bss_mem_size = checked_add_u64(off, a.memory_size) catch { return Err(RelocPlanError.Overflow) }
+            },
+            ExecSectionKind.FunctionSlot => {},
+        }
+        local_offsets.push(off)
+    }
+
+    // 2. Count distinct GOT targets needed by relocations.
+    let mut got_sym_ids: Vec[u32] = Vec.new()
+    for i in 0..g.relocations.len() {
+        let r = g.relocations[i]
+        if r.kind.is_got() {
+            let mut seen = false
+            for j in 0..got_sym_ids.len() {
+                if got_sym_ids[j] == r.target_symbol { seen = true }
+            }
+            if !seen { got_sym_ids.push(r.target_symbol) }
+        }
+    }
+    let synthesized_got_base = align_up_u64(got_bytes.len() as u64, 8) catch { return Err(RelocPlanError.Overflow) }
+    while (got_bytes.len() as u64) < synthesized_got_base { got_bytes.push(0) }
+    let synth_got_bytes = checked_mul_u64(got_sym_ids.len() as u64, GOT_SLOT_BYTES) catch { return Err(RelocPlanError.Overflow) }
+    for _ in 0..(synth_got_bytes as i64) { got_bytes.push(0) }
+
+    // 3. Reserve worst-case stub island pool size.
+    let mut max_islands: u64 = 0
+    if cfg.allow_branch_islands {
+        for i in 0..g.relocations.len() {
+            let r = g.relocations[i]
+            if r.kind == RelocKind.Call26 || r.kind == RelocKind.Jump26 ||
+               r.kind == RelocKind.Rel32 || r.kind == RelocKind.PcRel32 ||
+               r.kind == RelocKind.X64Plt32 {
+                max_islands = max_islands + 1
+            }
+        }
+    }
+    let pre_island_end = align_up_u64(stub_bytes.len() as u64, 16) catch { return Err(RelocPlanError.Overflow) }
+    let reserved_island_bytes = checked_mul_u64(max_islands, island_bytes) catch { return Err(RelocPlanError.Overflow) }
+    let total_stub_reserved = checked_add_u64(pre_island_end, reserved_island_bytes) catch { return Err(RelocPlanError.Overflow) }
+
+    // 4. Assign section virtual-address offsets (honoring container overrides if enabled).
+    let pg = cfg.page_size
+    let text_size = text_bytes.len() as u64
+    let rodata_size = rodata_bytes.len() as u64
+    let got_size = got_bytes.len() as u64
+    let data_size = data_bytes.len() as u64
+    let slot_raw_bytes = checked_mul_u64(cfg.function_slot_count as u64, FUNCTION_SLOT_BYTES) catch { return Err(RelocPlanError.Overflow) }
+
+    let mut text_file_off: u64 = 0
+    let mut stub_file_off: u64 = 0
+    let mut rodata_file_off: u64 = 0
+    let mut got_file_off: u64 = 0
+    let mut data_file_off: u64 = 0
+    let mut bss_file_off: u64 = 0
+    let mut slot_file_off: u64 = 0
+
+    let mut text_va_off: u64 = 0
+    let mut stub_va_off: u64 = 0
+    let mut rodata_va_off: u64 = 0
+    let mut got_va_off: u64 = 0
+    let mut data_va_off: u64 = 0
+    let mut bss_va_off: u64 = 0
+    let mut slot_va_off: u64 = 0
+    let mut total_rx_bytes: u64 = 0
+    let mut total_rw_bytes: u64 = 0
+    let mut total_image_bytes: u64 = 0
+
+    if cfg.section_overrides.enabled {
+        let ov = cfg.section_overrides
+        text_va_off = ov.text_va_off
+        stub_va_off = ov.stub_va_off
+        rodata_va_off = ov.rodata_va_off
+        got_va_off = ov.got_va_off
+        data_va_off = ov.data_va_off
+        bss_va_off = ov.bss_va_off
+        slot_va_off = ov.slot_va_off
+
+        text_file_off = ov.text_va_off
+        stub_file_off = ov.stub_va_off
+        rodata_file_off = ov.rodata_va_off
+        got_file_off = ov.got_va_off
+        data_file_off = ov.data_va_off
+        bss_file_off = ov.bss_va_off
+        slot_file_off = ov.slot_va_off
+
+        let rx_end = checked_add_u64(stub_va_off, total_stub_reserved) catch { return Err(RelocPlanError.Overflow) }
+        total_rx_bytes = rx_end - text_va_off
+        let rw_end = checked_add_u64(
+            slot_va_off,
+            align_up_u64(slot_raw_bytes, pg) catch { return Err(RelocPlanError.Overflow) },
+        ) catch { return Err(RelocPlanError.Overflow) }
+        total_rw_bytes = if rw_end >= data_va_off { rw_end - data_va_off } else { 0 }
+        total_image_bytes = rw_end
+    } else {
+        let mut file_cursor: u64 = 0
+        let mut va_cursor: u64 = 0
+
+        text_file_off = file_cursor
+        text_va_off = va_cursor
+        let text_aligned_end = align_up_u64(text_size, 16) catch { return Err(RelocPlanError.Overflow) }
+        file_cursor = checked_add_u64(file_cursor, text_aligned_end) catch { return Err(RelocPlanError.Overflow) }
+        va_cursor = checked_add_u64(va_cursor, text_aligned_end) catch { return Err(RelocPlanError.Overflow) }
+
+        stub_file_off = file_cursor
+        stub_va_off = va_cursor
+        file_cursor = align_up_u64(
+            checked_add_u64(stub_file_off, total_stub_reserved) catch { return Err(RelocPlanError.Overflow) },
+            pg,
+        ) catch { return Err(RelocPlanError.Overflow) }
+        va_cursor = align_up_u64(
+            checked_add_u64(stub_va_off, total_stub_reserved) catch { return Err(RelocPlanError.Overflow) },
+            pg,
+        ) catch { return Err(RelocPlanError.Overflow) }
+
+        total_rx_bytes = va_cursor
+
+        rodata_file_off = file_cursor
+        rodata_va_off = va_cursor
+        file_cursor = align_up_u64(
+            checked_add_u64(rodata_file_off, rodata_size) catch { return Err(RelocPlanError.Overflow) },
+            pg,
+        ) catch { return Err(RelocPlanError.Overflow) }
+        va_cursor = align_up_u64(
+            checked_add_u64(rodata_va_off, rodata_size) catch { return Err(RelocPlanError.Overflow) },
+            pg,
+        ) catch { return Err(RelocPlanError.Overflow) }
+
+        got_file_off = file_cursor
+        got_va_off = va_cursor
+        file_cursor = align_up_u64(
+            checked_add_u64(got_file_off, got_size) catch { return Err(RelocPlanError.Overflow) },
+            pg,
+        ) catch { return Err(RelocPlanError.Overflow) }
+        va_cursor = align_up_u64(
+            checked_add_u64(got_va_off, got_size) catch { return Err(RelocPlanError.Overflow) },
+            pg,
+        ) catch { return Err(RelocPlanError.Overflow) }
+
+        if cfg.data_section_va_gap > 0 {
+            let gap_aligned = align_up_u64(cfg.data_section_va_gap, pg) catch { return Err(RelocPlanError.Overflow) }
+            va_cursor = checked_add_u64(va_cursor, gap_aligned) catch { return Err(RelocPlanError.Overflow) }
+        }
+
+        let rw_start_va_off = va_cursor
+        data_file_off = file_cursor
+        data_va_off = va_cursor
+        file_cursor = align_up_u64(
+            checked_add_u64(data_file_off, data_size) catch { return Err(RelocPlanError.Overflow) },
+            pg,
+        ) catch { return Err(RelocPlanError.Overflow) }
+        va_cursor = align_up_u64(
+            checked_add_u64(data_va_off, data_size) catch { return Err(RelocPlanError.Overflow) },
+            pg,
+        ) catch { return Err(RelocPlanError.Overflow) }
+
+        bss_file_off = file_cursor
+        bss_va_off = va_cursor
+        let bss_aligned_mem = align_up_u64(bss_mem_size, pg) catch { return Err(RelocPlanError.Overflow) }
+        va_cursor = checked_add_u64(va_cursor, bss_aligned_mem) catch { return Err(RelocPlanError.Overflow) }
+
+        slot_file_off = file_cursor
+        slot_va_off = va_cursor
+        let slot_aligned_bytes = align_up_u64(slot_raw_bytes, pg) catch { return Err(RelocPlanError.Overflow) }
+        va_cursor = checked_add_u64(va_cursor, slot_aligned_bytes) catch { return Err(RelocPlanError.Overflow) }
+
+        total_rw_bytes = va_cursor - rw_start_va_off
+        total_image_bytes = va_cursor
+    }
+
+    let mut sections: Vec[SectionLayout] = Vec.new()
+    sections.push(SectionLayout { kind: ExecSectionKind.Text, protection: ExecSectionKind.Text.protection(), file_offset: text_file_off, va_offset: text_va_off, file_size: text_size, memory_size: text_size, alignment: cfg.code_cacheline_align })
+    sections.push(SectionLayout { kind: ExecSectionKind.StubIsland, protection: ExecSectionKind.StubIsland.protection(), file_offset: stub_file_off, va_offset: stub_va_off, file_size: total_stub_reserved, memory_size: total_stub_reserved, alignment: 16 })
+    sections.push(SectionLayout { kind: ExecSectionKind.Rodata, protection: ExecSectionKind.Rodata.protection(), file_offset: rodata_file_off, va_offset: rodata_va_off, file_size: rodata_size, memory_size: rodata_size, alignment: cfg.data_cacheline_align })
+    sections.push(SectionLayout { kind: ExecSectionKind.Got, protection: ExecSectionKind.Got.protection(), file_offset: got_file_off, va_offset: got_va_off, file_size: got_size, memory_size: got_size, alignment: 8 })
+    sections.push(SectionLayout { kind: ExecSectionKind.Data, protection: ExecSectionKind.Data.protection(), file_offset: data_file_off, va_offset: data_va_off, file_size: data_size, memory_size: data_size, alignment: cfg.data_cacheline_align })
+    sections.push(SectionLayout { kind: ExecSectionKind.Bss, protection: ExecSectionKind.Bss.protection(), file_offset: bss_file_off, va_offset: bss_va_off, file_size: 0, memory_size: bss_mem_size, alignment: cfg.data_cacheline_align })
+    sections.push(SectionLayout { kind: ExecSectionKind.FunctionSlot, protection: ExecSectionKind.FunctionSlot.protection(), file_offset: slot_file_off, va_offset: slot_va_off, file_size: 0, memory_size: slot_raw_bytes, alignment: 8 })
+
+    // 5. Build planned atoms with final virtual addresses.
+    let mut planned_atoms: Vec[PlannedAtom] = Vec.new()
+    for i in 0..g.atoms.len() {
+        let a = g.atoms[i]
+        let sec = atom_sections[i]
+        let loc_off = local_offsets[i]
+        let (sec_foff, sec_voff) = match sec {
+            ExecSectionKind.Text => (text_file_off, text_va_off),
+            ExecSectionKind.StubIsland => (stub_file_off, stub_va_off),
+            ExecSectionKind.Rodata => (rodata_file_off, rodata_va_off),
+            ExecSectionKind.Got => (got_file_off, got_va_off),
+            ExecSectionKind.Data => (data_file_off, data_va_off),
+            ExecSectionKind.Bss => (bss_file_off, bss_va_off),
+            ExecSectionKind.FunctionSlot => (slot_file_off, slot_va_off),
+        }
+        let va_rel = checked_add_u64(sec_voff, loc_off) catch { return Err(RelocPlanError.Overflow) }
+        let va = checked_add_u64(cfg.image_base, va_rel) catch { return Err(RelocPlanError.Overflow) }
+        let foff = checked_add_u64(sec_foff, loc_off) catch { return Err(RelocPlanError.Overflow) }
+        planned_atoms.push(PlannedAtom {
+            atom_id: a.id,
+            kind: a.kind,
+            section: sec,
+            file_offset: foff,
+            va: va,
+            file_size: a.file_size,
+            memory_size: a.memory_size,
+            alignment: a.alignment,
+        })
+    }
+
+    // 6. Resolve every symbol to its final VA.
+    let mut symbol_ids: Vec[u32] = Vec.new()
+    let mut symbol_vas: Vec[u64] = Vec.new()
+    for i in 0..g.symbols.len() {
+        let sid = g.symbols[i].id
+        let sbinding = g.symbols[i].binding
+        let satom = g.symbols[i].atom_id
+        let soff = g.symbols[i].offset
+        let va: u64 = if sbinding == SymbolBinding.External {
+            find_external_addr(externals, sid)?
+        } else {
+            let aidx = g.find_atom_index(satom)
+            if aidx < 0 { return Err(RelocPlanError.InvalidGraph) }
+            checked_add_u64(planned_atoms[aidx].va, soff) catch { return Err(RelocPlanError.Overflow) }
+        }
+        symbol_ids.push(sid)
+        symbol_vas.push(va)
+    }
+
+    // 7. Populate synthesized GOT entries.
+    let got_base_va = checked_add_u64(cfg.image_base, got_va_off) catch { return Err(RelocPlanError.Overflow) }
+    let mut got_entries: Vec[GotEntry] = Vec.new()
+    for i in 0..got_sym_ids.len() {
+        let sid = got_sym_ids[i]
+        let mut sym_va: u64 = 0
+        for j in 0..symbol_ids.len() {
+            if symbol_ids[j] == sid { sym_va = symbol_vas[j] }
+        }
+        let slot_off_in_got = synthesized_got_base + ((i as u64) * GOT_SLOT_BYTES)
+        let slot_va = checked_add_u64(got_base_va, slot_off_in_got) catch { return Err(RelocPlanError.Overflow) }
+        let slot_foff = checked_add_u64(got_file_off, slot_off_in_got) catch { return Err(RelocPlanError.Overflow) }
+        patch_bytes_u64(got_bytes, slot_off_in_got as i64, sym_va)
+        got_entries.push(GotEntry {
+            slot_id: i as u32,
+            target_symbol: sid,
+            slot_va: slot_va,
+            slot_file_offset: slot_foff,
+            resolved_va: sym_va,
+        })
+    }
+
+    // 8. Pad pre-existing stub bytes up to `pre_island_end`.
+    while (stub_bytes.len() as u64) < pre_island_end { stub_bytes.push(0) }
+    let stub_base_va = checked_add_u64(cfg.image_base, stub_va_off) catch { return Err(RelocPlanError.Overflow) }
+
+    // 9. Resolve & patch every relocation into its ACTUAL owning section buffer.
+    let mut islands: Vec[BranchIsland] = Vec.new()
+    let mut patches: Vec[PatchedReloc] = Vec.new()
+
+    for i in 0..g.relocations.len() {
+        let r = g.relocations[i]
+        let aidx = g.find_atom_index(r.atom_id)
+        if aidx < 0 { return Err(RelocPlanError.InvalidGraph) }
+        let patom = planned_atoms[aidx]
+        let sec = patom.section
+        let local_off = (local_offsets[aidx] + r.offset) as i64
+        let pc_va = checked_add_u64(patom.va, r.offset) catch { return Err(RelocPlanError.Overflow) }
+
+        let mut sym_va: u64 = 0
+        let mut found_sym = false
+        for j in 0..symbol_ids.len() {
+            if symbol_ids[j] == r.target_symbol {
+                sym_va = symbol_vas[j]
+                found_sym = true
+            }
+        }
+        if !found_sym { return Err(RelocPlanError.UnresolvedExternal) }
+        let target_va = checked_target_addend(sym_va, r.addend)?
+
+        let mut used_island = false
+        let mut island_id: u32 = ID_NONE
+        let mut patched_value: u64 = 0
+
+        match r.kind {
+            RelocKind.Call26 | RelocKind.Jump26 => {
+                if !is_a64 || !is_code_section(sec) {
+                    return Err(RelocPlanError.UnsupportedReloc)
+                }
+                let word = read_owning_u32(
+                    sec, local_off, text_bytes.as_slice(), stub_bytes.as_slice(),
+                    rodata_bytes.as_slice(), got_bytes.as_slice(), data_bytes.as_slice(),
+                )?
+                // Validate exact ARM64 branch opcode class before patching.
+                let op_top = word & 0xfc000000
+                if r.kind == RelocKind.Call26 && op_top != 0x94000000 {
+                    return Err(RelocPlanError.InvalidInstruction)
+                }
+                if r.kind == RelocKind.Jump26 && op_top != 0x14000000 {
+                    return Err(RelocPlanError.InvalidInstruction)
+                }
+                let in_range = check_arm64_b26_range(pc_va, target_va)?
+                let mut branch_dest = target_va
+                if !in_range {
+                    if !cfg.allow_branch_islands {
+                        return Err(RelocPlanError.BranchOutOfRange)
+                    }
+                    let existing = find_existing_island_by_target(islands.as_slice(), target_va, true)
+                    if existing >= 0 {
+                        branch_dest = islands[existing].stub_va
+                        island_id = islands[existing].island_id
+                    } else {
+                        let pool_off = stub_bytes.len() as u64
+                        let s_va = checked_add_u64(stub_base_va, pool_off) catch { return Err(RelocPlanError.Overflow) }
+                        let s_foff = checked_add_u64(stub_file_off, pool_off) catch { return Err(RelocPlanError.Overflow) }
+                        write_arm64_island(stub_bytes, target_va)
+                        let new_id = islands.len() as u32
+                        islands.push(BranchIsland {
+                            island_id: new_id,
+                            target_symbol: r.target_symbol,
+                            addend: r.addend,
+                            target_va: target_va,
+                            stub_va: s_va,
+                            stub_offset_in_pool: pool_off,
+                            stub_file_offset: s_foff,
+                            is_aarch64: true,
+                        })
+                        branch_dest = s_va
+                        island_id = new_id
+                    }
+                    used_island = true
+                    if !check_arm64_b26_range(pc_va, branch_dest)? {
+                        return Err(RelocPlanError.IslandOutOfRange)
+                    }
+                }
+                let patched = fixup_a64_b26(word, pc_va, branch_dest) catch e {
+                    return Err(map_enc_err(e, RelocPlanError.BranchOutOfRange))
+                }
+                patch_owning_u32(sec, local_off, patched, text_bytes, stub_bytes, rodata_bytes, got_bytes, data_bytes)?
+                patched_value = patched as u64
+            },
+            RelocKind.AdrpPage21 => {
+                if !is_a64 || !is_code_section(sec) {
+                    return Err(RelocPlanError.UnsupportedReloc)
+                }
+                let word = read_owning_u32(
+                    sec, local_off, text_bytes.as_slice(), stub_bytes.as_slice(),
+                    rodata_bytes.as_slice(), got_bytes.as_slice(), data_bytes.as_slice(),
+                )?
+                if (word & 0x9f000000) != 0x90000000 {
+                    return Err(RelocPlanError.InvalidInstruction)
+                }
+                if !check_arm64_adrp_range(pc_va, target_va) {
+                    return Err(RelocPlanError.AdrpOutOfRange)
+                }
+                let patched = fixup_a64_adrp21(word, pc_va, target_va) catch e {
+                    return Err(map_enc_err(e, RelocPlanError.AdrpOutOfRange))
+                }
+                patch_owning_u32(sec, local_off, patched, text_bytes, stub_bytes, rodata_bytes, got_bytes, data_bytes)?
+                patched_value = patched as u64
+            },
+            RelocKind.AddPageOff12 => {
+                if !is_a64 || !is_code_section(sec) {
+                    return Err(RelocPlanError.UnsupportedReloc)
+                }
+                let word = read_owning_u32(
+                    sec, local_off, text_bytes.as_slice(), stub_bytes.as_slice(),
+                    rodata_bytes.as_slice(), got_bytes.as_slice(), data_bytes.as_slice(),
+                )?
+                let shift = fixup_a64_page_off12_shift(word) catch e {
+                    return Err(map_enc_err(e, RelocPlanError.InvalidInstruction))
+                }
+                let patched = fixup_a64_page_off12(word, target_va, shift) catch e {
+                    return Err(map_enc_err(e, RelocPlanError.InvalidAlignment))
+                }
+                patch_owning_u32(sec, local_off, patched, text_bytes, stub_bytes, rodata_bytes, got_bytes, data_bytes)?
+                patched_value = patched as u64
+            },
+            RelocKind.Arm64Prel32 => {
+                if !is_a64 {
+                    return Err(RelocPlanError.UnsupportedReloc)
+                }
+                let delta = signed_delta_i128(target_va, pc_va)
+                if delta < -2147483648 || delta > 2147483647 {
+                    return Err(RelocPlanError.Rel32OutOfRange)
+                }
+                let val32 = builtin.bitcast[u32](delta as i32)
+                patch_owning_u32(sec, local_off, val32, text_bytes, stub_bytes, rodata_bytes, got_bytes, data_bytes)?
+                patched_value = val32 as u64
+            },
+            RelocKind.GotLoad | RelocKind.GotLo12 => {
+                if !is_a64 || !is_code_section(sec) {
+                    return Err(RelocPlanError.UnsupportedReloc)
+                }
+                let gidx = find_got_entry(got_entries.as_slice(), r.target_symbol)
+                if gidx < 0 { return Err(RelocPlanError.MissingGotSlot) }
+                let got_va = checked_target_addend(got_entries[gidx].slot_va, r.addend)?
+                let word = read_owning_u32(
+                    sec, local_off, text_bytes.as_slice(), stub_bytes.as_slice(),
+                    rodata_bytes.as_slice(), got_bytes.as_slice(), data_bytes.as_slice(),
+                )?
+                let patched = if r.kind == RelocKind.GotLoad {
+                    if (word & 0x9f000000) != 0x90000000 {
+                        return Err(RelocPlanError.InvalidInstruction)
+                    }
+                    if !check_arm64_adrp_range(pc_va, got_va) {
+                        return Err(RelocPlanError.AdrpOutOfRange)
+                    }
+                    fixup_a64_adrp21(word, pc_va, got_va) catch e {
+                        return Err(map_enc_err(e, RelocPlanError.AdrpOutOfRange))
+                    }
+                } else {
+                    let shift = fixup_a64_page_off12_shift(word) catch e {
+                        return Err(map_enc_err(e, RelocPlanError.InvalidInstruction))
+                    }
+                    fixup_a64_page_off12(word, got_va, shift) catch e {
+                        return Err(map_enc_err(e, RelocPlanError.InvalidAlignment))
+                    }
+                }
+                patch_owning_u32(sec, local_off, patched, text_bytes, stub_bytes, rodata_bytes, got_bytes, data_bytes)?
+                patched_value = patched as u64
+            },
+            RelocKind.Rel32 | RelocKind.PcRel32 | RelocKind.X64Plt32 => {
+                if !is_x64 { return Err(RelocPlanError.UnsupportedReloc) }
+                // SDD-05 §3.5: ELF-style PcRel32 / X64Plt32 encodes S+A-P = (S+A+4)-(P+4);
+                // next-IP Rel32 encodes S+A-(P+4).
+                let eff_target = if r.kind == RelocKind.PcRel32 || r.kind == RelocKind.X64Plt32 {
+                    checked_add_u64(target_va, 4) catch { return Err(RelocPlanError.Overflow) }
+                } else {
+                    target_va
+                }
+                let mut rel_dest = eff_target
+                if !check_x64_rel32_range(pc_va, eff_target) {
+                    // Only allow veneer synthesis for validated control-transfer instructions
+                    // in executable sections; fail closed for data/RIP-relative references.
+                    if !cfg.allow_branch_islands || !is_code_section(sec) {
+                        return Err(RelocPlanError.Rel32OutOfRange)
+                    }
+                    let is_ctrl = if sec == ExecSectionKind.Text {
+                        is_x64_control_transfer(text_bytes.as_slice(), local_off)
+                    } else {
+                        is_x64_control_transfer(stub_bytes.as_slice(), local_off)
+                    }
+                    if !is_ctrl {
+                        return Err(RelocPlanError.Rel32OutOfRange)
+                    }
+                    // Deduplicate AND emit island literal using the NORMALIZED `eff_target`!
+                    let existing = find_existing_island_by_target(islands.as_slice(), eff_target, false)
+                    if existing >= 0 {
+                        rel_dest = islands[existing].stub_va
+                        island_id = islands[existing].island_id
+                    } else {
+                        let pool_off = stub_bytes.len() as u64
+                        let s_va = checked_add_u64(stub_base_va, pool_off) catch { return Err(RelocPlanError.Overflow) }
+                        let s_foff = checked_add_u64(stub_file_off, pool_off) catch { return Err(RelocPlanError.Overflow) }
+                        write_x64_island(stub_bytes, eff_target)
+                        let new_id = islands.len() as u32
+                        islands.push(BranchIsland {
+                            island_id: new_id,
+                            target_symbol: r.target_symbol,
+                            addend: r.addend,
+                            target_va: eff_target,
+                            stub_va: s_va,
+                            stub_offset_in_pool: pool_off,
+                            stub_file_offset: s_foff,
+                            is_aarch64: false,
+                        })
+                        rel_dest = s_va
+                        island_id = new_id
+                    }
+                    used_island = true
+                    if !check_x64_rel32_range(pc_va, rel_dest) {
+                        return Err(RelocPlanError.IslandOutOfRange)
+                    }
+                }
+                let disp = fixup_x64_rel32(pc_va, rel_dest) catch e {
+                    return Err(map_enc_err(e, RelocPlanError.Rel32OutOfRange))
+                }
+                patch_owning_u32(sec, local_off, disp, text_bytes, stub_bytes, rodata_bytes, got_bytes, data_bytes)?
+                patched_value = disp as u64
+            },
+            RelocKind.GotPcRel | RelocKind.X64GotPcRelX | RelocKind.X64RexGotPcRelX => {
+                if !is_x64 || !is_code_section(sec) {
+                    return Err(RelocPlanError.UnsupportedReloc)
+                }
+                let gidx = find_got_entry(got_entries.as_slice(), r.target_symbol)
+                if gidx < 0 { return Err(RelocPlanError.MissingGotSlot) }
+                // ELF-style GOT PC-relative addend normalization: S_got + A - P = (S_got + A + 4) - (P + 4).
+                let got_target = checked_add_u64(
+                    checked_target_addend(got_entries[gidx].slot_va, r.addend)?,
+                    4,
+                ) catch { return Err(RelocPlanError.Overflow) }
+                let disp = fixup_x64_rel32(pc_va, got_target) catch e {
+                    return Err(map_enc_err(e, RelocPlanError.Rel32OutOfRange))
+                }
+                patch_owning_u32(sec, local_off, disp, text_bytes, stub_bytes, rodata_bytes, got_bytes, data_bytes)?
+                patched_value = disp as u64
+            },
+            RelocKind.Abs64 => {
+                let val = fixup_abs64(target_va)
+                patch_owning_u64(sec, local_off, val, text_bytes, stub_bytes, rodata_bytes, got_bytes, data_bytes)?
+                patched_value = val
+            },
+            RelocKind.Addr32Nb => {
+                if target_va < cfg.image_base {
+                    return Err(RelocPlanError.Addr32NbOverflow)
+                }
+                let rva = target_va - cfg.image_base
+                if rva > 4294967295 {
+                    return Err(RelocPlanError.Addr32NbOverflow)
+                }
+                let rva32 = rva as u32
+                patch_owning_u32(sec, local_off, rva32, text_bytes, stub_bytes, rodata_bytes, got_bytes, data_bytes)?
+                patched_value = rva32 as u64
+            },
+        }
+
+        patches.push(PatchedReloc {
+            atom_id: r.atom_id,
+            source_offset: r.offset,
+            target_symbol: r.target_symbol,
+            kind: r.kind,
+            pc_va: pc_va,
+            target_va: target_va,
+            addend: r.addend,
+            used_island: used_island,
+            island_id: island_id,
+            patched_value: patched_value,
+        })
+    }
+
+    let wimg = WritableImagePlan {
+        image_base: cfg.image_base,
+        rx_text_va: cfg.image_base + text_va_off,
+        rx_text_size: text_size,
+        rx_text_prot: PROT_READ | PROT_EXEC,
+        stub_va: cfg.image_base + stub_va_off,
+        stub_size: stub_bytes.len() as u64,
+        stub_prot: PROT_READ | PROT_EXEC,
+        ro_rodata_va: cfg.image_base + rodata_va_off,
+        ro_rodata_size: rodata_size,
+        ro_rodata_prot: PROT_READ,
+        got_va: cfg.image_base + got_va_off,
+        got_size: got_size,
+        got_prot: PROT_READ,
+        rw_data_va: cfg.image_base + data_va_off,
+        rw_data_size: data_size,
+        rw_data_prot: PROT_READ | PROT_WRITE,
+        rw_bss_va: cfg.image_base + bss_va_off,
+        rw_bss_size: bss_mem_size,
+        rw_bss_prot: PROT_READ | PROT_WRITE,
+        rw_slot_va: cfg.image_base + slot_va_off,
+        rw_slot_size: slot_raw_bytes,
+        rw_slot_count: cfg.function_slot_count,
+        rw_slot_prot: PROT_READ | PROT_WRITE,
+        total_rx_bytes: total_rx_bytes,
+        total_rw_bytes: total_rw_bytes,
+        total_image_bytes: total_image_bytes,
+    }
+
+    return Ok(RelocPlan {
+        target_id: g.target_id,
+        image_base: cfg.image_base,
+        page_size: cfg.page_size,
+        sections: sections,
+        atoms: planned_atoms,
+        symbol_ids: symbol_ids,
+        symbol_vas: symbol_vas,
+        islands: islands,
+        got_entries: got_entries,
+        patches: patches,
+        writable_image: wimg,
+        text_bytes: text_bytes,
+        stub_bytes: stub_bytes,
+        rodata_bytes: rodata_bytes,
+        got_bytes: got_bytes,
+        data_bytes: data_bytes,
+    })
+}
+
+pub fn plan_writable_image_from_graph(
+    g: AtomGraph,
+    externals: []ExternalSymAddr,
+    image_base: u64,
+    page_size: u64,
+    slot_count: u32,
+) -> Result[WritableImagePlan, RelocPlanError] {
+    let mut cfg = PlannerConfig.default_4k(image_base)
+    cfg.page_size = page_size
+    cfg.function_slot_count = slot_count
+    let plan = plan_layout_and_relocs(g, externals, cfg)?
+    return Ok(plan.writable_image)
+}
