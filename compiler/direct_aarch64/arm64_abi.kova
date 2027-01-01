@@ -438,3 +438,39 @@ pub fn abi_transfer(code: CodeBuf, leaves: DomainVec[AbiLeaf], mac: bool, incomi
         i += 1
     }
 }
+
+// One parallel copy per argument bank. A destination is writable once no
+// pending move reads it. Break cycles by saving one old destination, including
+// all its duplicate uses. X17 and D31 are volatile and outside both pools.
+fn move_scalar(code: CodeBuf, fp: bool, dst: u8, src: u8) {
+    if fp { code.fmov_reg(FReg { raw: dst }, FReg { raw: src }, true) }
+    else { code.mov_reg(Reg { raw: dst }, Reg { raw: src }, true) }
+}
+
+pub fn abi_parallel_moves(code: CodeBuf, fp: bool, mut sources: [8]u8) {
+    let scratch: u8 = if fp { 31 } else { 17 }
+    while true {
+        let mut pending: i64 = -1
+        let mut progress = false
+        for i in 0..8 {
+            let src = sources[i]
+            if src == 255 || builtin.to[i64](src) == i { continue }
+            let dst = builtin.truncate[u8](i)
+            let mut needed = false
+            for j in 0..8 {
+                if sources[j] == dst { needed = true; break }
+            }
+            if needed { pending = i; continue }
+            move_scalar(code, fp, dst, src)
+            sources[i] = 255
+            progress = true
+        }
+        if pending < 0 { return }
+        if progress { continue }
+        let saved = builtin.truncate[u8](pending)
+        move_scalar(code, fp, scratch, saved)
+        for i in 0..8 {
+            if sources[i] == saved { sources[i] = scratch }
+        }
+    }
+}

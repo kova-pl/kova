@@ -424,24 +424,49 @@ fn coff_weak_characteristics_valid(chars: u32) -> bool {
         chars == IMAGE_WEAK_EXTERN_SEARCH_ALIAS
 }
 
+struct CoffIndexedUnwind {
+    begin_offset: i64,
+    end_offset: i64,
+    xdata_offset: i64,
+    orig_idx: i64,
+}
+
+fn coff_indexed_unwind_less(a: CoffIndexedUnwind, b: CoffIndexedUnwind) -> bool {
+    if a.begin_offset != b.begin_offset {
+        return a.begin_offset < b.begin_offset
+    }
+    if a.end_offset != b.end_offset {
+        return a.end_offset < b.end_offset
+    }
+    return a.orig_idx < b.orig_idx
+}
+
 fn coff_sort_unwind_records(src: DomainVec[CoffUnwindRecord], out: DomainVec[CoffUnwindRecord]) {
+    let count = src.len()
     out.clear()
+    if count == 0 { return }
+    let indexed = DomainVec[CoffIndexedUnwind].with_capacity(count)
+    defer indexed.drop()
     let mut i = 0
-    while i < src.len() {
+    while i < count {
         let rec = src.index_get(i)
-        out.push(rec)
-        let mut j = out.len() - 1
-        while j > 0 {
-            let prev = out.index_get(j - 1)
-            let curr = out.index_get(j)
-            let swap = curr.begin_offset < prev.begin_offset ||
-                (curr.begin_offset == prev.begin_offset && curr.end_offset < prev.end_offset)
-            if !swap { break }
-            let mut m_out = out
-            m_out.index_set(j - 1, curr)
-            m_out.index_set(j, prev)
-            j -= 1
-        }
+        indexed.push(CoffIndexedUnwind {
+            begin_offset: rec.begin_offset,
+            end_offset: rec.end_offset,
+            xdata_offset: rec.xdata_offset,
+            orig_idx: i,
+        })
+        i += 1
+    }
+    indexed.sort_by(coff_indexed_unwind_less)
+    i = 0
+    while i < count {
+        let item = indexed.index_get(i)
+        out.push(CoffUnwindRecord {
+            begin_offset: item.begin_offset,
+            end_offset: item.end_offset,
+            xdata_offset: item.xdata_offset,
+        })
         i += 1
     }
 }
@@ -933,13 +958,21 @@ fn encode_coff_full(
         i += 1
     }
 
-    // 1. Validate non-associative COMDAT sections have a leader symbol (offset == 0).
+    // 1. Validate definitions and index the first offset-0 leader per mapped section.
+    let first_zero_def = DomainMap[String, i64].new()
+    defer first_zero_def.drop()
     let def_emitted = DomainVec[bool].new()
     defer def_emitted.drop()
     i = 0
     while i < definitions.len() {
         let def = definitions.index_get(i)
         if !binary_name_valid(def.name) { return Err(ElfError.InvalidName) }
+        if def.offset == 0 {
+            let mapped_sec = coff_map_section_name(def.section)
+            if !first_zero_def.contains(mapped_sec) {
+                let _fz = first_zero_def.insert(mapped_sec, i)
+            }
+        }
         def_emitted.push(false)
         i += 1
     }
@@ -952,19 +985,10 @@ fn encode_coff_full(
         let is_nonassoc_comdat = (sec.characteristics & IMAGE_SCN_LNK_COMDAT) != 0 &&
             sec.comdat_selection != IMAGE_COMDAT_SELECT_ASSOCIATIVE
         if is_nonassoc_comdat {
-            let mut di = 0
-            while di < definitions.len() {
-                let def = definitions.index_get(di)
-                let mapped_sec = coff_map_section_name(def.section)
-                if mapped_sec == sec.name && def.offset == 0 {
-                    leader_idx = di
-                    break
-                }
-                di += 1
-            }
-            if leader_idx < 0 {
+            let Some(di) = first_zero_def.get(sec.name) else {
                 return Err(ElfError.InvalidSymbol)
             }
+            leader_idx = di
         }
         sec_leader_def.push(leader_idx)
         i += 1

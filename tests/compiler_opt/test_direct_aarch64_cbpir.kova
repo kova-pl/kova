@@ -16,7 +16,7 @@ import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
 import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc, exact_pow2_shift}
 import stage1.pir.cbpir_format.{
     CBPIR_BLKF_ENTRY, CBPIR_CONST_F64, CBPIR_CONST_INT, CBPIR_FN_EXTERN, CBPIR_NONE, CBPIR_OP_ADD,
-    CBPIR_OP_AGGREGATE, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_DEFER,
+    CBPIR_OP_AGGREGATE, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_SIMD,
     CBPIR_OP_FIELD, CBPIR_OP_JUMP, CBPIR_OP_LE, CBPIR_OP_LET, CBPIR_OP_LT, CBPIR_OP_MUL,
     CBPIR_OP_PARAM, CBPIR_OP_PHI, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SUB,
     CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
@@ -93,7 +93,7 @@ fn llvm_macosx_triples_route_direct() {
             assert_msg(false, "expected macOS AArch64 target for " + triple)
             return
         }
-        assert(target == DirectTarget.MacOsArm64)
+        assert_eq(target.canonical_triple(), "aarch64-apple-darwin")
     }
 }
 
@@ -328,14 +328,14 @@ fn test_cbpir_lowering_and_fallback() -> Result[void, String] {
     defer coro_elf.drop()
     assert_eq(le_word(coro_elf, 0, 4), 0x464c457f)
 
-    // Verify clean fallback error on unsupported opcode (CBPIR_OP_DEFER)
+    // SIMD is in the pod but absent from the block. Only preflight sees it.
     let pool3 = CbpirInternPool.create()?
     defer pool3.destroy()
     let v3 = pool3.intern_type("void", prim_type(CBPIR_TY_VOID))?
-    let sf3 = pool3.intern_sym("defer_fn")?
+    let sf3 = pool3.intern_sym("simd_fn")?
     let i3 = pool3.push_extra(0)?
-    pool3.insts.push(CbpirInst { opcode: CBPIR_OP_DEFER, flags: 0, result_id: CBPIR_NONE, type_id: v3, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
-    pool3.blocks.push(CbpirBlock { insts_start: i3, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool3.insts.push(CbpirInst { opcode: CBPIR_OP_SIMD, flags: 0, result_id: CBPIR_NONE, type_id: v3, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool3.blocks.push(CbpirBlock { insts_start: i3, insts_len: 0, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
     pool3.funcs.push(CbpirFuncDecl {
         name_sym: sf3, link_sym: sf3, export_sym: CBPIR_NONE, ret_type: v3,
         params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
@@ -350,11 +350,11 @@ fn test_cbpir_lowering_and_fallback() -> Result[void, String] {
     defer blob3.drop()
     let addr3 = unsafe { builtin.lossy_to[i64](builtin.addr(blob3.as_mut_ptr())) }
     match direct_aarch64_lower_raw(addr3, blob3.len(), DirectLowerOptions {
-        target: DirectTarget.MacOsArm64, source_name: "defer.kova", emit_entry: false,
+        target: DirectTarget.MacOsArm64, source_name: "simd.kova", emit_entry: false,
         export_only: false, shard_fns: None,
     }) {
-        Ok(b) => { b.drop(); return Err("expected fallback for DEFER") },
-        Err(e) => { assert_msg(e.is_fallback(), "expected DirectError.Fallback") },
+        Ok(b) => { b.drop(); return Err("expected fallback for SIMD") },
+        Err(e) => { assert_eq(e.message(), "direct_fallback: unsupported CBPIR opcode=117 in simd_fn") },
     }
     return Ok(void)
 }

@@ -8,6 +8,7 @@ import stage1.direct_common.direct_tv.{direct_registers, direct_note_interval}
 import stage1.direct_common.direct_cbpir.{CbpirCursor, StructPhysicalField, TaggedArg, enum_tag_size, variant_stride}
 import stage1.direct_common.direct_obj.{ObjUnit, ObjDebugLine, ObjDebugLoc, ObjDebugLocal}
 import stage1.direct_common.direct_types.{DirectError, align_up, str_starts_with_ascii}
+import stage1.direct_aarch64.arm64_promotion.{scalar_promo_info}
 import stage1.direct_aarch64.arm64_abi.{fn_uses_large_agg_abi}
 import stage1.direct_aarch64.arm64_ir.{a64_i64_u32, a64_u32_i64}
 import stage1.direct_aarch64.arm64_isa.{
@@ -17,7 +18,7 @@ import stage1.direct_aarch64.arm64_lower_ops.{
     CleanupEntry, EvalVal, FnLowerCtx, LocalSlot, LoopLabels, PlaceAddr, check_bounds, emit_aapcs64_call_seq,
     emit_array_elem_place, emit_assert_fail_call, emit_binary_expr, emit_cast_expr, emit_const_op,
     emit_fmt_push_item, emit_intop_expr, emit_make_dyn_op, emit_ptr_indexed_place,
-    emit_slice_len_op, emit_struct_extract, emit_struct_insert, emit_suspend_call, emit_unary_expr,
+    emit_scalar_call, emit_slice_len_op, emit_struct_extract, emit_struct_insert, emit_suspend_call, emit_unary_expr,
     load_from_place, resolve_local_place, store_to_place, trim_trailing_eq,
     normalize_int_width, update_kind_to_binop,
 }
@@ -58,7 +59,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR,
     CBPIR_TY_BOOL, CBPIR_TY_CLOSURE, CBPIR_TY_FNPTR, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_STRUCT,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM, CBPIR_XTAG_TYPE,
-    CBPIR_XTAG_VALUE, CbpirInst,
+    CBPIR_XTAG_VALUE, CbpirFuncDecl, CbpirInst,
 }
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64, fmt_u64}
@@ -366,7 +367,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
 
     if op == CBPIR_OP_LET {
-        let init = eval_val(cur, unit, fctx, ins.op1)?
+        let init = eval_immediate(cur, unit, fctx, ins.op1)?
         if fctx.is_terminated() { return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
         let name = cur.sym_str(ins.op0)?
         if name == "_" { fctx.ra.release_op(init.op); return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
@@ -862,7 +863,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
 
     if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED ||
         (op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_SUSPEND_CHUNK) {
-        return lower_call(cur, unit, fctx, ins)
+        return lower_call(cur, unit, fctx, ins, false)
     }
 
     if op == CBPIR_OP_CLOSURE {
@@ -913,7 +914,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         return Ok(empty_val())
     }
     if op == CBPIR_OP_RETURN {
-        let rv = eval_val(cur, unit, fctx, ins.op0)?
+        let rv = eval_immediate(cur, unit, fctx, ins.op0)?
         if !fctx.is_terminated() { emit_return(cur, unit, fctx, rv)? }
         return Ok(empty_val())
     }
@@ -1366,8 +1367,89 @@ fn lower_fmt_spec(cur: CbpirCursor, mut unit: ObjUnit, mut fctx: FnLowerCtx, ins
     return Ok(EvalVal { op: Operand.Slot(out_slot, 24, false, false), type_id: ins.type_id })
 }
 
+// Match eval_val's value-id resolution, but never re-evaluate a cached SSA
+// definition or assume that its register dies at this call.
+fn uncached_inst(cur: CbpirCursor, ctx: FnLowerCtx, id: u32) -> Option[CbpirInst] {
+    let mut i = a64_u32_i64(id)
+    if i < ctx.ssa_ops.len() && ctx.ssa_ops.index_get(i).is_some() { return None }
+    if i < ctx.result_to_inst.len() {
+        let mapped = ctx.result_to_inst.index_get(i)
+        if mapped != CBPIR_NONE { i = a64_u32_i64(mapped) }
+    }
+    if i >= ctx.ssa_ops.len() || ctx.ssa_ops.index_get(i).is_some() { return None }
+    return Some(cur.inst_row(a64_u32_i64(ctx.pod.insts_start) + i) catch { return None })
+}
+
+fn scalar_leaf_arg(cur: CbpirCursor, ctx: FnLowerCtx, id: u32) -> Option[CbpirInst] {
+    let mut leaf = uncached_inst(cur, ctx, id) ?? { return None }
+    // COPY only needs to freeze a local when a sibling can mutate it.
+    if leaf.opcode == CBPIR_OP_COPY { leaf = uncached_inst(cur, ctx, leaf.op0) ?? { return None } }
+    if leaf.opcode != CBPIR_OP_VAR && leaf.opcode != CBPIR_OP_CONST { return None }
+    return Some(leaf)
+}
+
+fn simple_scalar(cur: CbpirCursor, tid: u32) -> bool {
+    return scalar_promo_info(cur, tid).is_some() && !cur.is_ptr_like(tid)
+}
+
+fn scalar_call_ok(cur: CbpirCursor, ctx: FnLowerCtx, ins: CbpirInst, cf: CbpirFuncDecl) -> bool {
+    if ctx.is_raw_ssa || !ctx.shield_cleanup || ctx.cleanups.len() != 0 ||
+       (cf.flags & (CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY | CBPIR_FN_BORROW_MUT_SELF |
+                    CBPIR_FN_COMPACT_RESULT | CBPIR_FN_DPS_SRET | CBPIR_FN_TLS_CELL)) != 0 ||
+       ins.op1 != cf.params_len || ins.op1 > 8 || ins.type_id != cf.ret_type ||
+       !simple_scalar(cur, cf.ret_type) { return false }
+    for i in 0..a64_u32_i64(ins.op1) {
+        let pm = cur.field_row(a64_u32_i64(cf.params_start) + i) catch { return false }
+        if (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 || !simple_scalar(cur, pm.type_id) { return false }
+        let id = cur.extra_at(a64_u32_i64(ins.op0) + i) catch { return false }
+        let leaf = scalar_leaf_arg(cur, ctx, id) ?? { return false }
+        if leaf.type_id != pm.type_id { return false }
+        if leaf.opcode == CBPIR_OP_VAR {
+            if let Some(loc) = ctx.find_local(leaf.op0) {
+                if loc.is_ptr_indirect || loc.type_id != pm.type_id { return false }
+            }
+        }
+    }
+    return true
+}
+
+// A single return of a pure-argument call has no parameters live across BL.
+// Only in this case may the incoming ABI registers serve as parameter homes.
+pub fn forwards_scalar_call(cur: CbpirCursor, ctx: FnLowerCtx, fd: CbpirFuncDecl) -> bool {
+    if ctx.is_raw_ssa || ctx.pod.entry_block != 0 || ctx.pod.blocks_len != 1 || fd.params_len > 8 ||
+       (fd.flags & (CBPIR_FN_BORROW_MUT_SELF | CBPIR_FN_SL_ENTRY)) != 0 { return false }
+    let b = cur.block_row(a64_u32_i64(ctx.pod.blocks_start)) catch { return false }
+    if b.insts_len != 1 || b.cleanups_len != 0 || b.tail_inst != CBPIR_NONE { return false }
+    let id = cur.extra_at(a64_u32_i64(b.insts_start)) catch { return false }
+    let ret = cur.inst_row(a64_u32_i64(ctx.pod.insts_start) + a64_u32_i64(id)) catch { return false }
+    if ret.opcode != CBPIR_OP_RETURN { return false }
+    let call = uncached_inst(cur, ctx, ret.op0) ?? { return false }
+    if (call.opcode != CBPIR_OP_CALL && call.opcode != CBPIR_OP_CALL_RESOLVED) ||
+       (call.flags & CBPIR_IF_AUX_A) != 0 || call.type_id != fd.ret_type { return false }
+    let cf = cur.func_row(a64_u32_i64(call.op2)) catch { return false }
+    if !scalar_call_ok(cur, ctx, call, cf) { return false }
+    for i in 0..a64_u32_i64(fd.params_len) {
+        let pm = cur.field_row(a64_u32_i64(fd.params_start) + i) catch { return false }
+        if (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 || !simple_scalar(cur, pm.type_id) { return false }
+    }
+    return true
+}
+
+// Only a binding or return can consume the volatile result without evaluating
+// a sibling first. Other expression contexts retain a stable result slot.
+fn eval_immediate(cur: CbpirCursor, unit: ObjUnit, mut ctx: FnLowerCtx, id: u32) -> Result[EvalVal, DirectError] {
+    if !ctx.is_raw_ssa {
+        if let Some(ins) = uncached_inst(cur, ctx, id) {
+            if ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED {
+                return lower_call(cur, unit, ctx, ins, true)
+            }
+        }
+    }
+    return eval_val(cur, unit, ctx, id)
+}
+
 fn lower_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
-              ins: CbpirInst) -> Result[EvalVal, DirectError] {
+              ins: CbpirInst, immediate: bool) -> Result[EvalVal, DirectError] {
     if ins.opcode >= CBPIR_OP_SUSPEND_YIELD && ins.opcode <= CBPIR_OP_SUSPEND_CHUNK {
         let args = DomainVec[EvalVal].new()
         defer args.drop()
@@ -1480,6 +1562,22 @@ fn lower_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     let borrowed = (cf.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     let args = DomainVec[EvalVal].new()
     defer args.drop()
+    if scalar_call_ok(cur, fctx, ins, cf) {
+        for i in 0..a64_u32_i64(ins.op1) {
+            let id = cur.extra_at(a64_u32_i64(ins.op0) + i)?
+            let leaf = scalar_leaf_arg(cur, fctx, id) ?? { return Err(DirectError.InvalidCbpir("missing scalar argument")) }
+            if leaf.opcode == CBPIR_OP_CONST {
+                args.push(emit_const_op(cur, fctx, unit, leaf)?)
+            } else {
+                let loc = fctx.find_local(leaf.op0) ?? { return Err(DirectError.InvalidCbpir("VAR unknown local")) }
+                let op = fctx.ra.load_local(local_slot_storage(loc.slot_off), a64_i64_u32(loc.size), loc.is_signed, loc.is_float)
+                args.push(EvalVal { op: op, type_id: loc.type_id })
+            }
+        }
+        let result = emit_scalar_call(cur, fctx, args, fctx.fn_sym_ids.index_get(callee_id), cf.ret_type)?
+        if immediate { return Ok(result) }
+        return Ok(fctx.spill_if_reg(result))
+    }
     for i in 0..a64_u32_i64(ins.op1) {
         let aid = cur.extra_at(a64_u32_i64(ins.op0) + i)?
         let scoped = i < a64_u32_i64(cf.params_len) &&
@@ -1615,6 +1713,19 @@ fn emit_cleanups_to(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
 
 fn emit_return(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, v: EvalVal) -> Result[void, DirectError] {
     if !fctx.shield_cleanup { return Err(DirectError.Fallback("return inside defer")) }
+    if fctx.cleanups.len() == 0 && v.type_id == fctx.ret_type && simple_scalar(cur, v.type_id) {
+        let ready = match v.op {
+            Operand.Reg(r, _, _) => r.eq(X0),
+            Operand.FReg(fr, _) => fr.eq(V0),
+            _ => false,
+        }
+        if ready {
+            fctx.spill_ssa_temps()
+            fctx.code.b_label(fctx.scalar_epilogue_lbl)
+            fctx.set_terminated(true)
+            return Ok(void)
+        }
+    }
     let mut error_tag: Option[i32] = None
     if let Some(rs) = fctx.ret_slot {
         let tid = fctx.ret_type

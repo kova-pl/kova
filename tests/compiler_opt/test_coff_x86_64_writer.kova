@@ -1,16 +1,20 @@
 package compiler_opt_coff_tests
 
 import stage1.opt.coff_x86_64_writer.{
-    CoffUnwindFn, IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB,
-    IMAGE_REL_AMD64_ADDR64, IMAGE_REL_AMD64_REL32, build_coff_x86_64_relocatable, build_coff_x86_64_relocatable_ex, CoffSymbolDef, CoffUnwindRecord,
+    CoffComdatSpec, CoffExtraSection, CoffSymbolDef, CoffUnwindFn, CoffUnwindRecord,
+    CoffWeakExternal, IMAGE_COMDAT_SELECT_ANY, IMAGE_FILE_MACHINE_AMD64,
+    IMAGE_REL_AMD64_ADDR32NB, IMAGE_REL_AMD64_ADDR64, IMAGE_REL_AMD64_REL32,
+    build_coff_x86_64_relocatable, build_coff_x86_64_relocatable_ex,
+    build_coff_x86_64_relocatable_full,
 }
 import stage1.opt.elf64_direct_writer.{
-    ELF_ALLOC, ELF_FUNC, ELF_OBJECT, ELF_WRITE, ElfError, ElfExtraSection,
+    ELF_ALLOC, ELF_EXEC, ELF_FUNC, ELF_OBJECT, ELF_WRITE, ElfError, ElfExtraSection,
     ElfRelocation, ElfSymbol, R_X86_64_32, R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
     binary_buffer, binary_le, binary_zeroes,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
+import std.text.{byte_at}
 
 fn read_le(bytes: DomainBytes, offset: i64, width: i64) -> u64 {
     let mut value: u64 = 0
@@ -354,5 +358,253 @@ fn coff_unwind_duplicate_section_rejection() {
             b.drop()
         },
         Err(_e) => { assert_msg(false, "expected Ok when extra .xdata has empty unwind_records") },
+    }
+}
+
+fn coff_test_bytes_str(bytes: DomainBytes, start: i64, end: i64) -> String {
+    if end <= start { return "" }
+    let out = DomainBytes.owned_with_capacity(end - start) catch { return "" }
+    defer out.drop()
+    for i in start..end {
+        out.push_byte(bytes.at(i) ?? 0) catch { return "" }
+    }
+    return out.to_str() catch { return "" }
+}
+
+fn coff_test_sym_name(obj: DomainBytes, sym_at: i64, strtab_off: i64) -> String {
+    if read_le(obj, sym_at, 4) == 0 {
+        let mut end = strtab_off + field(obj, sym_at + 4, 4)
+        let start = end
+        while end < obj.len() && (obj.at(end) ?? 0) != 0 {
+            end += 1
+        }
+        return coff_test_bytes_str(obj, start, end)
+    }
+    let mut end = sym_at
+    while end < sym_at + 8 && (obj.at(end) ?? 0) != 0 {
+        end += 1
+    }
+    return coff_test_bytes_str(obj, sym_at, end)
+}
+
+fn coff_test_tag(prefix: String, n: i64) -> String {
+    let out = DomainBytes.owned_with_capacity(prefix.len() + 16) catch { return "" }
+    defer out.drop()
+    for i in 0..prefix.len() {
+        out.push_byte(builtin.lossy_to[u8](byte_at(prefix, i))) catch { return "" }
+    }
+    let digits = DomainBytes.owned_with_capacity(16) catch { return "" }
+    defer digits.drop()
+    let mut v = n
+    if v == 0 {
+        digits.push_byte(48 as u8) catch { return "" }
+    } else {
+        while v > 0 {
+            digits.push_byte(builtin.lossy_to[u8](48 + (v % 10))) catch { return "" }
+            v /= 10
+        }
+    }
+    let mut d = digits.len()
+    while d > 0 {
+        d -= 1
+        out.push_byte(digits.at(d) ?? 0) catch { return "" }
+    }
+    return out.to_str() catch { return "" }
+}
+
+@test("COFF unwind heapsort orders large scrambled records and preserves overlap diagnostics")
+fn coff_unwind_sort_large_n_and_diagnostics() {
+    let n = 512
+    let text = binary_buffer(n * 16) catch { assert_msg(false, "alloc text"); return }
+    defer text.drop()
+    binary_zeroes(text, n * 16) catch { assert_msg(false, "zero text"); return }
+    let xdata = binary_buffer(n * 4) catch { assert_msg(false, "alloc xdata"); return }
+    defer xdata.drop()
+    binary_zeroes(xdata, n * 4) catch { assert_msg(false, "zero xdata"); return }
+
+    let defs = DomainVec[CoffSymbolDef].new()
+    defer defs.drop()
+    let externs = DomainVec[String].new()
+    defer externs.drop()
+    let text_relocs = DomainVec[ElfRelocation].new()
+    defer text_relocs.drop()
+    let extras = DomainVec[ElfExtraSection].new()
+    defer extras.drop()
+    let unwinds = DomainVec[CoffUnwindRecord].new()
+    defer unwinds.drop()
+
+    // gcd(73, 512) == 1 visits every slot once in scrambled order.
+    let mut i = 0
+    while i < n {
+        let k = (i * 73 + 19) % n
+        unwinds.push(CoffUnwindRecord {
+            begin_offset: k * 16,
+            end_offset: k * 16 + 12,
+            xdata_offset: ((k * 37) % n) * 4,
+        })
+        i += 1
+    }
+
+    let obj = build_coff_x86_64_relocatable_ex(text, defs, externs, text_relocs, extras, xdata, unwinds) catch {
+        assert_msg(false, "expected large unwind sort COFF emit to succeed")
+        return
+    }
+    defer obj.drop()
+
+    // Sections: .text (hdr 20), .xdata (hdr 60), .pdata (hdr 100)
+    assert_eq(field(obj, 2, 2), 3)
+    let pdata_hdr = 20 + 80
+    let pdata_size = field(obj, pdata_hdr + 16, 4)
+    let pdata_raw = field(obj, pdata_hdr + 20, 4)
+    let pdata_nrel = field(obj, pdata_hdr + 32, 2)
+    assert_eq(pdata_size, n * 12)
+    assert_eq(pdata_nrel, n * 3)
+
+    let mut k = 0
+    while k < n {
+        let at = pdata_raw + k * 12
+        assert_eq(field(obj, at, 4), k * 16)
+        assert_eq(field(obj, at + 4, 4), k * 16 + 12)
+        assert_eq(field(obj, at + 8, 4), ((k * 37) % n) * 4)
+        k += 1
+    }
+
+    // Duplicate (begin, end) with distinct xdata_offset is still rejected as overlapping.
+    unwinds.clear()
+    unwinds.push(CoffUnwindRecord { begin_offset: 0, end_offset: 8, xdata_offset: 4 })
+    unwinds.push(CoffUnwindRecord { begin_offset: 0, end_offset: 8, xdata_offset: 0 })
+    match build_coff_x86_64_relocatable_ex(text, defs, externs, text_relocs, extras, xdata, unwinds) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidSymbol for duplicate unwind range") },
+        Err(e) => { assert_eq(e, ElfError.InvalidSymbol) },
+    }
+
+    // Same begin_offset with different end_offset sorts shorter end first then rejects overlap.
+    unwinds.clear()
+    unwinds.push(CoffUnwindRecord { begin_offset: 0, end_offset: 16, xdata_offset: 4 })
+    unwinds.push(CoffUnwindRecord { begin_offset: 0, end_offset: 8, xdata_offset: 0 })
+    match build_coff_x86_64_relocatable_ex(text, defs, externs, text_relocs, extras, xdata, unwinds) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidSymbol for overlapping unwind range") },
+        Err(e) => { assert_eq(e, ElfError.InvalidSymbol) },
+    }
+}
+
+@test("COFF COMDAT leader index handles many sections, picks first zero-offset def, remaps .rodata, and keeps diagnostics")
+fn coff_comdat_leader_index_large_n_and_diagnostics() {
+    let n = 128
+    let text = binary_buffer(16) catch { assert_msg(false, "alloc text"); return }
+    defer text.drop()
+    binary_zeroes(text, 16) catch { assert_msg(false, "zero text"); return }
+    let sec_data = binary_buffer(8) catch { assert_msg(false, "alloc sec_data"); return }
+    defer sec_data.drop()
+    binary_zeroes(sec_data, 8) catch { assert_msg(false, "zero sec_data"); return }
+    let empty_relocs = DomainVec[ElfRelocation].new()
+    defer empty_relocs.drop()
+    let externs = DomainVec[String].new()
+    defer externs.drop()
+    let weak_externs = DomainVec[CoffWeakExternal].new()
+    defer weak_externs.drop()
+    let xdata = binary_buffer(4) catch { assert_msg(false, "alloc xdata"); return }
+    defer xdata.drop()
+    let unwinds = DomainVec[CoffUnwindRecord].new()
+    defer unwinds.drop()
+
+    let extras = DomainVec[CoffExtraSection].new()
+    defer extras.drop()
+    let defs = DomainVec[CoffSymbolDef].new()
+    defer defs.drop()
+
+    let mut s = 0
+    while s < n {
+        let sname = coff_test_tag(".text$c", s)
+        extras.push(CoffExtraSection {
+            name: sname,
+            flags: ELF_ALLOC | ELF_EXEC,
+            alignment: 16,
+            data: sec_data,
+            relocations: empty_relocs,
+            comdat: Some(CoffComdatSpec {
+                selection: IMAGE_COMDAT_SELECT_ANY,
+                assoc_section: "",
+                checksum: 0,
+            }),
+        })
+        // Non-zero def before offset-0 def, and second offset-0 def after first.
+        defs.push(CoffSymbolDef { name: coff_test_tag("tail_", s), section: sname, offset: 4, size: 4, kind: ELF_FUNC, is_local: false })
+        defs.push(CoffSymbolDef { name: coff_test_tag("lead_", s), section: sname, offset: 0, size: 4, kind: ELF_FUNC, is_local: false })
+        defs.push(CoffSymbolDef { name: coff_test_tag("dup0_", s), section: sname, offset: 0, size: 4, kind: ELF_FUNC, is_local: true })
+        s += 1
+    }
+
+    // Remapped .rodata -> .rdata COMDAT section.
+    extras.push(CoffExtraSection {
+        name: ".rodata",
+        flags: ELF_ALLOC,
+        alignment: 8,
+        data: sec_data,
+        relocations: empty_relocs,
+        comdat: Some(CoffComdatSpec {
+            selection: IMAGE_COMDAT_SELECT_ANY,
+            assoc_section: "",
+            checksum: 0,
+        }),
+    })
+    defs.push(CoffSymbolDef { name: "rodata_tail", section: ".rodata", offset: 4, size: 4, kind: ELF_OBJECT, is_local: false })
+    defs.push(CoffSymbolDef { name: "rodata_lead", section: ".rodata", offset: 0, size: 4, kind: ELF_OBJECT, is_local: false })
+    defs.push(CoffSymbolDef { name: "rodata_dup0", section: ".rodata", offset: 0, size: 4, kind: ELF_OBJECT, is_local: true })
+
+    let obj = build_coff_x86_64_relocatable_full(
+        text, defs, externs, weak_externs, empty_relocs, extras, xdata, unwinds,
+    ) catch {
+        assert_msg(false, "expected large COMDAT COFF emit to succeed")
+        return
+    }
+    defer obj.drop()
+
+    assert_eq(field(obj, 2, 2), n + 2)
+    let sym_off = field(obj, 8, 4)
+    let nsyms = field(obj, 12, 4)
+    let strtab_off = sym_off + nsyms * 18
+    assert_eq(nsyms, 2 + (n + 1) * 5)
+
+    // Each non-associative COMDAT section emits: section sym, aux, leader sym.
+    s = 0
+    while s < n {
+        let leader_sym_at = sym_off + (4 + s * 3) * 18
+        assert_eq(coff_test_sym_name(obj, leader_sym_at, strtab_off), coff_test_tag("lead_", s))
+        assert_eq(field(obj, leader_sym_at + 8, 4), 0)
+        assert_eq(field(obj, leader_sym_at + 12, 2), 2 + s)
+        s += 1
+    }
+    let rodata_leader_at = sym_off + (4 + n * 3) * 18
+    assert_eq(coff_test_sym_name(obj, rodata_leader_at, strtab_off), "rodata_lead")
+    assert_eq(field(obj, rodata_leader_at + 8, 4), 0)
+    assert_eq(field(obj, rodata_leader_at + 12, 2), 2 + n)
+
+    // Missing offset-0 leader returns InvalidSymbol.
+    extras.clear()
+    defs.clear()
+    extras.push(CoffExtraSection {
+        name: ".text$nolead",
+        flags: ELF_ALLOC | ELF_EXEC,
+        alignment: 16,
+        data: sec_data,
+        relocations: empty_relocs,
+        comdat: Some(CoffComdatSpec {
+            selection: IMAGE_COMDAT_SELECT_ANY,
+            assoc_section: "",
+            checksum: 0,
+        }),
+    })
+    defs.push(CoffSymbolDef { name: "only_off4", section: ".text$nolead", offset: 4, size: 4, kind: ELF_FUNC, is_local: false })
+    match build_coff_x86_64_relocatable_full(text, defs, externs, weak_externs, empty_relocs, extras, xdata, unwinds) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidSymbol for missing COMDAT leader") },
+        Err(e) => { assert_eq(e, ElfError.InvalidSymbol) },
+    }
+
+    // Invalid def name is still diagnosed before missing COMDAT leader.
+    defs.push(CoffSymbolDef { name: "", section: ".text$other", offset: 0, size: 4, kind: ELF_FUNC, is_local: false })
+    match build_coff_x86_64_relocatable_full(text, defs, externs, weak_externs, empty_relocs, extras, xdata, unwinds) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidName before missing COMDAT leader") },
+        Err(e) => { assert_eq(e, ElfError.InvalidName) },
     }
 }
