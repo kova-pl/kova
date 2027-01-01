@@ -51,6 +51,9 @@ def _base_env() -> dict:
         candidates.extend([
             Path("/opt/kova-host-tools/bin/llvm-symbolizer"),
             Path("/opt/kova-sdk/bin/llvm-symbolizer"),
+            Path("/opt/homebrew/opt/llvm/bin/llvm-symbolizer"),
+            Path("/opt/homebrew/opt/llvm@23/bin/llvm-symbolizer"),
+            Path("/usr/local/opt/llvm/bin/llvm-symbolizer"),
         ])
         which_sym = shutil.which("llvm-symbolizer")
         if which_sym:

@@ -414,6 +414,9 @@ class TestU8FastIncAndFinalBinaryCas(unittest.TestCase):
                 finally:
                     os.chmod(rsp, 0o644)
 
+            # Seed a normal (non-rsp) cache entry so the sidecar check hits a real matching entry
+            out_seed = base / "app_seed"
+            run_build(self.kova, src, out_seed, env, ["--backend=direct"])
             # Unremovable stale sidecar (directory) MUST block Final-Binary CAS restore
             out4 = base / "app4"
             blocking_kprb = Path(str(out4) + ".kprb")

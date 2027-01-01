@@ -58,8 +58,9 @@ while read line; do [ "$line" = "(check-sat)" ] && break; done
 """, encoding="utf-8", newline="\n")
                 file.chmod(0o755)
                 start = time.monotonic()
+                budget_ms = 400 if reason in ("timeout", "cancelled") else 5000
                 with self.assertRaisesRegex(Failure, reason):
-                    solve(Schedule(counter()), 0, str(file), 400,
+                    solve(Schedule(counter()), 0, str(file), budget_ms,
                           lambda: reason == "cancelled" and time.monotonic() - start > .1)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(int(pid.read_text(encoding="utf-8")), 0)
