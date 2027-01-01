@@ -208,6 +208,7 @@ struct Pending {
 struct ClassQueue {
     budget: SolverClassBudget,
     pending: DomainVec[Pending],
+    active_caps: DomainVec[i64],
     cursor: i64 = 0,
     running: i64 = 0,
 }
@@ -234,16 +235,23 @@ fn refill(classes: DomainVec[i64], q: i64, mut queue: ClassQueue) -> void {
     }
 }
 
-// Release the previous reservation (using the exact effective memory_mib that
-// was reserved), optionally enqueue an escalated retry under its target class,
-// and claim the next admissible job atomically. Never hold the lock during I/O.
+// Release the previous reservation (using the exact effective memory_mib and
+// concurrency cap that were reserved), optionally enqueue an escalated retry
+// under its target class, and claim the next admissible job atomically.
+// Never hold the lock during I/O.
 fn claim_with_requeue(mut state: Admission, previous: i64, previous_mib: i64,
-    requeue: Option[Pending]) -> Option[(Pending, i64)] {
+    previous_cap: i64, requeue: Option[Pending]) -> Option[(Pending, i64, i64)] {
     if previous >= 0 {
         let mut done = state.queues.index_get(previous)
         done.running -= 1
         state.memory -= previous_mib
         state.running -= 1
+        for ci in 0..done.active_caps.len() {
+            if done.active_caps.index_get(ci) == previous_cap {
+                let _ = done.active_caps.remove(ci)
+                break
+            }
+        }
         let _ = state.queues.set(previous, done)
     }
     if let Some(retry) = requeue {
@@ -259,14 +267,21 @@ fn claim_with_requeue(mut state: Admission, previous: i64, previous_mib: i64,
         if queue.pending.len() == 0 { continue }
         let head = queue.pending.index_get(0)
         let eff_mib = if let Some(eb) = head.budget { eb.memory_mib } else { b.memory_mib }
-        let eff_max = if let Some(eb) = head.budget {
+        let job_cap = if let Some(eb) = head.budget {
             if eb.max_running < b.max_running { eb.max_running } else { b.max_running }
         } else {
             b.max_running
         }
+        let mut active_min = b.max_running
+        for ci in 0..queue.active_caps.len() {
+            let cap = queue.active_caps.index_get(ci)
+            if cap < active_min { active_min = cap }
+        }
+        let eff_max = if job_cap < active_min { job_cap } else { active_min }
         if queue.running >= eff_max || eff_mib > state.memory_limit - state.memory { continue }
         let Some(job) = queue.pending.remove(0) else { continue }
         queue.running += 1
+        queue.active_caps.push(job_cap)
         refill(state.classes, q, mut queue)
         let _ = state.queues.set(q, queue)
         state.turn = (turn + 1) % 8
@@ -274,7 +289,7 @@ fn claim_with_requeue(mut state: Admission, previous: i64, previous_mib: i64,
         state.running += 1
         if state.memory > state.peak_memory { state.peak_memory = state.memory }
         if state.running > state.peak_running { state.peak_running = state.running }
-        return Some((job, eff_mib))
+        return Some((job, eff_mib, job_cap))
     }
     return None
 }
@@ -283,18 +298,21 @@ fn run_lane(solver: String, jobs: DomainVec[SolverJob], gate: Mutex[Admission], 
     total_memory_mib: i64, slots: DomainVec[Option[Z3RunResult]], budgets: DomainVec[SolverClassBudget]) -> void {
     let mut previous: i64 = -1
     let mut previous_mib: i64 = 0
+    let mut previous_cap: i64 = 0
     let mut requeue: Option[Pending] = None
     while true {
         let released = previous
         let released_mib = previous_mib
+        let released_cap = previous_cap
         let retry_entry = requeue
         requeue = None
-        let next = gate.with_lock[Option[(Pending, i64)]](|mut state| -> Option[(Pending, i64)] {
-            return claim_with_requeue(mut state, released, released_mib, retry_entry)
+        let next = gate.with_lock[Option[(Pending, i64, i64)]](|mut state| -> Option[(Pending, i64, i64)] {
+            return claim_with_requeue(mut state, released, released_mib, released_cap, retry_entry)
         })
-        let Some((entry, reserved_mib)) = next else { return }
+        let Some((entry, reserved_mib, reserved_cap)) = next else { return }
         previous = entry.class_id
         previous_mib = reserved_mib
+        previous_cap = reserved_cap
         let job = jobs.index_get(entry.index)
         let class_budget = budgets.index_get(previous)
         let active_budget = entry.budget ?? class_budget
@@ -390,11 +408,18 @@ pub fn schedule(solver: String, timeout_ms: i64, config: SolverSchedulerConfig,
     }
     let queues = DomainVec[ClassQueue].new()
     defer {
-        for queue in queues { queue.pending.drop() }
+        for queue in queues {
+            queue.pending.drop()
+            queue.active_caps.drop()
+        }
         queues.drop()
     }
     for q in 0..3 {
-        let mut queue = ClassQueue { budget: budgets.index_get(q), pending: DomainVec[Pending].new() }
+        let mut queue = ClassQueue {
+            budget: budgets.index_get(q),
+            pending: DomainVec[Pending].new(),
+            active_caps: DomainVec[i64].new(),
+        }
         refill(classes, q, mut queue)
         queues.push(queue)
     }
