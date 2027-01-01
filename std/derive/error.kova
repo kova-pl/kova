@@ -182,7 +182,7 @@ pub fn derive_error_message[T](val: T) -> String {
                 meta.type_name[T]() + "." + v.name
             }
             comptime if v.arity == 0 {
-                tmpl
+                error_unescape_braces(tmpl)
             } else {
                 let mut out = ""
                 let bytes = tmpl.as_bytes()
@@ -192,15 +192,37 @@ pub fn derive_error_message[T](val: T) -> String {
                 while i < n {
                     if bytes[i] == 123 {
                         if i > lit_start { out = out + byte_slice(tmpl, lit_start, i) }
-                        let mut stop = i + 1
-                        while stop < n && bytes[stop] != 125 { stop += 1 }
-                        let key = byte_slice(tmpl, i + 1, stop)
-                        comptime for p in payloads {
-                            if key == f"{p.index}" || (p.name != "" && key == p.name) {
-                                out = out + error_format_payload[p.Type](p.value)
+                        if i + 1 < n && bytes[i + 1] == 123 {
+                            out = out + "{"
+                            i += 2
+                            lit_start = i
+                        } else {
+                            let mut stop = i + 1
+                            while stop < n && bytes[stop] != 125 && bytes[stop] != 123 { stop += 1 }
+                            if stop < n && bytes[stop] == 125 {
+                                let key = byte_slice(tmpl, i + 1, stop)
+                                let mut matched = false
+                                comptime for p in payloads {
+                                    if key == f"{p.index}" || (p.name != "" && key == p.name) {
+                                        out = out + error_format_payload[p.Type](p.value)
+                                        matched = true
+                                    }
+                                }
+                                if !matched {
+                                    out = out + byte_slice(tmpl, i, stop + 1)
+                                }
+                                i = stop + 1
+                                lit_start = i
+                            } else {
+                                out = out + "{"
+                                i += 1
+                                lit_start = i
                             }
                         }
-                        i = if stop < n { stop + 1 } else { n }
+                    } else if bytes[i] == 125 && i + 1 < n && bytes[i + 1] == 125 {
+                        if i > lit_start { out = out + byte_slice(tmpl, lit_start, i) }
+                        out = out + "}"
+                        i += 2
                         lit_start = i
                     } else {
                         i += 1
@@ -230,4 +252,30 @@ pub fn derive_error_status[T, S](val: T) -> S {
             return meta.construct_variant[S](v, |_p| 0)
         }
     }
+}
+
+fn error_unescape_braces(tmpl: String) -> String {
+    let bytes = tmpl.as_bytes()
+    let n = bytes.len()
+    let mut out = ""
+    let mut i: i64 = 0
+    let mut lit_start: i64 = 0
+    while i < n {
+        if bytes[i] == 123 && i + 1 < n && bytes[i + 1] == 123 {
+            if i > lit_start { out = out + byte_slice(tmpl, lit_start, i) }
+            out = out + "{"
+            i += 2
+            lit_start = i
+        } else if bytes[i] == 125 && i + 1 < n && bytes[i + 1] == 125 {
+            if i > lit_start { out = out + byte_slice(tmpl, lit_start, i) }
+            out = out + "}"
+            i += 2
+            lit_start = i
+        } else {
+            i += 1
+        }
+    }
+    if lit_start == 0 { return tmpl }
+    if n > lit_start { out = out + byte_slice(tmpl, lit_start, n) }
+    return out
 }

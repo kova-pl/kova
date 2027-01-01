@@ -138,6 +138,10 @@ pub fn derive_ord[T](a: T, b: T) -> Ordering {
             }
         } else comptime if k.is_bool {
             if a != b { return if a { Ordering.Greater } else { Ordering.Less } }
+        } else comptime if k.type_name == "f32" {
+            return compare_f32_total(a, b)
+        } else comptime if k.type_name == "f64" {
+            return compare_f64_total(a, b)
         } else {
             if a < b { return Ordering.Less }
             if a > b { return Ordering.Greater }
@@ -432,6 +436,15 @@ pub fn derive_encode_json[T](val: T) -> String {
             out.begin_object()
             write_fields[T](val, mut out)
             out.end_object()
+            return out.finish()
+        } else comptime if k.is_float {
+            let mut out = JsonBuilder.new()
+            defer out.close()
+            comptime if k.type_name == "f64" {
+                out.elem_f64(val)
+            } else {
+                out.elem_f64(builtin.to[f64](val))
+            }
             return out.finish()
         } else {
             comptime if k.type_name == "u128" || k.type_name == "i128" {
@@ -872,7 +885,8 @@ fn read_variant[T](raw: String) -> Result[T, String] {
         data = members.index_get(0).raw
     }
     comptime for v in meta.variants[T]() {
-        if name == v.wire_name || alias_matches(v.aliases_json, name) {
+        let v_alias = v.attr_str("json", "alias") ?? ""
+        if name == v.wire_name || (v_alias != "" && name == v_alias) || alias_matches(v.aliases_json, name) {
             if unit != (v.arity == 0) { return Err("wrong variant shape") }
             let items = JsonCursor.new(data)
             items.expect_array_start() catch { return Err("expected payload array") }
@@ -919,4 +933,28 @@ fn decode_result[A, E](hint: Option[Result[A, E]], raw: []u8) -> Result[Result[A
 fn scalar_char(n: u32) -> Result[char, String] {
     if n > 1114111 || (n >= 55296 && n <= 57343) { return Err("invalid Unicode scalar") }
     return Ok(builtin.bitcast[char](n))
+}
+
+fn compare_f32_total(a: f32, b: f32) -> Ordering {
+    let ab = builtin.bitcast[u32](a)
+    let bb = builtin.bitcast[u32](b)
+    if ab == bb { return Ordering.Equal }
+    let aneg = (ab >> 31) != 0
+    let bneg = (bb >> 31) != 0
+    if aneg != bneg {
+        return if aneg { Ordering.Less } else { Ordering.Greater }
+    }
+    return if (ab < bb) != aneg { Ordering.Less } else { Ordering.Greater }
+}
+
+fn compare_f64_total(a: f64, b: f64) -> Ordering {
+    let ab = builtin.bitcast[u64](a)
+    let bb = builtin.bitcast[u64](b)
+    if ab == bb { return Ordering.Equal }
+    let aneg = (ab >> 63) != 0
+    let bneg = (bb >> 63) != 0
+    if aneg != bneg {
+        return if aneg { Ordering.Less } else { Ordering.Greater }
+    }
+    return if (ab < bb) != aneg { Ordering.Less } else { Ordering.Greater }
 }
