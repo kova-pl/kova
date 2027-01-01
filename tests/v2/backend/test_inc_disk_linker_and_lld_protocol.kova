@@ -193,6 +193,17 @@ fn test_incremental_and_correctness_regressions() -> void {
     bad_scatter[sig_off + 20 + 47] = 1
     assert(verify_macho_codesign(bad_scatter.as_slice()).is_err())
 
+    // [R3 #2] Truncate cd_len below hash_off + n_slots*32 -> verify_macho_codesign MUST fail!
+    let mut bad_cd_len: Vec[u8] = Vec.new()
+    for i in 0..r2.image_bytes.len() { bad_cd_len.push(r2.image_bytes[i]) }
+    let cd_off_t = sig_off + 20
+    // Set cd_len = 64 (valid >= 48 header, but shorter than hash_off + n_slots * 32)
+    bad_cd_len[cd_off_t + 4] = 0
+    bad_cd_len[cd_off_t + 5] = 0
+    bad_cd_len[cd_off_t + 6] = 0
+    bad_cd_len[cd_off_t + 7] = 64
+    assert(verify_macho_codesign(bad_cd_len.as_slice()).is_err())
+
     // [R1 #4] Corrupt prev.image_digest -> falls back to full rebuild with BaseIdentityMismatch!
     let r_tamper_base = link_full_from_graph(g2, exts.as_slice(), m_opts, 0x100000000) catch { assert_msg(false, "base"); return }
     let mut corrupt_state = r_tamper_base.state
@@ -288,6 +299,16 @@ fn test_incremental_and_correctness_regressions() -> void {
     let text_rel_ptr = (read_u32_le(rc_retarget.image_bytes.as_slice(), 20 + 24) catch { 0 }) as i64
     let rel_sym_idx = read_u32_le(rc_retarget.image_bytes.as_slice(), text_rel_ptr + 4) catch { 99 }
     assert_eq(rel_sym_idx, 0)
+
+    // 6. [R3 #1] Renaming a symbol (same ID, offset, size!) MUST trigger full rebuild!
+    let mut g_rename = build_arm64_graph(0xd2800540, 256, true)
+    assert(g_rename.symbols[1].id == 2)
+    g_rename.symbols[1].name = "helper_renamed"
+    let r_rename = link_incremental_from_graph(g_rename, exts2.as_slice(), r_sym_shift.state, m_opts) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert(r_rename.full_rebuild)
+    assert(r_rename.fallback_reason == FallbackReason.PublicAbiChanged)
 }
 
 @test("Persistent LLD KLW1 strict status, boolean flags, and request correlation")

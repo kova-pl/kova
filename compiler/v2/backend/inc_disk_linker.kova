@@ -20,7 +20,7 @@ import stage1.v2.backend.atom_graph.{
     AG2_TARGET_LINUX_ARM64, AG2_TARGET_LINUX_X86_64, AG2_TARGET_MACOS_ARM64,
     AG2_TARGET_WINDOWS_X86_64, Ag2Error, AtomGraph, AtomId, AtomKind,
     Digest256, ID_NONE, RelocKind, Relocation, SymbolBinding, SymbolVisibility,
-    align_up_u64, checked_add_u64, push_digest, push_u16_le, push_u32_be,
+    align_up_u64, checked_add_u64, checked_mul_u64, push_digest, push_u16_le, push_u32_be,
     push_u32_le, push_u64_le, read_digest, read_u16_le, read_u32_be,
     read_u32_le, read_u64_le, sha256_digest, validate_atom_graph,
     write_u32_le, write_u64_le,
@@ -377,9 +377,10 @@ pub struct IncrementalAtomSlot {
     pub memory_size: u64,
 }
 
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub struct IncrementalSymbolSnap {
     pub sym_id: u32,
+    pub name_digest: Digest256,
     pub atom_id: AtomId,
     pub binding: SymbolBinding,
     pub visibility: SymbolVisibility,
@@ -604,8 +605,17 @@ pub fn verify_macho_codesign(image: []u8) -> Result[u32, DiskLinkError] {
         return Err(DiskLinkError.SigningVerificationFailed)
     }
     let page_bytes: u64 = (1 as u64) << (page_shift as u64)
+    let hash_bytes = checked_mul_u64(n_slots as u64, 32) catch {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
+    let cd_hash_end = checked_add_u64(hash_off as u64, hash_bytes) catch {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
+    if cd_hash_end > (cd_len as u64) {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
     let hashes_base = cd_off + (hash_off as i64)
-    if hashes_base + ((n_slots as i64) * 32) > dataoff + datasize {
+    if (hashes_base as u64) + hash_bytes > (dataoff as u64) + (datasize as u64) {
         return Err(DiskLinkError.SigningVerificationFailed)
     }
     for slot in 0..n_slots {
@@ -1674,8 +1684,10 @@ fn snapshot_symbols_from_plan(graph: AtomGraph, plan: RelocPlan) -> Vec[Incremen
     for i in 0..graph.symbols.len() {
         let sid = graph.symbols[i].id
         let rva = plan.symbol_va(sid) catch { 0 }
+        let ndg = sha256_digest(graph.symbols[i].name.as_bytes())
         out.push(IncrementalSymbolSnap {
             sym_id: sid,
+            name_digest: ndg,
             atom_id: graph.symbols[i].atom_id,
             binding: graph.symbols[i].binding,
             visibility: graph.symbols[i].visibility,
@@ -1690,8 +1702,10 @@ fn snapshot_symbols_from_plan(graph: AtomGraph, plan: RelocPlan) -> Vec[Incremen
 fn snapshot_symbols_coff(graph: AtomGraph) -> Vec[IncrementalSymbolSnap] {
     let mut out: Vec[IncrementalSymbolSnap] = Vec.new()
     for i in 0..graph.symbols.len() {
+        let ndg = sha256_digest(graph.symbols[i].name.as_bytes())
         out.push(IncrementalSymbolSnap {
             sym_id: graph.symbols[i].id,
+            name_digest: ndg,
             atom_id: graph.symbols[i].atom_id,
             binding: graph.symbols[i].binding,
             visibility: graph.symbols[i].visibility,
@@ -1703,11 +1717,24 @@ fn snapshot_symbols_coff(graph: AtomGraph) -> Vec[IncrementalSymbolSnap] {
     return out
 }
 
+fn symbol_snap_equal(a: IncrementalSymbolSnap, b: IncrementalSymbolSnap) -> bool {
+    return a.sym_id == b.sym_id &&
+        a.name_digest.eq_ct(b.name_digest) &&
+        a.atom_id.raw == b.atom_id.raw &&
+        a.binding == b.binding &&
+        a.visibility == b.visibility &&
+        a.offset == b.offset &&
+        a.size == b.size &&
+        a.resolved_va == b.resolved_va
+}
+
 fn symbol_defs_equal(prev: []IncrementalSymbolSnap, graph: AtomGraph) -> bool {
     if prev.len() != graph.symbols.len() { return false }
     for i in 0..prev.len() {
         let p = prev[i]
+        let ndg = sha256_digest(graph.symbols[i].name.as_bytes())
         if p.sym_id != graph.symbols[i].id ||
+           !p.name_digest.eq_ct(ndg) ||
            p.atom_id.raw != graph.symbols[i].atom_id.raw ||
            p.binding != graph.symbols[i].binding ||
            p.visibility != graph.symbols[i].visibility ||
@@ -1978,7 +2005,7 @@ pub fn link_incremental_from_graph(
     }
     let fresh_syms = snapshot_symbols_from_plan(graph, fresh_plan)
     for i in 0..fresh_syms.len() {
-        if fresh_syms[i] != prev.prev_symbols[i] {
+        if !symbol_snap_equal(fresh_syms[i], prev.prev_symbols[i]) {
             return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.PublicAbiChanged)
         }
     }
