@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -237,6 +238,24 @@ class Dogfood(unittest.TestCase):
         result = self.compile("--profile-obs=src/helper.kova", fails=True)
         self.assertIn("profile aliases", result.stderr)
         self.assertEqual(helper.read_text(), contents)
+
+    def test_external_order_file(self):
+        order = self.work / "hot symbols.order"
+        order.write_text("_hot\n" if sys.platform == "darwin" else "hot\n")
+        flag = f"--pgo-order-file={order}"
+        result = self.invoke(KOVA, "print-link-args", "--json", flag)
+        args = json.loads(result.stdout)["args"]
+        if sys.platform == "darwin":
+            expected = ["-Xlinker", "-order_file", "-Xlinker", str(order)]
+        elif os.name == "nt":
+            expected = ["/ORDER:@" + str(order)]
+        else:
+            expected = ["-Xlinker", "--symbol-ordering-file=" + str(order)]
+        i = args.index(expected[0])
+        self.assertEqual(args[i:i + len(expected)], expected)
+        self.invoke(KOVA, "print-link-args", flag, flag, fails=True)
+        order.unlink()
+        self.invoke(KOVA, "print-link-args", flag, fails=True)
 
     def test_wire_plan_and_order_files(self):
         self.src.write_text(PGO_FIXTURE)
