@@ -192,9 +192,29 @@ fn test_linker_fail_closed_rejections() -> void {
     }
     assert_eq(slab.used_bytes(), 0)
 
-    // 5. Out-of-range B26 relocation rejected AND slab reservation rolled back!
-    let mut img_oor = ExecImage.new(host_target(), 0, 5)
+    // 5. Unrestricted Absolute relocation rejected under default fail-closed policy.
+    let mut img_abs_denied = ExecImage.new(host_target(), 0, 50)
     let b_placeholder: [u8; 4] = [0x00, 0x00, 0x00, 0x14]
+    assert(img_abs_denied.set_text(b_placeholder).is_ok())
+    assert(img_abs_denied.add_reloc(
+        ImageSection.Text,
+        0,
+        RelocationKind.B26,
+        ImageRelocTarget.Absolute(0x0000000400000000),
+        0,
+    ).is_ok())
+    let _ = img_abs_denied.seal_digest()
+    match linker.link_and_publish(slab, img_abs_denied, SymbolAllowlist.new()) {
+        Ok(_) => assert_msg(false, "default policy must reject Absolute reloc"),
+        Err(err) => assert(err == LinkError.InvalidRelocation),
+    }
+    assert_eq(slab.used_bytes(), 0)
+
+    // 5b. Explicit allow_absolute_relocs=true still rejects out-of-range B26 AND rolls back reservation!
+    let mut abs_policy = LinkPolicy.fail_closed_default()
+    abs_policy.allow_absolute_relocs = true
+    let abs_linker = RelocLinker.new(abs_policy)
+    let mut img_oor = ExecImage.new(host_target(), 0, 5)
     assert(img_oor.set_text(b_placeholder).is_ok())
     assert(img_oor.add_reloc(
         ImageSection.Text,
@@ -204,18 +224,22 @@ fn test_linker_fail_closed_rejections() -> void {
         0,
     ).is_ok())
     let _ = img_oor.seal_digest()
-    match linker.link_and_publish(slab, img_oor, SymbolAllowlist.new()) {
+    match abs_linker.link_and_publish(slab, img_oor, SymbolAllowlist.new()) {
         Ok(_) => assert_msg(false, "out-of-range B26 must fail"),
         Err(err) => assert(err == LinkError.RelocationOverflow),
     }
     assert_eq(slab.used_bytes(), 0)
     assert_eq(slab.published_count(), 0)
 
-    // 6. Null import address rejected by SymbolAllowlist.
+    // 6. Null import address and empty import name rejected by SymbolAllowlist.
     let mut allow_null = SymbolAllowlist.new()
     match allow_null.allow("bad_null", ImportKind.PureHelper, 1, 0) {
         Ok(_) => assert_msg(false, "null import must fail"),
         Err(err) => assert(err == LinkError.NullImportAddress),
+    }
+    match allow_null.allow("", ImportKind.PureHelper, 1, 4096) {
+        Ok(_) => assert_msg(false, "empty import name must fail"),
+        Err(err) => assert(err == LinkError.InvalidMetadata),
     }
 
     // 7. Bad magic rejected.
@@ -227,4 +251,65 @@ fn test_linker_fail_closed_rejections() -> void {
         Err(err) => assert(err == LinkError.InvalidMagic),
     }
     assert_eq(slab.used_bytes(), 0)
+
+    // 8. Active WriteGuard during link_and_publish fails cleanly without leaking slab pages.
+    let mut img_guard = ExecImage.new(host_target(), 0, 7)
+    assert(img_guard.set_text(ret_bytes).is_ok())
+    let _ = img_guard.seal_digest()
+    {
+        let _guard = slab.begin_write() catch {
+            assert_msg(false, "begin_write failed")
+            return
+        }
+        match linker.link_and_publish(slab, img_guard, SymbolAllowlist.new()) {
+            Ok(_) => assert_msg(false, "link_and_publish under WriteGuard must fail"),
+            Err(err) => assert(err == LinkError.ExecMemoryFailed),
+        }
+    }
+    assert_eq(slab.used_bytes(), 0)
+
+    // 9. Post-seal mutation of pc_entries and unwind_records caught by digest!
+    let mut img_pc = ExecImage.new(host_target(), 0, 8)
+    assert(img_pc.set_text(ret_bytes).is_ok())
+    let _ = img_pc.seal_digest()
+    assert(img_pc.add_pc_entry(0, 1).is_ok())
+    match linker.link_and_publish(slab, img_pc, SymbolAllowlist.new()) {
+        Ok(_) => assert_msg(false, "post-seal pc_entries mutation must fail digest"),
+        Err(err) => assert(err == LinkError.DigestMismatch),
+    }
+    let mut img_uw = ExecImage.new(host_target(), 0, 9)
+    assert(img_uw.set_text(ret_bytes).is_ok())
+    let _ = img_uw.seal_digest()
+    let uw = UnwindRecord.new(0, 4) catch { assert_msg(false, "uw"); return }
+    assert(img_uw.add_unwind_record(uw).is_ok())
+    match linker.link_and_publish(slab, img_uw, SymbolAllowlist.new()) {
+        Ok(_) => assert_msg(false, "post-seal unwind mutation must fail digest"),
+        Err(err) => assert(err == LinkError.DigestMismatch),
+    }
+
+    // 10. Entry/export alignment, empty symbol name, and duplicate internal symbol name.
+    let mut img_unaligned_entry = ExecImage.new(host_target(), 2, 10)
+    assert(img_unaligned_entry.set_text(ret_bytes).is_ok())
+    let _ = img_unaligned_entry.seal_digest()
+    match linker.link_and_publish(slab, img_unaligned_entry, SymbolAllowlist.new()) {
+        Ok(_) => assert_msg(false, "unaligned AArch64 entry must fail"),
+        Err(err) => assert(err == LinkError.InvalidAlignment),
+    }
+    let mut img_empty_sym = ExecImage.new(host_target(), 0, 11)
+    assert(img_empty_sym.set_text(ret_bytes).is_ok())
+    assert(img_empty_sym.add_symbol(1, "", ImageSection.Text, 0).is_ok())
+    let _ = img_empty_sym.seal_digest()
+    match linker.link_and_publish(slab, img_empty_sym, SymbolAllowlist.new()) {
+        Ok(_) => assert_msg(false, "empty symbol name must fail"),
+        Err(err) => assert(err == LinkError.InvalidMetadata),
+    }
+    let mut img_dup_sym = ExecImage.new(host_target(), 0, 12)
+    assert(img_dup_sym.set_text(ret_bytes).is_ok())
+    assert(img_dup_sym.add_symbol(1, "dup", ImageSection.Text, 0).is_ok())
+    assert(img_dup_sym.add_symbol(2, "dup", ImageSection.Text, 0).is_ok())
+    let _ = img_dup_sym.seal_digest()
+    match linker.link_and_publish(slab, img_dup_sym, SymbolAllowlist.new()) {
+        Ok(_) => assert_msg(false, "duplicate symbol name must fail"),
+        Err(err) => assert(err == LinkError.DuplicateSymbol),
+    }
 }

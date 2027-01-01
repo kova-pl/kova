@@ -20,7 +20,7 @@ import x.isa.{
     a64_enc_sxtw, a64_enc_tst_imm_64, a64_enc_ucvtf, a64_enc_umulh,
     a64_enc_uxtb, a64_enc_uxth, a64_enc_uxtw,
     fixup_a64_adr21, fixup_a64_adrp21, fixup_a64_b14, fixup_a64_b19,
-    fixup_a64_b26, fixup_a64_page_off12,
+    fixup_a64_b26, fixup_a64_page_off12, fixup_apply_bytes,
 }
 
 fn expect_ok(res: Result[u32, EncError], expected: u32, label: String) -> void {
@@ -116,6 +116,37 @@ fn test_a64_fixup_and_negatives() -> void {
     expect_ok(fixup_a64_adrp21(0x90000000, 0x1000, 0x2000), 0xb0000000, "adrp21 +1 page")
     expect_ok(fixup_a64_page_off12(0x91000000, 0x1234, 0), 0x9108d000, "pageoff12 add #0x234")
     expect_ok(fixup_a64_page_off12(0xf9400000, 0x1018, 3), 0xf9400c00, "pageoff12 ldr x #0x18")
+
+    // Direct fixup_apply_bytes tests for scaled AArch64 PageOff12 (R1 P1 #5).
+    let mut ldr_x: [u8; 4] = [0x00, 0x00, 0x40, 0xf9] // ldr x0, [x0, #0] -> shift 3
+    let ldr_x_view = ldr_x.as_mut_slice()
+    assert(fixup_apply_bytes(ldr_x_view, 0, RelocationKind.PageOff12, 0x1000, 0x1018).is_ok())
+    let patched_ldrx = (ldr_x_view[0] as u32) | ((ldr_x_view[1] as u32) << 8) | ((ldr_x_view[2] as u32) << 16) | ((ldr_x_view[3] as u32) << 24)
+    assert_eq(patched_ldrx, 0xf9400c00)
+
+    let mut ldr_w: [u8; 4] = [0x00, 0x00, 0x40, 0xb9] // ldr w0, [x0, #0] -> shift 2
+    let ldr_w_view = ldr_w.as_mut_slice()
+    assert(fixup_apply_bytes(ldr_w_view, 0, RelocationKind.PageOff12, 0x1000, 0x100c).is_ok())
+    let patched_ldrw = (ldr_w_view[0] as u32) | ((ldr_w_view[1] as u32) << 8) | ((ldr_w_view[2] as u32) << 16) | ((ldr_w_view[3] as u32) << 24)
+    assert_eq(patched_ldrw, 0xb9400c00)
+
+    let mut ldr_q: [u8; 4] = [0x00, 0x00, 0xc0, 0x3d] // ldr q0, [x0, #0] -> shift 4
+    let ldr_q_view = ldr_q.as_mut_slice()
+    assert(fixup_apply_bytes(ldr_q_view, 0, RelocationKind.PageOff12, 0x1000, 0x1020).is_ok())
+    let patched_ldrq = (ldr_q_view[0] as u32) | ((ldr_q_view[1] as u32) << 8) | ((ldr_q_view[2] as u32) << 16) | ((ldr_q_view[3] as u32) << 24)
+    assert_eq(patched_ldrq, 0x3dc00800)
+
+    let mut ldr_x_bad: [u8; 4] = [0x00, 0x00, 0x40, 0xf9]
+    match fixup_apply_bytes(ldr_x_bad.as_mut_slice(), 0, RelocationKind.PageOff12, 0x1000, 0x1004) {
+        Ok(_) => assert_msg(false, "misaligned ldr x pageoff12 must fail"),
+        Err(err) => assert(err == EncError.InvalidAlignment),
+    }
+
+    let mut nop_bad: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5]
+    match fixup_apply_bytes(nop_bad.as_mut_slice(), 0, RelocationKind.PageOff12, 0x1000, 0x1000) {
+        Ok(_) => assert_msg(false, "unrecognized opcode for pageoff12 must fail"),
+        Err(err) => assert(err == EncError.InvalidOperand),
+    }
 
     // Negative rejections
     expect_err(fixup_a64_b26(0x14000000, 0x1000, 0x1002), EncError.InvalidAlignment, "unaligned b26")

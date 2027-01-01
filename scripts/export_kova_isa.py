@@ -54,27 +54,62 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def validate_export_destination(repo_root: Path, src_root: Path, out_dir: Path) -> str | None:
+    """Refuse destructive export destinations overlapping source, repo root, or filesystem root."""
+    repo_res = repo_root.resolve(strict=False)
+    src_res = src_root.resolve(strict=False)
+    out_res = out_dir.resolve(strict=False)
+    if out_res == out_res.parent:
+        return f"refusing to export to filesystem root: {out_res}"
+    if out_res == src_res or out_res in src_res.parents or src_res in out_res.parents:
+        return f"refusing to export to path overlapping canonical source {src_res}: {out_res}"
+    if out_res == repo_res or out_res in repo_res.parents:
+        return f"refusing to export to path overlapping repository root {repo_res}: {out_res}"
+    return None
+
+
 def export_tree(repo_root: Path, out_dir: Path) -> dict[str, str]:
-    src_root = repo_root / "packages/kova_isa"
+    src_root = (repo_root / "packages/kova_isa").resolve(strict=False)
     if not src_root.is_dir():
         raise FileNotFoundError(f"missing canonical source tree: {src_root}")
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for item in EXPORT_ITEMS:
-        src = src_root / item
-        dst = out_dir / item
-        if not src.exists():
-            raise FileNotFoundError(f"missing export item: {src}")
-        if src.is_dir():
-            shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.o", "*.dSYM"))
+    out_res = out_dir.resolve(strict=False)
+    err = validate_export_destination(repo_root, src_root, out_res)
+    if err is not None:
+        raise ValueError(err)
+
+    # Stage into a fresh temp directory first, verify hygiene, then swap cleanly.
+    out_res.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".kova-isa-stage-", dir=str(out_res.parent)) as stage_tmp:
+        stage_dir = Path(stage_tmp) / "export"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        for item in EXPORT_ITEMS:
+            src = src_root / item
+            dst = stage_dir / item
+            if not src.exists():
+                raise FileNotFoundError(f"missing export item: {src}")
+            if src.is_dir():
+                shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.o", "*.dSYM"))
+            else:
+                shutil.copy2(src, dst)
+        issues = check_standalone_hygiene(stage_dir)
+        if issues:
+            raise ValueError("; ".join(issues))
+        if out_res.exists():
+            backup = Path(stage_tmp) / "prev"
+            out_res.rename(backup)
+            try:
+                stage_dir.rename(out_res)
+            except BaseException:
+                backup.rename(out_res)
+                raise
         else:
-            shutil.copy2(src, dst)
+            stage_dir.rename(out_res)
+
     # Deterministic sorted manifest digest.
     manifest: dict[str, str] = {}
-    for p in sorted(out_dir.rglob("*")):
+    for p in sorted(out_res.rglob("*")):
         if p.is_file():
-            rel = p.relative_to(out_dir).as_posix()
+            rel = p.relative_to(out_res).as_posix()
             manifest[rel] = sha256_file(p)
     return manifest
 
@@ -123,16 +158,16 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = args.root.resolve()
 
     if args.out is not None:
-        manifest = export_tree(repo_root, args.out.resolve())
-        issues = check_standalone_hygiene(args.out.resolve())
-        if issues:
-            for issue in issues:
-                print(f"[FAIL] {issue}", file=sys.stderr)
-            return 1
-        print(f"Exported {len(manifest)} files to {args.out.resolve()}")
+        try:
+            manifest = export_tree(repo_root, args.out)
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"[FAIL] {exc}", file=sys.stderr)
+            return 2
+        out_res = args.out.resolve(strict=False)
+        print(f"Exported {len(manifest)} files to {out_res}")
         if args.verify:
             kova_bin = find_kova(repo_root, args.kova)
-            return run_standalone_tests(args.out.resolve(), repo_root, kova_bin, args.backend_rsp)
+            return run_standalone_tests(out_res, repo_root, kova_bin, args.backend_rsp)
         return 0
 
     with tempfile.TemporaryDirectory(prefix="kova-isa-export-") as tmp1, tempfile.TemporaryDirectory(prefix="kova-isa-export2-") as tmp2:

@@ -157,6 +157,34 @@ pub fn fixup_a64_adrp21(word: u32, pc: u64, target: u64) -> Result[u32, EncError
     return Ok((word & 0x9f00001f) | (immlo << 29) | (immhi << 5))
 }
 
+/// Decode the scaling shift (0..=4) for an AArch64 `PageOff12` instruction word.
+/// Supports `ADD`/`SUB` imm12 (shift 0), unsigned-offset integer load/store
+/// (`B`=0, `H`=1, `W`/`SW`=2, `X`=3), and unsigned-offset SIMD/FP load/store
+/// (`B`=0, `H`=1, `S`=2, `D`=3, `Q`=4). Rejects unrecognized opcodes fail-closed.
+@no_alloc
+@no_suspend
+pub fn fixup_a64_page_off12_shift(word: u32) -> Result[u32, EncError] {
+    // ADD / SUB (immediate): sf | op | S | 100010 | sh | imm12 | Rn | Rd
+    if (word & 0x1f800000) == 0x11000000 {
+        return Ok(0)
+    }
+    // Load/store register (unsigned immediate): size | 111 | V | 01 | opc | imm12 | Rn | Rt
+    // Bit 26 (0x04000000) is V (0 = integer GPR, 1 = SIMD/FP).
+    if (word & 0x3f000000) == 0x39000000 {
+        let size = (word >> 30) & 3
+        return Ok(size)
+    }
+    if (word & 0x3f000000) == 0x3d000000 {
+        let size = (word >> 30) & 3
+        let opc_hi = (word >> 23) & 1
+        if size == 0 && opc_hi == 1 {
+            return Ok(4)
+        }
+        return Ok(size)
+    }
+    return Err(EncError.InvalidOperand)
+}
+
 /// Patch AArch64 unsigned 12-bit page offset (`ADD` shift=0, `LDR X` shift=3, etc.).
 @no_alloc
 @no_suspend
@@ -240,7 +268,10 @@ pub fn fixup_patch_relative_word(
         RelocationKind.B14 => fixup_a64_b14(word, pc, target),
         RelocationKind.ADR21 => fixup_a64_adr21(word, pc, target),
         RelocationKind.ADRP21 => fixup_a64_adrp21(word, pc, target),
-        RelocationKind.PageOff12 => fixup_a64_page_off12(word, target, 0),
+        RelocationKind.PageOff12 => {
+            let shift = fixup_a64_page_off12_shift(word)?
+            return fixup_a64_page_off12(word, target, shift)
+        },
         RelocationKind.Rel32 => fixup_x64_rel32(pc, target),
         RelocationKind.RipRel32 => fixup_x64_riprel32(pc, target),
         _ => Err(EncError.InvalidOperand),

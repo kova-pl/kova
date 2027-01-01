@@ -56,12 +56,14 @@ const PUB_STATE_WORD: i64 = 0
 const PUB_GENERATION_WORD: i64 = 1
 const PUB_PINS_WORD: i64 = 2
 const PUB_LENGTH_WORD: i64 = 3
-const PUB_RECORD_WORDS: i64 = 4
+const PUB_RES_GEN_WORD: i64 = 4
+const PUB_RECORD_WORDS: i64 = 5
 
 const PUB_FREE: u64 = 0
 const PUB_RESERVED: u64 = 1
 const PUB_PUBLISHED: u64 = 2
 const PUB_RETIRED: u64 = 3
+const PUB_RECLAIMING: u64 = 4
 
 @thread_local
 let mut exec_writer_active: bool = false
@@ -155,6 +157,7 @@ pub struct SlotReservation {
     length: i64,
     run_bytes: i64,
     address: u64,
+    reservation_gen: u64,
 }
 
 impl SlotReservation {
@@ -181,6 +184,10 @@ impl SlotReservation {
     @no_alloc
     @no_suspend
     pub fn address(self) -> u64 { return self.address }
+
+    @no_alloc
+    @no_suspend
+    pub fn reservation_gen(self) -> u64 { return self.reservation_gen }
 }
 
 @derive(PartialEq, Eq, BitwiseCopy)
@@ -434,8 +441,52 @@ fn reclaim_slot(ctrl: i64, start_page: i64) -> void {
     let run_bytes = run_bytes_from_length(ctrl, builtin.lossy_to[i64](length))
     let page_count = run_bytes / ctrl_page_size(ctrl)
     clear_page_run(ctrl, start_page, page_count)
+    ctrl_set_word(ctrl, ctrl_pub_word(ctrl, start_page, PUB_RES_GEN_WORD), 0)
     store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD), PUB_FREE)
     let _ = atomic_sub_word(ctrl, CTRL_CHARGED_WORD, builtin.lossy_to[u64](run_bytes))
+}
+
+/// Elect strictly ONE reclaimer via atomic `PUB_RETIRED -> PUB_RECLAIMING` CAS
+/// when `pins == 0` and `generation` matches. Prevents double-reclaim / double
+/// accounting subtraction between concurrent `retire()` and final `ExecEntry.drop()`.
+@no_alloc
+@no_suspend
+fn try_reclaim_retired_slot(ctrl: i64, start_page: i64, generation: u64) -> bool {
+    let state_word = ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD)
+    let state_addr = ctrl_atomic_addr(ctrl, state_word)
+    let gen_word = ctrl_pub_word(ctrl, start_page, PUB_GENERATION_WORD)
+    let pins_word = ctrl_pub_word(ctrl, start_page, PUB_PINS_WORD)
+    let mut spins: i64 = 0
+    while spins < 64 {
+        let cur_state = load_word_acquire(ctrl, state_word)
+        if cur_state != PUB_RETIRED {
+            return false
+        }
+        if load_word_acquire(ctrl, gen_word) != generation {
+            return false
+        }
+        if load_word_acquire(ctrl, pins_word) != 0 {
+            return false
+        }
+        if !atomic_cmpxchg_u64_raw(state_addr, PUB_RETIRED, PUB_RECLAIMING, 0) {
+            spins += 1
+            continue
+        }
+        // Re-verify generation and pins after winning exclusive reclaim state.
+        // If a concurrent `acquire()` transiently bumped pins before observing
+        // PUB_RECLAIMING, revert to PUB_RETIRED and retry if pins dropped back to 0.
+        if load_word_acquire(ctrl, gen_word) != generation || load_word_acquire(ctrl, pins_word) != 0 {
+            store_word_release(ctrl, state_word, PUB_RETIRED)
+            if load_word_acquire(ctrl, gen_word) == generation && load_word_acquire(ctrl, pins_word) == 0 {
+                spins += 1
+                continue
+            }
+            return false
+        }
+        reclaim_slot(ctrl, start_page)
+        return true
+    }
+    return false
 }
 
 @no_alloc
@@ -444,12 +495,7 @@ fn release_pin_and_ref(ctrl: i64, start_page: i64, generation: u64) -> void {
     let pins_word = ctrl_pub_word(ctrl, start_page, PUB_PINS_WORD)
     let previous = atomic_sub_word(ctrl, pins_word, 1)
     if previous == 1 {
-        let state_word = ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD)
-        let state = load_word_acquire(ctrl, state_word)
-        let published_generation = ctrl_word(ctrl, ctrl_pub_word(ctrl, start_page, PUB_GENERATION_WORD))
-        if state == PUB_RETIRED && published_generation == generation {
-            reclaim_slot(ctrl, start_page)
-        }
+        let _ = try_reclaim_retired_slot(ctrl, start_page, generation)
     }
     arena_release(ctrl)
 }
@@ -583,7 +629,8 @@ fn reserve_contiguous_pages(ctrl: i64, needed: i64) -> Result[i64, IsaError] {
 
 @no_alloc
 @no_suspend
-fn mark_reserved(ctrl: i64, start_page: i64, length: i64, page_count: i64) -> void {
+fn mark_reserved(ctrl: i64, start_page: i64, length: i64, page_count: i64) -> u64 {
+    let res_gen = next_buffer_id()
     let owner = builtin.lossy_to[u64](start_page + 1)
     let mut index: i64 = 0
     while index < page_count {
@@ -591,14 +638,16 @@ fn mark_reserved(ctrl: i64, start_page: i64, length: i64, page_count: i64) -> vo
         index += 1
     }
     let record = ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD)
-    store_word_release(ctrl, record, PUB_RESERVED)
     store_word_release(ctrl, record + PUB_PINS_WORD, 0)
     ctrl_set_word(ctrl, record + PUB_LENGTH_WORD, builtin.lossy_to[u64](length))
+    store_word_release(ctrl, record + PUB_RES_GEN_WORD, res_gen)
+    store_word_release(ctrl, record, PUB_RESERVED)
     let _ = atomic_add_word(
         ctrl,
         CTRL_CHARGED_WORD,
         builtin.lossy_to[u64](page_count * ctrl_page_size(ctrl)),
     )
+    return res_gen
 }
 
 @no_alloc
@@ -609,6 +658,7 @@ fn cancel_reservation_internal(ctrl: i64, start_page: i64) -> void {
     let run_bytes = run_bytes_from_length(ctrl, length)
     let page_count = run_bytes / ctrl_page_size(ctrl)
     clear_page_run(ctrl, start_page, page_count)
+    store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_RES_GEN_WORD), 0)
     store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD), PUB_FREE)
     let _ = atomic_sub_word(ctrl, CTRL_CHARGED_WORD, builtin.lossy_to[u64](run_bytes))
 }
@@ -619,19 +669,25 @@ fn reservation_matches(ctrl: i64, reservation: SlotReservation) -> bool {
     if ctrl == 0 || reservation.slab_id != ctrl_word(ctrl, CTRL_SLAB_ID_WORD) {
         return false
     }
+    if reservation.reservation_gen == 0 {
+        return false
+    }
     let total = ctrl_page_count(ctrl)
     if reservation.start_page < 0 || reservation.start_page >= total
         || reservation.page_count <= 0
         || reservation.start_page > total - reservation.page_count {
         return false
     }
-    let state = load_word_acquire(ctrl,
-        ctrl_pub_word(ctrl, reservation.start_page, PUB_STATE_WORD))
+    let record = ctrl_pub_word(ctrl, reservation.start_page, PUB_STATE_WORD)
+    let state = load_word_acquire(ctrl, record)
     if state != PUB_RESERVED {
         return false
     }
-    let length = ctrl_word(ctrl,
-        ctrl_pub_word(ctrl, reservation.start_page, PUB_LENGTH_WORD))
+    let res_gen = load_word_acquire(ctrl, record + PUB_RES_GEN_WORD)
+    if res_gen != reservation.reservation_gen {
+        return false
+    }
+    let length = ctrl_word(ctrl, record + PUB_LENGTH_WORD)
     return length == builtin.lossy_to[u64](reservation.length)
         && page_owner(ctrl, reservation.start_page) == builtin.lossy_to[u64](reservation.start_page + 1)
 }
@@ -1151,7 +1207,7 @@ impl ExecSlab {
         let run_bytes = pages * page_size
         let address = run_address(self.ctrl, start_page)
         platform_prepare_write(address, run_bytes)?
-        mark_reserved(self.ctrl, start_page, byte_count, pages)
+        let res_gen = mark_reserved(self.ctrl, start_page, byte_count, pages)
         return Ok(SlotReservation {
             slab_id: ctrl_word(self.ctrl, CTRL_SLAB_ID_WORD),
             start_page: start_page,
@@ -1159,6 +1215,7 @@ impl ExecSlab {
             length: byte_count,
             run_bytes: run_bytes,
             address: address,
+            reservation_gen: res_gen,
         })
     }
 
@@ -1196,6 +1253,7 @@ impl ExecSlab {
             return Err(IsaError.InvalidOperand)
         }
         let guard = acquire_write_authority(self.ctrl) catch {
+            cancel_reservation_internal(self.ctrl, reservation.start_page)
             return Err(IsaError.PermissionDenied)
         }
         let sealed = platform_write_and_seal(
@@ -1214,9 +1272,9 @@ impl ExecSlab {
         } else {
             previous_generation + 1
         }
-        ctrl_set_word(self.ctrl, record + PUB_GENERATION_WORD, generation)
-        let published_count = ctrl_word(self.ctrl, CTRL_PUBLISHED_WORD)
-        ctrl_set_word(self.ctrl, CTRL_PUBLISHED_WORD, published_count + 1)
+        store_word_release(self.ctrl, record + PUB_GENERATION_WORD, generation)
+        store_word_release(self.ctrl, record + PUB_RES_GEN_WORD, 0)
+        let _ = atomic_add_word(self.ctrl, CTRL_PUBLISHED_WORD, 1)
         store_word_release(self.ctrl, record, PUB_PUBLISHED)
         let _held = guard
         return Ok(PublishedCode {
@@ -1306,10 +1364,10 @@ impl ExecSlab {
         }
         let state_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_STATE_WORD)
         let seen_state = load_word_acquire(self.ctrl, state_word)
-        if seen_state == PUB_RETIRED {
+        if seen_state == PUB_RETIRED || seen_state == PUB_RECLAIMING {
             return Err(IsaError.PermissionDenied)
         }
-        let seen_generation = ctrl_word(self.ctrl,
+        let seen_generation = load_word_acquire(self.ctrl,
             ctrl_pub_word(self.ctrl, published.start_page, PUB_GENERATION_WORD))
         let seen_length = ctrl_word(self.ctrl,
             ctrl_pub_word(self.ctrl, published.start_page, PUB_LENGTH_WORD))
@@ -1321,18 +1379,13 @@ impl ExecSlab {
         let pins_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_PINS_WORD)
         let _ = atomic_add_word(self.ctrl, pins_word, 1)
         let confirmed_state = load_word_acquire(self.ctrl, state_word)
-        let confirmed_generation = ctrl_word(self.ctrl,
+        let confirmed_generation = load_word_acquire(self.ctrl,
             ctrl_pub_word(self.ctrl, published.start_page, PUB_GENERATION_WORD))
         if confirmed_state != PUB_PUBLISHED
             || confirmed_generation != published.generation {
             let previous = atomic_sub_word(self.ctrl, pins_word, 1)
             if previous == 1 {
-                let latest_state = load_word_acquire(self.ctrl, state_word)
-                let latest_generation = ctrl_word(self.ctrl,
-                    ctrl_pub_word(self.ctrl, published.start_page, PUB_GENERATION_WORD))
-                if latest_state == PUB_RETIRED && latest_generation == published.generation {
-                    reclaim_slot(self.ctrl, published.start_page)
-                }
+                let _ = try_reclaim_retired_slot(self.ctrl, published.start_page, published.generation)
             }
             return Err(IsaError.PermissionDenied)
         }
@@ -1354,14 +1407,12 @@ impl ExecSlab {
             return Err(IsaError.InvalidOperand)
         }
         let state_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_STATE_WORD)
-        store_word_release(self.ctrl, state_word, PUB_RETIRED)
-        let published_count = ctrl_word(self.ctrl, CTRL_PUBLISHED_WORD)
-        if published_count > 0 {
-            ctrl_set_word(self.ctrl, CTRL_PUBLISHED_WORD, published_count - 1)
+        let state_addr = ctrl_atomic_addr(self.ctrl, state_word)
+        if !atomic_cmpxchg_u64_raw(state_addr, PUB_PUBLISHED, PUB_RETIRED, 0) {
+            return Err(IsaError.InvalidOperand)
         }
-        let pins_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_PINS_WORD)
-        if load_word_acquire(self.ctrl, pins_word) == 0 {
-            reclaim_slot(self.ctrl, published.start_page)
+        let _ = atomic_sub_word(self.ctrl, CTRL_PUBLISHED_WORD, 1)
+        if try_reclaim_retired_slot(self.ctrl, published.start_page, published.generation) {
             return Ok(RetireOutcome.Reclaimed)
         }
         return Ok(RetireOutcome.Deferred)

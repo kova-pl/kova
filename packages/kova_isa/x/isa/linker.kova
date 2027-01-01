@@ -142,6 +142,7 @@ pub struct LinkPolicy {
     pub require_host_target: bool,
     pub require_valid_digest: bool,
     pub require_non_empty_text: bool,
+    pub allow_absolute_relocs: bool,
 }
 
 impl LinkPolicy {
@@ -153,6 +154,7 @@ impl LinkPolicy {
             require_host_target: true,
             require_valid_digest: true,
             require_non_empty_text: true,
+            allow_absolute_relocs: false,
         }
     }
 }
@@ -228,6 +230,9 @@ impl SymbolAllowlist {
             return Err(LinkError.NullImportAddress)
         }
         let name_bytes = name.as_bytes()
+        if name_bytes.len() <= 0 {
+            return Err(LinkError.InvalidMetadata)
+        }
         let tab = self.strtab.as_slice()
         let mut i: i64 = 0
         while i < self.entries.len() {
@@ -662,6 +667,25 @@ impl ExecImage {
             h = fnv1a_u64(h, exp.abi_signature)
             i += 1
         }
+        h = fnv1a_u64(h, self.pc_entries.len() as u64)
+        i = 0
+        while i < self.pc_entries.len() {
+            let entry = self.pc_entries.index_get(i)
+            h = fnv1a_u64(h, entry.pc_offset)
+            h = fnv1a_u64(h, entry.metadata_id as u64)
+            i += 1
+        }
+        h = fnv1a_u64(h, self.unwind_records.len() as u64)
+        i = 0
+        while i < self.unwind_records.len() {
+            let rec = self.unwind_records.index_get(i)
+            h = fnv1a_u64(h, rec.pc_begin)
+            h = fnv1a_u64(h, rec.pc_end)
+            h = fnv1a_u64(h, rec.cfa_offset)
+            h = fnv1a_u64(h, rec.saved_fp_offset)
+            h = fnv1a_u64(h, rec.saved_lr_offset)
+            i += 1
+        }
         return h
     }
 
@@ -718,7 +742,16 @@ impl ExecImage {
         if total > policy.max_image_bytes {
             return Err(LinkError.ImageTooLarge)
         }
-        if self.entry_offset >= text_len as u64 {
+        let is_a64 = match self.target {
+            Target.AArch64Darwin => true,
+            Target.AArch64Linux => true,
+            _ => false,
+        }
+        if is_a64 {
+            if text_len < 4 || (self.entry_offset % 4) != 0 || self.entry_offset > (text_len as u64) - 4 {
+                return Err(LinkError.InvalidAlignment)
+            }
+        } else if self.entry_offset >= text_len as u64 {
             return Err(LinkError.InvalidSectionOffset)
         }
         if policy.require_valid_digest {
@@ -728,11 +761,11 @@ impl ExecImage {
             }
         }
         let tab = self.strtab.as_slice()
-        // Validate symbol bounds, strtab spans, and ID uniqueness.
+        // Validate symbol bounds, alignment, non-empty strtab spans, and ID/name uniqueness.
         let mut i: i64 = 0
         while i < self.symbols.len() {
             let sym = self.symbols.index_get(i)
-            if !strtab_span_valid(tab, sym.name_off, sym.name_len) {
+            if sym.name_len == 0 || !strtab_span_valid(tab, sym.name_off, sym.name_len) {
                 return Err(LinkError.InvalidMetadata)
             }
             let sec_len = match sym.section {
@@ -742,39 +775,61 @@ impl ExecImage {
             if sym.offset > sec_len {
                 return Err(LinkError.InvalidSectionOffset)
             }
+            if is_a64 {
+                match sym.section {
+                    ImageSection.Text => {
+                        if (sym.offset % 4) != 0 || text_len < 4 || sym.offset > (text_len as u64) - 4 {
+                            return Err(LinkError.InvalidAlignment)
+                        }
+                    },
+                    _ => {},
+                }
+            }
             let mut j = i + 1
             while j < self.symbols.len() {
-                if self.symbols.index_get(j).id == sym.id {
+                let other = self.symbols.index_get(j)
+                if other.id == sym.id {
+                    return Err(LinkError.DuplicateSymbol)
+                }
+                if strtab_eq_tab(tab, other.name_off, other.name_len, tab, sym.name_off, sym.name_len) {
                     return Err(LinkError.DuplicateSymbol)
                 }
                 j += 1
             }
             i += 1
         }
-        // Validate import strtab spans and ID uniqueness.
+        // Validate import non-empty strtab spans and ID/name uniqueness.
         i = 0
         while i < self.imports.len() {
             let imp = self.imports.index_get(i)
-            if !strtab_span_valid(tab, imp.name_off, imp.name_len) {
+            if imp.name_len == 0 || !strtab_span_valid(tab, imp.name_off, imp.name_len) {
                 return Err(LinkError.InvalidMetadata)
             }
             let mut j = i + 1
             while j < self.imports.len() {
-                if self.imports.index_get(j).id == imp.id {
+                let other = self.imports.index_get(j)
+                if other.id == imp.id {
+                    return Err(LinkError.DuplicateSymbol)
+                }
+                if strtab_eq_tab(tab, other.name_off, other.name_len, tab, imp.name_off, imp.name_len) {
                     return Err(LinkError.DuplicateSymbol)
                 }
                 j += 1
             }
             i += 1
         }
-        // Validate export bounds, strtab spans, and name uniqueness.
+        // Validate export bounds, alignment, non-empty strtab spans, and name uniqueness.
         i = 0
         while i < self.exports.len() {
             let exp = self.exports.index_get(i)
-            if !strtab_span_valid(tab, exp.name_off, exp.name_len) {
+            if exp.name_len == 0 || !strtab_span_valid(tab, exp.name_off, exp.name_len) {
                 return Err(LinkError.InvalidMetadata)
             }
-            if exp.text_offset >= text_len as u64 {
+            if is_a64 {
+                if text_len < 4 || (exp.text_offset % 4) != 0 || exp.text_offset > (text_len as u64) - 4 {
+                    return Err(LinkError.InvalidAlignment)
+                }
+            } else if exp.text_offset >= text_len as u64 {
                 return Err(LinkError.InvalidSectionOffset)
             }
             let mut j = i + 1
@@ -786,6 +841,17 @@ impl ExecImage {
                 j += 1
             }
             i += 1
+        }
+        // Reject unrestricted absolute relocations under default fail-closed policy.
+        if !policy.allow_absolute_relocs {
+            i = 0
+            while i < self.relocations.len() {
+                match self.relocations.index_get(i).target {
+                    ImageRelocTarget.Absolute(_) => return Err(LinkError.InvalidRelocation),
+                    _ => {},
+                }
+                i += 1
+            }
         }
         // Validate PC table monotonicity and bounds.
         let mut prev_pc: u64 = 0
@@ -1086,7 +1152,13 @@ impl RelocLinker {
                         return Err(LinkError.RelocationOverflow)
                     }
                 },
-                ImageRelocTarget.Absolute(addr) => addr,
+                ImageRelocTarget.Absolute(addr) => {
+                    if !self.policy.allow_absolute_relocs {
+                        let _ = slab.cancel_reservation(reservation)
+                        return Err(LinkError.InvalidRelocation)
+                    }
+                    addr
+                },
             }
             let target_addr = enc_add_signed_u64(raw_target, rel.addend, EncError.RelocationOverflow) catch {
                 let _ = slab.cancel_reservation(reservation)
@@ -1115,6 +1187,9 @@ impl RelocLinker {
             return Err(LinkError.ExecMemoryFailed)
         }
         let published = slab.publish_reserved(reservation, code_image) catch {
+            if !slab.is_poisoned() {
+                let _ = slab.cancel_reservation(reservation)
+            }
             return Err(LinkError.ExecMemoryFailed)
         }
 

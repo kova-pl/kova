@@ -3,16 +3,18 @@
 """Audit `packages/kova_isa/` three-layer boundaries (L1 / L2 / L3).
 
 Enforces:
-  1. `cmake/KovaIsaBootstrapSources.cmake` lists the exact closed 7-file L1 allowlist
-     (never `core.kova`, `metadata.kova`, `exec_mem.kova`, `linker.kova`, etc.).
+  1. `cmake/KovaIsaBootstrapSources.cmake` contains EXACTLY ONE `set(KOVA_ISA_L1_SOURCES ...)`
+     matching the closed 7-file L1 allowlist, ZERO `list(APPEND/INSERT/...)` mutations,
+     and ZERO unrecognized `.kova` filename references.
   2. Every L1 module has:
        - ZERO `Vec` / heap allocation (`Vec[`, `try_with_capacity`, `malloc`, `free`, `DomainBytes`, `DomainVec`)
        - ZERO `extern` declarations
-       - ZERO `stage1.*` imports
-       - ZERO `rt.*` / `rt.atomic` imports
-       - ZERO `exec_mem` / `linker` references
+       - ZERO `import` statements
+       - ZERO `stage1.*` / `rt.atomic` / `exec_mem` / `linker` references
+       - ZERO references to ANY exported top-level symbol defined exclusively in L2 or L3
+         (catches transitive same-package leakage even without `import`!)
   3. Encoding-only L2 modules (`core.kova`, `aarch64.kova`, `x86_64.kova`, `metadata.kova`, `isa.kova`)
-     NEVER pull `exec_mem` or `linker` symbols or imports.
+     NEVER pull `exec_mem` or `linker` symbols or OS executable-memory calls.
   4. `packages/kova_isa/` has zero monorepo-relative imports (`stage1.*`, `compiler.*`, `../`).
 """
 
@@ -76,6 +78,18 @@ FORBIDDEN_STANDALONE_PATTERNS = (
     (re.compile(r"\.\./\.\./compiler"), "relative monorepo path in packages/kova_isa"),
 )
 
+TOP_LEVEL_PUB_RE = re.compile(
+    r"^(?:pub\s+)(?:struct|enum|trait|fn|const)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.M,
+)
+
+CMAKE_SET_RE = re.compile(r"\bset\s*\(\s*KOVA_ISA_L1_SOURCES\b(.*?)\)", re.S | re.I)
+CMAKE_LIST_MUT_RE = re.compile(
+    r"\blist\s*\(\s*(?:APPEND|PREPEND|INSERT|REMOVE_ITEM|REMOVE_AT|REMOVE_DUPLICATES|TRANSFORM|SET)\s+KOVA_ISA_L1_SOURCES\b",
+    re.I,
+)
+CMAKE_KOVA_REF_RE = re.compile(r"([A-Za-z0-9_.-]+\.kova)\b")
+
 
 def strip_comments(text: str) -> str:
     """Strip // line comments and /* */ block comments while preserving line numbers."""
@@ -100,15 +114,51 @@ def strip_comments(text: str) -> str:
     return "".join(out)
 
 
-def parse_cmake_allowlist(path: Path) -> list[str]:
-    text = path.read_text(encoding="utf-8")
-    m = re.search(r"set\s*\(\s*KOVA_ISA_L1_SOURCES\b(.*?)\)", text, re.S)
-    if not m:
-        return []
-    items = []
-    for raw in re.findall(r'"([^"]+)"', m.group(1)):
-        items.append(Path(raw).name)
-    return items
+def strip_cmake_comments(text: str) -> str:
+    lines = []
+    for line in text.splitlines():
+        idx = line.find("#")
+        lines.append(line[:idx] if idx >= 0 else line)
+    return "\n".join(lines)
+
+
+def extract_top_level_pub_symbols(code: str) -> set[str]:
+    return set(TOP_LEVEL_PUB_RE.findall(code))
+
+
+def audit_cmake_allowlist(allowlist_path: Path) -> list[dict]:
+    violations: list[dict] = []
+    raw = strip_cmake_comments(allowlist_path.read_text(encoding="utf-8"))
+    matches = list(CMAKE_SET_RE.finditer(raw))
+    if len(matches) != 1:
+        violations.append({
+            "kind": "allowlist_mismatch",
+            "file": str(ALLOWLIST_REL),
+            "detail": f"expected exactly 1 set(KOVA_ISA_L1_SOURCES ...), found {len(matches)}",
+        })
+        return violations
+    if CMAKE_LIST_MUT_RE.search(raw):
+        violations.append({
+            "kind": "allowlist_mutation",
+            "file": str(ALLOWLIST_REL),
+            "detail": "forbidden list(...) mutation on KOVA_ISA_L1_SOURCES",
+        })
+    items = [Path(p).name for p in re.findall(r'"([^"]+)"', matches[0].group(1))]
+    if items != list(L1_FILES):
+        violations.append({
+            "kind": "allowlist_mismatch",
+            "file": str(ALLOWLIST_REL),
+            "detail": f"expected {list(L1_FILES)}, got {items}",
+        })
+    allowed_names = set(L1_FILES)
+    for ref in CMAKE_KOVA_REF_RE.findall(raw):
+        if ref not in allowed_names:
+            violations.append({
+                "kind": "allowlist_unexpected_file",
+                "file": str(ALLOWLIST_REL),
+                "detail": f"unexpected .kova reference in L1 allowlist: {ref!r}",
+            })
+    return violations
 
 
 def audit(root: Path) -> dict:
@@ -124,13 +174,7 @@ def audit(root: Path) -> dict:
     if not allowlist_path.is_file():
         violations.append({"kind": "missing_allowlist", "file": str(ALLOWLIST_REL), "detail": "missing CMake L1 allowlist"})
     else:
-        listed = parse_cmake_allowlist(allowlist_path)
-        if listed != list(L1_FILES):
-            violations.append({
-                "kind": "allowlist_mismatch",
-                "file": str(ALLOWLIST_REL),
-                "detail": f"expected {list(L1_FILES)}, got {listed}",
-            })
+        violations.extend(audit_cmake_allowlist(allowlist_path))
 
     # 2. Verify no unexpected files silently land in x/isa/.
     present = sorted(p.name for p in isa_dir.glob("*.kova"))
@@ -143,13 +187,32 @@ def audit(root: Path) -> dict:
                 "detail": f"{name} is not classified into L1/L2/L3",
             })
 
-    # 3. Audit L1 strict zero-allocation, zero-exec_mem, zero-import rules.
+    # Collect stripped code and exported symbols per layer for transitive same-package checking.
+    l1_code: dict[str, str] = {}
+    l1_syms: set[str] = set()
+    for name in L1_FILES:
+        path = isa_dir / name
+        if path.is_file():
+            code = strip_comments(path.read_text(encoding="utf-8"))
+            l1_code[name] = code
+            l1_syms |= extract_top_level_pub_symbols(code)
+
+    upper_sym_owners: dict[str, str] = {}
+    for name in L2_FILES + L3_FILES:
+        path = isa_dir / name
+        if path.is_file():
+            code = strip_comments(path.read_text(encoding="utf-8"))
+            for sym in extract_top_level_pub_symbols(code):
+                if sym not in l1_syms:
+                    upper_sym_owners.setdefault(sym, name)
+
+    # 3. Audit L1 strict zero-allocation, zero-exec_mem, zero-import, zero-L2/L3-symbol rules.
     for name in L1_FILES:
         path = isa_dir / name
         if not path.is_file():
             violations.append({"kind": "missing_l1", "file": str(ISA_REL / name), "detail": "missing L1 module"})
             continue
-        code = strip_comments(path.read_text(encoding="utf-8"))
+        code = l1_code[name]
         for pat, reason in FORBIDDEN_L1_PATTERNS:
             m = pat.search(code)
             if m:
@@ -159,6 +222,18 @@ def audit(root: Path) -> dict:
                     "file": str(ISA_REL / name),
                     "line": line,
                     "detail": f"{reason}: {m.group(0).strip()!r}",
+                })
+        # Check for any same-package reference to an L2/L3-only exported symbol.
+        for sym, owner in sorted(upper_sym_owners.items()):
+            pat = re.compile(rf"\b{re.escape(sym)}\b")
+            m = pat.search(code)
+            if m:
+                line = code.count("\n", 0, m.start()) + 1
+                violations.append({
+                    "kind": "l1_upper_symbol",
+                    "file": str(ISA_REL / name),
+                    "line": line,
+                    "detail": f"L1 references L2/L3 symbol {sym!r} defined in {owner}",
                 })
 
     # 4. Audit L2 encoding-only modules never pull exec_mem / linker.

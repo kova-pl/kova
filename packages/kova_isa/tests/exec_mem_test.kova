@@ -872,3 +872,92 @@ fn test_exec_slab_adr_literal_aarch64() -> void {
     }
     assert_eq(entry_adr.call1_i64(0), 42)
 }
+
+@test("ExecSlab rejects stale SlotReservation after cancel/reuse and double retire")
+fn test_exec_slab_r1_stale_reservation_and_double_retire() -> void {
+    let arena = ExecArena.new(65536) catch {
+        assert_msg(false, "arena allocation failed")
+        return
+    }
+    let mut slab = arena.alloc_slab(65536) catch {
+        assert_msg(false, "slab allocation failed")
+        return
+    }
+    let r1 = slab.reserve(16) catch {
+        assert_msg(false, "reserve r1 failed")
+        return
+    }
+    assert(r1.reservation_gen() != 0)
+    assert(slab.cancel_reservation(r1).is_ok())
+    assert_eq(slab.used_bytes(), 0)
+
+    // Re-reserve the exact same start_page & length; generation MUST differ.
+    let r2 = slab.reserve(16) catch {
+        assert_msg(false, "reserve r2 failed")
+        return
+    }
+    assert_eq(r2.start_page(), r1.start_page())
+    assert(r2.reservation_gen() != r1.reservation_gen())
+
+    // Stale r1 must NOT cancel r2!
+    match slab.cancel_reservation(r1) {
+        Ok(_) => assert_msg(false, "stale reservation cancel must fail"),
+        Err(err) => assert(is_invalid_label(err)),
+    }
+    assert_eq(slab.used_bytes(), slab.page_size())
+
+    // Stale r1 must NOT publish over r2!
+    let add_img = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    match slab.publish_reserved(r1, add_img) {
+        Ok(_) => assert_msg(false, "stale reservation publish must fail"),
+        Err(err) => assert(is_invalid_label(err)),
+    }
+    assert_eq(slab.used_bytes(), slab.page_size())
+    assert(slab.cancel_reservation(r2).is_ok())
+    assert_eq(slab.used_bytes(), 0)
+
+    // publish_reserved with active WriteGuard must cancel reservation without leaking charge.
+    let r3 = slab.reserve(8) catch {
+        assert_msg(false, "reserve r3 failed")
+        return
+    }
+    let add_img2 = emit_add_image() catch {
+        assert_msg(false, "emit add 2 failed")
+        return
+    }
+    {
+        let _guard = slab.begin_write() catch {
+            assert_msg(false, "begin_write failed")
+            return
+        }
+        match slab.publish_reserved(r3, add_img2) {
+            Ok(_) => assert_msg(false, "publish_reserved under WriteGuard must fail"),
+            Err(err) => assert(is_permission_denied(err)),
+        }
+    }
+    assert_eq(slab.used_bytes(), 0)
+
+    // Double retire on the same PublishedCode must elect exactly one reclaimer.
+    let pub1 = slab.publish(emit_add_image() catch {
+        assert_msg(false, "emit add 3 failed")
+        return
+    }) catch {
+        assert_msg(false, "publish failed")
+        return
+    }
+    let out1 = slab.retire(pub1) catch {
+        assert_msg(false, "first retire failed")
+        return
+    }
+    assert_retire_reclaimed(out1)
+    assert_eq(slab.used_bytes(), 0)
+    match slab.retire(pub1) {
+        Ok(_) => assert_msg(false, "second retire must fail"),
+        Err(err) => assert(is_invalid_operand(err)),
+    }
+    assert_eq(slab.used_bytes(), 0)
+    assert_eq(slab.published_count(), 0)
+}
