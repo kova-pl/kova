@@ -192,10 +192,11 @@ class TestU8FastIncAndFinalBinaryCas(unittest.TestCase):
 
             # 2. Root interface edit MUST invalidate Final-Binary CAS
             generators.edit_root_interface(ws)
+            expected_root = generators.expected_checksum(graph, edited_leaf=leaf, edited_root=True)
             t_root = run_build(self.kova, ws.root, out1, env, ["--backend=direct"])
             self.assertEqual(t_root.get("noop_restored"), False)
             self.assertGreater(t_root.get("frontend_package_misses", 0), 0)
-            self.assertEqual(int(run_exe(out1, ws.root, env)), expected_edited)
+            self.assertEqual(int(run_exe(out1, ws.root, env)), expected_root)
 
     def test_invalidation_flags_backend_opt_link_lib_and_env(self) -> None:
         with tempfile.TemporaryDirectory(prefix="u8-inv-flags-") as td:

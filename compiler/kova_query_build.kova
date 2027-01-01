@@ -5066,29 +5066,23 @@ fn qbuild_reach_plan_try_fastpath(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbui
                     digest_ok = qbuild_link_content_digest(cur_bytes) == obj.digest
                     cur_bytes.drop()
                 }
-                if !digest_ok {
-                    // Invalidate tampered/corrupt .o (even if size and mtime match the recorded stamp)
-                    // so fallback object collection cannot reuse it!
+                let mut dwo_ok = true
+                if want_dwo {
+                    let dwo = full_obj + ".dwo"
+                    dwo_ok = scan_file_exists(dwo) && unsafe { keel_rt_host_file_size(dwo) } > 0
+                }
+                if !digest_ok || !qbuild_obj_stamp_matches(cur_st, obj.stamp) || !dwo_ok {
+                    // Invalidate tampered/stale/incomplete .o + sidecars so fallback
+                    // object collection cannot reuse them.
                     let _ = unsafe { keel_remove_file(full_obj) }
                     let _ = unsafe { keel_remove_file(full_obj + ".dwo") }
                     let dig_rel = "m22-obj-dig/" + blake3_hex(full_obj) + ".v1"
                     let _ = unsafe { keel_remove_file(host_path_join(cfg.cache_root, dig_rel)) }
                     // Continue scanning all remaining clean packages before returning None so
-                    // every tampered .o in the plan is invalidated before fallback collection.
+                    // every invalid .o in the plan is cleaned before fallback collection.
                     clean_invalid = true
                     ovi += 1
                     continue
-                }
-                if !qbuild_obj_stamp_matches(cur_st, obj.stamp) {
-                    clean_invalid = true
-                    ovi += 1
-                    continue
-                }
-                if want_dwo {
-                    let dwo = full_obj + ".dwo"
-                    if !scan_file_exists(dwo) || unsafe { keel_rt_host_file_size(dwo) } <= 0 {
-                        clean_invalid = true
-                    }
                 }
                 ovi += 1
             }
