@@ -439,6 +439,7 @@ fn test_lsp_lanes() {
     // R2 #5: On a 2-worker host with diagnostics.reserved_workers=1, foreground cannot occupy
     // the worker reserved for diagnostics even when foreground arrives first!
     let mut lsp3 = LspSchedule.default_for_workers(ws, 2)
+    assert(!lsp3.is_single_worker_cooperative())
     assert(lsp3.enqueue(make_lsp_req(401, 1, LspLaneKind.Foreground, false, 128)).is_ok())
     assert(lsp3.enqueue(make_lsp_req(402, 1, LspLaneKind.Foreground, false, 128)).is_ok())
     assert(lsp3.enqueue(make_lsp_req(403, 1, LspLaneKind.Diagnostics, false, 128)).is_ok())
@@ -452,6 +453,25 @@ fn test_lsp_lanes() {
         assert_eq(lsp3.inflight_diagnostics, 1)
     } else { assert(false) }
     assert(lsp3.next_dispatch().is_none())
+
+    // R3 #4: Single-worker host explicitly enters cooperative fairness mode.
+    let mut lsp1 = LspSchedule.default_for_workers(ws, 1)
+    assert(lsp1.is_single_worker_cooperative())
+    assert(lsp1.enqueue(make_lsp_req(500, 1, LspLaneKind.Diagnostics, false, 128)).is_ok())
+    for k in 0..5 {
+        assert(lsp1.enqueue(make_lsp_req(builtin.lossy_to[u64](510 + k), 1, LspLaneKind.Foreground, false, 128)).is_ok())
+    }
+    let mut diag_ran = false
+    for s in 0..5 {
+        if let Some(item) = lsp1.next_dispatch() {
+            if item.lane == LspLaneKind.Diagnostics {
+                assert_eq(s, 4) // yielded immediately after fg_preempt_limit == 4
+                diag_ran = true
+            }
+            lsp1.complete_dispatch(item.lane)
+        } else { assert(false) }
+    }
+    assert(diag_ran)
 }
 
 @test("compiler_host_end_to_end_lifecycle_and_isolation")
@@ -560,9 +580,12 @@ fn test_compiler_host_e2e_and_isolation() {
     assert(h1.record_borrower_enter(fk).is_ok())
     let fs = h1.mark_request_slot_faulted(fk, flt_id, 297)
     assert(match fs { Ok(s) => s == SlotState.Draining, _ => false })
+    // R3 #1: Request itself is immediately transitioned to terminal Failed!
+    if let Some(flt_idx) = h1.find_request_idx(flt_id) {
+        assert(h1.requests[flt_idx].state == RequestState.Failed)
+    } else { assert(false) }
     assert_eq(h1.active_draining_slots.len(), 1)
     assert_eq(h1.drains.len(), 1)
-    assert(h1.cancel_request(flt_id, CancelReason.WorkerFailure(fk), 298) == CancelOutcome.Accepted)
     // Still blocked by borrower -> draining handle & lease remain retained!
     assert_eq(h1.active_draining_slots.len(), 1)
     assert_eq(h1.snapshots.live_leases(), 1)
@@ -573,8 +596,7 @@ fn test_compiler_host_e2e_and_isolation() {
     assert(h1.workers.slots[builtin.to[i64](fk.index)].state == SlotState.Faulted)
     assert(h1.governor.is_quiescent())
 
-    // R1 #7 & R2 #4: Host-owned shared daemon flight owns its own budget AND worker slot;
-    // cancel_request for a subscriber detaches ONLY that subscriber while live_subscribers > 0.
+    // R1 #7, R2 #4, R3 #2 & R3 #3: Real submitted RequestScopes attached to a host-owned shared flight!
     let fkey = FlightKey {
         compiler_digest: "digest-053",
         workspace: ws1,
@@ -583,18 +605,46 @@ fn test_compiler_host_e2e_and_isolation() {
         demand_digest: "check:shared",
         result_schema: 1,
     }
-    let c1 = RequestId { host: 1, sequence: 901 }
-    let c2 = RequestId { host: 1, sequence: 902 }
-    assert(h1.submit_daemon_flight(fkey, c1, 1, 0, BudgetSpec.standard(2048, 1, 0, 1), true, 300) == Ok(FlightJoinOutcome.StartedLeader(1)))
-    assert(h1.submit_daemon_flight(fkey, c2, 2, 0, BudgetSpec.standard(2048, 1, 0, 1), true, 301) == Ok(FlightJoinOutcome.JoinedFollower(1)))
-    assert_eq(h1.governor.memory_committed, 2048)
+    let sub1_inv = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work", format: OutputFormat.Agent, workspace: ws1, input_revision: Some(rev3),
+    }
+    let sub2_inv = Invocation {
+        command: Command.Check(CheckCommand { inputs: Vec[String].new(), workspace: true, syntax_only: false }),
+        cwd: "/work", format: OutputFormat.Agent, workspace: ws1, input_revision: Some(rev3),
+    }
+    let c1 = match h1.submit(move sub1_inv, BudgetSpec.standard(512, 1, 0, 1), 300) { Ok(i) => i, Err(_) => { assert(false); return } }
+    let c2 = match h1.submit(move sub2_inv, BudgetSpec.standard(512, 1, 0, 1), 301) { Ok(i) => i, Err(_) => { assert(false); return } }
+    assert(h1.pin_request(c1, rev3).is_ok())
+    assert(h1.pin_request(c2, rev3).is_ok())
+    assert(h1.submit_daemon_flight(fkey, c1, 1, 0, BudgetSpec.standard(2048, 1, 0, 1), true, 302) == Ok(FlightJoinOutcome.StartedLeader(1)))
+    assert(h1.submit_daemon_flight(fkey, c2, 2, 0, BudgetSpec.standard(2048, 1, 0, 1), true, 303) == Ok(FlightJoinOutcome.JoinedFollower(1)))
+    let flight_slot = match h1.flights.entries[0].host_slot { Some(sk) => sk, None => { assert(false); return } }
+    assert_eq(h1.governor.memory_committed, 3072) // 512 + 512 + 2048
     assert_eq(h1.workers.stats().running, 1)
-    // Routing leader cancellation via cancel_request detaches c1 and preserves flight, budget & worker slot!
-    assert(h1.cancel_request(c1, CancelReason.ClientDisconnected, 302) == CancelOutcome.Accepted)
-    assert_eq(h1.governor.memory_committed, 2048)
+
+    // R3 #2: Cancelling c1 detaches c1 from flight AND settles c1's own RequestScope (512 freed),
+    // while c2 (512) and shared flight (2048 + worker slot) remain live!
+    assert(h1.cancel_request(c1, CancelReason.ClientDisconnected, 304) == CancelOutcome.Accepted)
+    if let Some(i1) = h1.find_request_idx(c1) {
+        assert(h1.requests[i1].state == RequestState.Cancelled)
+        assert(h1.requests[i1].cleanup_complete)
+    } else { assert(false) }
+    assert_eq(h1.governor.memory_committed, 2560) // 512 + 2048
     assert_eq(h1.workers.stats().running, 1)
-    // Detaching last subscriber c2 cancels flight and releases BOTH worker slot AND host-owned budget!
-    assert(h1.cancel_request(c2, CancelReason.ClientDisconnected, 303) == CancelOutcome.Accepted)
+
+    // R3 #3: Block flight slot with active borrower, cancel last subscriber c2 -> flight slot
+    // enters Draining; then record_borrower_exit automatically drives release_flight_resources!
+    assert(h1.record_borrower_enter(flight_slot).is_ok())
+    assert(h1.cancel_request(c2, CancelReason.ClientDisconnected, 305) == CancelOutcome.Accepted)
+    if let Some(i2) = h1.find_request_idx(c2) {
+        assert(h1.requests[i2].state == RequestState.Cancelled)
+        assert(h1.requests[i2].cleanup_complete)
+    } else { assert(false) }
+    assert_eq(h1.active_draining_slots.len(), 1)
+    assert_eq(h1.governor.memory_draining, 2048)
+    assert(h1.record_borrower_exit(flight_slot, 306).is_ok())
+    assert_eq(h1.active_draining_slots.len(), 0)
     assert(h1.workers.is_quiescent())
     assert(h1.governor.is_quiescent())
 
