@@ -1600,6 +1600,236 @@ pub fn qbuild_link_archive_content(path: String) -> Result[(String, String), Str
     return Ok((canonical, qbuild_link_content_digest(bytes)))
 }
 
+fn qbuild_is_lower_hex_n(text: String, expected_len: i64) -> bool {
+    if str_len(text) != expected_len { return false }
+    let mut i: i64 = 0
+    while i < expected_len {
+        let ch = str_at(text, i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn qbuild_env_or_empty(name: String) -> String {
+    return env_get(name) ?? { "" }
+}
+
+fn qbuild_env_file_digest_field(_cas_root: String, name: String) -> Option[String] {
+    let val = qbuild_env_or_empty(name)
+    if str_eq(val, "") { return Some(name + "=\n") }
+    if !query_stat_file(val).exists { return None }
+    let raw = qbuild_read_file_bytes(val) catch { return None }
+    let dig = qbuild_link_content_digest(raw)
+    raw.drop()
+    if !build_digest_valid(dig) { return None }
+    return Some(name + "=" + val + "|" + dig + "\n")
+}
+
+fn qbuild_final_bin_env_key(cas_root: String) -> Option[String] {
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    buf_push_str(b, "sdkroot=" + qbuild_env_or_empty("SDKROOT") + "\n")
+    buf_push_str(b, "macos_dt=" + qbuild_env_or_empty("MACOSX_DEPLOYMENT_TARGET") + "\n")
+    buf_push_str(b, "rt_lib_dir=" + qbuild_env_or_empty("KOVA_RT_LIB_DIR") + "\n")
+    buf_push_str(b, "bridge_path=" + qbuild_env_or_empty("KOVA_LLVM_BRIDGE_PATH") + "\n")
+    let Some(k_rsp) = qbuild_env_file_digest_field(cas_root, "KOVA_BACKEND_RSP") else { return None }
+    let Some(e_rsp) = qbuild_env_file_digest_field(cas_root, "KEEL_BACKEND_RSP") else { return None }
+    buf_push_str(b, k_rsp)
+    buf_push_str(b, e_rsp)
+    return Some(copy_string(buf_as_str(b)))
+}
+
+fn qbuild_compiler_id_cached(cas_root: String, exe_path: String, exe_st: QueryFileStat) -> String {
+    let can_cache = !str_eq(cas_root, "") && query_stat_has_trusted_identity(exe_st)
+    let rel = if can_cache { "m22-arch-dig/compiler-" + blake3_hex(exe_path) + ".v1" } else { "" }
+    let expected_prefix = if can_cache { "v1\t" + query_stat_format_identity(exe_st) + "\t" } else { "" }
+    if can_cache {
+        let sidecar_full = host_path_join(cas_root, rel)
+        let sidecar_st = query_stat_file(sidecar_full)
+        if sidecar_st.exists && sidecar_st.size == str_len(expected_prefix) + 33 &&
+           sidecar_st.mtime_ns > exe_st.mtime_ns + QBUILD_RACY_CLEAN_NS &&
+           sidecar_st.mtime_ns > exe_st.ctime_ns + QBUILD_RACY_CLEAN_NS {
+            if let Ok(fs) = BuildCacheFs.open(cas_root) {
+                defer fs.destroy()
+                if let Ok(raw) = fs.read_bytes(rel, 256) {
+                    defer raw.drop()
+                    if let Ok(txt) = raw.to_str() {
+                        let plen = str_len(expected_prefix)
+                        let tlen = str_len(txt)
+                        if tlen == plen + 33 && str_slice(txt, 0, plen) == expected_prefix && str_at(txt, tlen - 1) == 10 {
+                            let dig = str_slice(txt, plen, tlen - 1)
+                            if qbuild_is_lower_hex_n(dig, 32) {
+                                return dig
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(exe_bytes) = qbuild_read_file_bytes(exe_path) {
+        let dig = str_slice(qbuild_link_content_digest(exe_bytes), 0, 32)
+        exe_bytes.drop()
+        if can_cache && qbuild_is_lower_hex_n(dig, 32) {
+            let after = query_stat_file(exe_path)
+            if query_stat_same_identity(exe_st, after) {
+                let dir = host_path_join(cas_root, "m22-arch-dig")
+                if qbuild_ensure_dir(dir) {
+                    if let Ok(fs) = BuildCacheFs.open(cas_root) {
+                        defer fs.destroy()
+                        if let Ok(payload) = DomainBytes.from_str(expected_prefix + dig + "\n") {
+                            defer payload.drop()
+                            fs.write_bytes_atomic(rel, payload) catch {}
+                        }
+                    }
+                }
+            }
+        }
+        return dig
+    }
+    return str_slice(blake3_hex(i64_text(exe_st.size) + ":" + i64_text(exe_st.mtime_ns)), 0, 16)
+}
+
+fn qbuild_cached_obj_digest_for_hit(cas_root: String, full_obj: String) -> QbuildObjectDigest {
+    if str_eq(cas_root, "") || str_eq(full_obj, "") { return qbuild_object_digest_empty() }
+    let st = query_stat_file(full_obj)
+    if !st.exists || st.size <= 0 || !query_stat_has_trusted_identity(st) {
+        return qbuild_object_digest_empty()
+    }
+    let rel = "m22-obj-dig/" + blake3_hex(full_obj) + ".v1"
+    let expected_prefix = "v1\t" + query_stat_format_identity(st) + "\t"
+    let sidecar_full = host_path_join(cas_root, rel)
+    let sidecar_st = query_stat_file(sidecar_full)
+    if sidecar_st.exists && sidecar_st.size > str_len(expected_prefix) && sidecar_st.size <= 512 &&
+       sidecar_st.mtime_ns > st.mtime_ns + QBUILD_RACY_CLEAN_NS &&
+       sidecar_st.mtime_ns > st.ctime_ns + QBUILD_RACY_CLEAN_NS {
+        if let Ok(fs) = BuildCacheFs.open(cas_root) {
+            defer fs.destroy()
+            if let Ok(raw) = fs.read_bytes(rel, 512) {
+                defer raw.drop()
+                if let Ok(txt) = raw.to_str() {
+                    let plen = str_len(expected_prefix)
+                    let tlen = str_len(txt)
+                    if tlen == plen + 65 && str_slice(txt, 0, plen) == expected_prefix && str_at(txt, tlen - 1) == 10 {
+                        let dig = str_slice(txt, plen, tlen - 1)
+                        if build_digest_valid(dig) {
+                            return QbuildObjectDigest { digest: dig, expected_path: full_obj, stamp: st }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let bytes = qbuild_read_file_bytes(full_obj) catch { return qbuild_object_digest_empty() }
+    let dig = qbuild_link_content_digest(bytes)
+    bytes.drop()
+    if build_digest_valid(dig) {
+        let after = query_stat_file(full_obj)
+        if query_stat_same_identity(st, after) {
+            let dir = host_path_join(cas_root, "m22-obj-dig")
+            if qbuild_ensure_dir(dir) {
+                if let Ok(fs) = BuildCacheFs.open(cas_root) {
+                    defer fs.destroy()
+                    if let Ok(payload) = DomainBytes.from_str(expected_prefix + dig + "\n") {
+                        defer payload.drop()
+                        fs.write_bytes_atomic(rel, payload) catch {}
+                    }
+                }
+            }
+        }
+        return QbuildObjectDigest { digest: dig, expected_path: full_obj, stamp: st }
+    }
+    return qbuild_object_digest_empty()
+}
+
+fn qbuild_owner_digest_cached(cas_root: String, blob: DomainBytes) -> String {
+    if str_eq(cas_root, "") { return qbuild_body_neutral_owner_digest(blob) }
+    let blob_dig = qbuild_link_content_digest(blob)
+    let rel = "m22-owner-dig/" + str_slice(blob_dig, 0, 2) + "/" + blob_dig + ".v1"
+    if let Ok(fs) = BuildCacheFs.open(cas_root) {
+        defer fs.destroy()
+        if let Ok(raw) = fs.read_bytes(rel, 64) {
+            defer raw.drop()
+            if let Ok(txt) = raw.to_str() {
+                let tlen = str_len(txt)
+                if tlen == 17 && str_at(txt, 16) == 10 {
+                    return str_slice(txt, 0, 16)
+                }
+            }
+        }
+    }
+    let owner = qbuild_body_neutral_owner_digest(blob)
+    if str_len(owner) == 16 {
+        let dir = host_path_dirname(host_path_join(cas_root, rel))
+        if qbuild_ensure_dir(dir) {
+            if let Ok(fs) = BuildCacheFs.open(cas_root) {
+                defer fs.destroy()
+                if let Ok(payload) = DomainBytes.from_str(owner + "\n") {
+                    defer payload.drop()
+                    fs.write_bytes_atomic(rel, payload) catch {}
+                }
+            }
+        }
+    }
+    return owner
+}
+
+fn qbuild_link_archive_content_cached(cas_root: String, path: String) -> Result[(String, String), String] {
+    if str_eq(cas_root, "") { return qbuild_link_archive_content(path) }
+    let st = query_stat_file(path)
+    if !st.exists { return Err("link archive not found: " + path) }
+    let real = unsafe { keel_rt_host_realpath(path) }
+    let canonical = if str_eq(real, "") { path } else { real }
+    let cst = query_stat_file(canonical)
+    if !cst.exists { return Err("link archive not found: " + canonical) }
+    if cst.size > QBUILD_MAX_ARCHIVE_HASH_BYTES { return Ok((canonical, "")) }
+    let can_cache = query_stat_has_trusted_identity(cst)
+    let rel = if can_cache { "m22-arch-dig/" + blake3_hex(canonical) + ".v1" } else { "" }
+    let expected_prefix = if can_cache { "v1\t" + query_stat_format_identity(cst) + "\t" } else { "" }
+    if can_cache {
+        let sidecar_full = host_path_join(cas_root, rel)
+        let sidecar_st = query_stat_file(sidecar_full)
+        if sidecar_st.exists && sidecar_st.size > str_len(expected_prefix) && sidecar_st.size <= 512 &&
+           sidecar_st.mtime_ns > cst.mtime_ns + QBUILD_RACY_CLEAN_NS &&
+           sidecar_st.mtime_ns > cst.ctime_ns + QBUILD_RACY_CLEAN_NS {
+            if let Ok(fs) = BuildCacheFs.open(cas_root) {
+                defer fs.destroy()
+                if let Ok(raw) = fs.read_bytes(rel, 512) {
+                    defer raw.drop()
+                    if let Ok(txt) = raw.to_str() {
+                        let plen = str_len(expected_prefix)
+                        let tlen = str_len(txt)
+                        if tlen == plen + 65 && str_slice(txt, 0, plen) == expected_prefix && str_at(txt, tlen - 1) == 10 {
+                            let dig = str_slice(txt, plen, tlen - 1)
+                            if build_digest_valid(dig) { return Ok((canonical, dig)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let bytes = qbuild_read_file_bytes(canonical) catch { return Err("cannot read link archive: " + canonical) }
+    let dig = qbuild_link_content_digest(bytes)
+    bytes.drop()
+    if can_cache && build_digest_valid(dig) {
+        let after = query_stat_file(canonical)
+        if query_stat_same_identity(cst, after) {
+            let dir = host_path_join(cas_root, "m22-arch-dig")
+            if qbuild_ensure_dir(dir) {
+                if let Ok(fs) = BuildCacheFs.open(cas_root) {
+                    defer fs.destroy()
+                    if let Ok(payload) = DomainBytes.from_str(expected_prefix + dig + "\n") {
+                        defer payload.drop()
+                        fs.write_bytes_atomic(rel, payload) catch {}
+                    }
+                }
+            }
+        }
+    }
+    return Ok((canonical, dig))
+}
+
 pub fn qbuild_link_archive_digest(path: String, position: i64) -> Result[String, String] {
     let (canonical, content) = qbuild_link_archive_content(path)?
     if str_eq(content, "") { return Ok("") }
@@ -1759,9 +1989,9 @@ fn qbuild_object_digest_matches(entry: QbuildObjectDigest, path: String) -> bool
         st.size == entry.stamp.size && st.mtime_ns == entry.stamp.mtime_ns
 }
 
-fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
-                           direct_tag: String, cfg: QbuildBackendConfig, objects: DomainVec[String],
-                           precomputed_digests: DomainVec[QbuildObjectDigest]) -> Result[String, String] {
+fn qbuild_link_fingerprint_reloc(link_kind: u32, backend_opts: LilBackendOptions,
+                                 direct_tag: String, cfg: QbuildBackendConfig, objects: DomainVec[String],
+                                 precomputed_digests: DomainVec[QbuildObjectDigest]) -> Result[String, String] {
     let roots = host_llvm_default_roots_for(cfg.session)
     let (ext_files, ext_dirs, uncacheable) = qbuild_collect_external_link_inputs(
         backend_opts.libraries, "", backend_opts.target, roots, cfg.shared
@@ -1806,7 +2036,7 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
         if let Some(cached) = content_cache.get(canonical) {
             content = copy_string(cached)
         } else {
-            let (cpath, cdigest) = qbuild_link_archive_content(apath) catch err { return Err(err) }
+            let (cpath, cdigest) = qbuild_link_archive_content_cached(if cfg.no_cache { "" } else { cfg.cache_root }, apath) catch err { return Err(err) }
             if str_eq(cdigest, "") { return Ok("") }
             canonical = cpath
             content = cdigest
@@ -1819,6 +2049,9 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
     let crt_profile = if host_os == "windows" { unsafe { keel_rt_host_win_crt() } }
         else if cfg.session.static_toolchain || backend_opts.libc_mode == "musl" { "static" }
         else { "system" }
+    let Some(env_key_reloc) = qbuild_final_bin_env_key(if cfg.no_cache { "" } else { cfg.cache_root }) else {
+        return Ok("")
+    }
     let link_flags = "kind=" + i64_text(builtin.to[i64](link_kind)) +
         (if backend_opts.wasm_bridge { ";wasm-bridge=full" } else { "" }) +
         ";opt=" + i64_text(backend_opts.opt_level) +
@@ -1842,9 +2075,18 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
         ";rt_core=" + (if cfg.session.bootstrap_without_rt_core { "0" } else { "1" }) +
         ";bundled_sysroot=" + (if cfg.session.force_bundled_sysroot { "1" } else { "0" }) +
         ";static_toolchain=" + (if cfg.session.static_toolchain { "1" } else { "0" }) +
-        ";debug_static_rt=" + (if cfg.session.debug_static_rt { "1" } else { "0" })
+        ";debug_static_rt=" + (if cfg.session.debug_static_rt { "1" } else { "0" }) +
+        ";env=" + blake3_hex(env_key_reloc)
     return Ok(qbuild_link_identity_v2(object_digests, archive_digests, backend_opts.target, cfg.codegen_mode, cfg.coro_mode,
-        direct_tag, link_flags, QBUILD_LINK_TOOL_VERSION) + ":" + output_abs)
+        direct_tag, link_flags, QBUILD_LINK_TOOL_VERSION))
+}
+
+fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
+                           direct_tag: String, cfg: QbuildBackendConfig, objects: DomainVec[String],
+                           precomputed_digests: DomainVec[QbuildObjectDigest]) -> Result[String, String] {
+    let reloc = qbuild_link_fingerprint_reloc(link_kind, backend_opts, direct_tag, cfg, objects, precomputed_digests)?
+    if str_eq(reloc, "") { return Ok("") }
+    return Ok(reloc + ":" + output_abs)
 }
 
 fn qbuild_link_cache_rel(output_abs: String) -> String {
@@ -1898,6 +2140,254 @@ fn qbuild_output_lock_root() -> String {
 }
 
 extern "C" fn keel_rt_host_sleep_ms(ms: i64)
+extern "C" fn keel_host_clonefile(source: String, destination: String, flags: i32) -> i32
+
+const QBUILD_FINAL_BIN_MAX_META_BYTES: i64 = 512
+
+fn qbuild_final_bin_rel_base(key: String) -> String {
+    return "m22-final-bin/" + str_slice(key, 0, 2) + "/" + key
+}
+
+fn qbuild_final_bin_parse_u64(text: String) -> Option[i64] {
+    if str_eq(text, "") { return None }
+    let v = parse_i64(text) ?? { return None }
+    if v < 0 { return None }
+    return Some(v)
+}
+
+fn qbuild_final_bin_graph_key(cas_root: String, db: QueryDb, graph: QbuildGraphInfo,
+                              cfg: QbuildBackendConfig, link_kind: u32,
+                              libraries_str: String, libc_mode: String) -> Option[String] {
+    if str_eq(cas_root, "") || cfg.no_cache || cfg.session.noop_fastpath_disabled { return None }
+    if cfg.self_link || cfg.sanitizer != 0 || cfg.sanitize_mem ||
+       cfg.session.static_toolchain || qbuild_env_or_empty("KOVA_STATIC_TOOLCHAIN_SYSROOT") != "" ||
+       qbuild_want_split_dwarf(cfg) {
+        return None
+    }
+    let Some(env_key) = qbuild_final_bin_env_key(cas_root) else { return None }
+    let (all_archives, ext_dirs, runtime_profile, arch_uncacheable) =
+        qbuild_resolve_all_link_archives(cfg, link_kind, libraries_str, cfg.session.rt_lib) catch { return None }
+    defer { all_archives.drop(); ext_dirs.drop() }
+    if arch_uncacheable { return None }
+
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    let host_os_name = unsafe { keel_rt_host_os() }
+    let host_arch_name = host_arch()
+    let crt_profile = if host_os_name == "windows" { unsafe { keel_rt_host_win_crt() } }
+        else if cfg.session.static_toolchain || libc_mode == "musl" { "static" }
+        else { "system" }
+    let strict_env = env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? ""
+    let aspect_env = env_get("KOVA_ASPECT_MODE") ?? ""
+
+    buf_push_str(b, "kova-m31-final-bin-graph-v1\n")
+    buf_push_str(b, "tool=" + QBUILD_LINK_TOOL_VERSION + "\n")
+    buf_push_str(b, "compiler=" + cfg.compiler_id + "\n")
+    buf_push_str(b, "codegen=" + cfg.codegen_mode + "\n")
+    buf_push_str(b, "coro=" + cfg.coro_mode + "\n")
+    buf_push_str(b, "backend=" + qbuild_direct_tag(cfg) + "\n")
+    if qbuild_direct_mode(cfg) != DirectMode.Off {
+        buf_push_str(b, "direct-debug=" + (if cfg.direct_debug_info { "1" } else { "0" }) + "\n")
+    }
+    buf_push_str(b, "split-dwarf=" + (if qbuild_want_split_dwarf(cfg) { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "os=" + host_os_name + "\narch=" + host_arch_name + "\ncrt_prof=" + crt_profile + "\n")
+    if host_os_name == "windows" {
+        buf_push_str(b, "lib_env=" + unsafe { keel_env_get("LIB") } + "\n")
+    }
+    buf_push_str(b, "target=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\n")
+    buf_push_str(b, "kind=" + i64_text(builtin.to[i64](link_kind)) + "\n")
+    buf_push_str(b, "opt=" + i64_text(cfg.opt_level) + "\n")
+    buf_push_str(b, "size=" + (if cfg.size_opt { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "strip_diag=" + (if cfg.strip_diagnostics { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "compact_rt=" + (if cfg.compact_rt { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "crt=" + cfg.crt_mode + "\nalloc=" + cfg.allocator_mode + "\n")
+    buf_push_str(b, "rt=" + cfg.rt_cache_id + "\nrt_prof=" + runtime_profile + "\n")
+    buf_push_str(b, "cpu=" + cfg.env.cpu + "\nobs_mode=" + cfg.obs_mode + "\n")
+    buf_push_str(b, "san=" + i64_text(builtin.to[i64](cfg.sanitizer)) + "\n")
+    if cfg.sanitize_mem { buf_push_str(b, "san_mem=1\n") }
+    buf_push_str(b, "shared=" + (if cfg.shared { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "self=" + (if cfg.self_link { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "exp=" + (if cfg.export_only { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "rsym=" + (if cfg.release_symbols { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "hot=" + (if cfg.hot_reload { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "test=" + (if cfg.is_test { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "libs=" + libraries_str + "\nlibc=" + libc_mode + "\n")
+    buf_push_str(b, "rt_core=" + (if cfg.session.bootstrap_without_rt_core { "0" } else { "1" }) + "\n")
+    buf_push_str(b, "bundled_sys=" + (if cfg.session.force_bundled_sysroot { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "static_tc=" + (if cfg.session.static_toolchain { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "debug_static_rt=" + (if cfg.session.debug_static_rt { "1" } else { "0" }) + "\n")
+    buf_push_str(b, "cgu_count=" + cfg.session.cgu_count + "\ncgu_mode=" + cfg.session.cgu_mode + "\n")
+    buf_push_str(b, "prune=" + cfg.session.prune_reachable + "\n")
+    buf_push_str(b, env_key)
+    buf_push_str(b, query_semantic_policy_fingerprint(aspect_env, strict_env, query_cleanup_verify_enabled(), cfg.session.share_generics) + "\n")
+
+    let arch_cache = DomainMap[String, String].new()
+    let mut ai: i64 = 0
+    while ai < all_archives.len() {
+        let apath = all_archives.index_get(ai)
+        if str_eq(apath, "") { return None }
+        let real_ap = unsafe { keel_rt_host_realpath(apath) }
+        let key_ap = if str_eq(real_ap, "") { apath } else { real_ap }
+        let mut cpath = key_ap
+        let mut cdigest = ""
+        if let Some(cached) = arch_cache.get(key_ap) {
+            cdigest = copy_string(cached)
+        } else {
+            let (cp, cd) = qbuild_link_archive_content_cached(cas_root, apath) catch { return None }
+            if str_eq(cd, "") { return None }
+            cpath = cp
+            cdigest = cd
+            let _ = arch_cache.insert(copy_string(cp), copy_string(cd))
+        }
+        buf_push_str(b, "arch=" + i64_text(ai) + "|" + cpath + "|" + cdigest + "\n")
+        ai += 1
+    }
+
+    let mut ti: i64 = 0
+    while ti < graph.topo_order.len() {
+        let pid = graph.topo_order.index_get(ti)
+        ti += 1
+        if !vec_contains_u32(graph.user_pkg_ids, pid) || qbuild_is_sysroot_pkg(db, pid) { continue }
+        let rec = db.pkgs.index_get(qdb_i64(pid))
+        let ae = db.pkg_artifacts.index_get(qdb_i64(pid))
+        if !ae.has_artifact { return None }
+        let Some(input_digest) = compute_pkg_cache_input_digest(db, pid) else { return None }
+        let is_entry = pid == graph.entry_pkg_id
+        buf_push_str(b, "pkg=" + rec.pkg_name + "|e=" + (if is_entry { "1" } else { "0" }) +
+            "|in=" + query_u64_hex(input_digest) + "|bpir=" + query_u64_hex(ae.cbpir_digest) + "\n")
+        let mut fi: i64 = 0
+        while fi < rec.file_ids.len() {
+            let f = db.files.index_get(qdb_i64(rec.file_ids.index_get(fi)))
+            buf_push_str(b, "f=" + scan_path_basename(f.path) + "|" + query_u64_hex(f.content_hash) + "\n")
+            fi += 1
+        }
+    }
+    return Some(blake3_hex(buf_as_str(b)))
+}
+
+fn qbuild_final_bin_try_restore(cas_root: String, key: String, output: String, out_abs: String,
+                                cfg: QbuildBackendConfig, exe_path: String,
+                                link_kind: u32, obs_mode: String, release_symbols: bool,
+                                path: Option[CompilerPath]) -> Option[(QueryFileStat, i64, i64)] {
+    if str_eq(cas_root, "") || str_eq(key, "") || str_eq(output, "") { return None }
+    if !build_digest_valid(key) { return None }
+    let base = qbuild_final_bin_rel_base(key)
+    let meta_rel = base + ".meta"
+    let bin_rel = base + ".bin"
+    let fs = BuildCacheFs.open(cas_root) catch { return None }
+    defer fs.destroy()
+    let meta_bytes = fs.read_bytes(meta_rel, QBUILD_FINAL_BIN_MAX_META_BYTES) catch { return None }
+    defer meta_bytes.drop()
+    let meta_txt = meta_bytes.to_str() catch { return None }
+    let lines = domain_split(meta_txt, "\n")
+    defer lines.drop()
+    if lines.len() < 1 { return None }
+    let fields = domain_split(lines.index_get(0), "\t")
+    defer fields.drop()
+    if fields.len() != 6 || fields.index_get(0) != "v1" { return None }
+    let Some(expected_sz) = qbuild_final_bin_parse_u64(fields.index_get(1)) else { return None }
+    let expected_dig = fields.index_get(2)
+    let Some(pkgs_cnt) = qbuild_final_bin_parse_u64(fields.index_get(3)) else { return None }
+    let Some(hits_cnt) = qbuild_final_bin_parse_u64(fields.index_get(4)) else { return None }
+    let Some(stored_kind) = qbuild_final_bin_parse_u64(fields.index_get(5)) else { return None }
+    if expected_sz <= 0 || !build_digest_valid(expected_dig) || stored_kind != builtin.to[i64](link_kind) {
+        return None
+    }
+    let bin_full = host_path_join(cas_root, bin_rel)
+    let bin_st = query_stat_file(bin_full)
+    if !bin_st.exists || bin_st.size != expected_sz { return None }
+
+    let (stage_dir, tmp_out) = qbuild_make_staged_output(output, key) catch { return None }
+    defer qbuild_cleanup_staged_dir(stage_dir)
+
+    let cloned = unsafe { keel_host_clonefile(bin_full, tmp_out, 0) } == 0
+    if !cloned {
+        let raw = qbuild_read_file_bytes(bin_full) catch { return None }
+        if raw.len() != expected_sz {
+            raw.drop()
+            return None
+        }
+        qbuild_write_file_bytes(tmp_out, raw) catch {
+            raw.drop()
+            return None
+        }
+        raw.drop()
+    }
+    if unsafe { keel_rt_host_copy_file_mode(bin_full, tmp_out) } != 0 { return None }
+    let tmp_st = query_stat_file(tmp_out)
+    if !tmp_st.exists || tmp_st.size != expected_sz { return None }
+    // Always verify the staged temp file bytes against .meta BLAKE3 before install.
+    let tmp_bytes = qbuild_read_file_bytes(tmp_out) catch { return None }
+    let mut verified_dig = ""
+    if tmp_bytes.len() == expected_sz {
+        verified_dig = qbuild_link_content_digest(tmp_bytes)
+    }
+    tmp_bytes.drop()
+    if !str_eq(verified_dig, expected_dig) { return None }
+
+    let mut empty_ev = ArtifactEvidence.new()
+    defer empty_ev.drop()
+    let pub_lock = qbuild_output_lock_acquire(out_abs, path) catch { return None }
+    defer qbuild_output_lock_release(pub_lock)
+    // Remove any stale symbol/probe sidecars from a prior different executable under the output lock.
+    // Fail closed if removal fails and the sidecar still exists before installing.
+    let sym_sidecar = output + ".kova_sym"
+    let probe_sidecar = output + ".kprb"
+    if unsafe { keel_remove_file(sym_sidecar) } != 0 && query_stat_file(sym_sidecar).exists {
+        return None
+    }
+    if unsafe { keel_remove_file(probe_sidecar) } != 0 && query_stat_file(probe_sidecar).exists {
+        return None
+    }
+    // Install through qbuild_install_artifact with record=false so any stale .kova.opt-evidence.json is removed.
+    let installed_opt = qbuild_install_artifact(stage_dir, tmp_out, output, empty_ev, cfg, exe_path,
+        false, false, None) catch { return None }
+    qbuild_cleanup_staged_dir(stage_dir)
+    let Some(installed_st) = installed_opt else { return None }
+    if link_kind == 1 {
+        kova_obs_cached_symbols(output, obs_mode, release_symbols)
+    }
+    return Some((installed_st, pkgs_cnt, hits_cnt))
+}
+
+fn qbuild_final_bin_store(cas_root: String, key: String, src_path: String,
+                          total_pkgs: i64, total_hits: i64, link_kind: u32) -> void {
+    if str_eq(cas_root, "") || str_eq(key, "") || str_eq(src_path, "") { return }
+    if !build_digest_valid(key) { return }
+    let src_st = query_stat_file(src_path)
+    if !src_st.exists || src_st.size <= 0 { return }
+    let bytes = qbuild_read_file_bytes(src_path) catch { return }
+    defer bytes.drop()
+    if bytes.len() != src_st.size { return }
+    let dig = qbuild_link_content_digest(bytes)
+    if !build_digest_valid(dig) { return }
+    let base = qbuild_final_bin_rel_base(key)
+    let bin_rel = base + ".bin"
+    let meta_rel = base + ".meta"
+    let bin_dir = host_path_dirname(host_path_join(cas_root, bin_rel))
+    if !qbuild_ensure_dir(bin_dir) { return }
+    let stage_rel = "cas/v2/tmp/stage/fb-" + str_slice(key, 0, 12) + "-" + i64_text(unsafe { keel_monotonic_now_ns() }) + ".tmp"
+    let stage_full = host_path_join(cas_root, stage_rel)
+    let fs = BuildCacheFs.open(cas_root) catch { return }
+    defer fs.destroy()
+    fs.mkdir_all("cas/v2/tmp/stage") catch { return }
+    fs.write_bytes_atomic(stage_rel, bytes) catch { return }
+    // Apply executable permissions on the staged temp file BEFORE renaming it into .bin.
+    if unsafe { keel_rt_host_copy_file_mode(src_path, stage_full) } != 0 {
+        let _ = unsafe { keel_remove_file(stage_full) }
+        return
+    }
+    fs.rename_file(stage_rel, bin_rel) catch {
+        let _ = unsafe { keel_remove_file(stage_full) }
+        return
+    }
+    let meta_str = "v1\t" + i64_text(bytes.len()) + "\t" + dig + "\t" +
+        i64_text(total_pkgs) + "\t" + i64_text(total_hits) + "\t" +
+        i64_text(builtin.to[i64](link_kind)) + "\n"
+    let meta_bytes = DomainBytes.from_str(meta_str) catch { return }
+    defer meta_bytes.drop()
+    fs.write_bytes_atomic(meta_rel, meta_bytes) catch {}
+}
 
 // Single host-wide canonical lock path keyed solely by canonical output path,
 // independent of `KOVA_CACHE_DIR`, `TMPDIR`/`TEMP`, and cwd. Fails closed.
@@ -2514,7 +3004,7 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
         if let Some(cached) = arch_digest_cache.get(cache_key) {
             live_digest = copy_string(cached)
         } else {
-            let (cpath, cdigest) = qbuild_link_archive_content(apath) catch { return None }
+            let (cpath, cdigest) = qbuild_link_archive_content_cached(cas_root, apath) catch { return None }
             if str_eq(cdigest, "") { return None }
             live_digest = cdigest
             let _ = arch_digest_cache.insert(copy_string(cpath), copy_string(live_digest))
@@ -2688,7 +3178,7 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
         if let Some(cached) = arch_cache.get(cache_key) {
             adigest = copy_string(cached)
         } else {
-            let (cpath, cdigest) = qbuild_link_archive_content(ep) catch { return }
+            let (cpath, cdigest) = qbuild_link_archive_content_cached(cas_root, ep) catch { return }
             if str_eq(cdigest, "") { return }
             adigest = cdigest
             let _ = arch_cache.insert(copy_string(cpath), copy_string(adigest))
@@ -4032,7 +4522,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         }
         let start = all_paths.len()
         // Only live packages need an object cache key.
-        let owner_digest = qbuild_body_neutral_owner_digest(pkg.blob)
+        let owner_digest = qbuild_owner_digest_cached(if cfg.no_cache { "" } else { cfg.cache_root }, pkg.blob)
         let allowed = reach.pkg_fn_reachable.index_get(pi)
         let total_def = reach.pkg_total_defined.index_get(pi)
         let reach_def = reach.pkg_reachable_defined.index_get(pi)
@@ -4071,7 +4561,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
             if !str_eq(hit_path, "") {
                 cas_hits += 1
                 all_paths.push(hit_path)
-                all_digests.push(qbuild_object_digest_empty())
+                all_digests.push(if use_cas { qbuild_cached_obj_digest_for_hit(cfg.cache_root, hit_path) } else { qbuild_object_digest_empty() })
                 sh.destroy()
             } else {
                 cas_misses += 1
@@ -5919,13 +6409,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         (if is_wasm_target { "\nwasm-chunks=" + chunks + "\nwasm-archive=" + archive + (if wasm_debug { "\nwasm-debug" } else { "" }) } else { "" })
     let is_test_cmd = plan.command == "test"
     let exe_st_early = query_stat_file(exe_path_early)
-    let compiler_id = if let Ok(exe_bytes) = qbuild_read_file_bytes(exe_path_early) {
-        let dig = qbuild_link_content_digest(exe_bytes)
-        exe_bytes.drop()
-        str_slice(dig, 0, 32)
-    } else {
-        str_slice(blake3_hex(i64_text(exe_st_early.size) + ":" + i64_text(exe_st_early.mtime_ns)), 0, 16)
-    }
+    let compiler_id = qbuild_compiler_id_cached(if no_cache { "" } else { cas_root }, exe_path_early, exe_st_early)
     if profile != "" {
         for file in [input, output_early, compiler_exe, exe_path_early, output_early + ".kova_sym", emit_analysis_path, emit_cbpir_path] {
             if pgo_alias(profile, file) { return qbuild_err("obs: profile aliases a compiler input or output") }
@@ -6798,6 +7282,56 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         return 0
     }
 
+    // Knife 2: Whole-Graph Final-Binary CAS restore.
+    // On a whole-graph frontend hit (rep.recomputed_pkgs == 0) in a standard
+    // executable build, restore the relocatable pre-linked (and macOS ad-hoc
+    // signed) binary immediately — skipping CBPIR loading, reachability pruning,
+    // CGU partitioning, bridge dlopen, lld link, and re-signing.
+    let final_bin_eligible = plan.command == "build" && link_kind_early == 1 && !is_wasm_target &&
+        !emit_obj && !shared && !export_only && !hot_reload && !wasm_layered &&
+        !self_link && sanitizer == 0 && !sanitize_mem &&
+        !sess.static_toolchain && qbuild_env_or_empty("KOVA_STATIC_TOOLCHAIN_SYSROOT") == "" &&
+        !prove_stats && !emit_llvm && str_eq(emit_analysis_path, "") &&
+        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") &&
+        !record_evidence && !has_pco_facts && obs_mode != "train" && !validate_tv && !profiling &&
+        !(opt_level > 0 && release_symbols) && !no_cache && !str_eq(cas_root, "") &&
+        !sess.noop_fastpath_disabled && cache_manifest
+    let final_bin_tier_a_eligible = final_bin_eligible && !qbuild_want_split_dwarf(cfg)
+    let graph_bin_key = if final_bin_tier_a_eligible {
+        qbuild_final_bin_graph_key(cas_root, db, graph, cfg, link_kind_early, libraries_str, libc_mode) ?? { "" }
+    } else { "" }
+    if final_bin_tier_a_eligible && rep.recomputed_pkgs == 0 && !str_eq(graph_bin_key, "") {
+        let out_abs_fb = qbuild_canonical_output_path(output_early)
+        if let Some((restored_st, fb_pkgs, fb_hits)) = qbuild_final_bin_try_restore(
+            cas_root, graph_bin_key, output_early, out_abs_fb,
+            cfg, exe_path_early, link_kind_early, obs_mode, release_symbols, path,
+        ) {
+            kova_obs_cache_stat(fb_hits, 0)
+            host_set_build_timing_metric(timings, 4, 0)
+            host_set_build_timing_metric(timings, 5, 0)
+            host_set_build_timing_metric(timings, 7, fb_hits)
+            host_set_build_timing_metric(timings, 8, 0)
+            host_set_build_timing_metric(timings, 9, 1)
+            host_set_build_timing_metric(timings, 16, 1)
+            let out_abs_post_fb = qbuild_canonical_output_path(output_early)
+            let noop_mf_key_fb = qbuild_noop_manifest_key(
+                input, out_abs_post_fb, compiler_exe, link_kind_early, cfg, libraries_str, libc_mode, dep_roots,
+            )
+            qbuild_write_noop_manifest(
+                cas_root, noop_mf_key_fb, output_early, db, graph, cfg, link_kind_early,
+                libraries_str, sess.rt_lib, fb_pkgs, fb_hits, Some(restored_st),
+            )
+            if sess.zero_kir_trace {
+                let _ = stage1_stderr(
+                    "[zero-kir] cmd=build pkgs=" + i64_text(fb_pkgs) +
+                    " recomputed=0 green=" + i64_text(fb_pkgs) +
+                    " cas_hits=" + i64_text(fb_hits) + " cas_misses=0\n"
+                )
+            }
+            return 0
+        }
+    }
+
     // Cache writes, inspection and validation are finished. Materialize
     // persistent lazy BPIR locators so mixed eager/lazy builds can still
     // release frontend arenas early (preserving them only for post-run RTS).
@@ -7065,11 +7599,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let noop_mf_key = if cache_manifest {
         qbuild_noop_manifest_key(input, out_abs, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
     } else { "" }
-    let link_fp = if cache_link {
-        qbuild_link_fingerprint(out_abs, link_kind, backend_opts, qbuild_direct_tag(cfg), cfg, objects, object_digests) catch err {
+    let reloc_link_fp = if cache_link {
+        qbuild_link_fingerprint_reloc(link_kind, backend_opts, qbuild_direct_tag(cfg), cfg, objects, object_digests) catch err {
             return qbuild_err(err)
         }
     } else { "" }
+    let link_fp = if !str_eq(reloc_link_fp, "") { reloc_link_fp + ":" + out_abs } else { "" }
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
        str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
         let pub_lock = qbuild_output_lock_acquire(out_abs, path) catch lerr { return qbuild_err(lerr) }
@@ -7082,6 +7617,33 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, total_hits, Some(verified_out_st))
             }
             qbuild_emit_trace("build", "", rep, total_hits, total_misses, sess.zero_kir_trace)
+            return 0
+        }
+    }
+    // Second-tier Final-Binary CAS restore: when all CGU objects hit (e.g. after a
+    // comment/whitespace edit), restore the relocatable pre-linked binary and skip lld.
+    if final_bin_eligible && total_misses == 0 && !str_eq(reloc_link_fp, "") {
+        if let Some((restored_st, _fb_pkgs, _fb_hits)) = qbuild_final_bin_try_restore(
+            cas_root, reloc_link_fp, output, out_abs,
+            cfg, exe_path_early, link_kind, obs_mode, release_symbols, path,
+        ) {
+            host_set_build_timing_metric(timings, 5, 0)
+            host_set_build_timing_metric(timings, 7, total_hits)
+            host_set_build_timing_metric(timings, 8, 0)
+            if rep.recomputed_pkgs == 0 { host_set_build_timing_metric(timings, 9, 1) }
+            host_set_build_timing_metric(timings, 16, 1)
+            let out_abs_post_t2 = qbuild_canonical_output_path(output)
+            let link_fp_post_t2 = if str_eq(out_abs_post_t2, out_abs) { link_fp } else { reloc_link_fp + ":" + out_abs_post_t2 }
+            if !str_eq(link_fp_post_t2, "") { qbuild_write_link_cache_verified(cas_root, output, out_abs_post_t2, link_fp_post_t2, restored_st) }
+            if !str_eq(noop_mf_key, "") {
+                let mf_key_post_t2 = if str_eq(out_abs_post_t2, out_abs) {
+                    noop_mf_key
+                } else {
+                    qbuild_noop_manifest_key(input, out_abs_post_t2, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
+                }
+                qbuild_write_noop_manifest(cas_root, mf_key_post_t2, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, total_hits, Some(restored_st))
+            }
+            qbuild_emit_trace("build", "", rep, total_hits, 0, sess.zero_kir_trace)
             return 0
         }
     }
@@ -7279,6 +7841,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         if let Some(built_st) = installed_out_st {
             if !str_eq(link_fp, "") { qbuild_write_link_cache_verified(cas_root, output, out_abs, link_fp, built_st) }
+            if final_bin_eligible && !want_sidecar && !scan_file_exists(output + ".kprb") {
+                if !str_eq(reloc_link_fp, "") {
+                    qbuild_final_bin_store(cas_root, reloc_link_fp, output, rep.total_pkgs, objects.len(), link_kind)
+                }
+                if !str_eq(graph_bin_key, "") && !str_eq(graph_bin_key, reloc_link_fp) {
+                    qbuild_final_bin_store(cas_root, graph_bin_key, output, rep.total_pkgs, objects.len(), link_kind)
+                }
+            }
             if !str_eq(noop_mf_key, "") {
                 let out_abs_post = qbuild_canonical_output_path(output)
                 let mf_key_post = if str_eq(out_abs_post, out_abs) {
