@@ -1,0 +1,165 @@
+//! Kova 0.5.3 Compiler v2 — VK-03: Generational Handle Pack/Unpack, Validation &
+//! ABA-Rejection Kernel.
+package kova.v2.verify_cores.gen_handle
+
+@invariant(!self.occupied || self.generation > 0)
+pub struct Slot {
+    pub index: u32,
+    pub generation: u32,
+    pub occupied: bool,
+}
+
+pub struct Handle {
+    pub index: u32,
+    pub generation: u32,
+}
+
+pub struct SlotResult {
+    pub accepted: bool,
+    pub next: Slot,
+}
+
+pub struct PackedHandleResult {
+    pub ok: bool,
+    pub packed: u64,
+}
+
+@spec
+fn matches(s: Slot, h: Handle) -> bool {
+    return s.occupied && s.generation != 0 && s.index == h.index && s.generation == h.generation
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == builtin.lossy_to[u32](packed & 4294967295))
+pub fn unpack_index(packed: u64) -> u32 {
+    return builtin.lossy_to[u32](packed & 4294967295)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == builtin.lossy_to[u32](packed >> 32))
+pub fn unpack_generation(packed: u64) -> u32 {
+    return builtin.lossy_to[u32](packed >> 32)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result.ok == (generation != 0))
+@ensures(!result.ok || result.packed != 0)
+@ensures(!result.ok || unpack_index(result.packed) == index)
+@ensures(!result.ok || unpack_generation(result.packed) == generation)
+@ensures(result.ok || result.packed == 0)
+pub fn pack_handle(index: u32, generation: u32) -> PackedHandleResult {
+    if generation == 0 {
+        return PackedHandleResult { ok: false, packed: 0 }
+    }
+    let gen64: u64 = builtin.to[u64](generation)
+    let idx64: u64 = builtin.to[u64](index)
+    let packed = (gen64 << 32) | idx64
+    return PackedHandleResult { ok: true, packed: packed }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (unpack_generation(packed) != 0))
+pub fn handle_is_active(packed: u64) -> bool {
+    return unpack_generation(packed) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(current > 0)
+@ensures((current == 4294967295 && result == 0) || (current < 4294967295 && result == current + 1))
+@ensures(result == 0 || result > current)
+pub fn next_generation(current: u32) -> u32 {
+    if current == 4294967295 {
+        return 0
+    }
+    return current + 1
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(!s.occupied || s.generation > 0)
+@ensures(result == matches(s, h))
+pub fn validate_slot(s: Slot, h: Handle) -> bool {
+    return s.occupied && s.generation != 0 && s.index == h.index && s.generation == h.generation
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(!s.occupied || s.generation > 0)
+@ensures(result == (s.occupied && s.generation != 0 && unpack_generation(packed) != 0 && s.index == unpack_index(packed) && s.generation == unpack_generation(packed)))
+pub fn validate_packed(s: Slot, packed: u64) -> bool {
+    let gen = unpack_generation(packed)
+    if gen == 0 {
+        return false
+    }
+    let idx = unpack_index(packed)
+    return s.occupied && s.generation != 0 && s.index == idx && s.generation == gen
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(!s.occupied || s.generation > 0)
+@ensures(result.accepted == (!s.occupied && s.generation != 0))
+@ensures(result.next.index == s.index)
+@ensures(result.next.generation == s.generation)
+@ensures(result.next.occupied == (s.occupied || result.accepted))
+@ensures(!result.accepted || result.next.generation > 0)
+@ensures(s.generation != 0 || (!result.accepted && !result.next.occupied))
+pub fn occupy_slot(s: Slot) -> SlotResult {
+    if s.occupied || s.generation == 0 {
+        return SlotResult { accepted: false, next: s }
+    }
+    return SlotResult {
+        accepted: true,
+        next: Slot { index: s.index, generation: s.generation, occupied: true },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(!s.occupied || s.generation > 0)
+@ensures(result.accepted == matches(s, h))
+@ensures(result.next.index == s.index)
+@ensures(!result.accepted || !result.next.occupied)
+@ensures(!result.accepted || result.next.generation == next_generation(s.generation))
+@ensures(!result.accepted || (result.next.generation == 0 || result.next.generation > s.generation))
+@ensures(result.accepted || (result.next.generation == s.generation && result.next.occupied == s.occupied))
+@ensures(!result.accepted || !matches(result.next, h))
+pub fn remove_slot(s: Slot, h: Handle) -> SlotResult {
+    if !s.occupied || s.generation == 0 || s.index != h.index || s.generation != h.generation {
+        return SlotResult { accepted: false, next: s }
+    }
+    let next_gen = next_generation(s.generation)
+    return SlotResult {
+        accepted: true,
+        next: Slot { index: s.index, generation: next_gen, occupied: false },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(!s.occupied || s.generation > 0)
+@requires(matches(s, old_h))
+@ensures(result == false)
+pub fn aba_rejected_after_recycle(s: Slot, old_h: Handle) -> bool {
+    let next_gen = next_generation(s.generation)
+    if next_gen == 0 {
+        return false
+    }
+    let reused = Slot { index: s.index, generation: next_gen, occupied: true }
+    return validate_slot(reused, old_h)
+}

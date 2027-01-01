@@ -1,0 +1,452 @@
+//! Runtime unit-test driver exercising ALL 8 Kova 0.5.3 Compiler v2 shared
+//! verification kernels across normal, boundary, overflow, ABA, FSM,
+//! authoritative cleanup barriers, and separated spent/reserved fuel accounting.
+package verify_cores_runtime_driver
+
+import kova.v2.verify_cores.cursor_bounds.{Cursor, cursor_new, remaining, at_end, take_bytes, take_pow2, take, advance, subslice, align_pow2, align8}
+import kova.v2.verify_cores.alloc_sizing.{FrameCursor, Capacity, is_valid_frame_align, align_pad, bump_aligned, round_up_checked, append_field, checked_grow_capacity, admit, release, subtract_charge, available}
+import kova.v2.verify_cores.gen_handle.{Slot, Handle, pack_handle, unpack_index, unpack_generation, handle_is_active, next_generation, validate_slot, validate_packed, occupy_slot, remove_slot, aba_rejected_after_recycle}
+import kova.v2.verify_cores.request_fsm.{RequestState, RequestRecord, state_tag, is_terminal, is_cancelling_or_later, request_transition_allowed, step_state, new_request_record, step_cancel, step_pin_snapshot, step_publish}
+import kova.v2.verify_cores.worker_slot_fsm.{SlotPhase, WorkerError, SlotKey, SlotControl, QuiescenceEvidence, phase_tag, valid_generation, reusable, reserve_control, commit_dispatch_control, complete_or_fault_control, release_control}
+import kova.v2.verify_cores.kqex_bounds.{DirectoryCursor, accept_section, accept_packed_section, valid_element_end, element_span, exact_table_size, table_entry_offset}
+import kova.v2.verify_cores.ag2_reloc_bounds.{RelativeRange, admits_relative, admits_relative_spec, arm64_b26_fits, arm64_b19_fits, arm64_b14_fits, arm64_adr21_fits, arm64_adrp21_fits, arm64_page_off12_fits, x64_rel32_fits, patch_fits, abs_u32_fits}
+import kova.v2.verify_cores.ct_fuel_schedule.{FuelSchedule, new_budget, new_ledger, has_fuel, consume_fuel, consume_exact, charge_frame_step, reserve_child, settle_child, refund_child}
+
+fn state_from_idx(i: i64) -> RequestState {
+    return match i {
+        0 => RequestState.Received,
+        1 => RequestState.Admitted,
+        2 => RequestState.Pinned,
+        3 => RequestState.Running,
+        4 => RequestState.Committing,
+        5 => RequestState.Cancelling,
+        6 => RequestState.Draining,
+        _ => RequestState.Finished,
+    }
+}
+
+fn expected_legal_edge(f: i64, t: i64) -> bool {
+    return (f == 0 && (t == 1 || t == 5 || t == 6)) ||
+        (f == 1 && (t == 2 || t == 5)) ||
+        (f == 2 && (t == 3 || t == 5)) ||
+        (f == 3 && (t == 4 || t == 5)) ||
+        (f == 4 && (t == 6 || t == 5)) ||
+        (f == 5 && t == 6) ||
+        (f == 6 && t == 7)
+}
+
+fn test_cursor_bounds() -> void {
+    let c0 = cursor_new(16)
+    assert_eq(remaining(c0), 16)
+    assert(!at_end(c0))
+
+    let s0 = take(c0, 0, 4)
+    assert(s0.ok && s0.next == 0)
+    let sz = take(c0, 2, 0)
+    assert(!sz.ok && sz.next == 0)
+
+    let c8 = Cursor { pos: 8, limit: 16 }
+    let ok_exact = take(c8, 2, 4)
+    assert(ok_exact.ok && ok_exact.next == 16)
+    let c8_short = Cursor { pos: 8, limit: 15 }
+    let bad_short = take(c8_short, 2, 4)
+    assert(!bad_short.ok && bad_short.next == 8)
+
+    let max_cur = Cursor { pos: 0, limit: 18446744073709551615 }
+    let bad_mul = take(max_cur, 9223372036854775808, 2)
+    assert(!bad_mul.ok && bad_mul.next == 0)
+
+    // Exact take_bytes & take_pow2 boundary checks.
+    let tb = take_bytes(c8, 8)
+    assert(tb.ok && tb.next == 16)
+    assert(!take_bytes(c8, 9).ok)
+    let tp = take_pow2(c8, 2, 2)
+    assert(tp.ok && tp.next == 16)
+    assert(!take_pow2(c8_short, 2, 2).ok)
+    assert(!take_pow2(c0, 1, 7).ok)
+    assert(!take_pow2(max_cur, 9223372036854775808, 1).ok)
+
+    let adv = advance(c8, 8)
+    assert(adv.ok && adv.next == 16)
+    assert(at_end(Cursor { pos: adv.next, limit: 16 }))
+    let max_end_cur = Cursor { pos: 18446744073709551615, limit: 18446744073709551615 }
+    let bad_adv = advance(max_end_cur, 1)
+    assert(!bad_adv.ok && bad_adv.next == 18446744073709551615)
+
+    let sub = subslice(c8, 2, 6)
+    assert(sub.ok && sub.start == 10 && sub.len == 6 && sub.end == 16)
+    let bad_sub = subslice(c8, 2, 7)
+    assert(!bad_sub.ok && bad_sub.start == 8 && bad_sub.len == 0)
+
+    let a1 = align8(Cursor { pos: 9, limit: 20 })
+    assert(a1.ok && a1.next == 16)
+    let a_bad_wrap = align8(max_end_cur)
+    assert(!a_bad_wrap.ok)
+    let ap = align_pow2(Cursor { pos: 3, limit: 32 }, 16)
+    assert(ap.ok && ap.next == 16)
+    let ap_bad = align_pow2(Cursor { pos: 3, limit: 32 }, 3)
+    assert(!ap_bad.ok && ap_bad.next == 3)
+}
+
+fn test_alloc_sizing() -> void {
+    assert(is_valid_frame_align(1))
+    assert(is_valid_frame_align(16))
+    assert(!is_valid_frame_align(0))
+    assert(!is_valid_frame_align(3))
+    assert_eq(align_pad(0, 8), 0)
+    assert_eq(align_pad(5, 8), 3)
+
+    let b1 = bump_aligned(5, 64, 10, 8)
+    assert(b1.ok && b1.aligned_offset == 8 && b1.next_offset == 18)
+    let b_bad_align = bump_aligned(5, 64, 10, 6)
+    assert(!b_bad_align.ok && b_bad_align.next_offset == 5)
+    let r1 = round_up_checked(9, 8, 16)
+    assert(r1.ok && r1.next_offset == 16)
+    let r_bad = round_up_checked(9, 8, 15)
+    assert(!r_bad.ok && r_bad.next_offset == 9)
+
+    let fc = FrameCursor { used: 0, limit: 4294967295, max_align: 1 }
+    let f1 = append_field(fc, 5, 4)
+    assert(f1.ok && f1.field_offset == 0 && f1.next == 5 && f1.max_align == 4)
+    let fc2 = FrameCursor { used: f1.next, limit: fc.limit, max_align: f1.max_align }
+    let f2 = append_field(fc2, 16, 16)
+    assert(f2.ok && f2.field_offset == 16 && f2.next == 32 && f2.max_align == 16)
+    let f_overflow = append_field(FrameCursor { used: 4294967295, limit: 4294967295, max_align: 8 }, 1, 1)
+    assert(!f_overflow.ok)
+
+    let g1 = checked_grow_capacity(8, 12, 64)
+    assert(g1.ok && g1.next_offset == 16)
+    let g_bad = checked_grow_capacity(8, 65, 64)
+    assert(!g_bad.ok)
+
+    let cap = Capacity { capacity: 100, used: 20, free: 80 }
+    let adm = admit(cap, 30)
+    assert(adm.accepted && adm.next.used == 50 && adm.next.free == 50)
+    let adm_bad = admit(adm.next, 51)
+    assert(!adm_bad.accepted && adm_bad.next.used == 50 && adm_bad.next.free == 50)
+    let rel = release(adm.next, 50)
+    assert(rel.accepted && rel.next.used == 0 && rel.next.free == 100)
+    let rel_bad = release(rel.next, 1)
+    assert(!rel_bad.accepted && rel_bad.next.used == 0)
+
+    assert_eq(subtract_charge(10, 4), 6)
+    assert_eq(subtract_charge(10, 12), 0)
+    assert_eq(available(100, 30, 20, 10, 5), 35)
+    assert_eq(available(100, 60, 50, 10, 5), 0)
+}
+
+fn test_gen_handle() -> void {
+    let p_bad = pack_handle(7, 0)
+    assert(!p_bad.ok && p_bad.packed == 0)
+    let p = pack_handle(42, 3)
+    assert(p.ok && p.packed != 0)
+    assert_eq(unpack_index(p.packed), 42)
+    assert_eq(unpack_generation(p.packed), 3)
+    assert(handle_is_active(p.packed))
+    assert(!handle_is_active(0))
+
+    assert_eq(next_generation(1), 2)
+    assert_eq(next_generation(4294967295), 0)
+
+    let s = Slot { index: 42, generation: 3, occupied: true }
+    let h = Handle { index: 42, generation: 3 }
+    assert(validate_slot(s, h))
+    assert(validate_packed(s, p.packed))
+    assert(!aba_rejected_after_recycle(s, h))
+
+    let rem = remove_slot(s, h)
+    assert(rem.accepted && !rem.next.occupied && rem.next.generation == 4)
+    assert(!validate_slot(rem.next, h))
+    let reocc = occupy_slot(rem.next)
+    assert(reocc.accepted && reocc.next.occupied && reocc.next.generation == 4)
+    assert(!validate_slot(reocc.next, h))
+
+    let smax = Slot { index: 1, generation: 4294967295, occupied: true }
+    let hmax = Handle { index: 1, generation: 4294967295 }
+    let rmax = remove_slot(smax, hmax)
+    assert(rmax.accepted && rmax.next.generation == 0 && !rmax.next.occupied)
+    let re_retired = occupy_slot(rmax.next)
+    assert(!re_retired.accepted && !re_retired.next.occupied)
+}
+
+fn test_request_fsm() -> void {
+    assert(is_terminal(RequestState.Finished))
+    assert(!is_terminal(RequestState.Draining))
+    assert(is_cancelling_or_later(RequestState.Cancelling))
+    assert(!is_cancelling_or_later(RequestState.Committing))
+    assert_eq(state_tag(RequestState.Received), 0)
+    assert_eq(state_tag(RequestState.Finished), 7)
+
+    // Exhaustively verify all 64 (from, to) state pairs against SDD-01 §9.2.
+    let mut legal_count: i64 = 0
+    for f in 0..8 {
+        for t in 0..8 {
+            let from_s = state_from_idx(f)
+            let to_s = state_from_idx(t)
+            let expect_ok = expected_legal_edge(f, t)
+            if expect_ok { legal_count = legal_count + 1 }
+            let allowed = request_transition_allowed(from_s, to_s)
+            assert(allowed == expect_ok)
+            let st = step_state(from_s, to_s)
+            assert(st.accepted == expect_ok)
+            if expect_ok {
+                assert(state_tag(st.next) == state_tag(to_s))
+            } else {
+                assert(state_tag(st.next) == state_tag(from_s))
+            }
+        }
+    }
+    assert_eq(legal_count, 13)
+
+    let r0 = new_request_record()
+    assert(r0.state_code == 0 && !r0.published)
+    let c0 = step_cancel(r0)
+    assert(c0.accepted && c0.next.state_code == 5 && c0.next.cancelled)
+    let c1 = step_cancel(c0.next)
+    assert(!c1.accepted && c1.next.cancelled && c1.next.state_code == 5)
+
+    let admitted = RequestRecord {
+        state: RequestState.Admitted, state_code: 1, cancelled: false,
+        snapshot_pinned: false, snapshot_verified: false, published: false,
+    }
+    let pinned_unver = step_pin_snapshot(admitted, false)
+    assert(pinned_unver.accepted && pinned_unver.next.snapshot_pinned && !pinned_unver.next.snapshot_verified)
+    let commit_unver = RequestRecord {
+        state: RequestState.Committing, state_code: 4, cancelled: false,
+        snapshot_pinned: true, snapshot_verified: false, published: false,
+    }
+    assert(!step_publish(commit_unver).accepted)
+    let commit_ver = RequestRecord {
+        state: RequestState.Committing, state_code: 4, cancelled: false,
+        snapshot_pinned: true, snapshot_verified: true, published: false,
+    }
+    let pub_ok = step_publish(commit_ver)
+    assert(pub_ok.accepted && pub_ok.next.published && pub_ok.next.state_code == 6)
+}
+
+fn test_worker_slot_fsm() -> void {
+    let key1 = SlotKey { pool: 1, index: 3, generation: 1 }
+    let s0 = SlotControl {
+        pool: 1, index: 3, phase: SlotPhase.Free, generation: 1,
+        has_owner: false, owner: 0, operation: 0, batch: 0, completion_record: 0,
+        cleanup_armed: false, dispatch_committed: false, retirement_requested: false,
+        child_stopped: false, external_quiesced: false, ownership_reclaimed: false,
+        storage_reset: false, accounting_released: false,
+        borrowers: 0, external_writers: 0,
+    }
+    assert(valid_generation(s0.phase, s0.generation, 1))
+    assert(!valid_generation(SlotPhase.Retired, 1, 1))
+
+    // Reject reservation if stale barrier flags remain set.
+    let dirty_free = SlotControl {
+        pool: 1, index: 3, phase: SlotPhase.Free, generation: 1,
+        has_owner: false, owner: 0, operation: 0, batch: 0, completion_record: 0,
+        cleanup_armed: false, dispatch_committed: false, retirement_requested: false,
+        child_stopped: true, external_quiesced: false, ownership_reclaimed: false,
+        storage_reset: false, accounting_released: false,
+        borrowers: 0, external_writers: 0,
+    }
+    assert(phase_tag(reserve_control(dirty_free, key1, 100, 200, 300).next.phase) == 0)
+
+    let r1 = reserve_control(s0, key1, 100, 200, 300)
+    assert(phase_tag(r1.next.phase) == 1 && r1.next.owner == 100)
+    // Zero double-claim.
+    let dbl = reserve_control(r1.next, key1, 101, 201, 301)
+    assert(phase_tag(dbl.next.phase) == 1 && dbl.next.owner == 100)
+
+    let d1 = commit_dispatch_control(r1.next, key1, 100, 400)
+    assert(phase_tag(d1.next.phase) == 2 && d1.next.dispatch_committed)
+
+    let f1 = complete_or_fault_control(d1.next, key1, 100, false)
+    assert(phase_tag(f1.next.phase) == 3 && !f1.next.retirement_requested)
+
+    let ev_ok = QuiescenceEvidence {
+        request: 100, slot: key1, child_stopped: true, batch_returned: true,
+        external_quiesced: true, ownership_reclaimed: true, storage_reset: true,
+        accounting_released: true, active_borrowers: 0, external_writers: 0,
+    }
+    assert(reusable(ev_ok))
+    // Even with reusable evidence, release MUST reject when authoritative slot barriers are NOT cleared!
+    let rel_missing_barriers = release_control(f1.next, ev_ok)
+    assert(phase_tag(rel_missing_barriers.next.phase) == 3)
+
+    // With all 5 slot barriers cleared, release bumps generation AND resets all barriers to false!
+    let cleared = SlotControl {
+        pool: f1.next.pool, index: f1.next.index, phase: f1.next.phase, generation: f1.next.generation,
+        has_owner: f1.next.has_owner, owner: f1.next.owner, operation: f1.next.operation,
+        batch: f1.next.batch, completion_record: f1.next.completion_record,
+        cleanup_armed: false, dispatch_committed: f1.next.dispatch_committed,
+        retirement_requested: f1.next.retirement_requested,
+        child_stopped: true, external_quiesced: true, ownership_reclaimed: true,
+        storage_reset: true, accounting_released: true,
+        borrowers: 0, external_writers: 0,
+    }
+    let rel_ok = release_control(cleared, ev_ok)
+    assert(phase_tag(rel_ok.next.phase) == 0 && rel_ok.has_reused_key && rel_ok.reused_generation == 2)
+    assert(!rel_ok.next.child_stopped && !rel_ok.next.external_quiesced && !rel_ok.next.ownership_reclaimed && !rel_ok.next.storage_reset && !rel_ok.next.accounting_released)
+
+    // Fault forces retirement on release (and clears barriers).
+    let key2 = SlotKey { pool: 1, index: 3, generation: 2 }
+    let r2 = reserve_control(rel_ok.next, key2, 102, 202, 302)
+    let f2 = complete_or_fault_control(r2.next, key2, 102, true)
+    let cleared2 = SlotControl {
+        pool: f2.next.pool, index: f2.next.index, phase: f2.next.phase, generation: f2.next.generation,
+        has_owner: f2.next.has_owner, owner: f2.next.owner, operation: f2.next.operation,
+        batch: f2.next.batch, completion_record: f2.next.completion_record,
+        cleanup_armed: false, dispatch_committed: f2.next.dispatch_committed,
+        retirement_requested: f2.next.retirement_requested,
+        child_stopped: true, external_quiesced: true, ownership_reclaimed: true,
+        storage_reset: true, accounting_released: true,
+        borrowers: 0, external_writers: 0,
+    }
+    let ev2 = QuiescenceEvidence {
+        request: 102, slot: key2, child_stopped: true, batch_returned: true,
+        external_quiesced: true, ownership_reclaimed: true, storage_reset: true,
+        accounting_released: true, active_borrowers: 0, external_writers: 0,
+    }
+    let ret = release_control(cleared2, ev2)
+    assert(phase_tag(ret.next.phase) == 4 && !ret.has_reused_key)
+    assert(!ret.next.child_stopped && !ret.next.accounting_released)
+    let after_ret = reserve_control(ret.next, key2, 103, 203, 303)
+    assert(phase_tag(after_ret.next.phase) == 4)
+}
+
+fn test_kqex_bounds() -> void {
+    let dc = DirectoryCursor { previous_end: 152, total: 1024 }
+    let s1 = accept_section(dc, 160, 80)
+    assert(s1.accepted && s1.next == 240)
+    let s_overlap = accept_section(DirectoryCursor { previous_end: 240, total: 1024 }, 232, 8)
+    assert(!s_overlap.accepted && s_overlap.next == 240)
+    let s_unalign = accept_section(dc, 156, 8)
+    assert(!s_unalign.accepted)
+    let sp = accept_packed_section(dc, 153, 10)
+    assert(sp.accepted && sp.next == 163)
+
+    assert(valid_element_end(0, 10, 20))
+    assert(!valid_element_end(12, 10, 20))
+    let es = element_span(10, 18, 20)
+    assert(es.ok && es.start == 10 && es.len == 8)
+    assert(!element_span(10, 21, 20).ok)
+    assert(exact_table_size(4, 80, 320))
+    assert(!exact_table_size(4, 79, 320))
+    let te = table_entry_offset(152, 1024, 3, 4, 80)
+    assert(te.ok && te.start == 392 && te.len == 80)
+    assert(!table_entry_offset(152, 1024, 4, 4, 80).ok)
+}
+
+fn test_ag2_reloc_bounds() -> void {
+    let base: u64 = 8589934592
+    assert(arm64_b26_fits(base, base + 134217724))
+    assert(!arm64_b26_fits(base, base + 134217728))
+    assert(arm64_b26_fits(base, base - 134217728))
+    assert(!arm64_b26_fits(base, base - 134217732))
+    assert(!arm64_b26_fits(base, base + 2))
+
+    assert(arm64_b19_fits(base, base + 1048572))
+    assert(!arm64_b19_fits(base, base + 1048576))
+    assert(arm64_b14_fits(base, base - 32768))
+    assert(!arm64_b14_fits(base, base - 32772))
+    assert(arm64_adr21_fits(base, base + 1048575))
+    assert(!arm64_adr21_fits(base, base + 1048576))
+
+    assert(arm64_adrp21_fits(8589934592, 8589934592 + 4294963200))
+    assert(!arm64_adrp21_fits(8589934592, 8589934592 + 4294967296))
+    assert(arm64_page_off12_fits(4096 + 16, 4))
+    assert(!arm64_page_off12_fits(4096 + 10, 4))
+    assert(!arm64_page_off12_fits(4096, 5))
+
+    assert(x64_rel32_fits(base, base + 4 + 2147483647))
+    assert(!x64_rel32_fits(base, base + 4 + 2147483648))
+    assert(x64_rel32_fits(base, base + 4 - 2147483648))
+    assert(!x64_rel32_fits(18446744073709551612, 0))
+
+    assert(patch_fits(64, 60, 4))
+    assert(!patch_fits(64, 61, 4))
+    assert(abs_u32_fits(4294967295))
+    assert(!abs_u32_fits(4294967296))
+    assert(admits_relative(base, base + 4, RelativeRange { unit: 4, negative_units: 8, positive_units: 7 }))
+    assert(admits_relative_spec(base, base + 4, 4, 8, 7))
+}
+
+fn test_ct_fuel_schedule() -> void {
+    let b0 = new_budget(100)
+    assert(has_fuel(b0, 100) && !has_fuel(b0, 101))
+    assert(b0.spent == 0 && b0.reserved == 0)
+    let b_zero = new_budget(0)
+    assert(b_zero.exhausted && !has_fuel(b_zero, 0))
+
+    // Spend 40: spent=40, reserved=0, remaining=60.
+    let s1 = consume_fuel(b0, 40)
+    assert(s1.ok && !s1.exhausted && s1.next.remaining == 60 && s1.next.spent == 40 && s1.next.reserved == 0)
+    let s_exact_bad = consume_exact(s1.next, 70)
+    assert(!s_exact_bad.ok && s_exact_bad.exhausted && s_exact_bad.next.remaining == 60 && s_exact_bad.next.spent == 40)
+
+    // Frame step charges into spent + frame_consumed only.
+    let sched = FuelSchedule { global: s1.next, per_frame_limit: 50, frame_consumed: 0 }
+    let fs1 = charge_frame_step(sched, 30)
+    assert(fs1.ok && fs1.next.frame_consumed == 30 && fs1.next.global.remaining == 30 && fs1.next.global.spent == 70 && fs1.next.global.reserved == 0)
+    let fs_bad = charge_frame_step(fs1.next, 21)
+    assert(!fs_bad.ok && fs_bad.exhausted && fs_bad.next.frame_consumed == 30)
+
+    // Individual child reservation ledger with unique monotonic IDs.
+    let l0 = new_ledger(100)
+    assert(l0.budget.remaining == 100 && l0.budget.spent == 0 && l0.budget.reserved == 0)
+
+    // Reserve Child 1 (share=25, id=1) and Child 2 (share=25, id=2).
+    let r1 = reserve_child(l0, 25)
+    assert(r1.ok && r1.reservation.id == 1 && r1.reservation.share == 25 && r1.reservation.active && !r1.reservation.settled)
+    assert(r1.next.budget.remaining == 75 && r1.next.budget.reserved == 25 && r1.next.budget.spent == 0)
+    assert(!reserve_child(r1.next, 0).ok)
+
+    let r2 = reserve_child(r1.next, 25)
+    assert(r2.ok && r2.reservation.id == 2 && r2.reservation.share == 25 && r2.reservation.active && !r2.reservation.settled)
+    assert(r2.next.budget.remaining == 50 && r2.next.budget.reserved == 50 && r2.next.budget.spent == 0)
+
+    // Fixed 2-slot table rejects a 3rd simultaneous reservation fail-closed.
+    let r3_full = reserve_child(r2.next, 10)
+    assert(!r3_full.ok && r3_full.next.budget.reserved == 50 && r3_full.next.budget.remaining == 50)
+
+    // Reject settling more unused than child's own share.
+    let bad_over = settle_child(r2.next, r1.reservation, 26)
+    assert(!bad_over.ok && bad_over.next.budget.reserved == 50 && bad_over.next.budget.spent == 0)
+
+    // Settle Child 1 ONCE (spent 5, returned 20 unused): remaining=70, spent=5, reserved=25 (Child 2 untouched!).
+    let st1 = settle_child(r2.next, r1.reservation, 20)
+    assert(st1.ok && !st1.reservation.active && st1.reservation.settled)
+    assert(st1.next.budget.remaining == 70 && st1.next.budget.spent == 5 && st1.next.budget.reserved == 25)
+
+    // CRITICAL REGRESSION: Replaying Child 1's STALE original token while Child 2
+    // (same share=25!) is still active MUST be REJECTED and NEVER touch Child 2!
+    let replay1 = settle_child(st1.next, r1.reservation, 20)
+    assert(!replay1.ok && replay1.next.budget.remaining == 70 && replay1.next.budget.spent == 5 && replay1.next.budget.reserved == 25)
+    let replay1_refund = refund_child(st1.next, r1.reservation)
+    assert(!replay1_refund.ok && replay1_refund.next.budget.reserved == 25 && replay1_refund.next.budget.spent == 5)
+    // Re-settling the returned settled token is also rejected.
+    let dbl1 = settle_child(st1.next, st1.reservation, 0)
+    assert(!dbl1.ok && dbl1.next.budget.reserved == 25)
+
+    // Now refund Child 2 cleanly via its own unique token (id=2):
+    // remaining=95, spent=5, reserved=0.
+    let rf2 = refund_child(st1.next, r2.reservation)
+    assert(rf2.ok && rf2.reservation.settled && !rf2.reservation.active)
+    assert(rf2.next.budget.remaining == 95 && rf2.next.budget.spent == 5 && rf2.next.budget.reserved == 0)
+
+    // Replaying Child 2's token is also rejected.
+    let dbl2 = refund_child(rf2.next, r2.reservation)
+    assert(!dbl2.ok && dbl2.next.budget.remaining == 95 && dbl2.next.budget.spent == 5)
+
+    let s_end = consume_fuel(rf2.next.budget, 96)
+    assert(!s_end.ok && s_end.exhausted && s_end.next.remaining == 0 && s_end.next.spent == 100 && s_end.next.reserved == 0)
+}
+
+fn main() -> i64 {
+    test_cursor_bounds()
+    test_alloc_sizing()
+    test_gen_handle()
+    test_request_fsm()
+    test_worker_slot_fsm()
+    test_kqex_bounds()
+    test_ag2_reloc_bounds()
+    test_ct_fuel_schedule()
+    return 0
+}

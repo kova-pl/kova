@@ -1,0 +1,421 @@
+//! Kova 0.5.3 Compiler v2 — Unified CT-JIT / Interpreter Semantic Fuel Accounting
+//! & Monotone Budget Deduction Kernel.
+//!
+//! Separates `spent` fuel from `reserved` child fuel AND tracks individual
+//! outstanding child reservations by monotonically increasing unique identity
+//! inside an authoritative allocation-free `FuelLedger` (2-slot inline table).
+//! Replaying or double-settling Child 1's reservation token is REJECTED
+//! fail-closed and can NEVER consume Child 2's reservation or restore spent fuel.
+package kova.v2.verify_cores.ct_fuel_schedule
+
+pub struct FuelBudget {
+    pub initial: u64,
+    pub remaining: u64,
+    pub spent: u64,
+    pub reserved: u64,
+    pub exhausted: bool,
+}
+
+pub struct FuelStep {
+    pub ok: bool,
+    pub exhausted: bool,
+    pub next: FuelBudget,
+}
+
+pub struct FuelSchedule {
+    pub global: FuelBudget,
+    pub per_frame_limit: u64,
+    pub frame_consumed: u64,
+}
+
+pub struct ScheduleStep {
+    pub ok: bool,
+    pub exhausted: bool,
+    pub next: FuelSchedule,
+}
+
+pub struct ChildReservation {
+    pub id: u64,
+    pub share: u64,
+    pub active: bool,
+    pub settled: bool,
+}
+
+pub struct FuelLedger {
+    pub budget: FuelBudget,
+    pub next_res_id: u64,
+    pub slot0: ChildReservation,
+    pub slot1: ChildReservation,
+}
+
+pub struct ReserveResult {
+    pub ok: bool,
+    pub exhausted: bool,
+    pub next: FuelLedger,
+    pub reservation: ChildReservation,
+}
+
+pub struct SettleResult {
+    pub ok: bool,
+    pub exhausted: bool,
+    pub next: FuelLedger,
+    pub reservation: ChildReservation,
+}
+
+@spec
+fn conserved(b: FuelBudget) -> bool {
+    return b.remaining <= b.initial &&
+        b.spent <= b.initial - b.remaining &&
+        b.reserved == (b.initial - b.remaining) - b.spent &&
+        b.exhausted == (b.remaining == 0)
+}
+
+@spec
+fn slot_valid(r: ChildReservation, next_id: u64) -> bool {
+    return (!r.active || (r.id > 0 && r.id < next_id && r.share > 0 && !r.settled)) &&
+        (!r.settled || !r.active)
+}
+
+@spec
+fn ledger_conserved(l: FuelLedger) -> bool {
+    let s0 = if l.slot0.active { l.slot0.share } else { 0u64 }
+    let s1 = if l.slot1.active { l.slot1.share } else { 0u64 }
+    return conserved(l.budget) &&
+        l.next_res_id >= 1 &&
+        slot_valid(l.slot0, l.next_res_id) &&
+        slot_valid(l.slot1, l.next_res_id) &&
+        (!l.slot0.active || !l.slot1.active || l.slot0.id != l.slot1.id) &&
+        s0 <= l.budget.reserved &&
+        s1 == l.budget.reserved - s0
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn empty_reservation() -> ChildReservation {
+    return ChildReservation { id: 0, share: 0, active: false, settled: false }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result.initial == limit)
+@ensures(result.remaining == limit)
+@ensures(result.spent == 0)
+@ensures(result.reserved == 0)
+@ensures(result.exhausted == (limit == 0))
+@ensures(conserved(result))
+pub fn new_budget(limit: u64) -> FuelBudget {
+    return FuelBudget {
+        initial: limit,
+        remaining: limit,
+        spent: 0,
+        reserved: 0,
+        exhausted: limit == 0,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result.budget.initial == limit && result.budget.remaining == limit && result.budget.exhausted == (limit == 0))
+@ensures(result.budget.spent == 0 && result.next_res_id == 1)
+@ensures(!result.slot0.active && !result.slot1.active && ledger_conserved(result))
+pub fn new_ledger(limit: u64) -> FuelLedger {
+    let b = FuelBudget {
+        initial: limit,
+        remaining: limit,
+        spent: 0,
+        reserved: 0,
+        exhausted: limit == 0,
+    }
+    let e0 = ChildReservation { id: 0, share: 0, active: false, settled: false }
+    let e1 = ChildReservation { id: 0, share: 0, active: false, settled: false }
+    return FuelLedger {
+        budget: b,
+        next_res_id: 1,
+        slot0: e0,
+        slot1: e1,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(conserved(b))
+@ensures(result == (!b.exhausted && required <= b.remaining))
+pub fn has_fuel(b: FuelBudget, required: u64) -> bool {
+    return !b.exhausted && required <= b.remaining
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(conserved(b))
+@ensures(conserved(result.next))
+@ensures(result.next.initial == b.initial)
+@ensures(result.next.reserved == b.reserved)
+@ensures(result.next.remaining <= b.remaining)
+@ensures(result.next.spent >= b.spent)
+@ensures(result.ok == (!b.exhausted && cost <= b.remaining))
+@ensures(result.exhausted == (result.next.remaining == 0))
+@ensures(!result.ok || (result.next.remaining == b.remaining - cost && result.next.spent == b.spent + cost))
+@ensures(result.ok || (result.next.remaining == 0 && result.next.spent == b.initial - b.reserved))
+pub fn consume_fuel(b: FuelBudget, cost: u64) -> FuelStep {
+    if b.exhausted || cost > b.remaining {
+        return FuelStep {
+            ok: false,
+            exhausted: true,
+            next: FuelBudget {
+                initial: b.initial,
+                remaining: 0,
+                spent: b.initial - b.reserved,
+                reserved: b.reserved,
+                exhausted: true,
+            },
+        }
+    }
+    let next_rem = b.remaining - cost
+    let next_spent = b.spent + cost
+    let empty = next_rem == 0
+    return FuelStep {
+        ok: true,
+        exhausted: empty,
+        next: FuelBudget {
+            initial: b.initial,
+            remaining: next_rem,
+            spent: next_spent,
+            reserved: b.reserved,
+            exhausted: empty,
+        },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(conserved(b))
+@ensures(conserved(result.next))
+@ensures(result.next.initial == b.initial)
+@ensures(result.next.reserved == b.reserved)
+@ensures(result.next.remaining <= b.remaining)
+@ensures(result.next.spent >= b.spent)
+@ensures(result.ok == (!b.exhausted && cost <= b.remaining))
+@ensures(result.exhausted == (!result.ok || result.next.remaining == 0))
+@ensures(!result.ok || (result.next.remaining == b.remaining - cost && result.next.spent == b.spent + cost))
+@ensures(result.ok || (result.next.remaining == b.remaining && result.next.spent == b.spent))
+pub fn consume_exact(b: FuelBudget, cost: u64) -> FuelStep {
+    if b.exhausted || cost > b.remaining {
+        return FuelStep { ok: false, exhausted: true, next: b }
+    }
+    let next_rem = b.remaining - cost
+    let next_spent = (b.initial - next_rem) - b.reserved
+    let empty = next_rem == 0
+    return FuelStep {
+        ok: true,
+        exhausted: empty,
+        next: FuelBudget {
+            initial: b.initial,
+            remaining: next_rem,
+            spent: next_spent,
+            reserved: b.reserved,
+            exhausted: empty,
+        },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(conserved(s.global) && s.frame_consumed <= s.per_frame_limit)
+@ensures(result.next.global.initial == s.global.initial)
+@ensures(result.next.global.reserved == s.global.reserved)
+@ensures(result.next.global.remaining <= s.global.remaining)
+@ensures(result.next.global.spent >= s.global.spent)
+@ensures(result.next.global.exhausted == (result.next.global.remaining == 0))
+@ensures(result.next.per_frame_limit == s.per_frame_limit)
+@ensures(result.next.frame_consumed <= s.per_frame_limit)
+@ensures(result.next.frame_consumed >= s.frame_consumed)
+@ensures(result.ok == (!s.global.exhausted && cost <= s.global.remaining && cost <= s.per_frame_limit - s.frame_consumed))
+@ensures(result.ok || (result.next.global.remaining == s.global.remaining && result.next.global.spent == s.global.spent && result.next.frame_consumed == s.frame_consumed && result.exhausted))
+@ensures(!result.ok || (result.next.global.remaining == s.global.remaining - cost && result.next.global.spent == s.global.spent + cost && result.next.frame_consumed == s.frame_consumed + cost))
+pub fn charge_frame_step(s: FuelSchedule, cost: u64) -> ScheduleStep {
+    let frame_room = s.per_frame_limit - s.frame_consumed
+    if s.global.exhausted || cost > s.global.remaining || cost > frame_room {
+        return ScheduleStep { ok: false, exhausted: true, next: s }
+    }
+    let next_rem = s.global.remaining - cost
+    let next_spent = s.global.spent + cost
+    let next_frame = s.frame_consumed + cost
+    let empty = next_rem == 0
+    return ScheduleStep {
+        ok: true,
+        exhausted: empty,
+        next: FuelSchedule {
+            global: FuelBudget {
+                initial: s.global.initial,
+                remaining: next_rem,
+                spent: next_spent,
+                reserved: s.global.reserved,
+                exhausted: empty,
+            },
+            per_frame_limit: s.per_frame_limit,
+            frame_consumed: next_frame,
+        },
+    }
+}
+
+/// Reserve `child_share` into an individual, uniquely identified child slot
+/// (`slot0` or `slot1`) inside `FuelLedger`. Rejects zero share, exhausted
+/// budget, full reservation table, or `next_res_id` overflow.
+/// Split `ledger_conserved(result.next)` across `result.ok` / `!result.ok`
+/// (propositional excluded middle, equivalent to `@ensures(ledger_conserved(result.next))`)
+/// so Z3 `QF_BV` avoids bit-blasting across merged `ret_flag` `ite` muxes.
+@pure
+@no_alloc
+@no_suspend
+@requires(ledger_conserved(l))
+@ensures(!result.ok || ledger_conserved(result.next))
+@ensures(result.ok || ledger_conserved(result.next))
+@ensures(result.next.budget.initial == l.budget.initial)
+@ensures(result.next.budget.spent == l.budget.spent)
+@ensures(result.ok || (result.next.budget.remaining == l.budget.remaining && result.next.budget.reserved == l.budget.reserved && result.next.next_res_id == l.next_res_id))
+@ensures(!result.ok || (result.reservation.active && !result.reservation.settled && result.reservation.id == l.next_res_id && result.reservation.share == child_share))
+@ensures(!result.ok || (result.next.next_res_id == l.next_res_id + 1 && result.next.budget.remaining == l.budget.remaining - child_share && result.next.budget.reserved == l.budget.reserved + child_share))
+@ensures(!result.ok || (if !l.slot0.active { result.next.slot0.active && result.next.slot0.id == l.next_res_id && result.next.slot0.share == child_share } else { result.next.slot1.active && result.next.slot1.id == l.next_res_id && result.next.slot1.share == child_share }))
+pub fn reserve_child(l: FuelLedger, child_share: u64) -> ReserveResult {
+    let none = empty_reservation()
+    if l.budget.exhausted || child_share == 0 || child_share > l.budget.remaining || l.next_res_id == 18446744073709551615u64 {
+        return ReserveResult { ok: false, exhausted: l.budget.exhausted, next: l, reservation: none }
+    }
+    if l.slot0.active && l.slot1.active {
+        return ReserveResult { ok: false, exhausted: false, next: l, reservation: none }
+    }
+    let id = l.next_res_id
+    let token = ChildReservation { id: id, share: child_share, active: true, settled: false }
+    let next_rem = l.budget.remaining - child_share
+    let next_reserved = (l.budget.initial - next_rem) - l.budget.spent
+    let empty = next_rem == 0
+    let next_budget = FuelBudget {
+        initial: l.budget.initial,
+        remaining: next_rem,
+        spent: l.budget.spent,
+        reserved: next_reserved,
+        exhausted: empty,
+    }
+    let next_slot0 = if !l.slot0.active { token } else { l.slot0 }
+    let next_slot1 = if l.slot0.active { token } else { l.slot1 }
+    return ReserveResult {
+        ok: true,
+        exhausted: empty,
+        next: FuelLedger {
+            budget: next_budget,
+            next_res_id: id + 1,
+            slot0: next_slot0,
+            slot1: next_slot1,
+        },
+        reservation: token,
+    }
+}
+
+/// Settle a specific child reservation token by unique `id` ONCE.
+/// Even if a caller replays a stale copy of Child 1's token while Child 2 is
+/// still active, this checks the authoritative slot table in `l`, rejects the
+/// replay fail-closed, and leaves Child 2's slot completely untouched.
+/// `ledger_conserved(result.next)` is split by `result.ok` / `!result.ok`
+/// (excluded middle) so Z3 `QF_BV` avoids bit-blasting across `ret_flag` muxes.
+@pure
+@no_alloc
+@no_suspend
+@requires(ledger_conserved(l))
+@ensures(!result.ok || ledger_conserved(result.next))
+@ensures(result.ok || ledger_conserved(result.next))
+@ensures(result.next.budget.initial == l.budget.initial)
+@ensures(result.next.next_res_id == l.next_res_id)
+@ensures(result.ok || (result.next.budget.remaining == l.budget.remaining && result.next.budget.spent == l.budget.spent && result.next.budget.reserved == l.budget.reserved && result.next.slot0.active == l.slot0.active && result.next.slot1.active == l.slot1.active))
+@ensures(!result.ok || (token.active && !token.settled && token.id > 0 && token.share > 0 && unused <= token.share))
+@ensures(!result.ok || (result.reservation.id == token.id && !result.reservation.active && result.reservation.settled))
+@ensures(!result.ok || (result.next.budget.reserved == l.budget.reserved - token.share && result.next.budget.spent == l.budget.spent + (token.share - unused) && result.next.budget.remaining == l.budget.remaining + unused))
+@ensures(!result.ok || (result.next.budget.exhausted == (result.next.budget.remaining == 0)))
+pub fn settle_child(l: FuelLedger, token: ChildReservation, unused: u64) -> SettleResult {
+    if !token.active || token.settled || token.id == 0 || token.share == 0 || unused > token.share {
+        return SettleResult { ok: false, exhausted: l.budget.exhausted, next: l, reservation: token }
+    }
+    let match0 = l.slot0.active && !l.slot0.settled && l.slot0.id == token.id && l.slot0.share == token.share
+    let match1 = !match0 && l.slot1.active && !l.slot1.settled && l.slot1.id == token.id && l.slot1.share == token.share
+    if !match0 && !match1 {
+        return SettleResult { ok: false, exhausted: l.budget.exhausted, next: l, reservation: token }
+    }
+    let child_spent = token.share - unused
+    let next_rem = l.budget.remaining + unused
+    let next_spent = l.budget.spent + child_spent
+    if next_rem > l.budget.initial || next_spent > l.budget.initial - next_rem {
+        return SettleResult { ok: false, exhausted: l.budget.exhausted, next: l, reservation: token }
+    }
+    let next_reserved = (l.budget.initial - next_rem) - next_spent
+    let done = ChildReservation { id: token.id, share: token.share, active: false, settled: true }
+    let next_slot0 = if match0 { done } else { l.slot0 }
+    let next_slot1 = if match1 { done } else { l.slot1 }
+    let empty = next_rem == 0
+    let next_budget = FuelBudget {
+        initial: l.budget.initial,
+        remaining: next_rem,
+        spent: next_spent,
+        reserved: next_reserved,
+        exhausted: empty,
+    }
+    return SettleResult {
+        ok: true,
+        exhausted: empty,
+        next: FuelLedger { budget: next_budget, next_res_id: l.next_res_id, slot0: next_slot0, slot1: next_slot1 },
+        reservation: done,
+    }
+}
+
+/// Refund 100% of an unsettled child reservation token by unique `id` ONCE
+/// (never touches `spent`, never affects other active child reservations).
+/// `ledger_conserved(result.next)` is split by `result.ok` / `!result.ok`
+/// (excluded middle) so Z3 `QF_BV` avoids bit-blasting across `ret_flag` muxes.
+@pure
+@no_alloc
+@no_suspend
+@requires(ledger_conserved(l))
+@ensures(!result.ok || ledger_conserved(result.next))
+@ensures(result.ok || ledger_conserved(result.next))
+@ensures(result.next.budget.initial == l.budget.initial)
+@ensures(result.next.budget.spent == l.budget.spent)
+@ensures(result.next.next_res_id == l.next_res_id)
+@ensures(result.ok || (result.next.budget.remaining == l.budget.remaining && result.next.budget.reserved == l.budget.reserved && result.next.slot0.active == l.slot0.active && result.next.slot1.active == l.slot1.active))
+@ensures(!result.ok || (result.reservation.id == token.id && !result.reservation.active && result.reservation.settled))
+@ensures(!result.ok || (result.next.budget.reserved == l.budget.reserved - token.share && result.next.budget.remaining == l.budget.remaining + token.share))
+pub fn refund_child(l: FuelLedger, token: ChildReservation) -> SettleResult {
+    if !token.active || token.settled || token.id == 0 || token.share == 0 {
+        return SettleResult { ok: false, exhausted: l.budget.exhausted, next: l, reservation: token }
+    }
+    let match0 = l.slot0.active && !l.slot0.settled && l.slot0.id == token.id && l.slot0.share == token.share
+    let match1 = !match0 && l.slot1.active && !l.slot1.settled && l.slot1.id == token.id && l.slot1.share == token.share
+    if !match0 && !match1 {
+        return SettleResult { ok: false, exhausted: l.budget.exhausted, next: l, reservation: token }
+    }
+    let next_rem = l.budget.remaining + token.share
+    if next_rem > l.budget.initial || l.budget.spent > l.budget.initial - next_rem {
+        return SettleResult { ok: false, exhausted: l.budget.exhausted, next: l, reservation: token }
+    }
+    let next_reserved = (l.budget.initial - next_rem) - l.budget.spent
+    let done = ChildReservation { id: token.id, share: token.share, active: false, settled: true }
+    let next_slot0 = if match0 { done } else { l.slot0 }
+    let next_slot1 = if match1 { done } else { l.slot1 }
+    let next_budget = FuelBudget {
+        initial: l.budget.initial,
+        remaining: next_rem,
+        spent: l.budget.spent,
+        reserved: next_reserved,
+        exhausted: next_rem == 0,
+    }
+    return SettleResult {
+        ok: true,
+        exhausted: next_rem == 0,
+        next: FuelLedger { budget: next_budget, next_res_id: l.next_res_id, slot0: next_slot0, slot1: next_slot1 },
+        reservation: done,
+    }
+}

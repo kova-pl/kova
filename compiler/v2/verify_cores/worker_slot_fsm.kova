@@ -1,0 +1,428 @@
+//! Kova 0.5.3 Compiler v2 — SDD-01 §14.4: WorkerSlot State & Generation
+//! Transition Kernel. Allocation-free transitions enforcing zero double-claim,
+//! ownership & generation checks, authoritative slot cleanup barriers paired
+//! with manager-owned quiescence evidence, barrier reset on generation bump,
+//! and permanent retirement.
+package kova.v2.verify_cores.worker_slot_fsm
+
+pub enum SlotPhase {
+    Free,
+    Reserved,
+    Running,
+    Draining,
+    Retired,
+}
+
+pub enum WorkerError {
+    Ok,
+    WrongPool,
+    InvalidIndex,
+    StaleGeneration,
+    WrongOwner,
+    NotFree,
+    NotReserved,
+    NotRunning,
+    NotDraining,
+    AlreadyRetired,
+    InvalidTransition,
+    UnresolvedCleanup,
+    OutstandingBorrow,
+    OutstandingExternalWrite,
+}
+
+pub struct SlotKey {
+    pub pool: u32,
+    pub index: u32,
+    pub generation: u64,
+}
+
+pub struct SlotControl {
+    pub pool: u32,
+    pub index: u32,
+    pub phase: SlotPhase,
+    pub generation: u64,
+    pub has_owner: bool,
+    pub owner: u64,
+    pub operation: u64,
+    pub batch: u64,
+    pub completion_record: u64,
+    pub cleanup_armed: bool,
+    pub dispatch_committed: bool,
+    pub retirement_requested: bool,
+    pub child_stopped: bool,
+    pub external_quiesced: bool,
+    pub ownership_reclaimed: bool,
+    pub storage_reset: bool,
+    pub accounting_released: bool,
+    pub borrowers: u32,
+    pub external_writers: u32,
+}
+
+pub struct QuiescenceEvidence {
+    pub request: u64,
+    pub slot: SlotKey,
+    pub child_stopped: bool,
+    pub batch_returned: bool,
+    pub external_quiesced: bool,
+    pub ownership_reclaimed: bool,
+    pub storage_reset: bool,
+    pub accounting_released: bool,
+    pub active_borrowers: u32,
+    pub external_writers: u32,
+}
+
+pub struct SlotStep {
+    pub err: WorkerError,
+    pub next: SlotControl,
+    pub has_reused_key: bool,
+    pub reused_generation: u64,
+}
+
+@spec
+fn phase_tag_spec(phase: SlotPhase) -> u8 {
+    return match phase {
+        SlotPhase.Free => 0,
+        SlotPhase.Reserved => 1,
+        SlotPhase.Running => 2,
+        SlotPhase.Draining => 3,
+        SlotPhase.Retired => 4,
+    }
+}
+
+@spec
+fn err_tag_spec(e: WorkerError) -> u8 {
+    return match e {
+        WorkerError.Ok => 0,
+        WorkerError.WrongPool => 1,
+        WorkerError.InvalidIndex => 2,
+        WorkerError.StaleGeneration => 3,
+        WorkerError.WrongOwner => 4,
+        WorkerError.NotFree => 5,
+        WorkerError.NotReserved => 6,
+        WorkerError.NotRunning => 7,
+        WorkerError.NotDraining => 8,
+        WorkerError.AlreadyRetired => 9,
+        WorkerError.InvalidTransition => 10,
+        WorkerError.UnresolvedCleanup => 11,
+        WorkerError.OutstandingBorrow => 12,
+        WorkerError.OutstandingExternalWrite => 13,
+    }
+}
+
+@spec
+fn slot_barriers_cleared(s: SlotControl) -> bool {
+    return s.child_stopped &&
+        s.external_quiesced &&
+        s.ownership_reclaimed &&
+        s.storage_reset &&
+        s.accounting_released
+}
+
+@spec
+fn slot_barriers_reset(s: SlotControl) -> bool {
+    return !s.child_stopped &&
+        !s.external_quiesced &&
+        !s.ownership_reclaimed &&
+        !s.storage_reset &&
+        !s.accounting_released
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == phase_tag_spec(phase) && result <= 4)
+pub fn phase_tag(phase: SlotPhase) -> u8 {
+    return match phase {
+        SlotPhase.Free => 0,
+        SlotPhase.Reserved => 1,
+        SlotPhase.Running => 2,
+        SlotPhase.Draining => 3,
+        SlotPhase.Retired => 4,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (phase_tag_spec(phase) != 4 && current_gen == expected))
+pub fn valid_generation(phase: SlotPhase, current_gen: u64, expected: u64) -> bool {
+    if phase_tag(phase) == 4 {
+        return false
+    }
+    return current_gen == expected
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (ev.child_stopped && ev.batch_returned && ev.external_quiesced && ev.ownership_reclaimed && ev.storage_reset && ev.accounting_released && ev.active_borrowers == 0 && ev.external_writers == 0))
+pub fn reusable(ev: QuiescenceEvidence) -> bool {
+    return ev.child_stopped &&
+        ev.batch_returned &&
+        ev.external_quiesced &&
+        ev.ownership_reclaimed &&
+        ev.storage_reset &&
+        ev.accounting_released &&
+        ev.active_borrowers == 0 &&
+        ev.external_writers == 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(phase_tag_spec(slot.phase) == 0 || err_tag_spec(result.err) != 0)
+@ensures(phase_tag_spec(slot.phase) != 4 || (err_tag_spec(result.err) == 9 || err_tag_spec(result.err) == 1 || err_tag_spec(result.err) == 2))
+@ensures(err_tag_spec(result.err) != 0 || (slot_barriers_reset(slot) && slot.borrowers == 0 && slot.external_writers == 0))
+@ensures(err_tag_spec(result.err) != 0 || (phase_tag_spec(result.next.phase) == 1 && result.next.generation == slot.generation && result.next.has_owner && result.next.owner == request && result.next.cleanup_armed && !result.next.dispatch_committed && slot_barriers_reset(result.next)))
+@ensures(err_tag_spec(result.err) == 0 || (phase_tag_spec(result.next.phase) == phase_tag_spec(slot.phase) && result.next.generation == slot.generation && result.next.has_owner == slot.has_owner && result.next.owner == slot.owner))
+@ensures(err_tag_spec(result.err) != 0 || (slot.pool == expected.pool && slot.index == expected.index && slot.generation == expected.generation))
+pub fn reserve_control(
+    slot: SlotControl,
+    expected: SlotKey,
+    request: u64,
+    operation: u64,
+    completion: u64
+) -> SlotStep {
+    if slot.pool != expected.pool {
+        return SlotStep { err: WorkerError.WrongPool, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.index != expected.index {
+        return SlotStep { err: WorkerError.InvalidIndex, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    let pt = phase_tag(slot.phase)
+    if pt == 4 {
+        return SlotStep { err: WorkerError.AlreadyRetired, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if pt != 0 {
+        return SlotStep { err: WorkerError.NotFree, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.generation != expected.generation {
+        return SlotStep { err: WorkerError.StaleGeneration, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.borrowers != 0 {
+        return SlotStep { err: WorkerError.OutstandingBorrow, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.external_writers != 0 {
+        return SlotStep { err: WorkerError.OutstandingExternalWrite, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.child_stopped || slot.external_quiesced || slot.ownership_reclaimed || slot.storage_reset || slot.accounting_released {
+        return SlotStep { err: WorkerError.UnresolvedCleanup, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    let next = SlotControl {
+        pool: slot.pool,
+        index: slot.index,
+        phase: SlotPhase.Reserved,
+        generation: slot.generation,
+        has_owner: true,
+        owner: request,
+        operation: operation,
+        batch: slot.batch,
+        completion_record: completion,
+        cleanup_armed: true,
+        dispatch_committed: false,
+        retirement_requested: slot.retirement_requested,
+        child_stopped: false,
+        external_quiesced: false,
+        ownership_reclaimed: false,
+        storage_reset: false,
+        accounting_released: false,
+        borrowers: 0,
+        external_writers: 0,
+    }
+    return SlotStep { err: WorkerError.Ok, next: next, has_reused_key: false, reused_generation: 0 }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(phase_tag_spec(slot.phase) == 1 || err_tag_spec(result.err) != 0)
+@ensures(err_tag_spec(result.err) != 0 || (phase_tag_spec(result.next.phase) == 2 && result.next.generation == slot.generation && result.next.dispatch_committed && !result.next.cleanup_armed && result.next.batch == batch))
+@ensures(err_tag_spec(result.err) == 0 || (phase_tag_spec(result.next.phase) == phase_tag_spec(slot.phase) && result.next.generation == slot.generation && result.next.dispatch_committed == slot.dispatch_committed))
+@ensures(err_tag_spec(result.err) != 0 || (slot.pool == key.pool && slot.index == key.index && slot.generation == key.generation && slot.has_owner && slot.owner == request))
+pub fn commit_dispatch_control(
+    slot: SlotControl,
+    key: SlotKey,
+    request: u64,
+    batch: u64
+) -> SlotStep {
+    if slot.pool != key.pool {
+        return SlotStep { err: WorkerError.WrongPool, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.index != key.index {
+        return SlotStep { err: WorkerError.InvalidIndex, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if !valid_generation(slot.phase, slot.generation, key.generation) {
+        return SlotStep { err: WorkerError.StaleGeneration, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if !slot.has_owner || slot.owner != request {
+        return SlotStep { err: WorkerError.WrongOwner, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if phase_tag(slot.phase) != 1 {
+        return SlotStep { err: WorkerError.NotReserved, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if !slot.cleanup_armed || slot.dispatch_committed {
+        return SlotStep { err: WorkerError.InvalidTransition, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    let next = SlotControl {
+        pool: slot.pool,
+        index: slot.index,
+        phase: SlotPhase.Running,
+        generation: slot.generation,
+        has_owner: slot.has_owner,
+        owner: slot.owner,
+        operation: slot.operation,
+        batch: batch,
+        completion_record: slot.completion_record,
+        cleanup_armed: false,
+        dispatch_committed: true,
+        retirement_requested: slot.retirement_requested,
+        child_stopped: slot.child_stopped,
+        external_quiesced: slot.external_quiesced,
+        ownership_reclaimed: slot.ownership_reclaimed,
+        storage_reset: slot.storage_reset,
+        accounting_released: slot.accounting_released,
+        borrowers: slot.borrowers,
+        external_writers: slot.external_writers,
+    }
+    return SlotStep { err: WorkerError.Ok, next: next, has_reused_key: false, reused_generation: 0 }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(err_tag_spec(result.err) != 0 || (phase_tag_spec(result.next.phase) == 3 && result.next.generation == slot.generation && result.next.retirement_requested == (slot.retirement_requested || faulted)))
+@ensures(err_tag_spec(result.err) == 0 || (phase_tag_spec(result.next.phase) == phase_tag_spec(slot.phase) && result.next.generation == slot.generation && result.next.retirement_requested == slot.retirement_requested))
+@ensures(phase_tag_spec(slot.phase) != 4 || err_tag_spec(result.err) != 0)
+@ensures(phase_tag_spec(slot.phase) != 0 || err_tag_spec(result.err) != 0)
+pub fn complete_or_fault_control(
+    slot: SlotControl,
+    key: SlotKey,
+    request: u64,
+    faulted: bool
+) -> SlotStep {
+    if slot.pool != key.pool {
+        return SlotStep { err: WorkerError.WrongPool, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.index != key.index {
+        return SlotStep { err: WorkerError.InvalidIndex, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if !valid_generation(slot.phase, slot.generation, key.generation) {
+        return SlotStep { err: WorkerError.StaleGeneration, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if !slot.has_owner || slot.owner != request {
+        return SlotStep { err: WorkerError.WrongOwner, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    let pt = phase_tag(slot.phase)
+    if pt != 1 && pt != 2 {
+        return SlotStep { err: WorkerError.InvalidTransition, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    let next = SlotControl {
+        pool: slot.pool,
+        index: slot.index,
+        phase: SlotPhase.Draining,
+        generation: slot.generation,
+        has_owner: slot.has_owner,
+        owner: slot.owner,
+        operation: slot.operation,
+        batch: slot.batch,
+        completion_record: slot.completion_record,
+        cleanup_armed: false,
+        dispatch_committed: slot.dispatch_committed,
+        retirement_requested: slot.retirement_requested || faulted,
+        child_stopped: slot.child_stopped,
+        external_quiesced: slot.external_quiesced,
+        ownership_reclaimed: slot.ownership_reclaimed,
+        storage_reset: slot.storage_reset,
+        accounting_released: slot.accounting_released,
+        borrowers: slot.borrowers,
+        external_writers: slot.external_writers,
+    }
+    return SlotStep { err: WorkerError.Ok, next: next, has_reused_key: false, reused_generation: 0 }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(phase_tag_spec(slot.phase) == 3 || err_tag_spec(result.err) != 0)
+@ensures(err_tag_spec(result.err) != 0 || (slot.borrowers == 0 && slot.external_writers == 0 && reusable(ev) && slot_barriers_cleared(slot)))
+@ensures(err_tag_spec(result.err) != 0 || (!result.next.has_owner && !result.next.cleanup_armed && !result.next.dispatch_committed && slot_barriers_reset(result.next) && result.next.borrowers == 0 && result.next.external_writers == 0))
+@ensures(err_tag_spec(result.err) != 0 || (slot.retirement_requested || slot.generation == 18446744073709551615u64) || (phase_tag_spec(result.next.phase) == 0 && result.next.generation == slot.generation + 1 && result.has_reused_key && result.reused_generation == slot.generation + 1))
+@ensures(err_tag_spec(result.err) != 0 || (!slot.retirement_requested && slot.generation < 18446744073709551615u64) || (phase_tag_spec(result.next.phase) == 4 && !result.has_reused_key))
+@ensures(err_tag_spec(result.err) == 0 || (phase_tag_spec(result.next.phase) == phase_tag_spec(slot.phase) && result.next.generation == slot.generation && result.next.has_owner == slot.has_owner))
+pub fn release_control(slot: SlotControl, ev: QuiescenceEvidence) -> SlotStep {
+    let key = ev.slot
+    if slot.pool != key.pool {
+        return SlotStep { err: WorkerError.WrongPool, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.index != key.index {
+        return SlotStep { err: WorkerError.InvalidIndex, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if !slot.has_owner || slot.owner != ev.request {
+        return SlotStep { err: WorkerError.WrongOwner, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if phase_tag(slot.phase) != 3 {
+        return SlotStep { err: WorkerError.NotDraining, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.generation != key.generation {
+        return SlotStep { err: WorkerError.StaleGeneration, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.borrowers != 0 {
+        return SlotStep { err: WorkerError.OutstandingBorrow, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.external_writers != 0 {
+        return SlotStep { err: WorkerError.OutstandingExternalWrite, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if !reusable(ev) {
+        return SlotStep { err: WorkerError.UnresolvedCleanup, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if !slot.child_stopped || !slot.external_quiesced || !slot.ownership_reclaimed || !slot.storage_reset || !slot.accounting_released {
+        return SlotStep { err: WorkerError.UnresolvedCleanup, next: slot, has_reused_key: false, reused_generation: 0 }
+    }
+    if slot.retirement_requested || slot.generation == 18446744073709551615u64 {
+        let retired = SlotControl {
+            pool: slot.pool,
+            index: slot.index,
+            phase: SlotPhase.Retired,
+            generation: slot.generation,
+            has_owner: false,
+            owner: 0,
+            operation: 0,
+            batch: 0,
+            completion_record: 0,
+            cleanup_armed: false,
+            dispatch_committed: false,
+            retirement_requested: true,
+            child_stopped: false,
+            external_quiesced: false,
+            ownership_reclaimed: false,
+            storage_reset: false,
+            accounting_released: false,
+            borrowers: 0,
+            external_writers: 0,
+        }
+        return SlotStep { err: WorkerError.Ok, next: retired, has_reused_key: false, reused_generation: 0 }
+    }
+    let next_gen = slot.generation + 1
+    let freed = SlotControl {
+        pool: slot.pool,
+        index: slot.index,
+        phase: SlotPhase.Free,
+        generation: next_gen,
+        has_owner: false,
+        owner: 0,
+        operation: 0,
+        batch: 0,
+        completion_record: 0,
+        cleanup_armed: false,
+        dispatch_committed: false,
+        retirement_requested: false,
+        child_stopped: false,
+        external_quiesced: false,
+        ownership_reclaimed: false,
+        storage_reset: false,
+        accounting_released: false,
+        borrowers: 0,
+        external_writers: 0,
+    }
+    return SlotStep { err: WorkerError.Ok, next: freed, has_reused_key: true, reused_generation: next_gen }
+}
