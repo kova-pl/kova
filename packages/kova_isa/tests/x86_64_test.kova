@@ -1,0 +1,373 @@
+//! x86_64 emitter golden encoding tests (cross-checked with clang/objdump).
+
+package tests.x86_64
+
+import x.isa.{
+    EAX, EBX, ECX, Gpr32, Gpr64, IsaError, Mem, R10, RAX, RBP, RBX, RCX, RDI,
+    RDX, R11, R12, R13, R8, R9, RSI, RSP, X64Cond, X64Emitter, XMM0, XMM1,
+    XMM10, XMM11, XMM2, XMM3, XMM4, XMM5, XMM8, XMM9, Xmm,
+}
+
+fn assert_bytes_at(actual: []u8, offset: i64, expected: []u8) -> void {
+    assert(offset >= 0)
+    assert(actual.len() >= offset + expected.len())
+    let mut index: i64 = 0
+    while index < expected.len() {
+        assert_eq(actual[offset + index], expected[index])
+        index += 1
+    }
+}
+
+@test("x86_64 move and addressing encodings match golden bytes")
+fn test_x64_move_golden() -> void {
+    let mut emitter = X64Emitter.with_capacity(256) catch {
+        assert_msg(false, "emitter allocation")
+        return
+    }
+    assert(emitter.mov_rr(R10, R9).is_ok())
+    assert(emitter.mov_rr(EBX, EAX).is_ok())
+    assert(emitter.mov_rr(RBX, RAX).is_ok())
+    assert(emitter.mov_ri64(RAX, 0).is_ok())
+    assert(emitter.mov_ri64(RAX, 0x1122334455667788).is_ok())
+    assert(emitter.mov_ri64(R8, 0x7fffffff).is_ok())
+    assert(emitter.mov_ri64(RAX, -1).is_ok())
+    let indexed4 = Mem.indexed(RDI, RSI, 4, 0) catch {
+        assert_msg(false, "indexed4")
+        return
+    }
+    assert(emitter.mov_rm(RAX, indexed4).is_ok())
+    assert(emitter.mov_mr(Mem.at(RDI, 16), RAX).is_ok())
+    let indexed8 = Mem.indexed(RDI, RSI, 8, 24) catch {
+        assert_msg(false, "indexed8")
+        return
+    }
+    assert(emitter.lea(R9, indexed8).is_ok())
+    assert(emitter.mov_rm(RAX, Mem.at(RSP, 0)).is_ok())
+    assert(emitter.mov_rm(RAX, Mem.at(RBP, 0)).is_ok())
+    assert(emitter.mov_rm(R8, Mem.at(R12, 8)).is_ok())
+    assert(emitter.mov_mr(Mem.at(R13, -8), R11).is_ok())
+    assert(emitter.push(R12).is_ok())
+    assert(emitter.pop(R13).is_ok())
+    let image = emitter.finish() catch {
+        assert_msg(false, "finish")
+        return
+    }
+    let bytes = image.bytes()
+    assert_bytes_at(bytes, 0, [0x4d, 0x89, 0xca])
+    assert_bytes_at(bytes, 3, [0x89, 0xc3])
+    assert_bytes_at(bytes, 5, [0x48, 0x89, 0xc3])
+    // Flag-preserving `mov eax, 0` (5 bytes, zero-extends to rax without clobbering EFLAGS).
+    assert_bytes_at(bytes, 8, [0xb8, 0x00, 0x00, 0x00, 0x00])
+    assert_bytes_at(bytes, 13, [0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
+    assert_bytes_at(bytes, 23, [0x41, 0xb8, 0xff, 0xff, 0xff, 0x7f])
+    assert_bytes_at(bytes, 29, [0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff])
+    assert_bytes_at(bytes, 36, [0x48, 0x8b, 0x04, 0xb7])
+    assert_bytes_at(bytes, 40, [0x48, 0x89, 0x47, 0x10])
+    assert_bytes_at(bytes, 44, [0x4c, 0x8d, 0x4c, 0xf7, 0x18])
+    assert_bytes_at(bytes, 49, [0x48, 0x8b, 0x04, 0x24])
+    assert_bytes_at(bytes, 53, [0x48, 0x8b, 0x45, 0x00])
+    assert_bytes_at(bytes, 57, [0x4d, 0x8b, 0x44, 0x24, 0x08])
+    assert_bytes_at(bytes, 62, [0x4d, 0x89, 0x5d, 0xf8])
+    assert_bytes_at(bytes, 66, [0x41, 0x54])
+    assert_bytes_at(bytes, 68, [0x41, 0x5d])
+}
+
+@test("x86_64 ALU immediate and shift encodings match golden bytes")
+fn test_x64_alu_golden() -> void {
+    let mut emitter = X64Emitter.with_capacity(256) catch {
+        assert_msg(false, "emitter allocation")
+        return
+    }
+    assert(emitter.add(RAX, RCX).is_ok())
+    assert(emitter.sub(EAX, ECX).is_ok())
+    assert(emitter.imul(RAX, RDX).is_ok())
+    assert(emitter.idiv(RCX).is_ok())
+    assert(emitter.and(RAX, RCX).is_ok())
+    assert(emitter.or(RAX, RCX).is_ok())
+    assert(emitter.xor(RAX, RCX).is_ok())
+    assert(emitter.shl(RAX, 3).is_ok())
+    assert(emitter.shr(EAX, 1).is_ok())
+    assert(emitter.sar(RAX, 2).is_ok())
+    assert(emitter.cmp(RAX, RCX).is_ok())
+    assert(emitter.cmp_imm(RAX, 7).is_ok())
+    assert(emitter.test(RAX, RCX).is_ok())
+    assert(emitter.add_imm(R10, 0x1234).is_ok())
+    assert(emitter.sub_imm(EAX, 5).is_ok())
+    assert(emitter.and_imm(R9, 0xff).is_ok())
+    assert(emitter.or_imm(RAX, -1).is_ok())
+    assert(emitter.xor_imm(RAX, 0x1234).is_ok())
+    assert(emitter.test_imm(RAX, 0x1234).is_ok())
+    assert(emitter.imul_imm(RDX, RAX, 7).is_ok())
+    assert(emitter.shl_cl(RAX).is_ok())
+    assert(emitter.shr_cl(EAX).is_ok())
+    assert(emitter.sar_cl(RAX).is_ok())
+    let image = emitter.finish() catch {
+        assert_msg(false, "finish")
+        return
+    }
+    let bytes = image.bytes()
+    assert_bytes_at(bytes, 0, [0x48, 0x01, 0xc8])
+    assert_bytes_at(bytes, 3, [0x29, 0xc8])
+    assert_bytes_at(bytes, 5, [0x48, 0x0f, 0xaf, 0xc2])
+    assert_bytes_at(bytes, 9, [0x48, 0x99, 0x48, 0xf7, 0xf9])
+    assert_bytes_at(bytes, 14, [0x48, 0x21, 0xc8])
+    assert_bytes_at(bytes, 17, [0x48, 0x09, 0xc8])
+    assert_bytes_at(bytes, 20, [0x48, 0x31, 0xc8])
+    assert_bytes_at(bytes, 23, [0x48, 0xc1, 0xe0, 0x03])
+    assert_bytes_at(bytes, 27, [0xd1, 0xe8])
+    assert_bytes_at(bytes, 29, [0x48, 0xc1, 0xf8, 0x02])
+    assert_bytes_at(bytes, 33, [0x48, 0x39, 0xc8])
+    assert_bytes_at(bytes, 36, [0x48, 0x83, 0xf8, 0x07])
+    assert_bytes_at(bytes, 40, [0x48, 0x85, 0xc8])
+    assert_bytes_at(bytes, 43, [0x49, 0x81, 0xc2, 0x34, 0x12, 0x00, 0x00])
+    assert_bytes_at(bytes, 50, [0x83, 0xe8, 0x05])
+    assert_bytes_at(bytes, 53, [0x49, 0x81, 0xe1, 0xff, 0x00, 0x00, 0x00])
+    assert_bytes_at(bytes, 60, [0x48, 0x83, 0xc8, 0xff])
+    assert_bytes_at(bytes, 64, [0x48, 0x35, 0x34, 0x12, 0x00, 0x00])
+    assert_bytes_at(bytes, 70, [0x48, 0xa9, 0x34, 0x12, 0x00, 0x00])
+    assert_bytes_at(bytes, 76, [0x48, 0x6b, 0xd0, 0x07])
+    assert_bytes_at(bytes, 80, [0x48, 0xd3, 0xe0])
+    assert_bytes_at(bytes, 83, [0xd3, 0xe8])
+    assert_bytes_at(bytes, 85, [0x48, 0xd3, 0xf8])
+}
+
+@test("x86_64 branches, RIP-relative fixups, and traps resolve labels")
+fn test_x64_branches_and_rip() -> void {
+    let mut branches = X64Emitter.with_capacity(128) catch {
+        assert_msg(false, "branch emitter")
+        return
+    }
+    let target = branches.new_label()
+    assert(branches.jmp(target).is_ok())
+    assert(branches.jcc(X64Cond.E, target).is_ok())
+    assert(branches.call_rel32(target).is_ok())
+    assert(branches.call_r(R11).is_ok())
+    assert(branches.jmp_r(RAX).is_ok())
+    assert(branches.ret().is_ok())
+    assert(branches.nop().is_ok())
+    assert(branches.int3().is_ok())
+    assert(branches.bind_label(target).is_ok())
+    assert(branches.nop().is_ok())
+    let image = branches.finish() catch {
+        assert_msg(false, "branch finish")
+        return
+    }
+    assert(image.is_fully_resolved())
+    let bytes = image.bytes()
+    assert_bytes_at(bytes, 0, [0xe9, 0x13, 0x00, 0x00, 0x00])
+    assert_bytes_at(bytes, 5, [0x0f, 0x84, 0x0d, 0x00, 0x00, 0x00])
+    assert_bytes_at(bytes, 11, [0xe8, 0x08, 0x00, 0x00, 0x00])
+    assert_bytes_at(bytes, 16, [0x41, 0xff, 0xd3])
+    assert_bytes_at(bytes, 19, [0xff, 0xe0])
+    assert_bytes_at(bytes, 21, [0xc3])
+    assert_bytes_at(bytes, 22, [0x90])
+    assert_bytes_at(bytes, 23, [0xcc])
+    assert_bytes_at(bytes, 24, [0x90])
+
+    let mut rip = X64Emitter.with_capacity(128) catch {
+        assert_msg(false, "rip emitter")
+        return
+    }
+    let data = rip.new_label()
+    assert(rip.lea_rip(RAX, data, 0).is_ok())
+    assert(rip.mov_rm_rip(RCX, data, 0).is_ok())
+    assert(rip.mov_mr_rip(data, RDX, 0).is_ok())
+    assert(rip.bind_label(data).is_ok())
+    assert(rip.nop().is_ok())
+    let rip_image = rip.finish() catch {
+        assert_msg(false, "rip finish")
+        return
+    }
+    let rip_bytes = rip_image.bytes()
+    assert_bytes_at(rip_bytes, 0, [0x48, 0x8d, 0x05, 0x0e, 0x00, 0x00, 0x00])
+    assert_bytes_at(rip_bytes, 7, [0x48, 0x8b, 0x0d, 0x07, 0x00, 0x00, 0x00])
+    assert_bytes_at(rip_bytes, 14, [0x48, 0x89, 0x15, 0x00, 0x00, 0x00, 0x00])
+    assert_bytes_at(rip_bytes, 21, [0x90])
+}
+
+@test("x86_64 validation rejects invalid registers, offsets, ranges, and labels")
+fn test_x64_validation() -> void {
+    let mut bounded = X64Emitter.with_capacity(1) catch {
+        assert_msg(false, "bounded")
+        return
+    }
+    assert(bounded.nop().is_ok())
+    match bounded.nop() {
+        Ok(_) => assert_msg(false, "expected BufferLimit"),
+        Err(err) => assert(err == IsaError.BufferLimit),
+    }
+
+    let mut emitter = X64Emitter.new()
+    match emitter.mov_rr(Gpr64 { raw: 16 }, RAX) {
+        Ok(_) => assert_msg(false, "invalid gpr64"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.mov_rr(Gpr32 { raw: 16 }, EAX) {
+        Ok(_) => assert_msg(false, "invalid gpr32"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match Mem.indexed(RDI, RSI, 3, 0) {
+        Ok(_) => assert_msg(false, "invalid scale"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    let bad_index = Mem.indexed(RDI, RSP, 1, 0) catch {
+        assert_msg(false, "bad index construction")
+        return
+    }
+    match emitter.mov_rm(RAX, bad_index) {
+        Ok(_) => assert_msg(false, "rsp index must fail"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.mov_rm(RAX, Mem.at(RDI, 2147483648)) {
+        Ok(_) => assert_msg(false, "displacement overflow"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.add_imm(RAX, 2147483648) {
+        Ok(_) => assert_msg(false, "immediate out of range"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.test_imm(RAX, 2147483648) {
+        Ok(_) => assert_msg(false, "test immediate out of range"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.shl(RAX, 64) {
+        Ok(_) => assert_msg(false, "shift out of range"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.shr(EAX, 32) {
+        Ok(_) => assert_msg(false, "32-bit shift out of range"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.imul_imm(RAX, RCX, 2147483648) {
+        Ok(_) => assert_msg(false, "imul immediate out of range"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+
+    let mut other = X64Emitter.new()
+    let foreign = other.new_label()
+    let before = emitter.len()
+    match emitter.jmp(foreign) {
+        Ok(_) => assert_msg(false, "foreign branch label"),
+        Err(err) => assert(err == IsaError.InvalidLabel),
+    }
+    assert_eq(emitter.len(), before)
+
+    let unresolved = emitter.new_label()
+    assert(emitter.call_rel32(unresolved).is_ok())
+    match emitter.finish() {
+        Ok(_) => assert_msg(false, "unresolved branch label"),
+        Err(err) => assert(err == IsaError.UnresolvedLabel),
+    }
+}
+
+@test("x86_64 SSE2 scalar encodings match golden bytes")
+fn test_x64_sse2_golden() -> void {
+    let mut emitter = X64Emitter.with_capacity(256) catch {
+        assert_msg(false, "emitter allocation")
+        return
+    }
+    assert(emitter.addsd(XMM0, XMM1).is_ok())
+    assert(emitter.subsd(XMM3, XMM2).is_ok())
+    assert(emitter.mulsd(XMM8, XMM9).is_ok())
+    assert(emitter.divsd(XMM10, XMM11).is_ok())
+    assert(emitter.ucomisd(XMM4, XMM5).is_ok())
+    assert(emitter.cvtsi2sd(XMM0, RAX).is_ok())
+    assert(emitter.cvtsi2sd(XMM10, ECX).is_ok())
+    assert(emitter.cvttsd2si(EAX, XMM1).is_ok())
+    assert(emitter.cvttsd2si(RAX, XMM3).is_ok())
+    assert(emitter.cvttsd2si(R8, XMM9).is_ok())
+    let image = emitter.finish() catch {
+        assert_msg(false, "finish")
+        return
+    }
+    let bytes = image.bytes()
+    assert_bytes_at(bytes, 0, [0xf2, 0x0f, 0x58, 0xc1])
+    assert_bytes_at(bytes, 4, [0xf2, 0x0f, 0x5c, 0xda])
+    assert_bytes_at(bytes, 8, [0xf2, 0x45, 0x0f, 0x59, 0xc1])
+    assert_bytes_at(bytes, 13, [0xf2, 0x45, 0x0f, 0x5e, 0xd3])
+    assert_bytes_at(bytes, 18, [0x66, 0x0f, 0x2e, 0xe5])
+    assert_bytes_at(bytes, 22, [0xf2, 0x48, 0x0f, 0x2a, 0xc0])
+    assert_bytes_at(bytes, 27, [0xf2, 0x44, 0x0f, 0x2a, 0xd1])
+    assert_bytes_at(bytes, 32, [0xf2, 0x0f, 0x2c, 0xc1])
+    assert_bytes_at(bytes, 36, [0xf2, 0x48, 0x0f, 0x2c, 0xc3])
+    assert_bytes_at(bytes, 41, [0xf2, 0x4d, 0x0f, 0x2c, 0xc1])
+
+    let mut bad = X64Emitter.new()
+    match bad.addsd(Xmm { raw: 16 }, XMM0) {
+        Ok(_) => assert_msg(false, "invalid xmm destination"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match bad.cvtsi2sd(Xmm { raw: 16 }, RAX) {
+        Ok(_) => assert_msg(false, "invalid xmm destination"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match bad.cvttsd2si(Gpr64 { raw: 16 }, XMM0) {
+        Ok(_) => assert_msg(false, "invalid gpr destination"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+}
+
+@test("x86_64 R1 regressions: flag-preserving zero, idiv RDX, atomic emit")
+fn test_x64_r1_regressions() -> void {
+    // 1. Explicit XOR-zero helper emits `xor eax, eax` / `xor r8d, r8d`.
+    let mut emitter = X64Emitter.with_capacity(64) catch {
+        assert_msg(false, "emitter allocation")
+        return
+    }
+    assert(emitter.zero_reg_clobber_flags(RAX).is_ok())
+    assert(emitter.zero_reg_clobber_flags(R8).is_ok())
+    assert(emitter.mov_ri64(R8, 0).is_ok())
+    // 2. idiv rejects RDX/EDX without emitting CQO/CDQ.
+    let before_idiv = emitter.len()
+    match emitter.idiv(RDX) {
+        Ok(_) => assert_msg(false, "idiv(RDX) must fail"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    assert_eq(emitter.len(), before_idiv)
+    // Raw cqo + idiv_raw remain available.
+    assert(emitter.cqo().is_ok())
+    assert(emitter.idiv_raw(RCX).is_ok())
+    assert(emitter.cdq().is_ok())
+    assert(emitter.idiv_raw(ECX).is_ok())
+    let image = emitter.finish() catch {
+        assert_msg(false, "finish")
+        return
+    }
+    let bytes = image.bytes()
+    assert_bytes_at(bytes, 0, [0x31, 0xc0])
+    assert_bytes_at(bytes, 2, [0x45, 0x31, 0xc0])
+    assert_bytes_at(bytes, 5, [0x41, 0xb8, 0x00, 0x00, 0x00, 0x00])
+    assert_bytes_at(bytes, 11, [0x48, 0x99, 0x48, 0xf7, 0xf9])
+    assert_bytes_at(bytes, 16, [0x99, 0xf7, 0xf9])
+
+    // 3. Failed jmp emits zero partial bytes and zero relocations.
+    let mut tiny = X64Emitter.with_capacity(1) catch {
+        assert_msg(false, "tiny emitter allocation")
+        return
+    }
+    let target = tiny.new_label()
+    match tiny.jmp(target) {
+        Ok(_) => assert_msg(false, "jmp must fail in 1-byte buffer"),
+        Err(err) => assert(err == IsaError.BufferLimit),
+    }
+    assert_eq(tiny.len(), 0)
+    let tiny_img = tiny.finish() catch {
+        assert_msg(false, "tiny finish")
+        return
+    }
+    assert_eq(tiny_img.len(), 0)
+    assert_eq(tiny_img.relocation_count(), 0)
+
+    // 4. Crossing initial 256-byte Vec backing allocation reserves atomically before emitting.
+    let mut grow = X64Emitter.with_capacity(512) catch {
+        assert_msg(false, "grow emitter allocation")
+        return
+    }
+    let mut pad: i64 = 0
+    while pad < 255 {
+        assert(grow.nop().is_ok())
+        pad += 1
+    }
+    assert(grow.mov_ri64(RAX, 0).is_ok())
+    assert_eq(grow.len(), 260)
+}

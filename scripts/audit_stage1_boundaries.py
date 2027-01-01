@@ -652,13 +652,39 @@ def layering_violations(root):
     )
 
 
+def external_foundation_violations(root):
+    """Enforce closed allowlist for external `packages/kova_isa` L1 foundations."""
+    isa_dir = root / "packages/kova_isa/x/isa"
+    if not isa_dir.is_dir():
+        return []
+    import importlib.util
+
+    audit_path = Path(__file__).resolve().parent / "audit_isa_boundaries.py"
+    spec = importlib.util.spec_from_file_location("audit_isa_boundaries", audit_path)
+    if spec is None or spec.loader is None:
+        return []
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    report = module.audit(root)
+    return [
+        {
+            "layer": "x.isa",
+            "module": violation.get("file", "packages/kova_isa"),
+            "import": "",
+            "line": violation.get("line", 1),
+            "reason": violation.get("detail", violation.get("kind", "isa boundary violation")),
+        }
+        for violation in report["violations"]
+    ]
+
+
 def audit(root):
     root = root.resolve()
     modules, graph, facts = stage1_graph(root)
     facades = detect_facades(graph, facts)
     cycles = import_cycles(graph)
     inversions = facade_inversions(graph, facades)
-    layering = layering_violations(root)
+    layering = layering_violations(root) + external_foundation_violations(root)
     pkg_violations = package_layer_violations(graph)
     banned = banned_legacy_files(root)
     pkg_counts = {name: 0 for name in PACKAGE_LAYER_NAMES}

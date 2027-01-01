@@ -1,0 +1,684 @@
+//! L2 public code-buffer contracts: buffer-scoped labels, checked relocation
+//! resolution (delegating all bit-field math to L1 `fixup.kova`), and finalized
+//! code images.
+
+package x.isa
+
+import std.collections.{Vec}
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_resource_next_incarnation() -> u64
+
+pub const DEFAULT_CODE_CAPACITY: i64 = 65536
+
+@no_alloc
+@no_suspend
+fn next_buffer_id() -> u64 {
+    let id = unsafe { keel_resource_next_incarnation() }
+    if id == 0 { return 1 }
+    return id
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct Label {
+    buffer_id: u64,
+    id: u32,
+}
+
+impl Label {
+    @no_alloc
+    @no_suspend
+    pub fn buffer_id(self) -> u64 {
+        return self.buffer_id
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn id(self) -> u32 {
+        return self.id
+    }
+}
+
+@derive(BitwiseCopy)
+struct LabelState {
+    bound: bool,
+    offset: i64,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum RelocTarget {
+    Label(Label),
+    Symbol(u32),
+    Absolute(i64),
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct Relocation {
+    pub offset: i64,
+    pub kind: RelocationKind,
+    pub target: RelocTarget,
+    pub addend: i64,
+}
+
+impl Relocation {
+    @no_alloc
+    @no_suspend
+    pub fn new(offset: i64, kind: RelocationKind, target: RelocTarget, addend: i64) -> Relocation {
+        return Relocation { offset: offset, kind: kind, target: target, addend: addend }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn size_bytes(self) -> i64 {
+        return self.kind.size_bytes()
+    }
+}
+
+pub struct CodeBuffer {
+    buffer_id: u64,
+    max_bytes: i64,
+    bytes: Vec[u8],
+    labels: Vec[LabelState],
+    relocations: Vec[Relocation],
+}
+
+impl CodeBuffer {
+    @no_alloc
+    @no_suspend
+    pub fn new() -> CodeBuffer {
+        return CodeBuffer {
+            buffer_id: next_buffer_id(),
+            max_bytes: DEFAULT_CODE_CAPACITY,
+            bytes: Vec[u8].new(),
+            labels: Vec[LabelState].new(),
+            relocations: Vec[Relocation].new(),
+        }
+    }
+
+    pub fn with_capacity(max_bytes: i64) -> Result[CodeBuffer, IsaError] {
+        if max_bytes < 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        let initial = if max_bytes < 256 { max_bytes } else { 256 }
+        let bytes = Vec[u8].try_with_capacity(initial) catch {
+            return Err(IsaError.OutOfMemory)
+        }
+        return Ok(CodeBuffer {
+            buffer_id: next_buffer_id(),
+            max_bytes: max_bytes,
+            bytes: bytes,
+            labels: Vec[LabelState].new(),
+            relocations: Vec[Relocation].new(),
+        })
+    }
+
+    pub fn try_with_capacity(max_bytes: i64) -> Result[CodeBuffer, IsaError] {
+        return CodeBuffer.with_capacity(max_bytes)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn buffer_id(self) -> u64 {
+        return self.buffer_id
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 {
+        return self.max_bytes
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn max_capacity(self) -> i64 {
+        return self.max_bytes
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.bytes.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn position(self) -> i64 {
+        return self.bytes.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn remaining(self) -> i64 {
+        return self.max_bytes - self.bytes.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.bytes.is_empty()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_slice(self) -> []u8 {
+        return self.bytes.as_slice()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_mut_slice(mut self) -> []mut u8 {
+        return self.bytes.as_mut_slice()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn label_count(self) -> i64 {
+        return self.labels.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn relocation_count(self) -> i64 {
+        return self.relocations.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn relocations(self) -> []Relocation {
+        return self.relocations.as_slice()
+    }
+
+    pub fn new_label(mut self) -> Label {
+        let id = self.labels.len() as u32
+        self.labels.push(LabelState { bound: false, offset: -1 })
+        return Label { buffer_id: self.buffer_id, id: id }
+    }
+
+    @no_alloc
+    @no_suspend
+    fn label_index(self, label: Label) -> Result[i64, IsaError] {
+        if label.buffer_id != self.buffer_id {
+            return Err(IsaError.InvalidLabel)
+        }
+        let index = label.id as i64
+        if index < 0 || index >= self.labels.len() {
+            return Err(IsaError.InvalidLabel)
+        }
+        return Ok(index)
+    }
+
+    pub fn bind_label(mut self, label: Label) -> Result[void, IsaError] {
+        let index = self.label_index(label)?
+        let state = self.labels.index_get(index)
+        if state.bound {
+            return Err(IsaError.InvalidLabel)
+        }
+        self.labels.index_set(index, LabelState { bound: true, offset: self.bytes.len() })
+        return Ok(void)
+    }
+
+    pub fn resolve_label(self, label: Label) -> Result[i64, IsaError] {
+        let index = self.label_index(label)?
+        let state = self.labels.index_get(index)
+        if !state.bound {
+            return Err(IsaError.UnresolvedLabel)
+        }
+        return Ok(state.offset)
+    }
+
+    pub fn is_label_bound(self, label: Label) -> Result[bool, IsaError] {
+        let index = self.label_index(label)?
+        return Ok(self.labels.index_get(index).bound)
+    }
+
+    fn ensure_room(mut self, additional: i64) -> Result[void, IsaError] {
+        if additional < 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        let len = self.bytes.len()
+        if len > self.max_bytes || additional > self.max_bytes - len {
+            return Err(IsaError.BufferLimit)
+        }
+        if additional > 0 {
+            self.bytes.try_reserve(additional) catch {
+                return Err(IsaError.OutOfMemory)
+            }
+        }
+        return Ok(void)
+    }
+
+    fn ensure_reloc_room(mut self, additional: i64) -> Result[void, IsaError] {
+        if additional < 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        if additional > 0 {
+            self.relocations.try_reserve(additional) catch {
+                return Err(IsaError.OutOfMemory)
+            }
+        }
+        return Ok(void)
+    }
+
+    pub fn emit_u8(mut self, byte: u8) -> Result[void, IsaError] {
+        self.ensure_room(1)?
+        self.bytes.push(byte)
+        return Ok(void)
+    }
+
+    pub fn emit_bytes(mut self, source: []u8) -> Result[void, IsaError] {
+        let count = source.len()
+        self.ensure_room(count)?
+        let mut index: i64 = 0
+        while index < count {
+            self.bytes.push(source[index])
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn emit_enc(mut self, enc: EncBytes) -> Result[void, IsaError] {
+        let count = enc.len_i64()
+        self.ensure_room(count)?
+        let mut index: u8 = 0
+        while index < enc.len {
+            self.bytes.push(enc.byte_at(index))
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn emit_zeroes(mut self, count: i64) -> Result[void, IsaError] {
+        self.ensure_room(count)?
+        let mut index: i64 = 0
+        while index < count {
+            self.bytes.push(0)
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn emit_u16_le(mut self, value: u16) -> Result[void, IsaError] {
+        self.ensure_room(2)?
+        self.bytes.push((value & 255) as u8)
+        self.bytes.push(((value >> 8) & 255) as u8)
+        return Ok(void)
+    }
+
+    pub fn emit_u32_le(mut self, value: u32) -> Result[void, IsaError] {
+        self.ensure_room(4)?
+        self.bytes.push((value & 255) as u8)
+        self.bytes.push(((value >> 8) & 255) as u8)
+        self.bytes.push(((value >> 16) & 255) as u8)
+        self.bytes.push(((value >> 24) & 255) as u8)
+        return Ok(void)
+    }
+
+    pub fn emit_i32_le(mut self, value: i64) -> Result[void, IsaError] {
+        if value < -2147483648 || value > 4294967295 {
+            return Err(IsaError.InvalidOperand)
+        }
+        return self.emit_u32_le(i64_to_u32(value))
+    }
+
+    pub fn emit_u64_le(mut self, value: u64) -> Result[void, IsaError] {
+        self.ensure_room(8)?
+        self.bytes.push((value & 255) as u8)
+        self.bytes.push(((value >> 8) & 255) as u8)
+        self.bytes.push(((value >> 16) & 255) as u8)
+        self.bytes.push(((value >> 24) & 255) as u8)
+        self.bytes.push(((value >> 32) & 255) as u8)
+        self.bytes.push(((value >> 40) & 255) as u8)
+        self.bytes.push(((value >> 48) & 255) as u8)
+        self.bytes.push(((value >> 56) & 255) as u8)
+        return Ok(void)
+    }
+
+    fn check_patch_range(self, offset: i64, width: i64) -> Result[void, IsaError] {
+        if offset < 0 || self.bytes.len() < width || offset > self.bytes.len() - width {
+            return Err(IsaError.InvalidOperand)
+        }
+        return Ok(void)
+    }
+
+    pub fn patch_u8(mut self, offset: i64, value: u8) -> Result[void, IsaError] {
+        self.check_patch_range(offset, 1)?
+        self.bytes.index_set(offset, value)
+        return Ok(void)
+    }
+
+    pub fn patch_u16_le(mut self, offset: i64, value: u16) -> Result[void, IsaError] {
+        self.check_patch_range(offset, 2)?
+        self.bytes.index_set(offset, (value & 255) as u8)
+        self.bytes.index_set(offset + 1, ((value >> 8) & 255) as u8)
+        return Ok(void)
+    }
+
+    pub fn patch_u32_le(mut self, offset: i64, value: u32) -> Result[void, IsaError] {
+        self.check_patch_range(offset, 4)?
+        self.bytes.index_set(offset, (value & 255) as u8)
+        self.bytes.index_set(offset + 1, ((value >> 8) & 255) as u8)
+        self.bytes.index_set(offset + 2, ((value >> 16) & 255) as u8)
+        self.bytes.index_set(offset + 3, ((value >> 24) & 255) as u8)
+        return Ok(void)
+    }
+
+    pub fn patch_u64_le(mut self, offset: i64, value: u64) -> Result[void, IsaError] {
+        self.check_patch_range(offset, 8)?
+        self.bytes.index_set(offset, (value & 255) as u8)
+        self.bytes.index_set(offset + 1, ((value >> 8) & 255) as u8)
+        self.bytes.index_set(offset + 2, ((value >> 16) & 255) as u8)
+        self.bytes.index_set(offset + 3, ((value >> 24) & 255) as u8)
+        self.bytes.index_set(offset + 4, ((value >> 32) & 255) as u8)
+        self.bytes.index_set(offset + 5, ((value >> 40) & 255) as u8)
+        self.bytes.index_set(offset + 6, ((value >> 48) & 255) as u8)
+        self.bytes.index_set(offset + 7, ((value >> 56) & 255) as u8)
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn load_u32_le(self, offset: i64) -> Result[u32, IsaError] {
+        self.check_patch_range(offset, 4)?
+        let data = self.bytes.as_slice()
+        return Ok((data[offset] as u32)
+            | ((data[offset + 1] as u32) << 8)
+            | ((data[offset + 2] as u32) << 16)
+            | ((data[offset + 3] as u32) << 24))
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn load_u64_le(self, offset: i64) -> Result[u64, IsaError] {
+        self.check_patch_range(offset, 8)?
+        let data = self.bytes.as_slice()
+        return Ok((data[offset] as u64)
+            | ((data[offset + 1] as u64) << 8)
+            | ((data[offset + 2] as u64) << 16)
+            | ((data[offset + 3] as u64) << 24)
+            | ((data[offset + 4] as u64) << 32)
+            | ((data[offset + 5] as u64) << 40)
+            | ((data[offset + 6] as u64) << 48)
+            | ((data[offset + 7] as u64) << 56))
+    }
+
+    fn validate_relocation_shape(self, relocation: Relocation) -> Result[void, IsaError] {
+        match relocation.target {
+            RelocTarget.Label(label) => {
+                let _ = self.label_index(label)?
+            },
+            _ => {},
+        }
+        let width = relocation.kind.size_bytes()
+        self.check_patch_range(relocation.offset, width)?
+        if relocation.kind.is_aarch64() && (relocation.offset % 4) != 0 {
+            return Err(IsaError.InvalidAlignment)
+        }
+        return Ok(void)
+    }
+
+    pub fn add_relocation(mut self, relocation: Relocation) -> Result[void, IsaError] {
+        self.validate_relocation_shape(relocation)?
+        self.relocations.push(relocation)
+        return Ok(void)
+    }
+
+    pub fn fixup_label(mut self, offset: i64, kind: RelocationKind, label: Label, addend: i64) -> Result[void, IsaError] {
+        return self.add_relocation(Relocation {
+            offset: offset,
+            kind: kind,
+            target: RelocTarget.Label(label),
+            addend: addend,
+        })
+    }
+
+    pub fn emit_relocation(mut self, kind: RelocationKind, target: RelocTarget, addend: i64) -> Result[i64, IsaError] {
+        let offset = self.bytes.len()
+        if offset % 4 != 0 && kind.is_aarch64() {
+            return Err(IsaError.InvalidAlignment)
+        }
+        let width = kind.size_bytes()
+        self.ensure_room(width)?
+        self.ensure_reloc_room(1)?
+        let saved_bytes = self.bytes.len()
+        let saved_relocs = self.relocations.len()
+        self.emit_zeroes(width) catch |err| {
+            self.rollback_to(saved_bytes, saved_relocs)
+            return Err(err)
+        }
+        self.add_relocation(Relocation { offset: offset, kind: kind, target: target, addend: addend }) catch |err| {
+            self.rollback_to(saved_bytes, saved_relocs)
+            return Err(err)
+        }
+        return Ok(offset)
+    }
+
+    fn rollback_to(mut self, byte_len: i64, reloc_len: i64) -> void {
+        if byte_len >= 0 && byte_len <= self.bytes.len() {
+            self.bytes.truncate(byte_len)
+        }
+        if reloc_len >= 0 && reloc_len <= self.relocations.len() {
+            self.relocations.truncate(reloc_len)
+        }
+    }
+
+    fn target_address(self, relocation: Relocation, base_address: u64) -> Result[u64, IsaError] {
+        return match relocation.target {
+            RelocTarget.Label(label) => {
+                let offset = self.resolve_label(label)?
+                let raw = checked_add_u64(base_address, offset as u64, IsaError.RelocationOverflow)?
+                return add_signed_u64(raw, relocation.addend, IsaError.RelocationOverflow)
+            },
+            RelocTarget.Absolute(value) => {
+                if value < 0 {
+                    return Err(IsaError.RelocationOverflow)
+                }
+                return add_signed_u64(value as u64, relocation.addend, IsaError.RelocationOverflow)
+            },
+            RelocTarget.Symbol(_) => Err(IsaError.UnresolvedLabel),
+        }
+    }
+
+    // Delegates 100% of bit-level relocation arithmetic to L1 `fixup.kova`.
+    fn apply_fixup(mut self, relocation: Relocation, base_address: u64) -> Result[void, IsaError] {
+        let target = self.target_address(relocation, base_address)?
+        let pc_base = checked_add_u64(base_address, relocation.offset as u64, IsaError.RelocationOverflow)?
+        let res = fixup_apply_bytes(self.bytes.as_mut_slice(), relocation.offset, relocation.kind, pc_base, target)
+        match res {
+            Ok(_) => return Ok(void),
+            Err(err) => return Err(err.to_isa_error()),
+        }
+    }
+
+    pub fn finish(move self) -> Result[CodeImage, IsaError] {
+        return self.finish_at(0)
+    }
+
+    pub fn finish_at(move mut self, base_address: u64) -> Result[CodeImage, IsaError] {
+        let count = self.relocations.len()
+        let mut remaining = Vec[Relocation].new()
+        let mut placement_dependent = false
+        let mut index: i64 = 0
+        while index < count {
+            let relocation = self.relocations.index_get(index)
+            self.validate_relocation_shape(relocation)?
+            match relocation.target {
+                RelocTarget.Symbol(_) => {
+                    remaining.push(relocation)
+                },
+                RelocTarget.Label(label) => {
+                    let _ = self.resolve_label(label)?
+                    if relocation.kind.is_absolute() {
+                        placement_dependent = true
+                    } else {
+                        match relocation.kind {
+                            RelocationKind.ADRP21 => { placement_dependent = true },
+                            RelocationKind.PageOff12 => { placement_dependent = true },
+                            _ => {},
+                        }
+                    }
+                    self.apply_fixup(relocation, base_address)?
+                },
+                RelocTarget.Absolute(_) => {
+                    if !relocation.kind.is_absolute() {
+                        placement_dependent = true
+                    }
+                    self.apply_fixup(relocation, base_address)?
+                },
+            }
+            index += 1
+        }
+        let resolved = remaining.is_empty()
+        let source_buffer_id = self.buffer_id
+        let CodeBuffer { bytes: move bytes, .. } = move self
+        return Ok(CodeImage {
+            bytes: bytes,
+            relocations: remaining,
+            label_offsets: Vec[i64].new(),
+            source_buffer_id: source_buffer_id,
+            base_address: base_address,
+            fully_resolved: resolved,
+            placement_dependent: placement_dependent,
+        })
+    }
+
+    pub fn finish_relocatable(move mut self) -> Result[CodeImage, IsaError] {
+        let count = self.relocations.len()
+        let mut index: i64 = 0
+        while index < count {
+            let relocation = self.relocations.index_get(index)
+            self.validate_relocation_shape(relocation)?
+            match relocation.target {
+                RelocTarget.Label(label) => {
+                    let _ = self.resolve_label(label)?
+                },
+                _ => {},
+            }
+            index += 1
+        }
+        let label_count = self.labels.len()
+        let mut label_offsets = Vec[i64].with_capacity(label_count)
+        let mut label_index: i64 = 0
+        while label_index < label_count {
+            let state = self.labels.index_get(label_index)
+            if state.bound {
+                label_offsets.push(state.offset)
+            } else {
+                label_offsets.push(-1)
+            }
+            label_index += 1
+        }
+        let source_buffer_id = self.buffer_id
+        let CodeBuffer { bytes: move bytes, relocations: move relocations, .. } = move self
+        return Ok(CodeImage {
+            bytes: bytes,
+            relocations: relocations,
+            label_offsets: label_offsets,
+            source_buffer_id: source_buffer_id,
+            base_address: 0,
+            fully_resolved: false,
+            placement_dependent: false,
+        })
+    }
+}
+
+pub struct CodeImage {
+    bytes: Vec[u8],
+    relocations: Vec[Relocation],
+    label_offsets: Vec[i64],
+    source_buffer_id: u64,
+    base_address: u64,
+    fully_resolved: bool,
+    placement_dependent: bool,
+}
+
+impl CodeImage {
+    @no_alloc
+    @no_suspend
+    pub fn bytes(self) -> []u8 {
+        return self.bytes.as_slice()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_slice(self) -> []u8 {
+        return self.bytes.as_slice()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.bytes.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn relocations(self) -> []Relocation {
+        return self.relocations.as_slice()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn relocation_count(self) -> i64 {
+        return self.relocations.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn label_offsets(self) -> []i64 {
+        return self.label_offsets.as_slice()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn label_count(self) -> i64 {
+        return self.label_offsets.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn label_offset_by_id(self, id: u32) -> Option[i64] {
+        let index = id as i64
+        if index < 0 || index >= self.label_offsets.len() {
+            return None
+        }
+        let offset = self.label_offsets.index_get(index)
+        if offset < 0 {
+            return None
+        }
+        return Some(offset)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn label_offset(self, label: Label) -> Option[i64] {
+        if label.buffer_id() != self.source_buffer_id {
+            return None
+        }
+        return self.label_offset_by_id(label.id())
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_fully_resolved(self) -> bool {
+        return self.fully_resolved
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_relocatable(self) -> bool {
+        return !self.fully_resolved
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_placement_dependent(self) -> bool {
+        return self.placement_dependent
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn base_address(self) -> u64 {
+        return self.base_address
+    }
+}

@@ -1,0 +1,338 @@
+//! L2 `X64Emitter`: thin `CodeBuffer` wrapper delegating 100% of bit-level
+//! instruction encoding to L1 `x86_64_enc.kova` and `x86_64_types.kova`.
+
+package x.isa
+
+fn map_enc_bytes(res: Result[EncBytes, EncError]) -> Result[EncBytes, IsaError] {
+    return match res {
+        Ok(b) => Ok(b),
+        Err(e) => Err(e.to_isa_error()),
+    }
+}
+
+pub struct X64Emitter {
+    buffer: CodeBuffer,
+}
+
+impl X64Emitter {
+    @no_alloc
+    @no_suspend
+    pub fn new() -> X64Emitter {
+        return X64Emitter { buffer: CodeBuffer.new() }
+    }
+
+    pub fn with_capacity(max_bytes: i64) -> Result[X64Emitter, IsaError] {
+        let buffer = CodeBuffer.with_capacity(max_bytes)?
+        return Ok(X64Emitter { buffer: buffer })
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn buffer_id(self) -> u64 {
+        return self.buffer.buffer_id()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.buffer.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn position(self) -> i64 {
+        return self.buffer.position()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 {
+        return self.buffer.capacity()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_slice(self) -> []u8 {
+        return self.buffer.as_slice()
+    }
+
+    pub fn new_label(mut self) -> Label {
+        return self.buffer.new_label()
+    }
+
+    pub fn bind_label(mut self, label: Label) -> Result[void, IsaError] {
+        return self.buffer.bind_label(label)
+    }
+
+    pub fn finish(move self) -> Result[CodeImage, IsaError] {
+        let X64Emitter { buffer: move buffer } = move self
+        return buffer.finish()
+    }
+
+    pub fn finish_at(move self, base_address: u64) -> Result[CodeImage, IsaError] {
+        let X64Emitter { buffer: move buffer } = move self
+        return buffer.finish_at(base_address)
+    }
+
+    pub fn finish_relocatable(move self) -> Result[CodeImage, IsaError] {
+        let X64Emitter { buffer: move buffer } = move self
+        return buffer.finish_relocatable()
+    }
+
+    pub fn emit_u8(mut self, byte: u8) -> Result[void, IsaError] {
+        return self.buffer.emit_u8(byte)
+    }
+
+    fn emit_enc_bytes(mut self, res: Result[EncBytes, EncError]) -> Result[void, IsaError] {
+        let bytes = map_enc_bytes(res)?
+        return self.buffer.emit_enc(bytes)
+    }
+
+    fn check_label(self, label: Label) -> Result[void, IsaError] {
+        if label.buffer_id() != self.buffer.buffer_id() {
+            return Err(IsaError.InvalidLabel)
+        }
+        return Ok(void)
+    }
+
+    fn emit_enc_rel32(
+        mut self,
+        res: Result[EncBytes, EncError],
+        kind: RelocationKind,
+        label: Label,
+        addend: i64,
+    ) -> Result[void, IsaError] {
+        self.check_label(label)?
+        let enc = map_enc_bytes(res)?
+        let count = enc.len_i64()
+        if count < 4 {
+            return Err(IsaError.InvalidOperand)
+        }
+        self.buffer.ensure_room(count)?
+        self.buffer.ensure_reloc_room(1)?
+        let saved_bytes = self.buffer.len()
+        let saved_relocs = self.buffer.relocation_count()
+        self.buffer.emit_enc(enc) catch |err| {
+            self.buffer.rollback_to(saved_bytes, saved_relocs)
+            return Err(err)
+        }
+        let patch = saved_bytes + count - 4
+        self.buffer.fixup_label(patch, kind, label, addend) catch |err| {
+            self.buffer.rollback_to(saved_bytes, saved_relocs)
+            return Err(err)
+        }
+        return Ok(void)
+    }
+
+    pub fn mov_rr[R: X64Gpr](mut self, dst: R, src: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_mov_rr(dst, src))
+    }
+
+    pub fn zero_reg_clobber_flags(mut self, dst: Gpr64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_zero_reg_clobber_flags(dst))
+    }
+
+    pub fn mov_ri64(mut self, dst: Gpr64, value: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_mov_ri64(dst, value))
+    }
+
+    pub fn mov_ri32(mut self, dst: Gpr32, value: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_mov_ri32(dst, value))
+    }
+
+    pub fn mov_rm[R: X64Gpr](mut self, dst: R, mem: Mem) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_mov_rm(dst, mem))
+    }
+
+    pub fn mov_mr[R: X64Gpr](mut self, mem: Mem, src: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_mov_mr(mem, src))
+    }
+
+    pub fn lea[R: X64Gpr](mut self, dst: R, mem: Mem) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_lea(dst, mem))
+    }
+
+    pub fn mov_rm_rip[R: X64Gpr](mut self, dst: R, label: Label, addend: i64) -> Result[void, IsaError] {
+        return self.emit_enc_rel32(x64_enc_mov_rm_rip_placeholder(dst), RelocationKind.RipRel32, label, addend)
+    }
+
+    pub fn mov_mr_rip[R: X64Gpr](mut self, label: Label, src: R, addend: i64) -> Result[void, IsaError] {
+        return self.emit_enc_rel32(x64_enc_mov_mr_rip_placeholder(src), RelocationKind.RipRel32, label, addend)
+    }
+
+    pub fn lea_rip(mut self, dst: Gpr64, label: Label, addend: i64) -> Result[void, IsaError] {
+        return self.emit_enc_rel32(x64_enc_lea_rip_placeholder(dst), RelocationKind.RipRel32, label, addend)
+    }
+
+    pub fn push(mut self, reg: Gpr64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_push(reg))
+    }
+
+    pub fn pop(mut self, reg: Gpr64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_pop(reg))
+    }
+
+    pub fn add[R: X64Gpr](mut self, dst: R, src: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_add(dst, src))
+    }
+
+    pub fn sub[R: X64Gpr](mut self, dst: R, src: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_sub(dst, src))
+    }
+
+    pub fn and[R: X64Gpr](mut self, dst: R, src: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_and(dst, src))
+    }
+
+    pub fn or[R: X64Gpr](mut self, dst: R, src: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_or(dst, src))
+    }
+
+    pub fn xor[R: X64Gpr](mut self, dst: R, src: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_xor(dst, src))
+    }
+
+    pub fn cmp[R: X64Gpr](mut self, lhs: R, rhs: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_cmp(lhs, rhs))
+    }
+
+    pub fn test[R: X64Gpr](mut self, lhs: R, rhs: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_test(lhs, rhs))
+    }
+
+    pub fn imul[R: X64Gpr](mut self, dst: R, src: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_imul(dst, src))
+    }
+
+    pub fn imul_imm[R: X64Gpr](mut self, dst: R, src: R, immediate: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_imul_imm(dst, src, immediate))
+    }
+
+    pub fn cqo(mut self) -> Result[void, IsaError] {
+        return self.buffer.emit_enc(x64_enc_cqo())
+    }
+
+    pub fn cdq(mut self) -> Result[void, IsaError] {
+        return self.buffer.emit_enc(x64_enc_cdq())
+    }
+
+    pub fn idiv_raw[R: X64Gpr](mut self, divisor: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_idiv_raw(divisor))
+    }
+
+    pub fn idiv[R: X64Gpr](mut self, divisor: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_idiv(divisor))
+    }
+
+    pub fn add_imm[R: X64Gpr](mut self, dst: R, immediate: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_add_imm(dst, immediate))
+    }
+
+    pub fn or_imm[R: X64Gpr](mut self, dst: R, immediate: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_or_imm(dst, immediate))
+    }
+
+    pub fn and_imm[R: X64Gpr](mut self, dst: R, immediate: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_and_imm(dst, immediate))
+    }
+
+    pub fn sub_imm[R: X64Gpr](mut self, dst: R, immediate: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_sub_imm(dst, immediate))
+    }
+
+    pub fn xor_imm[R: X64Gpr](mut self, dst: R, immediate: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_xor_imm(dst, immediate))
+    }
+
+    pub fn cmp_imm[R: X64Gpr](mut self, lhs: R, immediate: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_cmp_imm(lhs, immediate))
+    }
+
+    pub fn test_imm[R: X64Gpr](mut self, lhs: R, immediate: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_test_imm(lhs, immediate))
+    }
+
+    pub fn shl[R: X64Gpr](mut self, dst: R, amount: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_shl(dst, amount))
+    }
+
+    pub fn shr[R: X64Gpr](mut self, dst: R, amount: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_shr(dst, amount))
+    }
+
+    pub fn sar[R: X64Gpr](mut self, dst: R, amount: i64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_sar(dst, amount))
+    }
+
+    pub fn shl_cl[R: X64Gpr](mut self, dst: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_shl_cl(dst))
+    }
+
+    pub fn shr_cl[R: X64Gpr](mut self, dst: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_shr_cl(dst))
+    }
+
+    pub fn sar_cl[R: X64Gpr](mut self, dst: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_sar_cl(dst))
+    }
+
+    pub fn jmp(mut self, label: Label) -> Result[void, IsaError] {
+        return self.emit_enc_rel32(x64_enc_jmp_rel32_placeholder(), RelocationKind.Rel32, label, 0)
+    }
+
+    pub fn jcc(mut self, cond: X64Cond, label: Label) -> Result[void, IsaError] {
+        return self.emit_enc_rel32(x64_enc_jcc_rel32_placeholder(cond), RelocationKind.Rel32, label, 0)
+    }
+
+    pub fn call_rel32(mut self, label: Label) -> Result[void, IsaError] {
+        return self.emit_enc_rel32(x64_enc_call_rel32_placeholder(), RelocationKind.Rel32, label, 0)
+    }
+
+    pub fn call_r(mut self, reg: Gpr64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_call_r(reg))
+    }
+
+    pub fn jmp_r(mut self, reg: Gpr64) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_jmp_r(reg))
+    }
+
+    pub fn ret(mut self) -> Result[void, IsaError] {
+        return self.buffer.emit_enc(x64_enc_ret())
+    }
+
+    pub fn nop(mut self) -> Result[void, IsaError] {
+        return self.buffer.emit_enc(x64_enc_nop())
+    }
+
+    pub fn int3(mut self) -> Result[void, IsaError] {
+        return self.buffer.emit_enc(x64_enc_int3())
+    }
+
+    pub fn addsd(mut self, dst: Xmm, src: Xmm) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_addsd(dst, src))
+    }
+
+    pub fn subsd(mut self, dst: Xmm, src: Xmm) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_subsd(dst, src))
+    }
+
+    pub fn mulsd(mut self, dst: Xmm, src: Xmm) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_mulsd(dst, src))
+    }
+
+    pub fn divsd(mut self, dst: Xmm, src: Xmm) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_divsd(dst, src))
+    }
+
+    pub fn ucomisd(mut self, lhs: Xmm, rhs: Xmm) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_ucomisd(lhs, rhs))
+    }
+
+    pub fn cvtsi2sd[R: X64Gpr](mut self, dst: Xmm, src: R) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_cvtsi2sd(dst, src))
+    }
+
+    pub fn cvttsd2si[R: X64Gpr](mut self, dst: R, src: Xmm) -> Result[void, IsaError] {
+        return self.emit_enc_bytes(x64_enc_cvttsd2si(dst, src))
+    }
+}

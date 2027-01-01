@@ -1,0 +1,293 @@
+//! L2 Vec-backed PC-indexed metadata tables (`PcTable`, `StackMap`), built
+//! directly on L1 `metadata_types.kova` value descriptors.
+
+package x.isa
+
+import std.collections.{Vec}
+
+pub struct PcTable {
+    code_size: u64,
+    entries: Vec[PcTableEntry],
+}
+
+impl PcTable {
+    @no_alloc
+    @no_suspend
+    pub fn new() -> PcTable {
+        return PcTable { code_size: NO_UNWIND_OFFSET, entries: Vec[PcTableEntry].new() }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn with_code_size(code_size: u64) -> PcTable {
+        return PcTable { code_size: code_size, entries: Vec[PcTableEntry].new() }
+    }
+
+    pub fn with_capacity(code_size: u64, capacity: i64) -> Result[PcTable, IsaError] {
+        if capacity < 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        let entries = Vec[PcTableEntry].try_with_capacity(capacity) catch {
+            return Err(IsaError.OutOfMemory)
+        }
+        return Ok(PcTable { code_size: code_size, entries: entries })
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn code_size(self) -> u64 {
+        return self.code_size
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.entries.is_empty()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_slice(self) -> []PcTableEntry {
+        return self.entries.as_slice()
+    }
+
+    pub fn push(mut self, pc_offset: u64, metadata_id: u32) -> Result[void, IsaError] {
+        let len = self.entries.len()
+        if len > 0 {
+            let previous = self.entries.index_get(len - 1)
+            if pc_offset <= previous.pc_offset {
+                return Err(IsaError.InvalidMetadata)
+            }
+        }
+        if self.code_size != NO_UNWIND_OFFSET && pc_offset >= self.code_size {
+            return Err(IsaError.InvalidMetadata)
+        }
+        self.entries.try_reserve(1) catch {
+            return Err(IsaError.OutOfMemory)
+        }
+        self.entries.push(PcTableEntry { pc_offset: pc_offset, metadata_id: metadata_id })
+        return Ok(void)
+    }
+
+    pub fn validate(self) -> Result[void, IsaError] {
+        let count = self.entries.len()
+        let mut index: i64 = 0
+        let mut previous: u64 = 0
+        let mut first = true
+        while index < count {
+            let entry = self.entries.index_get(index)
+            if !first && entry.pc_offset <= previous {
+                return Err(IsaError.InvalidMetadata)
+            }
+            if self.code_size != NO_UNWIND_OFFSET && entry.pc_offset >= self.code_size {
+                return Err(IsaError.InvalidMetadata)
+            }
+            previous = entry.pc_offset
+            first = false
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn validate_for_code_size(self, code_size: u64) -> Result[void, IsaError] {
+        let count = self.entries.len()
+        let mut index: i64 = 0
+        let mut previous: u64 = 0
+        let mut first = true
+        while index < count {
+            let entry = self.entries.index_get(index)
+            if !first && entry.pc_offset <= previous {
+                return Err(IsaError.InvalidMetadata)
+            }
+            if entry.pc_offset >= code_size {
+                return Err(IsaError.InvalidMetadata)
+            }
+            previous = entry.pc_offset
+            first = false
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn lookup_exact(self, pc_offset: u64) -> Option[PcTableEntry] {
+        let entries = self.entries.as_slice()
+        let mut low: i64 = 0
+        let mut high = entries.len() - 1
+        while low <= high {
+            let middle = low + (high - low) / 2
+            let entry = entries[middle]
+            if entry.pc_offset == pc_offset {
+                return Some(entry)
+            }
+            if entry.pc_offset < pc_offset {
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+        return None
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn lookup_floor(self, pc_offset: u64) -> Option[PcTableEntry] {
+        let entries = self.entries.as_slice()
+        let mut low: i64 = 0
+        let mut high = entries.len() - 1
+        let mut found: Option[PcTableEntry] = None
+        while low <= high {
+            let middle = low + (high - low) / 2
+            let entry = entries[middle]
+            if entry.pc_offset <= pc_offset {
+                found = Some(entry)
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+        return found
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn metadata_at(self, pc_offset: u64) -> Option[u32] {
+        let Some(entry) = self.lookup_floor(pc_offset) else { return None }
+        return Some(entry.metadata_id)
+    }
+}
+
+pub struct StackMap {
+    pc_offset: u64,
+    frame_layout_id: u32,
+    entries: Vec[StackMapEntry],
+}
+
+impl StackMap {
+    @no_alloc
+    @no_suspend
+    pub fn new(pc_offset: u64, frame_layout_id: u32) -> StackMap {
+        return StackMap {
+            pc_offset: pc_offset,
+            frame_layout_id: frame_layout_id,
+            entries: Vec[StackMapEntry].new(),
+        }
+    }
+
+    pub fn with_capacity(pc_offset: u64, frame_layout_id: u32, capacity: i64) -> Result[StackMap, IsaError] {
+        if capacity < 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        let entries = Vec[StackMapEntry].try_with_capacity(capacity) catch {
+            return Err(IsaError.OutOfMemory)
+        }
+        return Ok(StackMap {
+            pc_offset: pc_offset,
+            frame_layout_id: frame_layout_id,
+            entries: entries,
+        })
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn pc_offset(self) -> u64 {
+        return self.pc_offset
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn frame_layout_id(self) -> u32 {
+        return self.frame_layout_id
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.entries.is_empty()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_slice(self) -> []StackMapEntry {
+        return self.entries.as_slice()
+    }
+
+    pub fn push(mut self, slot: u32, location: MachineLocation) -> Result[void, IsaError] {
+        if !location.is_valid() {
+            return Err(IsaError.InvalidMetadata)
+        }
+        let len = self.entries.len()
+        if len > 0 {
+            let previous = self.entries.index_get(len - 1)
+            if slot <= previous.slot {
+                return Err(IsaError.InvalidMetadata)
+            }
+        }
+        self.entries.try_reserve(1) catch {
+            return Err(IsaError.OutOfMemory)
+        }
+        self.entries.push(StackMapEntry { slot: slot, location: location })
+        return Ok(void)
+    }
+
+    pub fn validate(self) -> Result[void, IsaError] {
+        let count = self.entries.len()
+        let mut index: i64 = 0
+        let mut previous: u32 = 0
+        let mut first = true
+        while index < count {
+            let entry = self.entries.index_get(index)
+            if !entry.location.is_valid() {
+                return Err(IsaError.InvalidMetadata)
+            }
+            if !first && entry.slot <= previous {
+                return Err(IsaError.InvalidMetadata)
+            }
+            previous = entry.slot
+            first = false
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn validate_for_code_size(self, code_size: u64) -> Result[void, IsaError] {
+        if self.pc_offset >= code_size {
+            return Err(IsaError.InvalidMetadata)
+        }
+        return self.validate()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn lookup(self, slot: u32) -> Option[MachineLocation] {
+        let entries = self.entries.as_slice()
+        let mut low: i64 = 0
+        let mut high = entries.len() - 1
+        while low <= high {
+            let middle = low + (high - low) / 2
+            let entry = entries[middle]
+            if entry.slot == slot {
+                return Some(entry.location)
+            }
+            if entry.slot < slot {
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+        return None
+    }
+}
