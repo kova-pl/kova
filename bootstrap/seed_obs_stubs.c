@@ -6,6 +6,23 @@
 __attribute__((weak))
 #endif
 bool kova_obs_active(void) { return false; }
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
+bool kova_obs_legacy(void) { return false; }
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
+bool kova_obs_is_elevated(void) { return false; }
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
+void kova_obs_runtime_write_at(uint64_t now, uintptr_t record, uintptr_t id, uintptr_t ext) {
+    (void)now;
+    (void)record;
+    (void)id;
+    (void)ext;
+}
 void kova_obs_wait_edge(uint32_t task, uint64_t arg, uint64_t gen, bool waking, uint8_t reason) {
     (void)task;
     (void)arg;
