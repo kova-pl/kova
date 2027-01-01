@@ -21,8 +21,10 @@ import compiler.v2.mem.artifact_store.{
     KsysBundleBuilder,
     KsysLazyReader,
     KSYS_HEADER_SIZE,
+    KQEX_MAGIC_U32,
     ksys_compute_manifest_fnv64,
     ksys_query_hash_bytes_fnv64,
+    parse_kqex_exports_digest,
 }
 import std.bytes.{Bytes}
 import std.bytes.bytesize.{ByteSize}
@@ -48,6 +50,55 @@ fn slices_equal(a: []u8, b: []u8) -> bool {
         i += 1
     }
     return true
+}
+
+fn write_le_u32(dst: []mut u8, off: i64, v: u32) -> void {
+    let u = builtin.to[u64](v)
+    let mut i: i64 = 0
+    while i < 4 {
+        dst[off + i] = builtin.truncate[u8](u >> builtin.lossy_to[u64](i * 8))
+        i += 1
+    }
+}
+
+fn write_le_u64(dst: []mut u8, off: i64, v: u64) -> void {
+    let mut i: i64 = 0
+    while i < 8 {
+        dst[off + i] = builtin.truncate[u8](v >> builtin.lossy_to[u64](i * 8))
+        i += 1
+    }
+}
+
+/// Build a canonical `KQEX` exports sidecar matching `compiler/kova_query_cache.kova`:
+/// 48-byte header (`KQEX` magic + version/epoch + digests) + body + 8-byte FNV64 trailer.
+fn make_kqex_sidecar(total_len: i64, exports_digest: u64, hir_digest: u64, cbpir_digest: u64, fill: u8) -> Bytes {
+    let mut out = Bytes.with_capacity(total_len)
+    let mut i: i64 = 0
+    while i < total_len {
+        let _ = out.push_byte(fill)
+        i += 1
+    }
+    {
+        let mut s = out.as_mut_slice()
+        write_le_u32(s, 0, KQEX_MAGIC_U32)
+        s[4] = 15; s[5] = 0 // KQEX_VERSION
+        s[6] = 33; s[7] = 0 // KQEX_EPOCH
+        write_le_u64(s, 8, 0x1111222233334444) // input_digest
+        write_le_u64(s, 16, exports_digest)
+        write_le_u64(s, 24, 0x5555666677778888) // ownership_digest
+        write_le_u64(s, 32, hir_digest)
+        write_le_u64(s, 40, cbpir_digest)
+    }
+    let body_len = total_len - 8
+    let mut body = Bytes.with_capacity(body_len)
+    let mut j: i64 = 0
+    while j < body_len {
+        let _ = body.push_byte(out.as_slice()[j])
+        j += 1
+    }
+    let csum = ksys_query_hash_bytes_fnv64(body.as_slice())
+    write_le_u64(out.as_mut_slice(), body_len, csum)
+    return move out
 }
 
 @test
@@ -179,33 +230,37 @@ fn test_ksys1_canonical_checksums_stage_c_and_lazy_open() -> void {
     // Writer Stage C validation checks.
     let mut wb = KsysBundleBuilder.new(0xdeadbeef12345678)
     let empty_pay: [0]u8 = []
-    let small_pay: [8]u8 = [1; 8]
+    let raw_non_kqex: [8]u8 = [1; 8]
+    let valid_exp = make_kqex_sidecar(64, 0xaaaabbbbccccdddd, 11, 22, 0x33)
     let deps_empty: [0]u32 = []
     let self_dep: [1]u32 = [0]
-    check_ok(wb.add_module("", deps_empty, 11, small_pay, small_pay, false).is_err(), "reject empty name")
-    check_ok(wb.add_module("a", deps_empty, 0, small_pay, small_pay, false).is_err(), "reject zero hir_digest")
-    check_ok(wb.add_module("a", deps_empty, 11, empty_pay, small_pay, false).is_err(), "reject empty exports")
-    check_ok(wb.add_module("a", deps_empty, 11, small_pay, empty_pay, false).is_err(), "reject empty cbpir")
-    check_ok(wb.add_module("a", self_dep, 11, small_pay, small_pay, false).is_err(), "reject self dependency")
-    check_ok(wb.add_module("dup", deps_empty, 11, small_pay, small_pay, false).is_ok(), "first dup ok")
-    check_ok(wb.add_module("dup", deps_empty, 12, small_pay, small_pay, false).is_err(), "reject duplicate name")
+    check_ok(wb.add_module("", deps_empty, 11, valid_exp.as_slice(), raw_non_kqex, false).is_err(), "reject empty name")
+    check_ok(wb.add_module("raw", deps_empty, 11, raw_non_kqex, raw_non_kqex, false).is_err(), "reject non-KQEX exports payload")
+    check_ok(wb.add_module_with_exports_digest("badexp", deps_empty, 0x9999, 11, valid_exp.as_slice(), raw_non_kqex, false).is_err(), "reject mismatched sidecar exports_digest")
+    check_ok(wb.add_module("a", deps_empty, 0, valid_exp.as_slice(), raw_non_kqex, false).is_err(), "reject zero hir_digest")
+    check_ok(wb.add_module("a", deps_empty, 11, empty_pay, raw_non_kqex, false).is_err(), "reject empty exports")
+    check_ok(wb.add_module("a", deps_empty, 11, valid_exp.as_slice(), empty_pay, false).is_err(), "reject empty cbpir")
+    check_ok(wb.add_module("a", self_dep, 11, valid_exp.as_slice(), raw_non_kqex, false).is_err(), "reject self dependency")
+    check_ok(wb.add_module("dup", deps_empty, 11, valid_exp.as_slice(), raw_non_kqex, false).is_ok(), "first dup ok")
+    check_ok(wb.add_module("dup", deps_empty, 12, valid_exp.as_slice(), raw_non_kqex, false).is_err(), "reject duplicate name")
 
-    // Build a valid 3-module KSYS1 bundle with non-trivial payloads.
+    // Build a valid 3-module KSYS1 bundle with canonical KQEX exports sidecars.
     let mut b = KsysBundleBuilder.new(0xdeadbeef12345678)
-    let mut exp0: [4096]u8 = [0x41; 4096]
     let mut cbp0: [4096]u8 = [0x51; 4096]
-    let mut exp1: [4096]u8 = [0x42; 4096]
     let mut cbp1: [4096]u8 = [0x52; 4096]
-    let mut exp2: [4096]u8 = [0x43; 4096]
     let mut cbp2: [4096]u8 = [0x53; 4096]
+    let exp0_digest: u64 = 0x1010101020202020
+    let exp1_digest: u64 = 0x3030303040404040
+    let sidecar_exp2_digest: u64 = 0xfeedfacecafebabe
+    let exp0 = make_kqex_sidecar(4096, exp0_digest, 111, ksys_query_hash_bytes_fnv64(cbp0), 0x41)
+    let exp1 = make_kqex_sidecar(4096, exp1_digest, 222, ksys_query_hash_bytes_fnv64(cbp1), 0x42)
+    let exp2 = make_kqex_sidecar(4096, sidecar_exp2_digest, 333, ksys_query_hash_bytes_fnv64(cbp2), 0x43)
     let deps_1: [1]u32 = [0]
     let deps_2: [2]u32 = [0, 1]
 
-    let m0 = b.add_module("std.core", deps_empty, 111, exp0, cbp0, false) catch { check_ok(false, "add m0"); return }
-    let m1 = b.add_module("std.mem", deps_1, 222, exp1, cbp1, false) catch { check_ok(false, "add m1"); return }
-    // Explicit canonical sidecar exports_digest (distinct from raw payload FNV64).
-    let sidecar_exp2_digest: u64 = 0xfeedfacecafebabe
-    let m2 = b.add_module_with_exports_digest("std.exp", deps_2, sidecar_exp2_digest, 333, exp2, cbp2, true) catch { check_ok(false, "add m2"); return }
+    let m0 = b.add_module("std.core", deps_empty, 111, exp0.as_slice(), cbp0, false) catch { check_ok(false, "add m0"); return }
+    let m1 = b.add_module("std.mem", deps_1, 222, exp1.as_slice(), cbp1, false) catch { check_ok(false, "add m1"); return }
+    let m2 = b.add_module_with_exports_digest("std.exp", deps_2, sidecar_exp2_digest, 333, exp2.as_slice(), cbp2, true) catch { check_ok(false, "add m2"); return }
     check_ok(m0 == 0 && m1 == 1 && m2 == 2, "sequential module indices")
 
     // Empty root_dir MUST be rejected so parent-dir fsync is never skipped!
@@ -253,12 +308,12 @@ fn test_ksys1_canonical_checksums_stage_c_and_lazy_open() -> void {
         check_ok(false, "read_module_exports_with_expected_digest failed")
         return
     }
-    check_ok(slices_equal(got_exp2.as_slice(), exp2), "module 2 sidecar exports exact")
+    check_ok(slices_equal(got_exp2.as_slice(), exp2.as_slice()), "module 2 sidecar exports exact")
     check_ok(reader.read_module_exports_with_expected_digest(2, 0x1234).is_err(), "mismatched sidecar exports_digest rejected")
 
     // Lazily read ONLY module 1 exports!
     let got_exp1 = reader.read_module_exports(1) catch { check_ok(false, "read_module_exports 1"); return }
-    check_ok(slices_equal(got_exp1.as_slice(), exp1), "module 1 exports exact")
+    check_ok(slices_equal(got_exp1.as_slice(), exp1.as_slice()), "module 1 exports exact")
     check_ok(reader.payload_bytes_read() == 8192, "only 2 requested 4096-byte exports read")
 
     // Lazily read module 2 cbpir!
@@ -322,6 +377,28 @@ fn test_ksys1_canonical_checksums_stage_c_and_lazy_open() -> void {
     while zi < 32 { bad_zero.as_mut_slice()[zi] = 0; zi += 1 }
     fs.write_bytes_atomic("bad_zero.sysroot", bad_zero) catch { check_ok(false, "write bad_zero"); return }
     check_ok(KsysLazyReader.open(fs, "bad_zero.sysroot").is_err(), "zero manifest_digest rejected")
+
+    // 8. Valid outer KSYS1 checksum BUT mismatched embedded KQEX sidecar exports_digest -> rejected by read_module_exports()!
+    let mut bad_sidecar = Bytes.with_capacity(raw.len())
+    let _ = bad_sidecar.append_slice(raw.as_slice())
+    let m0_row = reader.read_module_row(0) catch { check_ok(false, "row 0"); return }
+    let bad_exp0 = make_kqex_sidecar(4096, 0xdead00000000beef, 111, ksys_query_hash_bytes_fnv64(cbp0), 0x41)
+    check_ok(parse_kqex_exports_digest(bad_exp0.as_slice()).is_ok(), "bad_exp0 itself is valid KQEX")
+    {
+        let mut s = bad_sidecar.as_mut_slice()
+        let exp0_off = builtin.lossy_to[i64](m0_row.exports_offset)
+        let mut bi: i64 = 0
+        while bi < 4096 {
+            s[exp0_off + bi] = bad_exp0.as_slice()[bi]
+            bi += 1
+        }
+        // Re-seal outer manifest_digest so open() & load_manifest() succeed!
+        let new_manifest = ksys_compute_manifest_fnv64(s)
+        write_le_u64(s, 24, new_manifest)
+    }
+    fs.write_bytes_atomic("bad_sidecar.sysroot", bad_sidecar) catch { check_ok(false, "write bad_sidecar"); return }
+    let mut r_bad_sc = KsysLazyReader.open(fs, "bad_sidecar.sysroot") catch { check_ok(false, "open bad_sidecar"); return }
+    check_ok(r_bad_sc.read_module_exports(0).is_err(), "mismatched embedded KQEX exports_digest rejected fail-closed")
 
     let _ = tmpfs.remove_all(sub)
 }

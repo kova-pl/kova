@@ -35,6 +35,9 @@ pub const KSYS_HEADER_SIZE: i64 = 152
 pub const KSYS_MOD_ENTRY_SIZE: i64 = 80
 pub const KSYS_DEP_ENTRY_SIZE: i64 = 4
 pub const KSYS_MAX_BUNDLE_BYTES: u64 = 268435456 // 256 MiB
+pub const KQEX_MAGIC_U32: u32 = 0x5845514b       // "KQEX" LE (compiler/kova_query_cache.kova)
+pub const KQEX_HEADER_SIZE: i64 = 48
+pub const KQEX_TRAILER_SIZE: i64 = 8
 
 pub const DEFAULT_MAX_BLOB_BYTES: u64 = 268435456
 pub const DEFAULT_MIRROR_SOFT_BYTES: i64 = 8388608
@@ -239,6 +242,40 @@ pub fn ksys_compute_manifest_fnv64(bundle: []u8) -> u64 {
     h = ksys_fnv64_mix_range(h, bundle, 0, 24)
     h = ksys_fnv64_mix_range(h, bundle, 32, total)
     return if h == 0 { 1 } else { h }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn kqex_hash_prefix(data: []u8, count: i64) -> u64 {
+    let mut h = ksys_fnv_mix_u64(FNV_OFFSET_BASIS, builtin.bitcast[u64](count))
+    if count > 0 {
+        h = ksys_fnv64_mix_range(h, data, 0, count)
+    }
+    return if h == 0 { 1 } else { h }
+}
+
+/// Extract and verify the canonical semantic `exports_digest` embedded at offset 16
+/// of a `KQEX` exports sidecar (`compiler/kova_query_cache.kova:206-214,427-436`),
+/// verifying the sidecar trailer checksum before trusting the header field.
+pub fn parse_kqex_exports_digest(payload: []u8) -> Result[u64, StoreErr] {
+    let n = payload.len()
+    if n < KQEX_HEADER_SIZE + KQEX_TRAILER_SIZE {
+        return Err(StoreErr.InvalidHeader)
+    }
+    if read_le_u32(payload, 0) != KQEX_MAGIC_U32 {
+        return Err(StoreErr.InvalidHeader)
+    }
+    let body_len = n - KQEX_TRAILER_SIZE
+    let stored_csum = read_le_u64(payload, body_len)
+    if stored_csum != kqex_hash_prefix(payload, body_len) {
+        return Err(StoreErr.DigestMismatch)
+    }
+    let exports_digest = read_le_u64(payload, 16)
+    if exports_digest == 0 {
+        return Err(StoreErr.InvalidHeader)
+    }
+    return Ok(exports_digest)
 }
 
 @pure
@@ -1116,11 +1153,10 @@ impl KsysLazyReader {
         return Ok(out.to_str() catch { "" })
     }
 
-    /// Lazily read ONLY the requested module's exports sidecar payload via `pread`.
-    /// Byte integrity is already authenticated by the verified full-bundle KSYS1
-    /// `manifest_digest` (matching `compiler/kova_std_sysroot.kova:1059` where
-    /// `entry.exports_digest` stores the decoded sidecar metadata digest rather than
-    /// the raw payload FNV64).
+    /// Lazily read ONLY the requested module's exports sidecar payload via `pread`,
+    /// decode the embedded `KQEX` sidecar trailer + semantic `exports_digest`,
+    /// and verify it matches `entry.exports_digest` fail-closed
+    /// (matching `compiler/kova_std_sysroot.kova:1059`).
     pub fn read_module_exports(mut self, mod_idx: u32) -> Result[Bytes, StoreErr] {
         let row = self.read_module_row(mod_idx)?
         let data = self.file.pread(row.exports_offset, ByteSize.b(row.exports_length))
@@ -1129,12 +1165,16 @@ impl KsysLazyReader {
             return Err(StoreErr.Truncated)
         }
         self.payload_bytes_read += row.exports_length
+        let embedded = parse_kqex_exports_digest(data.as_slice())?
+        if embedded != row.exports_digest {
+            return Err(StoreErr.DigestMismatch)
+        }
         return Ok(move data)
     }
 
-    /// Lazily read a module's exports sidecar and verify the decoded sidecar's
-    /// semantic `exports_digest` matches the KSYS1 directory entry
-    /// (exact match with `compiler/kova_std_sysroot.kova:1059`).
+    /// Lazily read a module's exports sidecar and verify BOTH the embedded `KQEX`
+    /// semantic `exports_digest` AND the caller's expected `sidecar_exports_digest`
+    /// match the KSYS1 directory entry.
     pub fn read_module_exports_with_expected_digest(
         mut self,
         mod_idx: u32,
@@ -1230,6 +1270,11 @@ impl KsysBundleBuilder {
         if exports_payload.len() == 0 || cbpir_payload.len() == 0 {
             return Err(StoreErr.InvalidHeader)
         }
+        // Validate embedded KQEX sidecar semantic digest matches caller-supplied exports_digest.
+        let embedded = parse_kqex_exports_digest(exports_payload)?
+        if embedded != exports_digest {
+            return Err(StoreErr.DigestMismatch)
+        }
 
         let mod_idx_i64 = self.mods.len()
         let idx = builtin.truncate[u32](mod_idx_i64)
@@ -1296,6 +1341,8 @@ impl KsysBundleBuilder {
         return Ok(idx)
     }
 
+    /// Add a module extracting the canonical semantic `exports_digest` directly
+    /// from the verified `KQEX` sidecar header (never defaults to raw payload hash).
     pub fn add_module(
         mut self,
         name: String,
@@ -1305,7 +1352,7 @@ impl KsysBundleBuilder {
         cbpir_payload: []u8,
         experimental: bool,
     ) -> Result[u32, StoreErr] {
-        let exp_digest = ksys_query_hash_bytes_fnv64(exports_payload)
+        let exp_digest = parse_kqex_exports_digest(exports_payload)?
         return self.add_module_with_exports_digest(
             name,
             dep_indices,
