@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Differential test proving Kova-native `cbpir_schema_gen.kova` matches
-`scripts/gen_cbpir_schema.py` byte-for-byte on all 3 generated artifacts and
-on the canonical SHA-256 schema fingerprint (`0x344ff6d5207194c7`).
+`scripts/gen_cbpir_schema.py` byte-for-byte on all 3 generated artifacts,
+on the canonical SHA-256 schema fingerprint (`0x344ff6d5207194c7`), and on
+all R1 hardening regressions (U+007F escaping, validator parity, duplicate
+markers, and CLI mode exclusivity / --out-dir).
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -84,7 +86,6 @@ def main() -> int:
             ("direct_cbpir.kova", SRC_DIRECT),
         ]
         for name, src in pairs:
-            # Wipe generated body to blank marker pair so both generators MUST emit every byte fresh.
             text = src.read_text(encoding="utf-8")
             if name == "cbpir_format.kova":
                 begin, end = "// BEGIN GENERATED CBPIR SCHEMA", "// END GENERATED CBPIR SCHEMA"
@@ -123,18 +124,102 @@ def main() -> int:
             assert kv_bytes == repo_bytes, f"BYTE MISMATCH between Kova and checked-in {name}!"
             print(f"PASS byte-for-byte parity: {name} ({len(kv_bytes)} bytes)")
 
-        # 5. Negative fixture parity: invalid schema version & duplicate opcode rejected with exit 1.
-        bad_schema = json.loads(SCHEMA_JSON.read_text(encoding="utf-8"))
-        bad_schema["schema_version"] = 99
-        bad_path = tmp / "bad_schema.json"
-        bad_path.write_text(json.dumps(bad_schema), encoding="utf-8")
-        py_bad = run([sys.executable, "-B", str(PY_GEN), "--schema", str(bad_path), "--print-fingerprint"])
-        kv_bad = run([str(bin_path), "--schema", str(bad_path), "--print-fingerprint"])
-        assert py_bad.returncode == 1, f"expected py rc=1, got {py_bad.returncode}"
-        assert kv_bad.returncode == 1, f"expected kv rc=1, got {kv_bad.returncode}"
-        print("PASS negative fixture parity: invalid schema_version rejected (exit=1)")
+        # 5. [R1 Finding #10] --out-dir writes complete byte-identical copies.
+        out_dir = tmp / "materialized_out"
+        out_dir.mkdir()
+        kv_outdir = run([str(bin_path), "--out-dir", str(out_dir)], cwd=REPO_ROOT)
+        assert kv_outdir.returncode == 0, kv_outdir.stderr
+        for rel, src in [
+            ("compiler/pir/cbpir_format.kova", SRC_KOVA),
+            ("compiler/backend/llvm/bridge/cbpir_wire.h", SRC_CPP),
+            ("compiler/direct_common/direct_cbpir.kova", SRC_DIRECT),
+        ]:
+            assert (out_dir / rel).read_bytes() == src.read_bytes(), f"--out-dir mismatch on {rel}"
+        print("PASS --out-dir materialized byte-identical copies of all 3 targets")
 
-        # 6. Drift detection parity: --check fails with exit 1 on modified output.
+        # 6. [R1 Finding #8] Canonical JSON parity for U+007F (\u007f) and large u64 magnitude.
+        base = json.loads(SCHEMA_JSON.read_text(encoding="utf-8"))
+        del_schema = copy.deepcopy(base)
+        del_schema["sections"][0]["comment"] = "del:\x7f:end"
+        del_path = tmp / "del_schema.json"
+        del_path.write_text(json.dumps(del_schema), encoding="utf-8")
+        py_del = run([sys.executable, "-B", str(PY_GEN), "--schema", str(del_path), "--print-fingerprint"])
+        kv_del = run([str(bin_path), "--schema", str(del_path), "--print-fingerprint"])
+        assert py_del.returncode == 0 and kv_del.returncode == 0, (py_del.stderr, kv_del.stderr)
+        assert py_del.stdout.strip() == kv_del.stdout.strip(), (
+            f"U+007F fingerprint mismatch:\n  py: {py_del.stdout!r}\n  kv: {kv_del.stdout!r}"
+        )
+        print(f"PASS U+007F canonical JSON fingerprint parity: {kv_del.stdout.strip()}")
+
+        u64_schema = copy.deepcopy(base)
+        u64_schema["enums"]["atomic_rmw_op"]["values"].append({
+            "name": "CBPIR_RMW_SENTINEL_U64",
+            "value": 18446744073709551615,  # 2^64 - 1 (not representable as positive i64!)
+        })
+        # Also test u64 enum type with full u64 max
+        u64_schema["enums"]["big_u64_test"] = {
+            "cpp_name": "BigU64",
+            "type": "u64",
+            "values": [{"name": "BIG_MAX", "value": 18446744073709551615}],
+        }
+        del u64_schema["enums"]["atomic_rmw_op"]["values"][-1]
+        u64_path = tmp / "u64_schema.json"
+        u64_path.write_text(json.dumps(u64_schema), encoding="utf-8")
+        py_u64 = run([sys.executable, "-B", str(PY_GEN), "--schema", str(u64_path), "--print-fingerprint"])
+        kv_u64 = run([str(bin_path), "--schema", str(u64_path), "--print-fingerprint"])
+        assert py_u64.returncode == 0 and kv_u64.returncode == 0, (py_u64.stderr, kv_u64.stderr)
+        assert py_u64.stdout.strip() == kv_u64.stdout.strip(), (
+            f"u64 max fingerprint mismatch:\n  py: {py_u64.stdout!r}\n  kv: {kv_u64.stdout!r}"
+        )
+        print(f"PASS full u64 magnitude (2^64-1) fingerprint parity: {kv_u64.stdout.strip()}")
+
+        # 7. [R1 Finding #9] Negative validator parity fixtures (exit=1 on both Python and Kova).
+        def assert_rejected(label: str, mutator) -> None:
+            s = copy.deepcopy(base)
+            mutator(s)
+            p = tmp / f"bad_{label}.json"
+            p.write_text(json.dumps(s), encoding="utf-8")
+            pr = run([sys.executable, "-B", str(PY_GEN), "--schema", str(p), "--print-fingerprint"])
+            kr = run([str(bin_path), "--schema", str(p), "--print-fingerprint"])
+            assert pr.returncode == 1, f"{label}: expected py rc=1, got {pr.returncode}"
+            assert kr.returncode == 1, f"{label}: expected kv rc=1, got {kr.returncode}"
+            print(f"PASS negative validator parity: {label}")
+
+        assert_rejected("schema_version", lambda s: s.__setitem__("schema_version", 99))
+        assert_rejected("blake3_offset", lambda s: s["wire_format"].__setitem__("blake3_offset", 44))
+        assert_rejected("enum_overflow_u8", lambda s: s["enums"]["type_kind"]["values"][0].__setitem__("value", 256))
+        assert_rejected("flag_field_overflow", lambda s: s["flags"]["inst_flags"]["fields"][0].__setitem__("value", 70000))
+        assert_rejected("derived_mask_overflow", lambda s: s["flags"]["func_flags"]["derived_masks"][0].__setitem__("value", 1 << 33))
+        assert_rejected("alias_mismatch", lambda s: s["flags"]["inst_flags"]["aliases"][0].__setitem__("value", 12345))
+
+        # 8. [R1 Finding #10] Duplicate marker rejection & CLI mode exclusivity.
+        dup_marker = tmp / "dup_marker.kova"
+        dup_marker.write_text(
+            SRC_KOVA.read_text(encoding="utf-8") + "\n// BEGIN GENERATED CBPIR SCHEMA\n// END GENERATED CBPIR SCHEMA\n",
+            encoding="utf-8",
+        )
+        kv_dup = run([
+            str(bin_path),
+            "--schema", str(SCHEMA_JSON),
+            "--kova", str(dup_marker),
+            "--cpp", str(SRC_CPP),
+            "--direct", str(SRC_DIRECT),
+            "--check",
+        ])
+        assert kv_dup.returncode == 1, f"expected duplicate marker rc=1, got {kv_dup.returncode}"
+        print("PASS duplicate marker rejected (exit=1)")
+
+        for bad_args in [
+            ["--check", "--dump-sections", str(tmp)],
+            ["--check", "--out-dir", str(tmp)],
+            ["--print-fingerprint", "--check"],
+            ["--out-dir", str(tmp), "--kova", str(SRC_KOVA)],
+        ]:
+            kr = run([str(bin_path), *bad_args], cwd=REPO_ROOT)
+            assert kr.returncode == 2, f"expected CLI conflict rc=2 for {bad_args}, got {kr.returncode}"
+        print("PASS CLI mode exclusivity rejected conflicting flags (exit=2)")
+
+        # 9. Drift detection parity.
         drifted = tmp / "drifted.kova"
         drifted.write_text(SRC_KOVA.read_text(encoding="utf-8").replace("CBPIR_VERSION: u16 = 1", "CBPIR_VERSION: u16 = 2", 1), encoding="utf-8")
         kv_drift = run([
@@ -148,7 +233,7 @@ def main() -> int:
         assert kv_drift.returncode == 1, f"expected drift rc=1, got {kv_drift.returncode}"
         print("PASS drift detection parity: --check exits 1 on drifted artifact")
 
-    print("ALL CBPIR SCHEMA DIFFERENTIAL CHECKS PASSED (sections=14, opcodes=118, records=17, fp=0x344ff6d5207194c7)")
+    print("ALL CBPIR SCHEMA DIFFERENTIAL + R1 REGRESSION CHECKS PASSED (sections=14, opcodes=118, records=17, fp=0x344ff6d5207194c7)")
     return 0
 
 

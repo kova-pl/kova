@@ -215,8 +215,13 @@ pub enum PassContractError {
     CoroCertBrokenTransition(u32),
     CoroCertSlotConflict(u32),
     CoroCertEmptyTransitions,
+    CoroCertUncoveredState(u32),
     CoroCertMissingResumePath(u32),
     CoroCertMissingDestroyCleanup(u32),
+    EmptyPipeline,
+    IncompletePipeline,
+    NonCanonicalPassContract,
+    InvalidPipelineOrder,
 }
 
 // ---------------------------------------------------------------------------
@@ -227,7 +232,8 @@ pub fn verify_coro_cert(cert: CoroCert) -> Result[void, PassContractError] {
     if !cert.verified {
         return Err(PassContractError.CoroCertNotVerified)
     }
-    if cert.original_ir.is_zero()
+    if cert.original.digest.is_zero()
+        || cert.original_ir.is_zero()
         || cert.suspend_digest.is_zero()
         || cert.live_digest.is_zero()
         || cert.layout_digest.is_zero()
@@ -238,17 +244,28 @@ pub fn verify_coro_cert(cert: CoroCert) -> Result[void, PassContractError] {
     {
         return Err(PassContractError.CoroCertMissingSubDigest)
     }
-    if cert.header_bytes < CORO_HEADER_BYTES_64 || cert.checked_frame_bytes < builtin.to[u64](cert.header_bytes) {
+    let header_u64 = builtin.to[u64](cert.header_bytes)
+    let embedded_u64 = builtin.to[u64](cert.embedded_bytes)
+    if cert.header_bytes < CORO_HEADER_BYTES_64 || cert.checked_frame_bytes < header_u64 {
         return Err(PassContractError.CoroCertInvalidFrameSize)
     }
     if cert.embedded_bytes > CORO_MAX_EMBEDDED_BYTES {
         return Err(PassContractError.CoroCertEmbeddedOverflow)
+    }
+    // Checked physical frame bounds: header_bytes + embedded_bytes <= checked_frame_bytes.
+    if embedded_u64 > cert.checked_frame_bytes - header_u64 {
+        return Err(PassContractError.CoroCertInvalidFrameSize)
     }
     if cert.cleanup_word_count == 0 {
         return Err(PassContractError.CoroCertCleanupWordZero)
     }
     if cert.state_count > 0 && cert.transitions.len() == 0 {
         return Err(PassContractError.CoroCertEmptyTransitions)
+    }
+    let sc_i64 = builtin.to[i64](cert.state_count)
+    let mut covered = Vec[bool].with_capacity(sc_i64)
+    for _ in 0..sc_i64 {
+        covered.push(false)
     }
     for i in 0..cert.transitions.len() {
         let e = cert.transitions[i].clone()
@@ -263,6 +280,12 @@ pub fn verify_coro_cert(cert: CoroCert) -> Result[void, PassContractError] {
         }
         if e.aliased_slot_conflict {
             return Err(PassContractError.CoroCertSlotConflict(e.from_state))
+        }
+        covered[builtin.to[i64](e.from_state)] = true
+    }
+    for s in 0..sc_i64 {
+        if !covered[s] {
+            return Err(PassContractError.CoroCertUncoveredState(builtin.truncate[u32](s)))
         }
     }
     let expected = cert.compute_digest()
@@ -369,16 +392,40 @@ pub fn apply_pass(
 }
 
 /// Statically verify a full pass pipeline schedule from `initial_phase`/`initial_facts`.
+/// Rejects empty pipelines, non-canonical phase/invariant masks, skipped/reordered
+/// passes, and pipelines that do not reach at least `PirPhase.Frozen` (only
+/// trailing `EncodeCbpir` is optional).
 pub fn verify_pipeline(
     contracts: []PassContract,
     initial_phase: PirPhase,
     initial_facts: u64,
 ) -> Result[u64, PassContractError] {
+    if contracts.len() == 0 {
+        return Err(PassContractError.EmptyPipeline)
+    }
+    let canon = standard_pass_contracts()
     let mut phase = initial_phase
     let mut facts = initial_facts
+    let mut reached_frozen = false
     for i in 0..contracts.len() {
         let c = contracts[i].clone()
         validate_contract(c.clone())?
+        if i >= canon.len() {
+            return Err(PassContractError.InvalidPipelineOrder)
+        }
+        let expected = canon[i].clone()
+        if c.id != expected.id {
+            return Err(PassContractError.InvalidPipelineOrder)
+        }
+        if c.input != expected.input || c.output != expected.output {
+            return Err(PassContractError.NonCanonicalPassContract)
+        }
+        if (c.required_invariants & expected.required_invariants) != expected.required_invariants {
+            return Err(PassContractError.NonCanonicalPassContract)
+        }
+        if (c.provided_invariants & expected.provided_invariants) != expected.provided_invariants {
+            return Err(PassContractError.NonCanonicalPassContract)
+        }
         if phase != c.input {
             return Err(PassContractError.PhaseMismatch)
         }
@@ -388,6 +435,12 @@ pub fn verify_pipeline(
         }
         facts = (facts & c.preserved_invariants & (~c.invalidated_invariants)) | c.provided_invariants
         phase = c.output
+        if phase == PirPhase.Frozen || phase == PirPhase.Encoded {
+            reached_frozen = true
+        }
+    }
+    if !reached_frozen {
+        return Err(PassContractError.IncompletePipeline)
     }
     return Ok(facts)
 }

@@ -1,6 +1,7 @@
-//! Comprehensive test for immutable `DefPir`, deterministic content hashing,
-//! digest separation, scratch-reset independence, typed `PassContract`
-//! pipeline enforcement, and fail-closed `CoroCert` verification.
+//! Comprehensive unit & regression test suite for immutable `DefPir`,
+//! deterministic content hashing, digest separation, scratch-reset independence,
+//! canonical CBPIR opcode/operand validation, typed `PassContract` pipeline
+//! enforcement, and fail-closed `CoroCert` verification.
 package test_def_pir_and_pass_contract
 
 import std.collections.{Vec}
@@ -12,7 +13,8 @@ import stage1.v2.pir.def_pir.{
     PirOrigin, PirProofUse, PirCoroSummary,
     FramedHasher, hash_pkg_key, hash_def_key, hash_instance_key,
     PIR_REP_STRUCTURED, ID_NONE,
-    OP_CONST, OP_ADD, OP_LOAD_LOCAL, OP_STORE_LOCAL, OP_RETURN,
+    OP_COUNT, OP_CONST, OP_ADD, OP_LOAD, OP_STORE, OP_ADDR_LOCAL,
+    OP_CALL_RESOLVED, OP_BRANCH, OP_RETURN,
     BLOCK_FLAG_ENTRY, BLOCK_FLAG_EXIT,
 }
 import stage1.v2.pir.pass_contract.{
@@ -36,7 +38,7 @@ fn make_digest(tag: String) -> Digest256 {
     return h.finish()
 }
 
-fn build_sample_builder(span_line: u32) -> DefPirBuilder {
+fn build_sample_builder(span_line_a: u32, span_line_b: u32, swap_spans: bool) -> DefPirBuilder {
     let pkg = hash_pkg_key("demo.math", "1.0.0")
     let def_key = hash_def_key(pkg, "demo.math.add_scaled", 1, 0)
     let inst_key = hash_instance_key(def_key, make_digest("targs:i64"), 0)
@@ -86,8 +88,9 @@ fn build_sample_builder(span_line: u32) -> DefPirBuilder {
     })
     b.declaration = decl_id
 
-    let sp = b.add_span(PirSpan { line: span_line, column: 4, file: 0 })
-    let sc = b.add_scope(PirScope { parent: ID_NONE, span: sp })
+    let sp_a = b.add_span(PirSpan { line: span_line_a, column: 4, file: 0 })
+    let sp_b = b.add_span(PirSpan { line: span_line_b, column: 8, file: 0 })
+    let sc = b.add_scope(PirScope { parent: ID_NONE, span: sp_a })
     let org = b.add_origin(PirOrigin {
         operation_id: make_digest("op:add_scaled"),
         source_operation: make_digest("src_op:add_scaled"),
@@ -108,37 +111,51 @@ fn build_sample_builder(span_line: u32) -> DefPirBuilder {
     let loc_x = b.add_local(PirLocal { ty: ty_i64, name: sym_x, flags: 0, slot_class: 0, scope: sc })
     let loc_y = b.add_local(PirLocal { ty: ty_i64, name: sym_y, flags: 0, slot_class: 0, scope: sc })
 
-    let mut ops_empty: [0]u32 = []
+    let sp_first = if swap_spans { sp_b } else { sp_a }
+    let sp_second = if swap_spans { sp_a } else { sp_b }
+
+    let ops_empty: [0]u32 = []
+    // Canonical CBPIR opcodes: OP_ADDR_LOCAL=44, OP_LOAD=5, OP_CONST=3, OP_ADD=7, OP_CALL_RESOLVED=26, OP_RETURN=20
     let i0 = b.add_inst(PirInst {
-        opcode: OP_LOAD_LOCAL, flags: 0, result: 0, ty: ty_i64,
+        opcode: OP_ADDR_LOCAL, flags: 0, result: 0, ty: ty_i64,
         op0: loc_x.raw, op1: ID_NONE, op2: ID_NONE,
-        extra: Range32.empty(), span: sp, scope: sc, origin: org,
+        extra: Range32.empty(), span: sp_first, scope: sc, origin: org,
     })
     let i1 = b.add_inst(PirInst {
-        opcode: OP_LOAD_LOCAL, flags: 0, result: 1, ty: ty_i64,
-        op0: loc_y.raw, op1: ID_NONE, op2: ID_NONE,
-        extra: Range32.empty(), span: sp, scope: sc, origin: org,
+        opcode: OP_LOAD, flags: 0, result: 1, ty: ty_i64,
+        op0: i0.raw, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: sp_second, scope: sc, origin: org,
     })
     let i2 = b.add_inst(PirInst {
-        opcode: OP_CONST, flags: 0, result: 2, ty: ty_i64,
-        op0: c_two, op1: ID_NONE, op2: ID_NONE,
-        extra: Range32.empty(), span: sp, scope: sc, origin: org,
+        opcode: OP_ADDR_LOCAL, flags: 0, result: 2, ty: ty_i64,
+        op0: loc_y.raw, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: sp_a, scope: sc, origin: org,
     })
-    let mut add_extra: [2]u32 = [i1.raw, i2.raw]
-    let r_add = b.push_operands(add_extra[0..2])
     let i3 = b.add_inst(PirInst {
-        opcode: OP_ADD, flags: 0, result: 3, ty: ty_i64,
-        op0: i0.raw, op1: i1.raw, op2: ID_NONE,
-        extra: r_add, span: sp, scope: sc, origin: org,
+        opcode: OP_CONST, flags: 0, result: 3, ty: ty_i64,
+        op0: c_two, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: sp_a, scope: sc, origin: org,
     })
+    let mut call_args: [2]u32 = [i1.raw, i3.raw]
+    let r_call = b.push_operands(call_args[0..2])
     let i4 = b.add_inst(PirInst {
+        opcode: OP_ADD, flags: 0, result: 4, ty: ty_i64,
+        op0: i1.raw, op1: i3.raw, op2: ID_NONE,
+        extra: Range32.empty(), span: sp_a, scope: sc, origin: org,
+    })
+    let i5 = b.add_inst(PirInst {
+        opcode: OP_CALL_RESOLVED, flags: 0, result: 5, ty: ty_i64,
+        op0: r_call.start, op1: r_call.len, op2: decl_id,
+        extra: Range32.empty(), span: sp_a, scope: sc, origin: org,
+    })
+    let i6 = b.add_inst(PirInst {
         opcode: OP_RETURN, flags: 0, result: ID_NONE, ty: ty_i64,
-        op0: i3.raw, op1: ID_NONE, op2: ID_NONE,
-        extra: Range32.empty(), span: sp, scope: sc, origin: org,
+        op0: i5.raw, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: sp_a, scope: sc, origin: org,
     })
 
-    let mut blk_insts: [5]u32 = [i0.raw, i1.raw, i2.raw, i3.raw, i4.raw]
-    let entry = b.add_block(blk_insts[0..5], i4.raw, ops_empty[0..0], BLOCK_FLAG_ENTRY | BLOCK_FLAG_EXIT)
+    let mut blk_insts: [7]u32 = [i0.raw, i1.raw, i2.raw, i3.raw, i4.raw, i5.raw, i6.raw]
+    let entry = b.add_block(blk_insts[0..7], i6.raw, ops_empty[0..0], BLOCK_FLAG_ENTRY | BLOCK_FLAG_EXIT)
     b.entry_block = entry
     return move b
 }
@@ -162,6 +179,7 @@ fn make_valid_coro_cert() -> CoroCert {
         has_destroy_cleanup: true,
         aliased_slot_conflict: false,
     })
+    // Valid physical frame bounds: header(64) + embedded(64) == 128 <= checked_frame_bytes(128).
     let mut cert = CoroCert {
         version: 1,
         original: inst_key,
@@ -176,7 +194,7 @@ fn make_valid_coro_cert() -> CoroCert {
         state_count: 2,
         checked_frame_bytes: 128,
         header_bytes: CORO_HEADER_BYTES_64,
-        embedded_bytes: 256,
+        embedded_bytes: 64,
         cleanup_word_count: 1,
         transitions: move edges,
         verified: false,
@@ -185,8 +203,16 @@ fn make_valid_coro_cert() -> CoroCert {
     return cert.seal()
 }
 
-fn test_def_pir_freeze_and_scratch_survival() -> void {
-    let mut b1 = build_sample_builder(10)
+fn test_def_pir_freeze_and_regressions() -> void {
+    // Verify canonical opcode alignment with compiler/pir/cbpir_schema.json.
+    assert_eq(OP_COUNT, 118)
+    assert_eq(OP_CONST, 3)
+    assert_eq(OP_ADD, 7)
+    assert_eq(OP_CALL_RESOLVED, 26)
+    assert_eq(OP_ADDR_LOCAL, 44)
+    assert_eq(OP_RETURN, 20)
+
+    let mut b1 = build_sample_builder(10, 12, false)
     let pir1_res = b1.freeze()
     assert(pir1_res.is_ok())
     let pir1 = match move pir1_res {
@@ -195,7 +221,7 @@ fn test_def_pir_freeze_and_scratch_survival() -> void {
     }
     // Reset scratch builder completely; frozen DefPir must remain intact.
     b1.reset_scratch()
-    assert_eq(pir1.inst_count(), 5)
+    assert_eq(pir1.inst_count(), 7)
     assert_eq(pir1.block_count(), 1)
     assert_eq(pir1.local_count(), 2)
     assert_eq(pir1.operand_count(), 2)
@@ -203,7 +229,7 @@ fn test_def_pir_freeze_and_scratch_survival() -> void {
     assert(pir1.verify_integrity().is_ok())
 
     // Deterministic fingerprint across independent rebuilds.
-    let b2 = build_sample_builder(10)
+    let b2 = build_sample_builder(10, 12, false)
     let pir2_res = b2.freeze()
     assert(pir2_res.is_ok())
     let pir2 = match move pir2_res {
@@ -216,8 +242,23 @@ fn test_def_pir_freeze_and_scratch_survival() -> void {
     assert(pir1.abi_digest.equals(pir2.abi_digest))
     assert(pir1.proof_digest.equals(pir2.proof_digest))
 
-    // Source-location-only edit preserves code_digest, changes debug_digest & ir_digest!
-    let mut b3 = build_sample_builder(10)
+    // [R1 Finding #3] Swapping per-instruction span associations with identical tables
+    // MUST change debug_digest, ir_digest, and def_pir_fp while preserving code_digest & abi_digest!
+    let b_swap = build_sample_builder(10, 12, true)
+    let pir_swap_res = b_swap.freeze()
+    assert(pir_swap_res.is_ok())
+    let pir_swap = match move pir_swap_res {
+        Ok(move p) => move p,
+        Err(_) => return,
+    }
+    assert(pir1.code_digest.equals(pir_swap.code_digest))
+    assert(pir1.abi_digest.equals(pir_swap.abi_digest))
+    assert(!pir1.debug_digest.equals(pir_swap.debug_digest))
+    assert(!pir1.ir_digest.equals(pir_swap.ir_digest))
+    assert(!pir1.def_pir_fp.equals(pir_swap.def_pir_fp))
+
+    // Source-location-only edit preserves code_digest, changes debug_digest & ir_digest.
+    let mut b3 = build_sample_builder(10, 12, false)
     b3.set_span_line(0, 99)
     let pir3_res = b3.freeze()
     assert(pir3_res.is_ok())
@@ -231,33 +272,59 @@ fn test_def_pir_freeze_and_scratch_survival() -> void {
     assert(!pir1.ir_digest.equals(pir3.ir_digest))
     assert(!pir1.def_pir_fp.equals(pir3.def_pir_fp))
 
-    // Fail-closed rejection of duplicate SSA result ID.
-    let mut bad_builder = build_sample_builder(10)
-    let sp = bad_builder.add_span(PirSpan { line: 20, column: 1, file: 0 })
-    let sc = bad_builder.add_scope(PirScope { parent: ID_NONE, span: sp })
-    let org = bad_builder.add_origin(PirOrigin {
-        operation_id: make_digest("op:dup"),
-        source_operation: make_digest("src:dup"),
-        transform: 0,
-        ordinal: 0,
+    // [R1 Finding #1] Reject out-of-range block instruction ID.
+    let mut bad_blk_id = build_sample_builder(10, 12, false)
+    let mut bad_ids: [1]u32 = [99]
+    let empty_cl: [0]u32 = []
+    let _bb = bad_blk_id.add_block(bad_ids[0..1], ID_NONE, empty_cl[0..0], 0)
+    assert(bad_blk_id.freeze().is_err())
+
+    // [R1 Finding #1] Reject out-of-domain SSA result ID (>= insts.len()).
+    let mut bad_res_id = build_sample_builder(10, 12, false)
+    let _br = bad_res_id.add_inst(PirInst {
+        opcode: OP_CONST, flags: 0, result: 99, ty: 0,
+        op0: 0, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: 0, scope: 0, origin: 0,
     })
-    let _dup = bad_builder.add_inst(PirInst {
+    assert(bad_res_id.freeze().is_err())
+
+    // Reject duplicate SSA result ID.
+    let mut bad_dup = build_sample_builder(10, 12, false)
+    let _dup = bad_dup.add_inst(PirInst {
         opcode: OP_CONST, flags: 0, result: 0, ty: 0,
         op0: 0, op1: ID_NONE, op2: ID_NONE,
-        extra: Range32.empty(), span: sp, scope: sc, origin: org,
+        extra: Range32.empty(), span: 0, scope: 0, origin: 0,
     })
-    assert(bad_builder.freeze().is_err())
+    assert(bad_dup.freeze().is_err())
 
-    // Fail-closed rejection of out-of-bounds LocalIdx.
-    let mut bad_local = build_sample_builder(10)
+    // [R1 Finding #2] Reject invalid opcode (>= OP_COUNT=118).
+    let mut bad_op = build_sample_builder(10, 12, false)
+    let _bo = bad_op.add_inst(PirInst {
+        opcode: OP_COUNT, flags: 0, result: ID_NONE, ty: 0,
+        op0: 0, op1: ID_NONE, op2: ID_NONE,
+        extra: Range32.empty(), span: 0, scope: 0, origin: 0,
+    })
+    assert(bad_op.freeze().is_err())
+
+    // [R1 Finding #2] Reject OP_CALL_RESOLVED with out-of-bounds callee decl (op2).
+    let mut bad_call = build_sample_builder(10, 12, false)
+    let _bc = bad_call.add_inst(PirInst {
+        opcode: OP_CALL_RESOLVED, flags: 0, result: ID_NONE, ty: 0,
+        op0: 0, op1: 0, op2: 77,
+        extra: Range32.empty(), span: 0, scope: 0, origin: 0,
+    })
+    assert(bad_call.freeze().is_err())
+
+    // [R1 Finding #2] Reject OP_ADDR_LOCAL with out-of-bounds LocalIdx.
+    let mut bad_local = build_sample_builder(10, 12, false)
     let _bl = bad_local.add_inst(PirInst {
-        opcode: OP_LOAD_LOCAL, flags: 0, result: ID_NONE, ty: 0,
+        opcode: OP_ADDR_LOCAL, flags: 0, result: ID_NONE, ty: 0,
         op0: 99, op1: ID_NONE, op2: ID_NONE,
         extra: Range32.empty(), span: 0, scope: 0, origin: 0,
     })
     assert(bad_local.freeze().is_err())
 
-    println("PASS: DefPir immutable freeze, scratch survival, determinism, digest separation, fail-closed validation")
+    println("PASS: DefPir freeze, scratch survival, canonical opcodes, metadata-swap digest sensitivity, R1 #1/#2/#3 regressions")
 }
 
 fn test_pass_contracts_and_coro_cert() -> void {
@@ -274,6 +341,32 @@ fn test_pass_contracts_and_coro_cert() -> void {
     assert((final_facts & FACT_IMMUTABLE_OWNERSHIP_VALID) != 0)
     assert((final_facts & FACT_CONTENT_DIGESTS_VALID) != 0)
     assert((final_facts & FACT_WIRE_ENCODING_VALID) != 0)
+
+    // 12-pass pipeline ending at Frozen (EncodeCbpir optional) MUST succeed.
+    assert(verify_pipeline(contracts.as_slice()[0..12], PirPhase.Hir, 0).is_ok())
+
+    // [R1 Finding #5] Empty pipeline rejected.
+    assert(verify_pipeline(contracts.as_slice()[0..0], PirPhase.Hir, 0).is_err())
+
+    // [R1 Finding #5] Incomplete pipeline ending before Frozen rejected.
+    assert(verify_pipeline(contracts.as_slice()[0..8], PirPhase.Hir, 0).is_err())
+
+    // [R1 Finding #5] Reordered / skipped pass rejected.
+    let mut bad_order = Vec[PassContract].new()
+    bad_order.push(contracts[0])
+    bad_order.push(contracts[2])
+    assert(verify_pipeline(bad_order.as_slice(), PirPhase.Hir, 0).is_err())
+
+    // [R1 Finding #5] Weakened non-canonical phase/invariant mask rejected.
+    let mut weakened = Vec[PassContract].new()
+    for i in 0..12 {
+        let mut c = contracts[i]
+        if i == 2 {
+            c.required_invariants = 0
+        }
+        weakened.push(c)
+    }
+    assert(verify_pipeline(weakened.as_slice(), PirPhase.Hir, 0).is_err())
 
     // Step-by-step execution with valid CoroCert succeeds across all 13 passes.
     let mut state = PassPipelineState.new(PirPhase.Hir, 0, make_digest("ir:hir"))
@@ -295,15 +388,14 @@ fn test_pass_contracts_and_coro_cert() -> void {
     assert_eq(state.receipts.len(), 13)
     assert(state.phase == PirPhase.Encoded)
 
-    // Fail-closed: broken phase ordering rejected.
+    // Fail-closed: broken phase ordering & missing invariants rejected.
     let mut wrong_phase = PassPipelineState.new(PirPhase.Hir, 0, make_digest("p0"))
     assert(apply_pass(wrong_phase, contracts[2], make_digest("p1"), make_digest("d"), make_digest("e"), None).is_err())
 
-    // Fail-closed: missing required invariant rejected.
     let mut missing_fact = PassPipelineState.new(PirPhase.Verified, FACT_TABLES_VALID, make_digest("p0"))
     assert(apply_pass(missing_fact, contracts[2], make_digest("p1"), make_digest("d"), make_digest("e"), None).is_err())
 
-    // Fail-closed: contradictory provides & invalidates rejected.
+    // Fail-closed: contradictory provides & invalidates, stale CFG, unauthorized elision.
     let bad_overlap = PassContract {
         id: PassId.Preopt, version: 1, input: PirPhase.ProofApplied, output: PirPhase.Preoptimized,
         required_invariants: 0,
@@ -317,7 +409,6 @@ fn test_pass_contracts_and_coro_cert() -> void {
     }
     assert(validate_contract(bad_overlap).is_err())
 
-    // Fail-closed: CFG-changing pass claiming stale dominance/range preserved is rejected.
     let bad_cfg = PassContract {
         id: PassId.Preopt, version: 1, input: PirPhase.ProofApplied, output: PirPhase.Preoptimized,
         required_invariants: 0,
@@ -331,7 +422,6 @@ fn test_pass_contracts_and_coro_cert() -> void {
     }
     assert(validate_contract(bad_cfg).is_err())
 
-    // Fail-closed: check-eliding pass without authorized proof domain rejected.
     let bad_elide = PassContract {
         id: PassId.Bce, version: 1, input: PirPhase.RangeAnalyzed, output: PirPhase.BoundsOptimized,
         required_invariants: 0,
@@ -347,38 +437,51 @@ fn test_pass_contracts_and_coro_cert() -> void {
 
     // Fail-closed: missing CoroCert on PostSplitVerify rejected.
     let no_cert_facts: u64 = FACT_TABLES_VALID | FACT_TYPES_VALID | FACT_CFG_SSA_VALID | FACT_OWNERSHIP_CLEANUP_VALID | FACT_EFFECTS_VALID | FACT_ORIGINS_VALID | FACT_ABI_FINALIZED | FACT_CORO_PLAN_VALID
-    let mut no_cert_state = PassPipelineState.new(
-        PirPhase.CoroutineSplit,
-        no_cert_facts,
-        make_digest("p0"),
-    )
+    let mut no_cert_state = PassPipelineState.new(PirPhase.CoroutineSplit, no_cert_facts, make_digest("p0"))
     assert(apply_pass(no_cert_state, contracts[10], make_digest("p1"), make_digest("d"), make_digest("e"), None).is_err())
 
-    // Fail-closed: tampered CoroCert (embedded overflow) rejected.
+    // [R1 Finding #4] header(64) + embedded(256) > checked_frame_bytes(128) MUST be rejected!
+    let mut frame_overflow = make_valid_coro_cert()
+    frame_overflow.embedded_bytes = 256
+    frame_overflow.checked_frame_bytes = 128
+    assert(verify_coro_cert(frame_overflow).is_err())
+
+    // [R1 Finding #4] Embedded exceeding CORO_MAX_EMBEDDED_BYTES (512) MUST be rejected!
     let mut bad_embed = make_valid_coro_cert()
+    bad_embed.checked_frame_bytes = 1024
     bad_embed.embedded_bytes = CORO_MAX_EMBEDDED_BYTES + 1
     assert(verify_coro_cert(bad_embed).is_err())
 
-    // Fail-closed: CoroCert with aliased slot conflict rejected.
+    // [R1 Finding #4] Uncovered state (state_count=3, only states 0 & 1 covered) MUST be rejected!
+    let mut uncovered = make_valid_coro_cert()
+    uncovered.state_count = 3
+    let uncovered_sealed = uncovered.seal()
+    assert(verify_coro_cert(uncovered_sealed).is_err())
+
+    // [R1 Finding #4] Zero function identity digest MUST be rejected!
+    let mut zero_id = make_valid_coro_cert()
+    zero_id.original.digest = Digest256.zero()
+    let zero_id_sealed = zero_id.seal()
+    assert(verify_coro_cert(zero_id_sealed).is_err())
+
+    // CoroCert conflict, missing cleanup, invalid frame size rejected.
     let mut conflict_cert = make_valid_coro_cert()
     conflict_cert.transitions[0].aliased_slot_conflict = true
     assert(verify_coro_cert(conflict_cert).is_err())
 
-    // Fail-closed: CoroCert with missing destroy cleanup rejected.
     let mut no_cleanup_cert = make_valid_coro_cert()
     no_cleanup_cert.transitions[0].has_destroy_cleanup = false
     assert(verify_coro_cert(no_cleanup_cert).is_err())
 
-    // Fail-closed: CoroCert with invalid frame size rejected.
     let mut bad_frame = make_valid_coro_cert()
     bad_frame.checked_frame_bytes = 32
     assert(verify_coro_cert(bad_frame).is_err())
 
-    println("PASS: PassContract 13-pass pipeline, invariant checks, and CoroCert fail-closed verification")
+    println("PASS: PassContract canonical pipeline, CoroCert bounds/state-coverage, R1 #4/#5 regressions")
 }
 
 pub fn main() -> void {
-    test_def_pir_freeze_and_scratch_survival()
+    test_def_pir_freeze_and_regressions()
     test_pass_contracts_and_coro_cert()
     println("ALL DEF_PIR + PASS_CONTRACT TESTS PASSED")
 }

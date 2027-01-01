@@ -17,7 +17,7 @@ package cbpir_schema_gen
 
 import std.collections.{Vec}
 import std.crypto.{sha256_hex_slice}
-import std.fs.{read_to_string, write_string}
+import std.fs.{OsFs, read_to_string, write_string}
 import std.io.{println, eprintln}
 
 const KOVA_BEGIN: String = "// BEGIN GENERATED CBPIR SCHEMA"
@@ -183,13 +183,13 @@ fn str_ends_with(s: String, suffix: String) -> bool {
     return true
 }
 
-fn str_find(haystack: String, needle: String) -> i64 {
+fn str_find_from(haystack: String, needle: String, start: i64) -> i64 {
     let hb = haystack.as_bytes()
     let nb = needle.as_bytes()
-    if nb.len() == 0 { return 0 }
-    if nb.len() > hb.len() { return -1 }
+    if nb.len() == 0 { return start }
+    if start < 0 || start + nb.len() > hb.len() { return -1 }
     let limit = hb.len() - nb.len()
-    for i in 0..(limit + 1) {
+    for i in start..(limit + 1) {
         let mut ok = true
         for j in 0..nb.len() {
             if hb[i + j] != nb[j] {
@@ -200,6 +200,10 @@ fn str_find(haystack: String, needle: String) -> i64 {
         if ok { return i }
     }
     return -1
+}
+
+fn str_find(haystack: String, needle: String) -> i64 {
+    return str_find_from(haystack, needle, 0)
 }
 
 fn str_cmp(a: String, b: String) -> i64 {
@@ -322,6 +326,8 @@ const JK_OBJECT: u8 = 5
 struct JNode {
     kind: u8,
     bool_val: bool,
+    int_neg: bool,
+    int_mag: u64,
     int_val: i64,
     str_val: String,
     start: i64,
@@ -643,6 +649,7 @@ impl JsonParser {
             return -1
         }
         let mut val: u64 = 0
+        let max_u64: u64 = 0xffffffffffffffff
         if first == 48 {
             self.pos += 1
             if self.pos < self.src.len() {
@@ -657,6 +664,10 @@ impl JsonParser {
                 let c = self.src[self.pos]
                 if c >= 48 && c <= 57 {
                     let d = builtin.to[u64](c - 48)
+                    if val > (max_u64 - d) / 10 {
+                        self.err = "integer literal overflows u64 magnitude"
+                        return -1
+                    }
                     val = val * 10 + d
                     self.pos += 1
                 } else {
@@ -671,11 +682,23 @@ impl JsonParser {
                 return -1
             }
         }
-        let signed = if neg { 0 - builtin.lossy_to[i64](val) } else { builtin.lossy_to[i64](val) }
+        // Normalize -0 to non-negative zero.
+        let is_neg = neg && val > 0
+        let signed: i64 = if is_neg {
+            if val > 9223372036854775808 {
+                -9223372036854775808
+            } else {
+                0 - builtin.lossy_to[i64](val)
+            }
+        } else {
+            builtin.lossy_to[i64](val)
+        }
         let id = self.doc.nodes.len()
         self.doc.nodes.push(JNode {
             kind: JK_INT,
             bool_val: false,
+            int_neg: is_neg,
+            int_mag: val,
             int_val: signed,
             str_val: "",
             start: 0,
@@ -721,6 +744,8 @@ impl JsonParser {
         self.doc.nodes.push(JNode {
             kind: JK_ARRAY,
             bool_val: false,
+            int_neg: false,
+            int_mag: 0,
             int_val: 0,
             str_val: "",
             start: start,
@@ -782,6 +807,8 @@ impl JsonParser {
         self.doc.nodes.push(JNode {
             kind: JK_OBJECT,
             bool_val: false,
+            int_neg: false,
+            int_mag: 0,
             int_val: 0,
             str_val: "",
             start: start,
@@ -806,6 +833,8 @@ impl JsonParser {
             self.doc.nodes.push(JNode {
                 kind: JK_STR,
                 bool_val: false,
+                int_neg: false,
+                int_mag: 0,
                 int_val: 0,
                 str_val: s,
                 start: 0,
@@ -816,7 +845,7 @@ impl JsonParser {
         if c == 116 {
             if self.match_lit("true") {
                 let id = self.doc.nodes.len()
-                self.doc.nodes.push(JNode { kind: JK_BOOL, bool_val: true, int_val: 0, str_val: "", start: 0, len: 0 })
+                self.doc.nodes.push(JNode { kind: JK_BOOL, bool_val: true, int_neg: false, int_mag: 0, int_val: 0, str_val: "", start: 0, len: 0 })
                 return id
             }
             self.err = "invalid literal"
@@ -825,7 +854,7 @@ impl JsonParser {
         if c == 102 {
             if self.match_lit("false") {
                 let id = self.doc.nodes.len()
-                self.doc.nodes.push(JNode { kind: JK_BOOL, bool_val: false, int_val: 0, str_val: "", start: 0, len: 0 })
+                self.doc.nodes.push(JNode { kind: JK_BOOL, bool_val: false, int_neg: false, int_mag: 0, int_val: 0, str_val: "", start: 0, len: 0 })
                 return id
             }
             self.err = "invalid literal"
@@ -834,7 +863,7 @@ impl JsonParser {
         if c == 110 {
             if self.match_lit("null") {
                 let id = self.doc.nodes.len()
-                self.doc.nodes.push(JNode { kind: JK_NULL, bool_val: false, int_val: 0, str_val: "", start: 0, len: 0 })
+                self.doc.nodes.push(JNode { kind: JK_NULL, bool_val: false, int_neg: false, int_mag: 0, int_val: 0, str_val: "", start: 0, len: 0 })
                 return id
             }
             self.err = "invalid literal"
@@ -883,7 +912,7 @@ fn write_canonical_str(mut out: StrBuf, s: String) -> void {
             out.push_str("\\u")
             out.push_hex_u64(builtin.to[u64](c), 4, false)
             i += 1
-        } else if c < 0x80 {
+        } else if c < 0x7f {
             out.push_byte(c)
             i += 1
         } else {
@@ -931,7 +960,10 @@ fn write_canonical_json(doc: JsonDoc, id: i64, mut out: StrBuf) -> void {
     } else if n.kind == JK_BOOL {
         if n.bool_val { out.push_str("true") } else { out.push_str("false") }
     } else if n.kind == JK_INT {
-        out.push_i64(n.int_val)
+        if n.int_neg && n.int_mag > 0 {
+            out.push_byte(45) // '-'
+        }
+        out.push_u64(n.int_mag)
     } else if n.kind == JK_STR {
         write_canonical_str(out, n.str_val)
     } else if n.kind == JK_ARRAY {
@@ -1101,6 +1133,23 @@ fn validate_schema(doc: JsonDoc) -> Vec[String] {
         if doc.obj_get_int(hdr, "size", -1) != header_size {
             errors.push("CbpirHeader size mismatch with wire_format.header_size")
         }
+        let hdr_fields = doc.obj_get(hdr, "fields")
+        let mut found_b3 = false
+        for hfi in 0..doc.arr_len(hdr_fields) {
+            let hf = doc.arr_at(hdr_fields, hfi)
+            if doc.obj_get_str(hf, "name") == "blake3" {
+                found_b3 = true
+                if doc.obj_get_int(hf, "offset", -1) != blake3_off {
+                    errors.push("wire_format.blake3_offset mismatch with CbpirHeader.blake3.offset")
+                }
+                if doc.obj_get_int(hf, "size", -1) != blake3_len {
+                    errors.push("wire_format.blake3_len mismatch with CbpirHeader.blake3.size")
+                }
+            }
+        }
+        if !found_b3 {
+            errors.push("CbpirHeader missing blake3 field")
+        }
     }
     let dir_rec = find_record_by_name(doc, records, "CbpirSectionDir")
     if dir_rec >= 0 {
@@ -1180,23 +1229,36 @@ fn validate_schema(doc: JsonDoc) -> Vec[String] {
             errors.push("enum " + ee.key + ": invalid type")
             continue
         }
+        let max_val: u64 = if width == 64 {
+            0xffffffffffffffff
+        } else {
+            (builtin.lossy_to[u64](1) << builtin.lossy_to[u64](width)) - 1
+        }
         let vals = doc.obj_get(espec, "values")
         let vlen = doc.arr_len(vals)
         if doc.obj_has(espec, "count") && doc.obj_get_int(espec, "count", -1) != vlen {
             errors.push("enum " + ee.key + ": count mismatch")
         }
         let mut seen_names = Vec[String].with_capacity(vlen)
-        let mut seen_vals = Vec[i64].with_capacity(vlen)
+        let mut seen_vals = Vec[u64].with_capacity(vlen)
         for vi in 0..vlen {
             let entry = doc.arr_at(vals, vi)
             let n = doc.obj_get_str(entry, "name")
-            let v = doc.obj_get_int(entry, "value", -1)
+            let v_node_id = doc.obj_get(entry, "value")
+            if v_node_id < 0 || !doc.is_int(v_node_id) {
+                errors.push("enum " + ee.key + "." + n + ": missing integer value")
+                continue
+            }
+            let vn = doc.node(v_node_id)
+            if vn.int_neg || vn.int_mag > max_val {
+                errors.push("enum " + ee.key + "." + n + ": value out of range for type")
+            }
             for k in 0..seen_names.len() {
                 if seen_names[k] == n { errors.push("enum " + ee.key + ": duplicate name " + n) }
-                if seen_vals[k] == v { errors.push("enum " + ee.key + ": duplicate value") }
+                if seen_vals[k] == vn.int_mag { errors.push("enum " + ee.key + ": duplicate value") }
             }
             seen_names.push(n)
-            seen_vals.push(v)
+            seen_vals.push(vn.int_mag)
         }
     }
 
@@ -1209,11 +1271,19 @@ fn validate_schema(doc: JsonDoc) -> Vec[String] {
             errors.push("flag " + fe.key + ": invalid type")
             continue
         }
+        let max_val: u64 = if width == 64 {
+            0xffffffffffffffff
+        } else {
+            (builtin.lossy_to[u64](1) << builtin.lossy_to[u64](width)) - 1
+        }
+        let mut val_names = Vec[String].new()
+        let mut val_nums = Vec[u64].new()
         let bits = doc.obj_get(gspec, "bits")
         let mut kova_bits: u64 = 0
         let mut cpp_bits: u64 = 0
         for bi in 0..doc.arr_len(bits) {
             let b = doc.arr_at(bits, bi)
+            let bname = doc.obj_get_str(b, "name")
             let bit = doc.obj_get_int(b, "bit", -1)
             if bit < 0 || bit >= width {
                 errors.push("flag " + fe.key + ": bit out of range")
@@ -1231,6 +1301,60 @@ fn validate_schema(doc: JsonDoc) -> Vec[String] {
                     errors.push("flag " + fe.key + ": duplicate cpp bit")
                 }
                 cpp_bits |= mask
+            }
+            val_names.push(bname)
+            val_nums.push(mask)
+        }
+        let ffields = doc.obj_get(gspec, "fields")
+        for ffi in 0..doc.arr_len(ffields) {
+            let fentry = doc.arr_at(ffields, ffi)
+            let fname = doc.obj_get_str(fentry, "name")
+            let fvid = doc.obj_get(fentry, "value")
+            if fvid < 0 || !doc.is_int(fvid) {
+                errors.push("flag " + fe.key + "." + fname + ": missing integer value")
+                continue
+            }
+            let fn_node = doc.node(fvid)
+            if fn_node.int_neg || fn_node.int_mag > max_val {
+                errors.push("flag " + fe.key + "." + fname + ": value exceeds flag type width")
+            }
+            val_names.push(fname)
+            val_nums.push(fn_node.int_mag)
+        }
+        let dmasks = doc.obj_get(gspec, "derived_masks")
+        for dmi in 0..doc.arr_len(dmasks) {
+            let dentry = doc.arr_at(dmasks, dmi)
+            let dname = doc.obj_get_str(dentry, "name")
+            let dvid = doc.obj_get(dentry, "value")
+            if dvid < 0 || !doc.is_int(dvid) {
+                errors.push("flag " + fe.key + "." + dname + ": missing integer value")
+                continue
+            }
+            let dn_node = doc.node(dvid)
+            if dn_node.int_neg || dn_node.int_mag > max_val {
+                errors.push("flag " + fe.key + "." + dname + ": mask exceeds flag type width")
+            }
+        }
+        let aliases = doc.obj_get(gspec, "aliases")
+        for ali in 0..doc.arr_len(aliases) {
+            let aentry = doc.arr_at(aliases, ali)
+            let aname = doc.obj_get_str(aentry, "name")
+            let tgt = doc.obj_get_str(aentry, "target")
+            let avid = doc.obj_get(aentry, "value")
+            if avid < 0 || !doc.is_int(avid) {
+                errors.push("flag " + fe.key + "." + aname + ": missing integer alias value")
+                continue
+            }
+            let an_node = doc.node(avid)
+            let mut matched = false
+            for vi in 0..val_names.len() {
+                if val_names[vi] == tgt && !an_node.int_neg && val_nums[vi] == an_node.int_mag {
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                errors.push("flag " + fe.key + "." + aname + ": alias target mismatch with " + tgt)
             }
         }
     }
@@ -2041,6 +2165,14 @@ fn replace_marked_section(text: String, begin: String, end: String, replacement:
     if bidx < 0 || eidx < 0 || eidx < bidx {
         return Err(path + ": missing or malformed markers")
     }
+    let dup_b = str_find_from(text, begin, bidx + begin.as_bytes().len())
+    if dup_b >= 0 {
+        return Err(path + ": duplicate begin marker")
+    }
+    let dup_e = str_find_from(text, end, eidx + end.as_bytes().len())
+    if dup_e >= 0 {
+        return Err(path + ": duplicate end marker")
+    }
     let prefix = str_substr(text, 0, bidx)
     let suffix = str_substr(text, eidx + end.as_bytes().len(), text.as_bytes().len())
     return Ok(prefix + replacement + suffix)
@@ -2057,9 +2189,11 @@ pub fn main() -> void {
     let mut kova_path = DEFAULT_KOVA
     let mut cpp_path = DEFAULT_CPP
     let mut direct_path = DEFAULT_DIRECT
+    let mut explicit_output = false
     let mut check_only = false
     let mut print_fp = false
     let mut dump_dir = ""
+    let mut out_dir = ""
 
     let mut i: i64 = 1
     while i < argc {
@@ -2071,18 +2205,25 @@ pub fn main() -> void {
         } else if a == "--kova" {
             if i + 1 >= argc { die(EXIT_CLI, "missing value for --kova") }
             kova_path = unsafe { keel_argv(i + 1) }
+            explicit_output = true
             i += 2
         } else if a == "--cpp" {
             if i + 1 >= argc { die(EXIT_CLI, "missing value for --cpp") }
             cpp_path = unsafe { keel_argv(i + 1) }
+            explicit_output = true
             i += 2
         } else if a == "--direct" {
             if i + 1 >= argc { die(EXIT_CLI, "missing value for --direct") }
             direct_path = unsafe { keel_argv(i + 1) }
+            explicit_output = true
             i += 2
         } else if a == "--dump-sections" {
             if i + 1 >= argc { die(EXIT_CLI, "missing value for --dump-sections") }
             dump_dir = unsafe { keel_argv(i + 1) }
+            i += 2
+        } else if a == "--out-dir" {
+            if i + 1 >= argc { die(EXIT_CLI, "missing value for --out-dir") }
+            out_dir = unsafe { keel_argv(i + 1) }
             i += 2
         } else if a == "--check" {
             check_only = true
@@ -2093,6 +2234,28 @@ pub fn main() -> void {
         } else {
             die(EXIT_CLI, "unknown argument: " + a)
         }
+    }
+
+    // Fail-closed CLI mode exclusivity checks BEFORE any filesystem reads/writes.
+    if check_only && dump_dir.len() > 0 {
+        die(EXIT_CLI, "conflicting options: --check cannot be combined with --dump-sections")
+        return
+    }
+    if check_only && out_dir.len() > 0 {
+        die(EXIT_CLI, "conflicting options: --check cannot be combined with --out-dir")
+        return
+    }
+    if print_fp && (check_only || dump_dir.len() > 0 || out_dir.len() > 0) {
+        die(EXIT_CLI, "conflicting options: --print-fingerprint is mutually exclusive with write/check modes")
+        return
+    }
+    if dump_dir.len() > 0 && out_dir.len() > 0 {
+        die(EXIT_CLI, "conflicting options: --dump-sections cannot be combined with --out-dir")
+        return
+    }
+    if out_dir.len() > 0 && explicit_output {
+        die(EXIT_CLI, "conflicting options: --out-dir cannot be combined with explicit --kova/--cpp/--direct")
+        return
     }
 
     let schema_text = match read_to_string(schema_path) {
@@ -2179,7 +2342,40 @@ pub fn main() -> void {
 
     if check_only {
         let mut drift = false
-        if kova_upd != kova_orig { eprintln("DRIFT: " + kova_path); drift = true }
+        if out_dir.len() > 0 {
+        let out_fs = match OsFs.open(out_dir) {
+            Ok(f) => f,
+            Err(_) => { die(EXIT_IO, "ERROR: failed to open --out-dir: " + out_dir); return },
+        }
+        defer out_fs.destroy()
+        match out_fs.mkdir_all("compiler/pir") {
+            Ok(_) => {},
+            Err(_) => { die(EXIT_IO, "ERROR: failed to create compiler/pir in --out-dir"); return },
+        }
+        match out_fs.mkdir_all("compiler/backend/llvm/bridge") {
+            Ok(_) => {},
+            Err(_) => { die(EXIT_IO, "ERROR: failed to create compiler/backend/llvm/bridge in --out-dir"); return },
+        }
+        match out_fs.mkdir_all("compiler/direct_common") {
+            Ok(_) => {},
+            Err(_) => { die(EXIT_IO, "ERROR: failed to create compiler/direct_common in --out-dir"); return },
+        }
+        match out_fs.write_atomic(DEFAULT_KOVA, kova_upd) {
+            Ok(_) => println("wrote " + out_dir + "/" + DEFAULT_KOVA),
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write " + DEFAULT_KOVA + " in --out-dir"); return },
+        }
+        match out_fs.write_atomic(DEFAULT_CPP, cpp_upd) {
+            Ok(_) => println("wrote " + out_dir + "/" + DEFAULT_CPP),
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write " + DEFAULT_CPP + " in --out-dir"); return },
+        }
+        match out_fs.write_atomic(DEFAULT_DIRECT, direct_upd) {
+            Ok(_) => println("wrote " + out_dir + "/" + DEFAULT_DIRECT),
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write " + DEFAULT_DIRECT + " in --out-dir"); return },
+        }
+        return
+    }
+
+    if kova_upd != kova_orig { eprintln("DRIFT: " + kova_path); drift = true }
         if cpp_upd != cpp_orig { eprintln("DRIFT: " + cpp_path); drift = true }
         if direct_upd != direct_orig { eprintln("DRIFT: " + direct_path); drift = true }
         if drift {
@@ -2201,6 +2397,39 @@ pub fn main() -> void {
             + fp16
             + ")"
         )
+        return
+    }
+
+    if out_dir.len() > 0 {
+        let out_fs = match OsFs.open(out_dir) {
+            Ok(f) => f,
+            Err(_) => { die(EXIT_IO, "ERROR: failed to open --out-dir: " + out_dir); return },
+        }
+        defer out_fs.destroy()
+        match out_fs.mkdir_all("compiler/pir") {
+            Ok(_) => {},
+            Err(_) => { die(EXIT_IO, "ERROR: failed to create compiler/pir in --out-dir"); return },
+        }
+        match out_fs.mkdir_all("compiler/backend/llvm/bridge") {
+            Ok(_) => {},
+            Err(_) => { die(EXIT_IO, "ERROR: failed to create compiler/backend/llvm/bridge in --out-dir"); return },
+        }
+        match out_fs.mkdir_all("compiler/direct_common") {
+            Ok(_) => {},
+            Err(_) => { die(EXIT_IO, "ERROR: failed to create compiler/direct_common in --out-dir"); return },
+        }
+        match out_fs.write_atomic(DEFAULT_KOVA, kova_upd) {
+            Ok(_) => println("wrote " + out_dir + "/" + DEFAULT_KOVA),
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write " + DEFAULT_KOVA + " in --out-dir"); return },
+        }
+        match out_fs.write_atomic(DEFAULT_CPP, cpp_upd) {
+            Ok(_) => println("wrote " + out_dir + "/" + DEFAULT_CPP),
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write " + DEFAULT_CPP + " in --out-dir"); return },
+        }
+        match out_fs.write_atomic(DEFAULT_DIRECT, direct_upd) {
+            Ok(_) => println("wrote " + out_dir + "/" + DEFAULT_DIRECT),
+            Err(_) => { die(EXIT_IO, "ERROR: failed to write " + DEFAULT_DIRECT + " in --out-dir"); return },
+        }
         return
     }
 

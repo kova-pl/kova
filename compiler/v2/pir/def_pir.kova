@@ -18,21 +18,34 @@ pub const PIR_REP_STRUCTURED: u8 = 0
 pub const PIR_REP_RAW_SSA: u8 = 1
 pub const PIR_REP_POST_SPLIT: u8 = 2
 
-// Canonical opcode constants used in tests and lowering boundaries.
+// Canonical CBPIR v1 opcode constants (matches compiler/pir/cbpir_schema.json).
+pub const OP_COUNT: u16 = 118
 pub const OP_NOP: u16 = 0
-pub const OP_CONST: u16 = 1
-pub const OP_ADD: u16 = 2
-pub const OP_SUB: u16 = 3
-pub const OP_MUL: u16 = 4
-pub const OP_LOAD_LOCAL: u16 = 5
-pub const OP_STORE_LOCAL: u16 = 6
-pub const OP_CALL: u16 = 7
-pub const OP_CALL_RESOLVED: u16 = 8
-pub const OP_BRANCH: u16 = 9
-pub const OP_COND_BRANCH: u16 = 10
-pub const OP_RETURN: u16 = 11
-pub const OP_SUSPEND: u16 = 12
-pub const OP_DEFER: u16 = 13
+pub const OP_BLOCK: u16 = 1
+pub const OP_PARAM: u16 = 2
+pub const OP_CONST: u16 = 3
+pub const OP_COPY: u16 = 4
+pub const OP_LOAD: u16 = 5
+pub const OP_STORE: u16 = 6
+pub const OP_ADD: u16 = 7
+pub const OP_SUB: u16 = 8
+pub const OP_MUL: u16 = 9
+pub const OP_DIV: u16 = 10
+pub const OP_EQ: u16 = 11
+pub const OP_LT: u16 = 12
+pub const OP_CALL: u16 = 13
+pub const OP_JUMP: u16 = 18
+pub const OP_BRANCH: u16 = 19
+pub const OP_RETURN: u16 = 20
+pub const OP_UNREACHABLE: u16 = 21
+pub const OP_CALL_RESOLVED: u16 = 26
+pub const OP_ADDR_LOCAL: u16 = 44
+pub const OP_DEFER: u16 = 64
+pub const OP_SUSPEND_YIELD: u16 = 110
+pub const OP_SUSPEND_SLEEP: u16 = 111
+pub const OP_SUSPEND_RECV: u16 = 112
+pub const OP_SUSPEND_SEND: u16 = 113
+pub const OP_SUSPEND_CHUNK: u16 = 114
 
 // Block terminator flags.
 pub const BLOCK_FLAG_ENTRY: u32 = 0x0001
@@ -519,16 +532,24 @@ pub enum DefPirError {
     InvalidRepresentation(u8),
     InvalidEntryBlock(u32),
     BlockInstRangeOutOfBounds(u32),
+    BlockInstIdOutOfBounds(u32),
     BlockCleanupRangeOutOfBounds(u32),
     BlockTailOutOfBounds(u32),
+    InvalidOpcode(u16),
     InstOperandRangeOutOfBounds(u32),
+    InstOperandValueOutOfBounds(u32),
     InstSpanOutOfBounds(u32),
     InstScopeOutOfBounds(u32),
     InstOriginOutOfBounds(u32),
     InstTypeOutOfBounds(u32),
     InstLocalOutOfBounds(u32),
+    InstConstantOutOfBounds(u32),
+    InstBlockOutOfBounds(u32),
+    InstSymbolOutOfBounds(u32),
+    InvalidResultId(u32),
     DuplicateResultId(u32),
     SymbolRangeOutOfBounds(u32),
+    ConstantTypeOutOfBounds(u32),
     DeclOutOfBounds(u32),
     InvalidPointerWidth(u8),
     FingerprintMismatch,
@@ -654,11 +675,12 @@ impl DefPir {
             self.strings.len(),
             self.symbols.as_slice(),
             self.types.len(),
-            self.declarations.len(),
+            self.constants.as_slice(),
+            self.declarations.as_slice(),
             self.locals.len(),
             self.blocks.as_slice(),
             self.instructions.as_slice(),
-            self.block_instructions.len(),
+            self.block_instructions.as_slice(),
             self.operands.len(),
             self.cleanup_lists.len(),
             self.spans.len(),
@@ -694,6 +716,7 @@ impl DefPir {
             self.spans.as_slice(),
             self.scopes.as_slice(),
             self.origins.as_slice(),
+            self.instructions.as_slice(),
         )
         let recomputed_ir = compute_ir_digest(
             self.key,
@@ -941,11 +964,12 @@ impl DefPirBuilder {
             self.strings.len(),
             self.symbols.as_slice(),
             self.types.len(),
-            self.declarations.len(),
+            self.constants.as_slice(),
+            self.declarations.as_slice(),
             self.locals.len(),
             self.blocks.as_slice(),
             self.instructions.as_slice(),
-            self.block_instructions.len(),
+            self.block_instructions.as_slice(),
             self.operands.len(),
             self.cleanup_lists.len(),
             self.spans.len(),
@@ -1032,6 +1056,7 @@ impl DefPirBuilder {
             spans_copy.as_slice(),
             scopes_copy.as_slice(),
             origins_copy.as_slice(),
+            insts_copy.as_slice(),
         )
         let ir_digest = compute_ir_digest(
             self.key.clone(),
@@ -1095,11 +1120,12 @@ fn validate_structure(
     strings_len: i64,
     symbols: []PirSymbol,
     types_len: i64,
-    decls_len: i64,
+    constants: []PirConstant,
+    decls: []PirDecl,
     locals_len: i64,
     blocks: []PirBlock,
     insts: []PirInst,
-    block_insts_len: i64,
+    block_insts: []u32,
     operands_len: i64,
     cleanup_lists_len: i64,
     spans_len: i64,
@@ -1112,7 +1138,7 @@ fn validate_structure(
     if pointer_bytes != 4 && pointer_bytes != 8 {
         return Err(DefPirError.InvalidPointerWidth(pointer_bytes))
     }
-    if declaration != ID_NONE && builtin.to[i64](declaration) >= decls_len {
+    if declaration != ID_NONE && builtin.to[i64](declaration) >= decls.len() {
         return Err(DefPirError.DeclOutOfBounds(declaration))
     }
     if entry_block == ID_NONE || builtin.to[i64](entry_block) >= blocks.len() {
@@ -1126,12 +1152,38 @@ fn validate_structure(
         }
     }
 
-    let binst_total = builtin.lossy_to[u64](block_insts_len)
+    for i in 0..constants.len() {
+        let ct = constants[i].ty
+        if ct != ID_NONE && builtin.to[i64](ct) >= types_len {
+            return Err(DefPirError.ConstantTypeOutOfBounds(ct))
+        }
+    }
+
+    for i in 0..decls.len() {
+        let d = decls[i].clone()
+        if d.name != ID_NONE && builtin.to[i64](d.name) >= symbols.len() {
+            return Err(DefPirError.InstSymbolOutOfBounds(d.name))
+        }
+        if d.ret_ty != ID_NONE && builtin.to[i64](d.ret_ty) >= types_len {
+            return Err(DefPirError.InstTypeOutOfBounds(d.ret_ty))
+        }
+    }
+
+    let binst_total = builtin.lossy_to[u64](block_insts.len())
     let cl_total = builtin.lossy_to[u64](cleanup_lists_len)
     for i in 0..blocks.len() {
         let blk = blocks[i].clone()
         if !blk.instructions.within(binst_total) {
             return Err(DefPirError.BlockInstRangeOutOfBounds(builtin.truncate[u32](i)))
+        }
+        // Validate EVERY stored instruction ID in the block against insts.len().
+        let bstart = builtin.to[i64](blk.instructions.start)
+        let bend = bstart + builtin.to[i64](blk.instructions.len)
+        for bi in bstart..bend {
+            let iid = block_insts[bi]
+            if iid == ID_NONE || builtin.to[i64](iid) >= insts.len() {
+                return Err(DefPirError.BlockInstIdOutOfBounds(iid))
+            }
         }
         if !blk.cleanups.within(cl_total) {
             return Err(DefPirError.BlockCleanupRangeOutOfBounds(builtin.truncate[u32](i)))
@@ -1144,6 +1196,9 @@ fn validate_structure(
     let ops_total = builtin.lossy_to[u64](operands_len)
     for i in 0..insts.len() {
         let ins = insts[i].clone()
+        if ins.opcode >= OP_COUNT {
+            return Err(DefPirError.InvalidOpcode(ins.opcode))
+        }
         if !ins.extra.within(ops_total) {
             return Err(DefPirError.InstOperandRangeOutOfBounds(builtin.truncate[u32](i)))
         }
@@ -1159,15 +1214,77 @@ fn validate_structure(
         if ins.origin != ID_NONE && builtin.to[i64](ins.origin) >= origins_len {
             return Err(DefPirError.InstOriginOutOfBounds(builtin.truncate[u32](i)))
         }
-        if (ins.opcode == OP_LOAD_LOCAL || ins.opcode == OP_STORE_LOCAL)
-            && ins.op0 != ID_NONE
-            && builtin.to[i64](ins.op0) >= locals_len
-        {
-            return Err(DefPirError.InstLocalOutOfBounds(ins.op0))
+
+        // Opcode-specific operand validation aligned with canonical CBPIR v1 schema.
+        if ins.opcode == OP_BLOCK {
+            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= blocks.len() {
+                return Err(DefPirError.InstBlockOutOfBounds(ins.op0))
+            }
+        } else if ins.opcode == OP_PARAM {
+            if ins.op1 != ID_NONE && builtin.to[i64](ins.op1) >= symbols.len() {
+                return Err(DefPirError.InstSymbolOutOfBounds(ins.op1))
+            }
+        } else if ins.opcode == OP_CONST {
+            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= constants.len() {
+                return Err(DefPirError.InstConstantOutOfBounds(ins.op0))
+            }
+        } else if ins.opcode == OP_ADDR_LOCAL {
+            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= locals_len {
+                return Err(DefPirError.InstLocalOutOfBounds(ins.op0))
+            }
+        } else if ins.opcode == OP_ADD || ins.opcode == OP_SUB || ins.opcode == OP_MUL || ins.opcode == OP_DIV {
+            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= insts.len() {
+                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op0))
+            }
+            if ins.op1 == ID_NONE || builtin.to[i64](ins.op1) >= insts.len() {
+                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op1))
+            }
+        } else if ins.opcode == OP_LOAD {
+            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= insts.len() {
+                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op0))
+            }
+        } else if ins.opcode == OP_STORE {
+            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= insts.len() {
+                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op0))
+            }
+            if ins.op1 == ID_NONE || builtin.to[i64](ins.op1) >= insts.len() {
+                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op1))
+            }
+        } else if ins.opcode == OP_CALL_RESOLVED {
+            // Producer/verifier contract (SDD-05 §1.2.3): op0/op1 args range, op2 callee decl.
+            let args_range = Range32.new(ins.op0, ins.op1)
+            if !args_range.within(ops_total) {
+                return Err(DefPirError.InstOperandRangeOutOfBounds(builtin.truncate[u32](i)))
+            }
+            if ins.op2 == ID_NONE || builtin.to[i64](ins.op2) >= decls.len() {
+                return Err(DefPirError.DeclOutOfBounds(ins.op2))
+            }
+        } else if ins.opcode == OP_JUMP {
+            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= blocks.len() {
+                return Err(DefPirError.InstBlockOutOfBounds(ins.op0))
+            }
+        } else if ins.opcode == OP_BRANCH {
+            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= insts.len() {
+                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op0))
+            }
+            if ins.op1 == ID_NONE || builtin.to[i64](ins.op1) >= blocks.len() {
+                return Err(DefPirError.InstBlockOutOfBounds(ins.op1))
+            }
+            if ins.op2 == ID_NONE || builtin.to[i64](ins.op2) >= blocks.len() {
+                return Err(DefPirError.InstBlockOutOfBounds(ins.op2))
+            }
+        } else if ins.opcode == OP_DEFER {
+            if ins.op0 == ID_NONE || builtin.to[i64](ins.op0) >= blocks.len() {
+                return Err(DefPirError.InstBlockOutOfBounds(ins.op0))
+            }
+        } else if ins.opcode == OP_RETURN {
+            if ins.op0 != ID_NONE && builtin.to[i64](ins.op0) >= insts.len() {
+                return Err(DefPirError.InstOperandValueOutOfBounds(ins.op0))
+            }
         }
     }
 
-    // Check SSA result ID uniqueness (excluding ID_NONE).
+    // Strict SSA result domain check BEFORE duplicate detection.
     let mut seen_results = Vec[bool].with_capacity(insts.len() + 1)
     for _ in 0..insts.len() {
         seen_results.push(false)
@@ -1176,12 +1293,13 @@ fn validate_structure(
         let r = insts[i].result
         if r != ID_NONE {
             let ri = builtin.to[i64](r)
-            if ri >= 0 && ri < seen_results.len() {
-                if seen_results[ri] {
-                    return Err(DefPirError.DuplicateResultId(r))
-                }
-                seen_results[ri] = true
+            if ri < 0 || ri >= insts.len() {
+                return Err(DefPirError.InvalidResultId(r))
             }
+            if seen_results[ri] {
+                return Err(DefPirError.DuplicateResultId(r))
+            }
+            seen_results[ri] = true
         }
     }
 
@@ -1327,6 +1445,7 @@ fn compute_debug_digest(
     spans: []PirSpan,
     scopes: []PirScope,
     origins: []PirOrigin,
+    insts: []PirInst,
 ) -> Digest256 {
     let mut h = FramedHasher.new("kova.defpir.debug.v2")
     h.push_bytes(strings)
@@ -1355,6 +1474,15 @@ fn compute_debug_digest(
         h.push_digest(o.source_operation)
         h.push_u16(o.transform)
         h.push_u16(o.ordinal)
+    }
+    // Hash ordered per-instruction (span, scope, origin) associations.
+    h.push_u64(builtin.lossy_to[u64](insts.len()))
+    for i in 0..insts.len() {
+        let ins = insts[i].clone()
+        h.push_u32(builtin.truncate[u32](i))
+        h.push_u32(ins.span)
+        h.push_u32(ins.scope)
+        h.push_u32(ins.origin)
     }
     return h.finish()
 }
