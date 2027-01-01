@@ -500,9 +500,28 @@ def rewrite_seed_0_5_0_equality(destination):
             stream.write(source.replace(call, replacement))
 
 
+def stage_kova_isa_l1(source, destination):
+    # Stage ONLY the closed 7-file L1 allowlist from cmake/KovaIsaBootstrapSources.cmake
+    # into <destination>/x/isa so Stage-0 bootstrap compilers resolve `import x.isa.{...}`
+    # without pulling L2 buffers or L3 exec_mem/linker into the compiler closure.
+    allowlist_path = source / "cmake/KovaIsaBootstrapSources.cmake"
+    if not allowlist_path.is_file():
+        return
+    names = re.findall(r'"\$\{KOVA_ISA_L1_DIR\}/([A-Za-z0-9_]+\.kova)"',
+                       allowlist_path.read_text(encoding="utf-8"))
+    if not names:
+        raise ValueError("expected closed KOVA_ISA_L1_SOURCES entries in cmake/KovaIsaBootstrapSources.cmake")
+    isa_src_dir = source / "packages/kova_isa/x/isa"
+    isa_dst_dir = destination / "x/isa"
+    isa_dst_dir.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        shutil.copy2(isa_src_dir / name, isa_dst_dir / name)
+
+
 def stage_seed_distribution(source, destination):
     for name in ("compiler", "runtime"):
         shutil.copytree(source / name, destination / name)
+    stage_kova_isa_l1(source, destination)
     if (source / "CMakeLists.txt").is_file():
         shutil.copy2(source / "CMakeLists.txt", destination / "CMakeLists.txt")
     apply_seed_manifest_default(destination)
@@ -625,6 +644,7 @@ def main():
             if compatible != source:
                 path.write_text(compatible, encoding="utf-8")
     link_source(staged_rt, args.destination / "rt")
+    stage_kova_isa_l1(args.source, args.destination)
     compiler = args.destination / "compiler"
     shutil.copytree(args.source / "compiler", compiler)
     for path in compiler.rglob("*.kova"):

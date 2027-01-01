@@ -2325,32 +2325,65 @@ pub fn scan_resolve_import_files_from(imp: String, cur_dir: String, roots: Query
         return false
     }
     if scan_starts_with(imp, "x.") {
-        if roots.x_dirs.len() == 0 && str_eq(roots.x_dir, "") { return false }
-        let mut cur = str_slice(imp, 2, str_len(imp))
-        while !str_eq(cur, "") {
-            let rel = scan_dots_to_slashes(cur)
-            let leaf = scan_pkg_leaf_name(cur)
-            let mut xi: i64 = 0
-            while xi < roots.x_dirs.len() {
-                if scan_try_resolve_under_base_exact(roots.x_dirs.index_get(xi), "x." + cur, rel, leaf, include_tests, out_files) {
-                    return true
+        if roots.x_dirs.len() > 0 || !str_eq(roots.x_dir, "") {
+            let mut cur = str_slice(imp, 2, str_len(imp))
+            while !str_eq(cur, "") {
+                let rel = scan_dots_to_slashes(cur)
+                let leaf = scan_pkg_leaf_name(cur)
+                let mut xi: i64 = 0
+                while xi < roots.x_dirs.len() {
+                    if scan_try_resolve_under_base_exact(roots.x_dirs.index_get(xi), "x." + cur, rel, leaf, include_tests, out_files) {
+                        return true
+                    }
+                    xi += 1
                 }
-                xi += 1
+                if roots.x_dirs.len() == 0 && !str_eq(roots.x_dir, "") {
+                    if scan_try_resolve_under_base_exact(roots.x_dir, "x." + cur, rel, leaf, include_tests, out_files) {
+                        return true
+                    }
+                }
+                let n = str_len(cur)
+                let mut last_dot: i64 = -1
+                let mut i: i64 = 0
+                while i < n {
+                    if unsafe { keel_str_byte_at_known(cur, n, i) } == 46 { last_dot = i }
+                    i += 1
+                }
+                if last_dot <= 0 { break }
+                cur = str_slice(cur, 0, last_dot)
             }
-            if roots.x_dirs.len() == 0 && !str_eq(roots.x_dir, "") {
-                if scan_try_resolve_under_base_exact(roots.x_dir, "x." + cur, rel, leaf, include_tests, out_files) {
-                    return true
+        }
+        // Monorepo direct-checkout fallback: when compiling Stage-1 sources
+        // directly from the repo root (outside query-sources / stage0 staging),
+        // resolve `x.isa` strictly to the closed 7-file L1 allowlist under
+        // `<repo>/packages/kova_isa/x/isa` (never L2/L3).
+        if (str_eq(imp, "x.isa") || scan_starts_with(imp, "x.isa.")) && !str_eq(roots.compiler_dir, "") {
+            let repo_root = scan_path_dirname(roots.compiler_dir)
+            if !str_eq(repo_root, "") {
+                let l1_dir = scan_path_join(scan_path_join(scan_path_join(repo_root, "packages"), "kova_isa"), "x/isa")
+                if scan_dir_exists(l1_dir) {
+                    let l1_names = [
+                        "types.kova",
+                        "aarch64_types.kova",
+                        "x86_64_types.kova",
+                        "aarch64_enc.kova",
+                        "x86_64_enc.kova",
+                        "fixup.kova",
+                        "metadata_types.kova"
+                    ]
+                    let mut pushed: i64 = 0
+                    let mut li: i64 = 0
+                    while li < 7 {
+                        let p = scan_path_join(l1_dir, l1_names[li])
+                        if scan_file_exists(p) {
+                            if !vec_contains_str(out_files, p) { out_files.push(p) }
+                            pushed += 1
+                        }
+                        li += 1
+                    }
+                    if pushed == 7 { return true }
                 }
             }
-            let n = str_len(cur)
-            let mut last_dot: i64 = -1
-            let mut i: i64 = 0
-            while i < n {
-                if unsafe { keel_str_byte_at_known(cur, n, i) } == 46 { last_dot = i }
-                i += 1
-            }
-            if last_dot <= 0 { break }
-            cur = str_slice(cur, 0, last_dot)
         }
         return false
     }
