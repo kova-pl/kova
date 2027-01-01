@@ -433,6 +433,16 @@ class KpgoQualificationGatesTest(unittest.TestCase):
         no_rss = _make_full_variant_data(a_rss=None, d_rss=None)
         self.assertFalse(self._eval(no_rss)["gates"]["rss_geomean_ratio"]["passed"])
 
+        # Single incomplete RSS round on H5 must fail BOTH RSS gates closed!
+        h5_incomplete = _make_full_variant_data()
+        h5_incomplete["D"]["workloads"]["H5"]["rss_complete"] = False
+        h5_incomplete["D"]["workloads"]["H5"]["median_rss_kb"] = None
+        h5_incomplete["D"]["workloads"]["H5"]["peak_rss_kb"] = None
+        dec_h5 = self._eval(h5_incomplete)
+        self.assertFalse(dec_h5["gates"]["rss_geomean_ratio"]["passed"])
+        self.assertFalse(dec_h5["gates"]["rss_worst_ratio"]["passed"])
+        self.assertIn("D:H5", dec_h5["gates"]["rss_geomean_ratio"]["detail"])
+
         # Missing fixed-point receipt & mismatched candidate SHA binding
         good = _make_full_variant_data()
         self.assertFalse(self._eval(good, fixed_point_receipt=None, fixed_point_verified=False)["gates"]["fixed_point_verified"]["passed"])

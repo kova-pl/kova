@@ -412,6 +412,16 @@ def evaluate_promotion(
 
     if "A_to_D" in comparisons:
         ad = comparisons["A_to_D"]
+        rss_incomplete_workloads: list[str] = []
+        for wid in ad["workloads"]:
+            for vid in req_vars:
+                if vid not in variant_data:
+                    rss_incomplete_workloads.append(f"{vid}:MISSING")
+                    continue
+                winfo = variant_data[vid]["workloads"][wid]
+                wrss = winfo.get("median_rss_kb")
+                if winfo.get("rss_complete") is False or wrss is None or float(wrss) <= 0.0:
+                    rss_incomplete_workloads.append(f"{vid}:{wid}")
         record(
             "geomean_speedup_d_vs_a",
             ad["geomean_speedup"] >= thresholds.min_geomean_speedup,
@@ -430,7 +440,22 @@ def evaluate_promotion(
             ad["bootstrap_ci95_low"],
             "> 0.0",
         )
-        if ad["rss_geomean_ratio"] is not None:
+        if rss_incomplete_workloads:
+            record(
+                "rss_geomean_ratio",
+                False,
+                None,
+                f"<= {thresholds.max_rss_geomean_ratio}",
+                f"incomplete RSS measurements on {rss_incomplete_workloads}",
+            )
+            record(
+                "rss_worst_ratio",
+                False,
+                None,
+                f"<= {thresholds.max_rss_worst_ratio}",
+                f"incomplete RSS measurements on {rss_incomplete_workloads}",
+            )
+        elif ad["rss_geomean_ratio"] is not None:
             record(
                 "rss_geomean_ratio",
                 ad["rss_geomean_ratio"] <= thresholds.max_rss_geomean_ratio,
@@ -1348,8 +1373,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         )
                         bucket = measurements[vid][hid]
                         bucket["wall_ms"].append(wall_ms)
-                        if rss_kb is not None:
-                            bucket["rss_kb"].append(rss_kb)
+                        bucket["rss_kb"].append(rss_kb)
                         bucket["parity"].append(ok)
                         bucket["digests"].append(digest)
                         log_fh.write(json.dumps({
@@ -1371,9 +1395,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             bucket = measurements[vid][hid]
             samples = bucket["wall_ms"]
             rss_samples = bucket["rss_kb"]
+            rss_complete = bool(rss_samples) and all(r is not None and r > 0 for r in rss_samples)
             w_summary[hid] = {
                 "median_wall_ms": round(statistics.median(samples), 3),
-                "median_rss_kb": round(statistics.median(rss_samples), 1) if rss_samples else None,
+                "median_rss_kb": round(statistics.median(rss_samples), 1) if rss_complete else None,
+                "peak_rss_kb": max(rss_samples) if rss_complete else None,
+                "rss_complete": rss_complete,
                 "rel_mad": round(relative_mad(samples), 6),
                 "parity_ok": all(bucket["parity"]),
                 "output_digests": list(bucket["digests"]),
