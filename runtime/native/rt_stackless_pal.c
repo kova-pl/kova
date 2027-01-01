@@ -1,4 +1,5 @@
 #include "carrier_heartbeat.h"
+#include "kova/runtime/task_layout_consts.h"
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_perf_counters.h"
@@ -183,10 +184,9 @@ typedef struct {
     };
 } sl_task_platform_t;
 _Static_assert(offsetof(sl_task_platform_t, inline_frame) == KEEL_TASK_CTX_PAYLOAD_BYTES,
-               "inline_frame must immediately follow keel_task_ctx_t payload (480B)");
-_Static_assert(offsetof(sl_task_platform_t, sched_slot) == 736, "live slot");
-_Static_assert(sizeof(sl_task_platform_t) == 768u,
-               "sl_task_platform_t fits 12 cache lines (1024B total task alloc)");
+               "inline_frame must immediately follow keel_task_ctx_t payload");
+_Static_assert(offsetof(sl_task_platform_t, sched_slot) == KEEL_TASK_SLOT_OFFSET, "live slot");
+_Static_assert(sizeof(sl_task_platform_t) == KEEL_TASK_PLATFORM_BYTES, "task platform extent");
 
 typedef struct sl_task_view {
     keel_timer_node_t timer;
@@ -1081,10 +1081,9 @@ void* kova_sl_sched_raw_ptr(uintptr_t handle) {
     return atomic_load_explicit(&slot->sched, memory_order_acquire);
 }
 
-#define TASK_PLATFORM_OFFSET(n) (((n) + KEEL_TASK_ENVELOPE_BYTES - 1) & ~(size_t)(KEEL_TASK_ENVELOPE_BYTES - 1))
-#define TASK_ALLOCATION(n) (TASK_PLATFORM_OFFSET(n) + sizeof(sl_task_platform_t))
-_Static_assert(TASK_ALLOCATION(KOVA_T_BYTES) == 1024u, "task allocation fits exact 1024B Darwin bucket");
-_Static_assert(TASK_ALLOCATION(KOVA_T_BYTES) == TASK_ALLOCATION(232), "preserve task allocation size");
+_Static_assert(KEEL_TASK_ENVELOPE_BYTES == KOVA_ABI_KEEL_TASK_ENVELOPE_BYTES, "task alignment");
+_Static_assert(KEEL_TASK_ALLOCATION(KOVA_T_BYTES) == KEEL_TASK_ALLOC_BYTES, "task allocation");
+_Static_assert(KEEL_TASK_ALLOCATION(KOVA_T_BYTES) == KEEL_TASK_ALLOCATION(232), "preserve task allocation size");
 
 #define KEEL_TASK_SLAB_EXT_MAG_CAP 64u
 #define KEEL_TASK_SLAB_EXT_REFILL  32u
@@ -1185,7 +1184,7 @@ static sl_task_slab_pool_t* sl_task_slab_pool_create(size_t workers, size_t allo
 }
 
 static inline sl_task_platform_t* sl_task_platform_of(sl_task_view_t* view) {
-    return (sl_task_platform_t*)((char*)view + TASK_PLATFORM_OFFSET(KOVA_T_BYTES));
+    return (sl_task_platform_t*)((char*)view + KEEL_TASK_PLATFORM_OFFSET(KOVA_T_BYTES));
 }
 
 static uint64_t sl_free_task_chain(void* head) {
@@ -1679,7 +1678,7 @@ void kova_sl_slab_stats_read(kova_sl_slab_stats_t* out) {
         .sizeof_task_cold = sizeof(keel_task_cold_t),
         .sizeof_wait_frame = sizeof(sl_waitop_frame_t),
         .sizeof_task_platform = sizeof(sl_task_platform_t),
-        .task_alloc_bytes = TASK_ALLOCATION(KOVA_T_BYTES),
+        .task_alloc_bytes = KEEL_TASK_ALLOCATION(KOVA_T_BYTES),
     };
 }
 
@@ -1870,7 +1869,7 @@ void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
         free(view);
         return NULL;
     }
-    platform->slab_pool = sl_task_slab_pool_create(workers, TASK_ALLOCATION(KOVA_T_BYTES));
+    platform->slab_pool = sl_task_slab_pool_create(workers, KEEL_TASK_ALLOCATION(KOVA_T_BYTES));
     if (!platform->slab_pool) {
         keel_os_mutex_destroy(&platform->gate);
         free(view);
@@ -2065,8 +2064,8 @@ static void sl_task_reset_linked_reuse(void* sched, sl_task_view_t* view,
 }
 
 void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
-    const size_t offset = TASK_PLATFORM_OFFSET(bytes);
-    const size_t allocation = TASK_ALLOCATION(bytes);
+    const size_t offset = KEEL_TASK_PLATFORM_OFFSET(bytes);
+    const size_t allocation = KEEL_TASK_ALLOCATION(bytes);
     sl_task_slab_pool_t* pool = NULL;
     if (sched && bytes <= KOVA_T_BYTES) {
         pool = sl_sched_platform_from_view(sched)->slab_pool;
@@ -3243,7 +3242,7 @@ static void sl_wait_release(keel_wake_target_t* target) {
 static void sl_wait_wake(keel_wake_target_t* target) {
     sl_wait_target_t* wake = (void*)target;
     sl_task_platform_t* plat = (sl_task_platform_t*)((char*)wake - offsetof(sl_task_platform_t, wake_target));
-    sl_task_view_t* view = (sl_task_view_t*)((char*)plat - TASK_PLATFORM_OFFSET(KOVA_T_BYTES));
+    sl_task_view_t* view = (sl_task_view_t*)((char*)plat - KEEL_TASK_PLATFORM_OFFSET(KOVA_T_BYTES));
     uint32_t gen = atomic_load_explicit(&wake->gen, memory_order_acquire);
     keel_wait_gate_lock(&view->wait->gate);
     keel_wait_outcome_t outcome = keel_wait_op_outcome(view->wait);
