@@ -186,12 +186,35 @@ def host_provenance() -> dict:
     }
 
 
-def _process_table() -> list[tuple[int, int, int]]:
-    """Return (pid, ppid, rss_bytes) entries for live host processes."""
+def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=0.5)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+            proc.wait(timeout=0.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _process_table(
+    *,
+    timeout_s: float = 0.5,
+    on_ps_proc=None,
+) -> tuple[list[tuple[int, int, int]], bool]:
+    """Return ((pid, ppid, rss_bytes) entries, had_error) for live host processes."""
     entries: list[tuple[int, int, int]] = []
     if sys.platform == "linux":
-        proc = Path("/proc")
-        for child in proc.iterdir():
+        proc_dir = Path("/proc")
+        had_error = False
+        try:
+            children = list(proc_dir.iterdir())
+        except OSError:
+            return entries, True
+        for child in children:
             if not child.name.isdigit():
                 continue
             try:
@@ -206,17 +229,31 @@ def _process_table() -> list[tuple[int, int, int]]:
                         rss_bytes = int(line.split()[1]) * 1024
                         break
                 entries.append((int(child.name), ppid, rss_bytes))
-            except (OSError, ValueError, IndexError):
+            except (FileNotFoundError, ProcessLookupError):
                 continue
-        return entries
+            except (OSError, ValueError, IndexError):
+                had_error = True
+                continue
+        return entries, had_error
+    ps_proc: subprocess.Popen[str] | None = None
     try:
-        output = subprocess.check_output(
+        ps_proc = subprocess.Popen(
             ["ps", "-axo", "pid=,ppid=,rss="],
-            text=True,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            text=True,
         )
+        if on_ps_proc is not None:
+            on_ps_proc(ps_proc)
+        output, _ = ps_proc.communicate(timeout=timeout_s)
+        if ps_proc.returncode != 0:
+            return entries, True
     except (OSError, subprocess.SubprocessError):
-        return entries
+        _terminate_proc(ps_proc)
+        return entries, True
+    finally:
+        if on_ps_proc is not None:
+            on_ps_proc(None)
     for line in output.splitlines():
         parts = line.split()
         if len(parts) != 3:
@@ -225,21 +262,30 @@ def _process_table() -> list[tuple[int, int, int]]:
             entries.append((int(parts[0]), int(parts[1]), int(parts[2]) * 1024))
         except ValueError:
             continue
-    return entries
+    return entries, False
 
 
-def sample_process_tree_rss(root_pid: int, *, exclude_root: bool = False) -> int:
-    """Sum resident memory across root_pid and its live descendants."""
-    entries = _process_table()
+def sample_process_tree_rss(
+    root_pid: int,
+    *,
+    exclude_root: bool = True,
+    on_ps_proc=None,
+) -> tuple[int, int, bool]:
+    """Return (total_rss_bytes, descendant_count, had_error) for root_pid's tree."""
+    result = _process_table(on_ps_proc=on_ps_proc)
+    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], bool):
+        entries, had_error = result
+    else:
+        entries, had_error = result, False
     if not entries:
-        return 0
+        return 0, 0, had_error
     children: dict[int, list[int]] = {}
     rss_by_pid: dict[int, int] = {}
     for pid, ppid, rss in entries:
         rss_by_pid[pid] = rss
         children.setdefault(ppid, []).append(pid)
     if root_pid not in rss_by_pid and root_pid not in children:
-        return 0
+        return 0, 0, had_error
     seen: set[int] = set()
     stack = [root_pid]
     total = 0
@@ -255,14 +301,12 @@ def sample_process_tree_rss(root_pid: int, *, exclude_root: bool = False) -> int
         elif not exclude_root:
             total += rss_by_pid.get(pid, 0)
         stack.extend(children.get(pid, ()))
-    if exclude_root and descendant_count == 0:
-        return rss_by_pid.get(root_pid, 0)
-    return total
+    return total, descendant_count, had_error
 
 
 def measure_build(
     args: list[str], workspace: Path, env: dict[str, str], *, keel: bool,
-) -> dict[str, int | float]:
+) -> dict[str, int | float | None]:
     if sys.platform == "darwin":
         timer = ["/usr/bin/time", "-l"]
         rss_pattern = r"^\s*(\d+)\s+maximum resident set size\s*$"
@@ -276,25 +320,44 @@ def measure_build(
         [*timer, *args], cwd=workspace, env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    peak_tree_rss = 0
+    sampled_tree_peak_rss = 0
+    rss_sample_count = 0
+    rss_sample_errors = 0
+    ps_lock = threading.Lock()
+    active_ps: list[subprocess.Popen[str] | None] = [None]
     stop = threading.Event()
 
+    def _set_ps(p: subprocess.Popen[str] | None) -> None:
+        with ps_lock:
+            active_ps[0] = p
+
     def _poll_rss() -> None:
-        nonlocal peak_tree_rss
+        nonlocal sampled_tree_peak_rss, rss_sample_count, rss_sample_errors
         while not stop.is_set():
-            sample = sample_process_tree_rss(proc.pid, exclude_root=True)
-            if sample > peak_tree_rss:
-                peak_tree_rss = sample
+            sample, descendants, had_error = sample_process_tree_rss(
+                proc.pid, exclude_root=True, on_ps_proc=_set_ps,
+            )
+            if had_error:
+                rss_sample_errors += 1
+            if descendants > 0:
+                rss_sample_count += 1
+                if sample > sampled_tree_peak_rss:
+                    sampled_tree_peak_rss = sample
             stop.wait(0.025)
 
     sampler = threading.Thread(target=_poll_rss, daemon=True)
     sampler.start()
     try:
         stdout, stderr = proc.communicate()
+        # Capture build wall-clock immediately before tearing down the RSS sampler.
+        elapsed_ns = time.perf_counter_ns() - start_ns
     finally:
         stop.set()
+        with ps_lock:
+            in_flight = active_ps[0]
+        _terminate_proc(in_flight)
         sampler.join(timeout=1.0)
-    wall_ms = (time.perf_counter_ns() - start_ns) / 1_000_000
+    wall_ms = elapsed_ns / 1_000_000
     if proc.returncode != 0:
         raise ValueError(
             f"{' '.join(args)} exited {proc.returncode} in {workspace}\n"
@@ -304,12 +367,15 @@ def measure_build(
     if not rss or int(rss[1]) <= 0:
         raise ValueError(f"/usr/bin/time did not return positive peak RSS for {args[0]}")
     time_peak_rss = int(rss[1]) * rss_scale
-    effective_peak_rss = max(time_peak_rss, peak_tree_rss)
-    metrics: dict[str, int | float] = {
+    effective_peak_rss = max(time_peak_rss, sampled_tree_peak_rss)
+    metrics: dict[str, int | float | None] = {
         "wall_ms": round(wall_ms, 3),
         "peak_rss_bytes": effective_peak_rss,
-        "peak_tree_rss_bytes": effective_peak_rss,
+        "peak_tree_rss_bytes": sampled_tree_peak_rss if rss_sample_count > 0 else None,
+        "sampled_tree_peak_rss_bytes": sampled_tree_peak_rss,
         "time_peak_rss_bytes": time_peak_rss,
+        "rss_sample_count": rss_sample_count,
+        "rss_sample_errors": rss_sample_errors,
     }
     if keel:
         metrics.update(keel_timings(stdout))
@@ -388,11 +454,14 @@ def run_profile(
     return workspace.package_lines, samples
 
 
-def summarize(values: list[int | float]) -> dict:
+def summarize(values: list[int | float | None]) -> dict:
+    present = [v for v in values if v is not None]
+    if not present:
+        return {"median": None, "min": None, "max": None, "rounds": values}
     return {
-        "median": statistics.median(values),
-        "min": min(values),
-        "max": max(values),
+        "median": statistics.median(present),
+        "min": min(present),
+        "max": max(present),
         "rounds": values,
     }
 

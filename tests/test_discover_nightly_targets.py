@@ -105,36 +105,36 @@ class DiscoveryTests(unittest.TestCase):
             self.assertIn("not a valid", result.stderr)
 
     def test_checkpoint_accepts_approved_branches_with_singleton_matrix(self):
-        for target in ("feat/0.5.3-integration", "dev/0.5.3"):
-            with self.subTest(target=target):
-                result = matrix(
-                    [branch("dev/0.4.7", 0)],
-                    SHA,
-                    NOW,
-                    "v0.0.0",
-                    "202701011435",
-                    NOW,
-                    24,
-                    include=False,
-                    target=target,
-                    bootstrap_checkpoint=True,
-                    expected_sha=SHA,
-                    event_name="workflow_dispatch",
-                    event_branch=target,
-                )
-                self.assertEqual(len(result), 1)
-                entry = result[0]
-                self.assertEqual(entry["branch"], target)
-                self.assertEqual(entry["source_commit"], SHA)
-                self.assertEqual(entry["source_date_epoch"], str(NOW))
-                self.assertEqual(entry["base_version"], "v0.0.0")
-                self.assertEqual(entry["date_stamp"], "202701011435")
-                self.assertEqual(entry["version"], "v0.0.0-nightly.202701011435")
-                self.assertEqual(entry["semver_tag"], "v0.0.0-nightly.202701011435")
-                self.assertEqual(entry["dated_tag"], "")
-                self.assertEqual(entry["rolling_tag"], "")
-                self.assertEqual(entry["artifact_prefix"], "bootstrap-053")
-                self.assertTrue(entry["bootstrap_checkpoint"])
+        target = "feat/0.5.3-integration"
+        result = matrix(
+            [branch("dev/0.4.7", 0)],
+            SHA,
+            NOW,
+            "v0.0.0",
+            "202701011435",
+            NOW,
+            24,
+            include=False,
+            target=target,
+            bootstrap_checkpoint=True,
+            expected_sha=SHA,
+            event_name="workflow_dispatch",
+            event_branch=target,
+            event_ref="refs/heads/feat/0.5.3-integration",
+        )
+        self.assertEqual(len(result), 1)
+        entry = result[0]
+        self.assertEqual(entry["branch"], target)
+        self.assertEqual(entry["source_commit"], SHA)
+        self.assertEqual(entry["source_date_epoch"], str(NOW))
+        self.assertEqual(entry["base_version"], "v0.0.0")
+        self.assertEqual(entry["date_stamp"], "202701011435")
+        self.assertEqual(entry["version"], "v0.0.0-nightly.202701011435")
+        self.assertEqual(entry["semver_tag"], "v0.0.0-nightly.202701011435")
+        self.assertEqual(entry["dated_tag"], "")
+        self.assertEqual(entry["rolling_tag"], "")
+        self.assertEqual(entry["artifact_prefix"], "bootstrap-053")
+        self.assertTrue(entry["bootstrap_checkpoint"])
 
     def test_checkpoint_rejects_unrelated_branches_and_bad_inputs(self):
         common = dict(
@@ -148,11 +148,15 @@ class DiscoveryTests(unittest.TestCase):
             expected_sha=SHA,
             event_name="workflow_dispatch",
             event_branch="feat/0.5.3-integration",
+            event_ref="refs/heads/feat/0.5.3-integration",
         )
-        for bad_branch in ("main", "dev/0.4.7", "feat/other"):
+        for bad_branch in ("main", "dev/0.4.7", "dev/0.5.3", "feat/other"):
             with self.subTest(branch=bad_branch):
-                with self.assertRaisesRegex(ValueError, "target_branch must be one of"):
-                    matrix([], SHA, NOW, **{**common, "target": bad_branch, "event_branch": bad_branch})
+                with self.assertRaisesRegex(ValueError, "target_branch must be feat/0.5.3-integration"):
+                    matrix([], SHA, NOW, **{**common, "target": bad_branch, "event_branch": bad_branch,
+                                              "event_ref": f"refs/heads/{bad_branch}"})
+        with self.assertRaisesRegex(ValueError, "full ref must be"):
+            matrix([], SHA, NOW, **{**common, "event_ref": "refs/tags/feat/0.5.3-integration"})
         with self.assertRaisesRegex(ValueError, "include_dev_branches=false"):
             matrix([], SHA, NOW, **{**common, "include": True})
         with self.assertRaisesRegex(ValueError, "workflow_dispatch"):
@@ -165,7 +169,10 @@ class DiscoveryTests(unittest.TestCase):
             with self.subTest(sha=bad_sha):
                 with self.assertRaisesRegex(ValueError, "40-char lowercase hex SHA"):
                     matrix([], SHA, NOW, **{**common, "expected_sha": bad_sha})
-        for bad_stamp in ("20270101", "202702301200", "202701012400", "189912312359"):
+        for bad_stamp in (
+            "20270101", "202612311200", "202701021200",
+            "202702301200", "202701012400", "202701011260", "189912312359",
+        ):
             with self.subTest(stamp=bad_stamp):
                 with self.assertRaises(ValueError):
                     matrix([], SHA, NOW, **{**common, "stamp": bad_stamp})
@@ -183,6 +190,7 @@ class DiscoveryTests(unittest.TestCase):
                 24,
                 bootstrap_checkpoint=True,
                 expected_sha=SHA,
+                event_ref="refs/heads/feat/0.5.3-integration",
             )
         api.assert_not_called()
         self.assertEqual((branches, sha, epoch), ([], SHA, NOW))
@@ -201,6 +209,7 @@ class DiscoveryTests(unittest.TestCase):
                     "--include-dev-branches", "false",
                     "--target-branch", "feat/0.5.3-integration",
                     "--event-branch", "feat/0.5.3-integration",
+                    "--event-ref", "refs/heads/feat/0.5.3-integration",
                     "--bootstrap-checkpoint",
                     "--expected-sha", SHA,
                 ],

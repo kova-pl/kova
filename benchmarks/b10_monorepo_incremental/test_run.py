@@ -182,28 +182,33 @@ class GeneratorTest(unittest.TestCase):
         self.assertEqual(graph[5], [2, 3])
         self.assertEqual(graph[15], [7, 13])
         self.assertEqual(generators.leaf_packages(graph), [10, 12, 14, 15, 16, 17, 18, 19])
-        self.assertEqual(generators.expected_checksum(graph), 4644)
-        self.assertEqual(generators.expected_checksum(graph, edited_leaf=19), 4646)
+        self.assertEqual(generators.expected_checksum(graph), 85058)
+        self.assertEqual(generators.expected_checksum(graph, edited_leaf=19), 85060)
         root_sum = generators.expected_checksum(graph, edited_leaf=19, edited_root=True)
-        self.assertNotEqual(root_sum, 4646)
-        self.assertGreater(root_sum, 4646)
+        self.assertEqual(root_sum, 336976)
+        self.assertGreater(root_sum, 85060)
         full = generators.package_graph(500)
         self.assertEqual(full[35], [17, 32, 33])
-        self.assertEqual(generators.expected_checksum(full), 347809)
-        self.assertEqual(generators.expected_checksum(full, edited_leaf=499), 347811)
-        self.assertGreater(
+        self.assertEqual(generators.expected_checksum(full), 73353806)
+        self.assertEqual(generators.expected_checksum(full, edited_leaf=499), 73353808)
+        self.assertEqual(
             generators.expected_checksum(full, edited_leaf=499, edited_root=True),
-            347811,
+            183849820,
         )
-        with self.assertRaisesRegex(ValueError, "expected checksum 4646"):
-            generators.verify_checksum("4644\n", 4646, "test")
+        with self.assertRaisesRegex(ValueError, "expected checksum 85060"):
+            generators.verify_checksum("85058\n", 85060, "test")
 
     def test_process_tree_rss_sums_descendants(self):
         table = [(10, 1, 1024), (20, 10, 4096), (21, 10, 8192), (30, 20, 2048), (99, 1, 65536)]
-        with patch.object(run, "_process_table", return_value=table):
-            self.assertEqual(run.sample_process_tree_rss(10, exclude_root=True), 4096 + 8192 + 2048)
-            self.assertEqual(run.sample_process_tree_rss(10, exclude_root=False), 1024 + 4096 + 8192 + 2048)
-            self.assertEqual(run.sample_process_tree_rss(99, exclude_root=True), 65536)
+        with patch.object(run, "_process_table", return_value=(table, False)):
+            self.assertEqual(run.sample_process_tree_rss(10, exclude_root=True), (4096 + 8192 + 2048, 3, False))
+            self.assertEqual(run.sample_process_tree_rss(10, exclude_root=False), (1024 + 4096 + 8192 + 2048, 3, False))
+            # Never substitute the /usr/bin/time wrapper PID when no descendants were sampled.
+            self.assertEqual(run.sample_process_tree_rss(99, exclude_root=True), (0, 0, False))
+
+    def test_summarize_handles_none_entries(self):
+        self.assertEqual(run.summarize([None]), {"median": None, "min": None, "max": None, "rounds": [None]})
+        self.assertEqual(run.summarize([None, 10, 20]), {"median": 15.0, "min": 10, "max": 20, "rounds": [None, 10, 20]})
 
     def test_edit_scope_in_all_workspaces(self):
         graph = generators.package_graph(20)
@@ -224,7 +229,9 @@ class GeneratorTest(unittest.TestCase):
                     self.assertEqual(after[1:], root_edit[1:])
                     self.assertEqual(root_edit[0].count("\n"), after[0].count("\n") + 1)
                     self.assertIn("extra" if language != "go" else "Extra", root_edit[0])
-                    self.assertIn("a * 3 + 11", root_edit[0])
+                    self.assertIn("a * 3 + b * 5 + 11", root_edit[0])
+                    if language == "rust":
+                        self.assertIn("#[repr(C)]", root_edit[0])
 
 
 if __name__ == "__main__":
