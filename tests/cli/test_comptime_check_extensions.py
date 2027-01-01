@@ -2010,6 +2010,41 @@ pub fn main() -> i64 { return bad_arr() }
             arr_e0298 = [d for d in json.loads(r_arr.stdout)["targets"][0]["diagnostics"] if d["code"] == "E0298"]
             self.assertEqual(len(arr_e0298), 2, f"expected exact 2 E0298 diagnostics, got {arr_e0298}")
 
+            # Positive 3b: tab, newline, and CRLF whitespace delimiters must match both io and alloc
+            for label, effects_lit in (
+                ("comma_tab", r'io,\talloc'),
+                ("comma_nl", r'io,\nalloc'),
+                ("tab_only", r'io\talloc'),
+                ("comma_crlf", r'io,\r\nalloc'),
+                ("literal_tab", "io,	alloc"),
+            ):
+                ws_eff = root / f"ws_{label}.kova"
+                ws_eff.write_text(
+                    f"""package main
+
+import std.check.layer.{{forbid_effect}}
+import std.collections.vec.{{Vec}}
+
+@forbid_effect(effects: "{effects_lit}")
+pub fn bad_ws_{label}() -> i64 {{
+    let mut v = Vec[i64].new()
+    v.push(1)
+    println("ws leak")
+    return v.len()
+}}
+
+pub fn main() -> i64 {{ return bad_ws_{label}() }}
+""",
+                    encoding="utf-8",
+                )
+                r_ws = self._run_kova(["check", "--format", "json", str(ws_eff)], root, {"KOVA_NO_CACHE": "1"})
+                self.assertNotEqual(r_ws.returncode, 0, f"expected E0298 for {label}: {r_ws.stdout} {r_ws.stderr}")
+                ws_e0298 = [d for d in json.loads(r_ws.stdout)["targets"][0]["diagnostics"] if d["code"] == "E0298"]
+                self.assertEqual(len(ws_e0298), 2, f"{label}: expected exact 2 E0298 diagnostics, got {ws_e0298}")
+                ws_msgs = " | ".join(d["message"] for d in ws_e0298)
+                self.assertIn("`io`", ws_msgs, f"{label}: missing io E0298 in {ws_msgs}")
+                self.assertIn("`alloc`", ws_msgs, f"{label}: missing alloc E0298 in {ws_msgs}")
+
             # Positive 4: duplicate "io, io" deduplicates to exact 1 E0298
             dup_eff = root / "dup_io.kova"
             dup_eff.write_text(
@@ -2147,7 +2182,14 @@ pub fn main() -> i64 { return handle(Req { raw: "DROP TABLE" }) }
             std_overlay = root / "std_overlay"
             std_overlay.mkdir()
             for entry in (ROOT / "std").iterdir():
-                os.symlink(entry, std_overlay / entry.name)
+                dst = std_overlay / entry.name
+                try:
+                    os.symlink(entry, dst, target_is_directory=entry.is_dir())
+                except OSError:
+                    if entry.is_dir():
+                        shutil.copytree(entry, dst)
+                    else:
+                        shutil.copy2(entry, dst)
             (std_overlay / "observer").mkdir()
             (std_overlay / "observer" / "observer.kova").write_text(
                 """package std.observer
