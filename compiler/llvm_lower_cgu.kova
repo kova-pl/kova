@@ -661,14 +661,48 @@ fn lil_shard_jobs(sess: CompileSessionConfig) -> i64 {
     return if requested < 1 { 1 } else if requested > 16 { 16 } else { requested }
 }
 
-// One ticket owns at most a pass. Leave half the pass budget for other
-// live data by default. Validate MiB before multiplying to avoid overflow.
+// Soft admission and completion limit per ticket. Validate MiB before
+// multiplying to avoid overflow.
 pub fn lil_worker_pass_budget() -> ByteSize {
     let mib = parse_i64(env_get("KOVA_CGU_ARENA_MIB") ?? "") ?? 0
     if mib > 0 && mib <= builtin.lossy_to[i64](REGION_BUDGET_PASS / 1048576) {
         return ByteSize.b(builtin.lossy_to[u64](mib) * 1048576)
     }
     return ByteSize.b(REGION_BUDGET_PASS / 2)
+}
+
+// Lowering uses infallible collections. Keep a bounded reserve for finishing
+// an in-flight call so crossing the soft limit cannot itself reject a push.
+// The runtime charges on allocation, not when creating the arena.
+struct LilWorkerPass {
+    arena: ArenaMgr,
+    limit: i64,
+    ticket: i64,
+}
+
+fn lil_check_worker_budget(limit: i64, bytes: i64, ticket: i64) -> Result[void, String] {
+    if bytes > limit {
+        return Err("CGU arena budget exceeded for worker ticket " + i64_text(ticket) +
+            ": " + i64_text(bytes) + " bytes exceed " + i64_text(limit) + " (KOVA_CGU_ARENA_MIB)")
+    }
+    return Ok(void)
+}
+
+fn lil_open_worker_pass(budget: ByteSize, ticket: i64, input_bytes: i64) -> Result[LilWorkerPass, String] {
+    // Both backends can walk the entire package (including symbols outside
+    // the shard). Use its wire size as an admission estimate, without adding
+    // the shared blob to the measured scratch charge.
+    let limit = builtin.lossy_to[i64](budget.as_bytes())
+    lil_check_worker_budget(limit, input_bytes, ticket)?
+    let capacity = ByteSize.b(budget.as_bytes() + REGION_BUDGET_PASS / 2)
+    let Some(arena) = ArenaMgr.try_create(capacity) else { return Err("cannot allocate CGU scratch arena") }
+    return Ok(LilWorkerPass { arena: arena, limit: limit, ticket: ticket })
+}
+
+impl LilWorkerPass {
+    fn check(self) -> Result[void, String] {
+        return lil_check_worker_budget(self.limit, self.arena.used(), self.ticket)
+    }
 }
 
 struct LilLookupJob {
@@ -691,10 +725,12 @@ fn lil_run_lookups(arg: *mut void) {
         if ticket < 0 { break }
         let shard = job.shards.index_get(ticket)
         if shard.invalidated { continue }
-        let Some(arena) = ArenaMgr.try_create(budget) else { continue }
+        let scratch = lil_open_worker_pass(budget, ticket, 0) catch { continue }
+        let arena = scratch.arena
         let found: Option[Result[DomainBytes, BytesErr]] = with (mem: arena) {
             if let Some(path) = lookup(job.cache_root, shard.key, job.dwarf) {
-                Some(DomainBytes.owned_from_str(path))
+                // An over-budget speculative lookup is a cache miss.
+                if arena.used() > scratch.limit { None } else { Some(DomainBytes.owned_from_str(path)) }
             } else { None }
         }
         if found.is_some() {
@@ -777,11 +813,14 @@ fn lil_run_shards(arg: *mut void) {
         let ticket = unsafe { next(scope.queue) }
         if ticket < 0 { break }
         let work = job.missed.index_get(ticket)
-        let Some(arena) = ArenaMgr.try_create(budget) else {
+        let scratch = lil_open_worker_pass(budget, ticket, job.blob_len) catch message {
             unsafe { cancel(scope.queue) }
             job.failed_ticket = ticket
+            job.error = Some(DomainBytes.owned_from_str(message))
             break
         }
+        let arena = scratch.arena
+        defer arena.destroy()
         let status = with (mem: arena) {
             let backend = lil_backend_create(LilRoots {}, LilHooks { release_sidecar: None })
             defer lil_backend_destroy(backend)
@@ -790,14 +829,16 @@ fn lil_run_shards(arg: *mut void) {
             job.codegen_us += lil_backend_last_timing_us(backend, 2)
             compiled
         }
-        if let Err(message) = status {
+        let checked: Result[void, String] = match status {
+            Ok(_) => scratch.check(),
+            Err(msg) => Err(msg),
+        }
+        if let Err(message) = checked {
             unsafe { cancel(scope.queue) }
             job.failed_ticket = ticket
             job.error = Some(DomainBytes.owned_from_str(message))
-            arena.destroy()
             break
         }
-        arena.destroy()
         job.completed += 1
     }
     unsafe { ptr_store[LilShardJob](address, 0, job) }
@@ -883,15 +924,21 @@ fn lil_run_publishes(arg: *mut void) {
         let ticket = unsafe { next(scope.queue) }
         if ticket < 0 { break }
         let work = job.missed.index_get(ticket)
-        let Some(arena) = ArenaMgr.try_create(budget) else {
+        let scratch = lil_open_worker_pass(budget, ticket, 0) catch message {
             unsafe { cancel(scope.queue) }
             job.failed_ticket = ticket
+            job.error = Some(DomainBytes.owned_from_str(message))
             break
         }
+        let arena = scratch.arena
+        defer arena.destroy()
         let status: Result[Option[Result[DomainBytes, BytesErr]], String] = with (mem: arena) {
             match publish_fn(job.cache_root, work.shard.key, work.object,
                              work.options.split_dwarf_output, work.options.opt_level != 0) {
-                Ok(path) => Ok(Some(DomainBytes.owned_from_str(path))),
+                Ok(path) => match scratch.check() {
+                    Ok(_) => Ok(Some(DomainBytes.owned_from_str(path))),
+                    Err(msg) => Err(msg),
+                },
                 Err(msg) => Err(msg),
             }
         }
@@ -903,14 +950,12 @@ fn lil_run_publishes(arg: *mut void) {
                             job.published + ticket * slot_stride, 0, published_bytes)
                     }
                 }
-                arena.destroy()
                 job.completed += 1
             },
             Err(message) => {
                 unsafe { cancel(scope.queue) }
                 job.failed_ticket = ticket
                 job.error = Some(DomainBytes.owned_from_str(message))
-                arena.destroy()
                 break
             },
         }

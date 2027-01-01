@@ -26,6 +26,9 @@ class RegionOwnership(unittest.TestCase):
         self.assertIn("KOVA_CGU_ARENA_MIB", budget)
         self.assertIn("REGION_BUDGET_PASS / 2", budget)
         self.assertIn("REGION_BUDGET_PASS / 1048576", budget)
+        open_pass = function(llvm, "lil_open_worker_pass")
+        self.assertIn("ArenaMgr.try_create(capacity)", open_pass)
+        self.assertIn("lil_check_worker_budget(limit, input_bytes, ticket)", open_pass)
         for source, worker in (
             (build, "qbuild_run_shard_worker"),
             (llvm, "lil_run_lookups"),
@@ -36,7 +39,7 @@ class RegionOwnership(unittest.TestCase):
                 body = function(source, worker)
                 self.assertNotIn("try_unbounded(", body)
                 self.assertIn("let budget = lil_worker_pass_budget()", body)
-                self.assertIn("ArenaMgr.try_create(budget) else", body)
+                self.assertIn("lil_open_worker_pass(budget, ticket,", body)
                 self.assertIn("arena.destroy()", body)
 
     def test_generation_lifetimes(self):
