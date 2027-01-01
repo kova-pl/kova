@@ -1,0 +1,230 @@
+//! Live ARM64 execution & fail-closed negative tests for `x.isa.linker`.
+
+package tests.linker
+
+import x.isa.{
+    EXEC_IMAGE_MAGIC, ExecArena, ExecImage, ExecSlab, ImageRelocTarget,
+    ImageSection, ImportKind, LinkError, LinkPolicy, RelocLinker,
+    RelocationKind, RetireOutcome, SymbolAllowlist, Target, UnwindRecord,
+    host_target,
+}
+
+@cfg(target_arch: "aarch64")
+import x.isa.{
+    A64Emitter, SP, X0, X1, X9, X10, X29, X30,
+    a64_enc_add, a64_enc_add_imm, a64_enc_adr_placeholder,
+    a64_enc_bl_placeholder, a64_enc_blr, a64_enc_ldp_post, a64_enc_ldr,
+    a64_enc_mov_imm64_plan, a64_enc_mul, a64_enc_ret, a64_enc_stp_pre,
+}
+
+fn make_slab() -> Result[ExecSlab, LinkError] {
+    let arena = ExecArena.new(65536) catch {
+        return Err(LinkError.ExecMemoryFailed)
+    }
+    let slab = arena.alloc_slab(65536) catch {
+        return Err(LinkError.ExecMemoryFailed)
+    }
+    return Ok(slab)
+}
+
+@cfg(target_arch: "aarch64")
+@test("RelocLinker links and executes live ARM64 cross-function call + rodata + import")
+fn test_linker_live_full_arm64() -> void {
+    let mut slab = make_slab() catch {
+        assert_msg(false, "slab allocation failed")
+        return
+    }
+    // Emit text:
+    //   0:  stp x29, x30, [sp, #-16]!
+    //   4:  add x29, sp, #0
+    //   8:  bl  helper              (InternalSymbol 1)
+    //   12: adr x9, ro_factor       (RodataOffset 0)
+    //   16: ldr x9, [x9, #0]
+    //   20: mul x0, x0, x9
+    //   24: ldr x10, [ro_fn_ptr]    (adr + ldr from RodataOffset 8 patched via Abs64 Import 1)
+    //   32: blr x10
+    //   36: ldp x29, x30, [sp], #16
+    //   40: ret
+    //   helper (44):
+    //   44: add x0, x0, #3
+    //   48: ret
+    let mut e = A64Emitter.with_capacity(256) catch {
+        assert_msg(false, "emitter")
+        return
+    }
+    assert(e.emit_word(a64_enc_stp_pre(X29, X30, SP, -16) catch { assert_msg(false, "stp"); return }).is_ok())
+    assert(e.emit_word(a64_enc_add_imm(X29, SP, 0) catch { assert_msg(false, "fp"); return }).is_ok())
+    let bl_off = e.len() as u64
+    assert(e.emit_word(a64_enc_bl_placeholder()).is_ok())
+    let adr_factor_off = e.len() as u64
+    assert(e.emit_word(a64_enc_adr_placeholder(X9) catch { assert_msg(false, "adr1"); return }).is_ok())
+    assert(e.emit_word(a64_enc_ldr(X9, X9, 0) catch { assert_msg(false, "ldr1"); return }).is_ok())
+    assert(e.emit_word(a64_enc_mul(X0, X0, X9) catch { assert_msg(false, "mul"); return }).is_ok())
+    let adr_fn_off = e.len() as u64
+    assert(e.emit_word(a64_enc_adr_placeholder(X10) catch { assert_msg(false, "adr2"); return }).is_ok())
+    assert(e.emit_word(a64_enc_ldr(X10, X10, 0) catch { assert_msg(false, "ldr2"); return }).is_ok())
+    assert(e.emit_word(a64_enc_blr(X10) catch { assert_msg(false, "blr"); return }).is_ok())
+    assert(e.emit_word(a64_enc_ldp_post(X29, X30, SP, 16) catch { assert_msg(false, "ldp"); return }).is_ok())
+    assert(e.emit_word(a64_enc_ret()).is_ok())
+
+    let helper_off = e.len() as u64
+    assert(e.emit_word(a64_enc_add_imm(X0, X0, 3) catch { assert_msg(false, "add3"); return }).is_ok())
+    assert(e.emit_word(a64_enc_ret()).is_ok())
+    let text_len = e.len() as u64
+
+    let mut image = ExecImage.new(host_target(), 0, 0x12345678)
+    assert(image.set_text(e.as_slice()).is_ok())
+    // rodata[0..8] = factor 4u64 LE; rodata[8..16] = Abs64 import slot for host_add_ten
+    let rodata: [u8; 16] = [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert(image.set_rodata(rodata).is_ok())
+    assert(image.add_symbol(1, "helper", ImageSection.Text, helper_off).is_ok())
+    assert(image.add_import(1, "host_add_ten", ImportKind.PureHelper, 0x101).is_ok())
+    assert(image.add_export("entry", 0, 0x101).is_ok())
+    assert(image.add_pc_entry(0, 1).is_ok())
+    assert(image.add_pc_entry(helper_off, 2).is_ok())
+    let unwind = UnwindRecord.with_offsets(0, text_len, 16, 8, 0) catch {
+        assert_msg(false, "unwind")
+        return
+    }
+    assert(image.add_unwind_record(unwind).is_ok())
+
+    assert(image.add_reloc(ImageSection.Text, bl_off, RelocationKind.B26, ImageRelocTarget.InternalSymbol(1), 0).is_ok())
+    assert(image.add_reloc(ImageSection.Text, adr_factor_off, RelocationKind.ADR21, ImageRelocTarget.RodataOffset(0), 0).is_ok())
+    assert(image.add_reloc(ImageSection.Text, adr_fn_off, RelocationKind.ADR21, ImageRelocTarget.RodataOffset(8), 0).is_ok())
+    assert(image.add_reloc(ImageSection.Rodata, 8, RelocationKind.Abs64, ImageRelocTarget.Import(1), 0).is_ok())
+
+    let digest = image.seal_digest()
+    assert(digest != 0)
+
+    let mut allowlist = SymbolAllowlist.new()
+    let cb: extern "C" fn(i64) -> i64 = |x: i64| { return x + 10 }
+    let cb_raw = unsafe { builtin.bitcast[*const u8](cb) }
+    let fn_addr = builtin.lossy_to[u64](builtin.addr(cb_raw))
+    assert(allowlist.allow("host_add_ten", ImportKind.PureHelper, 0x101, fn_addr).is_ok())
+
+    let linker = RelocLinker.default()
+    let mut lease = linker.link_and_publish(slab, image, allowlist) catch {
+        assert_msg(false, "link_and_publish failed")
+        return
+    }
+    assert_eq(lease.digest(), digest)
+    assert_eq(lease.rodata_len(), 16)
+    // ((x + 3) * 4) + 10
+    assert_eq(lease.call1_i64(0), 22)
+    assert_eq(lease.call1_i64(5), 42)
+    assert_eq(lease.call1_i64(-3), 10)
+
+    // Retire while leased -> Deferred (pages NOT reclaimed yet!).
+    let outcome = lease.retire(slab) catch {
+        assert_msg(false, "retire failed")
+        return
+    }
+    assert(outcome == RetireOutcome.Deferred)
+    assert(lease.is_retired())
+    assert(slab.used_bytes() > 0)
+    // Still safe to execute while lease holds the pin!
+    assert_eq(lease.call1_i64(5), 42)
+
+    // Drain drops the pin -> slab reclaims cleanly.
+    lease.drain()
+    assert_eq(slab.used_bytes(), 0)
+    assert_eq(slab.available_bytes(), slab.capacity())
+}
+
+@cfg(target_arch: "aarch64")
+@test("RelocLinker rejects unknown imports, signature mismatch, bad digest, target mismatch, and out-of-range relocs")
+fn test_linker_fail_closed_rejections() -> void {
+    let mut slab = make_slab() catch {
+        assert_msg(false, "slab allocation failed")
+        return
+    }
+    let linker = RelocLinker.default()
+    let ret_bytes: [u8; 4] = [0xc0, 0x03, 0x5f, 0xd6]
+
+    // 1. Unknown import rejected before publishing.
+    let mut img_unknown = ExecImage.new(host_target(), 0, 1)
+    assert(img_unknown.set_text(ret_bytes).is_ok())
+    assert(img_unknown.add_import(1, "forbidden_fs_open", ImportKind.HostService, 1).is_ok())
+    let _ = img_unknown.seal_digest()
+    let empty_allow = SymbolAllowlist.new()
+    match linker.link_and_publish(slab, img_unknown, empty_allow) {
+        Ok(_) => assert_msg(false, "unknown import must fail"),
+        Err(err) => assert(err == LinkError.UnknownImport),
+    }
+    assert_eq(slab.used_bytes(), 0)
+
+    // 2. Signature mismatch rejected.
+    let mut img_sig = ExecImage.new(host_target(), 0, 2)
+    assert(img_sig.set_text(ret_bytes).is_ok())
+    assert(img_sig.add_import(1, "host_add_ten", ImportKind.PureHelper, 0x999).is_ok())
+    let _ = img_sig.seal_digest()
+    let mut allow_sig = SymbolAllowlist.new()
+    assert(allow_sig.allow("host_add_ten", ImportKind.PureHelper, 0x101, 4096).is_ok())
+    match linker.link_and_publish(slab, img_sig, allow_sig) {
+        Ok(_) => assert_msg(false, "signature mismatch must fail"),
+        Err(err) => assert(err == LinkError.ImportSignatureMismatch),
+    }
+    assert_eq(slab.used_bytes(), 0)
+
+    // 3. Tampered digest rejected.
+    let mut img_digest = ExecImage.new(host_target(), 0, 3)
+    assert(img_digest.set_text(ret_bytes).is_ok())
+    let _ = img_digest.seal_digest()
+    img_digest.integrity_digest = img_digest.integrity_digest ^ 1
+    match linker.link_and_publish(slab, img_digest, SymbolAllowlist.new()) {
+        Ok(_) => assert_msg(false, "digest mismatch must fail"),
+        Err(err) => assert(err == LinkError.DigestMismatch),
+    }
+    assert_eq(slab.used_bytes(), 0)
+
+    // 4. Target mismatch rejected.
+    let wrong_target = if host_target() == Target.X86_64Linux {
+        Target.AArch64Darwin
+    } else {
+        Target.X86_64Linux
+    }
+    let mut img_target = ExecImage.new(wrong_target, 0, 4)
+    assert(img_target.set_text(ret_bytes).is_ok())
+    let _ = img_target.seal_digest()
+    match linker.link_and_publish(slab, img_target, SymbolAllowlist.new()) {
+        Ok(_) => assert_msg(false, "target mismatch must fail"),
+        Err(err) => assert(err == LinkError.TargetMismatch),
+    }
+    assert_eq(slab.used_bytes(), 0)
+
+    // 5. Out-of-range B26 relocation rejected AND slab reservation rolled back!
+    let mut img_oor = ExecImage.new(host_target(), 0, 5)
+    let b_placeholder: [u8; 4] = [0x00, 0x00, 0x00, 0x14]
+    assert(img_oor.set_text(b_placeholder).is_ok())
+    assert(img_oor.add_reloc(
+        ImageSection.Text,
+        0,
+        RelocationKind.B26,
+        ImageRelocTarget.Absolute(0x0000000400000000),
+        0,
+    ).is_ok())
+    let _ = img_oor.seal_digest()
+    match linker.link_and_publish(slab, img_oor, SymbolAllowlist.new()) {
+        Ok(_) => assert_msg(false, "out-of-range B26 must fail"),
+        Err(err) => assert(err == LinkError.RelocationOverflow),
+    }
+    assert_eq(slab.used_bytes(), 0)
+    assert_eq(slab.published_count(), 0)
+
+    // 6. Null import address rejected by SymbolAllowlist.
+    let mut allow_null = SymbolAllowlist.new()
+    match allow_null.allow("bad_null", ImportKind.PureHelper, 1, 0) {
+        Ok(_) => assert_msg(false, "null import must fail"),
+        Err(err) => assert(err == LinkError.NullImportAddress),
+    }
+
+    // 7. Bad magic rejected.
+    let mut img_magic = ExecImage.new(host_target(), 0, 6)
+    assert(img_magic.set_text(ret_bytes).is_ok())
+    img_magic.magic = EXEC_IMAGE_MAGIC ^ 0xff
+    match linker.link_and_publish(slab, img_magic, SymbolAllowlist.new()) {
+        Ok(_) => assert_msg(false, "bad magic must fail"),
+        Err(err) => assert(err == LinkError.InvalidMagic),
+    }
+    assert_eq(slab.used_bytes(), 0)
+}

@@ -1,0 +1,1370 @@
+//! L1 allocation-free x86-64 pure value instruction encoders.
+//!
+//! Every encoder is stateless and returns `Result[EncBytes, EncError]` (enforcing
+//! the strict x86-64 <= 15 byte instruction length invariant). Covers the complete
+//! superset of `x.isa.x86_64` and `stage1.direct_x86_64.x64_isa`, including
+//! 0.5.2/0.5.3 W1-A/D, W2-A/E, and P5 forms (multi-width load/store, `setcc`,
+//! `cmovcc`, `i128` `adc`/`sbb`/`mul`/`imul`/`shld`/`shrd`, `lock cmpxchg` /
+//! `lock xadd` / `xchg` / `mfence`/`lfence`/`sfence`/`pause`, `bsf`, `rep movsb`,
+//! `rep stosb`, full SSE2 scalar & XMM save/restore).
+
+package x.isa
+
+@no_alloc
+@no_suspend
+fn x64_push_rex(enc: EncBytes, w: bool, r: u8, x: u8, b: u8, force: bool) -> Result[EncBytes, EncError] {
+    let rex = x64_rex_byte(w, r, x, b, force)
+    if rex != 0 {
+        return enc.push(rex)
+    }
+    return Ok(enc)
+}
+
+@no_alloc
+@no_suspend
+fn x64_push_mem_bytes(enc: EncBytes, reg_field: u8, mem: Mem) -> Result[EncBytes, EncError] {
+    let base_low = mem.base.raw & 7
+    let use_disp8 = !(mem.disp == 0 && base_low != 5) && x64_fits_i8(mem.disp)
+    let mode: u8 = if mem.disp == 0 && base_low != 5 {
+        0
+    } else if use_disp8 {
+        1
+    } else {
+        2
+    }
+    let mut out = enc
+    if mem.has_index {
+        out = out.push(x64_modrm_byte(mode, reg_field, 4))?
+        out = out.push(x64_sib_byte(mem.scale_bits, mem.index.raw & 7, base_low))?
+    } else if base_low == 4 {
+        out = out.push(x64_modrm_byte(mode, reg_field, 4))?
+        out = out.push(x64_sib_byte(0, 4, 4))?
+    } else {
+        out = out.push(x64_modrm_byte(mode, reg_field, base_low))?
+    }
+    if mode == 1 {
+        out = out.push(i64_to_u8(mem.disp))?
+    } else if mode == 2 {
+        out = out.push_i32_le(mem.disp)?
+    }
+    return Ok(out)
+}
+
+// --- Simple 1..3-byte Control / Misc / Bulk ---
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_ret() -> EncBytes {
+    return EncBytes.from_u8(0xc3)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_nop() -> EncBytes {
+    return EncBytes.from_u8(0x90)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_int3() -> EncBytes {
+    return EncBytes.from_u8(0xcc)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_leave() -> EncBytes {
+    return EncBytes.from_u8(0xc9)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_ud2() -> EncBytes {
+    return EncBytes.from_bytes2(0x0f, 0x0b)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cqo() -> EncBytes {
+    return EncBytes.from_bytes2(0x48, 0x99)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cdq() -> EncBytes {
+    return EncBytes.from_u8(0x99)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_and_rsp_16() -> Result[EncBytes, EncError] {
+    let mut e = EncBytes.from_bytes3(0x48, 0x83, 0xe4)
+    e = e.push(0xf0)?
+    return Ok(e)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_mfence() -> EncBytes {
+    return EncBytes.from_bytes3(0x0f, 0xae, 0xf0)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_lfence() -> EncBytes {
+    return EncBytes.from_bytes3(0x0f, 0xae, 0xe8)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_sfence() -> EncBytes {
+    return EncBytes.from_bytes3(0x0f, 0xae, 0xf8)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_pause() -> EncBytes {
+    return EncBytes.from_bytes2(0xf3, 0x90)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_rep_movsb() -> EncBytes {
+    return EncBytes.from_bytes3(0xfc, 0xf3, 0xa4)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_rep_stosb() -> EncBytes {
+    return EncBytes.from_bytes3(0xfc, 0xf3, 0xaa)
+}
+
+// --- Stack ---
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_push(reg: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(reg)?
+    let mut e = EncBytes.empty()
+    if reg.is_ext() {
+        e = e.push(0x41)?
+    }
+    return e.push(0x50 + (reg.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_pop(reg: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(reg)?
+    let mut e = EncBytes.empty()
+    if reg.is_ext() {
+        e = e.push(0x41)?
+    }
+    return e.push(0x58 + (reg.raw & 7))
+}
+
+// --- Moves & Addressing ---
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_mov_rr[R: X64Gpr](dst: R, src: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_checked_gpr(src)?
+    if dst.x64_is_64bit() && dst.x64_raw() == src.x64_raw() {
+        return Ok(EncBytes.empty())
+    }
+    let is64 = dst.x64_is_64bit()
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, is64, src.x64_raw(), 0, dst.x64_raw(), false)?
+    e = e.push(0x89)?
+    return e.push(x64_modrm_byte(3, src.x64_raw() & 7, dst.x64_raw() & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_zero_reg_clobber_flags(dst: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, false, dst.raw, 0, dst.raw, false)?
+    e = e.push(0x31)?
+    return e.push(x64_modrm_byte(3, dst.raw & 7, dst.raw & 7))
+}
+
+/// Flag-preserving `mov r64, imm64` (0 uses 32-bit `mov r32, 0` so EFLAGS is preserved).
+@no_alloc
+@no_suspend
+pub fn x64_enc_mov_ri64(dst: Gpr64, value: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    let mut e = EncBytes.empty()
+    if value >= 0 && value <= 2147483647 {
+        if dst.is_ext() {
+            e = e.push(0x41)?
+        }
+        e = e.push(0xb8 + (dst.raw & 7))?
+        return e.push_i32_le(value)
+    }
+    if value >= -2147483648 && value < 0 {
+        e = x64_push_rex(e, true, 0, 0, dst.raw, false)?
+        e = e.push(0xc7)?
+        e = e.push(x64_modrm_byte(3, 0, dst.raw & 7))?
+        return e.push_i32_le(value)
+    }
+    e = x64_push_rex(e, true, 0, 0, dst.raw, false)?
+    e = e.push(0xb8 + (dst.raw & 7))?
+    return e.push_u64_le(i64_to_u64(value))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_mov_ri32(dst: Gpr32, value: i64) -> Result[EncBytes, EncError] {
+    if dst.raw > 15 || value < 0 || value > 4294967295 {
+        return Err(EncError.InvalidOperand)
+    }
+    let mut e = EncBytes.empty()
+    if dst.is_ext() {
+        e = e.push(0x41)?
+    }
+    e = e.push(0xb8 + (dst.raw & 7))?
+    return e.push_i32_le(value)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_mov_rm[R: X64Gpr](dst: R, mem: Mem) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_validate_mem(mem)?
+    let x: u8 = if mem.has_index { mem.index.raw } else { 0 }
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, dst.x64_is_64bit(), dst.x64_raw(), x, mem.base.raw, false)?
+    e = e.push(0x8b)?
+    return x64_push_mem_bytes(e, dst.x64_raw() & 7, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_mov_mr[R: X64Gpr](mem: Mem, src: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(src)?
+    x64_validate_mem(mem)?
+    let x: u8 = if mem.has_index { mem.index.raw } else { 0 }
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, src.x64_is_64bit(), src.x64_raw(), x, mem.base.raw, false)?
+    e = e.push(0x89)?
+    return x64_push_mem_bytes(e, src.x64_raw() & 7, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_load_mem(dst: Gpr64, mem: Mem, size_bytes: i64, signed: bool) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    x64_validate_mem(mem)?
+    let x: u8 = if mem.has_index { mem.index.raw } else { 0 }
+    let mut e = EncBytes.empty()
+    if size_bytes == 1 {
+        e = x64_push_rex(e, signed, dst.raw, x, mem.base.raw, false)?
+        e = e.push(0x0f)?
+        e = e.push(if signed { 0xbe } else { 0xb6 })?
+        return x64_push_mem_bytes(e, dst.raw & 7, mem)
+    }
+    if size_bytes == 2 {
+        e = x64_push_rex(e, signed, dst.raw, x, mem.base.raw, false)?
+        e = e.push(0x0f)?
+        e = e.push(if signed { 0xbf } else { 0xb7 })?
+        return x64_push_mem_bytes(e, dst.raw & 7, mem)
+    }
+    if size_bytes == 4 {
+        if signed {
+            e = x64_push_rex(e, true, dst.raw, x, mem.base.raw, false)?
+            e = e.push(0x63)?
+        } else {
+            e = x64_push_rex(e, false, dst.raw, x, mem.base.raw, false)?
+            e = e.push(0x8b)?
+        }
+        return x64_push_mem_bytes(e, dst.raw & 7, mem)
+    }
+    if size_bytes == 8 {
+        e = x64_push_rex(e, true, dst.raw, x, mem.base.raw, false)?
+        e = e.push(0x8b)?
+        return x64_push_mem_bytes(e, dst.raw & 7, mem)
+    }
+    return Err(EncError.InvalidOperand)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_store_mem(mem: Mem, src: Gpr64, size_bytes: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(src)?
+    x64_validate_mem(mem)?
+    let x: u8 = if mem.has_index { mem.index.raw } else { 0 }
+    let mut e = EncBytes.empty()
+    if size_bytes == 1 {
+        e = x64_push_rex(e, false, src.raw, x, mem.base.raw, src.raw >= 4)?
+        e = e.push(0x88)?
+        return x64_push_mem_bytes(e, src.raw & 7, mem)
+    }
+    if size_bytes == 2 {
+        e = e.push(0x66)?
+        e = x64_push_rex(e, false, src.raw, x, mem.base.raw, false)?
+        e = e.push(0x89)?
+        return x64_push_mem_bytes(e, src.raw & 7, mem)
+    }
+    if size_bytes == 4 {
+        e = x64_push_rex(e, false, src.raw, x, mem.base.raw, false)?
+        e = e.push(0x89)?
+        return x64_push_mem_bytes(e, src.raw & 7, mem)
+    }
+    if size_bytes == 8 {
+        e = x64_push_rex(e, true, src.raw, x, mem.base.raw, false)?
+        e = e.push(0x89)?
+        return x64_push_mem_bytes(e, src.raw & 7, mem)
+    }
+    return Err(EncError.InvalidOperand)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_lea[R: X64Gpr](dst: R, mem: Mem) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_validate_mem(mem)?
+    let x: u8 = if mem.has_index { mem.index.raw } else { 0 }
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, dst.x64_is_64bit(), dst.x64_raw(), x, mem.base.raw, false)?
+    e = e.push(0x8d)?
+    return x64_push_mem_bytes(e, dst.x64_raw() & 7, mem)
+}
+
+// --- RIP-Relative Placeholders (patch offset is always `len - 4`) ---
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_mov_rm_rip_placeholder[R: X64Gpr](dst: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, dst.x64_is_64bit(), dst.x64_raw(), 0, 0, false)?
+    e = e.push(0x8b)?
+    e = e.push(x64_modrm_byte(0, dst.x64_raw() & 7, 5))?
+    return e.push_i32_le(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_mov_mr_rip_placeholder[R: X64Gpr](src: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(src)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, src.x64_is_64bit(), src.x64_raw(), 0, 0, false)?
+    e = e.push(0x89)?
+    e = e.push(x64_modrm_byte(0, src.x64_raw() & 7, 5))?
+    return e.push_i32_le(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_lea_rip_placeholder(dst: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, true, dst.raw, 0, 0, false)?
+    e = e.push(0x8d)?
+    e = e.push(x64_modrm_byte(0, dst.raw & 7, 5))?
+    return e.push_i32_le(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_call_rip_indirect_placeholder() -> Result[EncBytes, EncError] {
+    let e = EncBytes.from_bytes2(0xff, 0x15)
+    return e.push_i32_le(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_jmp_rel32_placeholder() -> Result[EncBytes, EncError] {
+    return EncBytes.from_u8(0xe9).push_i32_le(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_jcc_rel32_placeholder(cond: X64Cond) -> Result[EncBytes, EncError] {
+    return EncBytes.from_bytes2(0x0f, 0x80 + cond.code()).push_i32_le(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_call_rel32_placeholder() -> Result[EncBytes, EncError] {
+    return EncBytes.from_u8(0xe8).push_i32_le(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_call_r(reg: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(reg)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, false, 0, 0, reg.raw, false)?
+    e = e.push(0xff)?
+    return e.push(x64_modrm_byte(3, 2, reg.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_call_mem(mem: Mem) -> Result[EncBytes, EncError] {
+    x64_validate_mem(mem)?
+    let x: u8 = if mem.has_index { mem.index.raw } else { 0 }
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, false, 0, x, mem.base.raw, false)?
+    e = e.push(0xff)?
+    return x64_push_mem_bytes(e, 2, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_jmp_r(reg: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(reg)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, false, 0, 0, reg.raw, false)?
+    e = e.push(0xff)?
+    return e.push(x64_modrm_byte(3, 4, reg.raw & 7))
+}
+
+// --- Core Integer ALU ---
+
+@no_alloc
+@no_suspend
+fn x64_enc_alu_rr_raw(dst_raw: u8, src_raw: u8, is64: bool, opcode: u8) -> Result[EncBytes, EncError] {
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, is64, src_raw, 0, dst_raw, false)?
+    e = e.push(opcode)?
+    return e.push(x64_modrm_byte(3, src_raw & 7, dst_raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_add[R: X64Gpr](dst: R, src: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_checked_gpr(src)?
+    return x64_enc_alu_rr_raw(dst.x64_raw(), src.x64_raw(), dst.x64_is_64bit(), 0x01)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_sub[R: X64Gpr](dst: R, src: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_checked_gpr(src)?
+    return x64_enc_alu_rr_raw(dst.x64_raw(), src.x64_raw(), dst.x64_is_64bit(), 0x29)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_and[R: X64Gpr](dst: R, src: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_checked_gpr(src)?
+    return x64_enc_alu_rr_raw(dst.x64_raw(), src.x64_raw(), dst.x64_is_64bit(), 0x21)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_or[R: X64Gpr](dst: R, src: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_checked_gpr(src)?
+    return x64_enc_alu_rr_raw(dst.x64_raw(), src.x64_raw(), dst.x64_is_64bit(), 0x09)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_xor[R: X64Gpr](dst: R, src: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_checked_gpr(src)?
+    return x64_enc_alu_rr_raw(dst.x64_raw(), src.x64_raw(), dst.x64_is_64bit(), 0x31)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cmp[R: X64Gpr](lhs: R, rhs: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(lhs)?
+    x64_checked_gpr(rhs)?
+    return x64_enc_alu_rr_raw(lhs.x64_raw(), rhs.x64_raw(), lhs.x64_is_64bit(), 0x39)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_test[R: X64Gpr](lhs: R, rhs: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(lhs)?
+    x64_checked_gpr(rhs)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, lhs.x64_is_64bit(), rhs.x64_raw(), 0, lhs.x64_raw(), false)?
+    e = e.push(0x85)?
+    return e.push(x64_modrm_byte(3, rhs.x64_raw() & 7, lhs.x64_raw() & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_alu_rr_bits(op: u8, dst: Gpr64, src: Gpr64, bits: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    x64_checked_gpr64(src)?
+    let w = bits == 64
+    let mut e = EncBytes.empty()
+    if op == ALU_IMUL {
+        if bits == 16 { e = e.push(0x66)? }
+        e = x64_push_rex(e, w, dst.raw, 0, src.raw, false)?
+        e = e.push(0x0f)?
+        e = e.push(0xaf)?
+        return e.push(x64_modrm_byte(3, dst.raw & 7, src.raw & 7))
+    }
+    if op == ALU_TEST {
+        if bits == 8 {
+            e = x64_push_rex(e, false, src.raw, 0, dst.raw, src.raw >= 4 || dst.raw >= 4)?
+            e = e.push(0x84)?
+            return e.push(x64_modrm_byte(3, src.raw & 7, dst.raw & 7))
+        }
+        if bits == 16 { e = e.push(0x66)? }
+        e = x64_push_rex(e, w, src.raw, 0, dst.raw, false)?
+        e = e.push(0x85)?
+        return e.push(x64_modrm_byte(3, src.raw & 7, dst.raw & 7))
+    }
+    let base_opc: u8 = if op == ALU_ADD { 0x00 }
+        else if op == ALU_OR { 0x08 }
+        else if op == ALU_AND { 0x20 }
+        else if op == ALU_SUB { 0x28 }
+        else if op == ALU_XOR { 0x30 }
+        else if op == ALU_CMP { 0x38 }
+        else { return Err(EncError.InvalidOperand) }
+    if bits == 8 {
+        e = x64_push_rex(e, false, src.raw, 0, dst.raw, src.raw >= 4 || dst.raw >= 4)?
+        e = e.push(base_opc)?
+        return e.push(x64_modrm_byte(3, src.raw & 7, dst.raw & 7))
+    }
+    if bits == 16 { e = e.push(0x66)? }
+    e = x64_push_rex(e, w, src.raw, 0, dst.raw, false)?
+    e = e.push(base_opc + 1)?
+    return e.push(x64_modrm_byte(3, src.raw & 7, dst.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_imul[R: X64Gpr](dst: R, src: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_checked_gpr(src)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, dst.x64_is_64bit(), dst.x64_raw(), 0, src.x64_raw(), false)?
+    e = e.push(0x0f)?
+    e = e.push(0xaf)?
+    return e.push(x64_modrm_byte(3, dst.x64_raw() & 7, src.x64_raw() & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_imul_imm[R: X64Gpr](dst: R, src: R, immediate: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_checked_gpr(src)?
+    if !x64_fits_i32(immediate) {
+        return Err(EncError.InvalidOperand)
+    }
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, dst.x64_is_64bit(), dst.x64_raw(), 0, src.x64_raw(), false)?
+    if x64_fits_i8(immediate) {
+        e = e.push(0x6b)?
+        e = e.push(x64_modrm_byte(3, dst.x64_raw() & 7, src.x64_raw() & 7))?
+        return e.push(i64_to_u8(immediate))
+    }
+    e = e.push(0x69)?
+    e = e.push(x64_modrm_byte(3, dst.x64_raw() & 7, src.x64_raw() & 7))?
+    return e.push_i32_le(immediate)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_idiv_raw[R: X64Gpr](divisor: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(divisor)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, divisor.x64_is_64bit(), 0, 0, divisor.x64_raw(), false)?
+    e = e.push(0xf7)?
+    return e.push(x64_modrm_byte(3, 7, divisor.x64_raw() & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_div_raw[R: X64Gpr](divisor: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(divisor)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, divisor.x64_is_64bit(), 0, 0, divisor.x64_raw(), false)?
+    e = e.push(0xf7)?
+    return e.push(x64_modrm_byte(3, 6, divisor.x64_raw() & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_idiv[R: X64Gpr](divisor: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(divisor)?
+    // Combined CQO/CDQ + IDIV would overwrite RDX/EDX before dividing by it.
+    if divisor.x64_raw() == 2 {
+        return Err(EncError.InvalidOperand)
+    }
+    let prefix = if divisor.x64_is_64bit() { x64_enc_cqo() } else { x64_enc_cdq() }
+    let tail = x64_enc_idiv_raw(divisor)?
+    return prefix.append(tail)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_neg(reg: Gpr64, bits: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(reg)?
+    let mut e = EncBytes.empty()
+    if bits == 16 { e = e.push(0x66)? }
+    e = x64_push_rex(e, bits == 64, 0, 0, reg.raw, bits == 8 && reg.raw >= 4)?
+    e = e.push(if bits == 8 { 0xf6 } else { 0xf7 })?
+    return e.push(x64_modrm_byte(3, 3, reg.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_not(reg: Gpr64, bits: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(reg)?
+    let mut e = EncBytes.empty()
+    if bits == 16 { e = e.push(0x66)? }
+    e = x64_push_rex(e, bits == 64, 0, 0, reg.raw, bits == 8 && reg.raw >= 4)?
+    e = e.push(if bits == 8 { 0xf6 } else { 0xf7 })?
+    return e.push(x64_modrm_byte(3, 2, reg.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_bsf_r64(dst: Gpr64, src: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    x64_checked_gpr64(src)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, true, dst.raw, 0, src.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(0xbc)?
+    return e.push(x64_modrm_byte(3, dst.raw & 7, src.raw & 7))
+}
+
+// --- Immediate ALU ---
+
+@no_alloc
+@no_suspend
+fn x64_check_alu_imm(is64: bool, immediate: i64) -> Result[void, EncError] {
+    if is64 {
+        if !x64_fits_i32(immediate) {
+            return Err(EncError.InvalidOperand)
+        }
+        return Ok(void)
+    }
+    if immediate < -2147483648 || immediate > 4294967295 {
+        return Err(EncError.InvalidOperand)
+    }
+    return Ok(void)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_alu_imm_raw(
+    dst_raw: u8,
+    is64: bool,
+    immediate: i64,
+    extension: u8,
+) -> Result[EncBytes, EncError] {
+    if dst_raw > 15 {
+        return Err(EncError.InvalidOperand)
+    }
+    x64_check_alu_imm(is64, immediate)?
+    let mut e = EncBytes.empty()
+    if x64_fits_i8(immediate) {
+        e = x64_push_rex(e, is64, 0, 0, dst_raw, false)?
+        e = e.push(0x83)?
+        e = e.push(x64_modrm_byte(3, extension, dst_raw & 7))?
+        return e.push(i64_to_u8(immediate))
+    }
+    if dst_raw == 0 {
+        let opcode: u8 = if extension == 0 { 0x05 }
+            else if extension == 1 { 0x0d }
+            else if extension == 2 { 0x15 }
+            else if extension == 3 { 0x1d }
+            else if extension == 4 { 0x25 }
+            else if extension == 5 { 0x2d }
+            else if extension == 6 { 0x35 }
+            else { 0x3d }
+        e = x64_push_rex(e, is64, 0, 0, 0, false)?
+        e = e.push(opcode)?
+        return e.push_i32_le(immediate)
+    }
+    e = x64_push_rex(e, is64, 0, 0, dst_raw, false)?
+    e = e.push(0x81)?
+    e = e.push(x64_modrm_byte(3, extension, dst_raw & 7))?
+    return e.push_i32_le(immediate)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_add_imm[R: X64Gpr](dst: R, immediate: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_alu_imm_raw(dst.x64_raw(), dst.x64_is_64bit(), immediate, 0)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_or_imm[R: X64Gpr](dst: R, immediate: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_alu_imm_raw(dst.x64_raw(), dst.x64_is_64bit(), immediate, 1)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_and_imm[R: X64Gpr](dst: R, immediate: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_alu_imm_raw(dst.x64_raw(), dst.x64_is_64bit(), immediate, 4)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_sub_imm[R: X64Gpr](dst: R, immediate: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_alu_imm_raw(dst.x64_raw(), dst.x64_is_64bit(), immediate, 5)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_xor_imm[R: X64Gpr](dst: R, immediate: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_alu_imm_raw(dst.x64_raw(), dst.x64_is_64bit(), immediate, 6)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cmp_imm[R: X64Gpr](lhs: R, immediate: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(lhs)?
+    return x64_enc_alu_imm_raw(lhs.x64_raw(), lhs.x64_is_64bit(), immediate, 7)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cmp_ri_bits(reg: Gpr64, imm: i64, bits: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(reg)?
+    let mut e = EncBytes.empty()
+    if bits == 16 { e = e.push(0x66)? }
+    e = x64_push_rex(e, bits == 64, 0, 0, reg.raw, bits == 8 && reg.raw >= 4)?
+    if bits == 8 {
+        e = e.push(0x80)?
+        e = e.push(x64_modrm_byte(3, 7, reg.raw & 7))?
+        return e.push(i64_to_u8(imm))
+    }
+    if x64_fits_i8(imm) {
+        e = e.push(0x83)?
+        e = e.push(x64_modrm_byte(3, 7, reg.raw & 7))?
+        return e.push(i64_to_u8(imm))
+    }
+    if bits == 16 {
+        e = e.push(0x81)?
+        e = e.push(x64_modrm_byte(3, 7, reg.raw & 7))?
+        return e.push_u16_le(i64_to_u16(imm))
+    }
+    e = e.push(0x81)?
+    e = e.push(x64_modrm_byte(3, 7, reg.raw & 7))?
+    return e.push_i32_le(imm)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_test_imm[R: X64Gpr](lhs: R, immediate: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(lhs)?
+    let is64 = lhs.x64_is_64bit()
+    x64_check_alu_imm(is64, immediate)?
+    let mut e = EncBytes.empty()
+    if lhs.x64_raw() == 0 {
+        e = x64_push_rex(e, is64, 0, 0, 0, false)?
+        e = e.push(0xa9)?
+        return e.push_i32_le(immediate)
+    }
+    e = x64_push_rex(e, is64, 0, 0, lhs.x64_raw(), false)?
+    e = e.push(0xf7)?
+    e = e.push(x64_modrm_byte(3, 0, lhs.x64_raw() & 7))?
+    return e.push_i32_le(immediate)
+}
+
+// --- Shifts & Rotates ---
+
+@no_alloc
+@no_suspend
+fn x64_enc_shift_raw(dst_raw: u8, is64: bool, amount: i64, extension: u8) -> Result[EncBytes, EncError] {
+    if dst_raw > 15 {
+        return Err(EncError.InvalidOperand)
+    }
+    let limit: i64 = if is64 { 64 } else { 32 }
+    if amount < 0 || amount >= limit {
+        return Err(EncError.InvalidOperand)
+    }
+    let mut e = EncBytes.empty()
+    if amount == 1 {
+        e = x64_push_rex(e, is64, 0, 0, dst_raw, false)?
+        e = e.push(0xd1)?
+        return e.push(x64_modrm_byte(3, extension, dst_raw & 7))
+    }
+    e = x64_push_rex(e, is64, 0, 0, dst_raw, false)?
+    e = e.push(0xc1)?
+    e = e.push(x64_modrm_byte(3, extension, dst_raw & 7))?
+    return e.push(amount as u8)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_shl[R: X64Gpr](dst: R, amount: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_shift_raw(dst.x64_raw(), dst.x64_is_64bit(), amount, 4)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_shr[R: X64Gpr](dst: R, amount: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_shift_raw(dst.x64_raw(), dst.x64_is_64bit(), amount, 5)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_sar[R: X64Gpr](dst: R, amount: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_shift_raw(dst.x64_raw(), dst.x64_is_64bit(), amount, 7)
+}
+
+@no_alloc
+@no_suspend
+fn x64_enc_shift_cl_raw(dst_raw: u8, is64: bool, extension: u8) -> Result[EncBytes, EncError] {
+    if dst_raw > 15 {
+        return Err(EncError.InvalidOperand)
+    }
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, is64, 0, 0, dst_raw, false)?
+    e = e.push(0xd3)?
+    return e.push(x64_modrm_byte(3, extension, dst_raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_shl_cl[R: X64Gpr](dst: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_shift_cl_raw(dst.x64_raw(), dst.x64_is_64bit(), 4)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_shr_cl[R: X64Gpr](dst: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_shift_cl_raw(dst.x64_raw(), dst.x64_is_64bit(), 5)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_sar_cl[R: X64Gpr](dst: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_shift_cl_raw(dst.x64_raw(), dst.x64_is_64bit(), 7)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_rot_cl[R: X64Gpr](left: bool, dst: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    return x64_enc_shift_cl_raw(dst.x64_raw(), dst.x64_is_64bit(), if left { 0 } else { 1 })
+}
+
+// --- Conditional Moves & Setcc ---
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_setcc(cc: X64Cond, dst: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, false, 0, 0, dst.raw, dst.raw >= 4)?
+    e = e.push(0x0f)?
+    e = e.push(0x90 + cc.code())?
+    return e.push(x64_modrm_byte(3, 0, dst.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cmovcc[R: X64Gpr](cc: X64Cond, dst: R, src: R) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_checked_gpr(src)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, dst.x64_is_64bit(), dst.x64_raw(), 0, src.x64_raw(), false)?
+    e = e.push(0x0f)?
+    e = e.push(0x40 + cc.code())?
+    return e.push(x64_modrm_byte(3, dst.x64_raw() & 7, src.x64_raw() & 7))
+}
+
+// --- Multi-Precision i128 / u128 ---
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_adc_rr64(dst: Gpr64, src: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    x64_checked_gpr64(src)?
+    return x64_enc_alu_rr_raw(dst.raw, src.raw, true, 0x11)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_adc_ri64(dst: Gpr64, immediate: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    x64_check_alu_imm(true, immediate)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, true, 0, 0, dst.raw, false)?
+    if x64_fits_i8(immediate) {
+        e = e.push(0x83)?
+        e = e.push(x64_modrm_byte(3, 2, dst.raw & 7))?
+        return e.push(i64_to_u8(immediate))
+    }
+    e = e.push(0x81)?
+    e = e.push(x64_modrm_byte(3, 2, dst.raw & 7))?
+    return e.push_i32_le(immediate)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_sbb_rr64(dst: Gpr64, src: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    x64_checked_gpr64(src)?
+    return x64_enc_alu_rr_raw(dst.raw, src.raw, true, 0x19)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_sbb_ri64(dst: Gpr64, immediate: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    x64_check_alu_imm(true, immediate)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, true, 0, 0, dst.raw, false)?
+    if x64_fits_i8(immediate) {
+        e = e.push(0x83)?
+        e = e.push(x64_modrm_byte(3, 3, dst.raw & 7))?
+        return e.push(i64_to_u8(immediate))
+    }
+    e = e.push(0x81)?
+    e = e.push(x64_modrm_byte(3, 3, dst.raw & 7))?
+    return e.push_i32_le(immediate)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_mul_r64(src: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(src)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, true, 0, 0, src.raw, false)?
+    e = e.push(0xf7)?
+    return e.push(x64_modrm_byte(3, 4, src.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_imul_r64(src: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(src)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, true, 0, 0, src.raw, false)?
+    e = e.push(0xf7)?
+    return e.push(x64_modrm_byte(3, 5, src.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_shld_cl64(dst: Gpr64, src: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    x64_checked_gpr64(src)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, true, src.raw, 0, dst.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(0xa5)?
+    return e.push(x64_modrm_byte(3, src.raw & 7, dst.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_shrd_cl64(dst: Gpr64, src: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    x64_checked_gpr64(src)?
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, true, src.raw, 0, dst.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(0xad)?
+    return e.push(x64_modrm_byte(3, src.raw & 7, dst.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_shld_imm64(dst: Gpr64, src: Gpr64, imm8: u8) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    x64_checked_gpr64(src)?
+    if imm8 >= 64 { return Err(EncError.InvalidOperand) }
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, true, src.raw, 0, dst.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(0xa4)?
+    e = e.push(x64_modrm_byte(3, src.raw & 7, dst.raw & 7))?
+    return e.push(imm8)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_shrd_imm64(dst: Gpr64, src: Gpr64, imm8: u8) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(dst)?
+    x64_checked_gpr64(src)?
+    if imm8 >= 64 { return Err(EncError.InvalidOperand) }
+    let mut e = EncBytes.empty()
+    e = x64_push_rex(e, true, src.raw, 0, dst.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(0xac)?
+    e = e.push(x64_modrm_byte(3, src.raw & 7, dst.raw & 7))?
+    return e.push(imm8)
+}
+
+// --- Atomic Memory Operations ---
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_lock_cmpxchg(mem: Mem, src: Gpr64, size_bytes: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(src)?
+    x64_validate_mem(mem)?
+    let x: u8 = if mem.has_index { mem.index.raw } else { 0 }
+    let mut e = EncBytes.from_u8(0xf0)
+    if size_bytes == 1 {
+        e = x64_push_rex(e, false, src.raw, x, mem.base.raw, src.raw >= 4)?
+        e = e.push(0x0f)?
+        e = e.push(0xb0)?
+        return x64_push_mem_bytes(e, src.raw & 7, mem)
+    }
+    if size_bytes == 2 {
+        e = e.push(0x66)?
+        e = x64_push_rex(e, false, src.raw, x, mem.base.raw, false)?
+        e = e.push(0x0f)?
+        e = e.push(0xb1)?
+        return x64_push_mem_bytes(e, src.raw & 7, mem)
+    }
+    if size_bytes == 4 || size_bytes == 8 {
+        e = x64_push_rex(e, size_bytes == 8, src.raw, x, mem.base.raw, false)?
+        e = e.push(0x0f)?
+        e = e.push(0xb1)?
+        return x64_push_mem_bytes(e, src.raw & 7, mem)
+    }
+    return Err(EncError.InvalidOperand)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_lock_xadd(mem: Mem, src: Gpr64, size_bytes: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(src)?
+    x64_validate_mem(mem)?
+    let x: u8 = if mem.has_index { mem.index.raw } else { 0 }
+    let mut e = EncBytes.from_u8(0xf0)
+    if size_bytes == 1 {
+        e = x64_push_rex(e, false, src.raw, x, mem.base.raw, src.raw >= 4)?
+        e = e.push(0x0f)?
+        e = e.push(0xc0)?
+        return x64_push_mem_bytes(e, src.raw & 7, mem)
+    }
+    if size_bytes == 2 {
+        e = e.push(0x66)?
+        e = x64_push_rex(e, false, src.raw, x, mem.base.raw, false)?
+        e = e.push(0x0f)?
+        e = e.push(0xc1)?
+        return x64_push_mem_bytes(e, src.raw & 7, mem)
+    }
+    if size_bytes == 4 || size_bytes == 8 {
+        e = x64_push_rex(e, size_bytes == 8, src.raw, x, mem.base.raw, false)?
+        e = e.push(0x0f)?
+        e = e.push(0xc1)?
+        return x64_push_mem_bytes(e, src.raw & 7, mem)
+    }
+    return Err(EncError.InvalidOperand)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_xchg_mem(mem: Mem, reg: Gpr64, size_bytes: i64) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(reg)?
+    x64_validate_mem(mem)?
+    let x: u8 = if mem.has_index { mem.index.raw } else { 0 }
+    let mut e = EncBytes.empty()
+    if size_bytes == 1 {
+        e = x64_push_rex(e, false, reg.raw, x, mem.base.raw, reg.raw >= 4)?
+        e = e.push(0x86)?
+        return x64_push_mem_bytes(e, reg.raw & 7, mem)
+    }
+    if size_bytes == 2 {
+        e = e.push(0x66)?
+        e = x64_push_rex(e, false, reg.raw, x, mem.base.raw, false)?
+        e = e.push(0x87)?
+        return x64_push_mem_bytes(e, reg.raw & 7, mem)
+    }
+    if size_bytes == 4 || size_bytes == 8 {
+        e = x64_push_rex(e, size_bytes == 8, reg.raw, x, mem.base.raw, false)?
+        e = e.push(0x87)?
+        return x64_push_mem_bytes(e, reg.raw & 7, mem)
+    }
+    return Err(EncError.InvalidOperand)
+}
+
+// --- SSE2 Scalar & XMM Save/Restore ---
+
+@no_alloc
+@no_suspend
+fn x64_enc_sse_rr(prefix: u8, opcode: u8, dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    x64_checked_xmm(dst)?
+    x64_checked_xmm(src)?
+    let mut e = EncBytes.empty()
+    if prefix != 0 {
+        e = e.push(prefix)?
+    }
+    e = x64_push_rex(e, false, dst.raw, 0, src.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(opcode)?
+    return e.push(x64_modrm_byte(3, dst.raw & 7, src.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+fn x64_enc_sse_mem(prefix: u8, opcode: u8, xmm: Xmm, mem: Mem) -> Result[EncBytes, EncError] {
+    x64_checked_xmm(xmm)?
+    x64_validate_mem(mem)?
+    let x: u8 = if mem.has_index { mem.index.raw } else { 0 }
+    let mut e = EncBytes.empty()
+    if prefix != 0 {
+        e = e.push(prefix)?
+    }
+    e = x64_push_rex(e, false, xmm.raw, x, mem.base.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(opcode)?
+    return x64_push_mem_bytes(e, xmm.raw & 7, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movss_rr(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf3, 0x10, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movsd_rr(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf2, 0x10, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movss_load(xmm: Xmm, mem: Mem) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_mem(0xf3, 0x10, xmm, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movss_store(mem: Mem, xmm: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_mem(0xf3, 0x11, xmm, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movsd_load(xmm: Xmm, mem: Mem) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_mem(0xf2, 0x10, xmm, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movsd_store(mem: Mem, xmm: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_mem(0xf2, 0x11, xmm, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movaps_load(xmm: Xmm, mem: Mem) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_mem(0, 0x28, xmm, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movaps_store(mem: Mem, xmm: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_mem(0, 0x29, xmm, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movdqu_load(xmm: Xmm, mem: Mem) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_mem(0xf3, 0x6f, xmm, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movdqu_store(mem: Mem, xmm: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_mem(0xf3, 0x7f, xmm, mem)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_addss(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf3, 0x58, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_subss(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf3, 0x5c, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_mulss(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf3, 0x59, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_divss(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf3, 0x5e, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_addsd(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf2, 0x58, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_subsd(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf2, 0x5c, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_mulsd(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf2, 0x59, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_divsd(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf2, 0x5e, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_ucomiss(lhs: Xmm, rhs: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0, 0x2e, lhs, rhs)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_ucomisd(lhs: Xmm, rhs: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0x66, 0x2e, lhs, rhs)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_xorps(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0, 0x57, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_xorpd(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0x66, 0x57, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cvtss2sd(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf3, 0x5a, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cvtsd2ss(dst: Xmm, src: Xmm) -> Result[EncBytes, EncError] {
+    return x64_enc_sse_rr(0xf2, 0x5a, dst, src)
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cvtsi2ss[R: X64Gpr](dst: Xmm, src: R) -> Result[EncBytes, EncError] {
+    x64_checked_xmm(dst)?
+    x64_checked_gpr(src)?
+    let mut e = EncBytes.from_u8(0xf3)
+    e = x64_push_rex(e, src.x64_is_64bit(), dst.raw, 0, src.x64_raw(), false)?
+    e = e.push(0x0f)?
+    e = e.push(0x2a)?
+    return e.push(x64_modrm_byte(3, dst.raw & 7, src.x64_raw() & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cvtsi2sd[R: X64Gpr](dst: Xmm, src: R) -> Result[EncBytes, EncError] {
+    x64_checked_xmm(dst)?
+    x64_checked_gpr(src)?
+    let mut e = EncBytes.from_u8(0xf2)
+    e = x64_push_rex(e, src.x64_is_64bit(), dst.raw, 0, src.x64_raw(), false)?
+    e = e.push(0x0f)?
+    e = e.push(0x2a)?
+    return e.push(x64_modrm_byte(3, dst.raw & 7, src.x64_raw() & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cvttss2si[R: X64Gpr](dst: R, src: Xmm) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_checked_xmm(src)?
+    let mut e = EncBytes.from_u8(0xf3)
+    e = x64_push_rex(e, dst.x64_is_64bit(), dst.x64_raw(), 0, src.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(0x2c)?
+    return e.push(x64_modrm_byte(3, dst.x64_raw() & 7, src.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_cvttsd2si[R: X64Gpr](dst: R, src: Xmm) -> Result[EncBytes, EncError] {
+    x64_checked_gpr(dst)?
+    x64_checked_xmm(src)?
+    let mut e = EncBytes.from_u8(0xf2)
+    e = x64_push_rex(e, dst.x64_is_64bit(), dst.x64_raw(), 0, src.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(0x2c)?
+    return e.push(x64_modrm_byte(3, dst.x64_raw() & 7, src.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movq_xmm_r64(xmm: Xmm, gpr: Gpr64) -> Result[EncBytes, EncError] {
+    x64_checked_xmm(xmm)?
+    x64_checked_gpr64(gpr)?
+    let mut e = EncBytes.from_u8(0x66)
+    e = x64_push_rex(e, true, xmm.raw, 0, gpr.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(0x6e)?
+    return e.push(x64_modrm_byte(3, xmm.raw & 7, gpr.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movq_r64_xmm(gpr: Gpr64, xmm: Xmm) -> Result[EncBytes, EncError] {
+    x64_checked_gpr64(gpr)?
+    x64_checked_xmm(xmm)?
+    let mut e = EncBytes.from_u8(0x66)
+    e = x64_push_rex(e, true, xmm.raw, 0, gpr.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(0x7e)?
+    return e.push(x64_modrm_byte(3, xmm.raw & 7, gpr.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movd_xmm_r32(xmm: Xmm, gpr: Gpr32) -> Result[EncBytes, EncError] {
+    x64_checked_xmm(xmm)?
+    if gpr.raw > 15 { return Err(EncError.InvalidOperand) }
+    let mut e = EncBytes.from_u8(0x66)
+    e = x64_push_rex(e, false, xmm.raw, 0, gpr.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(0x6e)?
+    return e.push(x64_modrm_byte(3, xmm.raw & 7, gpr.raw & 7))
+}
+
+@no_alloc
+@no_suspend
+pub fn x64_enc_movd_r32_xmm(gpr: Gpr32, xmm: Xmm) -> Result[EncBytes, EncError] {
+    if gpr.raw > 15 { return Err(EncError.InvalidOperand) }
+    x64_checked_xmm(xmm)?
+    let mut e = EncBytes.from_u8(0x66)
+    e = x64_push_rex(e, false, xmm.raw, 0, gpr.raw, false)?
+    e = e.push(0x0f)?
+    e = e.push(0x7e)?
+    return e.push(x64_modrm_byte(3, xmm.raw & 7, gpr.raw & 7))
+}

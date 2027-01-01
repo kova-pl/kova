@@ -1,0 +1,1431 @@
+//! Bounded W^X executable memory, immutable publication, and execution pins.
+
+package x.isa
+
+import rt.atomic.{
+    atomic_cmpxchg_u64_raw,
+    atomic_fetch_add_u64,
+    atomic_fetch_sub_u64,
+    atomic_load_u64,
+    atomic_store_u64,
+}
+
+pub const DEFAULT_SLAB_CAPACITY: i64 = 65536
+pub const MAX_SLAB_CAPACITY: i64 = 16777216
+pub const MIN_OS_PAGE_SIZE: i64 = 4096
+pub const MAX_OS_PAGE_SIZE: i64 = 65536
+
+// Logical ExecSlab control block layout (all words are u64):
+//   0 refs, 1 mapping base, 2 mapped bytes, 3 slab id, 4 page size,
+//   5 page count, 6 charged bytes, 7 published count, 8 poisoned,
+//   9 writer lock, 10 owning arena ctrl, 11 arena start page
+//   16..16+page_count: page owner (start page + 1, zero means free)
+//   pub table: 4 words per possible publication (state, generation, pins, length)
+const CTRL_HEADER_WORDS: i64 = 16
+const CTRL_PAGE_TABLE_WORD: i64 = 16
+const CTRL_REF_WORD: i64 = 0
+const CTRL_BASE_WORD: i64 = 1
+const CTRL_MAPPED_WORD: i64 = 2
+const CTRL_SLAB_ID_WORD: i64 = 3
+const CTRL_PAGE_SIZE_WORD: i64 = 4
+const CTRL_PAGE_COUNT_WORD: i64 = 5
+const CTRL_CHARGED_WORD: i64 = 6
+const CTRL_PUBLISHED_WORD: i64 = 7
+const CTRL_POISONED_WORD: i64 = 8
+const CTRL_WRITER_LOCK_WORD: i64 = 9
+const CTRL_ARENA_WORD: i64 = 10
+const CTRL_ARENA_START_WORD: i64 = 11
+
+// Backing ExecArena control block layout (owns the single OS mapping):
+//   0 refs, 1 base, 2 mapped bytes, 3 arena id, 4 page size, 5 page count,
+//   6 allocated pages, 7 poisoned, 8 arena lock
+//   16..16+page_count: slab owner (start page + 1, zero means free)
+const ARENA_HEADER_WORDS: i64 = 16
+const ARENA_PAGE_TABLE_WORD: i64 = 16
+const ARENA_REF_WORD: i64 = 0
+const ARENA_BASE_WORD: i64 = 1
+const ARENA_MAPPED_WORD: i64 = 2
+const ARENA_ID_WORD: i64 = 3
+const ARENA_PAGE_SIZE_WORD: i64 = 4
+const ARENA_PAGE_COUNT_WORD: i64 = 5
+const ARENA_ALLOC_PAGES_WORD: i64 = 6
+const ARENA_POISONED_WORD: i64 = 7
+const ARENA_LOCK_WORD: i64 = 8
+
+const PUB_STATE_WORD: i64 = 0
+const PUB_GENERATION_WORD: i64 = 1
+const PUB_PINS_WORD: i64 = 2
+const PUB_LENGTH_WORD: i64 = 3
+const PUB_RECORD_WORDS: i64 = 4
+
+const PUB_FREE: u64 = 0
+const PUB_RESERVED: u64 = 1
+const PUB_PUBLISHED: u64 = 2
+const PUB_RETIRED: u64 = 3
+
+@thread_local
+let mut exec_writer_active: bool = false
+
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn free(ptr: usize) -> void
+extern "C" fn memcpy(dst: *mut u8, src: *const u8, count: usize) -> *mut u8
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn munmap(addr: usize, len: usize) -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn getpagesize() -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn pthread_jit_write_protect_supported_np() -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn pthread_jit_write_protect_np(enabled: i32) -> void
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn sys_icache_invalidate(start: *mut void, len: usize) -> void
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn munmap(addr: usize, len: usize) -> i32
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn mprotect(addr: usize, len: usize, prot: i32) -> i32
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+extern "C" fn getpagesize() -> i32
+@cfg(target_os: "linux", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+extern "C" fn __clear_cache(begin: *mut void, end: *mut void) -> void
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn VirtualAlloc(addr: usize, size: usize, allocation_type: u32, protect: u32) -> usize
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn VirtualFree(addr: usize, size: usize, free_type: u32) -> i32
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn VirtualProtect(addr: usize, size: usize, protect: u32, old: usize) -> i32
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn GetCurrentProcess() -> usize
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+extern "C" fn FlushInstructionCache(process: usize, base: usize, size: usize) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn kova_core_os_thread_id() -> u64
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum RetireOutcome {
+    Reclaimed,
+    Deferred,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct SlotReservation {
+    slab_id: u64,
+    start_page: i64,
+    page_count: i64,
+    length: i64,
+    run_bytes: i64,
+    address: u64,
+}
+
+impl SlotReservation {
+    @no_alloc
+    @no_suspend
+    pub fn slab_id(self) -> u64 { return self.slab_id }
+
+    @no_alloc
+    @no_suspend
+    pub fn start_page(self) -> i64 { return self.start_page }
+
+    @no_alloc
+    @no_suspend
+    pub fn page_count(self) -> i64 { return self.page_count }
+
+    @no_alloc
+    @no_suspend
+    pub fn length(self) -> i64 { return self.length }
+
+    @no_alloc
+    @no_suspend
+    pub fn run_bytes(self) -> i64 { return self.run_bytes }
+
+    @no_alloc
+    @no_suspend
+    pub fn address(self) -> u64 { return self.address }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct PublishedCode {
+    slab_id: u64,
+    start_page: i64,
+    page_count: i64,
+    generation: u64,
+    length: i64,
+    address: u64,
+}
+
+impl PublishedCode {
+    @no_alloc
+    @no_suspend
+    pub fn slab_id(self) -> u64 { return self.slab_id }
+
+    @no_alloc
+    @no_suspend
+    pub fn start_page(self) -> i64 { return self.start_page }
+
+    @no_alloc
+    @no_suspend
+    pub fn page_count(self) -> i64 { return self.page_count }
+
+    @no_alloc
+    @no_suspend
+    pub fn generation(self) -> u64 { return self.generation }
+
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 { return self.length }
+
+    @no_alloc
+    @no_suspend
+    pub fn address(self) -> u64 { return self.address }
+}
+
+@thread_bound
+@unique
+pub struct WriteGuard {
+    ctrl: i64,
+    slab_id: u64,
+    owner_thread: u64,
+    active: bool,
+}
+
+impl WriteGuard {
+    @no_alloc
+    @no_suspend
+    pub fn slab_id(self) -> u64 { return self.slab_id }
+
+    @no_alloc
+    @no_suspend
+    pub fn owner_thread(self) -> u64 { return self.owner_thread }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_active(self) -> bool { return self.active }
+}
+
+impl Drop for WriteGuard {
+    fn drop(move self) -> void {
+        if !self.active {
+            return
+        }
+        if unsafe { kova_core_os_thread_id() } != self.owner_thread {
+            // Thread affinity is part of the safety contract. Fail closed by
+            // retaining exclusion rather than releasing another thread's lock.
+            return
+        }
+        atomic_store_u64(ctrl_atomic_addr(self.ctrl, CTRL_WRITER_LOCK_WORD), 0, .Release)
+        exec_writer_active = false
+        arena_release(self.ctrl)
+    }
+}
+
+@unique
+pub struct ExecEntry {
+    ctrl: i64,
+    start_page: i64,
+    generation: u64,
+    address: u64,
+    active: bool,
+}
+
+impl ExecEntry {
+    @no_alloc
+    @no_suspend
+    pub fn address(self) -> u64 {
+        return self.address
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn slab_id(self) -> u64 {
+        return ctrl_word(self.ctrl, CTRL_SLAB_ID_WORD)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn generation(self) -> u64 {
+        return self.generation
+    }
+
+    pub fn call1_i64(self, arg: i64) -> i64 {
+        let raw = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](self.address)) }
+        let entry = unsafe { builtin.bitcast[extern "C" fn(i64) -> i64](raw) }
+        return unsafe { entry(arg) }
+    }
+
+    pub fn call2_i64(self, a: i64, b: i64) -> i64 {
+        let raw = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](self.address)) }
+        let entry = unsafe { builtin.bitcast[extern "C" fn(i64, i64) -> i64](raw) }
+        return unsafe { entry(a, b) }
+    }
+}
+
+impl Drop for ExecEntry {
+    fn drop(move self) -> void {
+        if !self.active {
+            return
+        }
+        release_pin_and_ref(self.ctrl, self.start_page, self.generation)
+    }
+}
+
+/// Backing executable-memory arena that owns a single OS mapping (on Darwin
+/// ARM64, a single `MAP_JIT` region) and suballocates bounded logical
+/// `ExecSlab` instances.
+///
+/// NOTE: Pure Kova 0.5.2 only lowers `RODATA`/`TLS`/`VTABLE`/`CTX_SLOT` globals
+/// (no non-TLS process-global mutable variables), so multi-slab Darwin Hardened
+/// Runtime callers share one `ExecArena` explicitly via `alloc_slab`.
+@unique
+pub struct ExecArena {
+    ctrl: i64,
+}
+
+@unique
+pub struct ExecSlab {
+    ctrl: i64,
+}
+
+@no_alloc
+@no_suspend
+fn ctrl_word(ctrl: i64, word: i64) -> u64 {
+    return unsafe { ptr_load[u64](ctrl, word) }
+}
+
+@no_alloc
+@no_suspend
+fn ctrl_set_word(ctrl: i64, word: i64, value: u64) -> void {
+    unsafe { ptr_store[u64](ctrl, word, value) }
+}
+
+@no_alloc
+@no_suspend
+fn ctrl_atomic_addr(ctrl: i64, word: i64) -> usize {
+    return builtin.lossy_to[usize](ctrl + word * 8)
+}
+
+@no_alloc
+@no_suspend
+fn ctrl_page_count(ctrl: i64) -> i64 {
+    return builtin.lossy_to[i64](ctrl_word(ctrl, CTRL_PAGE_COUNT_WORD))
+}
+
+@no_alloc
+@no_suspend
+fn ctrl_page_size(ctrl: i64) -> i64 {
+    return builtin.lossy_to[i64](ctrl_word(ctrl, CTRL_PAGE_SIZE_WORD))
+}
+
+@no_alloc
+@no_suspend
+fn ctrl_pub_table_word(ctrl: i64) -> i64 {
+    return CTRL_PAGE_TABLE_WORD + ctrl_page_count(ctrl)
+}
+
+@no_alloc
+@no_suspend
+fn ctrl_pub_word(ctrl: i64, start_page: i64, field: i64) -> i64 {
+    return ctrl_pub_table_word(ctrl) + start_page * PUB_RECORD_WORDS + field
+}
+
+@no_alloc
+@no_suspend
+fn page_owner(ctrl: i64, page: i64) -> u64 {
+    return ctrl_word(ctrl, CTRL_PAGE_TABLE_WORD + page)
+}
+
+@no_alloc
+@no_suspend
+fn set_page_owner(ctrl: i64, page: i64, owner: u64) -> void {
+    ctrl_set_word(ctrl, CTRL_PAGE_TABLE_WORD + page, owner)
+}
+
+@no_alloc
+@no_suspend
+fn run_bytes_from_length(ctrl: i64, length: i64) -> i64 {
+    let page_size = ctrl_page_size(ctrl)
+    return ((length + page_size - 1) / page_size) * page_size
+}
+
+@no_alloc
+@no_suspend
+fn run_address(ctrl: i64, start_page: i64) -> u64 {
+    return ctrl_word(ctrl, CTRL_BASE_WORD)
+        + builtin.lossy_to[u64](start_page * ctrl_page_size(ctrl))
+}
+
+@no_alloc
+@no_suspend
+fn atomic_add_word(ctrl: i64, word: i64, value: u64) -> u64 {
+    return atomic_fetch_add_u64(ctrl_atomic_addr(ctrl, word), value)
+}
+
+@no_alloc
+@no_suspend
+fn atomic_sub_word(ctrl: i64, word: i64, value: u64) -> u64 {
+    return atomic_fetch_sub_u64(ctrl_atomic_addr(ctrl, word), value)
+}
+
+@no_alloc
+@no_suspend
+fn load_word_acquire(ctrl: i64, word: i64) -> u64 {
+    return atomic_load_u64(ctrl_atomic_addr(ctrl, word), .Acquire)
+}
+
+@no_alloc
+@no_suspend
+fn store_word_release(ctrl: i64, word: i64, value: u64) -> void {
+    atomic_store_u64(ctrl_atomic_addr(ctrl, word), value, .Release)
+}
+
+@no_alloc
+@no_suspend
+fn clear_page_run(ctrl: i64, start_page: i64, page_count: i64) -> void {
+    let mut index: i64 = 0
+    while index < page_count {
+        set_page_owner(ctrl, start_page + index, 0)
+        index += 1
+    }
+}
+
+@no_alloc
+@no_suspend
+fn reclaim_slot(ctrl: i64, start_page: i64) -> void {
+    let length = ctrl_word(ctrl, ctrl_pub_word(ctrl, start_page, PUB_LENGTH_WORD))
+    let run_bytes = run_bytes_from_length(ctrl, builtin.lossy_to[i64](length))
+    let page_count = run_bytes / ctrl_page_size(ctrl)
+    clear_page_run(ctrl, start_page, page_count)
+    store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD), PUB_FREE)
+    let _ = atomic_sub_word(ctrl, CTRL_CHARGED_WORD, builtin.lossy_to[u64](run_bytes))
+}
+
+@no_alloc
+@no_suspend
+fn release_pin_and_ref(ctrl: i64, start_page: i64, generation: u64) -> void {
+    let pins_word = ctrl_pub_word(ctrl, start_page, PUB_PINS_WORD)
+    let previous = atomic_sub_word(ctrl, pins_word, 1)
+    if previous == 1 {
+        let state_word = ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD)
+        let state = load_word_acquire(ctrl, state_word)
+        let published_generation = ctrl_word(ctrl, ctrl_pub_word(ctrl, start_page, PUB_GENERATION_WORD))
+        if state == PUB_RETIRED && published_generation == generation {
+            reclaim_slot(ctrl, start_page)
+        }
+    }
+    arena_release(ctrl)
+}
+
+@no_alloc
+@no_suspend
+fn raw_arena_lock(arena_ctrl: i64) -> void {
+    let addr = ctrl_atomic_addr(arena_ctrl, ARENA_LOCK_WORD)
+    while !atomic_cmpxchg_u64_raw(addr, 0, 1, 0) {
+    }
+}
+
+@no_alloc
+@no_suspend
+fn raw_arena_unlock(arena_ctrl: i64) -> void {
+    store_word_release(arena_ctrl, ARENA_LOCK_WORD, 0)
+}
+
+@no_alloc
+@no_suspend
+fn raw_arena_retain(arena_ctrl: i64) -> void {
+    let _ = atomic_add_word(arena_ctrl, ARENA_REF_WORD, 1)
+}
+
+@no_alloc
+@no_suspend
+fn raw_arena_release(arena_ctrl: i64) -> void {
+    let refs_word = ctrl_atomic_addr(arena_ctrl, ARENA_REF_WORD)
+    if atomic_fetch_sub_u64(refs_word, 1) == 1 {
+        let base = ctrl_word(arena_ctrl, ARENA_BASE_WORD)
+        let mapped = builtin.lossy_to[i64](ctrl_word(arena_ctrl, ARENA_MAPPED_WORD))
+        platform_release_mapping(base, mapped)
+        free(builtin.lossy_to[usize](arena_ctrl))
+    }
+}
+
+@no_alloc
+@no_suspend
+fn raw_arena_free_pages(arena_ctrl: i64, start_page: i64, page_count: i64) -> void {
+    raw_arena_lock(arena_ctrl)
+    let mut index: i64 = 0
+    while index < page_count {
+        ctrl_set_word(arena_ctrl, ARENA_PAGE_TABLE_WORD + start_page + index, 0)
+        index += 1
+    }
+    let allocated = load_word_acquire(arena_ctrl, ARENA_ALLOC_PAGES_WORD)
+    let count_u64 = builtin.lossy_to[u64](page_count)
+    if allocated >= count_u64 {
+        store_word_release(arena_ctrl, ARENA_ALLOC_PAGES_WORD, allocated - count_u64)
+    } else {
+        store_word_release(arena_ctrl, ARENA_ALLOC_PAGES_WORD, 0)
+    }
+    raw_arena_unlock(arena_ctrl)
+}
+
+@no_alloc
+@no_suspend
+fn arena_unmap_and_free(ctrl: i64) -> void {
+    let arena_ctrl = builtin.lossy_to[i64](ctrl_word(ctrl, CTRL_ARENA_WORD))
+    if arena_ctrl != 0 {
+        let start_page = builtin.lossy_to[i64](ctrl_word(ctrl, CTRL_ARENA_START_WORD))
+        let page_count = ctrl_page_count(ctrl)
+        let poisoned = ctrl_word(ctrl, CTRL_POISONED_WORD)
+        if poisoned != 0 {
+            store_word_release(arena_ctrl, ARENA_POISONED_WORD, 1)
+        }
+        // Only return pages if the logical slab is clean; poisoned pages stay
+        // quarantined to fail closed.
+        if poisoned == 0 {
+            raw_arena_free_pages(arena_ctrl, start_page, page_count)
+        }
+        raw_arena_release(arena_ctrl)
+    }
+    free(builtin.lossy_to[usize](ctrl))
+}
+
+@no_alloc
+@no_suspend
+fn arena_release(ctrl: i64) -> void {
+    let refs_word = ctrl_atomic_addr(ctrl, CTRL_REF_WORD)
+    if atomic_fetch_sub_u64(refs_word, 1) == 1 {
+        arena_unmap_and_free(ctrl)
+    }
+}
+
+@no_alloc
+@no_suspend
+fn arena_retain(ctrl: i64) -> void {
+    let _ = atomic_add_word(ctrl, CTRL_REF_WORD, 1)
+}
+
+@no_alloc
+@no_suspend
+fn align_up(value: i64, alignment: i64) -> Result[i64, IsaError] {
+    if value < 0 || alignment <= 0 {
+        return Err(IsaError.InvalidAlignment)
+    }
+    let rem = value % alignment
+    if rem == 0 {
+        return Ok(value)
+    }
+    let extra = alignment - rem
+    if value > MAX_I64 - extra {
+        return Err(IsaError.RelocationOverflow)
+    }
+    return Ok(value + extra)
+}
+
+@no_alloc
+@no_suspend
+fn reserve_contiguous_pages(ctrl: i64, needed: i64) -> Result[i64, IsaError] {
+    let total = ctrl_page_count(ctrl)
+    let mut start: i64 = 0
+    while start + needed <= total {
+        let mut free = true
+        let mut offset: i64 = 0
+        while offset < needed {
+            if page_owner(ctrl, start + offset) != 0 {
+                free = false
+                break
+            }
+            offset += 1
+        }
+        if free {
+            return Ok(start)
+        }
+        start += 1
+    }
+    return Err(IsaError.BufferLimit)
+}
+
+@no_alloc
+@no_suspend
+fn mark_reserved(ctrl: i64, start_page: i64, length: i64, page_count: i64) -> void {
+    let owner = builtin.lossy_to[u64](start_page + 1)
+    let mut index: i64 = 0
+    while index < page_count {
+        set_page_owner(ctrl, start_page + index, owner)
+        index += 1
+    }
+    let record = ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD)
+    store_word_release(ctrl, record, PUB_RESERVED)
+    store_word_release(ctrl, record + PUB_PINS_WORD, 0)
+    ctrl_set_word(ctrl, record + PUB_LENGTH_WORD, builtin.lossy_to[u64](length))
+    let _ = atomic_add_word(
+        ctrl,
+        CTRL_CHARGED_WORD,
+        builtin.lossy_to[u64](page_count * ctrl_page_size(ctrl)),
+    )
+}
+
+@no_alloc
+@no_suspend
+fn cancel_reservation_internal(ctrl: i64, start_page: i64) -> void {
+    let length_word = ctrl_pub_word(ctrl, start_page, PUB_LENGTH_WORD)
+    let length = builtin.lossy_to[i64](ctrl_word(ctrl, length_word))
+    let run_bytes = run_bytes_from_length(ctrl, length)
+    let page_count = run_bytes / ctrl_page_size(ctrl)
+    clear_page_run(ctrl, start_page, page_count)
+    store_word_release(ctrl, ctrl_pub_word(ctrl, start_page, PUB_STATE_WORD), PUB_FREE)
+    let _ = atomic_sub_word(ctrl, CTRL_CHARGED_WORD, builtin.lossy_to[u64](run_bytes))
+}
+
+@no_alloc
+@no_suspend
+fn reservation_matches(ctrl: i64, reservation: SlotReservation) -> bool {
+    if ctrl == 0 || reservation.slab_id != ctrl_word(ctrl, CTRL_SLAB_ID_WORD) {
+        return false
+    }
+    let total = ctrl_page_count(ctrl)
+    if reservation.start_page < 0 || reservation.start_page >= total
+        || reservation.page_count <= 0
+        || reservation.start_page > total - reservation.page_count {
+        return false
+    }
+    let state = load_word_acquire(ctrl,
+        ctrl_pub_word(ctrl, reservation.start_page, PUB_STATE_WORD))
+    if state != PUB_RESERVED {
+        return false
+    }
+    let length = ctrl_word(ctrl,
+        ctrl_pub_word(ctrl, reservation.start_page, PUB_LENGTH_WORD))
+    return length == builtin.lossy_to[u64](reservation.length)
+        && page_owner(ctrl, reservation.start_page) == builtin.lossy_to[u64](reservation.start_page + 1)
+}
+
+@no_alloc
+@no_suspend
+fn published_matches(ctrl: i64, published: PublishedCode) -> bool {
+    if ctrl == 0 || published.slab_id != ctrl_word(ctrl, CTRL_SLAB_ID_WORD) {
+        return false
+    }
+    let total = ctrl_page_count(ctrl)
+    if published.start_page < 0 || published.start_page >= total
+        || published.page_count <= 0
+        || published.start_page > total - published.page_count {
+        return false
+    }
+    let record = ctrl_pub_word(ctrl, published.start_page, PUB_STATE_WORD)
+    let state = load_word_acquire(ctrl, record)
+    let generation = ctrl_word(ctrl, record + PUB_GENERATION_WORD)
+    let length = ctrl_word(ctrl, record + PUB_LENGTH_WORD)
+    return state == PUB_PUBLISHED
+        && generation == published.generation
+        && length == builtin.lossy_to[u64](published.length)
+}
+
+fn acquire_write_authority(ctrl: i64) -> Result[WriteGuard, IsaError] {
+    if ctrl == 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    if exec_writer_active {
+        return Err(IsaError.PermissionDenied)
+    }
+    let lock_addr = ctrl_atomic_addr(ctrl, CTRL_WRITER_LOCK_WORD)
+    if !atomic_cmpxchg_u64_raw(lock_addr, 0, 1, 0) {
+        return Err(IsaError.PermissionDenied)
+    }
+    exec_writer_active = true
+    arena_retain(ctrl)
+    return Ok(WriteGuard {
+        ctrl: ctrl,
+        slab_id: ctrl_word(ctrl, CTRL_SLAB_ID_WORD),
+        owner_thread: unsafe { kova_core_os_thread_id() },
+        active: true,
+    })
+}
+
+@no_alloc
+@no_suspend
+fn copy_bytes(dest: u64, source: []u8) -> void {
+    let count = source.len()
+    if count <= 0 {
+        return
+    }
+    let dst = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](dest)) }
+    let src = unsafe { ptr.from_addr[*const u8](builtin.addr(source.as_ptr())) }
+    let _ = unsafe { memcpy(dst, src, builtin.lossy_to[usize](count)) }
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn platform_page_size() -> Result[i64, IsaError] {
+    let size = unsafe { getpagesize() }
+    let result = builtin.lossy_to[i64](size)
+    if result < MIN_OS_PAGE_SIZE || result > MAX_OS_PAGE_SIZE {
+        return Err(IsaError.UnsupportedPlatform)
+    }
+    return Ok(result)
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn platform_page_size() -> Result[i64, IsaError] {
+    let size = unsafe { getpagesize() }
+    let result = builtin.lossy_to[i64](size)
+    if result < MIN_OS_PAGE_SIZE || result > MAX_OS_PAGE_SIZE {
+        return Err(IsaError.UnsupportedPlatform)
+    }
+    return Ok(result)
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn platform_page_size() -> Result[i64, IsaError] {
+    return Ok(4096)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn platform_allocate(bytes: i64) -> Result[u64, IsaError] {
+    if unsafe { pthread_jit_write_protect_supported_np() } == 0 {
+        return Err(IsaError.UnsupportedPlatform)
+    }
+    let length = builtin.lossy_to[usize](bytes)
+    // PROT_READ|PROT_WRITE|PROT_EXEC = 7; MAP_PRIVATE|MAP_ANON|MAP_JIT = 0x1802 = 6146.
+    let raw = unsafe { mmap(0, length, 7, 6146, -1, 0) }
+    if raw == -1 || raw == 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    // Start in execute-protected mode; publication lowers this only inside
+    // the bounded, allocation-free write window.
+    unsafe { pthread_jit_write_protect_np(1) }
+    return Ok(builtin.lossy_to[u64](raw))
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn platform_allocate(bytes: i64) -> Result[u64, IsaError] {
+    let length = builtin.lossy_to[usize](bytes)
+    // PROT_READ|PROT_WRITE = 3; MAP_PRIVATE|MAP_ANON = 34.
+    let raw = unsafe { mmap(0, length, 3, 34, -1, 0) }
+    if raw == -1 || raw == 0 {
+        return Err(IsaError.OutOfMemory)
+    }
+    return Ok(builtin.lossy_to[u64](raw))
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn platform_allocate(bytes: i64) -> Result[u64, IsaError] {
+    let raw = unsafe {
+        VirtualAlloc(0, builtin.lossy_to[usize](bytes), 12288, 4)
+    }
+    if raw == 0 {
+        return Err(IsaError.OutOfMemory)
+    }
+    return Ok(builtin.lossy_to[u64](raw))
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn platform_prepare_write(_address: u64, _bytes: i64) -> Result[void, IsaError] {
+    return Ok(void)
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn platform_prepare_write(address: u64, bytes: i64) -> Result[void, IsaError] {
+    let result = unsafe {
+        mprotect(builtin.lossy_to[usize](address), builtin.lossy_to[usize](bytes), 3)
+    }
+    if result != 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn platform_prepare_write(address: u64, bytes: i64) -> Result[void, IsaError] {
+    let mut old: u32 = 0
+    let result = unsafe {
+        VirtualProtect(
+            builtin.lossy_to[usize](address),
+            builtin.lossy_to[usize](bytes),
+            4,
+            builtin.addr(&old),
+        )
+    }
+    if result == 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn platform_write_and_seal(address: u64, source: []u8, mapped_bytes: i64) -> Result[void, IsaError] {
+    if source.len() < 0 || source.len() > mapped_bytes {
+        return Err(IsaError.BufferLimit)
+    }
+    let start_ptr = unsafe { ptr.from_addr[*mut void](builtin.lossy_to[usize](address)) }
+    unsafe { pthread_jit_write_protect_np(0) }
+    copy_bytes(address, source)
+    unsafe { pthread_jit_write_protect_np(1) }
+    unsafe {
+        sys_icache_invalidate(start_ptr, builtin.lossy_to[usize](mapped_bytes))
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn platform_sync_icache(address: u64, bytes: i64) -> void {
+    let begin = unsafe { ptr.from_addr[*mut void](builtin.lossy_to[usize](address)) }
+    let end = unsafe {
+        ptr.from_addr[*mut void](builtin.lossy_to[usize](address + builtin.lossy_to[u64](bytes)))
+    }
+    unsafe { __clear_cache(begin, end) }
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn platform_sync_icache(_address: u64, _bytes: i64) -> void {
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn platform_write_and_seal(address: u64, source: []u8, mapped_bytes: i64) -> Result[void, IsaError] {
+    copy_bytes(address, source)
+    let result = unsafe {
+        mprotect(builtin.lossy_to[usize](address), builtin.lossy_to[usize](mapped_bytes), 5)
+    }
+    if result != 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    platform_sync_icache(address, mapped_bytes)
+    return Ok(void)
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn platform_write_and_seal(address: u64, source: []u8, mapped_bytes: i64) -> Result[void, IsaError] {
+    copy_bytes(address, source)
+    let mut old: u32 = 0
+    let protected = unsafe {
+        VirtualProtect(
+            builtin.lossy_to[usize](address),
+            builtin.lossy_to[usize](mapped_bytes),
+            32,
+            builtin.addr(&old),
+        )
+    }
+    if protected == 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    let flushed = unsafe {
+        FlushInstructionCache(
+            GetCurrentProcess(),
+            builtin.lossy_to[usize](address),
+            builtin.lossy_to[usize](mapped_bytes),
+        )
+    }
+    if flushed == 0 {
+        return Err(IsaError.PermissionDenied)
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn platform_release_mapping(address: u64, bytes: i64) -> void {
+    let _ = unsafe {
+        munmap(builtin.lossy_to[usize](address), builtin.lossy_to[usize](bytes))
+    }
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn platform_release_mapping(address: u64, bytes: i64) -> void {
+    let _ = unsafe {
+        munmap(builtin.lossy_to[usize](address), builtin.lossy_to[usize](bytes))
+    }
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn platform_release_mapping(address: u64, _bytes: i64) -> void {
+    let _ = unsafe {
+        VirtualFree(builtin.lossy_to[usize](address), 0, 32768)
+    }
+}
+
+impl ExecArena {
+    pub fn new(capacity: i64) -> Result[ExecArena, IsaError] {
+        if capacity <= 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        if capacity > MAX_SLAB_CAPACITY {
+            return Err(IsaError.BufferLimit)
+        }
+        let page_size = platform_page_size()?
+        if (page_size & (page_size - 1)) != 0 {
+            return Err(IsaError.UnsupportedPlatform)
+        }
+        let mapped_bytes = align_up(capacity, page_size) catch {
+            return Err(IsaError.BufferLimit)
+        }
+        if mapped_bytes > MAX_SLAB_CAPACITY {
+            return Err(IsaError.BufferLimit)
+        }
+        let page_count = mapped_bytes / page_size
+        if page_count <= 0 {
+            return Err(IsaError.BufferLimit)
+        }
+        let total_words = ARENA_PAGE_TABLE_WORD + page_count
+        if total_words > MAX_I64 / 8 {
+            return Err(IsaError.BufferLimit)
+        }
+        let raw_arena = malloc(builtin.lossy_to[usize](total_words * 8))
+        if raw_arena == 0 {
+            return Err(IsaError.OutOfMemory)
+        }
+        let arena_ctrl = builtin.lossy_to[i64](raw_arena)
+        let base = match platform_allocate(mapped_bytes) {
+            Ok(move address) => address,
+            Err(error) => {
+                free(raw_arena)
+                return Err(error)
+            },
+        }
+        let mut word: i64 = 0
+        while word < total_words {
+            ctrl_set_word(arena_ctrl, word, 0)
+            word += 1
+        }
+        let arena_id = next_buffer_id()
+        ctrl_set_word(arena_ctrl, ARENA_REF_WORD, 1)
+        ctrl_set_word(arena_ctrl, ARENA_BASE_WORD, base)
+        ctrl_set_word(arena_ctrl, ARENA_MAPPED_WORD, builtin.lossy_to[u64](mapped_bytes))
+        ctrl_set_word(arena_ctrl, ARENA_ID_WORD, arena_id)
+        ctrl_set_word(arena_ctrl, ARENA_PAGE_SIZE_WORD, builtin.lossy_to[u64](page_size))
+        ctrl_set_word(arena_ctrl, ARENA_PAGE_COUNT_WORD, builtin.lossy_to[u64](page_count))
+        ctrl_set_word(arena_ctrl, ARENA_ALLOC_PAGES_WORD, 0)
+        ctrl_set_word(arena_ctrl, ARENA_POISONED_WORD, 0)
+        ctrl_set_word(arena_ctrl, ARENA_LOCK_WORD, 0)
+        return Ok(ExecArena { ctrl: arena_ctrl })
+    }
+
+    pub fn with_default_capacity() -> Result[ExecArena, IsaError] {
+        return ExecArena.new(MAX_SLAB_CAPACITY)
+    }
+
+    pub fn alloc_slab(self, capacity: i64) -> Result[ExecSlab, IsaError] {
+        if self.ctrl == 0 || capacity <= 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        if load_word_acquire(self.ctrl, ARENA_POISONED_WORD) != 0 {
+            return Err(IsaError.PermissionDenied)
+        }
+        let page_size = builtin.lossy_to[i64](ctrl_word(self.ctrl, ARENA_PAGE_SIZE_WORD))
+        let total_pages = builtin.lossy_to[i64](ctrl_word(self.ctrl, ARENA_PAGE_COUNT_WORD))
+        let slab_bytes = align_up(capacity, page_size) catch {
+            return Err(IsaError.BufferLimit)
+        }
+        let slab_pages = slab_bytes / page_size
+        if slab_pages <= 0 || slab_pages > total_pages {
+            return Err(IsaError.BufferLimit)
+        }
+        let pub_table_words = slab_pages * PUB_RECORD_WORDS
+        let total_words = CTRL_PAGE_TABLE_WORD + slab_pages + pub_table_words
+        if total_words > MAX_I64 / 8 {
+            return Err(IsaError.BufferLimit)
+        }
+        let raw_ctrl = malloc(builtin.lossy_to[usize](total_words * 8))
+        if raw_ctrl == 0 {
+            return Err(IsaError.OutOfMemory)
+        }
+        let ctrl = builtin.lossy_to[i64](raw_ctrl)
+        raw_arena_lock(self.ctrl)
+        let mut start_page: i64 = 0
+        let mut found = false
+        while start_page + slab_pages <= total_pages {
+            let mut is_free = true
+            let mut offset: i64 = 0
+            while offset < slab_pages {
+                if ctrl_word(self.ctrl, ARENA_PAGE_TABLE_WORD + start_page + offset) != 0 {
+                    is_free = false
+                    break
+                }
+                offset += 1
+            }
+            if is_free {
+                found = true
+                break
+            }
+            start_page += 1
+        }
+        if !found {
+            raw_arena_unlock(self.ctrl)
+            free(raw_ctrl)
+            return Err(IsaError.BufferLimit)
+        }
+        let owner = builtin.lossy_to[u64](start_page + 1)
+        let mut mark: i64 = 0
+        while mark < slab_pages {
+            ctrl_set_word(self.ctrl, ARENA_PAGE_TABLE_WORD + start_page + mark, owner)
+            mark += 1
+        }
+        let allocated = load_word_acquire(self.ctrl, ARENA_ALLOC_PAGES_WORD)
+        store_word_release(self.ctrl, ARENA_ALLOC_PAGES_WORD, allocated + builtin.lossy_to[u64](slab_pages))
+        raw_arena_unlock(self.ctrl)
+
+        let mut word: i64 = 0
+        while word < total_words {
+            ctrl_set_word(ctrl, word, 0)
+            word += 1
+        }
+        raw_arena_retain(self.ctrl)
+        let base = ctrl_word(self.ctrl, ARENA_BASE_WORD)
+            + builtin.lossy_to[u64](start_page * page_size)
+        let slab_id = next_buffer_id()
+        ctrl_set_word(ctrl, CTRL_REF_WORD, 1)
+        ctrl_set_word(ctrl, CTRL_BASE_WORD, base)
+        ctrl_set_word(ctrl, CTRL_MAPPED_WORD, builtin.lossy_to[u64](slab_bytes))
+        ctrl_set_word(ctrl, CTRL_SLAB_ID_WORD, slab_id)
+        ctrl_set_word(ctrl, CTRL_PAGE_SIZE_WORD, builtin.lossy_to[u64](page_size))
+        ctrl_set_word(ctrl, CTRL_PAGE_COUNT_WORD, builtin.lossy_to[u64](slab_pages))
+        ctrl_set_word(ctrl, CTRL_CHARGED_WORD, 0)
+        ctrl_set_word(ctrl, CTRL_PUBLISHED_WORD, 0)
+        ctrl_set_word(ctrl, CTRL_POISONED_WORD, 0)
+        ctrl_set_word(ctrl, CTRL_WRITER_LOCK_WORD, 0)
+        ctrl_set_word(ctrl, CTRL_ARENA_WORD, builtin.lossy_to[u64](self.ctrl))
+        ctrl_set_word(ctrl, CTRL_ARENA_START_WORD, builtin.lossy_to[u64](start_page))
+        return Ok(ExecSlab { ctrl: ctrl })
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn arena_id(self) -> u64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_word(self.ctrl, ARENA_ID_WORD)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn base_address(self) -> u64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_word(self.ctrl, ARENA_BASE_WORD)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn page_size(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return builtin.lossy_to[i64](ctrl_word(self.ctrl, ARENA_PAGE_SIZE_WORD))
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return builtin.lossy_to[i64](ctrl_word(self.ctrl, ARENA_MAPPED_WORD))
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn allocated_bytes(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        let pages = builtin.lossy_to[i64](load_word_acquire(self.ctrl, ARENA_ALLOC_PAGES_WORD))
+        return pages * self.page_size()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn available_bytes(self) -> i64 {
+        return self.capacity() - self.allocated_bytes()
+    }
+}
+
+impl Drop for ExecArena {
+    fn drop(move self) -> void {
+        if self.ctrl != 0 {
+            raw_arena_release(self.ctrl)
+        }
+    }
+}
+
+// Independent mapping constructors are intentionally unavailable on macOS
+// because Hardened Runtime limits each process to a single MAP_JIT region and
+// pure Kova 0.5.2 has no non-TLS process-global mutable variables. On macOS,
+// construct a shared `ExecArena` and call `arena.alloc_slab(capacity)`.
+@cfg(target_os: "linux")
+impl ExecSlab {
+    pub fn new(capacity: i64) -> Result[ExecSlab, IsaError] {
+        let arena = ExecArena.new(capacity)?
+        return arena.alloc_slab(capacity)
+    }
+
+    pub fn with_default_capacity() -> Result[ExecSlab, IsaError] {
+        return ExecSlab.new(DEFAULT_SLAB_CAPACITY)
+    }
+}
+
+@cfg(target_os: "windows")
+impl ExecSlab {
+    pub fn new(capacity: i64) -> Result[ExecSlab, IsaError] {
+        let arena = ExecArena.new(capacity)?
+        return arena.alloc_slab(capacity)
+    }
+
+    pub fn with_default_capacity() -> Result[ExecSlab, IsaError] {
+        return ExecSlab.new(DEFAULT_SLAB_CAPACITY)
+    }
+}
+
+impl ExecSlab {
+    pub fn reserve(mut self, byte_count: i64) -> Result[SlotReservation, IsaError] {
+        if self.ctrl == 0 || byte_count <= 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        if ctrl_word(self.ctrl, CTRL_POISONED_WORD) != 0 {
+            return Err(IsaError.PermissionDenied)
+        }
+        let page_size = ctrl_page_size(self.ctrl)
+        let pages = (byte_count + page_size - 1) / page_size
+        if pages <= 0 || pages > ctrl_page_count(self.ctrl) {
+            return Err(IsaError.BufferLimit)
+        }
+        let start_page = reserve_contiguous_pages(self.ctrl, pages)?
+        let run_bytes = pages * page_size
+        let address = run_address(self.ctrl, start_page)
+        platform_prepare_write(address, run_bytes)?
+        mark_reserved(self.ctrl, start_page, byte_count, pages)
+        return Ok(SlotReservation {
+            slab_id: ctrl_word(self.ctrl, CTRL_SLAB_ID_WORD),
+            start_page: start_page,
+            page_count: pages,
+            length: byte_count,
+            run_bytes: run_bytes,
+            address: address,
+        })
+    }
+
+    pub fn cancel_reservation(mut self, reservation: SlotReservation) -> Result[void, IsaError] {
+        if !reservation_matches(self.ctrl, reservation) {
+            return Err(IsaError.InvalidLabel)
+        }
+        cancel_reservation_internal(self.ctrl, reservation.start_page)
+        return Ok(void)
+    }
+
+    pub fn publish_reserved(
+        mut self,
+        reservation: SlotReservation,
+        image: CodeImage,
+    ) -> Result[PublishedCode, IsaError] {
+        if !reservation_matches(self.ctrl, reservation) {
+            return Err(IsaError.InvalidLabel)
+        }
+        if !image.is_fully_resolved() {
+            cancel_reservation_internal(self.ctrl, reservation.start_page)
+            return Err(IsaError.UnresolvedLabel)
+        }
+        if image.len() != reservation.length {
+            cancel_reservation_internal(self.ctrl, reservation.start_page)
+            return Err(IsaError.InvalidOperand)
+        }
+        if image.is_placement_dependent() {
+            if image.base_address() != reservation.address {
+                cancel_reservation_internal(self.ctrl, reservation.start_page)
+                return Err(IsaError.InvalidOperand)
+            }
+        } else if image.base_address() != 0 && image.base_address() != reservation.address {
+            cancel_reservation_internal(self.ctrl, reservation.start_page)
+            return Err(IsaError.InvalidOperand)
+        }
+        let guard = acquire_write_authority(self.ctrl) catch {
+            return Err(IsaError.PermissionDenied)
+        }
+        let sealed = platform_write_and_seal(
+            reservation.address,
+            image.as_slice(),
+            reservation.run_bytes,
+        )
+        if sealed.is_err() {
+            ctrl_set_word(self.ctrl, CTRL_POISONED_WORD, 1)
+            return Err(IsaError.PermissionDenied)
+        }
+        let record = ctrl_pub_word(self.ctrl, reservation.start_page, PUB_STATE_WORD)
+        let previous_generation = ctrl_word(self.ctrl, record + PUB_GENERATION_WORD)
+        let generation = if previous_generation == MAX_U64 {
+            1
+        } else {
+            previous_generation + 1
+        }
+        ctrl_set_word(self.ctrl, record + PUB_GENERATION_WORD, generation)
+        let published_count = ctrl_word(self.ctrl, CTRL_PUBLISHED_WORD)
+        ctrl_set_word(self.ctrl, CTRL_PUBLISHED_WORD, published_count + 1)
+        store_word_release(self.ctrl, record, PUB_PUBLISHED)
+        let _held = guard
+        return Ok(PublishedCode {
+            slab_id: reservation.slab_id,
+            start_page: reservation.start_page,
+            page_count: reservation.page_count,
+            generation: generation,
+            length: reservation.length,
+            address: reservation.address,
+        })
+    }
+
+    pub fn publish_buffer(mut self, move buffer: CodeBuffer) -> Result[PublishedCode, IsaError] {
+        let length = buffer.len()
+        if length <= 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        let reservation = self.reserve(length)?
+        let image = match buffer.finish_at(reservation.address()) {
+            Ok(move resolved) => resolved,
+            Err(error) => {
+                cancel_reservation_internal(self.ctrl, reservation.start_page)
+                return Err(error)
+            },
+        }
+        match self.publish_reserved(reservation, image) {
+            Ok(move published) => return Ok(published),
+            Err(error) => {
+                if !self.is_poisoned() && reservation_matches(self.ctrl, reservation) {
+                    cancel_reservation_internal(self.ctrl, reservation.start_page)
+                }
+                return Err(error)
+            },
+        }
+    }
+
+    pub fn publish(mut self, image: CodeImage) -> Result[PublishedCode, IsaError] {
+        if !image.is_fully_resolved() {
+            return Err(IsaError.UnresolvedLabel)
+        }
+        if image.len() <= 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        if image.is_placement_dependent() && image.base_address() == 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        let reservation = self.reserve(image.len())?
+        if image.is_placement_dependent() {
+            if image.base_address() != reservation.address {
+                cancel_reservation_internal(self.ctrl, reservation.start_page)
+                return Err(IsaError.InvalidOperand)
+            }
+        } else if image.base_address() != 0 && image.base_address() != reservation.address {
+            cancel_reservation_internal(self.ctrl, reservation.start_page)
+            return Err(IsaError.InvalidOperand)
+        }
+        match self.publish_reserved(reservation, image) {
+            Ok(move published) => return Ok(published),
+            Err(error) => {
+                if !self.is_poisoned() && reservation_matches(self.ctrl, reservation) {
+                    cancel_reservation_internal(self.ctrl, reservation.start_page)
+                }
+                return Err(error)
+            },
+        }
+    }
+
+    pub fn begin_write(self) -> Result[WriteGuard, IsaError] {
+        if self.ctrl == 0 || ctrl_word(self.ctrl, CTRL_POISONED_WORD) != 0 {
+            return Err(IsaError.PermissionDenied)
+        }
+        return acquire_write_authority(self.ctrl)
+    }
+
+    pub fn acquire(self, published: PublishedCode) -> Result[ExecEntry, IsaError] {
+        if ctrl_word(self.ctrl, CTRL_POISONED_WORD) != 0 {
+            return Err(IsaError.PermissionDenied)
+        }
+        if published.slab_id != ctrl_word(self.ctrl, CTRL_SLAB_ID_WORD) {
+            return Err(IsaError.InvalidLabel)
+        }
+        let total = ctrl_page_count(self.ctrl)
+        if published.start_page < 0 || published.start_page >= total
+            || published.page_count <= 0
+            || published.start_page > total - published.page_count {
+            return Err(IsaError.InvalidLabel)
+        }
+        let state_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_STATE_WORD)
+        let seen_state = load_word_acquire(self.ctrl, state_word)
+        if seen_state == PUB_RETIRED {
+            return Err(IsaError.PermissionDenied)
+        }
+        let seen_generation = ctrl_word(self.ctrl,
+            ctrl_pub_word(self.ctrl, published.start_page, PUB_GENERATION_WORD))
+        let seen_length = ctrl_word(self.ctrl,
+            ctrl_pub_word(self.ctrl, published.start_page, PUB_LENGTH_WORD))
+        if seen_state != PUB_PUBLISHED
+            || seen_generation != published.generation
+            || seen_length != builtin.lossy_to[u64](published.length) {
+            return Err(IsaError.InvalidOperand)
+        }
+        let pins_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_PINS_WORD)
+        let _ = atomic_add_word(self.ctrl, pins_word, 1)
+        let confirmed_state = load_word_acquire(self.ctrl, state_word)
+        let confirmed_generation = ctrl_word(self.ctrl,
+            ctrl_pub_word(self.ctrl, published.start_page, PUB_GENERATION_WORD))
+        if confirmed_state != PUB_PUBLISHED
+            || confirmed_generation != published.generation {
+            let previous = atomic_sub_word(self.ctrl, pins_word, 1)
+            if previous == 1 {
+                let latest_state = load_word_acquire(self.ctrl, state_word)
+                let latest_generation = ctrl_word(self.ctrl,
+                    ctrl_pub_word(self.ctrl, published.start_page, PUB_GENERATION_WORD))
+                if latest_state == PUB_RETIRED && latest_generation == published.generation {
+                    reclaim_slot(self.ctrl, published.start_page)
+                }
+            }
+            return Err(IsaError.PermissionDenied)
+        }
+        arena_retain(self.ctrl)
+        return Ok(ExecEntry {
+            ctrl: self.ctrl,
+            start_page: published.start_page,
+            generation: published.generation,
+            address: published.address,
+            active: true,
+        })
+    }
+
+    pub fn retire(mut self, published: PublishedCode) -> Result[RetireOutcome, IsaError] {
+        if published.slab_id != ctrl_word(self.ctrl, CTRL_SLAB_ID_WORD) {
+            return Err(IsaError.InvalidLabel)
+        }
+        if !published_matches(self.ctrl, published) {
+            return Err(IsaError.InvalidOperand)
+        }
+        let state_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_STATE_WORD)
+        store_word_release(self.ctrl, state_word, PUB_RETIRED)
+        let published_count = ctrl_word(self.ctrl, CTRL_PUBLISHED_WORD)
+        if published_count > 0 {
+            ctrl_set_word(self.ctrl, CTRL_PUBLISHED_WORD, published_count - 1)
+        }
+        let pins_word = ctrl_pub_word(self.ctrl, published.start_page, PUB_PINS_WORD)
+        if load_word_acquire(self.ctrl, pins_word) == 0 {
+            reclaim_slot(self.ctrl, published.start_page)
+            return Ok(RetireOutcome.Reclaimed)
+        }
+        return Ok(RetireOutcome.Deferred)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn slab_id(self) -> u64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_word(self.ctrl, CTRL_SLAB_ID_WORD)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn base_address(self) -> u64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_word(self.ctrl, CTRL_BASE_WORD)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn page_size(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_page_size(self.ctrl)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return builtin.lossy_to[i64](ctrl_word(self.ctrl, CTRL_MAPPED_WORD))
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn used_bytes(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return builtin.lossy_to[i64](ctrl_word(self.ctrl, CTRL_CHARGED_WORD))
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn available_bytes(self) -> i64 {
+        return self.capacity() - self.used_bytes()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn published_count(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return builtin.lossy_to[i64](ctrl_word(self.ctrl, CTRL_PUBLISHED_WORD))
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_poisoned(self) -> bool {
+        return self.ctrl != 0 && ctrl_word(self.ctrl, CTRL_POISONED_WORD) != 0
+    }
+}
+
+impl Drop for ExecSlab {
+    fn drop(move self) -> void {
+        if self.ctrl != 0 {
+            arena_release(self.ctrl)
+        }
+    }
+}

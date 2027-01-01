@@ -1,0 +1,874 @@
+//! Executable memory lifecycle, shared arena, and cross-arch live execution tests.
+
+package tests.exec_mem
+
+import x.isa.{
+    CodeBuffer, CodeImage, ExecArena, ExecEntry, ExecSlab, IsaError,
+    MAX_SLAB_CAPACITY, RelocTarget, RelocationKind, RetireOutcome,
+}
+
+@cfg(target_arch: "aarch64")
+import x.isa.{A64Emitter, Cond, SP, X0, X1, X2, X3, X4, X9, X29, X30}
+
+@cfg(target_arch: "x86_64")
+import x.isa.{RAX, RCX, RDI, RDX, RSI, RSP, R8, R9, R10, X64Cond, X64Emitter}
+
+@cfg(target_arch: "aarch64")
+fn emit_add_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = A64Emitter.with_capacity(256)?
+    emitter.add(X0, X0, X1)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "linux")
+fn emit_add_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(256)?
+    emitter.mov_rr(RAX, RDI)?
+    emitter.add(RAX, RSI)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "macos")
+fn emit_add_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(256)?
+    emitter.mov_rr(RAX, RDI)?
+    emitter.add(RAX, RSI)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "windows")
+fn emit_add_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(256)?
+    emitter.mov_rr(RAX, RCX)?
+    emitter.add(RAX, RDX)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "aarch64")
+fn emit_fib_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = A64Emitter.with_capacity(512)?
+    let loop_label = emitter.new_label()
+    let base_case = emitter.new_label()
+
+    emitter.cmp_imm(X0, 1)?
+    emitter.b_cond(Cond.Le, base_case)?
+
+    emitter.movz(X1, 0, 0)?
+    emitter.movz(X2, 1, 0)?
+    emitter.movz(X3, 2, 0)?
+
+    emitter.bind_label(loop_label)?
+    emitter.add(X4, X1, X2)?
+    emitter.add_imm(X1, X2, 0)?
+    emitter.add_imm(X2, X4, 0)?
+    emitter.add_imm(X3, X3, 1)?
+    emitter.cmp(X3, X0)?
+    emitter.b_cond(Cond.Le, loop_label)?
+
+    emitter.add_imm(X0, X2, 0)?
+    emitter.ret()?
+
+    emitter.bind_label(base_case)?
+    emitter.ret()?
+
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "linux")
+fn emit_fib_image() -> Result[CodeImage, IsaError] {
+    return emit_fib_x64_sysv()
+}
+
+@cfg(target_arch: "x86_64", target_os: "macos")
+fn emit_fib_image() -> Result[CodeImage, IsaError] {
+    return emit_fib_x64_sysv()
+}
+
+@cfg(target_arch: "x86_64")
+fn emit_fib_x64_sysv() -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(512)?
+    let loop_label = emitter.new_label()
+    let base_case = emitter.new_label()
+    emitter.mov_rr(RAX, RDI)?
+    emitter.cmp_imm(RDI, 1)?
+    emitter.jcc(X64Cond.Le, base_case)?
+    emitter.mov_ri64(RCX, 0)?
+    emitter.mov_ri64(RDX, 1)?
+    emitter.mov_ri64(R8, 2)?
+    emitter.bind_label(loop_label)?
+    emitter.mov_rr(R9, RCX)?
+    emitter.add(R9, RDX)?
+    emitter.mov_rr(RCX, RDX)?
+    emitter.mov_rr(RDX, R9)?
+    emitter.add_imm(R8, 1)?
+    emitter.cmp(R8, RDI)?
+    emitter.jcc(X64Cond.Le, loop_label)?
+    emitter.mov_rr(RAX, RDX)?
+    emitter.bind_label(base_case)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "windows")
+fn emit_fib_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(512)?
+    let loop_label = emitter.new_label()
+    let base_case = emitter.new_label()
+    emitter.mov_rr(RAX, RCX)?
+    emitter.cmp_imm(RCX, 1)?
+    emitter.jcc(X64Cond.Le, base_case)?
+    emitter.mov_ri64(RDX, 0)?
+    emitter.mov_ri64(R8, 1)?
+    emitter.mov_ri64(R9, 2)?
+    emitter.bind_label(loop_label)?
+    emitter.mov_rr(R10, RDX)?
+    emitter.add(R10, R8)?
+    emitter.mov_rr(RDX, R8)?
+    emitter.mov_rr(R8, R10)?
+    emitter.add_imm(R9, 1)?
+    emitter.cmp(R9, RCX)?
+    emitter.jcc(X64Cond.Le, loop_label)?
+    emitter.mov_rr(RAX, R8)?
+    emitter.bind_label(base_case)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "aarch64")
+fn emit_local_call_helper_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = A64Emitter.with_capacity(512)?
+    let helper = emitter.new_label()
+
+    emitter.stp_pre(X29, X30, SP, -16)?
+    emitter.add_imm(X29, SP, 0)?
+    emitter.bl(helper)?
+    emitter.add_imm(X0, X0, 1)?
+    emitter.ldp_post(X29, X30, SP, 16)?
+    emitter.ret()?
+
+    emitter.bind_label(helper)?
+    emitter.movz(X1, 3, 0)?
+    emitter.mul(X0, X0, X1)?
+    emitter.ret()?
+
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "linux")
+fn emit_local_call_helper_image() -> Result[CodeImage, IsaError] {
+    return emit_local_call_x64_sysv()
+}
+
+@cfg(target_arch: "x86_64", target_os: "macos")
+fn emit_local_call_helper_image() -> Result[CodeImage, IsaError] {
+    return emit_local_call_x64_sysv()
+}
+
+@cfg(target_arch: "x86_64")
+fn emit_local_call_x64_sysv() -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(512)?
+    let helper = emitter.new_label()
+    // Entry has RSP % 16 == 8; align to 16 bytes before call so helper enters with RSP % 16 == 8.
+    emitter.sub_imm(RSP, 8)?
+    emitter.call_rel32(helper)?
+    emitter.add_imm(RAX, 1)?
+    emitter.add_imm(RSP, 8)?
+    emitter.ret()?
+    emitter.bind_label(helper)?
+    emitter.imul_imm(RAX, RDI, 3)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "windows")
+fn emit_local_call_helper_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(512)?
+    let helper = emitter.new_label()
+    emitter.sub_imm(RSP, 40)?
+    emitter.call_rel32(helper)?
+    emitter.add_imm(RAX, 1)?
+    emitter.add_imm(RSP, 40)?
+    emitter.ret()?
+    emitter.bind_label(helper)?
+    emitter.imul_imm(RAX, RCX, 3)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "aarch64")
+fn emit_double_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = A64Emitter.with_capacity(256)?
+    emitter.lsl_imm(X0, X0, 1)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "linux")
+fn emit_double_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(256)?
+    emitter.mov_rr(RAX, RDI)?
+    emitter.shl(RAX, 1)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "macos")
+fn emit_double_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(256)?
+    emitter.mov_rr(RAX, RDI)?
+    emitter.shl(RAX, 1)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "windows")
+fn emit_double_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(256)?
+    emitter.mov_rr(RAX, RCX)?
+    emitter.shl(RAX, 1)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "aarch64")
+fn emit_indirect_call_image(target_addr: u64) -> Result[CodeImage, IsaError] {
+    let mut emitter = A64Emitter.with_capacity(512)?
+    emitter.stp_pre(X29, X30, SP, -16)?
+    emitter.add_imm(X0, X0, 5)?
+    emitter.mov_imm64(X9, builtin.bitcast[i64](target_addr))?
+    emitter.blr(X9)?
+    emitter.ldp_post(X29, X30, SP, 16)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "linux")
+fn emit_indirect_call_image(target_addr: u64) -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(512)?
+    emitter.add_imm(RDI, 5)?
+    emitter.mov_ri64(RAX, builtin.bitcast[i64](target_addr))?
+    emitter.jmp_r(RAX)?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "macos")
+fn emit_indirect_call_image(target_addr: u64) -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(512)?
+    emitter.add_imm(RDI, 5)?
+    emitter.mov_ri64(RAX, builtin.bitcast[i64](target_addr))?
+    emitter.jmp_r(RAX)?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "x86_64", target_os: "windows")
+fn emit_indirect_call_image(target_addr: u64) -> Result[CodeImage, IsaError] {
+    let mut emitter = X64Emitter.with_capacity(512)?
+    emitter.add_imm(RCX, 5)?
+    emitter.mov_ri64(RAX, builtin.bitcast[i64](target_addr))?
+    emitter.jmp_r(RAX)?
+    return emitter.finish()
+}
+
+@cfg(target_arch: "aarch64")
+fn emit_sub_buffer() -> Result[CodeBuffer, IsaError] {
+    let mut buf = CodeBuffer.with_capacity(64)?
+    buf.emit_u32_le(0xcb010000)? // sub x0, x0, x1
+    buf.emit_u32_le(0xd65f03c0)? // ret
+    return Ok(buf)
+}
+
+@cfg(target_arch: "x86_64", target_os: "linux")
+fn emit_sub_buffer() -> Result[CodeBuffer, IsaError] {
+    let mut buf = CodeBuffer.with_capacity(64)?
+    buf.emit_bytes([0x48, 0x89, 0xf8, 0x48, 0x29, 0xf0, 0xc3])? // mov rax, rdi; sub rax, rsi; ret
+    return Ok(buf)
+}
+
+@cfg(target_arch: "x86_64", target_os: "macos")
+fn emit_sub_buffer() -> Result[CodeBuffer, IsaError] {
+    let mut buf = CodeBuffer.with_capacity(64)?
+    buf.emit_bytes([0x48, 0x89, 0xf8, 0x48, 0x29, 0xf0, 0xc3])? // mov rax, rdi; sub rax, rsi; ret
+    return Ok(buf)
+}
+
+@cfg(target_arch: "x86_64", target_os: "windows")
+fn emit_sub_buffer() -> Result[CodeBuffer, IsaError] {
+    let mut buf = CodeBuffer.with_capacity(64)?
+    buf.emit_bytes([0x48, 0x89, 0xc8, 0x48, 0x29, 0xd0, 0xc3])? // mov rax, rcx; sub rax, rdx; ret
+    return Ok(buf)
+}
+
+fn emit_relocatable_branch_image() -> Result[CodeImage, IsaError] {
+    let mut buf = CodeBuffer.with_capacity(64)?
+    let target = buf.new_label()
+    buf.emit_u32_le(0x14000000)?
+    buf.fixup_label(0, RelocationKind.B26, target, 0)?
+    buf.bind_label(target)?
+    return buf.finish_relocatable()
+}
+
+fn is_permission_denied(result: IsaError) -> bool {
+    return match result {
+        IsaError.PermissionDenied => true,
+        _ => false,
+    }
+}
+
+fn is_buffer_limit(result: IsaError) -> bool {
+    return match result {
+        IsaError.BufferLimit => true,
+        _ => false,
+    }
+}
+
+fn is_invalid_operand(result: IsaError) -> bool {
+    return match result {
+        IsaError.InvalidOperand => true,
+        _ => false,
+    }
+}
+
+fn is_invalid_label(result: IsaError) -> bool {
+    return match result {
+        IsaError.InvalidLabel => true,
+        _ => false,
+    }
+}
+
+fn is_unresolved_label(result: IsaError) -> bool {
+    return match result {
+        IsaError.UnresolvedLabel => true,
+        _ => false,
+    }
+}
+
+fn assert_retire_deferred(outcome: RetireOutcome) -> void {
+    match outcome {
+        RetireOutcome.Deferred => {},
+        RetireOutcome.Reclaimed => assert_msg(false, "expected Deferred retirement"),
+    }
+}
+
+fn assert_retire_reclaimed(outcome: RetireOutcome) -> void {
+    match outcome {
+        RetireOutcome.Reclaimed => {},
+        RetireOutcome.Deferred => assert_msg(false, "expected Reclaimed retirement"),
+    }
+}
+
+fn make_default_slab() -> Result[ExecSlab, IsaError] {
+    let arena = ExecArena.new(65536)?
+    return arena.alloc_slab(65536)
+}
+
+fn make_detached_add_entry() -> Result[ExecEntry, IsaError] {
+    let mut slab = make_default_slab()?
+    let image = emit_add_image()?
+    let published = slab.publish(image)?
+    return slab.acquire(published)
+}
+
+@test("ExecSlab executes live native add(a, b)")
+fn test_exec_slab_live_add() -> void {
+    let mut slab = make_default_slab() catch {
+        assert_msg(false, "slab allocation failed")
+        return
+    }
+    assert(!slab.is_poisoned())
+    assert(slab.base_address() != 0)
+    assert(slab.page_size() >= 4096)
+    assert(slab.capacity() >= 65536)
+
+    let image = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    let published = slab.publish(image) catch {
+        assert_msg(false, "publish add failed")
+        return
+    }
+    assert_eq(slab.published_count(), 1)
+    assert_eq(published.slab_id(), slab.slab_id())
+
+    let entry = slab.acquire(published) catch {
+        assert_msg(false, "acquire add failed")
+        return
+    }
+    assert_eq(entry.call2_i64(17, 25), 42)
+    assert_eq(entry.call2_i64(-100, 35), -65)
+    assert_eq(entry.call2_i64(0, 0), 0)
+    assert_eq(entry.call2_i64(1000000, 234567), 1234567)
+}
+
+@test("ExecSlab executes live native fib(n) loop with backward branch fixup")
+fn test_exec_slab_live_fib_loop() -> void {
+    let mut slab = make_default_slab() catch {
+        assert_msg(false, "ExecSlab allocation failed")
+        return
+    }
+    let image = emit_fib_image() catch {
+        assert_msg(false, "emit fib failed")
+        return
+    }
+    let published = slab.publish(image) catch {
+        assert_msg(false, "publish fib failed")
+        return
+    }
+    let entry = slab.acquire(published) catch {
+        assert_msg(false, "acquire fib failed")
+        return
+    }
+    assert_eq(entry.call1_i64(0), 0)
+    assert_eq(entry.call1_i64(1), 1)
+    assert_eq(entry.call1_i64(2), 1)
+    assert_eq(entry.call1_i64(5), 5)
+    assert_eq(entry.call1_i64(10), 55)
+    assert_eq(entry.call1_i64(20), 6765)
+}
+
+@test("ExecSlab executes live native local helper call and cross-publication call")
+fn test_exec_slab_live_calls() -> void {
+    let mut slab = make_default_slab() catch {
+        assert_msg(false, "ExecSlab allocation failed")
+        return
+    }
+    let call_img = emit_local_call_helper_image() catch {
+        assert_msg(false, "emit local call helper failed")
+        return
+    }
+    let pub_call = slab.publish(call_img) catch {
+        assert_msg(false, "publish local call helper failed")
+        return
+    }
+    let call_entry = slab.acquire(pub_call) catch {
+        assert_msg(false, "acquire local call helper failed")
+        return
+    }
+    assert_eq(call_entry.call1_i64(0), 1)
+    assert_eq(call_entry.call1_i64(7), 22)
+    assert_eq(call_entry.call1_i64(13), 40)
+
+    let dbl_img = emit_double_image() catch {
+        assert_msg(false, "emit double failed")
+        return
+    }
+    let pub_double = slab.publish(dbl_img) catch {
+        assert_msg(false, "publish double failed")
+        return
+    }
+    let caller_img = emit_indirect_call_image(pub_double.address()) catch {
+        assert_msg(false, "emit indirect caller failed")
+        return
+    }
+    let pub_caller = slab.publish(caller_img) catch {
+        assert_msg(false, "publish indirect caller failed")
+        return
+    }
+    let caller_entry = slab.acquire(pub_caller) catch {
+        assert_msg(false, "acquire indirect caller failed")
+        return
+    }
+    assert_eq(caller_entry.call1_i64(16), 42)
+    assert_eq(caller_entry.call1_i64(0), 10)
+    assert_eq(caller_entry.call1_i64(-5), 0)
+}
+
+@test("ExecArena suballocates two slabs from one mapping and rejects nested write guards")
+fn test_exec_slab_nested_write_guard_rejected() -> void {
+    let arena = ExecArena.new(262144) catch {
+        assert_msg(false, "arena allocation failed")
+        return
+    }
+    assert(arena.base_address() != 0)
+    let page = arena.page_size()
+    let mut slab1 = arena.alloc_slab(page) catch {
+        assert_msg(false, "slab1 suballocation failed")
+        return
+    }
+    let mut slab2 = arena.alloc_slab(page) catch {
+        assert_msg(false, "slab2 suballocation failed")
+        return
+    }
+    assert_eq(slab1.base_address(), arena.base_address())
+    assert_eq(slab2.base_address(), slab1.base_address() + builtin.lossy_to[u64](slab1.capacity()))
+    assert_eq(arena.allocated_bytes(), page * 2)
+
+    let add_img = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    let add_img2 = emit_add_image() catch {
+        assert_msg(false, "emit add 2 failed")
+        return
+    }
+    let before_used = slab1.used_bytes()
+    {
+        let guard = slab1.begin_write() catch {
+            assert_msg(false, "outer begin_write failed")
+            return
+        }
+        assert(guard.is_active())
+        assert_eq(guard.slab_id(), slab1.slab_id())
+        assert(guard.owner_thread() != 0)
+
+        match slab1.begin_write() {
+            Ok(_) => assert_msg(false, "nested begin_write on same slab must fail"),
+            Err(err) => assert(is_permission_denied(err)),
+        }
+        match slab2.begin_write() {
+            Ok(_) => assert_msg(false, "nested begin_write on same thread must fail"),
+            Err(err) => assert(is_permission_denied(err)),
+        }
+        match slab1.publish(add_img) {
+            Ok(_) => assert_msg(false, "publish inside active WriteGuard must fail"),
+            Err(err) => assert(is_permission_denied(err)),
+        }
+        assert_eq(slab1.used_bytes(), before_used)
+    }
+
+    // After guard drop, both logical slabs publish and execute from the shared arena.
+    let pub1 = slab1.publish(add_img2) catch {
+        assert_msg(false, "publish 1 after guard drop failed")
+        return
+    }
+    let pub2 = slab2.publish(emit_fib_image() catch {
+        assert_msg(false, "emit fib failed")
+        return
+    }) catch {
+        assert_msg(false, "publish 2 after guard drop failed")
+        return
+    }
+    let e1 = slab1.acquire(pub1) catch {
+        assert_msg(false, "acquire 1 failed")
+        return
+    }
+    let e2 = slab2.acquire(pub2) catch {
+        assert_msg(false, "acquire 2 failed")
+        return
+    }
+    assert_eq(e1.call2_i64(20, 22), 42)
+    assert_eq(e2.call1_i64(10), 55)
+}
+
+@test("ExecArena reclaims suballocated slab pages when slab drops")
+fn test_exec_arena_reclaims_slab_pages() -> void {
+    let arena = ExecArena.new(65536) catch {
+        assert_msg(false, "arena allocation failed")
+        return
+    }
+    let page = arena.page_size()
+    {
+        let mut s = arena.alloc_slab(page) catch {
+            assert_msg(false, "suballoc failed")
+            return
+        }
+        assert_eq(arena.allocated_bytes(), page)
+        let _p = s.publish(emit_add_image() catch {
+            assert_msg(false, "emit add failed")
+            return
+        }) catch {
+            assert_msg(false, "publish failed")
+            return
+        }
+    }
+    assert_eq(arena.allocated_bytes(), 0)
+    assert_eq(arena.available_bytes(), arena.capacity())
+}
+
+@test("ExecSlab enforces bounded capacity and rejects invalid sizes")
+fn test_exec_slab_capacity_and_bounds() -> void {
+    match ExecArena.new(0) {
+        Ok(_) => assert_msg(false, "capacity 0 must fail"),
+        Err(err) => assert(is_invalid_operand(err)),
+    }
+    match ExecArena.new(-16) {
+        Ok(_) => assert_msg(false, "negative capacity must fail"),
+        Err(err) => assert(is_invalid_operand(err)),
+    }
+    match ExecArena.new(MAX_SLAB_CAPACITY + 1) {
+        Ok(_) => assert_msg(false, "oversized capacity must fail"),
+        Err(err) => assert(is_buffer_limit(err)),
+    }
+
+    let one_page_arena = ExecArena.new(1) catch {
+        assert_msg(false, "one-page arena allocation failed")
+        return
+    }
+    let mut one_page = one_page_arena.alloc_slab(1) catch {
+        assert_msg(false, "one-page slab allocation failed")
+        return
+    }
+    assert_eq(one_page.capacity(), one_page.page_size())
+    assert_eq(one_page.used_bytes(), 0)
+    assert_eq(one_page.available_bytes(), one_page.page_size())
+
+    let add_img = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    let _published = one_page.publish(add_img) catch {
+        assert_msg(false, "publish into one-page slab failed")
+        return
+    }
+    assert_eq(one_page.used_bytes(), one_page.page_size())
+    assert_eq(one_page.available_bytes(), 0)
+
+    match one_page.reserve(4) {
+        Ok(_) => assert_msg(false, "reserve beyond capacity must fail"),
+        Err(err) => assert(is_buffer_limit(err)),
+    }
+}
+
+@test("ExecSlab defers retirement while pinned and bumps generation on reuse")
+fn test_exec_slab_deferred_retirement() -> void {
+    let arena = ExecArena.new(1) catch {
+        assert_msg(false, "one-page arena allocation failed")
+        return
+    }
+    let mut slab = arena.alloc_slab(1) catch {
+        assert_msg(false, "one-page slab allocation failed")
+        return
+    }
+    let add_img = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    let pub1 = slab.publish(add_img) catch {
+        assert_msg(false, "publish 1 failed")
+        return
+    }
+    let gen1 = pub1.generation()
+    assert(gen1 != 0)
+
+    {
+        let entry1 = slab.acquire(pub1) catch {
+            assert_msg(false, "acquire entry1 failed")
+            return
+        }
+        {
+            let entry2 = slab.acquire(pub1) catch {
+                assert_msg(false, "acquire entry2 failed")
+                return
+            }
+            let outcome = slab.retire(pub1) catch {
+                assert_msg(false, "retire failed")
+                return
+            }
+            assert_retire_deferred(outcome)
+            assert_eq(slab.published_count(), 0)
+            match slab.acquire(pub1) {
+                Ok(_) => assert_msg(false, "acquire after retire must fail"),
+                Err(err) => assert(is_permission_denied(err)),
+            }
+            assert_eq(entry1.call2_i64(20, 22), 42)
+            assert_eq(entry2.call2_i64(10, 32), 42)
+            assert_eq(slab.available_bytes(), 0)
+        }
+        assert_eq(slab.available_bytes(), 0)
+        assert_eq(entry1.call2_i64(1, 41), 42)
+    }
+
+    assert_eq(slab.used_bytes(), 0)
+    assert_eq(slab.available_bytes(), slab.capacity())
+
+    let fib_img = emit_fib_image() catch {
+        assert_msg(false, "emit fib failed")
+        return
+    }
+    let pub2 = slab.publish(fib_img) catch {
+        assert_msg(false, "re-publish into reclaimed page failed")
+        return
+    }
+    assert(pub2.generation() != gen1)
+    match slab.acquire(pub1) {
+        Ok(_) => assert_msg(false, "stale handle must fail after reuse"),
+        Err(err) => assert(is_invalid_operand(err)),
+    }
+    let entry_fib = slab.acquire(pub2) catch {
+        assert_msg(false, "acquire pub2 failed")
+        return
+    }
+    assert_eq(entry_fib.call1_i64(10), 55)
+    let _ = entry_fib
+}
+
+@test("ExecSlab reclaims unpinned slot immediately on retire")
+fn test_exec_slab_immediate_retirement() -> void {
+    let arena = ExecArena.new(1) catch {
+        assert_msg(false, "one-page arena allocation failed")
+        return
+    }
+    let mut slab = arena.alloc_slab(1) catch {
+        assert_msg(false, "one-page slab allocation failed")
+        return
+    }
+    let add_img = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    let pub1 = slab.publish(add_img) catch {
+        assert_msg(false, "publish failed")
+        return
+    }
+    let outcome = slab.retire(pub1) catch {
+        assert_msg(false, "retire failed")
+        return
+    }
+    assert_retire_reclaimed(outcome)
+    assert_eq(slab.used_bytes(), 0)
+    assert_eq(slab.available_bytes(), slab.capacity())
+}
+
+@test("ExecSlab keeps executable mapping alive while ExecEntry outlives slab")
+fn test_exec_slab_drop_while_entry_pinned() -> void {
+    let entry = make_detached_add_entry() catch {
+        assert_msg(false, "make_detached_add_entry failed")
+        return
+    }
+    assert_eq(entry.call2_i64(19, 23), 42)
+    assert_eq(entry.call2_i64(-7, 49), 42)
+}
+
+@test("ExecSlab rejects placement-dependent Abs64 images finalized at wrong base")
+fn test_exec_slab_rejects_placement_dependent_wrong_base() -> void {
+    let mut slab = make_default_slab() catch {
+        assert_msg(false, "slab allocation failed")
+        return
+    }
+    let mut buf = CodeBuffer.with_capacity(64) catch {
+        assert_msg(false, "buffer allocation failed")
+        return
+    }
+    let target = buf.new_label()
+    assert(buf.emit_relocation(RelocationKind.Abs64, RelocTarget.Label(target), 0).is_ok())
+    assert(buf.bind_label(target).is_ok())
+    let wrong_base_img = buf.finish() catch {
+        assert_msg(false, "finish failed")
+        return
+    }
+    assert(wrong_base_img.is_placement_dependent())
+    match slab.publish(wrong_base_img) {
+        Ok(_) => assert_msg(false, "placement-dependent image at base 0 must be rejected"),
+        Err(err) => assert(is_invalid_operand(err)),
+    }
+    assert_eq(slab.used_bytes(), 0)
+    assert_eq(slab.published_count(), 0)
+
+    // Resolving via publish_buffer uses the real reservation address.
+    let mut buf2 = CodeBuffer.with_capacity(64) catch {
+        assert_msg(false, "buffer 2 allocation failed")
+        return
+    }
+    let target2 = buf2.new_label()
+    assert(buf2.emit_relocation(RelocationKind.Abs64, RelocTarget.Label(target2), 0).is_ok())
+    assert(buf2.bind_label(target2).is_ok())
+    let pub_abs = slab.publish_buffer(buf2) catch {
+        assert_msg(false, "publish_buffer with Abs64 must succeed")
+        return
+    }
+    let stored = unsafe { ptr_load[u64](builtin.lossy_to[i64](pub_abs.address()), 0) }
+    assert_eq(stored, pub_abs.address() + 8)
+}
+
+@test("ExecSlab validates reservations and relocatable images")
+fn test_exec_slab_reservation_validation() -> void {
+    let mut slab = make_default_slab() catch {
+        assert_msg(false, "slab allocation failed")
+        return
+    }
+    let res = slab.reserve(16) catch {
+        assert_msg(false, "reserve failed")
+        return
+    }
+    assert_eq(slab.used_bytes(), slab.page_size())
+    assert(slab.cancel_reservation(res).is_ok())
+    assert_eq(slab.used_bytes(), 0)
+
+    match slab.cancel_reservation(res) {
+        Ok(_) => assert_msg(false, "double cancel must fail"),
+        Err(err) => assert(is_invalid_label(err)),
+    }
+
+    let res2 = slab.reserve(16) catch {
+        assert_msg(false, "reserve 2 failed")
+        return
+    }
+    let add_img = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    match slab.publish_reserved(res2, add_img) {
+        Ok(_) => assert_msg(false, "length mismatch must fail"),
+        Err(err) => assert(is_invalid_operand(err)),
+    }
+    assert_eq(slab.used_bytes(), 0)
+
+    let reloc = emit_relocatable_branch_image() catch {
+        assert_msg(false, "emit relocatable failed")
+        return
+    }
+    match slab.publish(reloc) {
+        Ok(_) => assert_msg(false, "relocatable image must be rejected"),
+        Err(err) => assert(is_unresolved_label(err)),
+    }
+    assert_eq(slab.used_bytes(), 0)
+    assert_eq(slab.published_count(), 0)
+}
+
+@test("ExecSlab executes publish_buffer live")
+fn test_exec_slab_publish_buffer_live() -> void {
+    let mut slab = make_default_slab() catch {
+        assert_msg(false, "slab allocation failed")
+        return
+    }
+    let buf = emit_sub_buffer() catch {
+        assert_msg(false, "emit sub buffer failed")
+        return
+    }
+    let pub_buf = slab.publish_buffer(buf) catch {
+        assert_msg(false, "publish_buffer failed")
+        return
+    }
+    let entry_buf = slab.acquire(pub_buf) catch {
+        assert_msg(false, "acquire publish_buffer failed")
+        return
+    }
+    assert_eq(entry_buf.call2_i64(50, 8), 42)
+}
+
+@cfg(target_arch: "aarch64")
+@test("ExecSlab executes live AArch64 adr literal load")
+fn test_exec_slab_adr_literal_aarch64() -> void {
+    let mut slab = make_default_slab() catch {
+        assert_msg(false, "slab allocation failed")
+        return
+    }
+    let mut emitter = A64Emitter.with_capacity(128) catch {
+        assert_msg(false, "emitter allocation failed")
+        return
+    }
+    let const_label = emitter.new_label()
+    assert(emitter.adr(X0, const_label).is_ok())
+    assert(emitter.ldr(X0, X0, 0).is_ok())
+    assert(emitter.ret().is_ok())
+    assert(emitter.bind_label(const_label).is_ok())
+    assert(emitter.emit_word(42).is_ok())
+    assert(emitter.emit_word(0).is_ok())
+
+    let pub_const = slab.publish(emitter.finish() catch {
+        assert_msg(false, "adr finish failed")
+        return
+    }) catch {
+        assert_msg(false, "publish adr failed")
+        return
+    }
+    let entry_adr = slab.acquire(pub_const) catch {
+        assert_msg(false, "acquire adr failed")
+        return
+    }
+    assert_eq(entry_adr.call1_i64(0), 42)
+}

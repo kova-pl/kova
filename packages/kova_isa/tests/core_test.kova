@@ -1,0 +1,446 @@
+//! Core buffer, label, relocation, and metadata contract tests.
+
+package tests.core
+
+import x.isa.{
+    CodeBuffer, FrameLayout, IsaError, MachineLocation, MAX_I64, PcTable,
+    RelocTarget, Relocation, RelocationKind, StackMap, Target, UnwindRecord,
+}
+
+@test("target and error contracts are available")
+fn test_core_contracts() -> void {
+    assert(Target.AArch64Darwin != Target.X86_64Linux)
+    assert(IsaError.BufferLimit != IsaError.UnresolvedLabel)
+}
+
+@test("bounded code buffer emits deterministic bytes and rejects overflow")
+fn test_code_buffer_bounds() -> void {
+    let mut buffer = CodeBuffer.with_capacity(8) catch {
+        assert_msg(false, "buffer allocation")
+        return
+    }
+    assert_eq(buffer.capacity(), 8)
+    assert(buffer.emit_u32_le(11259375).is_ok())
+    assert(buffer.emit_u16_le(513).is_ok())
+    assert(buffer.emit_u8(170).is_ok())
+    assert(buffer.emit_u8(187).is_ok())
+    assert_eq(buffer.len(), 8)
+    assert_eq(buffer.remaining(), 0)
+    let bytes = buffer.as_slice()
+    assert_eq(bytes[0], 239)
+    assert_eq(bytes[1], 205)
+    assert_eq(bytes[2], 171)
+    assert_eq(bytes[3], 0)
+    assert_eq(bytes[4], 1)
+    assert_eq(bytes[5], 2)
+    assert_eq(bytes[6], 170)
+    assert_eq(bytes[7], 187)
+
+    match buffer.emit_u8(1) {
+        Ok(_) => assert_msg(false, "expected BufferLimit"),
+        Err(err) => assert(err == IsaError.BufferLimit),
+    }
+    assert_eq(buffer.len(), 8)
+
+    match CodeBuffer.with_capacity(-1) {
+        Ok(_) => assert_msg(false, "negative capacity must fail"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+}
+
+@test("labels are buffer-scoped and reject duplicate or foreign bindings")
+fn test_label_ownership() -> void {
+    let mut first = CodeBuffer.with_capacity(16) catch {
+        assert_msg(false, "first buffer")
+        return
+    }
+    let mut second = CodeBuffer.with_capacity(16) catch {
+        assert_msg(false, "second buffer")
+        return
+    }
+    let local = first.new_label()
+    let foreign = second.new_label()
+    assert(first.buffer_id() != second.buffer_id())
+
+    match first.bind_label(foreign) {
+        Ok(_) => assert_msg(false, "foreign bind must fail"),
+        Err(err) => assert(err == IsaError.InvalidLabel),
+    }
+    match first.fixup_label(0, RelocationKind.B26, foreign, 0) {
+        Ok(_) => assert_msg(false, "foreign fixup must fail"),
+        Err(err) => assert(err == IsaError.InvalidLabel),
+    }
+
+    assert(first.bind_label(local).is_ok())
+    match first.bind_label(local) {
+        Ok(_) => assert_msg(false, "duplicate bind must fail"),
+        Err(err) => assert(err == IsaError.InvalidLabel),
+    }
+}
+
+@test("AArch64 branch and ADR relocations resolve forward, backward, and overflow")
+fn test_aarch64_relocations() -> void {
+    let mut forward = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "forward buffer")
+        return
+    }
+    let target = forward.new_label()
+    assert(forward.emit_u32_le(0x14000000).is_ok())
+    assert(forward.fixup_label(0, RelocationKind.B26, target, 0).is_ok())
+    assert(forward.bind_label(target).is_ok())
+    let forward_image = forward.finish() catch {
+        assert_msg(false, "forward finish")
+        return
+    }
+    assert(forward_image.is_fully_resolved())
+    assert_eq(forward_image.relocation_count(), 0)
+    assert_eq(forward_image.bytes()[0], 1)
+    assert_eq(forward_image.bytes()[1], 0)
+    assert_eq(forward_image.bytes()[2], 0)
+    assert_eq(forward_image.bytes()[3], 20)
+
+    let mut backward = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "backward buffer")
+        return
+    }
+    let back_target = backward.new_label()
+    assert(backward.bind_label(back_target).is_ok())
+    assert(backward.emit_zeroes(4).is_ok())
+    assert(backward.emit_u32_le(0x14000000).is_ok())
+    assert(backward.fixup_label(4, RelocationKind.B26, back_target, 0).is_ok())
+    let backward_image = backward.finish() catch {
+        assert_msg(false, "backward finish")
+        return
+    }
+    assert_eq(backward_image.bytes()[4], 255)
+    assert_eq(backward_image.bytes()[5], 255)
+    assert_eq(backward_image.bytes()[6], 255)
+    assert_eq(backward_image.bytes()[7], 23)
+
+    let mut conditional = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "conditional buffer")
+        return
+    }
+    let cond_target = conditional.new_label()
+    assert(conditional.emit_u32_le(0x54000000).is_ok())
+    assert(conditional.fixup_label(0, RelocationKind.B19, cond_target, 0).is_ok())
+    assert(conditional.bind_label(cond_target).is_ok())
+    let cond_image = conditional.finish() catch {
+        assert_msg(false, "conditional finish")
+        return
+    }
+    assert_eq(cond_image.bytes()[0], 32)
+    assert_eq(cond_image.bytes()[1], 0)
+    assert_eq(cond_image.bytes()[2], 0)
+    assert_eq(cond_image.bytes()[3], 84)
+
+    let mut adr = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "adr buffer")
+        return
+    }
+    let adr_target = adr.new_label()
+    assert(adr.emit_u32_le(0x10000000).is_ok())
+    assert(adr.fixup_label(0, RelocationKind.ADR21, adr_target, 0).is_ok())
+    assert(adr.bind_label(adr_target).is_ok())
+    let adr_image = adr.finish() catch {
+        assert_msg(false, "adr finish")
+        return
+    }
+    assert_eq(adr_image.bytes()[0], 32)
+    assert_eq(adr_image.bytes()[3], 16)
+
+    let mut adrp = CodeBuffer.with_capacity(5000) catch {
+        assert_msg(false, "adrp buffer")
+        return
+    }
+    let page_target = adrp.new_label()
+    assert(adrp.emit_u32_le(0x90000000).is_ok())
+    assert(adrp.emit_zeroes(4092).is_ok())
+    assert(adrp.bind_label(page_target).is_ok())
+    assert(adrp.fixup_label(0, RelocationKind.ADRP21, page_target, 0).is_ok())
+    let adrp_image = adrp.finish() catch {
+        assert_msg(false, "adrp finish")
+        return
+    }
+    assert_eq(adrp_image.bytes()[0], 0)
+    assert_eq(adrp_image.bytes()[3], 176)
+
+    let mut overflow = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "overflow buffer")
+        return
+    }
+    let overflow_target = overflow.new_label()
+    assert(overflow.emit_u32_le(0x14000000).is_ok())
+    assert(overflow.fixup_label(0, RelocationKind.B26, overflow_target, MAX_I64).is_ok())
+    assert(overflow.bind_label(overflow_target).is_ok())
+    match overflow.finish() {
+        Ok(_) => assert_msg(false, "expected RelocationOverflow"),
+        Err(err) => assert(err == IsaError.RelocationOverflow),
+    }
+
+    let mut unresolved = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "unresolved buffer")
+        return
+    }
+    let unresolved_target = unresolved.new_label()
+    assert(unresolved.emit_u32_le(0x14000000).is_ok())
+    assert(unresolved.fixup_label(0, RelocationKind.B26, unresolved_target, 0).is_ok())
+    match unresolved.finish() {
+        Ok(_) => assert_msg(false, "expected UnresolvedLabel"),
+        Err(err) => assert(err == IsaError.UnresolvedLabel),
+    }
+}
+
+@test("x86 rel32 fixups and absolute image resolution are checked")
+fn test_x86_and_absolute_relocations() -> void {
+    let mut relative = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "rel32 buffer")
+        return
+    }
+    let target = relative.new_label()
+    assert(relative.bind_label(target).is_ok())
+    assert(relative.emit_zeroes(10).is_ok())
+    assert(relative.emit_u8(232).is_ok())
+    assert(relative.emit_u32_le(0).is_ok())
+    assert(relative.fixup_label(11, RelocationKind.Rel32, target, 0).is_ok())
+    let relative_image = relative.finish() catch {
+        assert_msg(false, "rel32 finish")
+        return
+    }
+    let bytes = relative_image.bytes()
+    assert_eq(bytes[11], 241)
+    assert_eq(bytes[12], 255)
+    assert_eq(bytes[13], 255)
+    assert_eq(bytes[14], 255)
+
+    let mut absolute = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "absolute buffer")
+        return
+    }
+    assert(absolute.emit_u64_le(0).is_ok())
+    let absolute_target = absolute.new_label()
+    assert(absolute.bind_label(absolute_target).is_ok())
+    assert(absolute.add_relocation(Relocation.new(
+        0,
+        RelocationKind.Abs64,
+        RelocTarget.Label(absolute_target),
+        0,
+    )).is_ok())
+    let absolute_image = absolute.finish_at(4096) catch {
+        assert_msg(false, "absolute finish")
+        return
+    }
+    assert_eq(absolute_image.base_address(), 4096)
+    assert_eq(absolute_image.bytes()[0], 8)
+    assert_eq(absolute_image.bytes()[1], 16)
+    assert_eq(absolute_image.bytes()[2], 0)
+    assert_eq(absolute_image.bytes()[3], 0)
+
+    let mut symbol = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "symbol buffer")
+        return
+    }
+    assert(symbol.emit_u8(232).is_ok())
+    assert(symbol.emit_u32_le(0).is_ok())
+    assert(symbol.add_relocation(Relocation.new(
+        1,
+        RelocationKind.Rel32,
+        RelocTarget.Symbol(7),
+        0,
+    )).is_ok())
+    let symbol_image = symbol.finish() catch {
+        assert_msg(false, "symbol finish")
+        return
+    }
+    assert(!symbol_image.is_fully_resolved())
+    assert_eq(symbol_image.relocation_count(), 1)
+
+    let mut relocatable = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "relocatable buffer")
+        return
+    }
+    let reloc_label = relocatable.new_label()
+    assert(relocatable.emit_u32_le(0x14000000).is_ok())
+    assert(relocatable.fixup_label(0, RelocationKind.B26, reloc_label, 0).is_ok())
+    assert(relocatable.bind_label(reloc_label).is_ok())
+    let relocatable_image = relocatable.finish_relocatable() catch {
+        assert_msg(false, "relocatable finish")
+        return
+    }
+    assert(relocatable_image.is_relocatable())
+    assert_eq(relocatable_image.relocation_count(), 1)
+    assert_eq(relocatable_image.label_count(), 1)
+    assert_eq(relocatable_image.label_offset(reloc_label), Some(4))
+    assert_eq(relocatable_image.label_offset_by_id(reloc_label.id()), Some(4))
+    assert_eq(relocatable_image.bytes()[0], 0)
+    assert_eq(relocatable_image.bytes()[3], 20)
+
+    // Placement-dependent images (`Abs64` of local label) are flagged explicitly.
+    let mut abs_buf = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "abs buffer")
+        return
+    }
+    let abs_label = abs_buf.new_label()
+    assert(abs_buf.emit_relocation(RelocationKind.Abs64, RelocTarget.Label(abs_label), 0).is_ok())
+    assert(abs_buf.bind_label(abs_label).is_ok())
+    let abs_image = abs_buf.finish() catch {
+        assert_msg(false, "abs finish")
+        return
+    }
+    assert(abs_image.is_fully_resolved())
+    assert(abs_image.is_placement_dependent())
+    assert_eq(abs_image.base_address(), 0)
+    assert_eq(abs_image.bytes()[0], 8)
+
+    // Failed emit_relocation leaves bytes and relocation count unchanged.
+    let mut tiny = CodeBuffer.with_capacity(3) catch {
+        assert_msg(false, "tiny buffer")
+        return
+    }
+    let tiny_label = tiny.new_label()
+    match tiny.emit_relocation(RelocationKind.Rel32, RelocTarget.Label(tiny_label), 0) {
+        Ok(_) => assert_msg(false, "emit_relocation must fail on undersized buffer"),
+        Err(err) => assert(err == IsaError.BufferLimit),
+    }
+    assert_eq(tiny.len(), 0)
+    assert_eq(tiny.relocation_count(), 0)
+}
+
+@test("PC tables validate monotonic offsets and bounded lookup")
+fn test_pc_table() -> void {
+    let mut table = PcTable.new()
+    assert(table.push(0, 10).is_ok())
+    assert(table.push(8, 20).is_ok())
+    assert(table.push(16, 30).is_ok())
+    assert(table.validate().is_ok())
+    assert_eq(table.lookup_exact(8).is_some(), true)
+    assert_eq(table.metadata_at(12), Some(20))
+    assert(table.lookup_exact(4).is_none())
+    assert(table.validate_for_code_size(17).is_ok())
+    match table.validate_for_code_size(16) {
+        Ok(_) => assert_msg(false, "offset 16 must be out of bounds"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+    match table.push(16, 40) {
+        Ok(_) => assert_msg(false, "duplicate offset must fail"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+    match table.push(12, 40) {
+        Ok(_) => assert_msg(false, "decreasing offset must fail"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+    let mut bounded = PcTable.with_code_size(32)
+    match bounded.push(32, 1) {
+        Ok(_) => assert_msg(false, "bounded offset must fail"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+}
+
+@test("frame layouts reject invalid alignment, bounds, and overlap")
+fn test_frame_layout() -> void {
+    let mut layout = FrameLayout.new(64, 16) catch {
+        assert_msg(false, "frame layout")
+        return
+    }
+    assert_eq(layout.frame_size, 64)
+    assert(layout.validate().is_ok())
+    match FrameLayout.new(64, 0) {
+        Ok(_) => assert_msg(false, "zero alignment"),
+        Err(err) => assert(err == IsaError.InvalidAlignment),
+    }
+    match FrameLayout.new(64, 12) {
+        Ok(_) => assert_msg(false, "non-power-of-two alignment"),
+        Err(err) => assert(err == IsaError.InvalidAlignment),
+    }
+    match FrameLayout.new(65, 16) {
+        Ok(_) => assert_msg(false, "unaligned frame size"),
+        Err(err) => assert(err == IsaError.InvalidAlignment),
+    }
+    let areas = FrameLayout.with_areas(64, 16, 0, 32, 32, 32) catch {
+        assert_msg(false, "non-overlapping areas")
+        return
+    }
+    assert(areas.validate().is_ok())
+    match FrameLayout.with_areas(64, 16, 0, 40, 32, 8) {
+        Ok(_) => assert_msg(false, "overlap must fail"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+    match FrameLayout.with_areas(32, 16, 0, 8, 24, 16) {
+        Ok(_) => assert_msg(false, "out of bounds must fail"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+    layout.frame_size = 64
+    assert_eq(layout.frame_size, 64)
+}
+
+@test("stack maps enforce sorted slots and location bounds")
+fn test_stack_map() -> void {
+    let mut map = StackMap.new(4, 2)
+    assert(map.push(0, MachineLocation.Register(0)).is_ok())
+    assert(map.push(2, MachineLocation.FrameSlot(1)).is_ok())
+    assert(map.push(5, MachineLocation.StackSlot(3)).is_ok())
+    assert(map.validate().is_ok())
+    assert(map.lookup(2) == Some(MachineLocation.FrameSlot(1)))
+    assert(map.lookup(4).is_none())
+    assert(map.validate_for_code_size(5).is_ok())
+    match map.validate_for_code_size(4) {
+        Ok(_) => assert_msg(false, "pc offset must be bounded"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+    match map.push(2, MachineLocation.Constant(1)) {
+        Ok(_) => assert_msg(false, "duplicate slot must fail"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+    match map.push(6, MachineLocation.Register(256)) {
+        Ok(_) => assert_msg(false, "register bound must fail"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+}
+
+@test("unwind records validate PC monotonicity and frame offsets")
+fn test_unwind_records() -> void {
+    let record = UnwindRecord.new(0, 32) catch {
+        assert_msg(false, "leaf record")
+        return
+    }
+    assert(record.contains(0))
+    assert(record.contains(31))
+    assert(!record.contains(32))
+    assert(record.validate_for_code_size(32).is_ok())
+    assert(UnwindRecord.validate_sequence([record]).is_ok())
+
+    let full = UnwindRecord.with_offsets(0, 32, 32, 24, 16) catch {
+        assert_msg(false, "full record")
+        return
+    }
+    assert(full.validate().is_ok())
+    match UnwindRecord.new(16, 16) {
+        Ok(_) => assert_msg(false, "empty PC range"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+    match UnwindRecord.with_offsets(0, 32, 34, 24, 16) {
+        Ok(_) => assert_msg(false, "unaligned CFA"),
+        Err(err) => assert(err == IsaError.InvalidAlignment),
+    }
+    match UnwindRecord.with_offsets(0, 32, 32, 32, 16) {
+        Ok(_) => assert_msg(false, "saved offset outside frame"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+    match UnwindRecord.with_offsets(0, 32, 32, 16, 16) {
+        Ok(_) => assert_msg(false, "duplicate saved slots"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+    let next = UnwindRecord.new(32, 48) catch {
+        assert_msg(false, "next record")
+        return
+    }
+    assert(UnwindRecord.validate_sequence([record, next]).is_ok())
+    let overlapping = UnwindRecord.new(24, 48) catch {
+        assert_msg(false, "overlap record")
+        return
+    }
+    match UnwindRecord.validate_sequence([record, overlapping]) {
+        Ok(_) => assert_msg(false, "overlap must fail"),
+        Err(err) => assert(err == IsaError.InvalidMetadata),
+    }
+}

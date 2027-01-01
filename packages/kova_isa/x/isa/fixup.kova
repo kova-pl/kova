@@ -1,0 +1,313 @@
+//! L1 allocation-free machine-level fixup arithmetic and instruction-word patching.
+//!
+//! Container formats (ELF64, Mach-O, COFF) stay strictly in the compiler's
+//! `direct_common` / `opt` layers; this module handles only architecture bit-fields,
+//! range/alignment checks, and PC/page-relative displacements.
+
+package x.isa
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum RelocationKind {
+    Abs8,
+    Abs16,
+    Abs32,
+    Abs64,
+    Rel32,
+    RipRel32,
+    B26,
+    B19,
+    B14,
+    ADR21,
+    ADRP21,
+    PageOff12,
+}
+
+impl RelocationKind {
+    @no_alloc
+    @no_suspend
+    pub fn size_bytes(self) -> i64 {
+        return match self {
+            RelocationKind.Abs8 => 1,
+            RelocationKind.Abs16 => 2,
+            RelocationKind.Abs32 => 4,
+            RelocationKind.Abs64 => 8,
+            RelocationKind.Rel32 => 4,
+            RelocationKind.RipRel32 => 4,
+            RelocationKind.B26 => 4,
+            RelocationKind.B19 => 4,
+            RelocationKind.B14 => 4,
+            RelocationKind.ADR21 => 4,
+            RelocationKind.ADRP21 => 4,
+            RelocationKind.PageOff12 => 4,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_aarch64(self) -> bool {
+        return match self {
+            RelocationKind.B26 => true,
+            RelocationKind.B19 => true,
+            RelocationKind.B14 => true,
+            RelocationKind.ADR21 => true,
+            RelocationKind.ADRP21 => true,
+            RelocationKind.PageOff12 => true,
+            _ => false,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_relative(self) -> bool {
+        return match self {
+            RelocationKind.Rel32 => true,
+            RelocationKind.RipRel32 => true,
+            RelocationKind.B26 => true,
+            RelocationKind.B19 => true,
+            RelocationKind.B14 => true,
+            RelocationKind.ADR21 => true,
+            RelocationKind.ADRP21 => true,
+            _ => false,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_absolute(self) -> bool {
+        return match self {
+            RelocationKind.Abs8 => true,
+            RelocationKind.Abs16 => true,
+            RelocationKind.Abs32 => true,
+            RelocationKind.Abs64 => true,
+            _ => false,
+        }
+    }
+}
+
+@no_alloc
+@no_suspend
+pub fn fixup_a64_b26(word: u32, pc: u64, target: u64) -> Result[u32, EncError] {
+    let delta = enc_signed_diff_u64(target, pc)?
+    if (delta % 4) != 0 {
+        return Err(EncError.InvalidAlignment)
+    }
+    let immediate = delta / 4
+    if immediate < -33554432 || immediate > 33554431 {
+        return Err(EncError.RelocationOverflow)
+    }
+    let bits = i64_to_u32(immediate) & 0x03ffffff
+    return Ok((word & 0xfc000000) | bits)
+}
+
+@no_alloc
+@no_suspend
+pub fn fixup_a64_b19(word: u32, pc: u64, target: u64) -> Result[u32, EncError] {
+    let delta = enc_signed_diff_u64(target, pc)?
+    if (delta % 4) != 0 {
+        return Err(EncError.InvalidAlignment)
+    }
+    let immediate = delta / 4
+    if immediate < -262144 || immediate > 262143 {
+        return Err(EncError.RelocationOverflow)
+    }
+    let bits = (i64_to_u32(immediate) & 0x0007ffff) << 5
+    return Ok((word & 0xff00001f) | bits)
+}
+
+@no_alloc
+@no_suspend
+pub fn fixup_a64_b14(word: u32, pc: u64, target: u64) -> Result[u32, EncError] {
+    let delta = enc_signed_diff_u64(target, pc)?
+    if (delta % 4) != 0 {
+        return Err(EncError.InvalidAlignment)
+    }
+    let immediate = delta / 4
+    if immediate < -8192 || immediate > 8191 {
+        return Err(EncError.RelocationOverflow)
+    }
+    let bits = (i64_to_u32(immediate) & 0x00003fff) << 5
+    return Ok((word & 0xfff8001f) | bits)
+}
+
+@no_alloc
+@no_suspend
+pub fn fixup_a64_adr21(word: u32, pc: u64, target: u64) -> Result[u32, EncError] {
+    let delta = enc_signed_diff_u64(target, pc)?
+    if delta < -1048576 || delta > 1048575 {
+        return Err(EncError.RelocationOverflow)
+    }
+    let imm = i64_to_u32(delta) & 0x001fffff
+    let immlo = imm & 3
+    let immhi = (imm >> 2) & 0x0007ffff
+    return Ok((word & 0x9f00001f) | (immlo << 29) | (immhi << 5))
+}
+
+@no_alloc
+@no_suspend
+pub fn fixup_a64_adrp21(word: u32, pc: u64, target: u64) -> Result[u32, EncError] {
+    let pc_page = pc >> 12
+    let target_page = target >> 12
+    let page_delta = enc_signed_diff_u64(target_page, pc_page)?
+    if page_delta < -1048576 || page_delta > 1048575 {
+        return Err(EncError.RelocationOverflow)
+    }
+    let imm = i64_to_u32(page_delta) & 0x001fffff
+    let immlo = imm & 3
+    let immhi = (imm >> 2) & 0x0007ffff
+    return Ok((word & 0x9f00001f) | (immlo << 29) | (immhi << 5))
+}
+
+/// Patch AArch64 unsigned 12-bit page offset (`ADD` shift=0, `LDR X` shift=3, etc.).
+@no_alloc
+@no_suspend
+pub fn fixup_a64_page_off12(word: u32, target: u64, shift: u32) -> Result[u32, EncError] {
+    if shift > 4 {
+        return Err(EncError.InvalidOperand)
+    }
+    let page_off = target & 0xfff
+    let mask = ((1 as u64) << (shift as u64)) - 1
+    if (page_off & mask) != 0 {
+        return Err(EncError.InvalidAlignment)
+    }
+    let scaled = ((page_off >> (shift as u64)) & 0xfff) as u32
+    return Ok((word & 0xffc003ff) | (scaled << 10))
+}
+
+/// Compute x86-64 `Rel32` displacement relative to the end of the 4-byte field (`pc + 4`).
+@no_alloc
+@no_suspend
+pub fn fixup_x64_rel32(pc: u64, target: u64) -> Result[u32, EncError] {
+    let next_pc = enc_checked_add_u64(pc, 4, EncError.RelocationOverflow)?
+    let delta = enc_signed_diff_u64(target, next_pc)?
+    if delta < -2147483648 || delta > 2147483647 {
+        return Err(EncError.RelocationOverflow)
+    }
+    return Ok(i64_to_u32(delta))
+}
+
+/// Compute x86-64 `RipRel32` displacement relative to the end of the 4-byte field (`pc + 4`).
+@no_alloc
+@no_suspend
+pub fn fixup_x64_riprel32(pc: u64, target: u64) -> Result[u32, EncError] {
+    return fixup_x64_rel32(pc, target)
+}
+
+@no_alloc
+@no_suspend
+pub fn fixup_abs8(target: u64) -> Result[u8, EncError] {
+    if target > 255 {
+        return Err(EncError.RelocationOverflow)
+    }
+    return Ok(target as u8)
+}
+
+@no_alloc
+@no_suspend
+pub fn fixup_abs16(target: u64) -> Result[u16, EncError] {
+    if target > 65535 {
+        return Err(EncError.RelocationOverflow)
+    }
+    return Ok(target as u16)
+}
+
+@no_alloc
+@no_suspend
+pub fn fixup_abs32(target: u64) -> Result[u32, EncError] {
+    if target > 4294967295 {
+        return Err(EncError.RelocationOverflow)
+    }
+    return Ok(target as u32)
+}
+
+@no_alloc
+@no_suspend
+pub fn fixup_abs64(target: u64) -> u64 {
+    return target
+}
+
+/// Unified pure 32-bit word patcher for all relative and page-offset fixup kinds.
+@no_alloc
+@no_suspend
+pub fn fixup_patch_relative_word(
+    word: u32,
+    kind: RelocationKind,
+    pc: u64,
+    target: u64,
+) -> Result[u32, EncError] {
+    return match kind {
+        RelocationKind.B26 => fixup_a64_b26(word, pc, target),
+        RelocationKind.B19 => fixup_a64_b19(word, pc, target),
+        RelocationKind.B14 => fixup_a64_b14(word, pc, target),
+        RelocationKind.ADR21 => fixup_a64_adr21(word, pc, target),
+        RelocationKind.ADRP21 => fixup_a64_adrp21(word, pc, target),
+        RelocationKind.PageOff12 => fixup_a64_page_off12(word, target, 0),
+        RelocationKind.Rel32 => fixup_x64_rel32(pc, target),
+        RelocationKind.RipRel32 => fixup_x64_riprel32(pc, target),
+        _ => Err(EncError.InvalidOperand),
+    }
+}
+
+/// Apply a checked relocation directly into a mutable byte slice at `offset`.
+@no_alloc
+@no_suspend
+pub fn fixup_apply_bytes(
+    bytes: []mut u8,
+    offset: i64,
+    kind: RelocationKind,
+    pc: u64,
+    target: u64,
+) -> Result[void, EncError] {
+    let width = kind.size_bytes()
+    if offset < 0 || bytes.len() < width || offset > bytes.len() - width {
+        return Err(EncError.InvalidOperand)
+    }
+    if kind.is_aarch64() && (offset % 4) != 0 {
+        return Err(EncError.InvalidAlignment)
+    }
+    if kind.is_absolute() {
+        return match kind {
+            RelocationKind.Abs8 => {
+                let v = fixup_abs8(target)?
+                bytes[offset] = v
+                return Ok(void)
+            },
+            RelocationKind.Abs16 => {
+                let v = fixup_abs16(target)?
+                bytes[offset] = (v & 255) as u8
+                bytes[offset + 1] = ((v >> 8) & 255) as u8
+                return Ok(void)
+            },
+            RelocationKind.Abs32 => {
+                let v = fixup_abs32(target)?
+                bytes[offset] = (v & 255) as u8
+                bytes[offset + 1] = ((v >> 8) & 255) as u8
+                bytes[offset + 2] = ((v >> 16) & 255) as u8
+                bytes[offset + 3] = ((v >> 24) & 255) as u8
+                return Ok(void)
+            },
+            RelocationKind.Abs64 => {
+                let v = fixup_abs64(target)
+                bytes[offset] = (v & 255) as u8
+                bytes[offset + 1] = ((v >> 8) & 255) as u8
+                bytes[offset + 2] = ((v >> 16) & 255) as u8
+                bytes[offset + 3] = ((v >> 24) & 255) as u8
+                bytes[offset + 4] = ((v >> 32) & 255) as u8
+                bytes[offset + 5] = ((v >> 40) & 255) as u8
+                bytes[offset + 6] = ((v >> 48) & 255) as u8
+                bytes[offset + 7] = ((v >> 56) & 255) as u8
+                return Ok(void)
+            },
+            _ => Err(EncError.InvalidOperand),
+        }
+    }
+    let word = (bytes[offset] as u32)
+        | ((bytes[offset + 1] as u32) << 8)
+        | ((bytes[offset + 2] as u32) << 16)
+        | ((bytes[offset + 3] as u32) << 24)
+    let patched = fixup_patch_relative_word(word, kind, pc, target)?
+    bytes[offset] = (patched & 255) as u8
+    bytes[offset + 1] = ((patched >> 8) & 255) as u8
+    bytes[offset + 2] = ((patched >> 16) & 255) as u8
+    bytes[offset + 3] = ((patched >> 24) & 255) as u8
+    return Ok(void)
+}

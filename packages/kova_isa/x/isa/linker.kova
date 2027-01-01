@@ -1,0 +1,1137 @@
+//! L3 reusable in-memory relocating linker and leased W^X executable publisher.
+//!
+//! Strictly OUTSIDE the Stage-1 L1 allowlist. Built on top of L1 `fixup.kova`
+//! + `metadata_types.kova`, L2 `core.kova`, and L3 `exec_mem.kova`.
+//!
+//! All symbol, import, and export names live inside contiguous `strtab: Vec[u8]`
+//! tables (ELF/Mach-O style), so every table entry is a compact `BitwiseCopy`
+//! POD struct with zero per-entry heap allocations.
+//!
+//! Lifecycle:
+//!   Validate -> Reserve -> Copy & Relocate (using final RX address) ->
+//!   Publish(RX) -> Lease (pinned refcount) -> Retire (Deferred while leased) ->
+//!   Drain (release pin -> safe reclamation).
+
+package x.isa
+
+import std.collections.{Vec}
+
+pub const EXEC_IMAGE_MAGIC: u64 = 0x4b4f5641494d4731 // "KOVAIMG1"
+pub const EXEC_IMAGE_VERSION: u32 = 1
+
+pub const IMAGE_FLAG_HAS_RODATA: u32 = 1
+pub const IMAGE_FLAG_ALLOW_SELF_HOST: u32 = 2
+
+pub const DEFAULT_MAX_IMAGE_BYTES: i64 = 16777216
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum LinkError {
+    InvalidMagic,
+    UnsupportedVersion,
+    TargetMismatch,
+    EmptyImage,
+    ImageTooLarge,
+    DigestMismatch,
+    DuplicateSymbol,
+    UnknownImport,
+    ImportSignatureMismatch,
+    NullImportAddress,
+    InvalidSectionOffset,
+    InvalidRelocation,
+    RelocationOverflow,
+    InvalidAlignment,
+    InvalidMetadata,
+    AlreadyRetired,
+    ExecMemoryFailed,
+    OutOfMemory,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum ImageSection {
+    Text,
+    Rodata,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum ImportKind {
+    PureHelper,
+    HostService,
+    ReadonlyData,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum ImageRelocTarget {
+    InternalSymbol(u32),
+    Import(u32),
+    TextOffset(u64),
+    RodataOffset(u64),
+    Absolute(u64),
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct ImageSymbol {
+    pub id: u32,
+    pub name_off: u32,
+    pub name_len: u32,
+    pub section: ImageSection,
+    pub offset: u64,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct ImageImport {
+    pub id: u32,
+    pub name_off: u32,
+    pub name_len: u32,
+    pub kind: ImportKind,
+    pub abi_signature: u64,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct ImageReloc {
+    pub section: ImageSection,
+    pub offset: u64,
+    pub kind: RelocationKind,
+    pub target: ImageRelocTarget,
+    pub addend: i64,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct ImageExport {
+    pub name_off: u32,
+    pub name_len: u32,
+    pub text_offset: u64,
+    pub abi_signature: u64,
+}
+
+pub struct ExecImage {
+    pub magic: u64,
+    pub version: u32,
+    pub target: Target,
+    pub flags: u32,
+    pub entry_offset: u64,
+    pub input_fingerprint: u64,
+    pub integrity_digest: u64,
+    pub strtab: Vec[u8],
+    pub text: Vec[u8],
+    pub rodata: Vec[u8],
+    pub symbols: Vec[ImageSymbol],
+    pub imports: Vec[ImageImport],
+    pub relocations: Vec[ImageReloc],
+    pub exports: Vec[ImageExport],
+    pub pc_entries: Vec[PcTableEntry],
+    pub unwind_records: Vec[UnwindRecord],
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct AllowedImport {
+    pub name_off: u32,
+    pub name_len: u32,
+    pub kind: ImportKind,
+    pub abi_signature: u64,
+    pub address: u64,
+}
+
+pub struct SymbolAllowlist {
+    strtab: Vec[u8],
+    entries: Vec[AllowedImport],
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct LinkPolicy {
+    pub max_image_bytes: i64,
+    pub require_host_target: bool,
+    pub require_valid_digest: bool,
+    pub require_non_empty_text: bool,
+}
+
+impl LinkPolicy {
+    @no_alloc
+    @no_suspend
+    pub fn fail_closed_default() -> LinkPolicy {
+        return LinkPolicy {
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+            require_host_target: true,
+            require_valid_digest: true,
+            require_non_empty_text: true,
+        }
+    }
+}
+
+@no_alloc
+@no_suspend
+fn strtab_span_valid(tab: []u8, off: u32, len: u32) -> bool {
+    let o = off as i64
+    let l = len as i64
+    return o >= 0 && l >= 0 && o <= tab.len() && l <= tab.len() - o
+}
+
+@no_alloc
+@no_suspend
+fn strtab_eq_slice(tab: []u8, off: u32, len: u32, name: []u8) -> bool {
+    if !strtab_span_valid(tab, off, len) {
+        return false
+    }
+    if (len as i64) != name.len() {
+        return false
+    }
+    let base = off as i64
+    let mut i: i64 = 0
+    while i < name.len() {
+        if tab[base + i] != name[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@no_alloc
+@no_suspend
+fn strtab_eq_tab(a_tab: []u8, a_off: u32, a_len: u32, b_tab: []u8, b_off: u32, b_len: u32) -> bool {
+    if !strtab_span_valid(a_tab, a_off, a_len) || !strtab_span_valid(b_tab, b_off, b_len) {
+        return false
+    }
+    if a_len != b_len {
+        return false
+    }
+    let ab = a_off as i64
+    let bb = b_off as i64
+    let n = a_len as i64
+    let mut i: i64 = 0
+    while i < n {
+        if a_tab[ab + i] != b_tab[bb + i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+impl SymbolAllowlist {
+    @no_alloc
+    @no_suspend
+    pub fn new() -> SymbolAllowlist {
+        return SymbolAllowlist {
+            strtab: Vec[u8].new(),
+            entries: Vec[AllowedImport].new(),
+        }
+    }
+
+    pub fn allow(
+        mut self,
+        name: String,
+        kind: ImportKind,
+        abi_signature: u64,
+        address: u64,
+    ) -> Result[void, LinkError] {
+        if address == 0 {
+            return Err(LinkError.NullImportAddress)
+        }
+        let name_bytes = name.as_bytes()
+        let tab = self.strtab.as_slice()
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let entry = self.entries.index_get(i)
+            if strtab_eq_slice(tab, entry.name_off, entry.name_len, name_bytes) {
+                return Err(LinkError.DuplicateSymbol)
+            }
+            i += 1
+        }
+        let off = self.strtab.len()
+        let len = name_bytes.len()
+        if off < 0 || len < 0 || off > 4294967295 || len > 4294967295 {
+            return Err(LinkError.ImageTooLarge)
+        }
+        self.strtab.try_reserve(len) catch {
+            return Err(LinkError.OutOfMemory)
+        }
+        self.entries.try_reserve(1) catch {
+            return Err(LinkError.OutOfMemory)
+        }
+        i = 0
+        while i < len {
+            self.strtab.push(name_bytes[i])
+            i += 1
+        }
+        self.entries.push(AllowedImport {
+            name_off: off as u32,
+            name_len: len as u32,
+            kind: kind,
+            abi_signature: abi_signature,
+            address: address,
+        })
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    fn resolve(self, imp_tab: []u8, imp: ImageImport) -> Result[u64, LinkError] {
+        let my_tab = self.strtab.as_slice()
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let entry = self.entries.index_get(i)
+            if strtab_eq_tab(my_tab, entry.name_off, entry.name_len, imp_tab, imp.name_off, imp.name_len) {
+                if entry.kind != imp.kind || entry.abi_signature != imp.abi_signature {
+                    return Err(LinkError.ImportSignatureMismatch)
+                }
+                if entry.address == 0 {
+                    return Err(LinkError.NullImportAddress)
+                }
+                return Ok(entry.address)
+            }
+            i += 1
+        }
+        return Err(LinkError.UnknownImport)
+    }
+}
+
+@no_alloc
+@no_suspend
+fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    let prime: u64 = 0x100000001b3
+    return (h ^ (b as u64)).wrapping_mul(prime)
+}
+
+@no_alloc
+@no_suspend
+fn fnv1a_u64(h: u64, v: u64) -> u64 {
+    let mut acc = h
+    acc = fnv1a_byte(acc, (v & 255) as u8)
+    acc = fnv1a_byte(acc, ((v >> 8) & 255) as u8)
+    acc = fnv1a_byte(acc, ((v >> 16) & 255) as u8)
+    acc = fnv1a_byte(acc, ((v >> 24) & 255) as u8)
+    acc = fnv1a_byte(acc, ((v >> 32) & 255) as u8)
+    acc = fnv1a_byte(acc, ((v >> 40) & 255) as u8)
+    acc = fnv1a_byte(acc, ((v >> 48) & 255) as u8)
+    acc = fnv1a_byte(acc, ((v >> 56) & 255) as u8)
+    return acc
+}
+
+@no_alloc
+@no_suspend
+fn fnv1a_strtab_span(h: u64, tab: []u8, off: u32, len: u32) -> u64 {
+    let mut acc = fnv1a_u64(h, len as u64)
+    if !strtab_span_valid(tab, off, len) {
+        return acc
+    }
+    let base = off as i64
+    let n = len as i64
+    let mut i: i64 = 0
+    while i < n {
+        acc = fnv1a_byte(acc, tab[base + i])
+        i += 1
+    }
+    return acc
+}
+
+@no_alloc
+@no_suspend
+fn target_tag(target: Target) -> u64 {
+    return match target {
+        Target.AArch64Darwin => 1,
+        Target.AArch64Linux => 2,
+        Target.X86_64Linux => 3,
+        Target.X86_64Windows => 4,
+    }
+}
+
+@no_alloc
+@no_suspend
+fn import_kind_tag(kind: ImportKind) -> u64 {
+    return match kind {
+        ImportKind.PureHelper => 1,
+        ImportKind.HostService => 2,
+        ImportKind.ReadonlyData => 3,
+    }
+}
+
+@no_alloc
+@no_suspend
+fn section_tag(section: ImageSection) -> u64 {
+    return match section {
+        ImageSection.Text => 1,
+        ImageSection.Rodata => 2,
+    }
+}
+
+@no_alloc
+@no_suspend
+fn reloc_kind_tag(kind: RelocationKind) -> u64 {
+    return match kind {
+        RelocationKind.Abs8 => 1,
+        RelocationKind.Abs16 => 2,
+        RelocationKind.Abs32 => 3,
+        RelocationKind.Abs64 => 4,
+        RelocationKind.Rel32 => 5,
+        RelocationKind.RipRel32 => 6,
+        RelocationKind.B26 => 7,
+        RelocationKind.B19 => 8,
+        RelocationKind.B14 => 9,
+        RelocationKind.ADR21 => 10,
+        RelocationKind.ADRP21 => 11,
+        RelocationKind.PageOff12 => 12,
+    }
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+pub fn host_target() -> Target {
+    return Target.AArch64Darwin
+}
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+pub fn host_target() -> Target {
+    return Target.AArch64Linux
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+pub fn host_target() -> Target {
+    return Target.X86_64Linux
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+pub fn host_target() -> Target {
+    return Target.X86_64Windows
+}
+
+@no_alloc
+@no_suspend
+fn align_up_16(value: i64) -> Result[i64, LinkError] {
+    if value < 0 {
+        return Err(LinkError.InvalidSectionOffset)
+    }
+    let rem = value % 16
+    if rem == 0 {
+        return Ok(value)
+    }
+    let extra = 16 - rem
+    if value > MAX_I64 - extra {
+        return Err(LinkError.ImageTooLarge)
+    }
+    return Ok(value + extra)
+}
+
+impl ExecImage {
+    @no_alloc
+    @no_suspend
+    pub fn new(target: Target, entry_offset: u64, input_fingerprint: u64) -> ExecImage {
+        return ExecImage {
+            magic: EXEC_IMAGE_MAGIC,
+            version: EXEC_IMAGE_VERSION,
+            target: target,
+            flags: 0,
+            entry_offset: entry_offset,
+            input_fingerprint: input_fingerprint,
+            integrity_digest: 0,
+            strtab: Vec[u8].new(),
+            text: Vec[u8].new(),
+            rodata: Vec[u8].new(),
+            symbols: Vec[ImageSymbol].new(),
+            imports: Vec[ImageImport].new(),
+            relocations: Vec[ImageReloc].new(),
+            exports: Vec[ImageExport].new(),
+            pc_entries: Vec[PcTableEntry].new(),
+            unwind_records: Vec[UnwindRecord].new(),
+        }
+    }
+
+    fn intern_name(mut self, name: String) -> Result[u64, LinkError] {
+        let bytes = name.as_bytes()
+        let off = self.strtab.len()
+        let len = bytes.len()
+        if off < 0 || len < 0 || off > 4294967295 || len > 4294967295 {
+            return Err(LinkError.ImageTooLarge)
+        }
+        self.strtab.try_reserve(len) catch {
+            return Err(LinkError.OutOfMemory)
+        }
+        let mut i: i64 = 0
+        while i < len {
+            self.strtab.push(bytes[i])
+            i += 1
+        }
+        return Ok(((off as u64) << 32) | (len as u64))
+    }
+
+    pub fn set_text(mut self, bytes: []u8) -> Result[void, LinkError] {
+        self.text.try_reserve(bytes.len()) catch {
+            return Err(LinkError.OutOfMemory)
+        }
+        let mut i: i64 = 0
+        while i < bytes.len() {
+            self.text.push(bytes[i])
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn set_rodata(mut self, bytes: []u8) -> Result[void, LinkError] {
+        self.rodata.try_reserve(bytes.len()) catch {
+            return Err(LinkError.OutOfMemory)
+        }
+        let mut i: i64 = 0
+        while i < bytes.len() {
+            self.rodata.push(bytes[i])
+            i += 1
+        }
+        if !self.rodata.is_empty() {
+            self.flags = self.flags | IMAGE_FLAG_HAS_RODATA
+        }
+        return Ok(void)
+    }
+
+    pub fn add_symbol(
+        mut self,
+        id: u32,
+        name: String,
+        section: ImageSection,
+        offset: u64,
+    ) -> Result[void, LinkError] {
+        self.symbols.try_reserve(1) catch { return Err(LinkError.OutOfMemory) }
+        let packed = self.intern_name(name)?
+        self.symbols.push(ImageSymbol {
+            id: id,
+            name_off: ((packed >> 32) & 0xffffffff) as u32,
+            name_len: (packed & 0xffffffff) as u32,
+            section: section,
+            offset: offset,
+        })
+        return Ok(void)
+    }
+
+    pub fn add_import(
+        mut self,
+        id: u32,
+        name: String,
+        kind: ImportKind,
+        abi_signature: u64,
+    ) -> Result[void, LinkError] {
+        self.imports.try_reserve(1) catch { return Err(LinkError.OutOfMemory) }
+        let packed = self.intern_name(name)?
+        self.imports.push(ImageImport {
+            id: id,
+            name_off: ((packed >> 32) & 0xffffffff) as u32,
+            name_len: (packed & 0xffffffff) as u32,
+            kind: kind,
+            abi_signature: abi_signature,
+        })
+        return Ok(void)
+    }
+
+    pub fn add_reloc(
+        mut self,
+        section: ImageSection,
+        offset: u64,
+        kind: RelocationKind,
+        target: ImageRelocTarget,
+        addend: i64,
+    ) -> Result[void, LinkError] {
+        self.relocations.try_reserve(1) catch { return Err(LinkError.OutOfMemory) }
+        self.relocations.push(ImageReloc {
+            section: section,
+            offset: offset,
+            kind: kind,
+            target: target,
+            addend: addend,
+        })
+        return Ok(void)
+    }
+
+    pub fn add_export(
+        mut self,
+        name: String,
+        text_offset: u64,
+        abi_signature: u64,
+    ) -> Result[void, LinkError] {
+        self.exports.try_reserve(1) catch { return Err(LinkError.OutOfMemory) }
+        let packed = self.intern_name(name)?
+        self.exports.push(ImageExport {
+            name_off: ((packed >> 32) & 0xffffffff) as u32,
+            name_len: (packed & 0xffffffff) as u32,
+            text_offset: text_offset,
+            abi_signature: abi_signature,
+        })
+        return Ok(void)
+    }
+
+    pub fn add_pc_entry(mut self, pc_offset: u64, metadata_id: u32) -> Result[void, LinkError] {
+        self.pc_entries.try_reserve(1) catch { return Err(LinkError.OutOfMemory) }
+        self.pc_entries.push(PcTableEntry { pc_offset: pc_offset, metadata_id: metadata_id })
+        return Ok(void)
+    }
+
+    pub fn add_unwind_record(mut self, record: UnwindRecord) -> Result[void, LinkError] {
+        self.unwind_records.try_reserve(1) catch { return Err(LinkError.OutOfMemory) }
+        self.unwind_records.push(record)
+        return Ok(void)
+    }
+
+    /// Compute deterministic FNV-1a 64-bit integrity digest over the full image.
+    @no_alloc
+    @no_suspend
+    pub fn compute_digest(self) -> u64 {
+        let tab = self.strtab.as_slice()
+        let mut h: u64 = 0xcbf29ce484222325
+        h = fnv1a_u64(h, self.magic)
+        h = fnv1a_u64(h, self.version as u64)
+        h = fnv1a_u64(h, target_tag(self.target))
+        h = fnv1a_u64(h, self.flags as u64)
+        h = fnv1a_u64(h, self.entry_offset)
+        h = fnv1a_u64(h, self.input_fingerprint)
+        h = fnv1a_u64(h, self.text.len() as u64)
+        let mut i: i64 = 0
+        while i < self.text.len() {
+            h = fnv1a_byte(h, self.text.index_get(i))
+            i += 1
+        }
+        h = fnv1a_u64(h, self.rodata.len() as u64)
+        i = 0
+        while i < self.rodata.len() {
+            h = fnv1a_byte(h, self.rodata.index_get(i))
+            i += 1
+        }
+        h = fnv1a_u64(h, self.symbols.len() as u64)
+        i = 0
+        while i < self.symbols.len() {
+            let sym = self.symbols.index_get(i)
+            h = fnv1a_u64(h, sym.id as u64)
+            h = fnv1a_strtab_span(h, tab, sym.name_off, sym.name_len)
+            h = fnv1a_u64(h, section_tag(sym.section))
+            h = fnv1a_u64(h, sym.offset)
+            i += 1
+        }
+        h = fnv1a_u64(h, self.imports.len() as u64)
+        i = 0
+        while i < self.imports.len() {
+            let imp = self.imports.index_get(i)
+            h = fnv1a_u64(h, imp.id as u64)
+            h = fnv1a_strtab_span(h, tab, imp.name_off, imp.name_len)
+            h = fnv1a_u64(h, import_kind_tag(imp.kind))
+            h = fnv1a_u64(h, imp.abi_signature)
+            i += 1
+        }
+        h = fnv1a_u64(h, self.relocations.len() as u64)
+        i = 0
+        while i < self.relocations.len() {
+            let rel = self.relocations.index_get(i)
+            h = fnv1a_u64(h, section_tag(rel.section))
+            h = fnv1a_u64(h, rel.offset)
+            h = fnv1a_u64(h, reloc_kind_tag(rel.kind))
+            h = fnv1a_u64(h, i64_to_u64(rel.addend))
+            match rel.target {
+                ImageRelocTarget.InternalSymbol(id) => {
+                    h = fnv1a_u64(h, 1)
+                    h = fnv1a_u64(h, id as u64)
+                },
+                ImageRelocTarget.Import(id) => {
+                    h = fnv1a_u64(h, 2)
+                    h = fnv1a_u64(h, id as u64)
+                },
+                ImageRelocTarget.TextOffset(off) => {
+                    h = fnv1a_u64(h, 3)
+                    h = fnv1a_u64(h, off)
+                },
+                ImageRelocTarget.RodataOffset(off) => {
+                    h = fnv1a_u64(h, 4)
+                    h = fnv1a_u64(h, off)
+                },
+                ImageRelocTarget.Absolute(addr) => {
+                    h = fnv1a_u64(h, 5)
+                    h = fnv1a_u64(h, addr)
+                },
+            }
+            i += 1
+        }
+        h = fnv1a_u64(h, self.exports.len() as u64)
+        i = 0
+        while i < self.exports.len() {
+            let exp = self.exports.index_get(i)
+            h = fnv1a_strtab_span(h, tab, exp.name_off, exp.name_len)
+            h = fnv1a_u64(h, exp.text_offset)
+            h = fnv1a_u64(h, exp.abi_signature)
+            i += 1
+        }
+        return h
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn seal_digest(mut self) -> u64 {
+        let digest = self.compute_digest()
+        self.integrity_digest = digest
+        return digest
+    }
+
+    fn find_symbol_index(self, id: u32) -> Option[i64] {
+        let mut i: i64 = 0
+        while i < self.symbols.len() {
+            if self.symbols.index_get(i).id == id {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    fn find_import_index(self, id: u32) -> Option[i64] {
+        let mut i: i64 = 0
+        while i < self.imports.len() {
+            if self.imports.index_get(i).id == id {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn validate(self, policy: LinkPolicy) -> Result[void, LinkError] {
+        if self.magic != EXEC_IMAGE_MAGIC {
+            return Err(LinkError.InvalidMagic)
+        }
+        if self.version != EXEC_IMAGE_VERSION {
+            return Err(LinkError.UnsupportedVersion)
+        }
+        if policy.require_host_target && self.target != host_target() {
+            return Err(LinkError.TargetMismatch)
+        }
+        let text_len = self.text.len()
+        let rodata_len = self.rodata.len()
+        if policy.require_non_empty_text && text_len <= 0 {
+            return Err(LinkError.EmptyImage)
+        }
+        let rodata_off = align_up_16(text_len)?
+        if rodata_len > MAX_I64 - rodata_off {
+            return Err(LinkError.ImageTooLarge)
+        }
+        let total = rodata_off + rodata_len
+        if total > policy.max_image_bytes {
+            return Err(LinkError.ImageTooLarge)
+        }
+        if self.entry_offset >= text_len as u64 {
+            return Err(LinkError.InvalidSectionOffset)
+        }
+        if policy.require_valid_digest {
+            let expected = self.compute_digest()
+            if self.integrity_digest != expected {
+                return Err(LinkError.DigestMismatch)
+            }
+        }
+        let tab = self.strtab.as_slice()
+        // Validate symbol bounds, strtab spans, and ID uniqueness.
+        let mut i: i64 = 0
+        while i < self.symbols.len() {
+            let sym = self.symbols.index_get(i)
+            if !strtab_span_valid(tab, sym.name_off, sym.name_len) {
+                return Err(LinkError.InvalidMetadata)
+            }
+            let sec_len = match sym.section {
+                ImageSection.Text => text_len as u64,
+                ImageSection.Rodata => rodata_len as u64,
+            }
+            if sym.offset > sec_len {
+                return Err(LinkError.InvalidSectionOffset)
+            }
+            let mut j = i + 1
+            while j < self.symbols.len() {
+                if self.symbols.index_get(j).id == sym.id {
+                    return Err(LinkError.DuplicateSymbol)
+                }
+                j += 1
+            }
+            i += 1
+        }
+        // Validate import strtab spans and ID uniqueness.
+        i = 0
+        while i < self.imports.len() {
+            let imp = self.imports.index_get(i)
+            if !strtab_span_valid(tab, imp.name_off, imp.name_len) {
+                return Err(LinkError.InvalidMetadata)
+            }
+            let mut j = i + 1
+            while j < self.imports.len() {
+                if self.imports.index_get(j).id == imp.id {
+                    return Err(LinkError.DuplicateSymbol)
+                }
+                j += 1
+            }
+            i += 1
+        }
+        // Validate export bounds, strtab spans, and name uniqueness.
+        i = 0
+        while i < self.exports.len() {
+            let exp = self.exports.index_get(i)
+            if !strtab_span_valid(tab, exp.name_off, exp.name_len) {
+                return Err(LinkError.InvalidMetadata)
+            }
+            if exp.text_offset >= text_len as u64 {
+                return Err(LinkError.InvalidSectionOffset)
+            }
+            let mut j = i + 1
+            while j < self.exports.len() {
+                let other = self.exports.index_get(j)
+                if strtab_eq_tab(tab, other.name_off, other.name_len, tab, exp.name_off, exp.name_len) {
+                    return Err(LinkError.DuplicateSymbol)
+                }
+                j += 1
+            }
+            i += 1
+        }
+        // Validate PC table monotonicity and bounds.
+        let mut prev_pc: u64 = 0
+        i = 0
+        while i < self.pc_entries.len() {
+            let entry = self.pc_entries.index_get(i)
+            if i > 0 && entry.pc_offset <= prev_pc {
+                return Err(LinkError.InvalidMetadata)
+            }
+            if entry.pc_offset >= text_len as u64 {
+                return Err(LinkError.InvalidMetadata)
+            }
+            prev_pc = entry.pc_offset
+            i += 1
+        }
+        // Validate unwind records via L1 `metadata_types.kova`.
+        if !self.unwind_records.is_empty() {
+            let seq_ok = UnwindRecord.validate_sequence(self.unwind_records.as_slice())
+            if seq_ok.is_err() {
+                return Err(LinkError.InvalidMetadata)
+            }
+            i = 0
+            while i < self.unwind_records.len() {
+                if self.unwind_records.index_get(i).pc_end > text_len as u64 {
+                    return Err(LinkError.InvalidMetadata)
+                }
+                i += 1
+            }
+        }
+        return Ok(void)
+    }
+}
+
+/// Active execution lease holding a pinned `ExecEntry` inside `ExecSlab`.
+/// Pages are guaranteed NOT to be reclaimed until `retire()` AND `drain()`
+/// (or `Drop`) have completed.
+@unique
+pub struct PublishedCodeLease {
+    published: PublishedCode,
+    entry: ExecEntry,
+    entry_address: u64,
+    text_len: i64,
+    rodata_offset: i64,
+    rodata_len: i64,
+    digest: u64,
+    retired: bool,
+}
+
+impl PublishedCodeLease {
+    @no_alloc
+    @no_suspend
+    pub fn published(self) -> PublishedCode {
+        return self.published
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn base_address(self) -> u64 {
+        return self.published.address()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn entry_address(self) -> u64 {
+        return self.entry_address
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn text_len(self) -> i64 {
+        return self.text_len
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn rodata_address(self) -> u64 {
+        return self.published.address() + (self.rodata_offset as u64)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn rodata_len(self) -> i64 {
+        return self.rodata_len
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn digest(self) -> u64 {
+        return self.digest
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_retired(self) -> bool {
+        return self.retired
+    }
+
+    pub fn call0_i64(self) -> i64 {
+        let raw = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](self.entry_address)) }
+        let entry = unsafe { builtin.bitcast[extern "C" fn() -> i64](raw) }
+        return unsafe { entry() }
+    }
+
+    pub fn call1_i64(self, a: i64) -> i64 {
+        let raw = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](self.entry_address)) }
+        let entry = unsafe { builtin.bitcast[extern "C" fn(i64) -> i64](raw) }
+        return unsafe { entry(a) }
+    }
+
+    pub fn call2_i64(self, a: i64, b: i64) -> i64 {
+        let raw = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](self.entry_address)) }
+        let entry = unsafe { builtin.bitcast[extern "C" fn(i64, i64) -> i64](raw) }
+        return unsafe { entry(a, b) }
+    }
+
+    pub fn call3_i64(self, a: i64, b: i64, c: i64) -> i64 {
+        let raw = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](self.entry_address)) }
+        let entry = unsafe { builtin.bitcast[extern "C" fn(i64, i64, i64) -> i64](raw) }
+        return unsafe { entry(a, b, c) }
+    }
+
+    /// Retire this publication from `slab`. While this lease is still alive and
+    /// pinned, `ExecSlab` returns `RetireOutcome.Deferred` and does NOT reclaim
+    /// the backing pages until `drain()` drops the lease pin.
+    pub fn retire(mut self, mut slab: ExecSlab) -> Result[RetireOutcome, LinkError] {
+        if self.retired {
+            return Err(LinkError.AlreadyRetired)
+        }
+        let outcome = slab.retire(self.published) catch {
+            return Err(LinkError.ExecMemoryFailed)
+        }
+        self.retired = true
+        return Ok(outcome)
+    }
+
+    /// Consume and drain the execution lease, dropping the pinned `ExecEntry`
+    /// so `ExecSlab` can safely reclaim retired pages.
+    pub fn drain(move self) -> void {
+        let _dropped = self
+    }
+}
+
+fn map_enc_link_error(err: EncError) -> LinkError {
+    return match err {
+        EncError.RelocationOverflow => LinkError.RelocationOverflow,
+        EncError.InvalidAlignment => LinkError.InvalidAlignment,
+        _ => LinkError.InvalidRelocation,
+    }
+}
+
+pub struct RelocLinker {
+    policy: LinkPolicy,
+}
+
+impl RelocLinker {
+    @no_alloc
+    @no_suspend
+    pub fn new(policy: LinkPolicy) -> RelocLinker {
+        return RelocLinker { policy: policy }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn default() -> RelocLinker {
+        return RelocLinker { policy: LinkPolicy.fail_closed_default() }
+    }
+
+    /// Fail-closed in-memory link and publish pipeline:
+    /// `Validate -> Reserve -> Copy & Relocate (final RX addr) -> Publish(RX) -> Lease`.
+    pub fn link_and_publish(
+        self,
+        mut slab: ExecSlab,
+        image: ExecImage,
+        allowlist: SymbolAllowlist,
+    ) -> Result[PublishedCodeLease, LinkError] {
+        // 1. Structural, target, bounds, digest, and metadata validation.
+        image.validate(self.policy)?
+
+        // 2. Fail-closed import resolution BEFORE touching executable memory.
+        let imp_tab = image.strtab.as_slice()
+        let mut resolved_imports = Vec[u64].new()
+        resolved_imports.try_reserve(image.imports.len()) catch {
+            return Err(LinkError.OutOfMemory)
+        }
+        let mut i: i64 = 0
+        while i < image.imports.len() {
+            let addr = allowlist.resolve(imp_tab, image.imports.index_get(i))?
+            resolved_imports.push(addr)
+            i += 1
+        }
+
+        // 3. Layout combined image `[text][align16 pad][rodata]`.
+        let text_len = image.text.len()
+        let rodata_offset = align_up_16(text_len)?
+        let rodata_len = image.rodata.len()
+        let total_len = rodata_offset + rodata_len
+        if total_len <= 0 {
+            return Err(LinkError.EmptyImage)
+        }
+
+        // 4. Reserve W^X pages in ExecSlab to obtain the final RX base address.
+        let reservation = slab.reserve(total_len) catch {
+            return Err(LinkError.ExecMemoryFailed)
+        }
+        let base_addr = reservation.address()
+
+        // 5. Build writable staging buffer and apply all relocations via L1 `fixup.kova`.
+        let mut staging = CodeBuffer.with_capacity(total_len) catch {
+            let _ = slab.cancel_reservation(reservation)
+            return Err(LinkError.OutOfMemory)
+        }
+        let copy_ok = staging.emit_bytes(image.text.as_slice())
+        if copy_ok.is_err() {
+            let _ = slab.cancel_reservation(reservation)
+            return Err(LinkError.OutOfMemory)
+        }
+        let pad_bytes = rodata_offset - text_len
+        if pad_bytes > 0 {
+            let pad_ok = staging.emit_zeroes(pad_bytes)
+            if pad_ok.is_err() {
+                let _ = slab.cancel_reservation(reservation)
+                return Err(LinkError.OutOfMemory)
+            }
+        }
+        if rodata_len > 0 {
+            let ro_ok = staging.emit_bytes(image.rodata.as_slice())
+            if ro_ok.is_err() {
+                let _ = slab.cancel_reservation(reservation)
+                return Err(LinkError.OutOfMemory)
+            }
+        }
+
+        i = 0
+        while i < image.relocations.len() {
+            let rel = image.relocations.index_get(i)
+            let sec_base: i64 = match rel.section {
+                ImageSection.Text => 0,
+                ImageSection.Rodata => rodata_offset,
+            }
+            let sec_len: u64 = match rel.section {
+                ImageSection.Text => text_len as u64,
+                ImageSection.Rodata => rodata_len as u64,
+            }
+            let rel_width = rel.kind.size_bytes() as u64
+            if rel.offset > sec_len || rel_width > sec_len - rel.offset {
+                let _ = slab.cancel_reservation(reservation)
+                return Err(LinkError.InvalidRelocation)
+            }
+            let patch_off = sec_base + (rel.offset as i64)
+            let pc_addr = enc_checked_add_u64(base_addr, patch_off as u64, EncError.RelocationOverflow) catch {
+                let _ = slab.cancel_reservation(reservation)
+                return Err(LinkError.RelocationOverflow)
+            }
+            let raw_target: u64 = match rel.target {
+                ImageRelocTarget.InternalSymbol(sym_id) => {
+                    let Some(sym_idx) = image.find_symbol_index(sym_id) else {
+                        let _ = slab.cancel_reservation(reservation)
+                        return Err(LinkError.InvalidRelocation)
+                    }
+                    let sym = image.symbols.index_get(sym_idx)
+                    let sym_sec_off: u64 = match sym.section {
+                        ImageSection.Text => 0,
+                        ImageSection.Rodata => rodata_offset as u64,
+                    }
+                    enc_checked_add_u64(
+                        base_addr,
+                        sym_sec_off + sym.offset,
+                        EncError.RelocationOverflow,
+                    ) catch {
+                        let _ = slab.cancel_reservation(reservation)
+                        return Err(LinkError.RelocationOverflow)
+                    }
+                },
+                ImageRelocTarget.Import(imp_id) => {
+                    let Some(imp_idx) = image.find_import_index(imp_id) else {
+                        let _ = slab.cancel_reservation(reservation)
+                        return Err(LinkError.UnknownImport)
+                    }
+                    resolved_imports.index_get(imp_idx)
+                },
+                ImageRelocTarget.TextOffset(off) => {
+                    if off > text_len as u64 {
+                        let _ = slab.cancel_reservation(reservation)
+                        return Err(LinkError.InvalidSectionOffset)
+                    }
+                    enc_checked_add_u64(base_addr, off, EncError.RelocationOverflow) catch {
+                        let _ = slab.cancel_reservation(reservation)
+                        return Err(LinkError.RelocationOverflow)
+                    }
+                },
+                ImageRelocTarget.RodataOffset(off) => {
+                    if off > rodata_len as u64 {
+                        let _ = slab.cancel_reservation(reservation)
+                        return Err(LinkError.InvalidSectionOffset)
+                    }
+                    enc_checked_add_u64(base_addr, (rodata_offset as u64) + off, EncError.RelocationOverflow) catch {
+                        let _ = slab.cancel_reservation(reservation)
+                        return Err(LinkError.RelocationOverflow)
+                    }
+                },
+                ImageRelocTarget.Absolute(addr) => addr,
+            }
+            let target_addr = enc_add_signed_u64(raw_target, rel.addend, EncError.RelocationOverflow) catch {
+                let _ = slab.cancel_reservation(reservation)
+                return Err(LinkError.RelocationOverflow)
+            }
+            let applied = fixup_apply_bytes(
+                staging.as_mut_slice(),
+                patch_off,
+                rel.kind,
+                pc_addr,
+                target_addr,
+            )
+            match applied {
+                Ok(_) => {},
+                Err(err) => {
+                    let _ = slab.cancel_reservation(reservation)
+                    return Err(map_enc_link_error(err))
+                },
+            }
+            i += 1
+        }
+
+        // 6. Finalize and publish into W^X RX slab.
+        let code_image = staging.finish_at(base_addr) catch {
+            let _ = slab.cancel_reservation(reservation)
+            return Err(LinkError.ExecMemoryFailed)
+        }
+        let published = slab.publish_reserved(reservation, code_image) catch {
+            return Err(LinkError.ExecMemoryFailed)
+        }
+
+        // 7. Acquire execution lease pin immediately so caller holds safe refcount.
+        let entry = slab.acquire(published) catch {
+            let _ = slab.retire(published)
+            return Err(LinkError.ExecMemoryFailed)
+        }
+        return Ok(PublishedCodeLease {
+            published: published,
+            entry: entry,
+            entry_address: base_addr + image.entry_offset,
+            text_len: text_len,
+            rodata_offset: rodata_offset,
+            rodata_len: rodata_len,
+            digest: image.integrity_digest,
+            retired: false,
+        })
+    }
+}

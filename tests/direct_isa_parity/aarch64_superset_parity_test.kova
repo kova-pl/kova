@@ -1,0 +1,127 @@
+//! Wave 9A ISA-2 exact-byte parity oracle for AArch64 L1 superset encoders
+//! (covering all 0.5.2 W2-B/W2-C additions from `compiler/direct_aarch64/arm64_isa.kova`)
+//! and L1 `fixup.kova` arithmetic + negative operand checks.
+
+package tests.direct_isa_parity_aarch64
+
+import x.isa.{
+    Cond, EncError, RelocationKind, SP, V0, V1, V2, V8, V9, W0, W1, W2,
+    WSP, WZR, X0, X1, X2, X3, X16, X19, X20, X29, X30, XZR,
+    a64_enc_adc, a64_enc_adcs, a64_enc_add_ext_sp, a64_enc_add_ext_sp_w,
+    a64_enc_and_imm1, a64_enc_and_imm_7f, a64_enc_ccmp, a64_enc_clz_32,
+    a64_enc_clz_64, a64_enc_cmn, a64_enc_cmn_imm, a64_enc_cset,
+    a64_enc_eor_imm1, a64_enc_fcvt_d_to_s, a64_enc_fcvt_s_to_d,
+    a64_enc_fcvtzu, a64_enc_fneg, a64_enc_ldp_d, a64_enc_ldp_d_post,
+    a64_enc_ldr_fp_uoff, a64_enc_ldrsb, a64_enc_ldrsh, a64_enc_madd,
+    a64_enc_mov_reg, a64_enc_msub, a64_enc_mvn, a64_enc_rbit_32,
+    a64_enc_rbit_64, a64_enc_ror, a64_enc_sbc, a64_enc_sbcs,
+    a64_enc_smulh, a64_enc_stp_d, a64_enc_stp_d_pre, a64_enc_str_fp_uoff,
+    a64_enc_sub_ext_sp, a64_enc_sub_ext_sp_w, a64_enc_sxtb, a64_enc_sxth,
+    a64_enc_sxtw, a64_enc_tst_imm_64, a64_enc_ucvtf, a64_enc_umulh,
+    a64_enc_uxtb, a64_enc_uxth, a64_enc_uxtw,
+    fixup_a64_adr21, fixup_a64_adrp21, fixup_a64_b14, fixup_a64_b19,
+    fixup_a64_b26, fixup_a64_page_off12,
+}
+
+fn expect_ok(res: Result[u32, EncError], expected: u32, label: String) -> void {
+    match res {
+        Ok(actual) => {
+            if actual != expected {
+                assert_msg(false, label)
+            }
+        },
+        Err(_) => assert_msg(false, label),
+    }
+}
+
+fn expect_err(res: Result[u32, EncError], expected: EncError, label: String) -> void {
+    match res {
+        Ok(_) => assert_msg(false, label),
+        Err(actual) => assert(actual == expected),
+    }
+}
+
+@test("AArch64 L1 superset matches exact golden words from arm64_isa.kova (W2-B/C + i128)")
+fn test_a64_superset_golden() -> void {
+    // 1-source bit manipulation (W2-C)
+    expect_ok(a64_enc_rbit_32(W0, W1), 0x5ac00020, "rbit w0, w1")
+    expect_ok(a64_enc_rbit_64(X0, X1), 0xdac00020, "rbit x0, x1")
+    expect_ok(a64_enc_clz_32(W0, W1), 0x5ac01020, "clz w0, w1")
+    expect_ok(a64_enc_clz_64(X0, X1), 0xdac01020, "clz x0, x1")
+
+    // Multi-precision i128/u128 carry/borrow & high multiply
+    expect_ok(a64_enc_adc(X0, X1, X2), 0x9a020020, "adc x0, x1, x2")
+    expect_ok(a64_enc_adcs(X0, X1, X2), 0xba020020, "adcs x0, x1, x2")
+    expect_ok(a64_enc_sbc(X0, X1, X2), 0xda020020, "sbc x0, x1, x2")
+    expect_ok(a64_enc_sbcs(X0, X1, X2), 0xfa020020, "sbcs x0, x1, x2")
+    expect_ok(a64_enc_madd(X0, X1, X2, X3), 0x9b020c20, "madd x0, x1, x2, x3")
+    expect_ok(a64_enc_msub(X0, X1, X2, X3), 0x9b028c20, "msub x0, x1, x2, x3")
+    expect_ok(a64_enc_umulh(X0, X1, X2), 0x9bc27c20, "umulh x0, x1, x2")
+    expect_ok(a64_enc_smulh(X0, X1, X2), 0x9b427c20, "smulh x0, x1, x2")
+
+    // Extended-register SP add/sub (stack frame / probe support)
+    expect_ok(a64_enc_add_ext_sp(SP, SP, X16), 0x8b3063ff, "add sp, sp, x16, uxtx")
+    expect_ok(a64_enc_sub_ext_sp(SP, SP, X16), 0xcb3063ff, "sub sp, sp, x16, uxtx")
+    expect_ok(a64_enc_add_ext_sp_w(WSP, WSP, W1), 0x0b2143ff, "add wsp, wsp, w1, uxtw")
+    expect_ok(a64_enc_sub_ext_sp_w(WSP, WSP, W1), 0x4b2143ff, "sub wsp, wsp, w1, uxtw")
+
+    // Logical / move / rotate / bit-test helpers
+    expect_ok(a64_enc_mvn(X0, X1), 0xaa2103e0, "mvn x0, x1")
+    expect_ok(a64_enc_mov_reg(X19, X20), 0xaa1403f3, "mov x19, x20")
+    expect_ok(a64_enc_ror(X0, X1, X2), 0x9ac22c20, "ror x0, x1, x2")
+    expect_ok(a64_enc_and_imm1(X0, X1), 0x92400020, "and x0, x1, #1")
+    expect_ok(a64_enc_and_imm_7f(X0, X1), 0x92401820, "and x0, x1, #0x7f")
+    expect_ok(a64_enc_tst_imm_64(X1), 0xf27a003f, "tst x1, #0x40")
+    expect_ok(a64_enc_eor_imm1(X0, X1), 0xd2400020, "eor x0, x1, #1")
+
+    // Sign/zero extensions
+    expect_ok(a64_enc_sxtb(X0, X1), 0x93401c20, "sxtb x0, w1")
+    expect_ok(a64_enc_sxth(X0, X1), 0x93403c20, "sxth x0, w1")
+    expect_ok(a64_enc_sxtw(X0, X1), 0x93407c20, "sxtw x0, w1")
+    expect_ok(a64_enc_uxtb(W0, W1), 0x53001c20, "uxtb w0, w1")
+    expect_ok(a64_enc_uxth(W0, W1), 0x53003c20, "uxth w0, w1")
+    expect_ok(a64_enc_uxtw(W0, W1), 0x2a0103e0, "uxtw w0, w1")
+
+    // Comparisons & conditional select
+    expect_ok(a64_enc_cmn(X0, X1), 0xab01001f, "cmn x0, x1")
+    expect_ok(a64_enc_cmn_imm(X0, 7), 0xb1001c1f, "cmn x0, #7")
+    expect_ok(a64_enc_ccmp(X0, X1, 4, Cond.Eq), 0xfa410004, "ccmp x0, x1, #4, eq")
+    expect_ok(a64_enc_cset(X0, Cond.Eq), 0x9a9f17e0, "cset x0, eq")
+
+    // Signed byte/half loads & FP uoff + D-register pairs (W2-B d8..d15 callee-saves!)
+    expect_ok(a64_enc_ldrsb(X0, X1, 3), 0x39800c20, "ldrsb x0, [x1, #3]")
+    expect_ok(a64_enc_ldrsh(X0, X1, 4), 0x79800820, "ldrsh x0, [x1, #4]")
+    expect_ok(a64_enc_ldr_fp_uoff(V0, SP, 16, true), 0xfd400be0, "ldr d0, [sp, #16]")
+    expect_ok(a64_enc_str_fp_uoff(V1, SP, 8, false), 0xbd000be1, "str s1, [sp, #8]")
+    expect_ok(a64_enc_stp_d(V8, V9, SP, 0), 0x6d0027e8, "stp d8, d9, [sp]")
+    expect_ok(a64_enc_stp_d_pre(V8, V9, SP, -16), 0x6dbf27e8, "stp d8, d9, [sp, #-16]!")
+    expect_ok(a64_enc_ldp_d(V8, V9, SP, 0), 0x6d4027e8, "ldp d8, d9, [sp]")
+    expect_ok(a64_enc_ldp_d_post(V8, V9, SP, 16), 0x6cc127e8, "ldp d8, d9, [sp], #16")
+
+    // Extra scalar FP ops
+    expect_ok(a64_enc_fneg(V0, V1, true), 0x1e614020, "fneg d0, d1")
+    expect_ok(a64_enc_fcvt_s_to_d(V0, V1), 0x1e22c020, "fcvt d0, s1")
+    expect_ok(a64_enc_fcvt_d_to_s(V0, V1), 0x1e624020, "fcvt s0, d1")
+    expect_ok(a64_enc_ucvtf(V0, X1, true), 0x9e630020, "ucvtf d0, x1")
+    expect_ok(a64_enc_fcvtzu(X0, V1, true), 0x9e790020, "fcvtzu x0, d1")
+}
+
+@test("AArch64 L1 fixup math and negative operand rejections")
+fn test_a64_fixup_and_negatives() -> void {
+    expect_ok(fixup_a64_b26(0x14000000, 0x1000, 0x1010), 0x14000004, "b26 +16")
+    expect_ok(fixup_a64_b26(0x94000000, 0x1010, 0x1000), 0x97fffffc, "bl26 -16")
+    expect_ok(fixup_a64_b19(0x54000000, 0x1000, 0x1008), 0x54000040, "b19 +8")
+    expect_ok(fixup_a64_b14(0x36000000, 0x1000, 0x1008), 0x36000040, "tbz14 +8")
+    expect_ok(fixup_a64_adr21(0x10000009, 0x1000, 0x1005), 0x30000029, "adr21 +5")
+    expect_ok(fixup_a64_adrp21(0x90000000, 0x1000, 0x2000), 0xb0000000, "adrp21 +1 page")
+    expect_ok(fixup_a64_page_off12(0x91000000, 0x1234, 0), 0x9108d000, "pageoff12 add #0x234")
+    expect_ok(fixup_a64_page_off12(0xf9400000, 0x1018, 3), 0xf9400c00, "pageoff12 ldr x #0x18")
+
+    // Negative rejections
+    expect_err(fixup_a64_b26(0x14000000, 0x1000, 0x1002), EncError.InvalidAlignment, "unaligned b26")
+    expect_err(fixup_a64_b26(0x14000000, 0x1000, 0x20000000), EncError.RelocationOverflow, "overflow b26")
+    expect_err(fixup_a64_page_off12(0xf9400000, 0x1004, 3), EncError.InvalidAlignment, "unaligned pageoff12")
+    expect_err(a64_enc_ldp_d(V8, V8, SP, 0), EncError.InvalidOperand, "dup ldp_d")
+    expect_err(a64_enc_stp_d(V8, V9, SP, 4), EncError.InvalidAlignment, "unaligned stp_d")
+    expect_err(a64_enc_add_ext_sp(XZR, SP, X1), EncError.InvalidOperand, "xzr in add_ext_sp")
+}

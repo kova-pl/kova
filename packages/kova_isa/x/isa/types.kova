@@ -1,0 +1,393 @@
+//! L1 allocation-free ISA core contracts: targets, error enums, fixed-size
+//! x86-64 instruction byte values (`EncBytes`), and checked scalar arithmetic.
+//!
+//! ZERO `Vec`, ZERO heap allocation, ZERO `extern`, ZERO `rt.atomic`,
+//! ZERO `stage1.*`, ZERO `exec_mem`.
+
+package x.isa
+
+pub const MAX_I64: i64 = 9223372036854775807
+pub const MIN_I64: i64 = -9223372036854775807 - 1
+pub const MAX_U64: u64 = 18446744073709551615
+pub const MAX_X64_INSN_BYTES: u8 = 15
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum Target {
+    AArch64Darwin,
+    AArch64Linux,
+    X86_64Linux,
+    X86_64Windows,
+}
+
+/// Compact allocation-free error type returned by L1 pure value encoders and fixups.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum EncError {
+    InvalidOperand,
+    UnsupportedFeature,
+    InvalidAlignment,
+    RelocationOverflow,
+    BufferLimit,
+}
+
+/// Full public error contract for `x.isa` L2/L3 consumers.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum IsaError {
+    InvalidOperand,
+    UnsupportedFeature,
+    BufferLimit,
+    InvalidLabel,
+    UnresolvedLabel,
+    RelocationOverflow,
+    InvalidAlignment,
+    InvalidMetadata,
+    PermissionDenied,
+    UnsupportedPlatform,
+    OutOfMemory,
+}
+
+impl EncError {
+    @no_alloc
+    @no_suspend
+    pub fn to_isa_error(self) -> IsaError {
+        return match self {
+            EncError.InvalidOperand => IsaError.InvalidOperand,
+            EncError.UnsupportedFeature => IsaError.UnsupportedFeature,
+            EncError.InvalidAlignment => IsaError.InvalidAlignment,
+            EncError.RelocationOverflow => IsaError.RelocationOverflow,
+            EncError.BufferLimit => IsaError.BufferLimit,
+        }
+    }
+}
+
+/// Zero-allocation POD container for a single encoded x86-64 instruction (0..=15 bytes).
+///
+/// Uses `lo: u64, hi: u64, len: u8` instead of `[u8; 15]` so the type supports
+/// `@derive(PartialEq, Eq, BitwiseCopy)` cleanly under the v0.5.2 bootstrap compiler
+/// and passes purely in registers across both LLVM and Direct Native backends.
+/// Invariant: `len <= MAX_X64_INSN_BYTES` (15) and all bytes at index >= `len` are 0.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct EncBytes {
+    pub lo: u64,
+    pub hi: u64,
+    pub len: u8,
+}
+
+impl EncBytes {
+    @no_alloc
+    @no_suspend
+    pub fn empty() -> EncBytes {
+        return EncBytes { lo: 0, hi: 0, len: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_u8(b0: u8) -> EncBytes {
+        return EncBytes { lo: b0 as u64, hi: 0, len: 1 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_bytes2(b0: u8, b1: u8) -> EncBytes {
+        let lo = (b0 as u64) | ((b1 as u64) << 8)
+        return EncBytes { lo: lo, hi: 0, len: 2 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_bytes3(b0: u8, b1: u8, b2: u8) -> EncBytes {
+        let lo = (b0 as u64) | ((b1 as u64) << 8) | ((b2 as u64) << 16)
+        return EncBytes { lo: lo, hi: 0, len: 3 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn len_u8(self) -> u8 {
+        return self.len
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn len_i64(self) -> i64 {
+        return self.len as i64
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.len == 0
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn byte_at(self, index: u8) -> u8 {
+        if index >= self.len || index >= MAX_X64_INSN_BYTES {
+            return 0
+        }
+        if index < 8 {
+            let shift = (index as u64) * 8
+            return ((self.lo >> shift) & 255) as u8
+        }
+        let shift = ((index - 8) as u64) * 8
+        return ((self.hi >> shift) & 255) as u8
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn push(self, byte: u8) -> Result[EncBytes, EncError] {
+        if self.len >= MAX_X64_INSN_BYTES {
+            return Err(EncError.BufferLimit)
+        }
+        let idx = self.len
+        let b = byte as u64
+        if idx < 8 {
+            let shift = (idx as u64) * 8
+            return Ok(EncBytes {
+                lo: self.lo | (b << shift),
+                hi: self.hi,
+                len: idx + 1,
+            })
+        }
+        let shift = ((idx - 8) as u64) * 8
+        return Ok(EncBytes {
+            lo: self.lo,
+            hi: self.hi | (b << shift),
+            len: idx + 1,
+        })
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn push_u16_le(self, value: u16) -> Result[EncBytes, EncError] {
+        if self.len > MAX_X64_INSN_BYTES - 2 {
+            return Err(EncError.BufferLimit)
+        }
+        let s = self.push((value & 255) as u8)?
+        return s.push(((value >> 8) & 255) as u8)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn push_u32_le(self, value: u32) -> Result[EncBytes, EncError] {
+        if self.len > MAX_X64_INSN_BYTES - 4 {
+            return Err(EncError.BufferLimit)
+        }
+        let s0 = self.push((value & 255) as u8)?
+        let s1 = s0.push(((value >> 8) & 255) as u8)?
+        let s2 = s1.push(((value >> 16) & 255) as u8)?
+        return s2.push(((value >> 24) & 255) as u8)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn push_i32_le(self, value: i64) -> Result[EncBytes, EncError] {
+        if value < -2147483648 || value > 4294967295 {
+            return Err(EncError.InvalidOperand)
+        }
+        return self.push_u32_le(i64_to_u32(value))
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn push_u64_le(self, value: u64) -> Result[EncBytes, EncError] {
+        if self.len > MAX_X64_INSN_BYTES - 8 {
+            return Err(EncError.BufferLimit)
+        }
+        let mut cur = self
+        let mut i: u64 = 0
+        while i < 8 {
+            cur = cur.push(((value >> (i * 8)) & 255) as u8)?
+            i += 1
+        }
+        return Ok(cur)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn append(self, other: EncBytes) -> Result[EncBytes, EncError] {
+        if self.len > MAX_X64_INSN_BYTES || other.len > MAX_X64_INSN_BYTES - self.len {
+            return Err(EncError.BufferLimit)
+        }
+        let mut cur = self
+        let mut i: u8 = 0
+        while i < other.len {
+            cur = cur.push(other.byte_at(i))?
+            i += 1
+        }
+        return Ok(cur)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn to_array(self) -> [u8; 15] {
+        let mut out: [u8; 15] = [0; 15]
+        let mut i: i64 = 0
+        while i < self.len_i64() && i < 15 {
+            out[i] = self.byte_at(i as u8)
+            i += 1
+        }
+        return out
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn eq_slice(self, expected: []u8) -> bool {
+        if self.len_i64() != expected.len() {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < expected.len() {
+            if self.byte_at(i as u8) != expected[i] {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+}
+
+@no_alloc
+@no_suspend
+pub fn u32_to_i64(value: u32) -> i64 {
+    return builtin.to[i64](value)
+}
+
+@no_alloc
+@no_suspend
+pub fn u64_to_i64(value: u64) -> Result[i64, IsaError] {
+    if value > 9223372036854775807 {
+        return Err(IsaError.RelocationOverflow)
+    }
+    return Ok(builtin.lossy_to[i64](value))
+}
+
+@no_alloc
+@no_suspend
+pub fn i64_to_u32(value: i64) -> u32 {
+    return builtin.truncate[u32](builtin.bitcast[u64](value))
+}
+
+@no_alloc
+@no_suspend
+pub fn i64_to_u8(value: i64) -> u8 {
+    return builtin.truncate[u8](builtin.bitcast[u64](value))
+}
+
+@no_alloc
+@no_suspend
+pub fn i64_to_u16(value: i64) -> u16 {
+    return builtin.truncate[u16](builtin.bitcast[u64](value))
+}
+
+@no_alloc
+@no_suspend
+pub fn i64_to_u64(value: i64) -> u64 {
+    return builtin.bitcast[u64](value)
+}
+
+@no_alloc
+@no_suspend
+pub fn enc_checked_add_i64(a: i64, b: i64, error: EncError) -> Result[i64, EncError] {
+    if b > 0 && a > MAX_I64 - b {
+        return Err(error)
+    }
+    if b < 0 && a < MIN_I64 - b {
+        return Err(error)
+    }
+    return Ok(a + b)
+}
+
+@no_alloc
+@no_suspend
+pub fn enc_checked_add_u64(a: u64, b: u64, error: EncError) -> Result[u64, EncError] {
+    if b > MAX_U64 - a {
+        return Err(error)
+    }
+    return Ok(a + b)
+}
+
+@no_alloc
+@no_suspend
+pub fn enc_add_signed_u64(address: u64, delta: i64, error: EncError) -> Result[u64, EncError] {
+    if delta >= 0 {
+        return enc_checked_add_u64(address, delta as u64, error)
+    }
+    if delta == MIN_I64 {
+        return Err(error)
+    }
+    let magnitude = (-delta) as u64
+    if magnitude > address {
+        return Err(error)
+    }
+    return Ok(address - magnitude)
+}
+
+@no_alloc
+@no_suspend
+pub fn enc_signed_diff_u64(target: u64, pc: u64) -> Result[i64, EncError] {
+    if target >= pc {
+        let delta = target - pc
+        if delta > 9223372036854775807 {
+            return Err(EncError.RelocationOverflow)
+        }
+        return Ok(delta as i64)
+    }
+    let delta = pc - target
+    if delta > 9223372036854775807 {
+        return Err(EncError.RelocationOverflow)
+    }
+    return Ok(-(delta as i64))
+}
+
+@no_alloc
+@no_suspend
+pub fn checked_add_i64(a: i64, b: i64, error: IsaError) -> Result[i64, IsaError] {
+    if b > 0 && a > MAX_I64 - b {
+        return Err(error)
+    }
+    if b < 0 && a < MIN_I64 - b {
+        return Err(error)
+    }
+    return Ok(a + b)
+}
+
+@no_alloc
+@no_suspend
+pub fn checked_add_u64(a: u64, b: u64, error: IsaError) -> Result[u64, IsaError] {
+    if b > MAX_U64 - a {
+        return Err(error)
+    }
+    return Ok(a + b)
+}
+
+@no_alloc
+@no_suspend
+pub fn add_signed_u64(address: u64, delta: i64, error: IsaError) -> Result[u64, IsaError] {
+    if delta >= 0 {
+        return checked_add_u64(address, delta as u64, error)
+    }
+    if delta == MIN_I64 {
+        return Err(error)
+    }
+    let magnitude = (-delta) as u64
+    if magnitude > address {
+        return Err(error)
+    }
+    return Ok(address - magnitude)
+}
+
+@no_alloc
+@no_suspend
+pub fn signed_diff_u64(target: u64, pc: u64) -> Result[i64, IsaError] {
+    if target >= pc {
+        let delta = target - pc
+        if delta > 9223372036854775807 {
+            return Err(IsaError.RelocationOverflow)
+        }
+        return Ok(delta as i64)
+    }
+    let delta = pc - target
+    if delta > 9223372036854775807 {
+        return Err(IsaError.RelocationOverflow)
+    }
+    return Ok(-(delta as i64))
+}
