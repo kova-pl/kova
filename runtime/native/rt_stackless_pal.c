@@ -230,6 +230,8 @@ _Static_assert(sizeof(sl_task_view_t) == KOVA_T_SCHED && _Alignof(sl_task_view_t
                "task platform prefix");
 _Static_assert(offsetof(sl_task_view_t, platform) == 32, "task platform pointer");
 CHECK_OFFSET(sl_task_view_t, slab, T_SLAB);
+_Static_assert(offsetof(keel_sl_task_layout_t, slab) == offsetof(sl_task_view_t, cache_token),
+               "slab/cache_token offset");
 CHECK_OFFSET(sl_task_view_t, envelope, T_ENVELOPE);
 CHECK_OFFSET(sl_task_view_t, causal, T_CAUSAL);
 CHECK_OFFSET(sl_task_view_t, task_local, T_LOCAL_SLOT);
@@ -2188,9 +2190,9 @@ void kova_sl_task_release(sl_task_view_t* view) {
         cancel_fn(cancel_arg);
     }
     ctx->inline_frame_in_use = 0u;
-    // Some completion paths have already retired the arena and both
-    // tickets. Transfer only a still-bound scheduler allocation.
-    void* token = NULL;
+    // Production completion paths may already have retired the arena and
+    // stashed the physical cache token in view->cache_token.
+    void* token = (view->slab == &ctx->arena) ? NULL : view->cache_token;
     if (platform->sched_slot && (((keel_sl_task_layout_t*)view)->sched_flags & KOVA_SCHED_SIDECAR))
         kova_task_block_cache(ctx, &token);
     keel_async_slab_destroy(&ctx->arena);
@@ -4835,10 +4837,12 @@ size_t kova_sl_live_reg_count(void* sched) {
     size_t total = 0u;
     for (size_t i = 0; i < sp->live_shard_count; ++i) {
         sl_live_task_shard_t* shard = &sp->live_shards[i];
+        atomic_fetch_add_explicit(&shard->enum_active, 1u, memory_order_seq_cst);
+        atomic_thread_fence(memory_order_seq_cst);
         keel_lightlock_lock(&shard->lock);
         for (sl_live_chunk_t* ch = shard->head; ch; ch = ch->next) {
             for (size_t k = 0; k < SL_LIVE_CHUNK_CAP; ++k) {
-                    void* cur = atomic_load_explicit(&ch->slots[k], memory_order_acquire);
+                void* cur = atomic_load_explicit(&ch->slots[k], memory_order_acquire);
                 if (cur) {
                     sl_task_platform_t* tp = sl_task_platform_of((sl_task_view_t*)cur);
                     if (kova_tc_phase(atomic_load_explicit(&tp->ctrl, memory_order_acquire)) != KOVA_TC_DONE) {
@@ -4848,6 +4852,7 @@ size_t kova_sl_live_reg_count(void* sched) {
             }
         }
         keel_lightlock_unlock(&shard->lock);
+        atomic_fetch_sub_explicit(&shard->enum_active, 1u, memory_order_release);
     }
     return total;
 }

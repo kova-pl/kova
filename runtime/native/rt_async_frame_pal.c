@@ -358,8 +358,17 @@ void kova_arena_retire(keel_async_slab_t *arena) {
     binding_t *b = binding_find(arena, true);
     if (!b)
         return;
+    bool has_sched_slot = b->view && b->view->sched && b->live && *b->live && *b->live != b->slot;
     retire_binding(b);
     void *token = b;
+    if (has_sched_slot && b->view->slab == (uint64_t)(uintptr_t)arena) {
+        // Production completion paths destroy the arena before calling
+        // kova_sl_task_release. Stash the physical ticket in the slab/cache_token
+        // union so retained_cache stays aligned with slab residency.
+        block_cached(b, true);
+        b->view->slab = (uint64_t)(uintptr_t)b;
+        return;
+    }
     kova_task_block_evict(&token);
 }
 

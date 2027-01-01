@@ -471,7 +471,90 @@ static void test_park_trim(void) {
   assert(stats.task_slab_drain_frees == 320);
 }
 
+struct count_race_ctx {
+  void *sched;
+  atomic_bool stop;
+};
+
+static void count_live_loop(void *arg) {
+  struct count_race_ctx *rc = arg;
+  while (!atomic_load_explicit(&rc->stop, memory_order_acquire))
+    (void)kova_sl_live_reg_count(rc->sched);
+}
+
+static void test_live_reg_count_trim_race(void) {
+  void *sched = kova_sl_sched_alloc(sizeof(keel_sl_sched_layout_t), 1);
+  assert(sched);
+  struct count_race_ctx rc = {.sched = sched};
+  atomic_init(&rc.stop, false);
+  keel_os_thread_t reader;
+  assert(keel_os_thread_start(&reader, count_live_loop, &rc));
+  size_t offset = offsetof(keel_sl_task_layout_t, bytes);
+  enum { COUNT = 128 };
+  void *tasks[COUNT];
+  for (unsigned round = 0; round < 32; ++round) {
+    for (unsigned i = 0; i < COUNT; ++i) {
+      tasks[i] = kova_sl_task_alloc_for_sched(sched, offset);
+      assert(tasks[i]);
+      kova_sl_live_reg_insert(sched, tasks[i]);
+    }
+    for (unsigned i = 0; i < COUNT; ++i) kova_sl_task_free(tasks[i]);
+    uint64_t next = kova_sl_slab_idle(sched, 1);
+    while (next) next = kova_sl_slab_idle(sched, next);
+  }
+  atomic_store_explicit(&rc.stop, true, memory_order_release);
+  keel_os_thread_join(reader);
+  assert(kova_sl_live_reg_count(sched) <= 32u);
+  kova_sl_sched_free(sched);
+}
+
+static void test_completion_retained_cache(void) {
+  void *sched = kova_sl_sched_alloc(sizeof(keel_sl_sched_layout_t), 1);
+  kova_resource_group_config_t config = {.weight = 1, .max_parallelism = 1};
+  kova_resource_group_handle_t h;
+  assert(sched && !kova_rg_create(sched, 0, 0, &config, &h));
+  kova_resource_group_t *g = kova_rg_get(h.id, h.generation);
+  kova_sl_slab_stats_t stats;
+  kova_sl_slab_stats_read(&stats);
+  size_t bytes = stats.task_alloc_bytes;
+  size_t offset = offsetof(keel_sl_task_layout_t, bytes);
+  enum { COUNT = 96 };
+  void *tasks[COUNT];
+  for (unsigned i = 0; i < COUNT; ++i) {
+    tasks[i] = kova_sl_task_alloc_for_sched(sched, offset);
+    void *token = NULL;
+    keel_task_ctx_t *ctx = (void *)((char *)tasks[i] + offset);
+    assert(tasks[i] && !kova_task_prepare(g, bytes, &token));
+    assert(!kova_task_admit(ctx, &token));
+    // Exercise the production stackless completion ordering: destroy the arena
+    // before calling kova_sl_task_free / kova_sl_task_release.
+    keel_async_slab_destroy(&ctx->arena);
+  }
+  kova_resource_group_snapshot_t s;
+  assert(kova_rg_snapshot(h.id, h.generation, &s) && s.retained_cache == COUNT * bytes);
+  uint64_t total = s.physical_committed;
+  assert(total >= COUNT * bytes);
+  for (unsigned i = 0; i < COUNT; ++i) kova_sl_task_free(tasks[i]);
+  assert(kova_rg_snapshot(h.id, h.generation, &s) && s.retained_cache == COUNT * bytes &&
+         s.physical_committed == total);
+  uint64_t next = kova_sl_slab_idle(sched, 1);
+  assert(next > 1 && kova_sl_slab_idle(sched, next - 1) == next);
+  next = kova_sl_slab_idle(sched, next);
+  assert(next && kova_rg_snapshot(h.id, h.generation, &s) && s.retained_cache == 64 * bytes);
+  next = kova_sl_slab_idle(sched, next);
+  assert(!kova_sl_slab_idle(sched, next));
+  assert(kova_rg_snapshot(h.id, h.generation, &s) && s.retained_cache == 32 * bytes);
+  assert(s.physical_committed == total - 64 * bytes);
+  kova_sl_sched_free(sched);
+  assert(kova_rg_snapshot(h.id, h.generation, &s) && !s.retained_cache);
+  assert(s.physical_committed == total - COUNT * bytes);
+  kova_rg_put(h.id, h.generation);
+  kova_rg_release(h.id, h.generation);
+}
+
 int main(void) {
+  test_live_reg_count_trim_race();
+  test_completion_retained_cache();
   test_slab_idle();
   test_park_trim();
   test_admission();

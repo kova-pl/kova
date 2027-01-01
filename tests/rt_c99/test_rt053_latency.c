@@ -90,5 +90,24 @@ int main(void) {
     assert(kova_latency_snapshot(d, &totals, true) && totals.samples == 40000);
     kova_latency_release(d);
     kova_latency_finish(s, true); // Last reference survives worker teardown.
+
+    // Disabled snapshot(reset=true) must clear previously committed samples so
+    // re-enabling starts from an empty histogram.
+    d = kova_latency_create(13);
+    assert(d && kova_latency_configure(d, 0));
+    s = kova_latency_begin(d, 2, 7, 1);
+    assert(s);
+    kova_latency_stamp(s, KOVA_T0_ARRIVAL, 100);
+    kova_latency_stamp(s, KOVA_T1_OBSERVED, 125);
+    kova_latency_finish(s, true);
+    assert(kova_latency_configure(d, UINT32_MAX));
+    memset(&totals, 0, sizeof(totals));
+    assert(kova_latency_snapshot(d, &totals, true));
+    assert(!totals.samples && !totals.bins[1][KOVA_LAT_QUEUE][kova_latency_bin(25)]);
+    assert(kova_latency_configure(d, 0));
+    memset(&totals, 0, sizeof(totals));
+    assert(kova_latency_snapshot(d, &totals, true));
+    assert(!totals.samples && !totals.bins[1][KOVA_LAT_QUEUE][kova_latency_bin(25)]);
+    kova_latency_release(d);
     return 0;
 }

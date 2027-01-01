@@ -179,8 +179,9 @@ void kova_latency_finish(kova_latency_sample_t* s, bool consumed) {
 }
 
 bool kova_latency_snapshot(kova_worker_diag_t* d, kova_latency_snapshot_t* out, bool reset) {
-    if (atomic_load_explicit(&d->shift, memory_order_acquire) == UINT32_MAX) return true;
+    bool disabled = atomic_load_explicit(&d->shift, memory_order_acquire) == UINT32_MAX;
     sampling_t* data = storage(d);
+    if (!data || (disabled && !reset)) return true;
     if (atomic_exchange(&d->reading, true)) return false;
     unsigned index = atomic_fetch_xor(&d->active, 1);
     bank_t* b = &data->banks[index];
@@ -189,7 +190,7 @@ bool kova_latency_snapshot(kova_worker_diag_t* d, kova_latency_snapshot_t* out, 
     bank_t* live = &data->banks[index ^ 1];
 #define COLLECT(field) do { \
     uint64_t n = atomic_exchange_explicit(&b->field, 0, memory_order_relaxed); \
-    out->field += n; \
+    if (!disabled) out->field += n; \
     if (n && !reset) atomic_fetch_add_explicit(&live->field, n, memory_order_relaxed); \
 } while (0)
     COLLECT(samples);
