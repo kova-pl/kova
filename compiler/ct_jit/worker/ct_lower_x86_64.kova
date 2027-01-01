@@ -81,12 +81,15 @@ import ct_jit.ct_ir.{
     ct_op_fuel_cost,
 }
 import x.isa.{
+    ALU_ADD,
+    ALU_SUB,
     EncBytes,
     Mem,
     X64Cond,
     RAX, RBX, RCX, RDX, RSI, RDI, RBP, RSP, R8, R9, R10, R11, R12, R13, R14, R15,
     x64_enc_add,
     x64_enc_add_imm,
+    x64_enc_alu_rr_bits,
     x64_enc_and,
     x64_enc_and_imm,
     x64_enc_call_r,
@@ -362,6 +365,39 @@ fn x64_lower_func(
             x64_load_local(cb, RCX, ins.b)?
             cb.emit(x64_enc_imul(RAX, RCX) catch { return Err("x64 mulw") })
             x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_ADD_I32_CHECKED {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_alu_rr_bits(ALU_ADD, RAX, RCX, 32) catch { return Err("x64 add32") })
+            x64_emit_jcc(cb, X64Cond.O, X64_LBL_TRAP_OVERFLOW, fixups)?
+            cb.emit(x64_enc_mov_ri64(RCX, 32) catch { return Err("x64 sh32") })
+            cb.emit(x64_enc_shl_cl(RAX) catch { return Err("x64 shl32") })
+            cb.emit(x64_enc_sar_cl(RAX) catch { return Err("x64 sar32") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_SUB_I32_CHECKED {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, RCX, ins.b)?
+            cb.emit(x64_enc_alu_rr_bits(ALU_SUB, RAX, RCX, 32) catch { return Err("x64 sub32") })
+            x64_emit_jcc(cb, X64Cond.O, X64_LBL_TRAP_OVERFLOW, fixups)?
+            cb.emit(x64_enc_mov_ri64(RCX, 32) catch { return Err("x64 sh32") })
+            cb.emit(x64_enc_shl_cl(RAX) catch { return Err("x64 shl32") })
+            cb.emit(x64_enc_sar_cl(RAX) catch { return Err("x64 sar32") })
+            x64_store_local(cb, ins.dst, RAX)?
+        } else if op == CTOP_MUL_I32_CHECKED {
+            x64_load_local(cb, RAX, ins.a)?
+            x64_load_local(cb, R8, ins.b)?
+            cb.emit(x64_enc_mov_ri64(RCX, 32) catch { return Err("x64 msh32") })
+            cb.emit(x64_enc_shl_cl(RAX) catch { return Err("x64 mshl a") })
+            cb.emit(x64_enc_sar_cl(RAX) catch { return Err("x64 msar a") })
+            cb.emit(x64_enc_shl_cl(R8) catch { return Err("x64 mshl b") })
+            cb.emit(x64_enc_sar_cl(R8) catch { return Err("x64 msar b") })
+            cb.emit(x64_enc_imul(RAX, R8) catch { return Err("x64 imul32") })
+            cb.emit(x64_enc_mov_rr(R8, RAX) catch { return Err("x64 mcpy") })
+            cb.emit(x64_enc_shl_cl(R8) catch { return Err("x64 mshl r") })
+            cb.emit(x64_enc_sar_cl(R8) catch { return Err("x64 msar r") })
+            cb.emit(x64_enc_cmp(RAX, R8) catch { return Err("x64 mcmp") })
+            x64_emit_jcc(cb, X64Cond.Ne, X64_LBL_TRAP_OVERFLOW, fixups)?
+            x64_store_local(cb, ins.dst, RAX)?
         } else if op == CTOP_DIV_SIGNED {
             x64_load_local(cb, RAX, ins.a)?
             x64_load_local(cb, RCX, ins.b)?
@@ -534,6 +570,16 @@ fn x64_lower_func(
             if op == CTOP_HOST_POLL {
                 cb.emit(x64_enc_mov_ri64(RSI, builtin.to[i64](ins.a)) catch { return Err("x64 poll a") })
                 cb.emit(x64_enc_mov_ri64(RDX, 0) catch { return Err("x64 poll b") })
+            } else if op == CTOP_HOST_EMIT_TOKENS {
+                // Slot 9 ABI: RSI = (offset_u32 << 32) | count_u32, RDX = hygiene_scope.
+                x64_load_local(cb, RSI, ins.a)?
+                cb.emit(x64_enc_cmp_imm(RSI, 0) catch { return Err("x64 tok off0") })
+                x64_emit_jcc(cb, X64Cond.L, X64_LBL_TRAP_ARENA_OOB, fixups)?
+                cb.emit(x64_enc_mov_ri64(RCX, 32) catch { return Err("x64 tok sh32") })
+                cb.emit(x64_enc_shl_cl(RSI) catch { return Err("x64 tok shl") })
+                cb.emit(x64_enc_mov_ri64(RDX, builtin.to[i64](ins.b)) catch { return Err("x64 tok cnt") })
+                cb.emit(x64_enc_or(RSI, RDX) catch { return Err("x64 tok pack") })
+                cb.emit(x64_enc_mov_ri64(RDX, ins.imm) catch { return Err("x64 tok hyg") })
             } else {
                 x64_load_local(cb, RSI, ins.a)?
                 cb.emit(x64_enc_mov_ri64(RDX, builtin.to[i64](ins.b)) catch { return Err("x64 e b") })

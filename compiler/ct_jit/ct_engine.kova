@@ -23,9 +23,9 @@ import comptime.contract.{
     ct_failure_result,
 }
 import comptime.capabilities.{ct_capabilities_for_kind}
-import comptime.semantic_policy.{CtJitMode, CtHostEnvironment}
+import comptime.semantic_policy.{CtJitMode, CtHostEnvironment, CtEngineDecision, ct_resolve_engine_policy}
 import comptime.execution.{CtExecutionService}
-import comptime.read_set.{CtReadSetRecorder}
+import comptime.read_set.{CtReadSetRecorder, ct_read_set_is_valid}
 import dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
 import stage1.storage.vec.{DomainVec}
 import std.collections.{Vec}
@@ -72,11 +72,26 @@ pub fn ct_compare_traces(interp: CtEvalTrace, native: CtEvalTrace) -> CtDiffRepo
     if interp.fuel_used != native.fuel_used {
         return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "fuel_used" }
     }
+    if interp.depth_peak != native.depth_peak {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "depth_peak" }
+    }
+    if interp.arena_peak_bytes != native.arena_peak_bytes {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "arena_peak_bytes" }
+    }
     if interp.diag_count != native.diag_count {
         return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "diag_count" }
     }
+    if interp.diag_records != native.diag_records {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "diag_records" }
+    }
     if interp.emitted_tokens != native.emitted_tokens {
         return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "emitted_tokens" }
+    }
+    if interp.emitted_token_payload != native.emitted_token_payload {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "emitted_token_payload" }
+    }
+    if interp.emitted_hygiene_scopes != native.emitted_hygiene_scopes {
+        return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "emitted_hygiene_scopes" }
     }
     if interp.read_set_digest != native.read_set_digest {
         return CtDiffReport { matched: false, interp_trace: interp, native_trace: native, mismatch_field: "read_set_digest" }
@@ -207,11 +222,15 @@ impl CtEvalEngine {
                 value_hi: hit.value_hi,
                 fuel_used: hit.fuel_used,
                 depth_peak: hit.depth_peak,
+                arena_peak_bytes: hit.arena_peak_bytes,
                 primary_span_start: hit.primary_span_start,
                 primary_span_len: hit.primary_span_len,
                 diag_count: hit.diag_count,
                 diag_message: hit.diag_message,
+                diag_records: hit.diag_records,
                 emitted_token_count: hit.emitted_token_count,
+                emitted_token_payload: hit.emitted_token_payload,
+                emitted_hygiene_scopes: hit.emitted_hygiene_scopes,
                 read_set_digest: hit.read_set_digest,
                 cache_hit: true,
                 revision_stale: false,
@@ -219,12 +238,13 @@ impl CtEvalEngine {
             return (res, None)
         }
 
-        // Always execute via interpreter when mode is Off or Diff (or fallback).
-        let use_native = match self.cli_mode {
-            CtJitCliMode.Off => false,
-            CtJitCliMode.On => true,
-            CtJitCliMode.Auto => native_fn.is_some(),
-            CtJitCliMode.Diff => true,
+        // Resolve execution policy via `comptime.semantic_policy.ct_resolve_engine_policy`
+        // BEFORE dispatching any callback (honors bootstrap_offline, allow_native=false,
+        // Wasm, sanitize=mem, confinement denials, and off/auto/require modes).
+        let policy = ct_resolve_engine_policy(self.service.mode, self.service.host_env, eff_inv)
+        let policy_allows_native = match policy.decision {
+            CtEngineDecision.UseNativeWorker => true,
+            _ => false,
         }
 
         let mut hs_interp = CtHostState.new(
@@ -239,13 +259,26 @@ impl CtEvalEngine {
         let mut diff_opt: Option[CtDiffReport] = None
         let mut chosen_trace = CtEvalTrace {
             status: 0, trap_detail: 0, value_tag: 0, value_bits: 0,
-            fuel_used: 0, depth_peak: 0, diag_count: 0, emitted_tokens: 0, read_set_digest: 0,
+            fuel_used: 0, depth_peak: 0, arena_peak_bytes: 0,
+            diag_count: 0, diag_records: "",
+            emitted_tokens: 0, emitted_token_payload: "", emitted_hygiene_scopes: "",
+            read_set_digest: 0,
         }
         let mut chosen_engine = CtEngineKind.Interpreter
         let mut chosen_deps = hs_interp.read_set.deps
 
         match self.cli_mode {
             CtJitCliMode.Diff => {
+                if !policy_allows_native {
+                    let fail_st = match policy.decision {
+                        CtEngineDecision.FailClosed => policy.failure_status,
+                        _ => CtTerminalStatus.RuntimeUnavailable,
+                    }
+                    let fail = ct_failure_result(invocation, CtEngineKind.None, fail_st, policy.reason, 0, 0)
+                    hs_interp.drop()
+                    hs_native.drop()
+                    return (fail, None)
+                }
                 self.counters.diff_runs += 1
                 let it = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
                 let nt = match native_fn {
@@ -264,7 +297,19 @@ impl CtEvalEngine {
                 }
                 let report = ct_compare_traces(it, nt)
                 if !report.matched {
+                    // Fail closed on ANY differential mismatch: never return divergent native output!
                     self.counters.diff_mismatches += 1
+                    let fail = ct_failure_result(
+                        invocation,
+                        CtEngineKind.NativeWorker,
+                        CtTerminalStatus.EngineFault,
+                        "CT-JIT differential mismatch on " + report.mismatch_field,
+                        it.fuel_used,
+                        it.depth_peak,
+                    )
+                    hs_interp.drop()
+                    hs_native.drop()
+                    return (fail, Some(report))
                 }
                 chosen_trace = nt
                 chosen_engine = CtEngineKind.NativeWorker
@@ -277,6 +322,12 @@ impl CtEvalEngine {
                 chosen_deps = hs_interp.read_set.deps
             },
             CtJitCliMode.On => {
+                if !policy_allows_native {
+                    let fail = ct_failure_result(invocation, CtEngineKind.None, policy.failure_status, policy.reason, 0, 0)
+                    hs_interp.drop()
+                    hs_native.drop()
+                    return (fail, None)
+                }
                 match native_fn {
                     Some(nfn) => {
                         chosen_trace = nfn(prog, args, hs_native, snaps, sched, kind_id) catch |err| {
@@ -297,13 +348,13 @@ impl CtEvalEngine {
                 }
             },
             CtJitCliMode.Auto => {
-                if use_native {
+                if policy_allows_native {
                     match native_fn {
                         Some(nfn) => {
                             let nres = nfn(prog, args, hs_native, snaps, sched, kind_id)
-                            match nres {
-                                Ok(t) => {
-                                    chosen_trace = t
+                            match move nres {
+                                Ok(move t) => {
+                                    chosen_trace = move t
                                     chosen_engine = CtEngineKind.NativeWorker
                                     chosen_deps = hs_native.read_set.deps
                                 },
@@ -318,6 +369,7 @@ impl CtEvalEngine {
                         },
                         None => {
                             self.counters.fallback_count += 1
+                            ct_obs_emit(self.obs_enabled, "ct_jit.fallback_count", kind_id, self.counters.fallback_count)
                             chosen_trace = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
                             chosen_engine = CtEngineKind.Interpreter
                             chosen_deps = hs_interp.read_set.deps
@@ -325,11 +377,30 @@ impl CtEvalEngine {
                     }
                 } else {
                     self.counters.fallback_count += 1
+                    ct_obs_emit(self.obs_enabled, "ct_jit.fallback_count", kind_id, self.counters.fallback_count)
                     chosen_trace = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
                     chosen_engine = CtEngineKind.Interpreter
                     chosen_deps = hs_interp.read_set.deps
                 }
             },
+        }
+
+        // Validate observed Read-Set against the live `world` BEFORE returning success
+        // or committing to cache (detects stale snapshots & mid-eval world edits).
+        let world_valid = chosen_deps.len() == 0 || world.len() == 0 || ct_read_set_is_valid(chosen_deps, world)
+        if !world_valid && chosen_trace.status == 0 {
+            let mut stale = ct_failure_result(
+                invocation,
+                chosen_engine,
+                CtTerminalStatus.Cancelled,
+                "CT-JIT snapshot Read-Set invalidated by current world revision",
+                chosen_trace.fuel_used,
+                chosen_trace.depth_peak,
+            )
+            stale.revision_stale = true
+            hs_interp.drop()
+            hs_native.drop()
+            return (stale, diff_opt)
         }
 
         self.counters.fuel_used += chosen_trace.fuel_used
@@ -345,18 +416,22 @@ impl CtEvalEngine {
             value_hi: 0,
             fuel_used: chosen_trace.fuel_used,
             depth_peak: chosen_trace.depth_peak,
+            arena_peak_bytes: chosen_trace.arena_peak_bytes,
             primary_span_start: 0,
             primary_span_len: chosen_trace.trap_detail,
             diag_count: chosen_trace.diag_count,
             diag_message: "",
+            diag_records: chosen_trace.diag_records,
             emitted_token_count: chosen_trace.emitted_tokens,
+            emitted_token_payload: chosen_trace.emitted_token_payload,
+            emitted_hygiene_scopes: chosen_trace.emitted_hygiene_scopes,
             read_set_digest: chosen_trace.read_set_digest,
             cache_hit: false,
             revision_stale: false,
         }
 
-        // Stage 3: Commit non-bypassed successful results to the shared Read-Set cache.
-        if !bypass && chosen_trace.status == 0 {
+        // Stage 3: Commit non-bypassed successful results whose Read-Set matches `world`.
+        if !bypass && chosen_trace.status == 0 && world_valid {
             let _ = self.service.cache.commit(
                 eff_inv, sched, world, chosen_deps, res, fuel_budget, depth_budget,
             )
@@ -373,5 +448,43 @@ impl CtEvalEngine {
 
     pub fn drop(mut self) -> void {
         self.service.drop()
+    }
+}
+
+/// Evaluate CLI `--ct-jit=auto|on|off|diff` mode against the current Stage-1
+/// bootstrap host environment through `CtEvalEngine` + `ct_resolve_engine_policy`.
+pub fn ct_jit_engine_route_check(raw_mode: String) -> Result[String, String] {
+    let mode = ct_parse_cli_mode(raw_mode)?
+    let mut engine = CtEvalEngine.new(mode, CtHostEnvironment.bootstrap_offline(), false)
+    defer engine.drop()
+    let mut f = CtIrFunc.new(1, 0, 1)
+    f.push(CtIrInst.const_i64(0, 0))
+    f.push(CtIrInst.ret(0, 0))
+    let mut prog = CtIrProgram.new(1)
+    prog.add_func(move f)
+    let args = Vec[i64].new()
+    let snaps = Vec[CtHostQuerySnapshot].new()
+    let world = DomainVec[ComptimeWorldEntry].new()
+    defer world.drop()
+    let inv = CtInvocation {
+        invocation_id: 1,
+        revision_id: 1,
+        kind: CtInvocationKind.ConstEval,
+        fn_logic_digest: 1,
+        canonical_args_digest: 1,
+        target: comptime.contract.CtTargetSemantics.host_64_le("host", 1),
+        fuel_budget: 16,
+        depth_budget: 4,
+        arena_budget_bytes: 256,
+        capabilities_mask: ct_capabilities_for_kind(CtInvocationKind.ConstEval),
+        bypass_cache: true,
+        allow_native: true,
+    }
+    let (res, _) = engine.eval_ir(inv, prog, args, snaps, world, None)
+    return match mode {
+        CtJitCliMode.Off => Ok("interpreter"),
+        CtJitCliMode.Auto => Ok("interpreter-fallback"),
+        CtJitCliMode.On => Err(if res.diag_message != "" { res.diag_message } else { "ct_native_exec unavailable" }),
+        CtJitCliMode.Diff => Err(if res.diag_message != "" { res.diag_message } else { "ct_native_exec unavailable for diff" }),
     }
 }

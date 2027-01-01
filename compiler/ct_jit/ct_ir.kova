@@ -266,6 +266,8 @@ impl CtHostQuerySnapshot {
 }
 
 /// Unified result returned by both `ct_ir_interpret` and live native `CtWorker`.
+/// Includes materialized token bytes, hygiene scopes, diagnostic records, and
+/// peak arena usage so zero host-owned outputs are lost when `CtHostState` drops.
 pub struct CtEvalTrace {
     pub status: u32,
     pub trap_detail: u32,
@@ -273,9 +275,92 @@ pub struct CtEvalTrace {
     pub value_bits: u64,
     pub fuel_used: u64,
     pub depth_peak: u32,
+    pub arena_peak_bytes: i64 = 0,
     pub diag_count: u32,
+    pub diag_records: String = "",
     pub emitted_tokens: u32,
+    pub emitted_token_payload: String = "",
+    pub emitted_hygiene_scopes: String = "",
     pub read_set_digest: i64,
+}
+
+fn ct_hex_nibble(n: u8) -> String {
+    if n == 0 { return "0" }
+    if n == 1 { return "1" }
+    if n == 2 { return "2" }
+    if n == 3 { return "3" }
+    if n == 4 { return "4" }
+    if n == 5 { return "5" }
+    if n == 6 { return "6" }
+    if n == 7 { return "7" }
+    if n == 8 { return "8" }
+    if n == 9 { return "9" }
+    if n == 10 { return "a" }
+    if n == 11 { return "b" }
+    if n == 12 { return "c" }
+    if n == 13 { return "d" }
+    if n == 14 { return "e" }
+    return "f"
+}
+
+fn ct_u64_to_dec(v: u64) -> String {
+    if v == 0 { return "0" }
+    let mut n = v
+    let mut digits = Vec[u8].new()
+    while n > 0 {
+        digits.push(builtin.lossy_to[u8](48 + (n % 10)))
+        n = n / 10
+    }
+    let mut s = ""
+    let mut i = digits.len()
+    while i > 0 {
+        i -= 1
+        s = s + ct_hex_nibble(digits[i] - 48)
+    }
+    return s
+}
+
+/// Materialize exact bytes from every emitted token buffer & diagnostic span
+/// stored inside `hs` BEFORE `hs.drop()` destroys the invocation arena.
+pub fn ct_materialize_host_outputs(hs: CtHostState) -> (String, String, String) {
+    // 1. Diagnostics: "offset:len:hex_bytes" lines separated by ";"
+    let mut diag_out = ""
+    let mut di: i64 = 0
+    while di < hs.emitted_diag_spans.len() {
+        if di > 0 { diag_out = diag_out + ";" }
+        let sp = hs.emitted_diag_spans.index_get(di)
+        diag_out = diag_out + ct_u64_to_dec(builtin.to[u64](sp.offset))
+            + ":" + ct_u64_to_dec(builtin.to[u64](sp.len)) + ":"
+        let mut bi: i64 = 0
+        while bi < builtin.to[i64](sp.len) {
+            let b = hs.arena.read_byte(sp, bi) catch { 0 }
+            diag_out = diag_out + ct_hex_nibble(b >> 4) + ct_hex_nibble(b & 15)
+            bi += 1
+        }
+        di += 1
+    }
+
+    // 2. Emitted token payloads & hygiene scopes (preserving every buffer separately).
+    let mut tok_payload = ""
+    let mut tok_hygiene = ""
+    let mut ti: i64 = 0
+    while ti < hs.emitted_token_bufs.len() {
+        if ti > 0 {
+            tok_payload = tok_payload + ";"
+            tok_hygiene = tok_hygiene + ","
+        }
+        let tb = hs.emitted_token_bufs.index_get(ti)
+        tok_hygiene = tok_hygiene + ct_u64_to_dec(tb.hygiene_scope)
+        tok_payload = tok_payload + ct_u64_to_dec(builtin.to[u64](tb.count)) + ":"
+        let mut bi: i64 = 0
+        while bi < builtin.to[i64](tb.data_span.len) {
+            let b = hs.arena.read_byte(tb.data_span, bi) catch { 0 }
+            tok_payload = tok_payload + ct_hex_nibble(b >> 4) + ct_hex_nibble(b & 15)
+            bi += 1
+        }
+        ti += 1
+    }
+    return (diag_out, tok_payload, tok_hygiene)
 }
 
 // ---------- Exact Binary Wire Codec (CTIR v1) ----------
@@ -830,6 +915,7 @@ pub fn ct_ir_interpret(
     peak.push(0)
     let (st, td, vt, vb) = interpret_frame(prog, prog.entry_fn_id, args, hs, snaps, sched, 0, peak)
     let used = initial_fuel - hs.fuel_remaining
+    let (diag_recs, tok_payload, tok_hygiene) = ct_materialize_host_outputs(hs)
     return CtEvalTrace {
         status: st,
         trap_detail: td,
@@ -837,8 +923,12 @@ pub fn ct_ir_interpret(
         value_bits: vb,
         fuel_used: used,
         depth_peak: peak[0],
+        arena_peak_bytes: hs.arena.peak_bytes(),
         diag_count: hs.diag_sink.emitted_count,
+        diag_records: diag_recs,
         emitted_tokens: hs.emitted_tokens,
+        emitted_token_payload: tok_payload,
+        emitted_hygiene_scopes: tok_hygiene,
         read_set_digest: hs.read_set.digest(),
     }
 }

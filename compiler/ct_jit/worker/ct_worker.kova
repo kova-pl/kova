@@ -40,6 +40,7 @@ import ct_jit.ct_ir.{
     CtEvalTrace,
     ct_ir_encode,
     ct_ir_decode,
+    ct_materialize_host_outputs,
 }
 import comptime.contract.{CtFuelSchedule}
 import x.isa.{
@@ -54,6 +55,7 @@ import x.isa.{
     RelocLinker,
     RelocationKind,
     SymbolAllowlist,
+    Target,
     host_target,
 }
 import kova_sandbox.{
@@ -64,6 +66,7 @@ import kova_sandbox.{
     terminate_process_pid,
 }
 import std.collections.{Vec}
+import std.internal.rt.{keel_buf_new, keel_buf_push_byte, keel_buf_as_str}
 
 // Extended persistent worker IPC message tags layered on `kova_sandbox.SandboxChannel` ("KSBX").
 pub const CT_IPC_HELLO: u32 = 10
@@ -255,6 +258,16 @@ pub fn ct_build_restricted_allowlist(vt: CtHostVtable) -> Result[SymbolAllowlist
     return Ok(al)
 }
 
+fn bytes_to_string_lossy(buf: []u8) -> String {
+    let b = keel_buf_new()
+    let mut i: i64 = 0
+    while i < buf.len() {
+        keel_buf_push_byte(b, builtin.to[i64](buf[i]))
+        i += 1
+    }
+    return keel_buf_as_str(b)
+}
+
 /// Persistent worker-side W^X execution engine built on `x.isa.ExecArena` /
 /// `ExecSlab` and `RelocLinker`. Supports multi-request execution and revision
 /// retirement with zero W^X memory leaks.
@@ -315,24 +328,61 @@ impl CtWorkerRuntime {
         })
     }
 
-    /// Lower a `CtIrProgram` on AArch64, wrap it into a sealed `ExecImage`,
-    /// link + publish it into W^X RX memory via `RelocLinker`, and return
-    /// the pinned `PublishedCodeLease`.
-    @cfg(target_arch: "aarch64")
-    pub fn compile_and_publish(
-        mut self,
+    /// Compile a `CtIrProgram` into a sealed, validated `ExecImage` for ANY
+    /// supported target architecture (AArch64 Darwin/Linux OR x86-64 Linux/Windows).
+    /// Host-arch gating lives strictly at native W^X jump/execution time!
+    pub fn compile_image_for_target(
         prog: CtIrProgram,
         sched: CtFuelSchedule,
+        target: Target,
         fingerprint: u64,
-    ) -> Result[PublishedCodeLease, String] {
-        let compiled = ct_lower_aarch64(prog, sched)?
-        let mut image = ExecImage.new(host_target(), compiled.entry_offset, fingerprint)
+    ) -> Result[ExecImage, String] {
+        let is_a64 = match target {
+            Target.AArch64Darwin => true,
+            Target.AArch64Linux => true,
+            _ => false,
+        }
+        if is_a64 {
+            let compiled = ct_lower_aarch64(prog, sched)?
+            let mut image = ExecImage.new(target, compiled.entry_offset, fingerprint)
+            image.set_text(compiled.code.as_slice()) catch { return Err("image.set_text failed") }
+            let mut si: i64 = 0
+            while si < compiled.symbols.len() {
+                let sym = compiled.symbols[si]
+                image.add_symbol(sym.id, "ct_fn_" + ct_u32_to_dec(sym.id), ImageSection.Text, sym.offset) catch {
+                    return Err("image.add_symbol failed")
+                }
+                si += 1
+            }
+            let mut ri: i64 = 0
+            while ri < compiled.call_relocs.len() {
+                let rel = compiled.call_relocs[ri]
+                image.add_reloc(
+                    ImageSection.Text, rel.text_offset, RelocationKind.B26,
+                    ImageRelocTarget.InternalSymbol(rel.callee_fn_id), 0,
+                ) catch { return Err("image.add_reloc failed") }
+                ri += 1
+            }
+            let mut ui: i64 = 0
+            while ui < compiled.unwind_records.len() {
+                image.add_unwind_record(compiled.unwind_records[ui]) catch {
+                    return Err("image.add_unwind_record failed")
+                }
+                ui += 1
+            }
+            image.add_export("ct_entry", compiled.entry_offset, 0x43540000) catch {
+                return Err("image.add_export failed")
+            }
+            let _ = image.seal_digest()
+            return Ok(image)
+        }
+        let compiled = ct_lower_x86_64(prog, sched)?
+        let mut image = ExecImage.new(target, compiled.entry_offset, fingerprint)
         image.set_text(compiled.code.as_slice()) catch { return Err("image.set_text failed") }
         let mut si: i64 = 0
         while si < compiled.symbols.len() {
             let sym = compiled.symbols[si]
-            let sym_name = "ct_fn_" + ct_u32_to_dec(sym.id)
-            image.add_symbol(sym.id, sym_name, ImageSection.Text, sym.offset) catch {
+            image.add_symbol(sym.id, "ct_fn_" + ct_u32_to_dec(sym.id), ImageSection.Text, sym.offset) catch {
                 return Err("image.add_symbol failed")
             }
             si += 1
@@ -341,14 +391,9 @@ impl CtWorkerRuntime {
         while ri < compiled.call_relocs.len() {
             let rel = compiled.call_relocs[ri]
             image.add_reloc(
-                ImageSection.Text,
-                rel.text_offset,
-                RelocationKind.B26,
-                ImageRelocTarget.InternalSymbol(rel.callee_fn_id),
-                0,
-            ) catch {
-                return Err("image.add_reloc failed")
-            }
+                ImageSection.Text, rel.text_offset, RelocationKind.Rel32,
+                ImageRelocTarget.InternalSymbol(rel.callee_fn_id), 0,
+            ) catch { return Err("image.add_reloc failed") }
             ri += 1
         }
         let mut ui: i64 = 0
@@ -362,6 +407,18 @@ impl CtWorkerRuntime {
             return Err("image.add_export failed")
         }
         let _ = image.seal_digest()
+        return Ok(image)
+    }
+
+    /// Compile a `CtIrProgram` for `host_target()` (AArch64 or x86-64), link and
+    /// publish it into W^X RX memory via `RelocLinker`, and return the pinned lease.
+    pub fn compile_and_publish(
+        mut self,
+        prog: CtIrProgram,
+        sched: CtFuelSchedule,
+        fingerprint: u64,
+    ) -> Result[PublishedCodeLease, String] {
+        let image = CtWorkerRuntime.compile_image_for_target(prog, sched, host_target(), fingerprint)?
         let linker = RelocLinker.new(LinkPolicy.fail_closed_default())
         let lease = linker.link_and_publish(self.slab, image, self.allowlist) catch {
             return Err("RelocLinker.link_and_publish failed")
@@ -426,6 +483,7 @@ impl CtWorkerRuntime {
         self.eval_count += 1
 
         let final_status = if out.status.code != CT_STATUS_SUCCESS { out.status.code } else { ret_code }
+        let (diag_recs, tok_payload, tok_hygiene) = ct_materialize_host_outputs(hs)
         return CtEvalTrace {
             status: final_status,
             trap_detail: out.result_kind,
@@ -433,15 +491,18 @@ impl CtWorkerRuntime {
             value_bits: out.value.payload_lo,
             fuel_used: used,
             depth_peak: peak_depth,
+            arena_peak_bytes: hs.arena.peak_bytes(),
             diag_count: hs.diag_sink.emitted_count,
+            diag_records: diag_recs,
             emitted_tokens: hs.emitted_tokens,
+            emitted_token_payload: tok_payload,
+            emitted_hygiene_scopes: tok_hygiene,
             read_set_digest: hs.read_set.digest(),
         }
     }
 
     /// Compile, publish, execute, retire, and drain a single CT-IR invocation
     /// cleanly (helper used by single-shot differential certification).
-    @cfg(target_arch: "aarch64")
     pub fn compile_and_execute(
         mut self,
         prog: CtIrProgram,
@@ -556,7 +617,7 @@ impl CtWorkerRuntime {
             read_set_digest: builtin.bitcast[u64](trace.read_set_digest),
         }
         let rb = ct_wire_encode_invoke_resp(resp)
-        let mut payload = Vec[u8].with_capacity(rb.len() + 4)
+        let mut payload = Vec[u8].with_capacity(rb.len() + 24 + trace.diag_records.len() + trace.emitted_token_payload.len() + trace.emitted_hygiene_scopes.len())
         let mut i: i64 = 0
         while i < rb.len() { payload.push(rb[i]); i += 1 }
         let dc = trace.diag_count
@@ -564,6 +625,27 @@ impl CtWorkerRuntime {
         payload.push(builtin.lossy_to[u8]((dc >> 8) & 0xFF))
         payload.push(builtin.lossy_to[u8]((dc >> 16) & 0xFF))
         payload.push(builtin.lossy_to[u8]((dc >> 24) & 0xFF))
+        // arena_peak_bytes (u64 LE)
+        let ap = builtin.bitcast[u64](trace.arena_peak_bytes)
+        let mut bi: u64 = 0
+        while bi < 8 { payload.push(builtin.lossy_to[u8]((ap >> (bi * 8)) & 0xFF)); bi += 1 }
+        // Length-prefixed materialized diag_records, emitted_token_payload, emitted_hygiene_scopes
+        let dr_b = trace.diag_records.as_bytes()
+        let tp_b = trace.emitted_token_payload.as_bytes()
+        let th_b = trace.emitted_hygiene_scopes.as_bytes()
+        let lens: [u32; 3] = [builtin.lossy_to[u32](dr_b.len()), builtin.lossy_to[u32](tp_b.len()), builtin.lossy_to[u32](th_b.len())]
+        let mut li: i64 = 0
+        while li < 3 {
+            let lv = lens[li]
+            payload.push(builtin.lossy_to[u8](lv & 0xFF))
+            payload.push(builtin.lossy_to[u8]((lv >> 8) & 0xFF))
+            payload.push(builtin.lossy_to[u8]((lv >> 16) & 0xFF))
+            payload.push(builtin.lossy_to[u8]((lv >> 24) & 0xFF))
+            li += 1
+        }
+        i = 0; while i < dr_b.len() { payload.push(dr_b[i]); i += 1 }
+        i = 0; while i < tp_b.len() { payload.push(tp_b[i]); i += 1 }
+        i = 0; while i < th_b.len() { payload.push(th_b[i]); i += 1 }
         ch.send_frame(CT_IPC_EVAL_RESULT, payload) catch { return Err("channel send result failed") }
         return Ok(())
     }
@@ -579,6 +661,46 @@ impl CtWorkerRuntime {
             | (builtin.to[u32](payload[81]) << 8)
             | (builtin.to[u32](payload[82]) << 16)
             | (builtin.to[u32](payload[83]) << 24)
+        let mut arena_peak: i64 = 0
+        let mut diag_recs = ""
+        let mut tok_payload = ""
+        let mut tok_hygiene = ""
+        if payload.len() >= 104 {
+            let mut ap: u64 = 0
+            let mut bi: u64 = 0
+            while bi < 8 {
+                ap = ap | (builtin.to[u64](payload[84 + builtin.lossy_to[i64](bi)]) << (bi * 8))
+                bi += 1
+            }
+            arena_peak = builtin.bitcast[i64](ap)
+            let dr_len = builtin.to[i64](
+                builtin.to[u32](payload[92]) | (builtin.to[u32](payload[93]) << 8)
+                | (builtin.to[u32](payload[94]) << 16) | (builtin.to[u32](payload[95]) << 24)
+            )
+            let tp_len = builtin.to[i64](
+                builtin.to[u32](payload[96]) | (builtin.to[u32](payload[97]) << 8)
+                | (builtin.to[u32](payload[98]) << 16) | (builtin.to[u32](payload[99]) << 24)
+            )
+            let th_len = builtin.to[i64](
+                builtin.to[u32](payload[100]) | (builtin.to[u32](payload[101]) << 8)
+                | (builtin.to[u32](payload[102]) << 16) | (builtin.to[u32](payload[103]) << 24)
+            )
+            let mut pos: i64 = 104
+            if pos + dr_len + tp_len + th_len <= payload.len() {
+                let mut dr_b = Vec[u8].with_capacity(dr_len)
+                let mut k: i64 = 0
+                while k < dr_len { dr_b.push(payload[pos]); pos += 1; k += 1 }
+                diag_recs = bytes_to_string_lossy(dr_b.as_slice())
+                let mut tp_b = Vec[u8].with_capacity(tp_len)
+                k = 0
+                while k < tp_len { tp_b.push(payload[pos]); pos += 1; k += 1 }
+                tok_payload = bytes_to_string_lossy(tp_b.as_slice())
+                let mut th_b = Vec[u8].with_capacity(th_len)
+                k = 0
+                while k < th_len { th_b.push(payload[pos]); pos += 1; k += 1 }
+                tok_hygiene = bytes_to_string_lossy(th_b.as_slice())
+            }
+        }
         let trace = CtEvalTrace {
             status: resp.status.code,
             trap_detail: resp.primary_span.offset,
@@ -586,8 +708,12 @@ impl CtWorkerRuntime {
             value_bits: resp.value.payload_lo,
             fuel_used: resp.fuel_used,
             depth_peak: resp.primary_span.len,
+            arena_peak_bytes: arena_peak,
             diag_count: dc,
+            diag_records: diag_recs,
             emitted_tokens: resp.emitted_tokens,
+            emitted_token_payload: tok_payload,
+            emitted_hygiene_scopes: tok_hygiene,
             read_set_digest: builtin.bitcast[i64](resp.read_set_digest),
         }
         return Ok((resp.invocation_id, trace))

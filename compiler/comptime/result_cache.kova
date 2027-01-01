@@ -29,14 +29,19 @@ pub struct CtCachedOutcome {
     pub value_hi: u64,
     pub fuel_used: u64,
     pub depth_peak: u32,
+    pub arena_peak_bytes: i64,
     pub primary_span_start: u32,
     pub primary_span_len: u32,
     pub diag_count: u32,
     pub diag_message: String,
+    pub diag_records: String,
     pub emitted_token_count: u32,
+    pub emitted_token_payload: String,
+    pub emitted_hygiene_scopes: String,
     pub read_set_digest: i64,
     pub budget_fuel_limit: u64,
     pub budget_depth_limit: u32,
+    pub budget_arena_limit: i64,
 }
 
 /// Compute an engine-independent cache key combining logic digest, arguments,
@@ -55,25 +60,37 @@ pub fn ct_compute_cache_key_digest(invocation: CtInvocation, schedule: CtFuelSch
     return h & 0x7FFFFFFFFFFFFFFF
 }
 
-fn cached_budget_compatible(outcome: CtCachedOutcome, max_fuel: u64, max_depth: u32) -> bool {
-    // Success (0): reusable only when the new invocation's effective budgets can
+fn cached_budget_compatible(outcome: CtCachedOutcome, max_fuel: u64, max_depth: u32, max_arena: i64) -> bool {
+    let arena_ok = if max_arena > 0 {
+        outcome.arena_peak_bytes <= max_arena
+    } else {
+        true
+    }
+    // Success (0): reusable only when effective fuel, depth, AND arena budgets
     // cover the recorded consumption.
     if outcome.status_code == 0 {
-        return outcome.fuel_used <= max_fuel && outcome.depth_peak <= max_depth
+        return outcome.fuel_used <= max_fuel && outcome.depth_peak <= max_depth && arena_ok
     }
     // FuelExhausted (2): reusable only when the new fuel budget is no larger than
-    // the exhausted limit and depth wouldn't trip first.
+    // the exhausted limit and depth/arena wouldn't trip first.
     if outcome.status_code == 2 {
-        return max_fuel <= outcome.budget_fuel_limit && outcome.depth_peak <= max_depth
+        return max_fuel <= outcome.budget_fuel_limit && outcome.depth_peak <= max_depth && arena_ok
     }
     // DepthExceeded (3): reusable only when the new depth budget is no larger than
-    // the exceeded limit and fuel wouldn't trip first.
+    // the exceeded limit and fuel/arena wouldn't trip first.
     if outcome.status_code == 3 {
-        return max_depth <= outcome.budget_depth_limit && outcome.fuel_used <= max_fuel
+        return max_depth <= outcome.budget_depth_limit && outcome.fuel_used <= max_fuel && arena_ok
+    }
+    // ResourceLimit (4): reusable only when new arena limit is no larger than the
+    // limit that triggered ResourceLimit and fuel/depth wouldn't trip first.
+    if outcome.status_code == 4 {
+        return (max_arena <= 0 || max_arena <= outcome.budget_arena_limit)
+            && outcome.fuel_used <= max_fuel
+            && outcome.depth_peak <= max_depth
     }
     // SemanticTrap (1) and other deterministic terminal errors are valid only
     // when budgets are at least as large as needed to reach the failure site.
-    return outcome.fuel_used <= max_fuel && outcome.depth_peak <= max_depth
+    return outcome.fuel_used <= max_fuel && outcome.depth_peak <= max_depth && arena_ok
 }
 
 pub struct CtResultCache {
@@ -122,7 +139,7 @@ impl CtResultCache {
             let rec = self.records.index_get(i)
             if rec.fn_logic_digest == invocation.fn_logic_digest && rec.canonical_args_digest == args_key {
                 let outcome = self.outcomes.index_get(i)
-                if !cached_budget_compatible(outcome, max_fuel, max_depth) {
+                if !cached_budget_compatible(outcome, max_fuel, max_depth, invocation.arena_budget_bytes) {
                     saw_budget_mismatch = true
                     continue
                 }
@@ -189,14 +206,19 @@ impl CtResultCache {
                 value_hi: res.value_hi,
                 fuel_used: res.fuel_used,
                 depth_peak: res.depth_peak,
+                arena_peak_bytes: res.arena_peak_bytes,
                 primary_span_start: res.primary_span_start,
                 primary_span_len: res.primary_span_len,
                 diag_count: res.diag_count,
                 diag_message: res.diag_message,
+                diag_records: res.diag_records,
                 emitted_token_count: res.emitted_token_count,
+                emitted_token_payload: res.emitted_token_payload,
+                emitted_hygiene_scopes: res.emitted_hygiene_scopes,
                 read_set_digest: res.read_set_digest,
                 budget_fuel_limit: max_fuel,
                 budget_depth_limit: max_depth,
+                budget_arena_limit: invocation.arena_budget_bytes,
             })
         }
         return ev

@@ -4,12 +4,14 @@ package ct_jit
 
 import comptime.contract.{
     CtInvocation,
+    CtInvocationKind,
     CtExecutionResult,
+    CtTargetSemantics,
     CtTerminalStatus,
     CtEngineKind,
     ct_failure_result,
 }
-import comptime.semantic_policy.{CtHostEnvironment}
+import comptime.semantic_policy.{CtJitMode, CtHostEnvironment, CtEngineDecision, ct_resolve_engine_policy}
 
 /// Compile-time feature gate: false in Stage-0 -> Stage-1 offline bootstrap.
 pub const CT_NATIVE_EXEC_COMPILED_IN: bool = false
@@ -34,4 +36,40 @@ pub fn ct_bootstrap_invoke_stub(invocation: CtInvocation) -> CtExecutionResult {
         0,
         0,
     )
+}
+
+/// Stage-0/Stage-1 safe CLI `--ct-jit=auto|on|off|diff` route check backed by
+/// `comptime.semantic_policy.ct_resolve_engine_policy` with zero `std.obs` or
+/// `exec_mem` linkage.
+pub fn ct_jit_bootstrap_route_check(raw_mode: String) -> Result[String, String] {
+    let is_diff = raw_mode == "diff"
+    let mode = if raw_mode == "" || raw_mode == "auto" {
+        CtJitMode.Auto
+    } else if raw_mode == "off" {
+        CtJitMode.Off
+    } else if raw_mode == "on" || raw_mode == "require" || is_diff {
+        CtJitMode.Require
+    } else {
+        return Err("invalid --ct-jit value (expected auto|on|off|diff)")
+    }
+    let inv = CtInvocation {
+        invocation_id: 1,
+        revision_id: 1,
+        kind: CtInvocationKind.ConstEval,
+        fn_logic_digest: 1,
+        canonical_args_digest: 1,
+        target: CtTargetSemantics.host_64_le("host", 1),
+        fuel_budget: 16,
+        depth_budget: 4,
+        arena_budget_bytes: 256,
+        capabilities_mask: 0,
+        bypass_cache: true,
+        allow_native: true,
+    }
+    let dec = ct_resolve_engine_policy(mode, CtHostEnvironment.bootstrap_offline(), inv)
+    return match dec.decision {
+        CtEngineDecision.UseInterpreter => Ok(if raw_mode == "off" { "interpreter" } else { "interpreter-fallback" }),
+        CtEngineDecision.FailClosed => Err(dec.reason),
+        CtEngineDecision.UseNativeWorker => Ok("native-worker"),
+    }
 }

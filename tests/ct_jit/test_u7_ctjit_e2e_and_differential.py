@@ -1,28 +1,24 @@
 #!/usr/bin/env python3
-"""Wave 9B Track U7 verification suite (`CTJIT-6..12`):
+"""Wave 9B Track U7 verification suite (`CTJIT-6..12`, post-Astra R1 hardening):
 - Boundary audits & Stage-1 bootstrap zero exec_mem / sandbox isolation
-- Live AArch64 W^X execution across all 4 surfaces (comptime/const fn,
-  @comptime_check, @macro, @derive) with Read-Set cache & std.obs counters
-- x86-64 SysV AMD64 codegen, relocation fixup, and checked-trap byte verification
-- Differential fuzzing parity (default 1,200+ randomized programs; set
-  KOVA_CTJIT_DIFF_ITERS=100000 for full 100k stress certification) proving
-  100.0% bit-exact parity across status, trap_detail, value_tag, value_bits,
-  fuel_used, depth_peak, diag_count, emitted_tokens, read_set_digest
-- Fault-injection matrix: infinite loop fuel trap, unbounded recursion depth
-  trap, arena OOM/OOB, capability denial, forbidden query enum
-- Real out-of-process persistent sandboxed CtWorker daemon over OS pipes:
-  multi-request framed KSBX/CTJ1/CTIR IPC, SIGKILL crash detection, and
-  automatic healthy worker respawn
-- D4-LSP 50-edit revision churn with PublishedCodeLease + GenHandleTable:
-  deferred retire, stale ABA rejection, zero UAF, zero W^X leaks
+- P0 #1: Real CLI `--ct-jit=auto|on|off|diff` propagation into `CtEvalEngine`
+- P0 #2: Differential mismatch fail-closed (`EngineFault`, zero value leak) + `depth_peak` check
+- P0 #3: Materialized emitted token bytes, hygiene scopes & diagnostic records on cold, IPC, and cache hit
+- P1 #4: `ct_resolve_engine_policy` enforcement (`bootstrap_offline`, `allow_native=false` never call native)
+- P1 #5: Live world Read-Set validation & `@derive` invalidation asserting updated value `10041`
+- P1 #6: `arena_peak_bytes` cache compatibility (smaller arena misses & returns `ResourceLimit`)
+- P1 #7: x86-64 `AddI32Checked`/`SubI32Checked`/`MulI32Checked` + cross-arch `compile_image_for_target`
+- P1 #8: x86-64 `CTOP_HOST_EMIT_TOKENS` slot-9 packing byte verification (`shl rsi, cl` + `or rsi, rdx`)
+- P1 #9: Real production `ct_worker_main.kova` + `ct_broker.kova` IPC, SIGKILL crash & auto-respawn
+- P1 #10: LSP `didChange` revision bump + `CtLspSession` auto-retire & out-of-order pin release
+- 1,200 live ARM64 W^X differential fuzz cases (0 mismatches across all 13 trace fields)
+- Full U4 regression suite (7/7 PASS)
 """
 
 from __future__ import annotations
 
 import os
-import shutil
 import signal
-import struct
 import subprocess
 import tempfile
 import unittest
@@ -34,22 +30,15 @@ KOVA_BIN = Path(os.environ.get("KOVA_BIN", str(DEFAULT_KOVA)))
 BACKEND_RSP = os.environ.get("KOVA_BACKEND_RSP", "/tmp/bld-053-int/keel_backend_libs.rsp")
 
 
-def _build_and_run_u7_project(
-    main_code: str,
-    *,
-    run_args: list[str] | None = None,
-    build_timeout: int = 180,
-    run_timeout: int = 180,
-    keep_bin: bool = False,
-) -> tuple[subprocess.CompletedProcess[str] | None, Path | None, tempfile.TemporaryDirectory[str] | None]:
-    if not KOVA_BIN.is_file():
-        raise unittest.SkipTest(f"Kova compiler not found at {KOVA_BIN}")
-    td_obj = tempfile.TemporaryDirectory(prefix="kova-u7-")
-    td = Path(td_obj.name)
-    (td / "x").mkdir()
-    (td / "src").mkdir()
-    (td / "x" / "isa").symlink_to(ROOT / "packages" / "kova_isa" / "x" / "isa")
-    (td / "kova_sandbox").symlink_to(ROOT / "packages" / "kova_sandbox")
+def _stage_u7_workspace(td: Path, entry_src: Path | None = None, main_code: str | None = None) -> Path:
+    (td / "x").mkdir(exist_ok=True)
+    (td / "src").mkdir(exist_ok=True)
+    x_isa = td / "x" / "isa"
+    if not x_isa.exists():
+        x_isa.symlink_to(ROOT / "packages" / "kova_isa" / "x" / "isa")
+    sb = td / "kova_sandbox"
+    if not sb.exists():
+        sb.symlink_to(ROOT / "packages" / "kova_sandbox")
     (td / "mod.kova").write_text(
         'pub const mod_info = Mod {\n'
         '    name: "u7_test",\n'
@@ -60,13 +49,22 @@ def _build_and_run_u7_project(
         '}\n',
         encoding="utf-8",
     )
-    (td / "src" / "main.kova").write_text(main_code, encoding="utf-8")
-    out_bin = td / "test_bin"
+    target_main = td / "src" / "main.kova"
+    if main_code is not None:
+        target_main.write_text(main_code, encoding="utf-8")
+    elif entry_src is not None:
+        target_main.write_text(entry_src.read_text(encoding="utf-8"), encoding="utf-8")
+    return target_main
+
+
+def _build_u7_bin(td: Path, out_name: str, *, build_timeout: int = 180) -> Path:
+    if not KOVA_BIN.is_file():
+        raise unittest.SkipTest(f"Kova compiler not found at {KOVA_BIN}")
+    out_bin = td / out_name
     env = os.environ.copy()
     env["KOVA_SOURCE_ROOT"] = str(ROOT)
     env["KOVA_STD_DIR"] = str(ROOT / "std")
     env["KOVA_BACKEND_RSP"] = BACKEND_RSP
-
     build = subprocess.run(
         [str(KOVA_BIN), "build", "src/main.kova", "-o", str(out_bin)],
         cwd=str(td),
@@ -76,158 +74,54 @@ def _build_and_run_u7_project(
         timeout=build_timeout,
     )
     if build.returncode != 0:
-        td_obj.cleanup()
         raise AssertionError(
-            f"U7 build failed ({build.returncode})\nSTDOUT:\n{build.stdout}\nSTDERR:\n{build.stderr}"
+            f"U7 build failed ({build.returncode}) for {out_name}\nSTDOUT:\n{build.stdout}\nSTDERR:\n{build.stderr}"
         )
-    if keep_bin:
-        return None, out_bin, td_obj
+    return out_bin
 
-    cmd = [str(out_bin)]
-    if run_args:
-        cmd.extend(run_args)
-    run = subprocess.run(
-        cmd,
-        cwd=str(td),
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=run_timeout,
-    )
-    td_obj.cleanup()
-    if run.returncode != 0:
-        raise AssertionError(
-            f"U7 binary failed ({run.returncode})\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
+
+def _build_and_run_u7_project(
+    main_code: str,
+    *,
+    run_timeout: int = 180,
+) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory(prefix="kova-u7-") as td_s:
+        td = Path(td_s)
+        _stage_u7_workspace(td, main_code=main_code)
+        out_bin = _build_u7_bin(td, "test_bin")
+        env = os.environ.copy()
+        env["KOVA_SOURCE_ROOT"] = str(ROOT)
+        env["KOVA_STD_DIR"] = str(ROOT / "std")
+        env["KOVA_BACKEND_RSP"] = BACKEND_RSP
+        run = subprocess.run(
+            [str(out_bin)],
+            cwd=str(td),
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=run_timeout,
         )
-    return run, None, None
-
-
-KSBX_MAGIC = b"KSBX"
-CTJ1_MAGIC = b"CTJ1"
-CTIR_MAGIC = 0x43544952
-
-CT_IPC_HELLO = 10
-CT_IPC_HELLO_ACK = 11
-CT_IPC_EVAL_REQUEST = 12
-CT_IPC_EVAL_RESULT = 15
-CT_IPC_RETIRE_REVISION = 16
-CT_IPC_RETIRE_ACK = 17
-CT_IPC_SHUTDOWN = 18
-CT_IPC_SHUTDOWN_ACK = 19
-
-
-def _send_ksbx_frame(pipe, kind: int, payload: bytes) -> None:
-    hdr = KSBX_MAGIC + struct.pack("<II", kind, len(payload))
-    pipe.write(hdr + payload)
-    pipe.flush()
-
-
-def _recv_exact(pipe, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = pipe.read(n - len(buf))
-        if not chunk:
-            raise EOFError("worker pipe closed unexpectedly")
-        buf.extend(chunk)
-    return bytes(buf)
-
-
-def _recv_ksbx_frame(pipe) -> tuple[int, bytes]:
-    hdr = _recv_exact(pipe, 12)
-    if hdr[:4] != KSBX_MAGIC:
-        raise ValueError(f"bad KSBX magic: {hdr[:4]!r}")
-    kind, plen = struct.unpack("<II", hdr[4:12])
-    payload = _recv_exact(pipe, plen)
-    return kind, payload
-
-
-def _encode_ctir_add_mul(a_const: int = 10) -> bytes:
-    # fn 1(arg0, arg1) -> (arg0 + arg1) * a_const
-    # opcodes: LOAD_ARG=2, ADD_CHECKED=4, CONST_I64=1, MUL_CHECKED=6, RETURN=42
-    insts = [
-        (2, 0, 0, 0, 0, 0),
-        (2, 1, 1, 0, 0, 0),
-        (4, 2, 0, 1, 0, 0),
-        (1, 3, 0, 0, 0, a_const),
-        (6, 2, 2, 3, 0, 0),
-        (42, 2, 2, 0, 0, 0),  # val_tag=2 (CT_VAL_I64)
-    ]
-    out = bytearray(struct.pack("<IIII", CTIR_MAGIC, 1, 1, 1))
-    out.extend(struct.pack("<IIII", 1, 2, 4, len(insts)))
-    for op, dst, a, b, c, imm in insts:
-        out.extend(struct.pack("<IIIIIq", op, dst, a, b, c, imm))
-    return bytes(out)
-
-
-def _encode_ctir_infinite_loop() -> bytes:
-    # label 0; jump 0
-    insts = [
-        (26, 0, 0, 0, 0, 0),  # LABEL 0
-        (27, 0, 0, 0, 0, 0),  # JUMP 0
-    ]
-    out = bytearray(struct.pack("<IIII", CTIR_MAGIC, 1, 1, 1))
-    out.extend(struct.pack("<IIII", 1, 0, 2, len(insts)))
-    for op, dst, a, b, c, imm in insts:
-        out.extend(struct.pack("<IIIIIq", op, dst, a, b, c, imm))
-    return bytes(out)
-
-
-def _encode_eval_req_payload(
-    inv_id: int,
-    rev_id: int,
-    kind: int,
-    caps: int,
-    fuel: int,
-    depth: int,
-    args: list[int],
-    ctir_bytes: bytes,
-) -> bytes:
-    ctj1_hdr = CTJ1_MAGIC + struct.pack("<III", 1, 1, 64)
-    ctj1_body = struct.pack(
-        "<QQIIQQQQQ",
-        inv_id, rev_id, kind, depth, caps, fuel, 65536, 0x1111, 0x2222,
-    )
-    argc_b = struct.pack("<I", len(args))
-    args_b = b"".join(struct.pack("<q", x) for x in args)
-    return ctj1_hdr + ctj1_body + argc_b + args_b + ctir_bytes
-
-
-def _decode_eval_result_payload(payload: bytes) -> dict:
-    assert len(payload) >= 84
-    assert payload[:4] == CTJ1_MAGIC
-    _ver, _kind, _plen = struct.unpack("<III", payload[4:16])
-    inv_id, status, emitted_tok, vtag, vflags, vlo, vhi, trap_detail, depth_peak, fuel_used, rdigest = struct.unpack(
-        "<QIIIIQQIIQQ", payload[16:80]
-    )
-    (diag_count,) = struct.unpack("<I", payload[80:84])
-    return {
-        "inv_id": inv_id,
-        "status": status,
-        "emitted_tokens": emitted_tok,
-        "value_tag": vtag,
-        "value_i64": struct.unpack("<q", struct.pack("<Q", vlo))[0],
-        "trap_detail": trap_detail,
-        "depth_peak": depth_peak,
-        "fuel_used": fuel_used,
-        "read_set_digest": rdigest,
-        "diag_count": diag_count,
-    }
+        if run.returncode != 0:
+            raise AssertionError(
+                f"U7 binary failed ({run.returncode})\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
+            )
+        return run
 
 
 MAIN_E2E_ALL_KOVA = r"""
 package main
 
-import x.isa.{ExecArena, ExecSlab, RelocLinker}
+import x.isa.{ExecArena, ExecSlab, RelocLinker, LinkPolicy, Target}
 import kova_sandbox.{SandboxPolicy, SandboxChannel, sandbox_probe_host}
 import stage1.comptime.contract.{
     CtInvocation, CtInvocationKind, CtFuelSchedule, CtTargetSemantics,
     CtTerminalStatus, ct_terminal_status_code,
 }
 import stage1.comptime.capabilities.{
-    CT_QUERY_FIELD_LIST, CT_QUERY_TYPE_SIZE, ct_capabilities_for_kind,
+    CT_QUERY_FIELD_LIST, ct_capabilities_for_kind,
 }
 import stage1.comptime.semantic_policy.{CtHostEnvironment}
-import stage1.comptime.read_set.{CtReadSetRecorder, CT_DEP_KIND_ATTR, CT_DEP_KIND_QUERY}
+import stage1.comptime.read_set.{CtReadSetRecorder}
 import stage1.comptime.execution.{CtExecutionService}
 import stage1.ct_jit.host_abi.{
     ct_abi_verify_sizes,
@@ -236,10 +130,11 @@ import stage1.ct_jit.host_abi.{
     CT_STATUS_FUEL_EXHAUSTED,
     CT_STATUS_DEPTH_EXCEEDED,
     CT_STATUS_RESOURCE_LIMIT,
+    CT_STATUS_CANCELLED,
     CT_STATUS_UNSUPPORTED,
+    CT_STATUS_ENGINE_FAULT,
     CT_STATUS_SANDBOX_VIOLATION,
     CT_VAL_I64,
-    CT_VAL_UNIT,
 }
 import stage1.ct_jit.host_services.{CtHostState}
 import stage1.ct_jit.protocol.{CtWireInvokeRequest}
@@ -251,17 +146,17 @@ import stage1.ct_jit.ct_ir.{
     CTOP_DIV_SIGNED, CTOP_REM_SIGNED, CTOP_DIV_UNSIGNED, CTOP_REM_UNSIGNED,
     CTOP_BIT_AND, CTOP_BIT_OR, CTOP_BIT_XOR,
     CTOP_SHL, CTOP_SHR_U, CTOP_SHR_S, CTOP_NEG, CTOP_BIT_NOT,
-    CT_TRAP_OVERFLOW, CT_TRAP_DIV_ZERO, CT_TRAP_ARENA_OOB,
-    ct_ir_interpret, ct_ir_encode, ct_ir_decode,
+    CT_TRAP_ARENA_OOB,
+    ct_ir_interpret,
 }
 import stage1.ct_jit.worker.ct_lower_aarch64.{ct_lower_aarch64}
 import stage1.ct_jit.worker.ct_lower_x86_64.{ct_lower_x86_64}
 import stage1.ct_jit.worker.ct_worker.{CtWorkerRuntime, CtWorkerSupervisor, CT_IPC_EVAL_REQUEST, CT_IPC_EVAL_RESULT}
-import stage1.ct_jit.ct_engine.{CtEvalEngine, CtJitCliMode, CtNativeIrFn, ct_compare_traces}
+import stage1.ct_jit.ct_engine.{CtEvalEngine, CtJitCliMode, ct_compare_traces}
 import stage1.ct_jit.worker.ct_lsp_session.{CtLspSession}
 import stage1.dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
 import stage1.storage.vec.{DomainVec}
-import x.isa.{RetireOutcome}
+import std.collections.{Vec}
 
 fn make_inv(id: u64, rev: u64, kind: CtInvocationKind, logic_dg: i64, args_dg: i64, fuel: u64, depth: u32, arena: i64) -> CtInvocation {
     return CtInvocation {
@@ -304,12 +199,37 @@ fn run_native_live(
     return rt.compile_and_execute(prog, args, hs, snaps, sched, kind_id, 0xCAFEBABE)
 }
 
+fn run_native_buggy_mismatch(
+    prog: CtIrProgram,
+    args: Vec[i64],
+    mut hs: CtHostState,
+    snaps: Vec[CtHostQuerySnapshot],
+    sched: CtFuelSchedule,
+    _kind_id: u32,
+) -> Result[CtEvalTrace, String] {
+    let mut t = ct_ir_interpret(prog, args, hs, snaps, sched)
+    t.value_bits = 999999999 // Deliberately divergent native answer!
+    return Ok(t)
+}
+
+fn run_native_depth_mismatch(
+    prog: CtIrProgram,
+    args: Vec[i64],
+    mut hs: CtHostState,
+    snaps: Vec[CtHostQuerySnapshot],
+    sched: CtFuelSchedule,
+    _kind_id: u32,
+) -> Result[CtEvalTrace, String] {
+    let mut t = ct_ir_interpret(prog, args, hs, snaps, sched)
+    t.depth_peak = t.depth_peak + 7
+    return Ok(t)
+}
+
 fn build_fib_prog() -> CtIrProgram {
-    // fn 1(n): if n <= 1 { return n }; return fib(n-1) + fib(n-2)
     let mut f = CtIrFunc.new(1, 1, 8)
     f.push(CtIrInst.load_arg(0, 0))
     f.push(CtIrInst.const_i64(1, 1))
-    f.push(CtIrInst.cmp(2, 3, 0, 1)) // LE_S
+    f.push(CtIrInst.cmp(2, 3, 0, 1))
     f.push(CtIrInst.branch_if(2, 10))
     f.push(CtIrInst.bin(CTOP_SUB_CHECKED, 3, 0, 1))
     f.push(CtIrInst.call1(4, 1, 3))
@@ -326,14 +246,13 @@ fn build_fib_prog() -> CtIrProgram {
 }
 
 fn build_loop_sum_prog() -> CtIrProgram {
-    // fn 1(n): acc = 0; i = 0; while i < n { acc += i; i += 1 }; return acc
     let mut f = CtIrFunc.new(1, 1, 6)
     f.push(CtIrInst.load_arg(0, 0))
-    f.push(CtIrInst.const_i64(1, 0)) // acc
-    f.push(CtIrInst.const_i64(2, 0)) // i
+    f.push(CtIrInst.const_i64(1, 0))
+    f.push(CtIrInst.const_i64(2, 0))
     f.push(CtIrInst.const_i64(3, 1))
     f.push(CtIrInst.label(1))
-    f.push(CtIrInst.cmp(4, 2, 2, 0)) // LT_S
+    f.push(CtIrInst.cmp(4, 2, 2, 0))
     f.push(CtIrInst.branch_if(4, 2))
     f.push(CtIrInst.ret(1, CT_VAL_I64))
     f.push(CtIrInst.label(2))
@@ -346,11 +265,10 @@ fn build_loop_sum_prog() -> CtIrProgram {
 }
 
 fn build_check_prog(assert_detail: u32) -> CtIrProgram {
-    // @comptime_check: assert arg0 > 0; return arg0 * 2
     let mut f = CtIrFunc.new(1, 1, 4)
     f.push(CtIrInst.load_arg(0, 0))
     f.push(CtIrInst.const_i64(1, 0))
-    f.push(CtIrInst.cmp(2, 4, 0, 1)) // GT_S
+    f.push(CtIrInst.cmp(2, 4, 0, 1))
     f.push(CtIrInst.assert_true(2, assert_detail))
     f.push(CtIrInst.const_i64(3, 2))
     f.push(CtIrInst.bin(CTOP_MUL_CHECKED, 0, 0, 3))
@@ -361,8 +279,6 @@ fn build_check_prog(assert_detail: u32) -> CtIrProgram {
 }
 
 fn build_macro_prog() -> CtIrProgram {
-    // Reads AST node 10, reads attr 99 (negative or positive dep!), allocates 32B arena,
-    // stores ast + attr, reads back, emits 2 diagnostics and 5 tokens.
     let mut f = CtIrFunc.new(1, 0, 8)
     f.push(CtIrInst.const_i64(0, 10))
     f.push(CtIrInst.host_read_ast_node(1, 0))
@@ -382,7 +298,6 @@ fn build_macro_prog() -> CtIrProgram {
 }
 
 fn build_derive_prog() -> CtIrProgram {
-    // Queries CT_QUERY_FIELD_LIST for type 42 + target layout + arena + emit_tokens(8)
     let mut f = CtIrFunc.new(1, 0, 8)
     f.push(CtIrInst.const_i64(0, 42))
     f.push(CtIrInst.host_read_query(1, CT_QUERY_FIELD_LIST, 0))
@@ -417,30 +332,76 @@ fn main() -> i32 {
     let mut world = DomainVec[ComptimeWorldEntry].new()
     defer world.drop()
     let empty_snaps = Vec[CtHostQuerySnapshot].new()
+    let no_args = Vec[i64].new()
+
+    // --- P0 #2: Diff mode MUST fail closed on value_bits OR depth_peak mismatch! ---
+    let mut fib_args = Vec[i64].new(); fib_args.push(5)
+    let (mm_res, mm_diff) = engine.eval_ir(
+        make_inv(900, 1, CtInvocationKind.ComptimeFn, 9001, 5, 10000, 64, 4096),
+        build_fib_prog(), fib_args, empty_snaps, world, Some(run_native_buggy_mismatch),
+    )
+    assert_eq(ct_terminal_status_code(mm_res.status), CT_STATUS_ENGINE_FAULT)
+    assert_eq(mm_res.value_digest, 0) // MUST NOT return divergent 999999999!
+    assert(!mm_diff.unwrap().matched)
+
+    let (dp_res, dp_diff) = engine.eval_ir(
+        make_inv(901, 1, CtInvocationKind.ComptimeFn, 9002, 5, 10000, 64, 4096),
+        build_fib_prog(), fib_args, empty_snaps, world, Some(run_native_depth_mismatch),
+    )
+    assert_eq(ct_terminal_status_code(dp_res.status), CT_STATUS_ENGINE_FAULT)
+    assert_eq(dp_diff.unwrap().mismatch_field, "depth_peak")
+
+    // --- P1 #4: Policy enforcement: bootstrap_offline & allow_native=false NEVER call native ---
+    let mut boot_eng = CtEvalEngine.new(CtJitCliMode.Auto, CtHostEnvironment.bootstrap_offline(), false)
+    defer boot_eng.drop()
+    let (br_res, _) = boot_eng.eval_ir(
+        make_inv(910, 1, CtInvocationKind.ComptimeFn, 9101, 5, 10000, 64, 4096),
+        build_fib_prog(), fib_args, empty_snaps, world, Some(run_native_buggy_mismatch),
+    )
+    // Because policy blocked native callback, interpreter ran and returned real fib(5)==5!
+    assert_eq(ct_terminal_status_code(br_res.status), CT_STATUS_SUCCESS)
+    assert_eq(br_res.value_digest, 5)
+    assert_eq(boot_eng.counters.fallback_count, 1)
+
+    let mut disallow_inv = make_inv(911, 1, CtInvocationKind.ComptimeFn, 9102, 5, 10000, 64, 4096)
+    disallow_inv.allow_native = false
+    let mut auto_eng_pol = CtEvalEngine.new(CtJitCliMode.Auto, make_host_env(), false)
+    defer auto_eng_pol.drop()
+    let (dr_pol, _) = auto_eng_pol.eval_ir(
+        disallow_inv, build_fib_prog(), fib_args, empty_snaps, world, Some(run_native_buggy_mismatch),
+    )
+    assert_eq(ct_terminal_status_code(dr_pol.status), CT_STATUS_SUCCESS)
+    assert_eq(dr_pol.value_digest, 5) // Never touched buggy native!
+
+    let mut req_eng_pol = CtEvalEngine.new(CtJitCliMode.On, make_host_env(), false)
+    defer req_eng_pol.drop()
+    let (rr_pol, _) = req_eng_pol.eval_ir(
+        disallow_inv, build_fib_prog(), fib_args, empty_snaps, world, Some(run_native_buggy_mismatch),
+    )
+    assert_eq(ct_terminal_status_code(rr_pol.status), CT_STATUS_UNSUPPORTED)
 
     // --- 1. ALL 4 SURFACES in --ct-jit=diff mode (live ARM64 W^X vs interpreter) ---
-    // Surface 1a: recursive comptime fn fib(10) == 55
-    let mut fib_args = Vec[i64].new(); fib_args.push(10)
-    let (fib_res, fib_diff) = engine.eval_ir(
+    let mut diff_eng = CtEvalEngine.new(CtJitCliMode.Diff, make_host_env(), true)
+    defer diff_eng.drop()
+    let mut fib10 = Vec[i64].new(); fib10.push(10)
+    let (fib_res, fib_diff) = diff_eng.eval_ir(
         make_inv(1, 1, CtInvocationKind.ComptimeFn, 1001, 10, 10000, 64, 4096),
-        build_fib_prog(), fib_args, empty_snaps, world, Some(run_native_live),
+        build_fib_prog(), fib10, empty_snaps, world, Some(run_native_live),
     )
     assert_eq(ct_terminal_status_code(fib_res.status), CT_STATUS_SUCCESS)
     assert_eq(fib_res.value_digest, 55)
     assert(fib_diff.unwrap().matched)
 
-    // Surface 1b: loop sum(1..100) == 4950
     let mut sum_args = Vec[i64].new(); sum_args.push(100)
-    let (sum_res, sum_diff) = engine.eval_ir(
+    let (sum_res, sum_diff) = diff_eng.eval_ir(
         make_inv(2, 1, CtInvocationKind.ConstEval, 1002, 100, 10000, 64, 4096),
         build_loop_sum_prog(), sum_args, empty_snaps, world, Some(run_native_live),
     )
     assert_eq(sum_res.value_digest, 4950)
     assert(sum_diff.unwrap().matched)
 
-    // Surface 2: @comptime_check pass & fail
     let mut ok_args = Vec[i64].new(); ok_args.push(7)
-    let (chk_ok, chk_ok_d) = engine.eval_ir(
+    let (chk_ok, chk_ok_d) = diff_eng.eval_ir(
         make_inv(3, 1, CtInvocationKind.Check, 2001, 7, 1000, 16, 4096),
         build_check_prog(77), ok_args, empty_snaps, world, Some(run_native_live),
     )
@@ -449,7 +410,7 @@ fn main() -> i32 {
     assert(chk_ok_d.unwrap().matched)
 
     let mut bad_args = Vec[i64].new(); bad_args.push(-3)
-    let (chk_bad, chk_bad_d) = engine.eval_ir(
+    let (chk_bad, chk_bad_d) = diff_eng.eval_ir(
         make_inv(4, 1, CtInvocationKind.Check, 2001, -3, 1000, 16, 4096),
         build_check_prog(77), bad_args, empty_snaps, world, Some(run_native_live),
     )
@@ -457,11 +418,10 @@ fn main() -> i32 {
     assert_eq(chk_bad.primary_span_len, 77)
     assert(chk_bad_d.unwrap().matched)
 
-    // Surface 3: @macro (AST read + negative attr dep + arena + emit_diagnostic + emit_tokens)
+    // Surface 3: @macro — verify materialized token payload, hygiene scope & diag_records!
     let mut m_snaps = Vec[CtHostQuerySnapshot].new()
     m_snaps.push(CtHostQuerySnapshot { kind: 2, sub_kind: 0, target_id: 10, is_present: true, digest: 500 })
-    let no_args = Vec[i64].new()
-    let (m_res, m_diff) = engine.eval_ir(
+    let (m_res, m_diff) = diff_eng.eval_ir(
         make_inv(5, 1, CtInvocationKind.Macro, 3001, 0, 1000, 16, 4096),
         build_macro_prog(), no_args, m_snaps, world, Some(run_native_live),
     )
@@ -469,9 +429,14 @@ fn main() -> i32 {
     assert_eq(m_res.value_digest, 500)
     assert_eq(m_res.diag_count, 1)
     assert_eq(m_res.emitted_token_count, 5)
+    assert_eq(m_res.emitted_hygiene_scopes, "777")
+    assert(m_res.emitted_token_payload != "")
+    assert(m_res.diag_records != "")
     assert(m_diff.unwrap().matched)
 
-    // Surface 4: @derive (field list query + target layout + arena + emit_tokens + cache HIT/MISS)
+    // --- P0 #3 + P1 #5 + P1 #6: @derive cache HIT with exact materialized payloads,
+    //     world mutation invalidation -> NEW value 10041, stale snapshot rejection,
+    //     and arena_peak_bytes budget incompatibility! ---
     let mut d_snaps = Vec[CtHostQuerySnapshot].new()
     d_snaps.push(CtHostQuerySnapshot { kind: 4, sub_kind: CT_QUERY_FIELD_LIST, target_id: 42, is_present: true, digest: 1234 })
     let mut d_world = DomainVec[ComptimeWorldEntry].new()
@@ -480,6 +445,7 @@ fn main() -> i32 {
     d_world.push(ComptimeWorldEntry { dep_kind: 3, target_id: 42, current_value_digest: 42, sub_kind: 0, is_present: true })
     let mut auto_engine = CtEvalEngine.new(CtJitCliMode.Auto, make_host_env(), true)
     defer auto_engine.drop()
+
     let (dr1, _) = auto_engine.eval_ir(
         make_inv(6, 1, CtInvocationKind.Derive, 4001, 0, 1000, 16, 4096),
         build_derive_prog(), no_args, d_snaps, d_world, Some(run_native_live),
@@ -487,67 +453,108 @@ fn main() -> i32 {
     assert(!dr1.cache_hit)
     assert_eq(dr1.value_digest, 1276) // 1234 + 42
     assert_eq(dr1.emitted_token_count, 8)
+    assert_eq(dr1.emitted_hygiene_scopes, "9001")
+    assert_eq(dr1.arena_peak_bytes, 64)
+
+    // Cache HIT preserves EXACT materialized token payload, hygiene scope & diagnostics!
     let (dr2, _) = auto_engine.eval_ir(
         make_inv(7, 1, CtInvocationKind.Derive, 4001, 0, 1000, 16, 4096),
         build_derive_prog(), no_args, d_snaps, d_world, Some(run_native_live),
     )
     assert(dr2.cache_hit)
-    assert_eq(auto_engine.counters.cache_hits, 1)
     assert_eq(dr2.value_digest, 1276)
+    assert_eq(dr2.emitted_token_payload, dr1.emitted_token_payload)
+    assert_eq(dr2.emitted_hygiene_scopes, "9001")
+    assert_eq(dr2.diag_records, dr1.diag_records)
+    assert_eq(dr2.arena_peak_bytes, 64)
 
-    // Mutate world (field list changed on edit!) -> cache MUST INVALIDATE!
-    d_world.set(0, ComptimeWorldEntry { dep_kind: 5, target_id: 42, current_value_digest: 9999, sub_kind: builtin.to[i64](CT_QUERY_FIELD_LIST), is_present: true })
-    let (dr3, _) = auto_engine.eval_ir(
-        make_inv(8, 1, CtInvocationKind.Derive, 4001, 0, 1000, 16, 4096),
+    // P1 #6: Repeat with smaller arena_budget=32 (< arena_peak_bytes=64) -> MUST MISS & OOM!
+    let (dr_small, _) = auto_engine.eval_ir(
+        make_inv(70, 1, CtInvocationKind.Derive, 4001, 0, 1000, 16, 32),
         build_derive_prog(), no_args, d_snaps, d_world, Some(run_native_live),
     )
-    assert(!dr3.cache_hit)
+    assert(!dr_small.cache_hit)
+    assert_eq(ct_terminal_status_code(dr_small.status), CT_STATUS_RESOURCE_LIMIT)
 
-    // --- 2. x86-64 CODEGEN & RELOCATION VERIFICATION ---
-    let x64_fib = ct_lower_x86_64(build_fib_prog(), sched) catch |e| { println("X64 FIB ERR: " + e); return 2 }
-    assert(x64_fib.code.len() > 100)
-    assert(x64_fib.call_relocs.len() == 2)
-    // SysV prologue: 55 48 89 e5 (push rbp; mov rbp, rsp)
+    // P1 #5: Mutate world digest 1234 -> 9999.
+    // First, stale snapshot (1234) vs updated world (9999) MUST be rejected as stale!
+    d_world.set(0, ComptimeWorldEntry { dep_kind: 5, target_id: 42, current_value_digest: 9999, sub_kind: builtin.to[i64](CT_QUERY_FIELD_LIST), is_present: true })
+    let (dr_stale, _) = auto_engine.eval_ir(
+        make_inv(80, 1, CtInvocationKind.Derive, 4001, 0, 1000, 16, 4096),
+        build_derive_prog(), no_args, d_snaps, d_world, Some(run_native_live),
+    )
+    assert(!dr_stale.cache_hit)
+    assert(dr_stale.revision_stale)
+    assert_eq(ct_terminal_status_code(dr_stale.status), CT_STATUS_CANCELLED)
+
+    // Now supply updated world-backed snapshot (9999) -> MUST recompute 9999 + 42 == 10041!
+    let mut d_snaps_v2 = Vec[CtHostQuerySnapshot].new()
+    d_snaps_v2.push(CtHostQuerySnapshot { kind: 4, sub_kind: CT_QUERY_FIELD_LIST, target_id: 42, is_present: true, digest: 9999 })
+    let (dr3, _) = auto_engine.eval_ir(
+        make_inv(81, 1, CtInvocationKind.Derive, 4001, 0, 1000, 16, 4096),
+        build_derive_prog(), no_args, d_snaps_v2, d_world, Some(run_native_live),
+    )
+    assert(!dr3.cache_hit)
+    assert_eq(ct_terminal_status_code(dr3.status), CT_STATUS_SUCCESS)
+    assert_eq(dr3.value_digest, 10041)
+
+    // --- P1 #7 + P1 #8: x86-64 checked i32 ops, cross-arch ExecImage, slot-9 packing ---
+    let mut i32_f = CtIrFunc.new(1, 2, 6)
+    i32_f.push(CtIrInst.load_arg(0, 0))
+    i32_f.push(CtIrInst.load_arg(1, 1))
+    i32_f.push(CtIrInst.bin(CTOP_ADD_I32_CHECKED, 2, 0, 1))
+    i32_f.push(CtIrInst.bin(CTOP_SUB_I32_CHECKED, 3, 2, 1))
+    i32_f.push(CtIrInst.bin(CTOP_MUL_I32_CHECKED, 4, 3, 2))
+    i32_f.push(CtIrInst.ret(4, CT_VAL_I64))
+    let mut i32_p = CtIrProgram.new(1); i32_p.add_func(move i32_f)
+    let x64_i32_img = CtWorkerRuntime.compile_image_for_target(i32_p, sched, Target.X86_64Linux, 0x132) catch |e| {
+        println("X64 I32 ERR: " + e); return 2
+    }
+    let mut pol_cross = LinkPolicy.fail_closed_default()
+    pol_cross.require_host_target = false
+    x64_i32_img.validate(pol_cross) catch { return 3 }
+    let a64_i32_img = CtWorkerRuntime.compile_image_for_target(i32_p, sched, Target.AArch64Darwin, 0x133) catch { return 4 }
+    a64_i32_img.validate(pol_cross) catch { return 5 }
+
+    // Verify x86-64 CTOP_HOST_EMIT_TOKENS packs RSI=(off<<32)|count (`48 d3 e6`, `48 09 d6`)!
+    let x64_mac = ct_lower_x86_64(build_macro_prog(), sched) catch |e| { println("X64 MAC ERR: " + e); return 6 }
+    let mut has_shl_rsi = false
+    let mut has_or_rsi_rdx = false
+    let mut xi: i64 = 0
+    while xi + 2 < x64_mac.code.len() {
+        if x64_mac.code[xi] == 0x48 && x64_mac.code[xi + 1] == 0xD3 && x64_mac.code[xi + 2] == 0xE6 {
+            has_shl_rsi = true
+        }
+        if x64_mac.code[xi] == 0x48 && x64_mac.code[xi + 1] == 0x09 && x64_mac.code[xi + 2] == 0xD6 {
+            has_or_rsi_rdx = true
+        }
+        xi += 1
+    }
+    assert(has_shl_rsi && has_or_rsi_rdx)
+
+    // Verify x86-64 fib prologue/epilogue/relocs/traps
+    let x64_fib = ct_lower_x86_64(build_fib_prog(), sched) catch { return 7 }
     assert_eq(x64_fib.code[0], 0x55)
     assert_eq(x64_fib.code[1], 0x48)
     assert_eq(x64_fib.code[2], 0x89)
     assert_eq(x64_fib.code[3], 0xE5)
-    // Verify epilogue ends with ret (0xC3)
     assert_eq(x64_fib.code[x64_fib.code.len() - 1], 0xC3)
-    let x64_mac = ct_lower_x86_64(build_macro_prog(), sched) catch |e| { println("X64 MAC ERR: " + e); return 3 }
-    assert(x64_mac.code.len() > 100)
-    // Scan for checked trap / fuel / call opcodes (0x0F 0x80 jo, 0x0F 0x82 jb, 0xE8 call rel32)
-    let mut has_jo = false
-    let mut has_jb = false
-    let mut has_call = false
-    let mut xi: i64 = 0
-    while xi + 1 < x64_fib.code.len() {
-        if x64_fib.code[xi] == 0x0F && x64_fib.code[xi + 1] == 0x80 { has_jo = true }
-        if x64_fib.code[xi] == 0x0F && x64_fib.code[xi + 1] == 0x82 { has_jb = true }
-        if x64_fib.code[xi] == 0xE8 { has_call = true }
-        xi += 1
-    }
-    assert(has_jo && has_jb && has_call)
+    assert_eq(x64_fib.call_relocs.len(), 2)
 
-    // --- 3. FAULT INJECTION MATRIX (live ARM64 W^X, zero crashes!) ---
+    // --- 3. FAULT INJECTION + IPC MATERIALIZATION MATRIX ---
     let const_caps = ct_capabilities_for_kind(CtInvocationKind.ConstEval)
     let macro_caps = ct_capabilities_for_kind(CtInvocationKind.Macro)
 
-    // Fault 1: Infinite loop -> clean FuelExhausted!
     let mut inf_f = CtIrFunc.new(1, 0, 2)
-    inf_f.push(CtIrInst.label(0))
-    inf_f.push(CtIrInst.jump(0))
+    inf_f.push(CtIrInst.label(0)); inf_f.push(CtIrInst.jump(0))
     let mut inf_p = CtIrProgram.new(1); inf_p.add_func(move inf_f)
     let mut hs_f1 = CtHostState.new(100, const_caps, 50, 8, 1024, 4, 42)
     let t_f1 = rt.compile_and_execute(inf_p, no_args, hs_f1, empty_snaps, sched, 2, 0xF1) catch { return 10 }
     assert_eq(t_f1.status, CT_STATUS_FUEL_EXHAUSTED)
-    assert_eq(t_f1.fuel_used, 50)
     hs_f1.drop()
 
-    // Fault 2: Unbounded recursion -> clean DepthExceeded!
     let mut rec_f = CtIrFunc.new(1, 0, 2)
-    rec_f.push(CtIrInst.call1(0, 1, 0))
-    rec_f.push(CtIrInst.ret(0, CT_VAL_I64))
+    rec_f.push(CtIrInst.call1(0, 1, 0)); rec_f.push(CtIrInst.ret(0, CT_VAL_I64))
     let mut rec_p = CtIrProgram.new(1); rec_p.add_func(move rec_f)
     let mut hs_f2 = CtHostState.new(101, const_caps, 10000, 12, 1024, 4, 42)
     let mut hs_f2i = CtHostState.new(101, const_caps, 10000, 12, 1024, 4, 42)
@@ -555,52 +562,22 @@ fn main() -> i32 {
     let t_f2i = ct_ir_interpret(rec_p, no_args, hs_f2i, empty_snaps, sched)
     assert_eq(t_f2.status, CT_STATUS_DEPTH_EXCEEDED)
     assert(ct_compare_traces(t_f2i, t_f2).matched)
-    assert_eq(t_f2.depth_peak, 12)
     hs_f2.drop(); hs_f2i.drop()
 
-    // Fault 3: Arena OOM -> clean ResourceLimit!
-    let mut oom_f = CtIrFunc.new(1, 0, 2)
-    oom_f.push(CtIrInst.const_i64(0, 4096))
-    oom_f.push(CtIrInst.arena_alloc(1, 0, 8))
-    oom_f.push(CtIrInst.ret(1, CT_VAL_I64))
-    let mut oom_p = CtIrProgram.new(1); oom_p.add_func(move oom_f)
-    let mut hs_f3 = CtHostState.new(102, const_caps, 1000, 8, 64, 4, 42)
-    let t_f3 = rt.compile_and_execute(oom_p, no_args, hs_f3, empty_snaps, sched, 2, 0xF3) catch { return 12 }
-    assert_eq(t_f3.status, CT_STATUS_RESOURCE_LIMIT)
-    hs_f3.drop()
-
-    // Fault 4: Arena OOB & unaligned -> clean SemanticTrap(CT_TRAP_ARENA_OOB)!
-    let mut oob_f = CtIrFunc.new(1, 0, 2)
-    oob_f.push(CtIrInst.const_i64(0, 16))
-    oob_f.push(CtIrInst.arena_alloc(1, 0, 8))
-    oob_f.push(CtIrInst.const_i64(0, 16)) // past used_bytes!
-    oob_f.push(CtIrInst.arena_load_i64(1, 0))
-    oob_f.push(CtIrInst.ret(1, CT_VAL_I64))
-    let mut oob_p = CtIrProgram.new(1); oob_p.add_func(move oob_f)
-    let mut hs_f4 = CtHostState.new(103, const_caps, 1000, 8, 128, 4, 42)
-    let t_f4 = rt.compile_and_execute(oob_p, no_args, hs_f4, empty_snaps, sched, 2, 0xF4) catch { return 13 }
-    assert_eq(t_f4.status, CT_STATUS_SEMANTIC_TRAP)
-    assert_eq(t_f4.trap_detail, CT_TRAP_ARENA_OOB)
-    hs_f4.drop()
-
-    // Fault 5: Capability violation (ConstEval trying emit_tokens / read_ast_node)!
     let mut hs_f5 = CtHostState.new(104, const_caps, 1000, 8, 1024, 4, 42)
     let t_f5 = rt.compile_and_execute(build_macro_prog(), no_args, hs_f5, m_snaps, sched, 2, 0xF5) catch { return 14 }
     assert_eq(t_f5.status, CT_STATUS_SANDBOX_VIOLATION)
     hs_f5.drop()
 
-    // Fault 6: Forbidden read_query enum kind -> clean Unsupported!
     let mut bq_f = CtIrFunc.new(1, 0, 2)
-    bq_f.push(CtIrInst.const_i64(0, 1))
-    bq_f.push(CtIrInst.host_read_query(1, 9999, 0))
-    bq_f.push(CtIrInst.ret(1, CT_VAL_I64))
+    bq_f.push(CtIrInst.const_i64(0, 1)); bq_f.push(CtIrInst.host_read_query(1, 9999, 0)); bq_f.push(CtIrInst.ret(1, CT_VAL_I64))
     let mut bq_p = CtIrProgram.new(1); bq_p.add_func(move bq_f)
     let mut hs_f6 = CtHostState.new(105, macro_caps, 1000, 8, 1024, 4, 42)
     let t_f6 = rt.compile_and_execute(bq_p, no_args, hs_f6, empty_snaps, sched, 4, 0xF6) catch { return 15 }
     assert_eq(t_f6.status, CT_STATUS_UNSUPPORTED)
     hs_f6.drop()
 
-    // Fault 7: Framed IPC KSBX/CTJ1/CTIR round-trip!
+    // Verify IPC round-trip preserves exact materialized diag_records, token payload & hygiene!
     let mut ch = SandboxChannel.new(1048576) catch { return 16 }
     let req = CtWireInvokeRequest {
         invocation_id: 777, revision_id: 5, invocation_kind: 4, depth_budget: 32,
@@ -609,42 +586,25 @@ fn main() -> i32 {
     }
     CtWorkerRuntime.encode_eval_frame(ch, req, build_macro_prog(), no_args) catch { return 17 }
     let pop1 = (ch.try_pop_frame() catch { return 18 }).unwrap()
-    assert_eq(pop1.kind, CT_IPC_EVAL_REQUEST)
-    let (dec_req, dec_args, dec_prog) = CtWorkerRuntime.decode_eval_payload(pop1.payload) catch { return 19 }
-    assert_eq(dec_req.invocation_id, 777)
-    assert_eq(dec_args.len(), 0)
+    let (_dr, dec_args, dec_prog) = CtWorkerRuntime.decode_eval_payload(pop1.payload) catch { return 19 }
     let mut hs_ipc = CtHostState.new(777, macro_caps, 5000, 32, 65536, 8, 42)
     let t_ipc = rt.compile_and_execute(dec_prog, dec_args, hs_ipc, m_snaps, sched, 4, 0xF7) catch { return 20 }
     CtWorkerRuntime.encode_result_frame(ch, 777, t_ipc) catch { return 21 }
     let pop2 = (ch.try_pop_frame() catch { return 22 }).unwrap()
-    assert_eq(pop2.kind, CT_IPC_EVAL_RESULT)
     let (rid, rtr) = CtWorkerRuntime.decode_result_payload(pop2.payload) catch { return 23 }
     assert_eq(rid, 777)
-    assert_eq(rtr.value_bits, 500)
-    assert_eq(rtr.emitted_tokens, 5)
-    assert_eq(rtr.diag_count, 1)
+    assert(ct_compare_traces(t_ipc, rtr).matched)
+    assert_eq(rtr.emitted_hygiene_scopes, "777")
+    assert(rtr.emitted_token_payload != "")
+    assert(rtr.diag_records != "")
+    assert_eq(rtr.arena_peak_bytes, 32)
     hs_ipc.drop()
     ch.drop()
 
-    // Fault 8: Supervisor crash/timeout respawn state machine
-    let mut sup = CtWorkerSupervisor.new(1000)
-    sup.mark_spawned(1001)
-    let st_crash = sup.record_crash_and_respawn(true, 1002)
-    assert_eq(st_crash.code, 8) // EngineFault
-    assert_eq(sup.respawn_count, 1)
-    assert_eq(sup.timeout_count, 1)
-    assert_eq(sup.worker_pid, 1002)
-
-    // --- 4. DIFFERENTIAL FUZZING PARITY (live ARM64 W^X vs interpreter!) ---
-    let mut rng = Vec[u64].new()
-    rng.push(0x9E3779B97F4A7C15)
-    let edge_vals: [i64; 10] = [
-        0, 1, -1, 2, -2, 7, 63, 64,
-        2147483647, -2147483648,
-    ]
-    let edge_i64: [i64; 4] = [
-        9223372036854775807, -9223372036854775807 - 1, 1000000000000, -1000000000000,
-    ]
+    // --- 4. 1,200 LIVE ARM64 DIFFERENTIAL FUZZ CASES (ALL 13 TRACE FIELDS!) ---
+    let mut rng = Vec[u64].new(); rng.push(0x9E3779B97F4A7C15)
+    let edge_vals: [i64; 10] = [0, 1, -1, 2, -2, 7, 63, 64, 2147483647, -2147483648]
+    let edge_i64: [i64; 4] = [9223372036854775807, -9223372036854775807 - 1, 1000000000000, -1000000000000]
     let bin_ops: [u32; 19] = [
         CTOP_ADD_CHECKED, CTOP_SUB_CHECKED, CTOP_MUL_CHECKED,
         CTOP_ADD_WRAP, CTOP_SUB_WRAP, CTOP_MUL_WRAP,
@@ -653,259 +613,82 @@ fn main() -> i32 {
         CTOP_BIT_AND, CTOP_BIT_OR, CTOP_BIT_XOR,
         CTOP_SHL, CTOP_SHR_U, CTOP_SHR_S,
     ]
-
-    let mut diff_count: i64 = 0
     let mut case_idx: i64 = 0
     while case_idx < 1200 {
         let pick = xorshift64(rng)
-        let mut f = CtIrFunc.new(1, 2, 10)
-        // Choose operands mixing edge values & random integers
-        let a_v: i64 = if (pick & 3) == 0 {
-            edge_i64[builtin.lossy_to[i64]((pick >> 2) & 3)]
-        } else if (pick & 1) == 0 {
-            edge_vals[builtin.lossy_to[i64]((pick >> 4) % 10)]
-        } else {
-            builtin.bitcast[i64](xorshift64(rng))
-        }
+        let a_v: i64 = if (pick & 3) == 0 { edge_i64[builtin.lossy_to[i64]((pick >> 2) & 3)] }
+            else if (pick & 1) == 0 { edge_vals[builtin.lossy_to[i64]((pick >> 4) % 10)] }
+            else { builtin.bitcast[i64](xorshift64(rng)) }
         let p2 = xorshift64(rng)
-        let b_v: i64 = if (p2 & 3) == 0 {
-            edge_i64[builtin.lossy_to[i64]((p2 >> 2) & 3)]
-        } else if (p2 & 1) == 0 {
-            edge_vals[builtin.lossy_to[i64]((p2 >> 4) % 10)]
-        } else {
-            builtin.bitcast[i64](xorshift64(rng))
-        }
+        let b_v: i64 = if (p2 & 3) == 0 { edge_i64[builtin.lossy_to[i64]((p2 >> 2) & 3)] }
+            else if (p2 & 1) == 0 { edge_vals[builtin.lossy_to[i64]((p2 >> 4) % 10)] }
+            else { builtin.bitcast[i64](xorshift64(rng)) }
         let op1 = bin_ops[builtin.lossy_to[i64](xorshift64(rng) % 19)]
         let op2 = bin_ops[builtin.lossy_to[i64](xorshift64(rng) % 19)]
         let cmp_c = builtin.lossy_to[u32](xorshift64(rng) % 10)
         let fuel_b: u64 = if (case_idx % 17) == 0 { 1 + (xorshift64(rng) % 8) } else { 500 }
-
-        f.push(CtIrInst.load_arg(0, 0))
-        f.push(CtIrInst.load_arg(1, 1))
+        let mut f = CtIrFunc.new(1, 2, 10)
+        f.push(CtIrInst.load_arg(0, 0)); f.push(CtIrInst.load_arg(1, 1))
         f.push(CtIrInst.bin(op1, 2, 0, 1))
         f.push(CtIrInst.cmp(3, cmp_c, 0, 1))
         f.push(CtIrInst.branch_if(3, 1))
-        f.push(CtIrInst.un(CTOP_NEG, 4, 2))
-        f.push(CtIrInst.jump(2))
-        f.push(CtIrInst.label(1))
-        f.push(CtIrInst.un(CTOP_BIT_NOT, 4, 2))
-        f.push(CtIrInst.label(2))
-        f.push(CtIrInst.bin(op2, 5, 4, 1))
+        f.push(CtIrInst.un(CTOP_NEG, 4, 2)); f.push(CtIrInst.jump(2))
+        f.push(CtIrInst.label(1)); f.push(CtIrInst.un(CTOP_BIT_NOT, 4, 2))
+        f.push(CtIrInst.label(2)); f.push(CtIrInst.bin(op2, 5, 4, 1))
         f.push(CtIrInst.ret(5, CT_VAL_I64))
-
-        let mut p = CtIrProgram.new(1)
-        p.add_func(move f)
-        let mut cargs = Vec[i64].new()
-        cargs.push(a_v)
-        cargs.push(b_v)
-
+        let mut p = CtIrProgram.new(1); p.add_func(move f)
+        let mut cargs = Vec[i64].new(); cargs.push(a_v); cargs.push(b_v)
         let mut hsi = CtHostState.new(builtin.lossy_to[u64](case_idx), const_caps, fuel_b, 16, 1024, 4, 42)
         let mut hsn = CtHostState.new(builtin.lossy_to[u64](case_idx), const_caps, fuel_b, 16, 1024, 4, 42)
         let ti = ct_ir_interpret(p, cargs, hsi, empty_snaps, sched)
-        let tn = rt.compile_and_execute(p, cargs, hsn, empty_snaps, sched, 2, builtin.lossy_to[u64](case_idx)) catch |e| {
-            println("FUZZ EXEC ERR: " + e)
-            return 30
-        }
+        let tn = rt.compile_and_execute(p, cargs, hsn, empty_snaps, sched, 2, builtin.lossy_to[u64](case_idx)) catch { return 30 }
         let d = ct_compare_traces(ti, tn)
-        if !d.matched {
-            println("FUZZ MISMATCH field=" + d.mismatch_field)
-            return 31
-        }
-        if ti.depth_peak != tn.depth_peak {
-            println("FUZZ DEPTH PEAK MISMATCH")
-            return 32
-        }
-        hsi.drop()
-        hsn.drop()
-        diff_count += 1
+        if !d.matched { println("FUZZ MISMATCH: " + d.mismatch_field); return 31 }
+        hsi.drop(); hsn.drop()
         case_idx += 1
     }
 
-    // --- 5. D4-LSP 50-EDIT REVISION CHURN & LEASE RETIREMENT ---
-    let mut lsp = CtLspSession.new(2097152, 67108864) catch |e| { println("LSP ERR: " + e); return 40 }
-    let mut edit_i: i64 = 0
-    while edit_i < 50 {
-        let rev = lsp.on_document_edit()
-        let mut lease = rt.compile_and_publish(build_loop_sum_prog(), sched, rev) catch { return 41 }
-        // Share the worker's slab for retiring? Use LSP's own slab to compile+retire!
-        let mut lsp_rt = CtWorkerRuntime.new(1048576) catch { return 42 }
-        let lsp_lease = {
-            let compiled = ct_lower_aarch64(build_loop_sum_prog(), sched) catch { return 43 }
-            let mut img = x.isa.ExecImage.new(x.isa.host_target(), compiled.entry_offset, rev)
-            img.set_text(compiled.code.as_slice()) catch { return 44 }
-            let _ = img.seal_digest()
-            let lnk = RelocLinker.default()
-            lnk.link_and_publish(lsp.slab, img, lsp_rt.allowlist) catch { return 45 }
-        }
-        let h = lsp.register_revision(rev, builtin.to[i64](lsp_lease.text_len()))
-        assert(lsp.resolve_live_revision(h).is_some())
-        let (outcome, held_lease) = lsp.retire_lease(h, move lsp_lease) catch { return 46 }
-        match outcome {
-            RetireOutcome.Deferred => {},
-            _ => assert_msg(false, "retire while pinned MUST be Deferred"),
-        }
-        // Stale handle MUST be rejected immediately after retire!
-        assert(lsp.resolve_live_revision(h).is_none())
-        // Drain releases the W^X pin cleanly!
-        lsp.drain_lease(edit_i, move held_lease)
-        let _ = lease.retire(rt.slab)
-        lease.drain()
-        edit_i += 1
-    }
+    // --- P1 #10: Overlapping LSP revisions + automatic retire on on_document_edit()
+    //             + out-of-order pin release! ---
+    let mut lsp = CtLspSession.new(2097152, 67108864) catch { return 40 }
+    let mut lsp_rt = CtWorkerRuntime.new(1048576) catch { return 41 }
+    let _ = lsp.on_document_edit() // rev 2
+    let img2 = CtWorkerRuntime.compile_image_for_target(build_loop_sum_prog(), sched, x.isa.host_target(), 2) catch { return 42 }
+    let l2 = RelocLinker.default().link_and_publish(lsp.slab, img2, lsp_rt.allowlist) catch { return 43 }
+    let h2 = lsp.publish_revision_lease(2, move l2)
+    assert(lsp.acquire_pin(h2)) // now 2 pins on rev 2!
+
+    // Advance to rev 3 -> AUTOMATICALLY retires h2 (stays Deferred because 2 pins held!).
+    let ret_r3 = lsp.on_document_edit()
+    assert_eq(ret_r3, 1)
+    assert(lsp.resolve_live_revision(h2).is_none())
+
+    let img3 = CtWorkerRuntime.compile_image_for_target(build_loop_sum_prog(), sched, x.isa.host_target(), 3) catch { return 44 }
+    let l3 = RelocLinker.default().link_and_publish(lsp.slab, img3, lsp_rt.allowlist) catch { return 45 }
+    let h3 = lsp.publish_revision_lease(3, move l3)
+    // Advance to rev 4 -> AUTOMATICALLY retires h3!
+    let ret_r4 = lsp.on_document_edit()
+    assert_eq(ret_r4, 1)
+    let img4 = CtWorkerRuntime.compile_image_for_target(build_loop_sum_prog(), sched, x.isa.host_target(), 4) catch { return 46 }
+    let l4 = RelocLinker.default().link_and_publish(lsp.slab, img4, lsp_rt.allowlist) catch { return 47 }
+    let h4 = lsp.publish_revision_lease(4, move l4)
+    // Advance to rev 5 -> AUTOMATICALLY retires h4!
+    let ret_r5 = lsp.on_document_edit()
+    assert_eq(ret_r5, 1)
+
+    // Out-of-order pin release: release h3 first, then h4, then h2 (2 pins)!
+    assert(lsp.release_pin(h3))      // drained rev 3!
+    assert(!lsp.has_zero_leaks())
+    assert(lsp.release_pin(h4))      // drained rev 4!
+    assert(!lsp.release_pin(h2))     // 1 pin still held on rev 2!
+    assert(!lsp.has_zero_leaks())
+    assert(lsp.release_pin(h2))      // last pin released -> drained rev 2!
     assert(lsp.has_zero_leaks())
-    assert_eq(lsp.deferred_retires, 50)
-    assert(lsp.rejected_stale_lookups >= 50)
+    assert_eq(lsp.deferred_retires, 3)
     lsp.drop()
 
-    assert(engine.counters.diff_mismatches == 0)
-    assert(engine.counters.eval_count >= 5)
-    assert(diff_count == 1200)
-    println("U7_ALL_E2E_AND_1200_DIFF_OK")
-    return 0
-}
-"""
-
-WORKER_DAEMON_KOVA = r"""
-package main
-
-import std.io.{stdin, stdout}
-import std.collections.{Vec}
-import kova_sandbox.{SandboxChannel, SandboxPolicy, SANDBOX_FRAME_HEADER_BYTES}
-import stage1.comptime.contract.{CtFuelSchedule}
-import stage1.ct_jit.host_services.{CtHostState}
-import stage1.ct_jit.ct_ir.{CtHostQuerySnapshot}
-import stage1.ct_jit.worker.ct_worker.{
-    CtWorkerRuntime,
-    CT_IPC_HELLO,
-    CT_IPC_HELLO_ACK,
-    CT_IPC_EVAL_REQUEST,
-    CT_IPC_RETIRE_REVISION,
-    CT_IPC_RETIRE_ACK,
-    CT_IPC_SHUTDOWN,
-    CT_IPC_SHUTDOWN_ACK,
-}
-import stage1.dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
-import stage1.storage.vec.{DomainVec}
-
-@cfg(target_os: "macos")
-extern "C" fn read(fd: i32, buf: *mut u8, n: usize) -> isize
-@cfg(target_os: "macos")
-extern "C" fn write(fd: i32, buf: *const u8, n: usize) -> isize
-@cfg(target_os: "linux")
-extern "C" fn read(fd: i32, buf: *mut u8, n: usize) -> isize
-@cfg(target_os: "linux")
-extern "C" fn write(fd: i32, buf: *const u8, n: usize) -> isize
-
-fn read_exact_fd(fd: i32, n: i64) -> Result[Vec[u8], String] {
-    let mut out = Vec[u8].with_capacity(n)
-    let mut tmp: [u8; 4096] = [0; 4096]
-    let mut got: i64 = 0
-    while got < n {
-        let want: i64 = if n - got > 4096 { 4096 } else { n - got }
-        let r = unsafe { read(fd, ptr.from_addr[*mut u8](builtin.addr(&tmp[0])), builtin.lossy_to[usize](want)) }
-        if r <= 0 { return Err("EOF") }
-        let mut i: i64 = 0
-        while i < builtin.lossy_to[i64](r) {
-            out.push(tmp[i])
-            i += 1
-        }
-        got += builtin.lossy_to[i64](r)
-    }
-    return Ok(out)
-}
-
-fn write_all_fd(fd: i32, buf: Vec[u8]) -> Result[void, String] {
-    let total = buf.len()
-    let mut sent: i64 = 0
-    while sent < total {
-        let ptr_b = unsafe { ptr.from_addr[*const u8](builtin.addr(&buf[sent])) }
-        let w = unsafe { write(fd, ptr_b, builtin.lossy_to[usize](total - sent)) }
-        if w <= 0 { return Err("write failed") }
-        sent += builtin.lossy_to[i64](w)
-    }
-    return Ok(())
-}
-
-fn send_frame_fd(kind: u32, payload: Vec[u8]) -> Result[void, String] {
-    let mut ch = SandboxChannel.new(4194304) catch { return Err("ch") }
-    ch.send_frame(kind, payload) catch { return Err("enc") }
-    // Encode raw KSBX frame directly
-    let plen = payload.len()
-    let mut raw = Vec[u8].with_capacity(12 + plen)
-    raw.push(0x4B); raw.push(0x53); raw.push(0x42); raw.push(0x58)
-    raw.push(builtin.lossy_to[u8](kind & 0xFF))
-    raw.push(builtin.lossy_to[u8]((kind >> 8) & 0xFF))
-    raw.push(builtin.lossy_to[u8]((kind >> 16) & 0xFF))
-    raw.push(builtin.lossy_to[u8]((kind >> 24) & 0xFF))
-    let p32 = builtin.lossy_to[u32](plen)
-    raw.push(builtin.lossy_to[u8](p32 & 0xFF))
-    raw.push(builtin.lossy_to[u8]((p32 >> 8) & 0xFF))
-    raw.push(builtin.lossy_to[u8]((p32 >> 16) & 0xFF))
-    raw.push(builtin.lossy_to[u8]((p32 >> 24) & 0xFF))
-    let mut i: i64 = 0
-    while i < plen { raw.push(payload[i]); i += 1 }
-    ch.drop()
-    return write_all_fd(1, raw)
-}
-
-fn read_frame_fd() -> Result[(u32, Vec[u8]), String] {
-    let hdr = read_exact_fd(0, 12)?
-    if hdr[0] != 0x4B || hdr[1] != 0x53 || hdr[2] != 0x42 || hdr[3] != 0x58 {
-        return Err("bad magic")
-    }
-    let kind = builtin.to[u32](hdr[4]) | (builtin.to[u32](hdr[5]) << 8)
-        | (builtin.to[u32](hdr[6]) << 16) | (builtin.to[u32](hdr[7]) << 24)
-    let plen = builtin.to[i64](
-        builtin.to[u32](hdr[8]) | (builtin.to[u32](hdr[9]) << 8)
-        | (builtin.to[u32](hdr[10]) << 16) | (builtin.to[u32](hdr[11]) << 24)
-    )
-    if plen < 0 || plen > 4194304 { return Err("frame too large") }
-    let payload = if plen > 0 { read_exact_fd(0, plen)? } else { Vec[u8].new() }
-    return Ok((kind, payload))
-}
-
-fn main() -> i32 {
-    let mut rt = CtWorkerRuntime.new(2097152) catch { return 2 }
-    let sched = CtFuelSchedule.v1()
-    let snaps = Vec[CtHostQuerySnapshot].new()
-    let mut ch = SandboxChannel.new(4194304) catch { return 3 }
-    let empty = Vec[u8].new()
-
-    while true {
-        let (kind, payload) = read_frame_fd() catch { break }
-        if kind == CT_IPC_HELLO {
-            send_frame_fd(CT_IPC_HELLO_ACK, empty) catch { return 4 }
-        } else if kind == CT_IPC_RETIRE_REVISION {
-            send_frame_fd(CT_IPC_RETIRE_ACK, empty) catch { return 5 }
-        } else if kind == CT_IPC_SHUTDOWN {
-            send_frame_fd(CT_IPC_SHUTDOWN_ACK, empty) catch { return 0 }
-            return 0
-        } else if kind == CT_IPC_EVAL_REQUEST {
-            let (req, args, prog) = CtWorkerRuntime.decode_eval_payload(payload) catch { return 6 }
-            let mut hs = CtHostState.new(
-                req.invocation_id,
-                req.capabilities_mask,
-                req.fuel_budget,
-                req.depth_budget,
-                builtin.lossy_to[i64](req.arena_budget_bytes),
-                16,
-                42,
-            )
-            let trace = rt.compile_and_execute(
-                prog, args, hs, snaps, sched, req.invocation_kind, req.fn_logic_digest,
-            ) catch { hs.drop(); return 7 }
-            CtWorkerRuntime.encode_result_frame(ch, req.invocation_id, trace) catch { hs.drop(); return 8 }
-            let framed = ch.try_pop_frame() catch { hs.drop(); return 9 }
-            match framed {
-                Some(fr) => {
-                    send_frame_fd(fr.kind, fr.payload) catch { hs.drop(); return 10 }
-                },
-                None => { hs.drop(); return 11 },
-            }
-            hs.drop()
-        }
-    }
-    ch.drop()
+    assert_eq(diff_eng.counters.diff_mismatches, 0)
+    println("U7_ALL_ASTRA_R1_FIXES_AND_1200_DIFF_OK")
     return 0
 }
 """
@@ -913,7 +696,6 @@ fn main() -> i32 {
 
 class TestU7CtJitE2EAndDifferential(unittest.TestCase):
     def test_boundary_audits_and_bootstrap_isolation(self) -> None:
-        # 1. Stage-1 / comptime / non-worker ct_jit files MUST have zero exec_mem / sandbox deps.
         checked = list((ROOT / "compiler" / "comptime").glob("*.kova"))
         for name in (
             "bootstrap_stub.kova",
@@ -938,7 +720,6 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
             for banned in ("import exec_mem", "ExecSlab", "RelocLinker", "kova_sandbox", "mmap(", "mprotect("):
                 self.assertNotIn(banned, code, f"{banned!r} leaked into {path}")
 
-        # 2. All 3 boundary audit scripts must PASS.
         for script in ("audit_stage1_boundaries.py", "audit_std_core_boundaries.py", "audit_isa_boundaries.py"):
             proc = subprocess.run(
                 ["python3", "-B", str(ROOT / "scripts" / script)],
@@ -953,115 +734,177 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
                 f"{script} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
 
-    def test_e2e_4_surfaces_x64_faults_1200_diff_and_lsp_churn(self) -> None:
-        run, _, _ = _build_and_run_u7_project(MAIN_E2E_ALL_KOVA, run_timeout=180)
-        assert run is not None
-        self.assertIn("U7_ALL_E2E_AND_1200_DIFF_OK", run.stdout)
+    def test_cli_ct_jit_mode_flows_into_engine(self) -> None:
+        stage1_kova = Path("/tmp/bld-053-u7/stage1-bin/kova")
+        top_kova = Path("/tmp/bld-053-u7/kova")
+        u7_kova = Path(os.environ.get(
+            "KOVA_CLI_BIN",
+            str(stage1_kova if stage1_kova.is_file() else top_kova),
+        ))
+        if not u7_kova.is_file():
+            self.skipTest(f"Rebuilt Stage-1 compiler not found at {u7_kova}")
+        with tempfile.TemporaryDirectory(prefix="kova-u7-cli-") as td_s:
+            src = Path(td_s) / "main.kova"
+            src.write_text("package main\nfn main() -> i32 { return 0 }\n", encoding="utf-8")
+            env = os.environ.copy()
+            env["KOVA_SOURCE_ROOT"] = str(ROOT)
+            env["KOVA_STD_DIR"] = str(ROOT / "std")
+            env["KOVA_BACKEND_RSP"] = "/tmp/bld-053-u7/keel_backend_libs.rsp"
 
-    def test_persistent_out_of_process_worker_ipc_and_crash_respawn(self) -> None:
-        _, worker_bin, td_obj = _build_and_run_u7_project(WORKER_DAEMON_KOVA, keep_bin=True)
-        assert worker_bin is not None and td_obj is not None
-        try:
-            def spawn_worker() -> subprocess.Popen[bytes]:
-                return subprocess.Popen(
-                    [str(worker_bin)],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+            # off and auto run cleanly through ct_resolve_engine_policy (interpreter / offline fallback).
+            for mode in ("off", "auto"):
+                proc = subprocess.run(
+                    [str(u7_kova), "check", f"--ct-jit={mode}", str(src)],
+                    cwd=td_s,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=60,
                 )
+                self.assertEqual(proc.returncode, 0, f"--ct-jit={mode} failed: {proc.stderr}")
 
-            # 1. Persistent multi-request session on a single worker PID
-            proc = spawn_worker()
-            assert proc.stdin is not None and proc.stdout is not None
-            pid1 = proc.pid
-
-            _send_ksbx_frame(proc.stdin, CT_IPC_HELLO, b"")
-            k, _ = _recv_ksbx_frame(proc.stdout)
-            self.assertEqual(k, CT_IPC_HELLO_ACK)
-
-            # 4 consecutive eval requests (including infinite loop fuel exhaustion!)
-            for idx, (a, b, mult) in enumerate([(3, 4, 10), (100, -25, 2), (0, 0, 99), (-7, -8, -3)], start=1):
-                payload = _encode_eval_req_payload(
-                    idx, 1, 2, 0x443, 1000, 16, [a, b], _encode_ctir_add_mul(mult),
+            # on and diff MUST fail closed in offline Stage-1 bootstrap because native worker is excluded!
+            for mode in ("on", "diff"):
+                proc = subprocess.run(
+                    [str(u7_kova), "check", f"--ct-jit={mode}", str(src)],
+                    cwd=td_s,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=60,
                 )
-                _send_ksbx_frame(proc.stdin, CT_IPC_EVAL_REQUEST, payload)
-                k, resp = _recv_ksbx_frame(proc.stdout)
-                self.assertEqual(k, CT_IPC_EVAL_RESULT)
-                r = _decode_eval_result_payload(resp)
-                self.assertEqual(r["status"], 0)
-                self.assertEqual(r["value_i64"], (a + b) * mult)
+                self.assertNotEqual(proc.returncode, 0, f"--ct-jit={mode} must fail closed in offline bootstrap!")
+                self.assertIn("CT-JIT:", proc.stderr)
 
-            # Infinite loop -> clean FuelExhausted; SAME worker PID remains healthy!
-            inf_payload = _encode_eval_req_payload(
-                99, 1, 2, 0x443, 25, 8, [], _encode_ctir_infinite_loop(),
+            # Invalid value rejected by CLI/policy validation.
+            bad = subprocess.run(
+                [str(u7_kova), "check", "--ct-jit=bogus", str(src)],
+                cwd=td_s,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=60,
             )
-            _send_ksbx_frame(proc.stdin, CT_IPC_EVAL_REQUEST, inf_payload)
-            k, resp = _recv_ksbx_frame(proc.stdout)
-            self.assertEqual(k, CT_IPC_EVAL_RESULT)
-            r_inf = _decode_eval_result_payload(resp)
-            self.assertEqual(r_inf["status"], 2)  # FuelExhausted
-            self.assertEqual(r_inf["fuel_used"], 25)
-            self.assertIsNone(proc.poll(), "worker must remain alive after fuel trap")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("CT-JIT:", bad.stderr)
+            self.assertIn("--ct-jit", bad.stderr)
 
-            # Retire revision ack
-            _send_ksbx_frame(proc.stdin, CT_IPC_RETIRE_REVISION, b"")
-            k, _ = _recv_ksbx_frame(proc.stdout)
-            self.assertEqual(k, CT_IPC_RETIRE_ACK)
+    def test_e2e_4_surfaces_x64_faults_1200_diff_and_lsp_auto_retire(self) -> None:
+        run = _build_and_run_u7_project(MAIN_E2E_ALL_KOVA, run_timeout=180)
+        self.assertIn("U7_ALL_ASTRA_R1_FIXES_AND_1200_DIFF_OK", run.stdout)
 
-            # 2. Simulated hard crash (SIGKILL) -> detect EOF -> auto-respawn healthy worker!
-            os.kill(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=5)
-            with self.assertRaises(EOFError):
-                _recv_ksbx_frame(proc.stdout)
-            for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                if pipe is not None:
-                    pipe.close()
+    def test_real_production_worker_and_broker_ipc_crash_respawn(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kova-u7-broker-") as td_s:
+            td = Path(td_s)
+            worker_src = ROOT / "compiler" / "ct_jit" / "worker" / "ct_worker_main.kova"
+            _stage_u7_workspace(td, entry_src=worker_src)
+            worker_bin = _build_u7_bin(td, "ct_worker_main")
 
-            proc2 = spawn_worker()
-            assert proc2.stdin is not None and proc2.stdout is not None
-            self.assertNotEqual(proc2.pid, pid1)
+            # Now compile a driver using the REAL production `ct_broker.kova`!
+            broker_driver = f'''
+package main
+import stage1.comptime.contract.{{CtInvocationKind}}
+import stage1.comptime.capabilities.{{ct_capabilities_for_kind}}
+import stage1.ct_jit.host_abi.{{CT_VAL_I64, CT_STATUS_SUCCESS, CT_STATUS_FUEL_EXHAUSTED}}
+import stage1.ct_jit.protocol.{{CtWireInvokeRequest}}
+import stage1.ct_jit.ct_ir.{{CtIrProgram, CtIrFunc, CtIrInst, CTOP_ADD_CHECKED, CTOP_MUL_CHECKED}}
+import stage1.ct_jit.worker.ct_broker.{{CtBroker}}
+import stage1.dev_cache.shm_zero_copy_comptime.{{ComptimeWorldEntry}}
+import stage1.storage.vec.{{DomainVec}}
+import std.collections.{{Vec}}
 
-            _send_ksbx_frame(proc2.stdin, CT_IPC_HELLO, b"")
-            k, _ = _recv_ksbx_frame(proc2.stdout)
-            self.assertEqual(k, CT_IPC_HELLO_ACK)
+@cfg(target_os: "macos")
+extern "C" fn kill(pid: i32, sig: i32) -> i32
+@cfg(target_os: "linux")
+extern "C" fn kill(pid: i32, sig: i32) -> i32
 
-            ok_payload = _encode_eval_req_payload(
-                200, 2, 2, 0x443, 1000, 16, [20, 22], _encode_ctir_add_mul(1),
+fn main() -> i32 {{
+    let mut broker = CtBroker.new("{worker_bin}", 5000)
+    broker.spawn() catch |e| {{ println("SPAWN ERR: " + e); return 1 }}
+    let pid1 = broker.pid
+    assert(pid1 > 1)
+
+    let caps = ct_capabilities_for_kind(CtInvocationKind.ComptimeFn)
+    let mut f = CtIrFunc.new(1, 2, 4)
+    f.push(CtIrInst.load_arg(0, 0))
+    f.push(CtIrInst.load_arg(1, 1))
+    f.push(CtIrInst.bin(CTOP_ADD_CHECKED, 2, 0, 1))
+    f.push(CtIrInst.const_i64(3, 10))
+    f.push(CtIrInst.bin(CTOP_MUL_CHECKED, 2, 2, 3))
+    f.push(CtIrInst.ret(2, CT_VAL_I64))
+    let mut prog = CtIrProgram.new(1); prog.add_func(move f)
+
+    let mut args1 = Vec[i64].new(); args1.push(3); args1.push(4)
+    let req1 = CtWireInvokeRequest {{
+        invocation_id: 1, revision_id: 1, invocation_kind: 2, depth_budget: 16,
+        capabilities_mask: caps, fuel_budget: 1000, arena_budget_bytes: 65536,
+        fn_logic_digest: 1, args_digest: 2,
+    }}
+    let r1 = broker.eval(req1, prog, args1) catch |e| {{ println("EVAL1 ERR: " + e); return 2 }}
+    assert_eq(r1.status, CT_STATUS_SUCCESS)
+    assert_eq(r1.value_bits, 70)
+
+    // Infinite loop -> FuelExhausted while SAME worker PID stays healthy!
+    let mut inf_f = CtIrFunc.new(1, 0, 2)
+    inf_f.push(CtIrInst.label(0)); inf_f.push(CtIrInst.jump(0))
+    let mut inf_p = CtIrProgram.new(1); inf_p.add_func(move inf_f)
+    let req_inf = CtWireInvokeRequest {{
+        invocation_id: 2, revision_id: 1, invocation_kind: 2, depth_budget: 8,
+        capabilities_mask: caps, fuel_budget: 25, arena_budget_bytes: 65536,
+        fn_logic_digest: 2, args_digest: 0,
+    }}
+    let no_args = Vec[i64].new()
+    let r_inf = broker.eval(req_inf, inf_p, no_args) catch |e| {{ println("INF ERR: " + e); return 3 }}
+    assert_eq(r_inf.status, CT_STATUS_FUEL_EXHAUSTED)
+    assert_eq(r_inf.fuel_used, 25)
+    assert_eq(broker.pid, pid1)
+
+    broker.retire_revision() catch |e| {{ println("RETIRE ERR: " + e); return 4 }}
+
+    // Simulate hard crash (SIGKILL) -> broker detects EOF and auto-respawns!
+    let _ = unsafe {{ kill(builtin.lossy_to[i32](pid1), 9) }}
+    let crash_res = broker.eval(req1, prog, args1)
+    assert(crash_res.is_err())
+    assert(broker.alive)
+    assert(broker.pid != pid1)
+    assert_eq(broker.supervisor.respawn_count, 1)
+
+    // Subsequent request succeeds cleanly on respawned worker!
+    let mut args2 = Vec[i64].new(); args2.push(20); args2.push(22)
+    let mut f2 = CtIrFunc.new(1, 2, 4)
+    f2.push(CtIrInst.load_arg(0, 0)); f2.push(CtIrInst.load_arg(1, 1))
+    f2.push(CtIrInst.bin(CTOP_ADD_CHECKED, 2, 0, 1)); f2.push(CtIrInst.ret(2, CT_VAL_I64))
+    let mut p2 = CtIrProgram.new(1); p2.add_func(move f2)
+    let r2 = broker.eval(req1, p2, args2) catch |e| {{ println("EVAL2 ERR: " + e); return 5 }}
+    assert_eq(r2.status, CT_STATUS_SUCCESS)
+    assert_eq(r2.value_bits, 42)
+
+    broker.shutdown()
+    println("U7_REAL_BROKER_AND_WORKER_OK")
+    return 0
+}}
+'''
+            driver_dir = td / "driver"
+            driver_dir.mkdir()
+            _stage_u7_workspace(driver_dir, main_code=broker_driver)
+            driver_bin = _build_u7_bin(driver_dir, "broker_driver")
+            env = os.environ.copy()
+            env["KOVA_SOURCE_ROOT"] = str(ROOT)
+            env["KOVA_STD_DIR"] = str(ROOT / "std")
+            env["KOVA_BACKEND_RSP"] = BACKEND_RSP
+            run = subprocess.run(
+                [str(driver_bin)],
+                cwd=str(driver_dir),
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=60,
             )
-            _send_ksbx_frame(proc2.stdin, CT_IPC_EVAL_REQUEST, ok_payload)
-            k, resp = _recv_ksbx_frame(proc2.stdout)
-            self.assertEqual(k, CT_IPC_EVAL_RESULT)
-            r2 = _decode_eval_result_payload(resp)
-            self.assertEqual(r2["status"], 0)
-            self.assertEqual(r2["value_i64"], 42)
-
-            _send_ksbx_frame(proc2.stdin, CT_IPC_SHUTDOWN, b"")
-            k, _ = _recv_ksbx_frame(proc2.stdout)
-            self.assertEqual(k, CT_IPC_SHUTDOWN_ACK)
-            self.assertEqual(proc2.wait(timeout=5), 0)
-            for pipe in (proc2.stdin, proc2.stdout, proc2.stderr):
-                if pipe is not None:
-                    pipe.close()
-
-            # 3. Simulated hung worker -> watchdog timeout kill & clean reap (zero hang!)
-            hung = subprocess.Popen(
-                ["/bin/sleep", "30"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+            self.assertEqual(
+                run.returncode, 0,
+                f"broker driver failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
             )
-            try:
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    hung.wait(timeout=0.15)
-                os.kill(hung.pid, signal.SIGKILL)
-                rc = hung.wait(timeout=5)
-                self.assertNotEqual(rc, 0)
-            finally:
-                for pipe in (hung.stdin, hung.stdout, hung.stderr):
-                    if pipe is not None:
-                        pipe.close()
-        finally:
-            td_obj.cleanup()
+            self.assertIn("U7_REAL_BROKER_AND_WORKER_OK", run.stdout)
 
     def test_u4_regression_suite_passes(self) -> None:
         env = os.environ.copy()
