@@ -124,6 +124,24 @@ class Dogfood(unittest.TestCase):
         self.assertEqual(set(report["missing"]), PHASES - report["phases"].keys())
         self.assertLessEqual(report["phases"].keys(), PHASES)
 
+    def timed_build(self):
+        result = self.compile("--backend=llvm", "--profile-obs=timings.json", "--timings", "--json")
+        return next(json.loads(line) for line in result.stdout.splitlines()
+                    if line.startswith('{"schema":"keel.build-timings.v1"'))
+
+    def test_serial_codegen_path(self):
+        self.env.update(KOVA_CGU_JOBS="1", KOVA_QUERY_JOBS="1", KOVA_CGU_COUNT="8")
+        functions = [f"fn f{i}(x: i64) -> i64 {{ return x + {i} }}" for i in range(256)]
+        calls = [f"    x = f{i}(x)" for i in range(256)]
+        self.src.write_text("\n".join(functions + ["fn main() {", "    let mut x: i64 = 0"] +
+                                       calls + ["    assert(x == 32640)", "}"]))
+        timings = self.timed_build()
+        report = json.loads(self.profile.read_text())
+        self.assertGreater(timings["cgu_misses"], 1)
+        self.assertEqual(report["codegen_spans"], timings["cgu_misses"])
+        self.assertGreater(report["phases"]["llvm"], 0)
+        self.assertEqual(sum(report["phases"].values()) + report["unknown"], report["wall_ns"])
+
     def test_default_off(self):
         self.compile()
         self.assertFalse(self.profile.exists())
