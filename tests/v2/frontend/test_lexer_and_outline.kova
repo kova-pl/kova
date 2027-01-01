@@ -1,0 +1,315 @@
+//! Verification tests for `v2.syntax.{lexer, outline, recovery}`.
+
+package main
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.io.{println}
+import v2.syntax.lexer.{
+    TriviaMode, LexResult, lex_all, token_size_bytes, token_slice, token_full_len,
+    is_trivia_kind,
+    TOK_EOF, TOK_ERROR, TOK_IDENT, TOK_INT_LIT, TOK_FLOAT_LIT, TOK_STR_LIT,
+    TOK_CHAR_LIT, TOK_SPACE, TOK_NEWLINE, TOK_LINE_COMMENT, TOK_BLOCK_COMMENT,
+    TOK_DOC_COMMENT, TOK_FLAG_TRIVIA, TOK_FLAG_HAS_ESCAPE, TOK_FLAG_MULTILINE,
+    TOK_KW_PACKAGE, TOK_KW_IMPORT, TOK_KW_PUB, TOK_KW_FN, TOK_KW_STRUCT,
+    TOK_KW_ENUM, TOK_KW_TRAIT, TOK_KW_IMPL, TOK_KW_CONST, TOK_KW_TYPE,
+    TOK_KW_RETURN, TOK_ARROW, TOK_FATARROW, TOK_COLONCOLON, TOK_DOTDOTEQ,
+    TOK_QQ, TOK_SHL, TOK_PLUSEQ, TOK_RBRACE, TOK_LBRACE,
+}
+import v2.syntax.outline.{
+    scan_file_outline,
+    DECL_FN, DECL_STRUCT, DECL_ENUM, DECL_TRAIT, DECL_IMPL,
+    DECL_CONST, DECL_TYPE_ALIAS, DECL_EXTERN_FN,
+    VIS_PUBLIC, VIS_PRIVATE,
+    PROJ_EFFECT, PROJ_OWNERSHIP, PROJ_NAME_SET, PROJ_SIGNATURE,
+}
+import v2.syntax.recovery.{
+    RecoveryConfig, RecoveryContext, RecoveryResult, RecoveryState,
+    recover, skip_balanced_group, recover_malformed_stream,
+    action_tag, RecoveryAction,
+}
+
+fn bytes_eq_str(a: []u8, b: String) -> bool {
+    let bs = b.as_bytes()
+    if a.len() != bs.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != bs[i] { return false }
+    }
+    return true
+}
+
+fn digests_eq(a: [32]u8, b: [32]u8) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn push_str(mut buf: Vec[u8], s: String) -> void {
+    let bs = s.as_bytes()
+    for i in 0..bs.len() {
+        buf.push(bs[i])
+    }
+}
+
+fn test_token_layout_and_trivia() -> void {
+    // Strictly 8 bytes per Token!
+    assert_eq(token_size_bytes(), 8)
+
+    let src = "/// doc\npub fn add(x: i64) -> i64 {\n    /* outer /* nested */ comment */\n    let s = \"a\\\"b\\nc\"\n    let h = 0x1a_2b\n    let f = 3.14e-2\n    let c = '}'\n    let r = 0..=10\n    return x\n}\n"
+    let bytes = src.as_bytes()
+
+    // Skip mode: zero trivia tokens emitted
+    let skip_res = lex_all(bytes, TriviaMode.Skip)
+    assert_eq(skip_res.error_count, 0)
+    assert(!skip_res.truncated)
+    let stoks = skip_res.tokens.as_slice()
+    assert(stoks.len() > 20)
+    let mut saw_pub = false
+    let mut saw_fn = false
+    let mut saw_arrow = false
+    let mut saw_dotdoteq = false
+    let mut saw_hex = false
+    let mut saw_float = false
+    let mut saw_str_esc = false
+    let mut saw_char = false
+    for i in 0..stoks.len() {
+        let t = stoks[i]
+        assert((t.flags & TOK_FLAG_TRIVIA) == 0)
+        assert(!is_trivia_kind(t.kind))
+        if t.kind == TOK_KW_PUB { saw_pub = true }
+        if t.kind == TOK_KW_FN { saw_fn = true }
+        if t.kind == TOK_ARROW { saw_arrow = true }
+        if t.kind == TOK_DOTDOTEQ { saw_dotdoteq = true }
+        if t.kind == TOK_INT_LIT && bytes_eq_str(token_slice(bytes, t), "0x1a_2b") { saw_hex = true }
+        if t.kind == TOK_FLOAT_LIT && bytes_eq_str(token_slice(bytes, t), "3.14e-2") { saw_float = true }
+        if t.kind == TOK_STR_LIT && (t.flags & TOK_FLAG_HAS_ESCAPE) != 0 { saw_str_esc = true }
+        if t.kind == TOK_CHAR_LIT && bytes_eq_str(token_slice(bytes, t), "'}'") { saw_char = true }
+    }
+    assert(saw_pub && saw_fn && saw_arrow && saw_dotdoteq)
+    assert(saw_hex && saw_float && saw_str_esc && saw_char)
+    assert_eq(stoks[stoks.len() - 1].kind, TOK_EOF)
+
+    // Preserve mode: exact byte-for-byte lossless reconstruction!
+    let pres_res = lex_all(bytes, TriviaMode.Preserve)
+    assert_eq(pres_res.error_count, 0)
+    let ptoks = pres_res.tokens.as_slice()
+    assert(ptoks.len() > stoks.len())
+    let mut cursor: i64 = 0
+    let mut saw_doc = false
+    let mut saw_block = false
+    for i in 0..ptoks.len() {
+        let t = ptoks[i]
+        if t.kind == TOK_EOF {
+            assert_eq(builtin.to[i64](t.offset), bytes.len())
+            break
+        }
+        assert_eq(builtin.to[i64](t.offset), cursor)
+        let flen = token_full_len(pres_res, i)
+        cursor += flen
+        if t.kind == TOK_DOC_COMMENT { saw_doc = true }
+        if t.kind == TOK_BLOCK_COMMENT { saw_block = true }
+    }
+    assert_eq(cursor, bytes.len())
+    assert(saw_doc && saw_block)
+
+    // Check extra operators
+    let ops = "=> :: ?? << +="
+    let ores = lex_all(ops.as_bytes(), TriviaMode.Skip)
+    let ot = ores.tokens.as_slice()
+    assert_eq(ot[0].kind, TOK_FATARROW)
+    assert_eq(ot[1].kind, TOK_COLONCOLON)
+    assert_eq(ot[2].kind, TOK_QQ)
+    assert_eq(ot[3].kind, TOK_SHL)
+    assert_eq(ot[4].kind, TOK_PLUSEQ)
+}
+
+fn test_outline_large_synthetic_file() -> void {
+    let mut buf = Vec[u8].with_capacity(32768)
+    push_str(mut buf, "package demo.big_module\n")
+    push_str(mut buf, "import std.collections.{Vec, HashMap}\n")
+    push_str(mut buf, "import std.io.*\n")
+    push_str(mut buf, "@derive(Eq, Debug)\n@unique\npub struct Widget {\n    pub id: u64,\n    name: String,\n}\n")
+    push_str(mut buf, "pub enum State { Idle, Running }\n")
+    push_str(mut buf, "pub trait Runner { fn run(self) -> void }\n")
+    push_str(mut buf, "impl Runner for Widget {\n    fn run(self) -> void { let s = \"} not a close\" }\n}\n")
+    push_str(mut buf, "pub const MAX_ITEMS: u32 = 1024\n")
+    push_str(mut buf, "pub type WidgetId = u64\n")
+    push_str(mut buf, "extern \"C\" fn ext_ping(x: i32) -> i32\n")
+
+    // Append 50 functions with sizable bodies containing tricky braces in strings/comments/chars
+    for i in 0..50 {
+        push_str(mut buf, "@pure\n")
+        if i % 2 == 0 {
+            push_str(mut buf, "pub ")
+        }
+        push_str(mut buf, "fn synth_")
+        push_str(mut buf, fmt_i64(i))
+        push_str(mut buf, "(x: i64) -> i64 {\n")
+        push_str(mut buf, "    let fake = \"escaped \\\" } { braces\"\n")
+        push_str(mut buf, "    let ch = '}'\n")
+        push_str(mut buf, "    // comment with unmatched } }\n")
+        push_str(mut buf, "    /* nested { /* } */ } comment */\n")
+        for j in 0..6 {
+            push_str(mut buf, "    let v")
+            push_str(mut buf, fmt_i64(j))
+            push_str(mut buf, " = if x > 0 { x + ")
+            push_str(mut buf, fmt_i64(j))
+            push_str(mut buf, " } else { 0 }\n")
+        }
+        push_str(mut buf, "    return x\n}\n")
+    }
+
+    let bytes = buf.as_slice()
+    let outline = scan_file_outline(bytes)
+
+    assert(outline.complete)
+    assert(outline.has_package)
+    assert(bytes_eq_str(outline.package_name.slice(bytes), "demo.big_module"))
+    assert_eq(outline.imports.len(), 2)
+    assert(bytes_eq_str(outline.imports.as_slice()[0].path.slice(bytes), "std.collections.{Vec, HashMap}"))
+    assert(outline.imports.as_slice()[1].wildcard)
+
+    // 7 non-fn items (struct, enum, trait, impl, const, type, extern fn) + 50 fns = 57 decls
+    assert_eq(outline.decls.len(), 57)
+    // Zero AST nodes allocated during outline scan!
+    assert_eq(outline.ast_nodes_allocated, 0)
+    // All 50 fn bodies + 1 impl body skipped!
+    assert_eq(outline.bodies_skipped, 51)
+    assert(outline.skipped_body_bytes > 10000)
+
+    let ds = outline.decls.as_slice()
+    // Widget struct
+    assert_eq(ds[0].kind, DECL_STRUCT)
+    assert_eq(ds[0].visibility, VIS_PUBLIC)
+    assert(bytes_eq_str(ds[0].name.slice(bytes), "Widget"))
+    assert((ds[0].attr_affects & PROJ_NAME_SET) != 0)
+    assert((ds[0].attr_affects & PROJ_OWNERSHIP) != 0)
+    // State enum
+    assert_eq(ds[1].kind, DECL_ENUM)
+    assert(bytes_eq_str(ds[1].name.slice(bytes), "State"))
+    // Runner trait
+    assert_eq(ds[2].kind, DECL_TRAIT)
+    assert(bytes_eq_str(ds[2].name.slice(bytes), "Runner"))
+    // impl Runner
+    assert_eq(ds[3].kind, DECL_IMPL)
+    // const, type, extern fn
+    assert_eq(ds[4].kind, DECL_CONST)
+    assert(bytes_eq_str(ds[4].name.slice(bytes), "MAX_ITEMS"))
+    assert_eq(ds[5].kind, DECL_TYPE_ALIAS)
+    assert(bytes_eq_str(ds[5].name.slice(bytes), "WidgetId"))
+    assert_eq(ds[6].kind, DECL_EXTERN_FN)
+    assert(!ds[6].has_body)
+    assert(bytes_eq_str(ds[6].name.slice(bytes), "ext_ping"))
+
+    // Verify first and last synthetic function spans precisely
+    assert_eq(ds[7].kind, DECL_FN)
+    assert_eq(ds[7].visibility, VIS_PUBLIC)
+    assert(bytes_eq_str(ds[7].name.slice(bytes), "synth_0"))
+    assert((ds[7].attr_affects & PROJ_EFFECT) != 0)
+    assert((ds[7].attr_affects & PROJ_SIGNATURE) != 0)
+    let b0 = ds[7].body.slice(bytes)
+    assert_eq(b0[0], 123) // '{'
+    assert_eq(b0[b0.len() - 1], 125) // '}'
+
+    assert_eq(ds[56].kind, DECL_FN)
+    assert_eq(ds[56].visibility, VIS_PRIVATE)
+    assert(bytes_eq_str(ds[56].name.slice(bytes), "synth_49"))
+    let b49 = ds[56].body.slice(bytes)
+    assert_eq(b49[0], 123)
+    assert_eq(b49[b49.len() - 1], 125)
+
+    // Editing a function body changes body_digest while keeping shape_digest identical!
+    let v1 = "pub fn leaf(x: i64) -> i64 { return x + 1 }"
+    let v2 = "pub fn leaf(x: i64) -> i64 { return x + 2 }"
+    let o1 = scan_file_outline(v1.as_bytes())
+    let o2 = scan_file_outline(v2.as_bytes())
+    assert(digests_eq(o1.decls.as_slice()[0].shape_digest, o2.decls.as_slice()[0].shape_digest))
+    assert(!digests_eq(o1.decls.as_slice()[0].body_digest, o2.decls.as_slice()[0].body_digest))
+
+    // [Astra R1 #7] Dedicated nested block comment scanner inside const/type lines
+    let cm_src = "const X: i64 = 1 /* outer /* inner * / */ end */\npub fn after_comment() -> i64 { return X }\nconst Y: i64 = 2 /* a / b * c */\npub fn after_slash_star() -> i64 { return Y }\n"
+    let cm_o = scan_file_outline(cm_src.as_bytes())
+    assert(cm_o.complete)
+    assert_eq(cm_o.decls.len(), 4)
+    assert(bytes_eq_str(cm_o.decls.as_slice()[0].name.slice(cm_src.as_bytes()), "X"))
+    assert(bytes_eq_str(cm_o.decls.as_slice()[1].name.slice(cm_src.as_bytes()), "after_comment"))
+    assert(bytes_eq_str(cm_o.decls.as_slice()[2].name.slice(cm_src.as_bytes()), "Y"))
+    assert(bytes_eq_str(cm_o.decls.as_slice()[3].name.slice(cm_src.as_bytes()), "after_slash_star"))
+
+    // [Astra R1 #8] Aggregate & trait shape-bearing members invalidate shape_digest
+    let s1 = scan_file_outline("pub struct Pair { a: i64, b: i64 }".as_bytes())
+    let s2 = scan_file_outline("pub struct Pair { a: i64, b: u64 }".as_bytes())
+    assert(!digests_eq(s1.decls.as_slice()[0].shape_digest, s2.decls.as_slice()[0].shape_digest))
+
+    let e1 = scan_file_outline("pub enum Mode { A, B }".as_bytes())
+    let e2 = scan_file_outline("pub enum Mode { A, B, C }".as_bytes())
+    assert(!digests_eq(e1.decls.as_slice()[0].shape_digest, e2.decls.as_slice()[0].shape_digest))
+
+    // Trait default body edit keeps shape_digest identical (changes body_digest only)
+    let t1 = scan_file_outline("pub trait Calc { fn val(self) -> i64 { return 1 } }".as_bytes())
+    let t2 = scan_file_outline("pub trait Calc { fn val(self) -> i64 { return 2 } }".as_bytes())
+    let t3 = scan_file_outline("pub trait Calc { fn val(self) -> u64 { return 1 } }".as_bytes())
+    assert(digests_eq(t1.decls.as_slice()[0].shape_digest, t2.decls.as_slice()[0].shape_digest))
+    assert(!digests_eq(t1.decls.as_slice()[0].body_digest, t2.decls.as_slice()[0].body_digest))
+    // Trait method signature edit invalidates shape_digest!
+    assert(!digests_eq(t1.decls.as_slice()[0].shape_digest, t3.decls.as_slice()[0].shape_digest))
+}
+
+fn test_bounded_recovery() -> void {
+    // Build malformed token stream of 2000 stray '`' characters followed by valid `fn ok() {}`
+    let mut bad = Vec[u8].with_capacity(2100)
+    for _ in 0..2000 {
+        bad.push(96) // '`' -> TOK_ERROR
+    }
+    push_str(mut bad, " fn ok() {}")
+    let lexed = lex_all(bad.as_slice(), TriviaMode.Skip)
+    let toks = lexed.tokens.as_slice()
+    assert(lexed.error_count >= 2000)
+
+    let cfg = RecoveryConfig {
+        max_errors: 16,
+        max_sync_steps: 32,
+        max_depth: 64,
+        cascade_suppress_tokens: 3,
+    }
+    let st = recover_malformed_stream(toks, cfg)
+    assert(st.exhausted)
+    assert_eq(st.remaining_errors, 0)
+    // Total sync steps strictly bounded by max_errors * max_sync_steps
+    assert(st.total_sync_steps <= 16 * 32)
+    assert(st.nodes.len() > 0)
+
+    // Verify at most ONE synthetic insertion at the same (cursor, context)
+    let sample = "let x = } fn next() {}"
+    let sres = lex_all(sample.as_bytes(), TriviaMode.Skip)
+    let stoks = sres.tokens.as_slice()
+    let mut rs = RecoveryState.new(stoks.len(), RecoveryConfig.default())
+    rs.cursor = 3 // '}'
+    let r1 = recover(mut rs, stoks, RecoveryContext.Expression, 1, 10, true)
+    let is_ins1 = match r1 { RecoveryResult.Inserted => true, _ => false }
+    assert(is_ins1)
+    // Second attempt at exact same (cursor, context) MUST NOT insert again -> ReturnToParent on '}'
+    let r2 = recover(mut rs, stoks, RecoveryContext.Expression, 1, 10, true)
+    let is_ret = match r2 { RecoveryResult.ReturnToParent => true, _ => false }
+    assert(is_ret)
+
+    // Verify skip_balanced_group skips `{ a { b } c }` cleanly
+    let grp = "{ a { b } c } fn after() {}"
+    let gres = lex_all(grp.as_bytes(), TriviaMode.Skip)
+    let gtoks = gres.tokens.as_slice()
+    let mut gs = RecoveryState.new(gtoks.len(), RecoveryConfig.default())
+    let gr = skip_balanced_group(mut gs, gtoks, TOK_LBRACE, TOK_RBRACE, 0, 1)
+    let next_idx = match gr { RecoveryResult.Advanced(idx) => idx, _ => 0 }
+    assert(next_idx > 0)
+    assert_eq(gtoks[builtin.to[i64](next_idx)].kind, TOK_KW_FN)
+    let last_node = gs.nodes.as_slice()[gs.nodes.len() - 1]
+    assert_eq(last_node.action, action_tag(RecoveryAction.SkipBalancedGroup))
+}
+
+fn main() -> void {
+    test_token_layout_and_trivia()
+    test_outline_large_synthetic_file()
+    test_bounded_recovery()
+    println("SW1_TEST_LEXER_AND_OUTLINE: PASS")
+}

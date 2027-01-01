@@ -1,0 +1,542 @@
+//! Bounded, progress-guaranteed error recovery primitives (SDD-04 §3.7).
+//!
+//! Guarantees that malformed inputs never trigger quadratic hangs or infinite loops:
+//! every recovery invocation is bounded by `max_sync_steps`, `remaining_fuel`, and
+//! `max_errors` per file, and allows at most one synthetic insertion at any given
+//! `(cursor, context)` pair.
+
+package v2.syntax.recovery
+
+import std.collections.{Vec}
+import v2.syntax.lexer.{
+    Token,
+    TOK_EOF, TOK_ERROR, TOK_COMMA, TOK_SEMI, TOK_RBRACE, TOK_RPAREN, TOK_RBRACKET,
+    TOK_LBRACE, TOK_LPAREN, TOK_LBRACKET,
+    TOK_KW_PACKAGE, TOK_KW_IMPORT, TOK_KW_PUB, TOK_KW_FN, TOK_KW_STRUCT,
+    TOK_KW_ENUM, TOK_KW_TRAIT, TOK_KW_IMPL, TOK_KW_CONST, TOK_KW_TYPE,
+    TOK_KW_EXTERN, TOK_KW_TEST, TOK_KW_LET, TOK_KW_RETURN, TOK_KW_IF,
+    TOK_KW_WHILE, TOK_KW_FOR, TOK_KW_LOOP, TOK_KW_MATCH, TOK_KW_DEFER,
+    TOK_KW_BREAK, TOK_KW_CONTINUE, TOK_AT,
+}
+
+// ── Default SDD-04 §3.7 budgets ───────────────────────────────────────────────
+
+pub const DEFAULT_MAX_EXPR_DEPTH: u16 = 256
+pub const DEFAULT_MAX_STMT_DEPTH: u16 = 256
+pub const DEFAULT_MAX_TYPE_DEPTH: u16 = 128
+pub const DEFAULT_MAX_PAT_DEPTH: u16 = 128
+pub const DEFAULT_MAX_TEMPLATE_DEPTH: u16 = 128
+pub const DEFAULT_MAX_ERRORS: u32 = 128
+pub const DEFAULT_MAX_SYNC_STEPS: u32 = 64
+pub const DEFAULT_CASCADE_SUPPRESS: u32 = 3
+
+pub enum RecoveryContext {
+    Declaration,
+    Statement,
+    Expression,
+    Type,
+    Pattern,
+    Parameter,
+    Field,
+    MatchArm,
+    TemplateHole,
+}
+
+pub enum RecoveryAction {
+    InsertMissing,
+    SkipTokens,
+    SkipBalancedGroup,
+    CloseAtParent,
+    StopAtEof,
+    Exhausted,
+}
+
+pub enum RecoveryResult {
+    Advanced(u32),
+    Inserted,
+    ReturnToParent,
+    Finished,
+    Abort,
+}
+
+pub struct RecoveryNode {
+    pub context: u8,
+    pub action: u8,
+    pub consumed_start: u32,
+    pub consumed_end: u32,
+    pub primary_offset: u32,
+    pub primary_len: u16,
+    pub resume_token: u32,
+    pub parent_depth: u16,
+    pub cause: u32,
+}
+
+pub struct RecoveryConfig {
+    pub max_errors: u32,
+    pub max_sync_steps: u32,
+    pub max_depth: u16,
+    pub cascade_suppress_tokens: u32,
+}
+
+impl RecoveryConfig {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn default() -> RecoveryConfig {
+        return RecoveryConfig {
+            max_errors: DEFAULT_MAX_ERRORS,
+            max_sync_steps: DEFAULT_MAX_SYNC_STEPS,
+            max_depth: DEFAULT_MAX_EXPR_DEPTH,
+            cascade_suppress_tokens: DEFAULT_CASCADE_SUPPRESS,
+        }
+    }
+}
+
+@unique
+pub struct RecoveryState {
+    pub cursor: u32,
+    pub previous_cursor: u32,
+    pub previous_context: u8,
+    pub remaining_fuel: u64,
+    pub remaining_errors: u32,
+    pub max_sync_steps: u32,
+    pub cascade_suppress_tokens: u32,
+    pub suppression_until: u32,
+    pub inserted_at_cursor: bool,
+    pub total_sync_steps: u64,
+    pub exhausted: bool,
+    pub nodes: Vec[RecoveryNode],
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn context_tag(ctx: RecoveryContext) -> u8 {
+    match ctx {
+        RecoveryContext.Declaration => return 0,
+        RecoveryContext.Statement => return 1,
+        RecoveryContext.Expression => return 2,
+        RecoveryContext.Type => return 3,
+        RecoveryContext.Pattern => return 4,
+        RecoveryContext.Parameter => return 5,
+        RecoveryContext.Field => return 6,
+        RecoveryContext.MatchArm => return 7,
+        RecoveryContext.TemplateHole => return 8,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn action_tag(act: RecoveryAction) -> u8 {
+    match act {
+        RecoveryAction.InsertMissing => return 0,
+        RecoveryAction.SkipTokens => return 1,
+        RecoveryAction.SkipBalancedGroup => return 2,
+        RecoveryAction.CloseAtParent => return 3,
+        RecoveryAction.StopAtEof => return 4,
+        RecoveryAction.Exhausted => return 5,
+    }
+}
+
+/// Computes initial recovery fuel: `8 * token_count + 1024`.
+@pure
+@no_alloc
+@no_suspend
+pub fn initial_fuel(token_count: i64) -> u64 {
+    let n: u64 = if token_count > 0 { builtin.truncate[u64](token_count) } else { 0 }
+    return n * 8 + 1024
+}
+
+impl RecoveryState {
+    pub fn new(token_count: i64, cfg: RecoveryConfig) -> RecoveryState {
+        return RecoveryState {
+            cursor: 0,
+            previous_cursor: 0,
+            previous_context: 255,
+            remaining_fuel: initial_fuel(token_count),
+            remaining_errors: cfg.max_errors,
+            max_sync_steps: cfg.max_sync_steps,
+            cascade_suppress_tokens: cfg.cascade_suppress_tokens,
+            suppression_until: 0,
+            inserted_at_cursor: false,
+            total_sync_steps: 0,
+            exhausted: false,
+            nodes: Vec[RecoveryNode].new(),
+        }
+    }
+
+    /// Returns true if secondary errors at `self.cursor` should be suppressed
+    /// during the post-recovery cascade window.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_suppressed(self) -> bool {
+        return self.cursor < self.suppression_until
+    }
+
+    @no_alloc
+    @no_suspend
+    fn charge_error(mut self) -> bool {
+        if self.remaining_errors == 0 {
+            self.exhausted = true
+            return false
+        }
+        self.remaining_errors -= 1
+        return true
+    }
+
+    @no_alloc
+    @no_suspend
+    fn charge_step(mut self) -> bool {
+        if self.remaining_fuel == 0 {
+            self.exhausted = true
+            return false
+        }
+        self.remaining_fuel -= 1
+        self.total_sync_steps += 1
+        return true
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_decl_sync_token(kind: u8) -> bool {
+    return kind == TOK_EOF ||
+           kind == TOK_KW_PACKAGE ||
+           kind == TOK_KW_IMPORT ||
+           kind == TOK_KW_PUB ||
+           kind == TOK_KW_FN ||
+           kind == TOK_KW_STRUCT ||
+           kind == TOK_KW_ENUM ||
+           kind == TOK_KW_TRAIT ||
+           kind == TOK_KW_IMPL ||
+           kind == TOK_KW_CONST ||
+           kind == TOK_KW_TYPE ||
+           kind == TOK_KW_EXTERN ||
+           kind == TOK_KW_TEST ||
+           kind == TOK_AT
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_stmt_sync_token(kind: u8) -> bool {
+    return is_decl_sync_token(kind) ||
+           kind == TOK_SEMI ||
+           kind == TOK_RBRACE ||
+           kind == TOK_KW_LET ||
+           kind == TOK_KW_RETURN ||
+           kind == TOK_KW_IF ||
+           kind == TOK_KW_WHILE ||
+           kind == TOK_KW_FOR ||
+           kind == TOK_KW_LOOP ||
+           kind == TOK_KW_MATCH ||
+           kind == TOK_KW_DEFER ||
+           kind == TOK_KW_BREAK ||
+           kind == TOK_KW_CONTINUE
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_sync_for_context(context: RecoveryContext, kind: u8) -> bool {
+    if kind == TOK_EOF {
+        return true
+    }
+    match context {
+        RecoveryContext.Declaration => return is_decl_sync_token(kind),
+        RecoveryContext.Statement => return is_stmt_sync_token(kind),
+        RecoveryContext.Expression => {
+            return is_stmt_sync_token(kind) || kind == TOK_COMMA || kind == TOK_RPAREN || kind == TOK_RBRACKET
+        },
+        RecoveryContext.Type => {
+            return is_decl_sync_token(kind) || kind == TOK_COMMA || kind == TOK_SEMI ||
+                   kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE || kind == TOK_LBRACE
+        },
+        RecoveryContext.Pattern => {
+            return kind == TOK_COMMA || kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE || kind == TOK_SEMI
+        },
+        RecoveryContext.Parameter => {
+            return kind == TOK_COMMA || kind == TOK_RPAREN || kind == TOK_LBRACE || is_decl_sync_token(kind)
+        },
+        RecoveryContext.Field => {
+            return kind == TOK_COMMA || kind == TOK_RBRACE || kind == TOK_SEMI || is_decl_sync_token(kind)
+        },
+        RecoveryContext.MatchArm => {
+            return kind == TOK_COMMA || kind == TOK_RBRACE || is_decl_sync_token(kind)
+        },
+        RecoveryContext.TemplateHole => {
+            return kind == TOK_RBRACE || kind == TOK_SEMI || is_decl_sync_token(kind)
+        },
+    }
+}
+
+/// Attempts a single bounded recovery step.
+///
+/// Protocol:
+/// 1. At EOF -> emit `StopAtEof` and return `Finished`.
+/// 2. If budget (`remaining_fuel` or `remaining_errors`) is exhausted -> `Abort`.
+/// 3. If `allow_insert` is true and no insertion has occurred yet at `(cursor, context)`
+///    -> record `InsertMissing` (zero-width) and return `Inserted`.
+/// 4. If current token is a parent closing delimiter (and context is non-declaration)
+///    -> record `CloseAtParent` and return `ReturnToParent` without consuming it.
+/// 5. Otherwise skip at most `max_sync_steps` tokens until a sync boundary, EOF, or
+///    budget exhaustion. Always advances at least 1 token when not at EOF/parent-close.
+pub fn recover(
+    mut state: RecoveryState,
+    tokens: []Token,
+    context: RecoveryContext,
+    parent_depth: u16,
+    cause: u32,
+    allow_insert: bool,
+) -> RecoveryResult {
+    let total = tokens.len()
+    let ctx_id = context_tag(context)
+    if builtin.to[i64](state.cursor) >= total {
+        return RecoveryResult.Finished
+    }
+    let cur_idx = builtin.to[i64](state.cursor)
+    let cur_tok = tokens[cur_idx]
+    if cur_tok.kind == TOK_EOF {
+        state.nodes.push(RecoveryNode {
+            context: ctx_id,
+            action: action_tag(RecoveryAction.StopAtEof),
+            consumed_start: state.cursor,
+            consumed_end: state.cursor,
+            primary_offset: cur_tok.offset,
+            primary_len: cur_tok.len,
+            resume_token: state.cursor,
+            parent_depth: parent_depth,
+            cause: cause,
+        })
+        return RecoveryResult.Finished
+    }
+
+    if state.exhausted || !state.charge_error() {
+        state.exhausted = true
+        state.nodes.push(RecoveryNode {
+            context: ctx_id,
+            action: action_tag(RecoveryAction.Exhausted),
+            consumed_start: state.cursor,
+            consumed_end: state.cursor,
+            primary_offset: cur_tok.offset,
+            primary_len: cur_tok.len,
+            resume_token: state.cursor,
+            parent_depth: parent_depth,
+            cause: cause,
+        })
+        return RecoveryResult.Abort
+    }
+
+    // Permit at most one zero-width insertion at the same (cursor, context).
+    let same_spot = state.inserted_at_cursor &&
+                    state.previous_cursor == state.cursor &&
+                    state.previous_context == ctx_id
+    if allow_insert && !same_spot {
+        state.previous_cursor = state.cursor
+        state.previous_context = ctx_id
+        state.inserted_at_cursor = true
+        state.suppression_until = state.cursor + state.cascade_suppress_tokens
+        state.nodes.push(RecoveryNode {
+            context: ctx_id,
+            action: action_tag(RecoveryAction.InsertMissing),
+            consumed_start: state.cursor,
+            consumed_end: state.cursor,
+            primary_offset: cur_tok.offset,
+            primary_len: 0,
+            resume_token: state.cursor,
+            parent_depth: parent_depth,
+            cause: cause,
+        })
+        return RecoveryResult.Inserted
+    }
+
+    // Preserve closing braces/parens/brackets for parent grammar frames.
+    if ctx_id != context_tag(RecoveryContext.Declaration) {
+        if cur_tok.kind == TOK_RBRACE || cur_tok.kind == TOK_RPAREN || cur_tok.kind == TOK_RBRACKET {
+            state.nodes.push(RecoveryNode {
+                context: ctx_id,
+                action: action_tag(RecoveryAction.CloseAtParent),
+                consumed_start: state.cursor,
+                consumed_end: state.cursor,
+                primary_offset: cur_tok.offset,
+                primary_len: cur_tok.len,
+                resume_token: state.cursor,
+                parent_depth: parent_depth,
+                cause: cause,
+            })
+            return RecoveryResult.ReturnToParent
+        }
+    }
+
+    // Skip forward up to `max_sync_steps` tokens, always guaranteeing forward progress.
+    let start_cursor = state.cursor
+    let mut steps: u32 = 0
+    let mut cur = cur_idx
+    while cur < total && steps < state.max_sync_steps {
+        if !state.charge_step() {
+            state.cursor = builtin.truncate[u32](cur)
+            state.nodes.push(RecoveryNode {
+                context: ctx_id,
+                action: action_tag(RecoveryAction.Exhausted),
+                consumed_start: start_cursor,
+                consumed_end: state.cursor,
+                primary_offset: cur_tok.offset,
+                primary_len: cur_tok.len,
+                resume_token: state.cursor,
+                parent_depth: parent_depth,
+                cause: cause,
+            })
+            return RecoveryResult.Abort
+        }
+        let tk = tokens[cur].kind
+        // Stop BEFORE a sync token if we have already consumed at least 1 token.
+        if steps > 0 && is_sync_for_context(context, tk) {
+            break
+        }
+        if tk == TOK_EOF {
+            break
+        }
+        cur += 1
+        steps += 1
+    }
+
+    state.previous_cursor = start_cursor
+    state.previous_context = ctx_id
+    state.inserted_at_cursor = false
+    state.cursor = builtin.truncate[u32](cur)
+    state.suppression_until = state.cursor + state.cascade_suppress_tokens
+    state.nodes.push(RecoveryNode {
+        context: ctx_id,
+        action: action_tag(RecoveryAction.SkipTokens),
+        consumed_start: start_cursor,
+        consumed_end: state.cursor,
+        primary_offset: cur_tok.offset,
+        primary_len: cur_tok.len,
+        resume_token: state.cursor,
+        parent_depth: parent_depth,
+        cause: cause,
+    })
+
+    if cur >= total || tokens[cur].kind == TOK_EOF {
+        return RecoveryResult.Finished
+    }
+    return RecoveryResult.Advanced(state.cursor)
+}
+
+/// Skips a balanced delimiter group (`{}`, `()`, `[]`) starting at `state.cursor`
+/// with a strict step bound derived from `max_sync_steps` and `remaining_fuel`.
+pub fn skip_balanced_group(
+    mut state: RecoveryState,
+    tokens: []Token,
+    open_kind: u8,
+    close_kind: u8,
+    parent_depth: u16,
+    cause: u32,
+) -> RecoveryResult {
+    let total = tokens.len()
+    let start_cursor = state.cursor
+    let mut cur = builtin.to[i64](state.cursor)
+    if cur >= total || tokens[cur].kind != open_kind {
+        return RecoveryResult.Abort
+    }
+    let start_tok = tokens[cur]
+    let mut depth: i64 = 1
+    cur += 1
+    let mut steps: u32 = 1
+    let max_group_steps = state.max_sync_steps * 4
+    while cur < total && depth > 0 && steps < max_group_steps {
+        if !state.charge_step() {
+            state.cursor = builtin.truncate[u32](cur)
+            state.nodes.push(RecoveryNode {
+                context: context_tag(RecoveryContext.Declaration),
+                action: action_tag(RecoveryAction.Exhausted),
+                consumed_start: start_cursor,
+                consumed_end: state.cursor,
+                primary_offset: start_tok.offset,
+                primary_len: start_tok.len,
+                resume_token: state.cursor,
+                parent_depth: parent_depth,
+                cause: cause,
+            })
+            return RecoveryResult.Abort
+        }
+        let tk = tokens[cur].kind
+        if tk == TOK_EOF {
+            break
+        }
+        if tk == open_kind {
+            depth += 1
+        } else if tk == close_kind {
+            depth -= 1
+        }
+        cur += 1
+        steps += 1
+    }
+
+    // Never leave the cursor stuck on the opening delimiter.
+    if cur == builtin.to[i64](start_cursor) && cur < total {
+        cur += 1
+    }
+    state.cursor = builtin.truncate[u32](cur)
+    state.inserted_at_cursor = false
+    let act = if depth > 0 {
+        action_tag(RecoveryAction.Exhausted)
+    } else {
+        action_tag(RecoveryAction.SkipBalancedGroup)
+    }
+    state.nodes.push(RecoveryNode {
+        context: context_tag(RecoveryContext.Declaration),
+        action: act,
+        consumed_start: start_cursor,
+        consumed_end: state.cursor,
+        primary_offset: start_tok.offset,
+        primary_len: start_tok.len,
+        resume_token: state.cursor,
+        parent_depth: parent_depth,
+        cause: cause,
+    })
+    if depth > 0 {
+        return RecoveryResult.Abort
+    }
+    if cur >= total || tokens[cur].kind == TOK_EOF {
+        return RecoveryResult.Finished
+    }
+    return RecoveryResult.Advanced(state.cursor)
+}
+
+/// Counts malformed `TOK_ERROR` tokens in a stream and returns bounded recovery
+/// statistics without allocating an AST.
+pub fn recover_malformed_stream(tokens: []Token, cfg: RecoveryConfig) -> RecoveryState {
+    let mut state = RecoveryState.new(tokens.len(), cfg)
+    let total = tokens.len()
+    while builtin.to[i64](state.cursor) < total {
+        let cur = builtin.to[i64](state.cursor)
+        let tk = tokens[cur].kind
+        if tk == TOK_EOF {
+            break
+        }
+        if tk == TOK_ERROR {
+            let res = recover(mut state, tokens, RecoveryContext.Declaration, 0, 1, false)
+            let should_stop = match res {
+                RecoveryResult.Abort => true,
+                RecoveryResult.Finished => true,
+                RecoveryResult.Advanced(_) => false,
+                RecoveryResult.Inserted => false,
+                RecoveryResult.ReturnToParent => {
+                    state.cursor += 1
+                    false
+                },
+            }
+            if should_stop {
+                break
+            }
+            continue
+        }
+        state.cursor += 1
+        state.inserted_at_cursor = false
+    }
+    return move state
+}

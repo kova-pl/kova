@@ -1,0 +1,358 @@
+//! Per-package `DefIndex` mapping `FileOutline` declarations to stable `DefId`
+//! and `StableDefKey` identities with export visibility masks (SDD-04 §2.3, §3.4, §4.5).
+//!
+//! Byte offsets, line numbers, and declaration ordering do NOT enter named
+//! declaration anchors, so whitespace edits and moving items preserve identity.
+
+package v2.sema.def_index
+
+import std.collections.{Vec}
+import std.hash.blake3.{blake3}
+import std.text
+import v2.syntax.outline.{
+    ByteRange, DeclOutline, FileOutline,
+    DECL_FN, DECL_STRUCT, DECL_ENUM, DECL_TRAIT, DECL_IMPL,
+    DECL_CONST, DECL_TYPE_ALIAS, DECL_EXTERN_FN, DECL_TEST,
+    VIS_PRIVATE, VIS_PACKAGE, VIS_PUBLIC,
+}
+
+// ── Export & namespace masks ──────────────────────────────────────────────────
+
+pub const EXP_NONE: u32 = 0
+pub const EXP_PUBLIC: u32 = 1
+pub const EXP_PACKAGE: u32 = 2
+pub const EXP_VALUE_NS: u32 = 4
+pub const EXP_TYPE_NS: u32 = 8
+pub const EXP_TRAIT_NS: u32 = 16
+pub const EXP_IMPL: u32 = 32
+pub const EXP_EXTERN: u32 = 64
+pub const EXP_HAS_BODY: u32 = 128
+pub const EXP_DUPLICATE_CONFLICT: u32 = 256
+pub const EXP_RECOVERED: u32 = 512
+
+pub const NS_VALUE: u8 = 0
+pub const NS_TYPE: u8 = 1
+pub const NS_TRAIT: u8 = 2
+pub const NS_IMPL: u8 = 3
+pub const NS_TEST: u8 = 4
+
+@repr(.c)
+pub struct StablePkgKey {
+    pub digest: [32]u8,
+}
+
+@repr(.c)
+pub struct StableDefKey {
+    pub package_key: StablePkgKey,
+    pub path: [32]u8,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn digest_eq(a: [32]u8, b: [32]u8) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn stable_def_key_eq(a: StableDefKey, b: StableDefKey) -> bool {
+    return digest_eq(a.package_key.digest, b.package_key.digest) && digest_eq(a.path, b.path)
+}
+
+pub struct DefEntry {
+    pub def_id: u32,
+    pub key: StableDefKey,
+    pub file_id: u32,
+    pub kind: u8,
+    pub namespace_tag: u8,
+    pub visibility: u8,
+    pub export_mask: u32,
+    pub attr_affects: u16,
+    pub name: String,
+    pub full: ByteRange,
+    pub header: ByteRange,
+    pub body: ByteRange,
+    pub has_body: bool,
+    pub shape_digest: [32]u8,
+    pub body_digest: [32]u8,
+    pub recovered: bool,
+    pub is_duplicate: bool,
+    pub duplicate_slot: u32,
+}
+
+@unique
+pub struct DefIndex {
+    pub package_key: StablePkgKey,
+    pub entries: Vec[DefEntry],
+    pub duplicate_count: u32,
+    pub name_set_digest: [32]u8,
+}
+
+fn push_u32_le(mut out: Vec[u8], v: u32) -> void {
+    out.push(builtin.truncate[u8](v & 255))
+    out.push(builtin.truncate[u8]((v >> 8) & 255))
+    out.push(builtin.truncate[u8]((v >> 16) & 255))
+    out.push(builtin.truncate[u8]((v >> 24) & 255))
+}
+
+fn push_bytes_framed(mut out: Vec[u8], data: []u8) -> void {
+    push_u32_le(mut out, builtin.truncate[u32](data.len()))
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+}
+
+fn push_str_framed(mut out: Vec[u8], s: String) -> void {
+    push_bytes_framed(mut out, s.as_bytes())
+}
+
+fn bytes_to_string(data: []u8) -> String {
+    let mut out = String.from_utf8_lossy(data)
+    return out
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn decl_namespace(kind: u8) -> u8 {
+    if kind == DECL_STRUCT || kind == DECL_ENUM || kind == DECL_TYPE_ALIAS {
+        return NS_TYPE
+    }
+    if kind == DECL_TRAIT {
+        return NS_TRAIT
+    }
+    if kind == DECL_IMPL {
+        return NS_IMPL
+    }
+    if kind == DECL_TEST {
+        return NS_TEST
+    }
+    return NS_VALUE
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn compute_export_mask(d: DeclOutline) -> u32 {
+    let mut mask: u32 = EXP_NONE
+    if d.recovered {
+        mask = mask | EXP_RECOVERED
+    } else if d.visibility == VIS_PUBLIC {
+        mask = mask | EXP_PUBLIC
+    } else if d.visibility == VIS_PACKAGE {
+        mask = mask | EXP_PACKAGE
+    }
+    let ns = decl_namespace(d.kind)
+    if ns == NS_VALUE { mask = mask | EXP_VALUE_NS }
+    else if ns == NS_TYPE { mask = mask | EXP_TYPE_NS }
+    else if ns == NS_TRAIT { mask = mask | EXP_TRAIT_NS }
+    else if ns == NS_IMPL { mask = mask | EXP_IMPL }
+    if d.kind == DECL_EXTERN_FN {
+        mask = mask | EXP_EXTERN
+    }
+    if d.has_body {
+        mask = mask | EXP_HAS_BODY
+    }
+    return mask
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn str_eq(a: String, b: String) -> bool {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if ab[i] != bb[i] {
+            return false
+        }
+    }
+    return true
+}
+
+/// Computes the canonical package key from its logical package name.
+pub fn make_pkg_key(package_name: String) -> StablePkgKey {
+    let mut buf = Vec[u8].new()
+    push_str_framed(mut buf, "kova.pkg-key.v2")
+    push_str_framed(mut buf, package_name)
+    return StablePkgKey { digest: blake3(buf.as_slice()) }
+}
+
+/// Computes a stable declaration anchor matching SDD-04 §3.4.
+/// Intentionally excludes byte offsets and line numbers so moving items preserves identity.
+pub fn compute_decl_anchor(
+    pkg_key: StablePkgKey,
+    kind: u8,
+    namespace_tag: u8,
+    is_private: bool,
+    logical_file: String,
+    name: []u8,
+    duplicate_slot: u32,
+) -> StableDefKey {
+    let mut buf = Vec[u8].new()
+    push_str_framed(mut buf, "kova.decl-anchor.v2")
+    buf.push(kind)
+    buf.push(namespace_tag)
+    buf.push(if is_private { 1 } else { 0 })
+    if is_private {
+        push_str_framed(mut buf, logical_file)
+    } else {
+        push_u32_le(mut buf, 0)
+    }
+    push_bytes_framed(mut buf, name)
+    push_u32_le(mut buf, duplicate_slot)
+    return StableDefKey {
+        package_key: pkg_key,
+        path: blake3(buf.as_slice()),
+    }
+}
+
+impl DefIndex {
+    pub fn new(package_key: StablePkgKey) -> DefIndex {
+        return DefIndex {
+            package_key: package_key,
+            entries: Vec[DefEntry].new(),
+            duplicate_count: 0,
+            name_set_digest: [0; 32],
+        }
+    }
+
+    /// Indexes every top-level declaration from `outline` into stable `DefId`s and
+    /// `StableDefKey`s, updating export masks and duplicate-conflict markers.
+    pub fn add_file_outline(
+        mut self,
+        file_id: u32,
+        logical_file: String,
+        source_bytes: []u8,
+        outline: FileOutline,
+    ) -> u32 {
+        let ds = outline.decls.as_slice()
+        let mut added: u32 = 0
+        for i in 0..ds.len() {
+            let d = ds[i]
+            let name_bytes = d.name.slice(source_bytes)
+            let name_str = bytes_to_string(name_bytes)
+            let ns = decl_namespace(d.kind)
+            let is_priv = d.visibility == VIS_PRIVATE
+
+            // Detect deterministic duplicates among trusted (non-recovered) entries only.
+            let mut dup_slot: u32 = 0
+            if !d.recovered {
+                let es = self.entries.as_slice()
+                for j in 0..es.len() {
+                    if es[j].recovered {
+                        continue
+                    }
+                    let same_scope = if is_priv {
+                        es[j].file_id == file_id && es[j].visibility == VIS_PRIVATE
+                    } else {
+                        es[j].visibility != VIS_PRIVATE
+                    }
+                    if same_scope && es[j].namespace_tag == ns && str_eq(es[j].name, name_str) {
+                        dup_slot += 1
+                    }
+                }
+            }
+
+            let is_dup = !d.recovered && dup_slot > 0 && d.kind != DECL_IMPL
+            let mut mask = compute_export_mask(d)
+            if is_dup {
+                mask = mask | EXP_DUPLICATE_CONFLICT
+                self.duplicate_count += 1
+            }
+
+            let def_id = builtin.truncate[u32](self.entries.len())
+            let key = compute_decl_anchor(
+                self.package_key,
+                d.kind,
+                ns,
+                is_priv,
+                logical_file,
+                name_bytes,
+                dup_slot,
+            )
+
+            self.entries.push(DefEntry {
+                def_id: def_id,
+                key: key,
+                file_id: file_id,
+                kind: d.kind,
+                namespace_tag: ns,
+                visibility: d.visibility,
+                export_mask: mask,
+                attr_affects: d.attr_affects,
+                name: name_str,
+                full: d.full,
+                header: d.header,
+                body: d.body,
+                has_body: d.has_body,
+                shape_digest: d.shape_digest,
+                body_digest: d.body_digest,
+                recovered: d.recovered,
+                is_duplicate: is_dup,
+                duplicate_slot: dup_slot,
+            })
+            added += 1
+        }
+        self.recompute_name_set_digest()
+        return added
+    }
+
+    pub fn recompute_name_set_digest(mut self) -> [32]u8 {
+        let es = self.entries.as_slice()
+        let mut trusted_count: u32 = 0
+        for i in 0..es.len() {
+            if es[i].visibility != VIS_PRIVATE && !es[i].is_duplicate && !es[i].recovered {
+                trusted_count += 1
+            }
+        }
+        let mut buf = Vec[u8].new()
+        push_str_framed(mut buf, "kova.name-set.v2")
+        push_u32_le(mut buf, trusted_count)
+        for i in 0..es.len() {
+            if es[i].visibility != VIS_PRIVATE && !es[i].is_duplicate && !es[i].recovered {
+                for b in 0..32 {
+                    buf.push(es[i].key.path[b])
+                }
+                push_u32_le(mut buf, es[i].export_mask)
+            }
+        }
+        let d = blake3(buf.as_slice())
+        self.name_set_digest = d
+        return d
+    }
+
+    pub fn find_by_name(self, namespace_tag: u8, name: String) -> Option[u32] {
+        let es = self.entries.as_slice()
+        for i in 0..es.len() {
+            if es[i].namespace_tag == namespace_tag && str_eq(es[i].name, name) && !es[i].is_duplicate && !es[i].recovered {
+                return Some(es[i].def_id)
+            }
+        }
+        return None
+    }
+
+    pub fn find_by_key(self, key: StableDefKey) -> Option[u32] {
+        let es = self.entries.as_slice()
+        for i in 0..es.len() {
+            if stable_def_key_eq(es[i].key, key) {
+                return Some(es[i].def_id)
+            }
+        }
+        return None
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+}

@@ -1,0 +1,1015 @@
+//! Iterative Tarjan SCC solver for 5D effect inference (SDD-04 §7.1–§7.4).
+//!
+//! Canonical SDD-04 5-bit may-effect lattice:
+//!   - `FX_IO      = 1`  (bit 0: I/O; normalization implies `FX_IMPURE`)
+//!   - `FX_IMPURE  = 2`  (bit 1: global mutation / non-purity)
+//!   - `FX_ALLOC   = 4`  (bit 2: heap/arena allocation)
+//!   - `FX_SUSPEND = 8`  (bit 3: async suspension)
+//!   - `FX_PANIC   = 16` (bit 4: panic / non-total termination)
+//!
+//! **Fresh-seed fixed point (SDD-04 §7.4 & SDD-06 V3 exit gate):**
+//! Every SCC solve initializes `X[v]` strictly from `DirectSeed(v) ⊔ ExternalSummaries(v)`.
+//! Previous-revision inferred bits are NEVER reused as seeds, guaranteeing exact
+//! stale-effect removal whenever a call edge is deleted or an SCC splits.
+//!
+//! **Callback polymorphism (SDD-04 §7.2):**
+//! Call edges carry explicit `CallbackActual` bindings (`CB_CONCRETE`, `CB_FORMAL`,
+//! `CB_NODE`, `CB_NONE`) that are substituted before BOTH inter-SCC and intra-SCC
+//! joins. Any remaining symbolic dependency on a forbidden dimension not covered
+//! by the caller's `effects_of` mask produces a contract violation.
+//!
+//! **Shortest causal witnesses:**
+//! Tracks minimum hop distance to direct effect seeds per `(node, dimension)`,
+//! breaking equal-distance ties by `(stable_key, source_order)` so witnesses
+//! never take recursive self-edge detours.
+
+package v2.sema.effect_scc
+
+import std.collections.{Vec}
+
+// ── 5-bit may-effect lattice (SDD-04 §7.1) ────────────────────────────────────
+
+pub const FX_BOTTOM: u8 = 0
+pub const FX_IO: u8 = 1
+pub const FX_IMPURE: u8 = 2
+pub const FX_ALLOC: u8 = 4
+pub const FX_SUSPEND: u8 = 8
+pub const FX_PANIC: u8 = 16
+pub const FX_TOP: u8 = 31
+
+// Convenience semantic aliases for annotation masks
+pub const FORBID_NO_IO: u8 = FX_IO
+pub const FORBID_PURE: u8 = FX_IO | FX_IMPURE
+pub const FORBID_NO_ALLOC: u8 = FX_ALLOC
+pub const FORBID_NO_SUSPEND: u8 = FX_SUSPEND
+pub const FORBID_NO_PANIC: u8 = FX_PANIC
+
+// Callback binding kinds (SDD-04 §7.2)
+pub const CB_NONE: u8 = 0      // Unknown callback actual -> conservative taint
+pub const CB_CONCRETE: u8 = 1  // `value` holds concrete 5-bit effect mask
+pub const CB_FORMAL: u8 = 2    // `value` holds caller formal param index (0..15)
+pub const CB_NODE: u8 = 3      // `value` holds node ID in this EffectGraph
+
+const INF_DIST: u32 = 0xFFFFFFFF
+const MAX_U64: u64 = 0xFFFFFFFFFFFFFFFF
+
+@pure
+@no_alloc
+@no_suspend
+pub fn normalize_effects(bits: u8) -> u8 {
+    let bounded = bits & FX_TOP
+    if (bounded & FX_IO) != 0 {
+        return bounded | FX_IMPURE
+    }
+    return bounded
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn join_effects(a: u8, b: u8) -> u8 {
+    return normalize_effects(a | b)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn effect_subset(sub: u8, sup: u8) -> bool {
+    let a = normalize_effects(sub)
+    let b = normalize_effects(sup)
+    return (a & b) == a
+}
+
+// ── Symbolic effect terms & callback polymorphism (SDD-04 §7.1–§7.2) ──────────
+
+pub struct EffectContract {
+    pub forbidden: u8,
+    pub effects_of: u16,
+    pub declared: u8,
+    pub verified_exemption: u8,
+}
+
+impl EffectContract {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn unconstrained() -> EffectContract {
+        return EffectContract {
+            forbidden: FX_BOTTOM,
+            effects_of: 0,
+            declared: FX_BOTTOM,
+            verified_exemption: FX_BOTTOM,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn with_forbidden(forbidden: u8) -> EffectContract {
+        return EffectContract {
+            forbidden: forbidden & FX_TOP,
+            effects_of: 0,
+            declared: FX_BOTTOM,
+            verified_exemption: FX_BOTTOM,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn with_forbidden_and_effects_of(forbidden: u8, effects_of: u16) -> EffectContract {
+        return EffectContract {
+            forbidden: forbidden & FX_TOP,
+            effects_of: effects_of,
+            declared: FX_BOTTOM,
+            verified_exemption: FX_BOTTOM,
+        }
+    }
+}
+
+pub struct EffectTerm {
+    pub unconditional: u8,
+    pub callback_dependencies: [5]u16,
+}
+
+impl EffectTerm {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn bottom() -> EffectTerm {
+        return EffectTerm {
+            unconditional: FX_BOTTOM,
+            callback_dependencies: [0; 5],
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn concrete(bits: u8) -> EffectTerm {
+        return EffectTerm {
+            unconditional: normalize_effects(bits),
+            callback_dependencies: [0; 5],
+        }
+    }
+
+    /// Creates a polymorphic effect term whose dimensions `dim_mask` depend on
+    /// the callable parameter `param` (`0..15`).
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_callback_param(param: u8, dim_mask: u8) -> EffectTerm {
+        let mut deps: [5]u16 = [0; 5]
+        if param < 16 {
+            let one_u16: u16 = 1
+            let pbit = one_u16 << builtin.to[u16](param)
+            let norm = normalize_effects(dim_mask)
+            let one_u8: u8 = 1
+            for d in 0..5 {
+                if (norm & (one_u8 << builtin.truncate[u8](d))) != 0 {
+                    deps[d] = pbit
+                }
+            }
+            deps[1] = deps[1] | deps[0]
+        }
+        return EffectTerm {
+            unconditional: FX_BOTTOM,
+            callback_dependencies: deps,
+        }
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn term_eq(a: EffectTerm, b: EffectTerm) -> bool {
+    if a.unconditional != b.unconditional {
+        return false
+    }
+    for d in 0..5 {
+        if a.callback_dependencies[d] != b.callback_dependencies[d] {
+            return false
+        }
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn term_join(a: EffectTerm, b: EffectTerm) -> EffectTerm {
+    let mut deps: [5]u16 = [0; 5]
+    for d in 0..5 {
+        deps[d] = a.callback_dependencies[d] | b.callback_dependencies[d]
+    }
+    // If FX_IO depends on a callback param, FX_IMPURE depends on it too.
+    deps[1] = deps[1] | deps[0]
+    return EffectTerm {
+        unconditional: normalize_effects(a.unconditional | b.unconditional),
+        callback_dependencies: deps,
+    }
+}
+
+/// Evaluates a polymorphic `EffectTerm` given concrete effect masks for up to 16
+/// callback parameters (`actual_masks[p]`).
+@pure
+@no_alloc
+@no_suspend
+pub fn instantiate_callback_term(term: EffectTerm, actual_masks: [16]u8) -> u8 {
+    let mut bits = normalize_effects(term.unconditional)
+    let one_u16: u16 = 1
+    let one_u8: u8 = 1
+    for d in 0..5 {
+        let dep_mask = term.callback_dependencies[d]
+        if dep_mask != 0 {
+            let dim_bit: u8 = one_u8 << builtin.truncate[u8](d)
+            for p in 0..16 {
+                if (dep_mask & (one_u16 << builtin.truncate[u16](p))) != 0 {
+                    if (normalize_effects(actual_masks[p]) & dim_bit) != 0 {
+                        bits = bits | dim_bit
+                        break
+                    }
+                }
+            }
+        }
+    }
+    return normalize_effects(bits)
+}
+
+// ── Call-site callback bindings & graph representation ────────────────────────
+
+pub struct CallbackActual {
+    pub param: u8,
+    pub kind: u8,
+    pub value: u32,
+}
+
+impl CallbackActual {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn concrete(param: u8, mask: u8) -> CallbackActual {
+        return CallbackActual { param: param, kind: CB_CONCRETE, value: builtin.to[u32](normalize_effects(mask)) }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn formal(param: u8, caller_param: u8) -> CallbackActual {
+        return CallbackActual { param: param, kind: CB_FORMAL, value: builtin.to[u32](caller_param) }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn node(param: u8, callee_node: u32) -> CallbackActual {
+        return CallbackActual { param: param, kind: CB_NODE, value: callee_node }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn unknown(param: u8) -> CallbackActual {
+        return CallbackActual { param: param, kind: CB_NONE, value: 0 }
+    }
+}
+
+/// Substitutes call-site callback bindings into `callee_term` before joining into
+/// the caller (SDD-04 §7.2). Handles concrete masks, forwarded formal params,
+/// graph-node closures, and conservative unknown actuals.
+@pure
+@no_alloc
+@no_suspend
+pub fn substitute_edge_term(
+    callee_term: EffectTerm,
+    bindings: []CallbackActual,
+    node_terms: []EffectTerm,
+) -> EffectTerm {
+    let mut out_uncond = normalize_effects(callee_term.unconditional)
+    let mut out_deps: [5]u16 = [0; 5]
+    let one_u8: u8 = 1
+    let one_u16: u16 = 1
+
+    for d in 0..5 {
+        let dep_mask = callee_term.callback_dependencies[d]
+        if dep_mask == 0 {
+            continue
+        }
+        let dim_bit: u8 = one_u8 << builtin.truncate[u8](d)
+        for p in 0..16 {
+            let p_u8 = builtin.truncate[u8](p)
+            if (dep_mask & (one_u16 << builtin.truncate[u16](p))) == 0 {
+                continue
+            }
+            // Locate binding for formal parameter `p`.
+            let mut found = false
+            let mut b_kind: u8 = CB_NONE
+            let mut b_val: u32 = 0
+            for bi in 0..bindings.len() {
+                if bindings[bi].param == p_u8 {
+                    found = true
+                    b_kind = bindings[bi].kind
+                    b_val = bindings[bi].value
+                    break
+                }
+            }
+            if !found || b_kind == CB_NONE {
+                // Unknown callback actual: conservatively taint dimension `d`.
+                out_uncond = out_uncond | dim_bit
+            } else if b_kind == CB_CONCRETE {
+                let mask = normalize_effects(builtin.truncate[u8](b_val & 31))
+                if (mask & dim_bit) != 0 {
+                    out_uncond = out_uncond | dim_bit
+                }
+            } else if b_kind == CB_FORMAL {
+                if b_val < 16 {
+                    out_deps[d] = out_deps[d] | (one_u16 << builtin.truncate[u16](b_val))
+                } else {
+                    out_uncond = out_uncond | dim_bit
+                }
+            } else if b_kind == CB_NODE {
+                let t_idx = builtin.to[i64](b_val)
+                if t_idx >= 0 && t_idx < node_terms.len() {
+                    if (normalize_effects(node_terms[t_idx].unconditional) & dim_bit) != 0 {
+                        out_uncond = out_uncond | dim_bit
+                    }
+                    out_deps[d] = out_deps[d] | node_terms[t_idx].callback_dependencies[d]
+                } else {
+                    out_uncond = out_uncond | dim_bit
+                }
+            }
+        }
+    }
+
+    out_deps[1] = out_deps[1] | out_deps[0]
+    return EffectTerm {
+        unconditional: normalize_effects(out_uncond),
+        callback_dependencies: out_deps,
+    }
+}
+
+pub struct EffectEdge {
+    pub caller: u32,
+    pub callee: u32,
+    pub cb_start: u32,
+    pub cb_len: u32,
+    pub source_order: u32,
+    pub active: bool,
+}
+
+pub struct EffectViolation {
+    pub node: u32,
+    pub forbidden_hit: u8,
+    pub inferred: u8,
+    pub symbolic_violation: u16,
+    pub witness_callee: u32,
+    pub witness_distance: u32,
+    pub has_witness: bool,
+}
+
+@unique
+pub struct EffectGraph {
+    pub node_count: u32,
+    pub seeds: Vec[EffectTerm],
+    pub contracts: Vec[EffectContract],
+    pub stable_keys: Vec[u64],
+    pub edges: Vec[EffectEdge],
+    pub callbacks: Vec[CallbackActual],
+    pub next_source_order: u32,
+}
+
+impl EffectGraph {
+    pub fn new() -> EffectGraph {
+        return EffectGraph {
+            node_count: 0,
+            seeds: Vec[EffectTerm].new(),
+            contracts: Vec[EffectContract].new(),
+            stable_keys: Vec[u64].new(),
+            edges: Vec[EffectEdge].new(),
+            callbacks: Vec[CallbackActual].new(),
+            next_source_order: 0,
+        }
+    }
+
+    pub fn add_node(mut self, seed: EffectTerm, contract: EffectContract) -> u32 {
+        let id = self.node_count
+        return self.add_node_with_key(seed, contract, builtin.to[u64](id))
+    }
+
+    pub fn add_node_with_key(mut self, seed: EffectTerm, contract: EffectContract, stable_key: u64) -> u32 {
+        let id = self.node_count
+        self.node_count += 1
+        self.seeds.push(seed)
+        self.contracts.push(contract)
+        self.stable_keys.push(stable_key)
+        return id
+    }
+
+    pub fn set_seed(mut self, node: u32, seed: EffectTerm) -> bool {
+        let idx = builtin.to[i64](node)
+        if idx < 0 || idx >= self.seeds.len() {
+            return false
+        }
+        return self.seeds.set(idx, seed)
+    }
+
+    pub fn add_edge(mut self, caller: u32, callee: u32) -> bool {
+        let empty: Vec[CallbackActual] = Vec[CallbackActual].new()
+        let order = self.next_source_order
+        self.next_source_order += 1
+        return self.add_edge_with_callbacks_order(caller, callee, empty.as_slice(), order)
+    }
+
+    pub fn add_edge_with_callbacks(
+        mut self,
+        caller: u32,
+        callee: u32,
+        bindings: []CallbackActual,
+    ) -> bool {
+        let order = self.next_source_order
+        self.next_source_order += 1
+        return self.add_edge_with_callbacks_order(caller, callee, bindings, order)
+    }
+
+    pub fn add_edge_with_callbacks_order(
+        mut self,
+        caller: u32,
+        callee: u32,
+        bindings: []CallbackActual,
+        source_order: u32,
+    ) -> bool {
+        if caller >= self.node_count || callee >= self.node_count {
+            return false
+        }
+        let cb_start = builtin.truncate[u32](self.callbacks.len())
+        for i in 0..bindings.len() {
+            self.callbacks.push(bindings[i])
+        }
+        let cb_len = builtin.truncate[u32](bindings.len())
+        self.edges.push(EffectEdge {
+            caller: caller,
+            callee: callee,
+            cb_start: cb_start,
+            cb_len: cb_len,
+            source_order: source_order,
+            active: true,
+        })
+        return true
+    }
+
+    /// Marks all active directed edges `caller -> callee` inactive (deleted).
+    /// Returns true if at least one active edge was removed.
+    pub fn remove_edge(mut self, caller: u32, callee: u32) -> bool {
+        let es = self.edges.as_mut_slice()
+        let mut removed = false
+        for i in 0..es.len() {
+            if es[i].caller == caller && es[i].callee == callee && es[i].active {
+                es[i].active = false
+                removed = true
+            }
+        }
+        return removed
+    }
+}
+
+// ── Iterative Tarjan SCC solver ───────────────────────────────────────────────
+
+struct TarjanFrame {
+    node: u32,
+    next_out: i64,
+    parent: u32,
+    has_parent: bool,
+}
+
+@unique
+pub struct EffectSccResult {
+    pub inferred: Vec[EffectTerm],
+    pub component_of: Vec[u32],
+    pub scc_count: u32,
+    pub iteration_count: u64,
+    pub edge_visits: u64,
+    pub violations: Vec[EffectViolation],
+}
+
+fn edge_callbacks_slice(callbacks: []CallbackActual, edge: EffectEdge) -> []CallbackActual {
+    let s = builtin.to[i64](edge.cb_start)
+    let e = s + builtin.to[i64](edge.cb_len)
+    if s < 0 || e < s || e > callbacks.len() {
+        return callbacks[0..0]
+    }
+    return callbacks[s..e]
+}
+
+/// Runs iterative Tarjan SCC decomposition followed by fresh-seed fixed-point
+/// solving in reverse topological order (callees before callers), substituting
+/// call-site callback bindings on both inter-SCC and intra-SCC edges.
+///
+/// Shortest causal witnesses are computed via shortest-distance relaxation from
+/// direct effect seeds, breaking ties by `(stable_key, source_order)`.
+pub fn solve_effect_sccs(graph: EffectGraph) -> EffectSccResult {
+    let n = builtin.to[i64](graph.node_count)
+    let all_edges = graph.edges.as_slice()
+    let all_cbs = graph.callbacks.as_slice()
+    let keys = graph.stable_keys.as_slice()
+
+    // Build synthetic adjacency list covering both direct edges (caller -> callee)
+    // and callback-node dependencies (caller -> cb_node) so Tarjan orders every
+    // referenced closure node strictly before its caller (or merges recursive SCCs).
+    let mut adj_counts = Vec[i64].with_capacity(n)
+    for _ in 0..n {
+        adj_counts.push(0)
+    }
+    let mut total_adj: i64 = 0
+    for i in 0..all_edges.len() {
+        let e = all_edges[i]
+        if e.active {
+            let c = builtin.to[i64](e.caller)
+            let _ = adj_counts.set(c, adj_counts.as_slice()[c] + 1)
+            total_adj += 1
+            let cbs = edge_callbacks_slice(all_cbs, e)
+            for bi in 0..cbs.len() {
+                if cbs[bi].kind == CB_NODE && builtin.to[i64](cbs[bi].value) < n {
+                    let _ = adj_counts.set(c, adj_counts.as_slice()[c] + 1)
+                    total_adj += 1
+                }
+            }
+        }
+    }
+
+    let mut out_start = Vec[i64].with_capacity(n + 1)
+    let mut cursor_pos = Vec[i64].with_capacity(n)
+    let mut running: i64 = 0
+    for v in 0..n {
+        out_start.push(running)
+        cursor_pos.push(running)
+        running += adj_counts.as_slice()[v]
+    }
+    out_start.push(running)
+
+    let mut out_targets = Vec[u32].with_capacity(total_adj)
+    // edge_idx >= 0 for real call edges; -1 for callback-node ordering-only edges.
+    let mut out_edge_idx = Vec[i64].with_capacity(total_adj)
+    for _ in 0..total_adj {
+        out_targets.push(0)
+        out_edge_idx.push(-1)
+    }
+    for i in 0..all_edges.len() {
+        let e = all_edges[i]
+        if e.active {
+            let c = builtin.to[i64](e.caller)
+            let pos = cursor_pos.as_slice()[c]
+            let _ = out_targets.set(pos, e.callee)
+            let _ = out_edge_idx.set(pos, i)
+            let _ = cursor_pos.set(c, pos + 1)
+            let cbs = edge_callbacks_slice(all_cbs, e)
+            for bi in 0..cbs.len() {
+                if cbs[bi].kind == CB_NODE && builtin.to[i64](cbs[bi].value) < n {
+                    let p2 = cursor_pos.as_slice()[c]
+                    let _ = out_targets.set(p2, cbs[bi].value)
+                    let _ = out_edge_idx.set(p2, -1)
+                    let _ = cursor_pos.set(c, p2 + 1)
+                }
+            }
+        }
+    }
+
+    // Build reverse CSR adjacency (covers both call edges and CB_NODE deps).
+    let mut in_counts = Vec[i64].with_capacity(n)
+    for _ in 0..n {
+        in_counts.push(0)
+    }
+    for v in 0..n {
+        let lo = out_start.as_slice()[v]
+        let hi = out_start.as_slice()[v + 1]
+        for ei in lo..hi {
+            let d = builtin.to[i64](out_targets.as_slice()[ei])
+            let _ = in_counts.set(d, in_counts.as_slice()[d] + 1)
+        }
+    }
+    let mut in_start = Vec[i64].with_capacity(n + 1)
+    let mut in_cursor = Vec[i64].with_capacity(n)
+    let mut in_running: i64 = 0
+    for v in 0..n {
+        in_start.push(in_running)
+        in_cursor.push(in_running)
+        in_running += in_counts.as_slice()[v]
+    }
+    in_start.push(in_running)
+
+    let mut in_sources = Vec[u32].with_capacity(total_adj)
+    for _ in 0..total_adj {
+        in_sources.push(0)
+    }
+    for v in 0..n {
+        let lo = out_start.as_slice()[v]
+        let hi = out_start.as_slice()[v + 1]
+        for ei in lo..hi {
+            let d = builtin.to[i64](out_targets.as_slice()[ei])
+            let pos = in_cursor.as_slice()[d]
+            let _ = in_sources.set(pos, builtin.truncate[u32](v))
+            let _ = in_cursor.set(d, pos + 1)
+        }
+    }
+
+    // Iterative Tarjan SCC discovery.
+    let mut disc = Vec[u32].with_capacity(n)
+    let mut low = Vec[u32].with_capacity(n)
+    let mut visited = Vec[u8].with_capacity(n)
+    let mut on_stack = Vec[u8].with_capacity(n)
+    let mut component_of = Vec[u32].with_capacity(n)
+    for _ in 0..n {
+        disc.push(0)
+        low.push(0)
+        visited.push(0)
+        on_stack.push(0)
+        component_of.push(0)
+    }
+
+    let mut tarjan_stack = Vec[u32].with_capacity(n)
+    let mut dfs = Vec[TarjanFrame].with_capacity(n)
+    let mut scc_members = Vec[u32].with_capacity(n)
+    let mut scc_bounds = Vec[i64].new()
+    scc_bounds.push(0)
+
+    let mut next_index: u32 = 1
+    let mut scc_count: u32 = 0
+
+    for root in 0..n {
+        if visited.as_slice()[root] != 0 {
+            continue
+        }
+        let root_u32 = builtin.truncate[u32](root)
+        let _ = visited.set(root, 1)
+        let _ = disc.set(root, next_index)
+        let _ = low.set(root, next_index)
+        next_index += 1
+        let _ = on_stack.set(root, 1)
+        tarjan_stack.push(root_u32)
+        dfs.push(TarjanFrame {
+            node: root_u32,
+            next_out: out_start.as_slice()[root],
+            parent: 0,
+            has_parent: false,
+        })
+
+        while !dfs.is_empty() {
+            let top_idx = dfs.len() - 1
+            let frame = dfs.as_slice()[top_idx]
+            let v = builtin.to[i64](frame.node)
+            let end_edge = out_start.as_slice()[v + 1]
+
+            if frame.next_out < end_edge {
+                let w_u32 = out_targets.as_slice()[frame.next_out]
+                let w = builtin.to[i64](w_u32)
+                let _ = dfs.set(top_idx, TarjanFrame {
+                    node: frame.node,
+                    next_out: frame.next_out + 1,
+                    parent: frame.parent,
+                    has_parent: frame.has_parent,
+                })
+
+                if visited.as_slice()[w] == 0 {
+                    let _ = visited.set(w, 1)
+                    let _ = disc.set(w, next_index)
+                    let _ = low.set(w, next_index)
+                    next_index += 1
+                    let _ = on_stack.set(w, 1)
+                    tarjan_stack.push(w_u32)
+                    dfs.push(TarjanFrame {
+                        node: w_u32,
+                        next_out: out_start.as_slice()[w],
+                        parent: frame.node,
+                        has_parent: true,
+                    })
+                } else if on_stack.as_slice()[w] != 0 {
+                    let lv = low.as_slice()[v]
+                    let dw = disc.as_slice()[w]
+                    if dw < lv {
+                        let _ = low.set(v, dw)
+                    }
+                }
+            } else {
+                let _ = dfs.pop()
+                if frame.has_parent {
+                    let p = builtin.to[i64](frame.parent)
+                    let lp = low.as_slice()[p]
+                    let lv = low.as_slice()[v]
+                    if lv < lp {
+                        let _ = low.set(p, lv)
+                    }
+                }
+                if low.as_slice()[v] == disc.as_slice()[v] {
+                    while true {
+                        if let Some(m_u32) = tarjan_stack.pop() {
+                            let m = builtin.to[i64](m_u32)
+                            let _ = on_stack.set(m, 0)
+                            let _ = component_of.set(m, scc_count)
+                            scc_members.push(m_u32)
+                            if m_u32 == frame.node {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    scc_count += 1
+                    scc_bounds.push(scc_members.len())
+                }
+            }
+        }
+    }
+
+    // Fresh-seed fixed point: strictly initialize from graph.seeds only!
+    let mut inferred = Vec[EffectTerm].with_capacity(n)
+    let mut queued = Vec[u8].with_capacity(n)
+    for v in 0..n {
+        let seed = graph.seeds.as_slice()[v]
+        let mut deps = seed.callback_dependencies
+        deps[1] = deps[1] | deps[0]
+        inferred.push(EffectTerm {
+            unconditional: normalize_effects(seed.unconditional),
+            callback_dependencies: deps,
+        })
+        queued.push(0)
+    }
+
+    let mut worklist = Vec[u32].with_capacity(n)
+    let mut iteration_count: u64 = 0
+    let mut edge_visits: u64 = 0
+
+    for c_idx in 0..builtin.to[i64](scc_count) {
+        let comp_id = builtin.truncate[u32](c_idx)
+        let lo = scc_bounds.as_slice()[c_idx]
+        let hi = scc_bounds.as_slice()[c_idx + 1]
+
+        // Initialize every member with DirectSeed(v) ⊔ substitute(ExternalSummaries).
+        for pos in lo..hi {
+            let v_u32 = scc_members.as_slice()[pos]
+            let v = builtin.to[i64](v_u32)
+            let mut acc = inferred.as_slice()[v]
+            let e_lo = out_start.as_slice()[v]
+            let e_hi = out_start.as_slice()[v + 1]
+            for ei in e_lo..e_hi {
+                let real_idx = out_edge_idx.as_slice()[ei]
+                if real_idx < 0 {
+                    continue
+                }
+                let w_u32 = out_targets.as_slice()[ei]
+                let w = builtin.to[i64](w_u32)
+                edge_visits += 1
+                if component_of.as_slice()[w] != comp_id {
+                    let e = all_edges[real_idx]
+                    let cbs = edge_callbacks_slice(all_cbs, e)
+                    let sub = substitute_edge_term(inferred.as_slice()[w], cbs, inferred.as_slice())
+                    acc = term_join(acc, sub)
+                }
+            }
+            let _ = inferred.set(v, acc)
+            worklist.push(v_u32)
+            let _ = queued.set(v, 1)
+        }
+
+        // Worklist propagation within this SCC with full callback substitution.
+        while !worklist.is_empty() {
+            if let Some(v_u32) = worklist.pop() {
+                let v = builtin.to[i64](v_u32)
+                let _ = queued.set(v, 0)
+                iteration_count += 1
+
+                let cur = inferred.as_slice()[v]
+                let mut cand = cur
+                let e_lo = out_start.as_slice()[v]
+                let e_hi = out_start.as_slice()[v + 1]
+                for ei in e_lo..e_hi {
+                    let real_idx = out_edge_idx.as_slice()[ei]
+                    if real_idx < 0 {
+                        continue
+                    }
+                    let w_u32 = out_targets.as_slice()[ei]
+                    let w = builtin.to[i64](w_u32)
+                    edge_visits += 1
+                    let e = all_edges[real_idx]
+                    let cbs = edge_callbacks_slice(all_cbs, e)
+                    // Substitute callback bindings for intra-SCC edges AND inter-SCC edges
+                    // whose CB_NODE closure argument belongs to this SCC and may have grown!
+                    let sub = substitute_edge_term(inferred.as_slice()[w], cbs, inferred.as_slice())
+                    cand = term_join(cand, sub)
+                }
+
+                if !term_eq(cand, cur) {
+                    let _ = inferred.set(v, cand)
+                    let r_lo = in_start.as_slice()[v]
+                    let r_hi = in_start.as_slice()[v + 1]
+                    for ri in r_lo..r_hi {
+                        let caller_u32 = in_sources.as_slice()[ri]
+                        let caller = builtin.to[i64](caller_u32)
+                        if component_of.as_slice()[caller] == comp_id && queued.as_slice()[caller] == 0 {
+                            let _ = queued.set(caller, 1)
+                            worklist.push(caller_u32)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Shortest causal witness computation: min hop distance to direct seed per (node, dim).
+    let slot_count = n * 5
+    let mut dist = Vec[u32].with_capacity(slot_count)
+    let mut next_callee = Vec[u32].with_capacity(slot_count)
+    let mut next_key = Vec[u64].with_capacity(slot_count)
+    let mut next_order = Vec[u32].with_capacity(slot_count)
+    let mut has_next = Vec[u8].with_capacity(slot_count)
+    let one_u8: u8 = 1
+
+    for v in 0..n {
+        let seed_bits = normalize_effects(graph.seeds.as_slice()[v].unconditional)
+        for d in 0..5 {
+            let dim_bit: u8 = one_u8 << builtin.truncate[u8](d)
+            if (seed_bits & dim_bit) != 0 {
+                dist.push(0)
+            } else {
+                dist.push(INF_DIST)
+            }
+            next_callee.push(0)
+            next_key.push(MAX_U64)
+            next_order.push(INF_DIST)
+            has_next.push(0)
+        }
+    }
+
+    // Bellman-Ford-style shortest-distance relaxation (guaranteed finite: bounded by n).
+    let mut changed = true
+    let mut pass: i64 = 0
+    while changed && pass < n {
+        changed = false
+        pass += 1
+        for i in 0..all_edges.len() {
+            let e = all_edges[i]
+            if !e.active {
+                continue
+            }
+            let u = builtin.to[i64](e.caller)
+            let w = builtin.to[i64](e.callee)
+            let cbs = edge_callbacks_slice(all_cbs, e)
+            let sub = substitute_edge_term(inferred.as_slice()[w], cbs, inferred.as_slice())
+            let w_key = keys[w]
+
+            for d in 0..5 {
+                let dim_bit: u8 = one_u8 << builtin.truncate[u8](d)
+                if (sub.unconditional & dim_bit) == 0 {
+                    continue
+                }
+                let w_slot = w * 5 + d
+                let u_slot = u * 5 + d
+                let mut cand_d: u32 = INF_DIST
+                let mut witness_node: u32 = e.callee
+                let mut witness_key: u64 = w_key
+
+                // Candidate 1: direct callee hop through w for dimension d.
+                let wd = dist.as_slice()[w_slot]
+                if wd < INF_DIST {
+                    cand_d = wd + 1
+                }
+
+                // Candidate 2: callback bindings bound to d-dependent params of w.
+                // Always evaluate BOTH candidates and pick the strictly better one!
+                let dep_mask = inferred.as_slice()[w].callback_dependencies[d]
+                if dep_mask != 0 {
+                    let one_u16: u16 = 1
+                    for p in 0..16 {
+                        let p_u8 = builtin.truncate[u8](p)
+                        if (dep_mask & (one_u16 << builtin.truncate[u16](p))) == 0 {
+                            continue
+                        }
+                        let mut found = false
+                        let mut b_kind: u8 = CB_NONE
+                        let mut b_val: u32 = 0
+                        for bi in 0..cbs.len() {
+                            if cbs[bi].param == p_u8 {
+                                found = true
+                                b_kind = cbs[bi].kind
+                                b_val = cbs[bi].value
+                                break
+                            }
+                        }
+                        let mut cb_d: u32 = INF_DIST
+                        let mut cb_node: u32 = e.callee
+                        let mut cb_key: u64 = w_key
+                        if !found || b_kind == CB_NONE {
+                            cb_d = 1
+                        } else if b_kind == CB_CONCRETE {
+                            if (normalize_effects(builtin.truncate[u8](b_val & 31)) & dim_bit) != 0 {
+                                cb_d = 1
+                            }
+                        } else if b_kind == CB_NODE {
+                            let cbn = builtin.to[i64](b_val)
+                            if cbn >= 0 && cbn < n {
+                                let cbd = dist.as_slice()[cbn * 5 + d]
+                                if cbd < INF_DIST {
+                                    cb_d = cbd + 1
+                                    cb_node = b_val
+                                    cb_key = keys[cbn]
+                                }
+                            } else {
+                                cb_d = 1
+                            }
+                        }
+                        let cb_better = cb_d < cand_d ||
+                                        (cb_d == cand_d && cb_d < INF_DIST && cb_key < witness_key)
+                        if cb_better {
+                            cand_d = cb_d
+                            witness_node = cb_node
+                            witness_key = cb_key
+                        }
+                    }
+                }
+
+                let cur_d = dist.as_slice()[u_slot]
+                let cur_k = next_key.as_slice()[u_slot]
+                let cur_o = next_order.as_slice()[u_slot]
+                let better = cand_d < cur_d ||
+                             (cand_d == cur_d && cand_d < INF_DIST &&
+                              (witness_key < cur_k || (witness_key == cur_k && e.source_order < cur_o)))
+                if better {
+                    let _ = dist.set(u_slot, cand_d)
+                    let _ = next_callee.set(u_slot, witness_node)
+                    let _ = next_key.set(u_slot, witness_key)
+                    let _ = next_order.set(u_slot, e.source_order)
+                    let _ = has_next.set(u_slot, 1)
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // Post-convergence contract validation (unconditional + symbolic callback deps).
+    let mut violations = Vec[EffectViolation].new()
+    for v in 0..n {
+        let contract = graph.contracts.as_slice()[v]
+        let eff = inferred.as_slice()[v]
+        let eff_bits = normalize_effects(eff.unconditional)
+        let allowed_forbidden = contract.forbidden & (FX_TOP ^ contract.verified_exemption)
+
+        let mut hit = eff_bits & allowed_forbidden
+        let mut sym_viol: u16 = 0
+        for d in 0..5 {
+            let dim_bit: u8 = one_u8 << builtin.truncate[u8](d)
+            if (allowed_forbidden & dim_bit) != 0 {
+                let unpermitted = eff.callback_dependencies[d] & (0xFFFF ^ contract.effects_of)
+                if unpermitted != 0 {
+                    hit = hit | dim_bit
+                    sym_viol = sym_viol | unpermitted
+                }
+            }
+        }
+
+        if hit != 0 {
+            let mut best_d: u32 = INF_DIST
+            let mut best_w: u32 = 0
+            let mut best_k: u64 = MAX_U64
+            let mut best_has = false
+            for d in 0..5 {
+                let dim_bit: u8 = one_u8 << builtin.truncate[u8](d)
+                if (hit & dim_bit) == 0 {
+                    continue
+                }
+                let slot = v * 5 + d
+                let dd = dist.as_slice()[slot]
+                if dd == 0 {
+                    best_d = 0
+                    best_w = builtin.truncate[u32](v)
+                    best_has = false
+                    break
+                }
+                if has_next.as_slice()[slot] != 0 {
+                    let wk = next_key.as_slice()[slot]
+                    if !best_has || dd < best_d || (dd == best_d && wk < best_k) {
+                        best_d = dd
+                        best_w = next_callee.as_slice()[slot]
+                        best_k = wk
+                        best_has = true
+                    }
+                }
+            }
+            violations.push(EffectViolation {
+                node: builtin.truncate[u32](v),
+                forbidden_hit: hit,
+                inferred: eff_bits,
+                symbolic_violation: sym_viol,
+                witness_callee: best_w,
+                witness_distance: if best_d == INF_DIST { 0 } else { best_d },
+                has_witness: best_has,
+            })
+        }
+    }
+
+    return EffectSccResult {
+        inferred: move inferred,
+        component_of: move component_of,
+        scc_count: scc_count,
+        iteration_count: iteration_count,
+        edge_visits: edge_visits,
+        violations: move violations,
+    }
+}
