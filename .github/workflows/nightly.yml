@@ -18,7 +18,15 @@ name: Nightly pre-release
         type: string
         default: '24'
       target_branch:
-        description: Optional target (main or dev/X.Y.Z; defaults to the triggered branch)
+        description: Optional target (main, dev/X.Y.Z, or feat/0.5.3-integration in checkpoint mode; defaults to the triggered branch)
+        type: string
+        required: false
+      bootstrap_checkpoint:
+        description: Build the single approved integration Stage-0 checkpoint
+        type: boolean
+        default: false
+      expected_sha:
+        description: Full integration commit SHA (required when bootstrap_checkpoint is true)
         type: string
         required: false
 
@@ -47,12 +55,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
           EVENT_SHA: ${{ github.sha }}
           EVENT_BRANCH: ${{ github.ref_name }}
+          EVENT_REF: ${{ github.ref }}
           REQUESTED_STAMP: ${{ inputs.date_stamp }}
           INCLUDE_DEV: ${{ github.event_name == 'schedule' && 'true' || inputs.include_dev_branches }}
           LOOKBACK_HOURS: ${{ inputs.lookback_hours || '24' }}
           TARGET_BRANCH: ${{ github.event_name == 'workflow_dispatch' && (inputs.target_branch || github.ref_name) || '' }}
+          BOOTSTRAP_CHECKPOINT: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_checkpoint || 'false' }}
+          EXPECTED_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_sha || '' }}
         run: |
           set -euo pipefail
           python3 - <<'PYCODE'
@@ -68,12 +80,24 @@ jobs:
           epoch = int(subprocess.check_output(["git", "show", "-s", "--format=%ct", sha], text=True))
           include = os.environ["INCLUDE_DEV"] == "true"
           target = os.environ["TARGET_BRANCH"]
+          event_name = os.environ["EVENT_NAME"]
+          event_branch = os.environ["EVENT_BRANCH"]
+          event_ref = os.environ["EVENT_REF"]
+          bootstrap_checkpoint = os.environ["BOOTSTRAP_CHECKPOINT"] == "true"
+          expected_sha = os.environ["EXPECTED_SHA"]
           branches, main_sha, main_epoch = discover_remote(
-              os.environ["REPO"], sha, os.environ["EVENT_BRANCH"], epoch,
-              target, include, now, hours)
-          stamp = os.environ["REQUESTED_STAMP"] or datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%d%H%M")
+              os.environ["REPO"], sha, event_branch, epoch,
+              target, include, now, hours,
+              bootstrap_checkpoint=bootstrap_checkpoint, expected_sha=expected_sha,
+              event_ref=event_ref)
+          stamp = os.environ["REQUESTED_STAMP"]
+          if bootstrap_checkpoint and not stamp:
+              raise ValueError("bootstrap_checkpoint requires an explicit UTC date_stamp (20270101HHMM)")
+          stamp = stamp or datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%d%H%M")
           targets = matrix(branches, main_sha, main_epoch, os.environ["NIGHTLY_BASE_VERSION"],
-                           stamp, now, hours, include, target)
+                           stamp, now, hours, include, target,
+                           bootstrap_checkpoint=bootstrap_checkpoint, expected_sha=expected_sha,
+                           event_name=event_name, event_branch=event_branch, event_ref=event_ref)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print("matrix=" + json.dumps(targets, separators=(",", ":")), file=output)
           PYCODE
@@ -99,4 +123,5 @@ jobs:
       semver_tag: ${{ matrix.semver_tag }}
       rolling_tag: ${{ matrix.rolling_tag }}
       artifact_prefix: ${{ matrix.artifact_prefix }}
+      bootstrap_checkpoint: ${{ matrix.bootstrap_checkpoint || false }}
     secrets: inherit
