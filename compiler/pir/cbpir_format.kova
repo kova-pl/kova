@@ -1495,7 +1495,14 @@ pub fn cbpir_validate_blob(bytes: DomainBytes) -> Result[CbpirHeader, String] {
     return Ok(view.header)
 }
 
-fn cbpir_validate_layout_footer(base: i64, ext_off: i64, phys_cnt: i64, ty_cnt: i64) -> Result[i64, String] {
+fn cbpir_validate_layout_footer(base: i64, ext_off: i64, phys_cnt: i64, ty_cnt: i64, blob_len: i64) -> Result[i64, String] {
+    if blob_len < CBPIR_PAYLOAD_OFFSET || ext_off < CBPIR_PAYLOAD_OFFSET ||
+       ext_off > blob_len || (ext_off & 3) != 0 {
+        return Err("cbpir: invalid EXTRAU32TAB offset")
+    }
+    if phys_cnt < 0 || phys_cnt > (blob_len - ext_off) / 4 {
+        return Err("cbpir: EXTRAU32TAB extent out of bounds")
+    }
     if phys_cnt < CBPIR_TYLAYOUT_FOOTER_WORDS {
         return Err("cbpir: truncated type layout footer")
     }
@@ -1535,13 +1542,28 @@ fn cbpir_validate_layout_footer(base: i64, ext_off: i64, phys_cnt: i64, ty_cnt: 
 }
 
 fn cbpir_logical_extra_count(bytes: DomainBytes, base: i64, dir: CbpirSectionDir) -> Result[i64, String] {
+    let blob_len = bytes.len()
+    if blob_len < CBPIR_PAYLOAD_OFFSET {
+        return Err("cbpir: truncated blob header")
+    }
+    let ulen = builtin.bitcast[u64](blob_len)
+    if dir.offset < builtin.bitcast[u64](CBPIR_PAYLOAD_OFFSET) || dir.offset > ulen || (dir.offset & 3) != 0 {
+        return Err("cbpir: invalid EXTRAU32TAB offset")
+    }
+    if dir.count > (ulen - dir.offset) / 4 {
+        return Err("cbpir: EXTRAU32TAB extent out of bounds")
+    }
     let phys_cnt = builtin.bitcast[i64](dir.count)
     let module_flags = cbpir_read_u32(base, CBPIR_HDR_OFF_MODULE_FLAGS)
     if (module_flags & CBPIR_MOD_HAS_TYPE_LAYOUTS) == 0 {
         return Ok(phys_cnt)
     }
     let ty_dir = cbpir_read_section_dir(bytes, 2)?
-    return cbpir_validate_layout_footer(base, builtin.bitcast[i64](dir.offset), phys_cnt, builtin.bitcast[i64](ty_dir.count))
+    if ty_dir.offset < builtin.bitcast[u64](CBPIR_PAYLOAD_OFFSET) || ty_dir.offset > ulen ||
+       ty_dir.count > (ulen - ty_dir.offset) / 32 {
+        return Err("cbpir: TYPETAB extent out of bounds")
+    }
+    return cbpir_validate_layout_footer(base, builtin.bitcast[i64](dir.offset), phys_cnt, builtin.bitcast[i64](ty_dir.count), blob_len)
 }
 
 pub fn cbpir_validate_view(bytes: DomainBytes) -> Result[CbpirView, String] {
@@ -1691,7 +1713,7 @@ pub fn cbpir_validate_view(bytes: DomainBytes) -> Result[CbpirView, String] {
     // If the module carries precomputed type layouts, validate the CLYT footer
     // strictly and expose ONLY the logical operand prefix [0..start64) in counts[10].
     if (module_flags & CBPIR_MOD_HAS_TYPE_LAYOUTS) != 0 {
-        counts[10] = cbpir_validate_layout_footer(base, offsets[10], counts[10], counts[2])?
+        counts[10] = cbpir_validate_layout_footer(base, offsets[10], counts[10], counts[2], size)?
     }
 
     // Validate BlockTab bounds.

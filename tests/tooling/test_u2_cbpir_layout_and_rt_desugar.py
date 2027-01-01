@@ -274,7 +274,7 @@ import compiler.pir.cbpir_format.{
     CBPIR_MOD_HAS_BLAKE3, CBPIR_MOD_HAS_TYPE_LAYOUTS, CBPIR_NONE,
     CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TYF_STRUCT_C,
     CBPIR_TYLAYOUT_FOOTER_WORDS, CBPIR_TYLAYOUT_MAGIC, CBPIR_TYLAYOUT_VERSION,
-    cbpir_validate_view, cbpir_decode_to_pool, cbpir_read_extra_u32
+    cbpir_validate_view, cbpir_decode_to_pool, cbpir_read_extra_u32, cbpir_cleanup_count
 }
 import compiler.storage.bytes.{DomainBytes}
 
@@ -362,7 +362,26 @@ fn main() -> i64 {
     write_u32_le(mut gap_blob, foot1 + 24, s32 + 1)
     if let Ok(_) = cbpir_validate_view(gap_blob) { return 20 }
 
-    orig.drop(); rt.drop(); bad_blob.drop(); gap_blob.drop()
+    // Forged out-of-bounds EXTRAU32TAB directory offset/count -> must reject cleanly without OOB read.
+    let mut oob_off = orig.slice_owned(0, orig.len()) catch { return 97 }
+    write_u32_le(mut oob_off, 64 + 10 * 24 + 8, 0x7ffffff0)
+    write_u32_le(mut oob_off, 64 + 10 * 24 + 12, 0)
+    if let Ok(_) = cbpir_read_extra_u32(oob_off, 0) { return 21 }
+    if let Ok(_) = cbpir_cleanup_count(oob_off, 1) { return 22 }
+
+    let mut oob_cnt = orig.slice_owned(0, orig.len()) catch { return 96 }
+    write_u32_le(mut oob_cnt, 64 + 10 * 24 + 16, 0x10000000)
+    write_u32_le(mut oob_cnt, 64 + 10 * 24 + 20, 0)
+    if let Ok(_) = cbpir_read_extra_u32(oob_cnt, 0) { return 23 }
+    if let Ok(_) = cbpir_cleanup_count(oob_cnt, 1) { return 24 }
+
+    let mut oob_wrap = orig.slice_owned(0, orig.len()) catch { return 95 }
+    write_u32_le(mut oob_wrap, 64 + 10 * 24 + 16, 0xffffffff)
+    write_u32_le(mut oob_wrap, 64 + 10 * 24 + 20, 0xffffffff)
+    if let Ok(_) = cbpir_read_extra_u32(oob_wrap, 0) { return 25 }
+    if let Ok(_) = cbpir_cleanup_count(oob_wrap, 1) { return 26 }
+
+    orig.drop(); rt.drop(); bad_blob.drop(); gap_blob.drop(); oob_off.drop(); oob_cnt.drop(); oob_wrap.drop()
     return 0
 }
 """
