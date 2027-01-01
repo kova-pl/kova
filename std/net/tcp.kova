@@ -148,7 +148,22 @@ impl TcpStream {
         let mut frame = Bytes.try_with_capacity(size + 4) catch { return Err(NetErr.OutOfMemory) }
         frame.set_len(4)
         frame.append(payload) catch { return Err(NetErr.OutOfMemory) }
-        let address = net_bytes_address(frame.as_mut_ptr())
+        return self.send_owned_frame(move frame, max_bytes)
+    }
+
+    /// Send an owned buffer with four initialized bytes of header headroom.
+    /// Start with set_len(4), then append or encode the payload directly.
+    /// The limit excludes the header. Consumes the buffer on every outcome.
+    pub fn send_owned_frame(self, move frame: Bytes, max_bytes: ByteSize) -> Result[void, NetErr] {
+        let mut owned = move frame
+        defer owned.drop()
+        if owned.len() < 4 { return Err(NetErr.BadFrame) }
+        let size = owned.len() - 4
+        if size > net_frame_limit(max_bytes) { return Err(NetErr.FrameTooLarge) }
+        if self.fd < 0 { return Err(NetErr.IoFailed) }
+        // Only the initialized prefix is sent. Avoid zeroing spare capacity
+        // and keep its owner alive until the suspending write has returned.
+        let address = builtin.lossy_to[i64](builtin.addr(owned.as_mut_slice().as_ptr()))
         unsafe {
             ptr_store[u8](address, 0, builtin.truncate[u8](size >> 24))
             ptr_store[u8](address, 1, builtin.truncate[u8](size >> 16))
