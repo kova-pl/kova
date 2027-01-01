@@ -1,0 +1,725 @@
+//! SDD-02 Compiler v2 Segmented Zero-Reallocation Builders.
+//!
+//! `SegByteBuilder`, `SegU32Builder`, and `SegU64Builder` allocate fixed-size
+//! linked chunks directly inside a `T4_WorkerScratch` `BoundedArena`, then
+//! freeze into a single exact-sized immutable buffer in `T2_QuerySnapshot`
+//! (`PublishedSlice[u8]` / `[u32]` / `[u64]`).
+//!
+//! Hardened invariants:
+//!   - Growth relocation bytes = `0` (eliminates `Vec` doubling RSS spikes)
+//!   - Freeze destination allocations = `1` (exact size == `len * elem_size`,
+//!     published safely via `PublishedSlice.publish_with_writer`)
+//!   - Cross-arena UAF protection: every builder binds to `(arena_base, arena_cap,
+//!     arena_gen, nonce_off, arena_nonce)` where `arena_nonce` is a unique monotonic
+//!     incarnation token written directly into the owning arena. Dropping Arena A
+//!     and passing newly allocated Arena B (even at the same address & gen 1!)
+//!     is rejected fail-closed.
+//!   - Partial append failure poisoning: any failed `push`/`append` marks the
+//!     builder `poisoned`, rejecting all subsequent mutations and `freeze()`.
+
+package compiler.v2.mem.segmented_builder
+
+import std.internal.rt.{keel_resource_next_incarnation}
+import std.mem.{__buffer_copy}
+import std.mem.bounded_arena.{BoundedArena}
+import std.mem.ledger.{MemLedger}
+import std.mem.pinned_buffer.{PinnedBuffer}
+import compiler.v2.mem.ledger.{MemErr}
+import compiler.v2.mem.publication.{PublishedSlice}
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+
+pub const DEFAULT_SEG_BYTE_CHUNK: i64 = 16384  // 16 KiB
+pub const DEFAULT_SEG_U32_CHUNK: i64 = 4096    // 4096 * 4 = 16 KiB
+pub const DEFAULT_SEG_U64_CHUNK: i64 = 2048    // 2048 * 8 = 16 KiB
+
+// Unique sentinel tag mixed with `keel_resource_next_incarnation()` so even
+// stale zeroed or reused memory at the same base address never matches.
+const NONCE_MIX_TAG: u64 = 0x5345474255494c44 // "SEGBUILD"
+
+// Linked chunk header layout (24 bytes, 8-byte aligned):
+//   +0  next_addr: i64 (0 for tail)
+//   +8  used: i64 (initialized element count)
+//   +16 cap: i64 (element capacity)
+//   +24 payload elements...
+const CHUNK_HDR_BYTES: i64 = 24
+const CHUNK_OFF_NEXT: i64 = 0
+const CHUNK_OFF_USED: i64 = 8
+const CHUNK_OFF_CAP: i64 = 16
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn chunk_next(chunk: i64) -> i64 {
+    return unsafe { ptr_load[i64](chunk + CHUNK_OFF_NEXT, 0) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn chunk_set_next(chunk: i64, next: i64) -> void {
+    unsafe { ptr_store[i64](chunk + CHUNK_OFF_NEXT, 0, next) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn chunk_used(chunk: i64) -> i64 {
+    return unsafe { ptr_load[i64](chunk + CHUNK_OFF_USED, 0) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn chunk_set_used(chunk: i64, used: i64) -> void {
+    unsafe { ptr_store[i64](chunk + CHUNK_OFF_USED, 0, used) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn chunk_cap(chunk: i64) -> i64 {
+    return unsafe { ptr_load[i64](chunk + CHUNK_OFF_CAP, 0) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn chunk_set_cap(chunk: i64, cap: i64) -> void {
+    unsafe { ptr_store[i64](chunk + CHUNK_OFF_CAP, 0, cap) }
+}
+
+@no_alloc
+@no_suspend
+fn make_arena_nonce() -> u64 {
+    let raw = unsafe { keel_resource_next_incarnation() }
+    let mut x = raw ^ NONCE_MIX_TAG
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    let out = x ^ (x >> 31)
+    return if out == 0 { NONCE_MIX_TAG } else { out }
+}
+
+fn alloc_chunk(mut scratch: BoundedArena, cap_elems: i64, elem_size: i64) -> Result[i64, MemErr] {
+    if cap_elems <= 0 || elem_size <= 0 {
+        return Err(MemErr.InvalidLayout)
+    }
+    let Some(payload_bytes) = cap_elems.checked_mul(elem_size) else {
+        return Err(MemErr.Overflow)
+    }
+    let Some(total_bytes) = CHUNK_HDR_BYTES.checked_add(payload_bytes) else {
+        return Err(MemErr.Overflow)
+    }
+    let addr = scratch.try_alloc_bytes(total_bytes, 8) catch {
+        return Err(MemErr.BudgetExceeded)
+    }
+    chunk_set_next(addr, 0)
+    chunk_set_used(addr, 0)
+    chunk_set_cap(addr, cap_elems)
+    return Ok(addr)
+}
+
+/// Bind a builder to a specific `BoundedArena` instance + generation via an
+/// in-arena unique 8-byte incarnation nonce (prevents same-address ABA / cross-arena UAF).
+struct ArenaBinding {
+    base: i64,
+    cap: i64,
+    gen: u64,
+    nonce_off: i64,
+    nonce: u64,
+}
+
+fn unbound_arena() -> ArenaBinding {
+    return ArenaBinding { base: 0, cap: 0, gen: 0, nonce_off: 0, nonce: 0 }
+}
+
+fn bind_arena(mut scratch: BoundedArena) -> Result[ArenaBinding, MemErr] {
+    if !scratch.is_alive() {
+        return Err(MemErr.StaleHandle)
+    }
+    let off = scratch.try_alloc_offset(8, 8) catch {
+        return Err(MemErr.BudgetExceeded)
+    }
+    let nonce = make_arena_nonce()
+    let base = scratch.base_addr()
+    unsafe { ptr_store[u64](base + off, 0, nonce) }
+    return Ok(ArenaBinding {
+        base: base,
+        cap: scratch.capacity_bytes(),
+        gen: scratch.generation_id(),
+        nonce_off: off,
+        nonce: nonce,
+    })
+}
+
+fn verify_binding(binding: ArenaBinding, scratch: BoundedArena) -> Result[void, MemErr] {
+    if !scratch.is_alive() {
+        return Err(MemErr.StaleHandle)
+    }
+    if binding.gen == 0 {
+        return Ok(void)
+    }
+    if scratch.base_addr() != binding.base ||
+       scratch.capacity_bytes() != binding.cap ||
+       scratch.generation_id() != binding.gen {
+        return Err(MemErr.GenerationMismatch)
+    }
+    if !scratch.is_allocated_range(binding.nonce_off, 8) {
+        return Err(MemErr.GenerationMismatch)
+    }
+    let observed = unsafe { ptr_load[u64](binding.base + binding.nonce_off, 0) }
+    if observed != binding.nonce {
+        return Err(MemErr.GenerationMismatch)
+    }
+    return Ok(void)
+}
+
+// ── SegByteBuilder ────────────────────────────────────────────────────────────
+
+pub struct SegByteBuilder {
+    head: i64,
+    tail: i64,
+    total_len: i64,
+    chunk_cap_elems: i64,
+    chunk_count: i64,
+    binding: ArenaBinding,
+    poisoned: bool,
+}
+
+impl SegByteBuilder {
+    pub fn new(chunk_cap_bytes: i64) -> Result[SegByteBuilder, MemErr] {
+        if chunk_cap_bytes <= 0 {
+            return Err(MemErr.InvalidLayout)
+        }
+        return Ok(SegByteBuilder {
+            head: 0,
+            tail: 0,
+            total_len: 0,
+            chunk_cap_elems: chunk_cap_bytes,
+            chunk_count: 0,
+            binding: unbound_arena(),
+            poisoned: false,
+        })
+    }
+
+    pub fn with_default_chunks() -> SegByteBuilder {
+        return SegByteBuilder {
+            head: 0,
+            tail: 0,
+            total_len: 0,
+            chunk_cap_elems: DEFAULT_SEG_BYTE_CHUNK,
+            chunk_count: 0,
+            binding: unbound_arena(),
+            poisoned: false,
+        }
+    }
+
+    @inline(always) pub fn len(self) -> i64 { return self.total_len }
+    @inline(always) pub fn is_empty(self) -> bool { return self.total_len == 0 }
+    @inline(always) pub fn chunk_count(self) -> i64 { return self.chunk_count }
+    @inline(always) pub fn relocation_bytes(self) -> i64 { return 0 }
+    @inline(always) pub fn is_poisoned(self) -> bool { return self.poisoned }
+
+    fn ensure_tail(mut self, mut scratch: BoundedArena) -> Result[i64, MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
+        if self.binding.gen == 0 {
+            let b = bind_arena(scratch) catch |e| {
+                self.poisoned = true
+                return Err(e)
+            }
+            self.binding = b
+        }
+        if self.tail != 0 {
+            if chunk_used(self.tail) < chunk_cap(self.tail) {
+                return Ok(self.tail)
+            }
+        }
+        let next = alloc_chunk(scratch, self.chunk_cap_elems, 1) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
+        if self.head == 0 {
+            self.head = next
+        } else {
+            chunk_set_next(self.tail, next)
+        }
+        self.tail = next
+        self.chunk_count += 1
+        return Ok(next)
+    }
+
+    pub fn push(mut self, mut scratch: BoundedArena, value: u8) -> Result[void, MemErr] {
+        let tail = self.ensure_tail(scratch)?
+        let used = chunk_used(tail)
+        unsafe { ptr_store[u8](tail + CHUNK_HDR_BYTES + used, 0, value) }
+        chunk_set_used(tail, used + 1)
+        self.total_len += 1
+        return Ok(void)
+    }
+
+    pub fn append(mut self, mut scratch: BoundedArena, data: []u8) -> Result[void, MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        let n = data.len()
+        if n <= 0 { return Ok(void) }
+        let mut copied: i64 = 0
+        while copied < n {
+            let tail = self.ensure_tail(scratch)?
+            let used = chunk_used(tail)
+            let cap = chunk_cap(tail)
+            let avail = cap - used
+            let rem = n - copied
+            let take = if rem < avail { rem } else { avail }
+            let dst = tail + CHUNK_HDR_BYTES + used
+            let mut k: i64 = 0
+            while k < take {
+                unsafe { ptr_store[u8](dst + k, 0, data[copied + k]) }
+                k += 1
+            }
+            chunk_set_used(tail, used + take)
+            self.total_len += take
+            copied += take
+        }
+        return Ok(void)
+    }
+
+    /// Freeze all chunks into one exact-sized immutable `PublishedSlice[u8]` in `T2_QuerySnapshot`.
+    pub fn freeze_into_t2(
+        move self,
+        scratch: BoundedArena,
+        t2_ledger: MemLedger,
+        generation: u64,
+    ) -> Result[PublishedSlice[u8], MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch)?
+        let head = self.head
+        let total = self.total_len
+        return PublishedSlice[u8].publish_with_writer(
+            total,
+            t2_ledger,
+            generation,
+            |dst: []mut u8| -> Result[void, MemErr] {
+                let mut cursor: i64 = 0
+                let mut cur = head
+                while cur != 0 {
+                    let used = chunk_used(cur)
+                    let mut i: i64 = 0
+                    while i < used {
+                        if cursor >= total {
+                            return Err(MemErr.InvalidPublication)
+                        }
+                        dst[cursor] = unsafe { ptr_load[u8](cur + CHUNK_HDR_BYTES + i, 0) }
+                        cursor += 1
+                        i += 1
+                    }
+                    cur = chunk_next(cur)
+                }
+                if cursor != total {
+                    return Err(MemErr.InvalidPublication)
+                }
+                return Ok(void)
+            },
+        )
+    }
+
+    /// Freeze into one exact-sized `PinnedBuffer[u8]` (capacity == len, zero doubling).
+    pub fn freeze_into_buffer(move self, scratch: BoundedArena) -> Result[PinnedBuffer[u8], MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch)?
+        let total = self.total_len
+        let mut out = PinnedBuffer[u8].try_zeroed(total, total) catch {
+            return Err(MemErr.OutOfMemory)
+        }
+        if total > 0 {
+            let dst = builtin.lossy_to[i64](out.ptr_addr())
+            let mut cursor: i64 = 0
+            let mut cur = self.head
+            while cur != 0 {
+                let used = chunk_used(cur)
+                if used > 0 {
+                    __buffer_copy(dst + cursor, cur + CHUNK_HDR_BYTES, used)
+                    cursor += used
+                }
+                cur = chunk_next(cur)
+            }
+        }
+        return Ok(move out)
+    }
+}
+
+// ── SegU32Builder ─────────────────────────────────────────────────────────────
+
+pub struct SegU32Builder {
+    head: i64,
+    tail: i64,
+    total_len: i64,
+    chunk_cap_elems: i64,
+    chunk_count: i64,
+    binding: ArenaBinding,
+    poisoned: bool,
+}
+
+impl SegU32Builder {
+    pub fn new(chunk_cap_elems: i64) -> Result[SegU32Builder, MemErr] {
+        if chunk_cap_elems <= 0 {
+            return Err(MemErr.InvalidLayout)
+        }
+        return Ok(SegU32Builder {
+            head: 0,
+            tail: 0,
+            total_len: 0,
+            chunk_cap_elems: chunk_cap_elems,
+            chunk_count: 0,
+            binding: unbound_arena(),
+            poisoned: false,
+        })
+    }
+
+    pub fn with_default_chunks() -> SegU32Builder {
+        return SegU32Builder {
+            head: 0,
+            tail: 0,
+            total_len: 0,
+            chunk_cap_elems: DEFAULT_SEG_U32_CHUNK,
+            chunk_count: 0,
+            binding: unbound_arena(),
+            poisoned: false,
+        }
+    }
+
+    @inline(always) pub fn len(self) -> i64 { return self.total_len }
+    @inline(always) pub fn is_empty(self) -> bool { return self.total_len == 0 }
+    @inline(always) pub fn chunk_count(self) -> i64 { return self.chunk_count }
+    @inline(always) pub fn relocation_bytes(self) -> i64 { return 0 }
+    @inline(always) pub fn is_poisoned(self) -> bool { return self.poisoned }
+
+    fn ensure_tail(mut self, mut scratch: BoundedArena) -> Result[i64, MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
+        if self.binding.gen == 0 {
+            let b = bind_arena(scratch) catch |e| {
+                self.poisoned = true
+                return Err(e)
+            }
+            self.binding = b
+        }
+        if self.tail != 0 {
+            if chunk_used(self.tail) < chunk_cap(self.tail) {
+                return Ok(self.tail)
+            }
+        }
+        let next = alloc_chunk(scratch, self.chunk_cap_elems, 4) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
+        if self.head == 0 {
+            self.head = next
+        } else {
+            chunk_set_next(self.tail, next)
+        }
+        self.tail = next
+        self.chunk_count += 1
+        return Ok(next)
+    }
+
+    pub fn push(mut self, mut scratch: BoundedArena, value: u32) -> Result[void, MemErr] {
+        let tail = self.ensure_tail(scratch)?
+        let used = chunk_used(tail)
+        unsafe { ptr_store[u32](tail + CHUNK_HDR_BYTES + used * 4, 0, value) }
+        chunk_set_used(tail, used + 1)
+        self.total_len += 1
+        return Ok(void)
+    }
+
+    pub fn append(mut self, mut scratch: BoundedArena, data: []u32) -> Result[void, MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        let n = data.len()
+        if n <= 0 { return Ok(void) }
+        let mut copied: i64 = 0
+        while copied < n {
+            let tail = self.ensure_tail(scratch)?
+            let used = chunk_used(tail)
+            let cap = chunk_cap(tail)
+            let avail = cap - used
+            let rem = n - copied
+            let take = if rem < avail { rem } else { avail }
+            let dst = tail + CHUNK_HDR_BYTES + used * 4
+            let mut k: i64 = 0
+            while k < take {
+                unsafe { ptr_store[u32](dst + k * 4, 0, data[copied + k]) }
+                k += 1
+            }
+            chunk_set_used(tail, used + take)
+            self.total_len += take
+            copied += take
+        }
+        return Ok(void)
+    }
+
+    pub fn freeze_into_t2(
+        move self,
+        scratch: BoundedArena,
+        t2_ledger: MemLedger,
+        generation: u64,
+    ) -> Result[PublishedSlice[u32], MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch)?
+        let head = self.head
+        let total = self.total_len
+        return PublishedSlice[u32].publish_with_writer(
+            total,
+            t2_ledger,
+            generation,
+            |dst: []mut u32| -> Result[void, MemErr] {
+                let mut cursor: i64 = 0
+                let mut cur = head
+                while cur != 0 {
+                    let used = chunk_used(cur)
+                    let mut i: i64 = 0
+                    while i < used {
+                        if cursor >= total {
+                            return Err(MemErr.InvalidPublication)
+                        }
+                        dst[cursor] = unsafe { ptr_load[u32](cur + CHUNK_HDR_BYTES + i * 4, 0) }
+                        cursor += 1
+                        i += 1
+                    }
+                    cur = chunk_next(cur)
+                }
+                if cursor != total {
+                    return Err(MemErr.InvalidPublication)
+                }
+                return Ok(void)
+            },
+        )
+    }
+
+    pub fn freeze_into_buffer(move self, scratch: BoundedArena) -> Result[PinnedBuffer[u32], MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch)?
+        let total = self.total_len
+        let mut out = PinnedBuffer[u32].try_zeroed(total, total) catch {
+            return Err(MemErr.OutOfMemory)
+        }
+        if total > 0 {
+            let dst = builtin.lossy_to[i64](out.ptr_addr())
+            let mut cursor: i64 = 0
+            let mut cur = self.head
+            while cur != 0 {
+                let used = chunk_used(cur)
+                if used > 0 {
+                    let bytes = used * 4
+                    __buffer_copy(dst + cursor, cur + CHUNK_HDR_BYTES, bytes)
+                    cursor += bytes
+                }
+                cur = chunk_next(cur)
+            }
+        }
+        return Ok(move out)
+    }
+}
+
+// ── SegU64Builder ─────────────────────────────────────────────────────────────
+
+pub struct SegU64Builder {
+    head: i64,
+    tail: i64,
+    total_len: i64,
+    chunk_cap_elems: i64,
+    chunk_count: i64,
+    binding: ArenaBinding,
+    poisoned: bool,
+}
+
+impl SegU64Builder {
+    pub fn new(chunk_cap_elems: i64) -> Result[SegU64Builder, MemErr] {
+        if chunk_cap_elems <= 0 {
+            return Err(MemErr.InvalidLayout)
+        }
+        return Ok(SegU64Builder {
+            head: 0,
+            tail: 0,
+            total_len: 0,
+            chunk_cap_elems: chunk_cap_elems,
+            chunk_count: 0,
+            binding: unbound_arena(),
+            poisoned: false,
+        })
+    }
+
+    pub fn with_default_chunks() -> SegU64Builder {
+        return SegU64Builder {
+            head: 0,
+            tail: 0,
+            total_len: 0,
+            chunk_cap_elems: DEFAULT_SEG_U64_CHUNK,
+            chunk_count: 0,
+            binding: unbound_arena(),
+            poisoned: false,
+        }
+    }
+
+    @inline(always) pub fn len(self) -> i64 { return self.total_len }
+    @inline(always) pub fn is_empty(self) -> bool { return self.total_len == 0 }
+    @inline(always) pub fn chunk_count(self) -> i64 { return self.chunk_count }
+    @inline(always) pub fn relocation_bytes(self) -> i64 { return 0 }
+    @inline(always) pub fn is_poisoned(self) -> bool { return self.poisoned }
+
+    fn ensure_tail(mut self, mut scratch: BoundedArena) -> Result[i64, MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
+        if self.binding.gen == 0 {
+            let b = bind_arena(scratch) catch |e| {
+                self.poisoned = true
+                return Err(e)
+            }
+            self.binding = b
+        }
+        if self.tail != 0 {
+            if chunk_used(self.tail) < chunk_cap(self.tail) {
+                return Ok(self.tail)
+            }
+        }
+        let next = alloc_chunk(scratch, self.chunk_cap_elems, 8) catch |e| {
+            self.poisoned = true
+            return Err(e)
+        }
+        if self.head == 0 {
+            self.head = next
+        } else {
+            chunk_set_next(self.tail, next)
+        }
+        self.tail = next
+        self.chunk_count += 1
+        return Ok(next)
+    }
+
+    pub fn push(mut self, mut scratch: BoundedArena, value: u64) -> Result[void, MemErr] {
+        let tail = self.ensure_tail(scratch)?
+        let used = chunk_used(tail)
+        unsafe { ptr_store[u64](tail + CHUNK_HDR_BYTES + used * 8, 0, value) }
+        chunk_set_used(tail, used + 1)
+        self.total_len += 1
+        return Ok(void)
+    }
+
+    pub fn append(mut self, mut scratch: BoundedArena, data: []u64) -> Result[void, MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        let n = data.len()
+        if n <= 0 { return Ok(void) }
+        let mut copied: i64 = 0
+        while copied < n {
+            let tail = self.ensure_tail(scratch)?
+            let used = chunk_used(tail)
+            let cap = chunk_cap(tail)
+            let avail = cap - used
+            let rem = n - copied
+            let take = if rem < avail { rem } else { avail }
+            let dst = tail + CHUNK_HDR_BYTES + used * 8
+            let mut k: i64 = 0
+            while k < take {
+                unsafe { ptr_store[u64](dst + k * 8, 0, data[copied + k]) }
+                k += 1
+            }
+            chunk_set_used(tail, used + take)
+            self.total_len += take
+            copied += take
+        }
+        return Ok(void)
+    }
+
+    pub fn freeze_into_t2(
+        move self,
+        scratch: BoundedArena,
+        t2_ledger: MemLedger,
+        generation: u64,
+    ) -> Result[PublishedSlice[u64], MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch)?
+        let head = self.head
+        let total = self.total_len
+        return PublishedSlice[u64].publish_with_writer(
+            total,
+            t2_ledger,
+            generation,
+            |dst: []mut u64| -> Result[void, MemErr] {
+                let mut cursor: i64 = 0
+                let mut cur = head
+                while cur != 0 {
+                    let used = chunk_used(cur)
+                    let mut i: i64 = 0
+                    while i < used {
+                        if cursor >= total {
+                            return Err(MemErr.InvalidPublication)
+                        }
+                        dst[cursor] = unsafe { ptr_load[u64](cur + CHUNK_HDR_BYTES + i * 8, 0) }
+                        cursor += 1
+                        i += 1
+                    }
+                    cur = chunk_next(cur)
+                }
+                if cursor != total {
+                    return Err(MemErr.InvalidPublication)
+                }
+                return Ok(void)
+            },
+        )
+    }
+
+    pub fn freeze_into_buffer(move self, scratch: BoundedArena) -> Result[PinnedBuffer[u64], MemErr] {
+        if self.poisoned {
+            return Err(MemErr.InvalidPublication)
+        }
+        verify_binding(self.binding, scratch)?
+        let total = self.total_len
+        let mut out = PinnedBuffer[u64].try_zeroed(total, total) catch {
+            return Err(MemErr.OutOfMemory)
+        }
+        if total > 0 {
+            let dst = builtin.lossy_to[i64](out.ptr_addr())
+            let mut cursor: i64 = 0
+            let mut cur = self.head
+            while cur != 0 {
+                let used = chunk_used(cur)
+                if used > 0 {
+                    let bytes = used * 8
+                    __buffer_copy(dst + cursor, cur + CHUNK_HDR_BYTES, bytes)
+                    cursor += bytes
+                }
+                cur = chunk_next(cur)
+            }
+        }
+        return Ok(move out)
+    }
+}

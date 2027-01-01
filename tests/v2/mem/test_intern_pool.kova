@@ -1,0 +1,207 @@
+//! SW1 Test 2: Structural InternPool — dedup, 50,000 strings/keys,
+//! deterministic IDs, namespace isolation, zero-copy slice borrow, and
+//! survival across T4 scratch resets.
+
+package test_intern_pool
+
+import compiler.v2.mem.ledger.{MemManager, MemoryTier, TierBudgetConfig, TierLimit, default_budget_config}
+import compiler.v2.mem.intern_pool.{InternPool, StrId, PathId, TypeKeyId, BytesId}
+import std.bytes.{Bytes}
+import std.mem.bounded_arena.{BoundedArena}
+
+fn check_ok(cond: bool, msg: String) -> void {
+    assert_msg(cond, msg)
+}
+
+fn format_key(prefix: String, n_in: i64) -> Bytes {
+    let mut n = n_in
+    let mut out = Bytes.with_capacity(prefix.len() + 12)
+    let _ = out.append_slice(prefix.as_bytes())
+    if n == 0 {
+        let _ = out.push_byte(48)
+        return move out
+    }
+    let mut digits: [20]u8 = [0; 20]
+    let mut len: i64 = 0
+    while n > 0 {
+        digits[len] = builtin.truncate[u8](48 + (n % 10))
+        len += 1
+        n = n / 10
+    }
+    let mut i = len - 1
+    while i >= 0 {
+        let _ = out.push_byte(digits[i])
+        i -= 1
+    }
+    return move out
+}
+
+fn slices_equal(a: []u8, b: []u8) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i: i64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+@test
+fn test_intern_pool_dedup_and_namespaces() -> void {
+    let mgr = MemManager.default() catch {
+        check_ok(false, "MemManager failed")
+        return
+    }
+    let mut pool = InternPool.new(mgr.tier_ledger(MemoryTier.T1_SessionIntern), 4096) catch {
+        check_ok(false, "InternPool.new failed")
+        return
+    }
+
+    let s0 = pool.intern_str("alpha") catch { check_ok(false, "intern s0"); return }
+    let s1 = pool.intern_str("beta") catch { check_ok(false, "intern s1"); return }
+    let s0_dup = pool.intern_str("alpha") catch { check_ok(false, "intern s0 dup"); return }
+    check_ok(s0.raw == 0, "deterministic first StrId == 0")
+    check_ok(s1.raw == 1, "deterministic second StrId == 1")
+    check_ok(s0_dup.raw == s0.raw, "dedup returns identical StrId")
+
+    // Same raw bytes in different namespaces get independent 0-based IDs!
+    let p0 = pool.intern_path("alpha") catch { check_ok(false, "intern p0"); return }
+    let t0 = pool.intern_type_key("alpha".as_bytes()) catch { check_ok(false, "intern t0"); return }
+    let b0 = pool.intern_bytes("alpha".as_bytes()) catch { check_ok(false, "intern b0"); return }
+    check_ok(p0.raw == 0 && t0.raw == 0 && b0.raw == 0, "independent 0-based namespace IDs")
+
+    let borrowed = pool.get_str_bytes(s1) catch { check_ok(false, "get_str_bytes"); return }
+    check_ok(slices_equal(borrowed, "beta".as_bytes()), "borrowed slice matches exact")
+
+    check_ok(pool.lookup_str("alpha").is_some(), "lookup_str hit")
+    check_ok(pool.lookup_str("gamma").is_none(), "lookup_str miss")
+
+    let st = pool.stats()
+    check_ok(st.total_entries == 5, "5 unique entries across 4 namespaces")
+    check_ok(st.dedup_hits == 1, "1 dedup hit")
+}
+
+@test
+fn test_intern_pool_50000_keys_and_scratch_reset() -> void {
+    let mgr = MemManager.default() catch {
+        check_ok(false, "MemManager failed")
+        return
+    }
+    let mut scratch = BoundedArena.try_new(65536) catch {
+        check_ok(false, "BoundedArena failed")
+        return
+    }
+    {
+        let mut pool = InternPool.new(mgr.tier_ledger(MemoryTier.T1_SessionIntern), 65536) catch {
+            check_ok(false, "InternPool.new failed")
+            return
+        }
+
+        // Intern 50,000 unique strings & type keys while resetting T4 scratch repeatedly.
+        let mut i: i64 = 0
+        while i < 50000 {
+            let _ = scratch.try_alloc_bytes(64, 8) catch {
+                scratch.reset(true)
+                let _ = scratch.try_alloc_bytes(64, 8) catch { 0 }
+                0
+            }
+            if (i % 100) == 0 {
+                scratch.reset(true)
+            }
+            let key = format_key("sym_", i)
+            if (i & 1) == 0 {
+                let id = pool.intern_str_bytes(key.as_slice()) catch {
+                    check_ok(false, "intern_str_bytes failed")
+                    return
+                }
+                check_ok(id.raw == builtin.truncate[u32](i / 2), "deterministic even StrId")
+            } else {
+                let id = pool.intern_type_key(key.as_slice()) catch {
+                    check_ok(false, "intern_type_key failed")
+                    return
+                }
+                check_ok(id.raw == builtin.truncate[u32](i / 2), "deterministic odd TypeKeyId")
+            }
+            i += 1
+        }
+
+        // Final full scratch wipe with zero-scrub!
+        scratch.reset(true)
+
+        // Verify dedup + exact slice integrity for sampled keys across all segments.
+        let mut j: i64 = 0
+        while j < 50000 {
+            let key = format_key("sym_", j)
+            if (j & 1) == 0 {
+                let id = pool.intern_str_bytes(key.as_slice()) catch {
+                    check_ok(false, "re-intern str failed")
+                    return
+                }
+                check_ok(id.raw == builtin.truncate[u32](j / 2), "dedup id matches after scratch scrub")
+                let got = pool.get_str_bytes(id) catch {
+                    check_ok(false, "get_str_bytes failed")
+                    return
+                }
+                check_ok(slices_equal(got, key.as_slice()), "str slice exact after scratch scrub")
+            } else {
+                let id = pool.lookup_type_key(key.as_slice()) ?? TypeKeyId.invalid()
+                check_ok(id.raw == builtin.truncate[u32](j / 2), "type_key lookup matches")
+                let got = pool.get_type_key_bytes(id) catch {
+                    check_ok(false, "get_type_key_bytes failed")
+                    return
+                }
+                check_ok(slices_equal(got, key.as_slice()), "type_key slice exact after scratch scrub")
+            }
+            j += 137
+        }
+
+        let st = pool.stats()
+        check_ok(st.total_entries == 50000, "50,000 total entries")
+        check_ok(st.str_count == 25000, "25,000 strings")
+        check_ok(st.type_key_count == 25000, "25,000 type keys")
+        check_ok(st.segment_count >= 5, "multiple slab segments allocated")
+        check_ok(mgr.tier_stats(MemoryTier.T1_SessionIntern).used_bytes > st.slab_bytes_capacity, "T1 ledger accounts slab + indices")
+    }
+    scratch.drop()
+    // After InternPool drops, T1 ledger must return to EXACT zero!
+    check_ok(mgr.tier_stats(MemoryTier.T1_SessionIntern).used_bytes == 0, "T1 zero leak after InternPool drop")
+}
+
+@test
+fn test_intern_pool_atomic_rollback_on_budget_exceeded() -> void {
+    // Tight T1 budget: allow initial tables + first 4 KiB segment, reject second segment.
+    let mut cfg = default_budget_config()
+    cfg.t1 = TierLimit { soft: 8192, high: 10240, hard: 12288 }
+    let mgr = MemManager.create(cfg) catch {
+        check_ok(false, "MemManager.create tight T1 failed")
+        return
+    }
+    {
+        let mut pool = InternPool.new(mgr.tier_ledger(MemoryTier.T1_SessionIntern), 4096) catch {
+            check_ok(false, "InternPool.new tight failed")
+            return
+        }
+        let s0 = pool.intern_str("first-ok-entry") catch {
+            check_ok(false, "first intern should fit")
+            return
+        }
+        let before = pool.stats()
+        let before_t1 = mgr.tier_stats(MemoryTier.T1_SessionIntern).used_bytes
+
+        // Oversized entry triggers slab BudgetExceeded -> must roll back atomically!
+        let mut huge: [16384]u8 = [0x5a; 16384]
+        let fail_res = pool.intern_bytes(huge)
+        check_ok(fail_res.is_err(), "oversized intern rejected by T1 budget")
+
+        let after = pool.stats()
+        let after_t1 = mgr.tier_stats(MemoryTier.T1_SessionIntern).used_bytes
+        check_ok(after.total_entries == before.total_entries, "no orphan entry on rollback")
+        check_ok(after.bytes_count == before.bytes_count, "no orphan namespace map entry")
+        check_ok(after.slab_bytes_used == before.slab_bytes_used, "no leaked slab bytes on rollback")
+        check_ok(after_t1 == before_t1, "no leaked T1 ledger charge on rollback")
+        check_ok(pool.lookup_bytes(huge).is_none(), "failed key not published in hash index")
+        check_ok(pool.lookup_str("first-ok-entry").is_some(), "existing entry unaffected")
+        check_ok((pool.lookup_str("first-ok-entry") ?? StrId.invalid()).raw == s0.raw, "existing StrId exact")
+    }
+    check_ok(mgr.tier_stats(MemoryTier.T1_SessionIntern).used_bytes == 0, "T1 exact zero after drop")
+}
