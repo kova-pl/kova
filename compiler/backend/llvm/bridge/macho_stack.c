@@ -112,14 +112,15 @@ static bool pwrite_all(int fd, const uint8_t *buf, size_t size, off_t offset) {
     return true;
 }
 
-static bool clone_and_patch(const char *path, mode_t mode, size_t size,
-                            size_t field_off, uint64_t stack,
-                            const struct linkedit_data_command *sig, bool has_sig,
+static bool clone_and_patch(int src_fd, const char *path, mode_t mode, size_t size,
+                            size_t field_off, uint64_t stack, bool has_sig,
                             const uint8_t *page_copy, size_t page_off, size_t page_len,
                             const uint8_t *hash_buf, size_t hash_off) {
     char *tmp = NULL;
     if (asprintf(&tmp, "%s.%u.%u", path, (unsigned)getpid(), arc4random()) < 0) return false;
-    bool ok = clonefile(path, tmp, 0) == 0;
+    // Clone strictly from the already-opened src_fd so a concurrent replacement
+    // of `path` cannot mix one executable's patched page with another's clone.
+    bool ok = fclonefileat(src_fd, AT_FDCWD, tmp, 0) == 0;
     if (ok) {
         int fd = open(tmp, O_RDWR);
         ok = fd >= 0;
@@ -180,14 +181,16 @@ bool kova_macho_stack(const char *path, const char *const *args, size_t count) {
     uint64_t stack = strtoull(value, &end, 16);
     if (errno == ERANGE || *end || !stack || stack > (UINT64_C(1) << 30) ||
         stack % (uint64_t)getpagesize()) return false;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return false;
+    int src_fd = open(path, O_RDONLY);
+    if (src_fd < 0) return false;
     struct stat st;
-    bool ok = fstat(fd, &st) == 0 && st.st_size > 0;
+    bool ok = fstat(src_fd, &st) == 0 && st.st_size > 0;
     size_t size = ok ? (size_t)st.st_size : 0;
-    void *image = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (image == MAP_FAILED) return false;
+    void *image = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, src_fd, 0);
+    if (image == MAP_FAILED) {
+        close(src_fd);
+        return false;
+    }
 
     size_t field_off = 0;
     uint64_t current = 0;
@@ -195,34 +198,39 @@ bool kova_macho_stack(const char *path, const char *const *args, size_t count) {
     bool has_sig = false;
     if (!find_stack_and_sig(image, size, &field_off, &current, &sig, &has_sig)) {
         munmap(image, size);
+        close(src_fd);
         return false;
     }
     if (current == stack) {
         munmap(image, size);
+        close(src_fd);
         return true;
     }
 
     // macOS can cache LLD's original signature by inode. Fast path: APFS
-    // clonefile creates a fresh inode in O(1), then we pwrite only the
-    // modified LC_MAIN page and its 32-byte CodeDirectory SHA-256 slot.
+    // fclonefileat from src_fd creates a fresh inode in O(1) without path
+    // TOCTOU, then we pwrite only the modified LC_MAIN page and its 32-byte
+    // CodeDirectory SHA-256 slot.
     uint8_t page_copy[4096];
     uint8_t hash_buf[CC_SHA256_DIGEST_LENGTH];
     size_t page_off = 0, hash_off = 0;
     bool have_patch = !has_sig || compute_updated_page_and_hash(
         image, size, field_off, stack, &sig, page_copy, &page_off, hash_buf, &hash_off);
     if (have_patch &&
-        clone_and_patch(path, st.st_mode & 0777, size, field_off, stack,
-                        &sig, has_sig, page_copy, page_off, sizeof(page_copy),
+        clone_and_patch(src_fd, path, st.st_mode & 0777, size, field_off, stack,
+                        has_sig, page_copy, page_off, sizeof(page_copy),
                         hash_buf, hash_off)) {
         munmap(image, size);
+        close(src_fd);
         return true;
     }
 
-    // Fallback for filesystems without clonefile support: copy to a fresh inode.
+    // Fallback for filesystems without fclonefileat support: copy to a fresh inode.
+    close(src_fd);
     char *tmp;
     ok = set_stack(image, size, stack) && asprintf(&tmp, "%s.XXXXXX", path) >= 0;
     if (ok) {
-        fd = mkstemp(tmp);
+        int fd = mkstemp(tmp);
         ok = fd >= 0;
         if (ok) {
             ok = write_all(fd, image, size) && fchmod(fd, st.st_mode & 0777) == 0;

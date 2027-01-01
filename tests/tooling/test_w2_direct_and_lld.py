@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Track W2 verification suite: z3_scheduler escalation, lazy bridge fast path, LLD & Direct Native."""
+"""Track W2 verification suite: z3_scheduler admission-aware escalation, lazy bridge fast path, fclonefileat macho_stack, & Direct/LLD."""
 from __future__ import annotations
 
 import ctypes
@@ -7,8 +7,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -19,52 +19,50 @@ def _resolve_kova() -> Path | None:
     env_bin = os.environ.get("KOVA_BIN")
     if env_bin:
         p = Path(env_bin).resolve()
-        return p if p.is_file() else None
-    for cand in (
-        Path("/tmp/bld-w2-backend/kova"),
-        ROOT / "build" / "kova",
-        ROOT / "build" / "local-dev" / "kova",
-    ):
+        if not p.is_file():
+            raise FileNotFoundError(f"KOVA_BIN does not exist: {p}")
+        return p
+    for cand in (ROOT / "build" / "kova", ROOT / "build" / "local-dev" / "kova"):
         if cand.is_file():
             return cand.resolve()
     return None
 
 
 def _resolve_verify_cores_dir() -> Path | None:
-    for cand in (
-        ROOT / "compiler" / "v2" / "verify_cores",
-        Path("/private/tmp/wt-v2-core-merged/compiler/v2/verify_cores"),
-        Path("/private/tmp/wt-sw1-verify-cores/compiler/v2/verify_cores"),
-    ):
-        if cand.is_dir():
-            return cand
-    return None
+    env_dir = os.environ.get("KOVA_VERIFY_CORES_DIR")
+    if env_dir:
+        p = Path(env_dir).resolve()
+        if not p.is_dir():
+            raise FileNotFoundError(f"KOVA_VERIFY_CORES_DIR does not exist: {p}")
+        return p
+    in_repo = ROOT / "compiler" / "v2" / "verify_cores"
+    return in_repo if in_repo.is_dir() else None
 
 
 KOVA = _resolve_kova()
 
 
 class W2BackendLinkAndSchedulerTests(unittest.TestCase):
-    def test_z3_scheduler_source_escalates_and_respects_timeout(self) -> None:
+    def test_z3_scheduler_admission_aware_escalation(self) -> None:
         src = (ROOT / "compiler" / "verify" / "z3_scheduler.kova").read_text(encoding="utf-8")
-        self.assertIn("fn next_escalation_budget(", src)
+        self.assertIn("fn next_escalation(", src)
+        self.assertIn("fn claim_with_requeue(", src)
         self.assertIn("rlimit: 2000000", src)
         self.assertIn("rlimit: 10000000", src)
-        self.assertIn("if timeout_ms > 0 { timeout_ms } else { b.solve_ms }", src)
+        self.assertIn("requeue = Some(Pending {", src)
+        self.assertIn("if timeout_ms > 0 { timeout_ms } else { class_budget.solve_ms }", src)
 
-    def test_macho_stack_clonefile_fast_path_present(self) -> None:
+    def test_macho_stack_fclonefileat_fast_path_present(self) -> None:
         src = (ROOT / "compiler" / "backend" / "llvm" / "bridge" / "macho_stack.c").read_text(
             encoding="utf-8"
         )
-        self.assertIn("clonefile(", src)
+        self.assertIn("fclonefileat(src_fd, AT_FDCWD, tmp, 0)", src)
+        self.assertNotIn("clonefile(path,", src)
         self.assertIn("pwrite_all(", src)
 
-    def test_lazy_bridge_default_host_triple_fast_path_present(self) -> None:
-        src = (ROOT / "compiler" / "backend" / "llvm" / "bridge" / "llvm_bridge_lazy.c").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("uname(&u)", src)
-        self.assertIn("apple-darwin", src)
+    def test_cmake_passes_deployment_target_to_lazy_shim(self) -> None:
+        cmake = (ROOT / "cmake" / "KovaLlvmBridge.cmake").read_text(encoding="utf-8")
+        self.assertGreaterEqual(cmake.count('KOVA_MACOS_DEPLOYMENT_TARGET="${CMAKE_OSX_DEPLOYMENT_TARGET}"'), 2)
 
     def test_arm64_obj_single_pass_compact_unwind(self) -> None:
         src = (ROOT / "compiler" / "direct_aarch64" / "arm64_obj.kova").read_text(encoding="utf-8")
@@ -75,12 +73,11 @@ class W2BackendLinkAndSchedulerTests(unittest.TestCase):
             self.skipTest("set KOVA_BIN to run live verify_cores test")
         cores = _resolve_verify_cores_dir()
         if cores is None:
-            self.skipTest("verify_cores directory not present")
+            self.skipTest("compiler/v2/verify_cores not present in this tree (set KOVA_VERIFY_CORES_DIR)")
         env = dict(os.environ, KOVA_VERIFY_JOBS="1")
         for name in ("cursor_bounds.kova", "request_fsm.kova", "worker_slot_fsm.kova"):
             path = cores / name
-            if not path.is_file():
-                continue
+            self.assertTrue(path.is_file(), f"missing expected verify_cores fixture: {path}")
             proc = subprocess.run(
                 [str(KOVA), "verify", "--timeout-ms", "30000", "--json", str(path)],
                 env=env,
@@ -136,18 +133,136 @@ class W2BackendLinkAndSchedulerTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
 
     @unittest.skipUnless(platform.system() == "Darwin", "macOS only")
-    def test_macos_bridge_default_host_triple_matches_uname(self) -> None:
+    def test_macos_lazy_shim_deployment_target_matches_shared_bridge(self) -> None:
         if KOVA is None:
-            self.skipTest("set KOVA_BIN to run bridge dylib check")
+            self.skipTest("set KOVA_BIN to run bridge triple parity check")
         dylib = KOVA.parent / "libkova_llvm_bridge.dylib"
         if not dylib.is_file():
             self.skipTest("libkova_llvm_bridge.dylib not alongside KOVA_BIN")
+        # Query shared bridge default triple (darwin<release> when built without deployment target).
         lib = ctypes.CDLL(str(dylib))
         buf = ctypes.create_string_buffer(256)
-        rc = lib.kova_llvm_bridge_default_host_triple(buf, 256)
-        self.assertEqual(rc, 0)
-        triple = buf.value.decode("utf-8")
-        self.assertTrue(triple.startswith("arm64-apple-") or triple.startswith("x86_64-apple-"), triple)
+        self.assertEqual(lib.kova_llvm_bridge_default_host_triple(buf, 256), 0)
+        shared_triple = buf.value.decode("utf-8")
+
+        bridge_dir = ROOT / "compiler" / "backend" / "llvm" / "bridge"
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = Path(tmp) / "triple_check.c"
+            exe = Path(tmp) / "triple_check"
+            driver.write_text(
+                '#include "llvm_bridge.h"\n'
+                "#include <stdio.h>\n"
+                "int main(void) {\n"
+                "  char buf[256];\n"
+                "  if (kova_llvm_bridge_default_host_triple(buf, sizeof(buf)) != 0) return 1;\n"
+                '  puts(buf);\n'
+                "  return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # 1) Default (no KOVA_MACOS_DEPLOYMENT_TARGET): must exactly match shared bridge.
+            subprocess.run(
+                ["cc", "-I", str(bridge_dir), str(bridge_dir / "llvm_bridge_lazy.c"), str(driver), "-o", str(exe)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            out_default = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(out_default, shared_triple)
+
+            # 2) Explicit KOVA_MACOS_DEPLOYMENT_TARGET="14.0": must emit *-apple-macosx14.0.
+            subprocess.run(
+                [
+                    "cc",
+                    "-DKOVA_MACOS_DEPLOYMENT_TARGET=\"14.0\"",
+                    "-I",
+                    str(bridge_dir),
+                    str(bridge_dir / "llvm_bridge_lazy.c"),
+                    str(driver),
+                    "-o",
+                    str(exe),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            out_target = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
+            arch = shared_triple.split("-", 1)[0]
+            self.assertEqual(out_target, f"{arch}-apple-macosx14.0")
+
+    @unittest.skipUnless(platform.system() == "Darwin", "macOS only")
+    def test_macos_macho_stack_patch_passes_codesign_verify(self) -> None:
+        if KOVA is None:
+            self.skipTest("set KOVA_BIN to run Mach-O codesign check")
+        dylib = KOVA.parent / "libkova_llvm_bridge.dylib"
+        if not dylib.is_file():
+            self.skipTest("libkova_llvm_bridge.dylib not alongside KOVA_BIN")
+
+        class BridgeError(ctypes.Structure):
+            _fields_ = [("message", ctypes.c_char * 512)]
+
+        class BridgeTarget(ctypes.Structure):
+            _fields_ = [("kind", ctypes.c_uint32), ("triple", ctypes.c_char_p)]
+
+        class BridgeLinkOpts(ctypes.Structure):
+            _fields_ = [
+                ("target", BridgeTarget),
+                ("kind", ctypes.c_uint32),
+                ("output_path", ctypes.c_char_p),
+                ("arguments", ctypes.POINTER(ctypes.c_char_p)),
+                ("argument_count", ctypes.c_size_t),
+            ]
+
+        sdk = subprocess.run(
+            ["xcrun", "--show-sdk-path"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src = tmp_dir / "main.c"
+            obj = tmp_dir / "main.o"
+            exe = tmp_dir / "patched_exe"
+            src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            subprocess.run(["cc", "-c", str(src), "-o", str(obj)], check=True)
+
+            lib = ctypes.CDLL(str(dylib))
+            lib.kova_llvm_bridge_default_host_triple.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+            lib.kova_llvm_bridge_default_host_triple.restype = ctypes.c_int32
+            lib.kova_llvm_bridge_link_native.argtypes = [
+                ctypes.POINTER(BridgeLinkOpts),
+                ctypes.POINTER(BridgeError),
+            ]
+            lib.kova_llvm_bridge_link_native.restype = ctypes.c_int32
+
+            triple_buf = ctypes.create_string_buffer(256)
+            self.assertEqual(lib.kova_llvm_bridge_default_host_triple(triple_buf, 256), 0)
+            argv = [
+                "-syslibroot",
+                sdk,
+                "-stack_size",
+                "0x2000000",
+                str(obj),
+                "-lSystem",
+            ]
+            c_args = (ctypes.c_char_p * len(argv))(*[a.encode("utf-8") for a in argv])
+            opts = BridgeLinkOpts(
+                BridgeTarget(1, triple_buf.value),
+                1,
+                str(exe).encode("utf-8"),
+                c_args,
+                len(argv),
+            )
+            err = BridgeError()
+            rc = lib.kova_llvm_bridge_link_native(ctypes.byref(opts), ctypes.byref(err))
+            self.assertEqual(rc, 0, err.message.decode("utf-8", errors="replace"))
+
+            otool = subprocess.run(["otool", "-l", str(exe)], check=True, capture_output=True, text=True).stdout
+            self.assertRegex(otool, r"cmd LC_MAIN[\s\S]*?stacksize\s+33554432")
+            sign = subprocess.run(
+                ["codesign", "-v", "--strict", str(exe)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(sign.returncode, 0, sign.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
 
 
 if __name__ == "__main__":

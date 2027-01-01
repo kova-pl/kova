@@ -302,6 +302,10 @@ else()
         target_compile_definitions(kova_llvm_bridge PRIVATE
             KOVA_LLVM_BRIDGE_LIB_NAME="$<TARGET_FILE_NAME:kova_llvm_bridge_shared>"
             KOVA_LLVM_BRIDGE_DEFAULT_PATH="$<TARGET_FILE:kova_llvm_bridge_shared>")
+        if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+            target_compile_definitions(kova_llvm_bridge PRIVATE
+                KOVA_MACOS_DEPLOYMENT_TARGET="${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        endif()
         if(UNIX AND NOT APPLE)
             target_link_libraries(kova_llvm_bridge INTERFACE ${CMAKE_DL_LIBS} pthread)
         endif()

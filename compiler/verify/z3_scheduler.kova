@@ -116,39 +116,40 @@ pub fn budget_for(config: SolverSchedulerConfig, class: SolverClass) -> SolverCl
     return config.cheap
 }
 
-fn next_escalation_budget(current: SolverClassBudget, allow_unbounded: bool) -> Option[SolverClassBudget] {
+fn next_escalation(class_id: i64, current: SolverClassBudget, allow_unbounded: bool) -> Option[(i64, SolverClassBudget)] {
     if current.rlimit > 0 && current.rlimit < 2000000 {
-        return Some(SolverClassBudget {
+        let next_class: i64 = if class_id < 1 { 1 } else { class_id }
+        return Some((next_class, SolverClassBudget {
             max_running: 2,
             max_pending: 4,
             memory_mib: if current.memory_mib < 384 { 384 } else { current.memory_mib },
             solve_ms: if current.solve_ms < 5000 { 5000 } else { current.solve_ms },
             queue_ms: if current.queue_ms < 30000 { 30000 } else { current.queue_ms },
             rlimit: 2000000,
-        })
+        }))
     }
     if allow_unbounded && current.rlimit > 0 {
         // When the caller explicitly supplied a large wall-clock timeout
         // (e.g. --timeout-ms 30000), skip the intermediate 10M restart so
         // genuinely slow VCs get the full remaining time budget uninterrupted.
-        return Some(SolverClassBudget {
+        return Some((2, SolverClassBudget {
             max_running: 1,
             max_pending: 2,
             memory_mib: if current.memory_mib < 512 { 512 } else { current.memory_mib },
             solve_ms: current.solve_ms,
             queue_ms: if current.queue_ms < 120000 { 120000 } else { current.queue_ms },
             rlimit: 0,
-        })
+        }))
     }
     if current.rlimit > 0 && current.rlimit < 10000000 {
-        return Some(SolverClassBudget {
+        return Some((2, SolverClassBudget {
             max_running: 1,
             max_pending: 2,
             memory_mib: if current.memory_mib < 512 { 512 } else { current.memory_mib },
             solve_ms: if current.solve_ms < 20000 { 20000 } else { current.solve_ms },
             queue_ms: if current.queue_ms < 120000 { 120000 } else { current.queue_ms },
             rlimit: 10000000,
-        })
+        }))
     }
     return None
 }
@@ -163,9 +164,15 @@ fn dispatch_once(solver: String, job: SolverJob, mut deadline: VcDeadline, budge
     return z3_run_with_deadline(solver, script, job.needs_model, job.params, deadline, job.definitions, job.shrink)
 }
 
+// Single-VC helper (used outside the pooled scheduler by z3_pool_run_with_deadline).
+// Batched scheduler lanes call dispatch_once directly and re-admit escalations
+// under the target class's concurrency and memory limits.
 pub fn dispatch(solver: String, job: SolverJob, mut deadline: VcDeadline, budget: SolverClassBudget) -> Z3RunResult {
     let total_budget_ms = deadline.get_budget_ms()
     let allow_unbounded = total_budget_ms > 5000
+    let mut class_id: i64 = 0
+    if budget.rlimit >= 10000000 || budget.rlimit == 0 { class_id = 2 }
+    else if budget.rlimit >= 2000000 { class_id = 1 }
     let mut current = budget
     while true {
         let mut attempt_deadline = if current.rlimit > 0 {
@@ -178,12 +185,13 @@ pub fn dispatch(solver: String, job: SolverJob, mut deadline: VcDeadline, budget
             result.elapsed_ms = deadline.elapsed_ms()
             return result
         }
-        let Some(next) = next_escalation_budget(current, allow_unbounded) else {
+        let Some((next_class, next_budget)) = next_escalation(class_id, current, allow_unbounded) else {
             result.elapsed_ms = deadline.elapsed_ms()
             return result
         }
         result.destroy()
-        current = next
+        class_id = next_class
+        current = next_budget
     }
     return dispatch_once(solver, job, mut deadline, current)
 }
@@ -192,6 +200,9 @@ struct Pending {
     index: i64,
     admitted_ns: i64,
     class_id: i64,
+    escalated: bool = false,
+    budget: Option[SolverClassBudget] = None,
+    deadline: Option[VcDeadline] = None,
 }
 
 struct ClassQueue {
@@ -223,15 +234,21 @@ fn refill(classes: DomainVec[i64], q: i64, mut queue: ClassQueue) -> void {
     }
 }
 
-// Release the previous reservation and claim the next job atomically.
-// Skip blocked classes in the 5:2:1 rotation. Never hold the lock during I/O.
-fn claim(mut state: Admission, previous: i64) -> Option[Pending] {
+// Release the previous reservation, optionally enqueue an escalated retry
+// under its target class (so concurrency and total memory limits always hold),
+// and claim the next admissible job atomically. Never hold the lock during I/O.
+fn claim_with_requeue(mut state: Admission, previous: i64, requeue: Option[Pending]) -> Option[Pending] {
     if previous >= 0 {
         let mut done = state.queues.index_get(previous)
         done.running -= 1
         state.memory -= done.budget.memory_mib
         state.running -= 1
         let _ = state.queues.set(previous, done)
+    }
+    if let Some(retry) = requeue {
+        let mut target = state.queues.index_get(retry.class_id)
+        target.pending.push(retry)
+        let _ = state.queues.set(retry.class_id, target)
     }
     for step in 0..8 {
         let turn = (state.turn + step) % 8
@@ -254,28 +271,68 @@ fn claim(mut state: Admission, previous: i64) -> Option[Pending] {
 }
 
 fn run_lane(solver: String, jobs: DomainVec[SolverJob], gate: Mutex[Admission], timeout_ms: i64,
-    slots: DomainVec[Option[Z3RunResult]], budgets: DomainVec[SolverClassBudget]) -> void {
+    total_memory_mib: i64, slots: DomainVec[Option[Z3RunResult]], budgets: DomainVec[SolverClassBudget]) -> void {
     let mut previous: i64 = -1
+    let mut requeue: Option[Pending] = None
     while true {
         let released = previous
+        let retry_entry = requeue
+        requeue = None
         let next = gate.with_lock[Option[Pending]](|mut state| -> Option[Pending] {
-            return claim(mut state, released)
+            return claim_with_requeue(mut state, released, retry_entry)
         })
         let Some(entry) = next else { return }
         previous = entry.class_id
         let job = jobs.index_get(entry.index)
-        let b = budgets.index_get(previous)
-        let ms = if timeout_ms > 0 { timeout_ms } else { b.solve_ms }
+        let class_budget = budgets.index_get(previous)
+        let active_budget = entry.budget ?? class_budget
         let waited = (Instant.now().as_ns() - entry.admitted_ns) / 1000000
-        if waited >= b.queue_ms {
+        if !entry.escalated && waited >= class_budget.queue_ms {
             let timeout = Z3RunResult { status: VERIFY_STATUS_TIMEOUT, raw_verdict: "queue_timeout",
                 raw_output: "", error_msg: "solver queue deadline exceeded", elapsed_ms: waited,
                 counterexample: DomainVec[CounterexampleBinding].new() }
             let _ = slots.set(job.ordinal, Some(timeout))
             continue
         }
-        let mut deadline = VcDeadline.new(ms)
-        let result = dispatch(solver, job, mut deadline, b)
+        let mut deadline = entry.deadline ?? {
+            let ms = if timeout_ms > 0 { timeout_ms } else { class_budget.solve_ms }
+            VcDeadline.new(ms)
+        }
+        if deadline.remaining_ms() <= 0 {
+            let timeout = Z3RunResult { status: VERIFY_STATUS_TIMEOUT, raw_verdict: "timeout",
+                raw_output: "", error_msg: "solver deadline exceeded while awaiting escalation",
+                elapsed_ms: deadline.elapsed_ms(),
+                counterexample: DomainVec[CounterexampleBinding].new() }
+            let _ = slots.set(job.ordinal, Some(timeout))
+            continue
+        }
+        let mut attempt_deadline = if active_budget.rlimit > 0 {
+            deadline.capped(active_budget.solve_ms)
+        } else {
+            deadline
+        }
+        let mut result = dispatch_once(solver, job, mut attempt_deadline, active_budget)
+        if result.status == VERIFY_STATUS_TIMEOUT && deadline.remaining_ms() > 0 {
+            let allow_unbounded = deadline.get_budget_ms() > 5000
+            if let Some((next_class, next_budget)) = next_escalation(previous, active_budget, allow_unbounded) {
+                // Ensure the escalated retry's queue reservation fits within the
+                // scheduler's total memory budget before requeuing.
+                let next_queue_budget = budgets.index_get(next_class)
+                if next_queue_budget.memory_mib <= total_memory_mib {
+                    result.destroy()
+                    requeue = Some(Pending {
+                        index: entry.index,
+                        admitted_ns: Instant.now().as_ns(),
+                        class_id: next_class,
+                        escalated: true,
+                        budget: Some(next_budget),
+                        deadline: Some(deadline),
+                    })
+                    continue
+                }
+            }
+        }
+        result.elapsed_ms = deadline.elapsed_ms()
         let _ = slots.set(job.ordinal, Some(result))
     }
 }
@@ -341,10 +398,11 @@ pub fn schedule(solver: String, timeout_ms: i64, config: SolverSchedulerConfig,
         let inputs = jobs
         let outputs = slots
         let timeout = timeout_ms
+        let mem_limit = config.total_memory_mib
         let shared = gate
         let limits = budgets
         manager.spawn(move || {
-            run_lane(path, inputs, shared, timeout, outputs, limits)
+            run_lane(path, inputs, shared, timeout, mem_limit, outputs, limits)
         }) catch { admitted = false; break }
     }
     if !manager.join(Deadline.none()) { return Err("solver worker failed") }
