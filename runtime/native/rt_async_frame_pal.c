@@ -10,6 +10,7 @@
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_types.h"
 #include "kova_pal_debug_os.h"
+#include "rt_alloc_alignment.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -413,7 +414,7 @@ void *kova_task_frame_alloc_checked(keel_task_ctx_t *ctx, size_t bytes, uint32_t
     size_t minimum = bytes ? bytes : 1;
     void *slot = keel_task_ctx_inline_frame(ctx);
     if (slot && !ctx->inline_frame_in_use && minimum <= KEEL_TASK_INLINE_FRAME_BYTES &&
-        (uintptr_t)slot % _Alignof(max_align_t) == 0) {
+        (uintptr_t)slot % KOVA_MALLOC_ALIGNMENT == 0) {
         size_t n = (minimum + 15) & ~(size_t)15;
         if (!kova_frame_delta(g, n, true, true))
             return NULL;

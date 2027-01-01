@@ -1,5 +1,16 @@
 #include "rt_sched_mail.h"
 #include "rt_sched_sysmon.h"
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
+static inline void kova_inbox_inc_u64(uint64_t* p) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedIncrement64((volatile long long*)p);
+#else
+    __atomic_fetch_add(p, 1, __ATOMIC_RELAXED);
+#endif
+}
 
 /* Publishers only set READY. CLAIMED protects the single consumer cursor,
  * including when a thief assists a worker blocked inside user code. */
@@ -60,7 +71,7 @@ static ws_worker_t* target(ready_sched_t* s, keel_sl_task_layout_t* task,
     }
     ws_worker_t* w = &s->workers[preferred];
     if (spill && preferred == alt)
-        __atomic_fetch_add(&w->completion_inbox.spill_count, 1, __ATOMIC_RELAXED);
+        kova_inbox_inc_u64(&w->completion_inbox.spill_count);
     return w;
 }
 
@@ -78,7 +89,7 @@ bool kova_completion_route(ready_sched_t* s, keel_sl_task_layout_t* task) {
     if (hot && !hot->ready_since_ns) hot->ready_since_ns = keel_monotonic_now_ns();
     kova_completion_inbox_t* q = &w->completion_inbox;
     atomic_fetch_add_explicit(&q->depth, 1, memory_order_relaxed);
-    __atomic_fetch_add(&q->published, 1, __ATOMIC_RELAXED);
+    kova_inbox_inc_u64(&q->published);
     uintptr_t link = (uintptr_t)&task->mail_next;
     atomic_store_explicit(&task->mail_next, 0, memory_order_relaxed);
     uintptr_t prev = atomic_exchange_explicit(&q->incoming, link, memory_order_acq_rel);
