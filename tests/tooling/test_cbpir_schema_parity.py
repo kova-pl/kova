@@ -6,7 +6,6 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -61,6 +60,9 @@ class CbpirSchemaParityTests(unittest.TestCase):
             [s["stride"] for s in sections],
             [1, 16, 32, 16, 16, 32, 48, 48, 24, 32, 4, 16, 8, 8],
         )
+        # Primitive sections declare explicit element_type matching stride.
+        self.assertEqual(sections[0]["element_type"], "u8")
+        self.assertEqual(sections[10]["element_type"], "u32")
 
         opcodes = self.schema["opcodes"]
         self.assertEqual(len(opcodes), 118)
@@ -82,25 +84,45 @@ class CbpirSchemaParityTests(unittest.TestCase):
     def test_opcode_and_section_parity_across_kova_and_cpp(self) -> None:
         for sec in self.schema["sections"]:
             self.assertIn(f'pub const {sec["name"]}: u32 = {sec["id"]}', self.kova)
-            self.assertIn(f'{sec["name"]} = {sec["id"]}u', self.cpp)
+            self.assertIn(f'    {sec["name"]} = {sec["id"]}u,', self.cpp)
         for op in self.schema["opcodes"]:
             self.assertIn(f'pub const {op["name"]}: u16 = {op["id"]}', self.kova)
-            self.assertIn(f'{op["name"]} = {op["id"]}u', self.cpp)
+            self.assertIn(f'    {op["name"]} = {op["id"]}u,', self.cpp)
         self.assertIn("pub const CBPIR_OP_COUNT: u16 = 118", self.kova)
-        self.assertIn("CBPIR_OP_COUNT = 118u", self.cpp)
+        self.assertIn("    CBPIR_OP_COUNT = 118u,", self.cpp)
 
-    def test_record_offsets_and_static_asserts_parity(self) -> None:
+    def test_record_offsets_and_standalone_static_asserts_parity(self) -> None:
         for rec in self.schema["records"]:
             rname = rec["name"]
             pfx = rec["prefix"]
             self.assertIn(f"pub const CBPIR_{pfx}_SIZE: i64 = {rec['size']}", self.kova)
-            self.assertIn(f"static_assert(sizeof({rname}) == {rec['size']}", self.cpp)
+            self.assertIn(f"static_assert(sizeof({rname}) == {rec['size']});", self.cpp)
             for field in rec["fields"]:
                 const_name = f"CBPIR_{pfx}_OFF_{field['name'].upper()}"
                 self.assertIn(f"pub const {const_name}: i64 = {field['offset']}", self.kova)
-                self.assertIn(f"offsetof({rname}, {field['name']}) == {field['offset']}", self.cpp)
+                self.assertIn(
+                    f"static_assert(offsetof({rname}, {field['name']}) == {field['offset']});",
+                    self.cpp,
+                )
+
+    def test_generated_cpp_multiline_readability_and_helpers(self) -> None:
+        b = self.cpp.index(gen.CPP_BEGIN)
+        e = self.cpp.index(gen.CPP_END)
+        block = self.cpp[b : e + len(gen.CPP_END)]
+        for lineno, line in enumerate(block.splitlines(), 1):
+            limit = 132 if "CBPIR_SCHEMA_FINGERPRINT_HEX" in line else 110
+            self.assertLessEqual(len(line), limit, f"packed/long generated C++ line {lineno}: {line!r}")
+            self.assertNotIn("&&", line, f"compound static_assert on line {lineno}: {line!r}")
+        for suf in (
+            "$sl_init_in_place", "$sl_raw_init", "$sl_sync_thunk",
+            "$sl_destroy", "$sl_resume", "$sl_vinit", "$sl_init",
+        ):
+            self.assertIn(f'"{suf}"', self.kova)
+            self.assertIn(f'"{suf}"', self.cpp)
 
     def test_direct_cbpir_consumes_schema_constants(self) -> None:
+        self.assertIn(gen.DIRECT_BEGIN, self.direct)
+        self.assertIn(gen.DIRECT_END, self.direct)
         required = (
             "CBPIR_HDR_OFF_MAGIC",
             "CBPIR_HDR_OFF_VERSION",
@@ -126,16 +148,38 @@ class CbpirSchemaParityTests(unittest.TestCase):
         )
         for name in required:
             self.assertIn(name, self.direct, f"direct_cbpir.kova missing {name}")
-        # Confirm open_raw no longer uses hardcoded raw_u16(base, 4) / raw_u32(base, 0) / 64 + i * 24
         self.assertNotIn("raw_u32(base, 0)", self.direct)
         self.assertNotIn("raw_u16(base, 4)", self.direct)
         self.assertNotIn("let at = 64 + i * 24", self.direct)
+
+    def test_cross_language_flag_mask_mutation(self) -> None:
+        mutated = copy.deepcopy(self.schema)
+        for fentry in mutated["flags"]["func_effect_bits"]["fields"]:
+            if fentry["name"] == "CBPIR_SL_ROLE_MASK":
+                fentry["value"] = 0x3000000000000000
+        for fentry in mutated["flags"]["inst_flags"]["fields"]:
+            if fentry["name"] == "CBPIR_IF_ATOMIC_ORD_MASK":
+                fentry["value"] = 0x0018
+        for dentry in mutated["flags"]["func_flags"]["derived_masks"]:
+            if dentry["name"] == "CBPIR_FN_MV_TARGET_MASK":
+                dentry["value"] = 0x3F000000
+        self.assertEqual(gen.validate_schema(mutated), [])
+        digest, fp64 = gen.compute_fingerprint(mutated)
+        kova_out = gen.render_kova(mutated, digest, fp64)
+        cpp_out = gen.render_cpp(mutated, digest, fp64)
+        self.assertIn("pub const CBPIR_SL_ROLE_MASK: u64 = 0x3000000000000000", kova_out)
+        self.assertIn("inline constexpr uint64_t CBPIR_SL_ROLE_MASK = 0x3000000000000000ull;", cpp_out)
+        self.assertIn("pub const CBPIR_IF_ATOMIC_ORD_MASK: u16 = 0x0018", kova_out)
+        self.assertIn("inline constexpr uint16_t CBPIR_IF_ATOMIC_ORD_MASK = 0x0018u;", cpp_out)
+        self.assertIn("pub const CBPIR_FN_MV_TARGET_MASK: u32 = 0x3f000000", kova_out)
+        self.assertIn("inline constexpr uint32_t CBPIR_FN_MV_TARGET_MASK = 0x3f000000u;", cpp_out)
 
     def test_negative_drift_detection_kova(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             kova_copy = tmp / "cbpir_format.kova"
             cpp_copy = tmp / "cbpir_wire.h"
+            direct_copy = tmp / "direct_cbpir.kova"
             mutated = self.kova.replace(
                 "pub const CBPIR_OP_ADD: u16 = 7",
                 "pub const CBPIR_OP_ADD: u16 = 99",
@@ -144,9 +188,10 @@ class CbpirSchemaParityTests(unittest.TestCase):
             self.assertNotEqual(mutated, self.kova)
             kova_copy.write_text(mutated, encoding="utf-8")
             cpp_copy.write_text(self.cpp, encoding="utf-8")
+            direct_copy.write_text(self.direct, encoding="utf-8")
             proc = subprocess.run(
                 [sys.executable, "-B", str(GEN_SCRIPT), "--check",
-                 "--kova", str(kova_copy), "--cpp", str(cpp_copy)],
+                 "--kova", str(kova_copy), "--cpp", str(cpp_copy), "--direct", str(direct_copy)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -159,17 +204,44 @@ class CbpirSchemaParityTests(unittest.TestCase):
             tmp = Path(td)
             kova_copy = tmp / "cbpir_format.kova"
             cpp_copy = tmp / "cbpir_wire.h"
+            direct_copy = tmp / "direct_cbpir.kova"
             mutated = self.cpp.replace(
-                "offsetof(CbpirInst, op2) == 20",
-                "offsetof(CbpirInst, op2) == 24",
+                "static_assert(offsetof(CbpirInst, op2) == 20);",
+                "static_assert(offsetof(CbpirInst, op2) == 24);",
                 1,
             )
             self.assertNotEqual(mutated, self.cpp)
             kova_copy.write_text(self.kova, encoding="utf-8")
             cpp_copy.write_text(mutated, encoding="utf-8")
+            direct_copy.write_text(self.direct, encoding="utf-8")
             proc = subprocess.run(
                 [sys.executable, "-B", str(GEN_SCRIPT), "--check",
-                 "--kova", str(kova_copy), "--cpp", str(cpp_copy)],
+                 "--kova", str(kova_copy), "--cpp", str(cpp_copy), "--direct", str(direct_copy)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("FAILED", proc.stderr)
+
+    def test_negative_drift_detection_direct(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            kova_copy = tmp / "cbpir_format.kova"
+            cpp_copy = tmp / "cbpir_wire.h"
+            direct_copy = tmp / "direct_cbpir.kova"
+            mutated = self.direct.replace(
+                "op2: raw_u32(self.base, at + CBPIR_INST_OFF_OP2),",
+                "op2: raw_u32(self.base, at + CBPIR_INST_OFF_OP1),",
+                1,
+            )
+            self.assertNotEqual(mutated, self.direct)
+            kova_copy.write_text(self.kova, encoding="utf-8")
+            cpp_copy.write_text(self.cpp, encoding="utf-8")
+            direct_copy.write_text(mutated, encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-B", str(GEN_SCRIPT), "--check",
+                 "--kova", str(kova_copy), "--cpp", str(cpp_copy), "--direct", str(direct_copy)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -183,6 +255,16 @@ class CbpirSchemaParityTests(unittest.TestCase):
         errs = gen.validate_schema(bad_stride)
         self.assertTrue(any("stride" in e for e in errs), errs)
 
+        bad_prim_stride = copy.deepcopy(self.schema)
+        bad_prim_stride["sections"][10]["stride"] = 1  # EXTRAU32TAB u32 mismatch
+        errs = gen.validate_schema(bad_prim_stride)
+        self.assertTrue(any("sizeof(u32)" in e for e in errs), errs)
+
+        bad_blake3 = copy.deepcopy(self.schema)
+        bad_blake3["wire_format"]["blake3_offset"] = 36  # overlaps entry_fn_id
+        errs = gen.validate_schema(bad_blake3)
+        self.assertTrue(any("blake3_offset" in e for e in errs), errs)
+
         bad_op = copy.deepcopy(self.schema)
         bad_op["opcodes"][10]["id"] = 9  # Duplicate opcode ID
         errs = gen.validate_schema(bad_op)
@@ -194,15 +276,6 @@ class CbpirSchemaParityTests(unittest.TestCase):
         new_digest, new_fp64 = gen.compute_fingerprint(changed)
         self.assertNotEqual(new_digest, self.digest)
         self.assertNotEqual(new_fp64, self.fp64)
-
-    def test_cpp_wire_header_reduced_and_helpers_preserved(self) -> None:
-        self.assertLessEqual(len(self.cpp.splitlines()), 903)
-        for suf in (
-            "$sl_init_in_place", "$sl_raw_init", "$sl_sync_thunk",
-            "$sl_destroy", "$sl_resume", "$sl_vinit", "$sl_init",
-        ):
-            self.assertIn(f'"{suf}"', self.kova)
-            self.assertIn(f'"{suf}"', self.cpp)
 
 
 if __name__ == "__main__":

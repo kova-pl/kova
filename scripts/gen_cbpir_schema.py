@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Generate and verify CBPIR v1 wire schema constants & POD layouts from one JSON spec.
+"""Generate and verify CBPIR v1 wire schema constants, POD layouts, and Direct decoders.
 
 Single declarative source of truth: compiler/pir/cbpir_schema.json
 Generated marked sections:
   - compiler/pir/cbpir_format.kova
   - compiler/backend/llvm/bridge/cbpir_wire.h
+  - compiler/direct_common/direct_cbpir.kova
 
 Usage:
   python3 -B scripts/gen_cbpir_schema.py            # regenerate marked sections
@@ -25,11 +26,14 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCHEMA = ROOT / "compiler/pir/cbpir_schema.json"
 DEFAULT_KOVA = ROOT / "compiler/pir/cbpir_format.kova"
 DEFAULT_CPP = ROOT / "compiler/backend/llvm/bridge/cbpir_wire.h"
+DEFAULT_DIRECT = ROOT / "compiler/direct_common/direct_cbpir.kova"
 
 KOVA_BEGIN = "// BEGIN GENERATED CBPIR SCHEMA"
 KOVA_END = "// END GENERATED CBPIR SCHEMA"
 CPP_BEGIN = "/* BEGIN GENERATED CBPIR SCHEMA */"
 CPP_END = "/* END GENERATED CBPIR SCHEMA */"
+DIRECT_BEGIN = "    // BEGIN GENERATED CBPIR DIRECT DECODERS"
+DIRECT_END = "    // END GENERATED CBPIR DIRECT DECODERS"
 
 INT_WIDTHS = {"u8": 8, "u16": 16, "u32": 32, "u64": 64}
 CPP_TYPES = {"u8": "uint8_t", "u16": "uint16_t", "u32": "uint32_t", "u64": "uint64_t"}
@@ -128,8 +132,23 @@ def validate_schema(schema: dict) -> list[str]:
         if max_field_align != ralign:
             errors.append(f"{rname}: natural align {max_field_align} != declared align {ralign}")
 
-    if "CbpirHeader" in rec_by_name and rec_by_name["CbpirHeader"]["size"] != header_size:
-        errors.append("CbpirHeader size mismatch with wire_format.header_size")
+    if "CbpirHeader" in rec_by_name:
+        hdr = rec_by_name["CbpirHeader"]
+        if hdr["size"] != header_size:
+            errors.append("CbpirHeader size mismatch with wire_format.header_size")
+        hdr_fields = {f["name"]: f for f in hdr.get("fields", [])}
+        b3 = hdr_fields.get("blake3")
+        if b3 is None:
+            errors.append("CbpirHeader missing blake3 field")
+        else:
+            if blake3_off != b3["offset"]:
+                errors.append(
+                    f"wire_format.blake3_offset {blake3_off} != CbpirHeader.blake3.offset {b3['offset']}"
+                )
+            if blake3_len != b3["size"]:
+                errors.append(
+                    f"wire_format.blake3_len {blake3_len} != CbpirHeader.blake3.size {b3['size']}"
+                )
     if "CbpirSectionDir" in rec_by_name and rec_by_name["CbpirSectionDir"]["size"] != dir_entry_size:
         errors.append("CbpirSectionDir size mismatch with wire_format.dir_entry_size")
 
@@ -143,13 +162,27 @@ def validate_schema(schema: dict) -> list[str]:
         if stride <= 0:
             errors.append(f"section {sec['name']}: invalid stride {stride}")
         rec_name = sec.get("record")
-        if rec_name is not None:
+        elem_type = sec.get("element_type")
+        if rec_name is not None and elem_type is not None:
+            errors.append(f"section {sec['name']}: must specify record or element_type, not both")
+        elif rec_name is not None:
             if rec_name not in rec_by_name:
                 errors.append(f"section {sec['name']}: unknown record {rec_name}")
             elif rec_by_name[rec_name]["size"] != stride:
                 errors.append(
                     f"section {sec['name']}: stride {stride} != {rec_name}.size {rec_by_name[rec_name]['size']}"
                 )
+        elif elem_type is not None:
+            if elem_type not in INT_WIDTHS:
+                errors.append(f"section {sec['name']}: unknown element_type {elem_type!r}")
+            else:
+                elem_bytes = INT_WIDTHS[elem_type] // 8
+                if stride != elem_bytes:
+                    errors.append(
+                        f"section {sec['name']}: stride {stride} != sizeof({elem_type}) {elem_bytes}"
+                    )
+        else:
+            errors.append(f"section {sec['name']}: must specify either record or element_type")
 
     opcodes = schema.get("opcodes", [])
     op_count = schema.get("opcode_count", -1)
@@ -201,9 +234,12 @@ def validate_schema(schema: dict) -> list[str]:
                 bits_by_target[tgt][bit] = entry["name"]
             all_values[entry["name"]] = 1 << bit
         for fentry in gspec.get("fields", []):
-            all_values[fentry["name"]] = fentry["value"]
+            fval = fentry["value"]
+            if not (0 <= fval < (1 << width)):
+                errors.append(f"flag {gname}.{fentry['name']}: value {fval} exceeds {gspec['type']}")
+            all_values[fentry["name"]] = fval
         for dentry in gspec.get("derived_masks", []):
-            if dentry["value"] >= (1 << width):
+            if not (0 <= dentry["value"] < (1 << width)):
                 errors.append(f"flag {gname}.{dentry['name']}: mask exceeds {gspec['type']}")
         for aentry in gspec.get("aliases", []):
             tgt = aentry["target"]
@@ -252,20 +288,18 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
         f'pub const CBPIR_BLAKE3_OFFSET: i64 = {wf["blake3_offset"]}',
         f'pub const CBPIR_BLAKE3_LEN: i64 = {wf["blake3_len"]}',
         "",
-        "// Section Directory Kinds (1..14) & 0-based Indices",
+        "// Section Directory Kinds (1..14)",
     ]
     for sec in sections:
         lines.append(f'pub const {sec["name"]}: u32 = {sec["id"]}')
     lines.append("")
     lines.append(f'pub const CBPIR_SECTION_STRIDES: [{len(sections)}]i64 = [{strides_csv}]')
     lines.append("")
-    # Group indices by stride for compact, exact branch chain
     by_stride: dict[int, list[int]] = {}
     for idx, sec in enumerate(sections):
         by_stride.setdefault(sec["stride"], []).append(idx)
     lines.append("pub fn cbpir_section_stride(idx: i64) -> i64 {")
     ordered = sorted(by_stride.items(), key=lambda kv: (-len(kv[1]), kv[0]))
-    # Keep last group as fallback return
     for stride, idxs in ordered[:-1]:
         cond = " || ".join(f"idx == {i}" for i in idxs)
         lines.append(f"    if {cond} {{ return {stride} }}")
@@ -273,20 +307,15 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
     lines.append("}")
     lines.append("")
 
-    # Flags: module
     flags = schema["flags"]
-    for gname, title in [
-        ("module_flags", "Module Flags (CbpirHeader.module_flags)"),
-    ]:
-        gs = flags[gname]
-        lines.append(f"// {title}")
-        for b in gs["bits"]:
-            if "kova" in b.get("emit", ["kova", "cpp"]):
-                lines.append(f'pub const {b["name"]}: {gs["type"]} = {_fmt_hex(1 << b["bit"], gs["type"])}')
-        lines.append(f'pub const {gs["mask_name"]}: {gs["type"]} = {_fmt_hex(_flag_group_mask(gs), gs["type"])}')
-        lines.append("")
+    gs = flags["module_flags"]
+    lines.append("// Module Flags (CbpirHeader.module_flags)")
+    for b in gs["bits"]:
+        if "kova" in b.get("emit", ["kova", "cpp"]):
+            lines.append(f'pub const {b["name"]}: {gs["type"]} = {_fmt_hex(1 << b["bit"], gs["type"])}')
+    lines.append(f'pub const {gs["mask_name"]}: {gs["type"]} = {_fmt_hex(_flag_group_mask(gs), gs["type"])}')
+    lines.append("")
 
-    # Type kinds
     tk = schema["enums"]["type_kind"]
     lines.append(f'// Type Kinds (CbpirType.kind — {tk["type"]})')
     for e in tk["values"]:
@@ -294,7 +323,6 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
     lines.append(f'pub const {tk["count_name"]}: {tk["type"]} = {tk["count"]}')
     lines.append("")
 
-    # Type flags, Field flags
     for gname, title in [
         ("type_flags", "Type Flags (CbpirType.flags — u8)"),
         ("field_flags", "Field Flags (CbpirField.flags)"),
@@ -309,7 +337,6 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
         lines.append(f'pub const {gs["mask_name"]}: {gs["type"]} = {_fmt_hex(_flag_group_mask(gs), gs["type"])}')
         lines.append("")
 
-    # Global kinds & flags
     gk = schema["enums"]["global_kind"]
     lines.append("// Global Kinds & Flags")
     for e in gk["values"]:
@@ -321,14 +348,13 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
     lines.append(f'pub const {gf["mask_name"]}: {gf["type"]} = {_fmt_hex(_flag_group_mask(gf), gf["type"])}')
     lines.append("")
 
-    # Function flags & effect bits & sl_role
     ff = flags["func_flags"]
     lines.append("// Function Declaration Flags (CbpirFuncDecl.flags)")
     for b in ff["bits"]:
         if "kova" in b.get("emit", ["kova", "cpp"]):
             lines.append(f'pub const {b["name"]}: {ff["type"]} = {_fmt_hex(1 << b["bit"], ff["type"])}')
     for dm in ff.get("derived_masks", []):
-        lines.append(f'pub const {dm["name"]}: {ff["type"]} = 0x{dm["value"]:0{dm["width"]}X}')
+        lines.append(f'pub const {dm["name"]}: {ff["type"]} = {_fmt_hex(dm["value"], ff["type"])}')
     lines.append(f'pub const {ff["mask_name"]}: {ff["type"]} = {_fmt_hex(_flag_group_mask(ff), ff["type"])}')
     fe = flags["func_effect_bits"]
     for b in fe["bits"]:
@@ -343,7 +369,6 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
         lines.append(f'pub const {e["name"]}: {slr["type"]} = {e["value"]}')
     lines.append("")
 
-    # Block flags
     bf = flags["block_flags"]
     lines.append("// Block Flags (CbpirBlock.flags)")
     for b in bf["bits"]:
@@ -351,7 +376,6 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
     lines.append(f'pub const {bf["mask_name"]}: {bf["type"]} = {_fmt_hex(_flag_group_mask(bf), bf["type"])}')
     lines.append("")
 
-    # Opcodes (0..117)
     lines.append("// ---------------------------------------------------------------------------")
     lines.append(f'// Dense Numeric Opcodes (0..{schema["opcode_count"] - 1} — ZERO string opcodes!)')
     lines.append("// ---------------------------------------------------------------------------")
@@ -372,7 +396,6 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
             lines.append(f'pub const {e["name"]}: {simd.get("kova_type", simd["type"])} = {e["value"]}')
     lines.append("")
 
-    # Instruction flags
     instf = flags["inst_flags"]
     lines.append("// Instruction Flags (CbpirInst.flags — u16)")
     for b in instf["bits"]:
@@ -387,7 +410,6 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
     lines.append(f'pub const {instf["mask_name"]}: {instf["type"]} = {_fmt_hex(_flag_group_mask(instf), instf["type"])}')
     lines.append("")
 
-    # Sub-opcode enums
     lines.append("// Sub-opcode / Modifier Constants")
     for ename in [
         "atomic_ord", "atomic_rmw_op", "intop_kind", "update_op", "wrap_kind",
@@ -398,7 +420,6 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
             lines.append(f'pub const {e["name"]}: {es["type"]} = {e["value"]}')
         lines.append("")
 
-    # Wire record layout constants (strides & byte offsets for zero-magic-number decoders)
     lines.append("// ---------------------------------------------------------------------------")
     lines.append("// Generated Wire Record Sizes & Field Byte Offsets")
     lines.append("// ---------------------------------------------------------------------------")
@@ -409,7 +430,6 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
             lines.append(f'pub const CBPIR_{pfx}_OFF_{f["name"].upper()}: i64 = {f["offset"]}')
         lines.append("")
 
-    # Fixed-stride @repr(.c) structs
     lines.append("// ---------------------------------------------------------------------------")
     lines.append("// Fixed-Stride @repr(.c) Wire Records (Byte-Identical to cbpir_wire.h)")
     lines.append("// ---------------------------------------------------------------------------")
@@ -421,31 +441,22 @@ def render_kova(schema: dict, digest: str, fp64: int) -> str:
         lines.append("}")
         lines.append("")
 
-    # Trim trailing blank line before END marker
     while lines and lines[-1] == "":
         lines.pop()
     lines.append(KOVA_END)
     return "\n".join(lines)
 
 
-def _cpp_enum_lines(ename: str, underlying: str, entries: list[tuple[str, str]], per_line: int = 4) -> list[str]:
+def _cpp_enum(ename: str, underlying: str, entries: list[tuple[str, str]]) -> list[str]:
     out = [f"enum {ename} : {underlying} {{"]
-    for i in range(0, len(entries), per_line):
-        chunk = ", ".join(f"{n} = {v}" for n, v in entries[i : i + per_line])
-        out.append(f"    {chunk},")
+    for name, val in entries:
+        out.append(f"    {name} = {val},")
     out.append("};")
     return out
 
 
-def _cpp_flag_consts(ctype: str, entries: list[tuple[str, str]], per_line: int = 3) -> list[str]:
-    out: list[str] = []
-    for i in range(0, len(entries), per_line):
-        chunk = ", ".join(f"{n} = {v}" for n, v in entries[i : i + per_line])
-        out.append(f"inline constexpr {ctype} {chunk};")
-    return out
-
-
 def render_cpp(schema: dict, digest: str, fp64: int) -> str:
+    """Render idiomatic, readable multiline C++20 declarations from cbpir_schema.json."""
     wf = schema["wire_format"]
     sections = schema["sections"]
     flags = schema["flags"]
@@ -456,124 +467,197 @@ def render_cpp(schema: dict, digest: str, fp64: int) -> str:
         "// Do NOT edit by hand. Regenerate with: python3 -B scripts/gen_cbpir_schema.py",
         f'inline constexpr const char *CBPIR_SCHEMA_FINGERPRINT_HEX = "{digest}";',
         f"inline constexpr uint64_t CBPIR_SCHEMA_FINGERPRINT_U64 = UINT64_C(0x{fp64:016x});",
-        f'inline constexpr uint32_t CBPIR_MAGIC = {wf["magic_hex"]}u, CBPIR_SECTION_COUNT = {wf["section_count"]}u, CBPIR_DIR_ENTRY_SIZE = {wf["dir_entry_size"]}u, CBPIR_NONE = 0x{wf["none_sentinel"]:08X}u;',
-        f'inline constexpr uint16_t CBPIR_VERSION = {wf["version"]}u, CBPIR_HEADER_SIZE = {wf["header_size"]}u;',
-        "inline constexpr uint32_t CBPIR_PAYLOAD_OFFSET = CBPIR_HEADER_SIZE + CBPIR_SECTION_COUNT * CBPIR_DIR_ENTRY_SIZE;",
+        f'inline constexpr uint32_t CBPIR_MAGIC = {wf["magic_hex"]}u;',
+        f'inline constexpr uint16_t CBPIR_VERSION = {wf["version"]}u;',
+        f'inline constexpr uint16_t CBPIR_HEADER_SIZE = {wf["header_size"]}u;',
+        f'inline constexpr uint32_t CBPIR_SECTION_COUNT = {wf["section_count"]}u;',
+        f'inline constexpr uint32_t CBPIR_DIR_ENTRY_SIZE = {wf["dir_entry_size"]}u;',
+        "inline constexpr uint32_t CBPIR_PAYLOAD_OFFSET =",
+        "    CBPIR_HEADER_SIZE + CBPIR_SECTION_COUNT * CBPIR_DIR_ENTRY_SIZE;",
+        f'inline constexpr uint32_t CBPIR_NONE = 0x{wf["none_sentinel"]:08X}u;',
     ]
-    # Sections + strides
+
     sec_entries = [(s["name"], f'{s["id"]}u') for s in sections]
-    lines.extend(_cpp_enum_lines("CbpirSectionKind", "uint32_t", sec_entries, per_line=3))
+    lines.extend(_cpp_enum("CbpirSectionKind", "uint32_t", sec_entries))
     strides_csv = ", ".join(f'{s["stride"]}u' for s in sections)
-    lines.append(f"inline constexpr uint32_t CBPIR_SECTION_STRIDES[CBPIR_SECTION_COUNT] = {{{strides_csv}}};")
+    lines.append("inline constexpr uint32_t CBPIR_SECTION_STRIDES[CBPIR_SECTION_COUNT] = {")
+    lines.append(f"    {strides_csv},")
+    lines.append("};")
 
-    # Module flags
     mf = flags["module_flags"]
-    lines.extend(_cpp_flag_consts("uint32_t", [
-        *[(b["name"], f'1u << {b["bit"]}') for b in mf["bits"]],
-        (mf["mask_name"], f'{_fmt_hex(_flag_group_mask(mf), "u32")}u'),
-    ], per_line=3))
+    for b in mf["bits"]:
+        lines.append(f'inline constexpr uint32_t {b["name"]} = 1u << {b["bit"]};')
+    lines.append(f'inline constexpr uint32_t {mf["mask_name"]} = {_fmt_hex(_flag_group_mask(mf), "u32")}u;')
 
-    # Type kinds & flags
     tk = enums["type_kind"]
     tk_entries = [(e["name"], f'{e["value"]}u') for e in tk["values"]] + [(tk["count_name"], f'{tk["count"]}u')]
-    lines.extend(_cpp_enum_lines(tk["cpp_name"], CPP_TYPES[tk["type"]], tk_entries, per_line=5))
+    lines.extend(_cpp_enum(tk["cpp_name"], CPP_TYPES[tk["type"]], tk_entries))
     tf = flags["type_flags"]
-    lines.extend(_cpp_flag_consts("uint8_t", [
-        *[(b["name"], f'1u << {b["bit"]}') for b in tf["bits"]],
-        (tf["mask_name"], f'{_fmt_hex(_flag_group_mask(tf), "u8")}u'),
-    ], per_line=4))
+    for b in tf["bits"]:
+        lines.append(f'inline constexpr uint8_t {b["name"]} = 1u << {b["bit"]};')
+    lines.append(f'inline constexpr uint8_t {tf["mask_name"]} = {_fmt_hex(_flag_group_mask(tf), "u8")}u;')
 
-    # Field flags
     fdf = flags["field_flags"]
-    lines.extend(_cpp_flag_consts("uint32_t", [
-        *[(b["name"], f'1u << {b["bit"]}') for b in fdf["bits"]],
-        (fdf["mask_name"], f'{_fmt_hex(_flag_group_mask(fdf), "u32")}u'),
-    ], per_line=3))
+    for b in fdf["bits"]:
+        lines.append(f'inline constexpr uint32_t {b["name"]} = 1u << {b["bit"]};')
+    lines.append(f'inline constexpr uint32_t {fdf["mask_name"]} = {_fmt_hex(_flag_group_mask(fdf), "u32")}u;')
 
-    # Global kinds & flags
     gk = enums["global_kind"]
-    lines.extend(_cpp_enum_lines(gk["cpp_name"], CPP_TYPES[gk["type"]], [(e["name"], f'{e["value"]}u') for e in gk["values"]], per_line=6))
+    lines.extend(_cpp_enum(gk["cpp_name"], CPP_TYPES[gk["type"]], [(e["name"], f'{e["value"]}u') for e in gk["values"]]))
     gf = flags["global_flags"]
-    lines.extend(_cpp_flag_consts("uint8_t", [
-        *[(b["name"], f'1u << {b["bit"]}') for b in gf["bits"]],
-        (gf["mask_name"], f'{_fmt_hex(_flag_group_mask(gf), "u8")}u'),
-    ], per_line=4))
+    for b in gf["bits"]:
+        lines.append(f'inline constexpr uint8_t {b["name"]} = 1u << {b["bit"]};')
+    lines.append(f'inline constexpr uint8_t {gf["mask_name"]} = {_fmt_hex(_flag_group_mask(gf), "u8")}u;')
 
-    # Func flags & effect bits & SlRole
     ff = flags["func_flags"]
-    ff_entries = [
-        (b["name"], f'1u << {b["bit"]}')
-        for b in ff["bits"] if "cpp" in b.get("emit", ["kova", "cpp"])
-    ]
+    for b in ff["bits"]:
+        if "cpp" in b.get("emit", ["kova", "cpp"]):
+            lines.append(f'inline constexpr uint32_t {b["name"]} = 1u << {b["bit"]};')
     for dm in ff.get("derived_masks", []):
-        ff_entries.append((dm["name"], "127u << 24" if dm["value"] == 0x7F000000 else f'0x{dm["value"]:08x}u'))
-    ff_entries.append((ff["mask_name"], f'{_fmt_hex(_flag_group_mask(ff), "u32")}u'))
-    lines.extend(_cpp_flag_consts("uint32_t", ff_entries, per_line=4))
+        lines.append(f'inline constexpr uint32_t {dm["name"]} = {_fmt_hex(dm["value"], ff["type"])}u;')
+    lines.append(f'inline constexpr uint32_t {ff["mask_name"]} = {_fmt_hex(_flag_group_mask(ff), "u32")}u;')
 
     fe = flags["func_effect_bits"]
-    fe_entries = [
-        (b["name"], f'1ull << {b["bit"]}')
-        for b in fe["bits"] if "cpp" in b.get("emit", ["kova", "cpp"])
-    ]
+    for b in fe["bits"]:
+        if "cpp" in b.get("emit", ["kova", "cpp"]):
+            lines.append(f'inline constexpr uint64_t {b["name"]} = 1ull << {b["bit"]};')
     for fld in fe.get("fields", []):
-        val_str = f'{fld["value"]}u' if fld["name"].endswith("_SHIFT") else "7ull << 60"
-        fe_entries.append((fld["name"], val_str))
-    lines.extend(_cpp_flag_consts("uint64_t", fe_entries, per_line=2))
+        if fld["name"].endswith("_SHIFT"):
+            lines.append(f'inline constexpr uint64_t {fld["name"]} = {fld["value"]}u;')
+        else:
+            lines.append(f'inline constexpr uint64_t {fld["name"]} = {_fmt_hex(fld["value"], fe["type"])}ull;')
     slr = enums["sl_role"]
-    lines.extend(_cpp_enum_lines(slr["cpp_name"], CPP_TYPES[slr["type"]], [(e["name"], f'{e["value"]}u') for e in slr["values"]], per_line=4))
+    lines.extend(_cpp_enum(slr["cpp_name"], CPP_TYPES[slr["type"]], [(e["name"], f'{e["value"]}u') for e in slr["values"]]))
 
-    # Block flags
     bf = flags["block_flags"]
-    lines.extend(_cpp_flag_consts("uint32_t", [
-        *[(b["name"], f'1u << {b["bit"]}') for b in bf["bits"]],
-        (bf["mask_name"], f'{_fmt_hex(_flag_group_mask(bf), "u32")}u'),
-    ], per_line=4))
+    for b in bf["bits"]:
+        lines.append(f'inline constexpr uint32_t {b["name"]} = 1u << {b["bit"]};')
+    lines.append(f'inline constexpr uint32_t {bf["mask_name"]} = {_fmt_hex(_flag_group_mask(bf), "u32")}u;')
 
-    # Opcodes (0..117)
     op_entries = [(o["name"], f'{o["id"]}u') for o in schema["opcodes"]] + [(schema["opcode_count_name"], f'{schema["opcode_count"]}u')]
-    lines.extend(_cpp_enum_lines("CbpirOpcode", "uint16_t", op_entries, per_line=4))
+    lines.extend(_cpp_enum("CbpirOpcode", "uint16_t", op_entries))
 
-    # Sub-op enums
     for ename in [
         "simd_op", "atomic_ord", "atomic_rmw_op", "intop_kind", "update_op",
         "wrap_kind", "pattern_kind", "box_op", "chan_op", "mem_op", "const_sub_kind", "extra_tag",
     ]:
         es = enums[ename]
-        lines.extend(_cpp_enum_lines(es["cpp_name"], CPP_TYPES[es["type"]], [(e["name"], f'{e["value"]}u') for e in es["values"]], per_line=5))
+        lines.extend(_cpp_enum(es["cpp_name"], CPP_TYPES[es["type"]], [(e["name"], f'{e["value"]}u') for e in es["values"]]))
 
-    # Instruction flags
     instf = flags["inst_flags"]
-    if_entries = [
-        (b["name"], f'1u << {b["bit"]}')
-        for b in instf["bits"] if "cpp" in b.get("emit", ["kova", "cpp"])
-    ]
+    for b in instf["bits"]:
+        if "cpp" in b.get("emit", ["kova", "cpp"]):
+            lines.append(f'inline constexpr uint16_t {b["name"]} = 1u << {b["bit"]};')
     for fld in instf.get("fields", []):
-        val_str = f'{fld["value"]}u' if fld.get("decimal") else "0x7u << 3"
-        if_entries.append((fld["name"], val_str))
+        if fld.get("decimal"):
+            lines.append(f'inline constexpr uint16_t {fld["name"]} = {fld["value"]}u;')
+        else:
+            lines.append(f'inline constexpr uint16_t {fld["name"]} = {_fmt_hex(fld["value"], instf["type"])}u;')
     for al in instf.get("aliases", []):
         if "cpp" in al.get("emit", ["kova", "cpp"]):
-            if_entries.append((al["name"], al["target"]))
-    if_entries.append((instf["mask_name"], f'{_fmt_hex(_flag_group_mask(instf), "u16")}u'))
-    lines.extend(_cpp_flag_consts("uint16_t", if_entries, per_line=4))
+            lines.append(f'inline constexpr uint16_t {al["name"]} = {al["target"]};')
+    lines.append(f'inline constexpr uint16_t {instf["mask_name"]} = {_fmt_hex(_flag_group_mask(instf), "u16")}u;')
 
-    # Fixed-stride POD structs + compile-time sizeof/offsetof assertions
     for rec in schema["records"]:
         rname = rec["name"]
-        f_decls = []
-        off_checks = []
+        lines.append(f"struct {rname} {{")
         for f in rec["fields"]:
             elem, count, _sz = parse_field_type(f["type"])
             ctype = CPP_TYPES[elem]
             if count > 1:
-                f_decls.append(f"{ctype} {f['name']}[{count}];")
+                lines.append(f"    {ctype} {f['name']}[{count}];")
             else:
-                f_decls.append(f"{ctype} {f['name']};")
-            off_checks.append(f"offsetof({rname}, {f['name']}) == {f['offset']}")
-        lines.append(f"struct {rname} {{ {' '.join(f_decls)} }};")
-        lines.append(f"static_assert(sizeof({rname}) == {rec['size']} && {' && '.join(off_checks)});")
-    lines.append("union CbpirSpanScopeSlot { CbpirSpan span; CbpirScope scope; };")
+                lines.append(f"    {ctype} {f['name']};")
+        lines.append("};")
+        lines.append(f"static_assert(sizeof({rname}) == {rec['size']});")
+        for f in rec["fields"]:
+            lines.append(f"static_assert(offsetof({rname}, {f['name']}) == {f['offset']});")
+
+    lines.append("union CbpirSpanScopeSlot {")
+    lines.append("    CbpirSpan span;")
+    lines.append("    CbpirScope scope;")
+    lines.append("};")
     lines.append("static_assert(sizeof(CbpirSpanScopeSlot) == 8);")
     lines.append(CPP_END)
+    return "\n".join(lines)
+
+
+DIRECT_ROW_SPECS = [
+    ("CbpirType", "type_row", "type_id: u32", "types_off", "type_count", "type_id",
+     '"type_id out of range: " + fmt_u64(builtin.to[u64](type_id))', True),
+    ("CbpirField", "field_row", "idx: i64", "fields_off", "field_count", "idx",
+     '"field index out of range"', False),
+    ("CbpirVariant", "variant_row", "idx: i64", "variants_off", "variant_count", "idx",
+     '"variant index out of range"', False),
+    ("CbpirGlobal", "global_row", "idx: i64", "globals_off", "global_count", "idx",
+     '"global index out of range"', False),
+    ("CbpirFuncDecl", "func_row", "fn_id: i64", "funcs_off", "func_count", "fn_id",
+     '"fn_id out of range"', False),
+    ("CbpirPod", "pod_row", "pod_id: i64", "pods_off", "pod_count", "pod_id",
+     '"pod_id out of range"', False),
+    ("CbpirBlock", "block_row", "block_idx: i64", "blocks_off", "block_count", "block_idx",
+     '"block index out of range"', False),
+    ("CbpirInst", "inst_row", "inst_idx: i64", "insts_off", "inst_count", "inst_idx",
+     '"inst index out of range"', False),
+    ("CbpirConst", "const_row", "cid: u32", "consts_off", "const_count", "cid",
+     '"const_id out of range"', False),
+]
+
+
+def render_direct(schema: dict) -> str:
+    """Render schema-locked CbpirCursor row decoder methods for direct_cbpir.kova."""
+    rec_by_name = {r["name"]: r for r in schema["records"]}
+    extra_sec = next(s for s in schema["sections"] if s["name"] == "CBPIR_SEC_EXTRAU32TAB")
+    lines: list[str] = [
+        DIRECT_BEGIN,
+        "    // AUTO-GENERATED by scripts/gen_cbpir_schema.py from compiler/pir/cbpir_schema.json.",
+        "    // Do NOT edit by hand. Regenerate with: python3 -B scripts/gen_cbpir_schema.py",
+    ]
+    for rname, mname, param, off_field, cnt_field, idx_src, err_expr, validate_kind in DIRECT_ROW_SPECS:
+        rec = rec_by_name[rname]
+        pfx = rec["prefix"]
+        is_u32 = param.endswith(": u32")
+        idx_expr = f"u32_to_i64({idx_src})" if is_u32 else idx_src
+        lines.append(f"    pub fn {mname}(self, {param}) -> Result[{rname}, DirectError] {{")
+        if is_u32:
+            lines.append(f"        let idx = {idx_expr}")
+            lines.append(f"        if idx < 0 || idx >= self.{cnt_field} {{")
+            lines.append(f"            return Err(DirectError.InvalidCbpir({err_expr}))")
+            lines.append("        }")
+            lines.append(f"        let at = self.{off_field} + idx * CBPIR_{pfx}_SIZE")
+        else:
+            lines.append(f"        if {idx_src} < 0 || {idx_src} >= self.{cnt_field} {{")
+            lines.append(f"            return Err(DirectError.InvalidCbpir({err_expr}))")
+            lines.append("        }")
+            lines.append(f"        let at = self.{off_field} + {idx_src} * CBPIR_{pfx}_SIZE")
+        if validate_kind:
+            lines.append(f"        let kind = raw_u8(self.base, at + CBPIR_{pfx}_OFF_KIND)")
+            lines.append("        if kind == CBPIR_TY_INVALID || kind >= CBPIR_TY_COUNT {")
+            lines.append('            return Err(DirectError.InvalidCbpir("invalid type kind"))')
+            lines.append("        }")
+        lines.append(f"        return Ok({rname} {{")
+        for f in rec["fields"]:
+            fname = f["name"]
+            elem, count, _sz = parse_field_type(f["type"])
+            assert count == 1, f"unexpected array field in direct decoder: {rname}.{fname}"
+            if validate_kind and fname == "kind":
+                lines.append("            kind: kind,")
+            else:
+                lines.append(f"            {fname}: raw_{elem}(self.base, at + CBPIR_{pfx}_OFF_{fname.upper()}),")
+        lines.append("        })")
+        lines.append("    }")
+        lines.append("")
+        if mname == "inst_row":
+            lines.append("    pub fn extra_at(self, idx: i64) -> Result[u32, DirectError] {")
+            lines.append("        if idx < 0 || idx >= self.extra_count {")
+            lines.append('            return Err(DirectError.InvalidCbpir("extra_u32 index out of range"))')
+            lines.append("        }")
+            lines.append(f'        return Ok(raw_{extra_sec["element_type"]}(self.base, self.extra_off + idx * {extra_sec["stride"]}))')
+            lines.append("    }")
+            lines.append("")
+    while lines and lines[-1] == "":
+        lines.pop()
+    lines.append(DIRECT_END)
     return "\n".join(lines)
 
 
@@ -590,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA)
     parser.add_argument("--kova", type=Path, default=DEFAULT_KOVA)
     parser.add_argument("--cpp", type=Path, default=DEFAULT_CPP)
+    parser.add_argument("--direct", type=Path, default=DEFAULT_DIRECT)
     parser.add_argument("--check", action="store_true", help="Verify generated sections match schema without writing.")
     parser.add_argument("--print-fingerprint", action="store_true", help="Print schema ABI fingerprint hex and exit.")
     args = parser.parse_args(argv)
@@ -609,10 +694,12 @@ def main(argv: list[str] | None = None) -> int:
 
     kova_gen = render_kova(schema, digest, fp64)
     cpp_gen = render_cpp(schema, digest, fp64)
+    direct_gen = render_direct(schema)
 
     targets = [
         (args.kova, KOVA_BEGIN, KOVA_END, kova_gen),
         (args.cpp, CPP_BEGIN, CPP_END, cpp_gen),
+        (args.direct, DIRECT_BEGIN, DIRECT_END, direct_gen),
     ]
     drift = False
     for path, begin, end, gen in targets:
