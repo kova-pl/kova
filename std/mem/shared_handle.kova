@@ -8,7 +8,7 @@ package std.mem
 
 import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
 import std.internal.sync.{CoMutex}
-import std.mem.{__alloc_state, __free_state}
+import std.mem.{__alloc_state, __free_state, __cleanup_register_owned, __cleanup_remove}
 
 const U64_DEC_ONE: u64 = 18446744073709551615
 
@@ -180,7 +180,6 @@ impl[T] LocalHandle[T] {
     }
 
     /// Shared read-only borrow with runtime check against concurrent mutable borrow.
-    @inline(always)
     @effects_of(f)
     pub fn with_ref[R](self, f: fn(T) -> R) -> Result[R, HandleError] {
         let flags = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
@@ -191,7 +190,16 @@ impl[T] LocalHandle[T] {
             return Err(HandleError.BorrowConflict)
         }
         cell_store_i64(self.cell, LOCAL_OFF_FLAGS, flags + LOCAL_READ_STEP)
+        let release_read: extern "C" fn(usize, i32) = |cell_addr: usize, _reason: i32| {
+            let cell = builtin.lossy_to[i64](cell_addr)
+            let cur = cell_load_i64(cell, LOCAL_OFF_FLAGS)
+            cell_store_i64(cell, LOCAL_OFF_FLAGS, cur - LOCAL_READ_STEP)
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        __cleanup_register_owned(guard_node, release_read, builtin.lossy_to[usize](self.cell))
         defer {
+            __cleanup_remove(guard_node)
             let cur = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
             cell_store_i64(self.cell, LOCAL_OFF_FLAGS, cur - LOCAL_READ_STEP)
         }
@@ -207,7 +215,6 @@ impl[T] LocalHandle[T] {
     }
 
     /// Shared read-only borrow passing a borrowed argument (enables passing `@unique` values without capture).
-    @inline(always)
     @effects_of(f)
     pub fn with_ref_arg[A, R](self, mut arg: A, f: fn(T, A) -> R) -> Result[R, HandleError] {
         let flags = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
@@ -218,7 +225,16 @@ impl[T] LocalHandle[T] {
             return Err(HandleError.BorrowConflict)
         }
         cell_store_i64(self.cell, LOCAL_OFF_FLAGS, flags + LOCAL_READ_STEP)
+        let release_read: extern "C" fn(usize, i32) = |cell_addr: usize, _reason: i32| {
+            let cell = builtin.lossy_to[i64](cell_addr)
+            let cur = cell_load_i64(cell, LOCAL_OFF_FLAGS)
+            cell_store_i64(cell, LOCAL_OFF_FLAGS, cur - LOCAL_READ_STEP)
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        __cleanup_register_owned(guard_node, release_read, builtin.lossy_to[usize](self.cell))
         defer {
+            __cleanup_remove(guard_node)
             let cur = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
             cell_store_i64(self.cell, LOCAL_OFF_FLAGS, cur - LOCAL_READ_STEP)
         }
@@ -227,7 +243,6 @@ impl[T] LocalHandle[T] {
     }
 
     /// Exclusive mutable borrow guarded by a runtime reentrancy flag (never aliases UB).
-    @inline(always)
     @effects_of(f)
     pub fn try_with_mut[R](self, f: fn(mut T) -> R) -> Result[R, HandleError] {
         let flags = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
@@ -238,7 +253,16 @@ impl[T] LocalHandle[T] {
             return Err(HandleError.BorrowConflict)
         }
         cell_store_i64(self.cell, LOCAL_OFF_FLAGS, LOCAL_FLAG_MUT_BORROWED)
+        let release_mut: extern "C" fn(usize, i32) = |cell_addr: usize, _reason: i32| {
+            let cell = builtin.lossy_to[i64](cell_addr)
+            let cur = cell_load_i64(cell, LOCAL_OFF_FLAGS)
+            cell_store_i64(cell, LOCAL_OFF_FLAGS, cur & (~LOCAL_FLAG_MUT_BORROWED))
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        __cleanup_register_owned(guard_node, release_mut, builtin.lossy_to[usize](self.cell))
         defer {
+            __cleanup_remove(guard_node)
             let cur = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
             cell_store_i64(self.cell, LOCAL_OFF_FLAGS, cur & (~LOCAL_FLAG_MUT_BORROWED))
         }
@@ -247,7 +271,6 @@ impl[T] LocalHandle[T] {
     }
 
     /// Exclusive mutable borrow passing a borrowed argument (enables accessing/cloning `@unique` handles).
-    @inline(always)
     @effects_of(f)
     pub fn with_mut_arg[A, R](self, mut arg: A, f: fn(mut T, A) -> R) -> Result[R, HandleError] {
         let flags = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
@@ -258,7 +281,16 @@ impl[T] LocalHandle[T] {
             return Err(HandleError.BorrowConflict)
         }
         cell_store_i64(self.cell, LOCAL_OFF_FLAGS, LOCAL_FLAG_MUT_BORROWED)
+        let release_mut: extern "C" fn(usize, i32) = |cell_addr: usize, _reason: i32| {
+            let cell = builtin.lossy_to[i64](cell_addr)
+            let cur = cell_load_i64(cell, LOCAL_OFF_FLAGS)
+            cell_store_i64(cell, LOCAL_OFF_FLAGS, cur & (~LOCAL_FLAG_MUT_BORROWED))
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        __cleanup_register_owned(guard_node, release_mut, builtin.lossy_to[usize](self.cell))
         defer {
+            __cleanup_remove(guard_node)
             let cur = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
             cell_store_i64(self.cell, LOCAL_OFF_FLAGS, cur & (~LOCAL_FLAG_MUT_BORROWED))
         }
@@ -496,12 +528,20 @@ impl[T] SharedHandle[T] {
     }
 
     /// Acquire the cooperative mutex and invoke `f(mut T)` exclusively.
-    @inline(always)
     @effects_of(f)
     pub fn with_lock[R](self, f: fn(mut T) -> R) -> Result[R, HandleError] {
         let gate = shared_gate(self.cell)
         gate.lock()
-        defer gate.unlock()
+        let release_gate: extern "C" fn(usize, i32) = |cell_addr: usize, _reason: i32| {
+            shared_gate(builtin.lossy_to[i64](cell_addr)).unlock()
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        __cleanup_register_owned(guard_node, release_gate, builtin.lossy_to[usize](self.cell))
+        defer {
+            __cleanup_remove(guard_node)
+            gate.unlock()
+        }
         if atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire) != 0 {
             return Err(HandleError.Closed)
         }
@@ -517,12 +557,20 @@ impl[T] SharedHandle[T] {
     }
 
     /// Acquire the cooperative mutex and invoke `f(mut T, arg)` with a borrowed extra argument.
-    @inline(always)
     @effects_of(f)
     pub fn with_lock_arg[A, R](self, mut arg: A, f: fn(mut T, A) -> R) -> Result[R, HandleError] {
         let gate = shared_gate(self.cell)
         gate.lock()
-        defer gate.unlock()
+        let release_gate: extern "C" fn(usize, i32) = |cell_addr: usize, _reason: i32| {
+            shared_gate(builtin.lossy_to[i64](cell_addr)).unlock()
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        __cleanup_register_owned(guard_node, release_gate, builtin.lossy_to[usize](self.cell))
+        defer {
+            __cleanup_remove(guard_node)
+            gate.unlock()
+        }
         if atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire) != 0 {
             return Err(HandleError.Closed)
         }
@@ -531,14 +579,22 @@ impl[T] SharedHandle[T] {
     }
 
     /// Non-blocking lock acquisition: returns `Err(HandleError.WouldBlock)` if contended.
-    @inline(always)
     @effects_of(f)
     pub fn try_with_lock[R](self, f: fn(mut T) -> R) -> Result[R, HandleError] {
         let gate = shared_gate(self.cell)
         if !gate.try_lock() {
             return Err(HandleError.WouldBlock)
         }
-        defer gate.unlock()
+        let release_gate: extern "C" fn(usize, i32) = |cell_addr: usize, _reason: i32| {
+            shared_gate(builtin.lossy_to[i64](cell_addr)).unlock()
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        __cleanup_register_owned(guard_node, release_gate, builtin.lossy_to[usize](self.cell))
+        defer {
+            __cleanup_remove(guard_node)
+            gate.unlock()
+        }
         if atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire) != 0 {
             return Err(HandleError.Closed)
         }
@@ -547,12 +603,20 @@ impl[T] SharedHandle[T] {
     }
 
     /// Acquire the cooperative mutex and invoke read-only `f(T)`.
-    @inline(always)
     @effects_of(f)
     pub fn with[R](self, f: fn(T) -> R) -> Result[R, HandleError] {
         let gate = shared_gate(self.cell)
         gate.lock()
-        defer gate.unlock()
+        let release_gate: extern "C" fn(usize, i32) = |cell_addr: usize, _reason: i32| {
+            shared_gate(builtin.lossy_to[i64](cell_addr)).unlock()
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        __cleanup_register_owned(guard_node, release_gate, builtin.lossy_to[usize](self.cell))
+        defer {
+            __cleanup_remove(guard_node)
+            gate.unlock()
+        }
         if atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire) != 0 {
             return Err(HandleError.Closed)
         }
@@ -568,12 +632,20 @@ impl[T] SharedHandle[T] {
     }
 
     /// Acquire the cooperative mutex and invoke read-only `f(T, arg)` with a borrowed extra argument.
-    @inline(always)
     @effects_of(f)
     pub fn with_arg[A, R](self, mut arg: A, f: fn(T, A) -> R) -> Result[R, HandleError] {
         let gate = shared_gate(self.cell)
         gate.lock()
-        defer gate.unlock()
+        let release_gate: extern "C" fn(usize, i32) = |cell_addr: usize, _reason: i32| {
+            shared_gate(builtin.lossy_to[i64](cell_addr)).unlock()
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        __cleanup_register_owned(guard_node, release_gate, builtin.lossy_to[usize](self.cell))
+        defer {
+            __cleanup_remove(guard_node)
+            gate.unlock()
+        }
         if atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire) != 0 {
             return Err(HandleError.Closed)
         }
