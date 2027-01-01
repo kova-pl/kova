@@ -6,6 +6,7 @@
 //! Debug ORC JITLink!
 package kova_stage1
 
+import obs_compiler_path.{CompilerPath, obs_clock, obs_finish}
 import artifact_evidence
 import proof_environment.{proof_triple, proof_layout, proof_semantics, proof_cache_root, build_proof_environment, compiler_proof_environment}
 import std.fs.{OsFs}
@@ -1863,7 +1864,7 @@ extern "C" fn keel_rt_host_sleep_ms(ms: i64)
 
 // Single host-wide canonical lock path keyed solely by canonical output path,
 // independent of `KOVA_CACHE_DIR`, `TMPDIR`/`TEMP`, and cwd. Fails closed.
-fn qbuild_output_lock_acquire(out_abs: String) -> Result[QbuildOutputLock, String] {
+fn qbuild_output_lock_acquire(out_abs: String, path: Option[CompilerPath]) -> Result[QbuildOutputLock, String] {
     if str_eq(out_abs, "") {
         return Err("failed to acquire output publication lock: empty canonical output path")
     }
@@ -1878,11 +1879,14 @@ fn qbuild_output_lock_acquire(out_abs: String) -> Result[QbuildOutputLock, Strin
     // The host primitive is nonblocking. Allow a concurrent publisher to
     // finish installing its sidecars, but bound the wait on a broken lock.
     let mut lock: i64 = 0
+    let mut waiting: i64 = 0
     for attempt in 0..501 {
+        if attempt == 1 { waiting = obs_clock(path.is_some()) }
         if attempt > 0 { unsafe { keel_rt_host_sleep_ms(10) } }
         lock = unsafe { keel_fs_os_cache_lock(fs.handle, key, 1) }
         if lock != 0 { break }
     }
+    if waiting != 0 { obs_finish(path, "wait_lock", waiting) }
     if lock == 0 {
         fs.destroy()
         return Err("failed to acquire output publication lock for " + out_abs)
@@ -2136,7 +2140,7 @@ fn qbuild_swap_pgo(files: DomainVec[PgoArtifact], i: i64, retained: DomainVec[St
 // Keep the ordinary native link lock through both publication and rollback.
 pub fn qbuild_publish_pgo(stage: String, tmp: String, output: String, extras: DomainVec[PgoArtifact],
                           retained: DomainVec[String]) -> Result[void, String] {
-    let lock = qbuild_output_lock_acquire(qbuild_canonical_output_path(output))?
+    let lock = qbuild_output_lock_acquire(qbuild_canonical_output_path(output), None)?
     defer qbuild_output_lock_release(lock)
     let built = query_stat_file(tmp)
     if !built.exists || built.size <= 0 { return Err("linked output missing: " + tmp) }
@@ -2489,7 +2493,7 @@ fn qbuild_try_noop_fastpath_locked(cas_root: String, mf_key: String, output: Str
                                    cfg: QbuildBackendConfig, link_kind: u32, libraries_str: String,
                                    obs_mode: String, release_symbols: bool,
                                    sess: CompileSessionConfig) -> Result[Option[(i64, i64)], String] {
-    let pub_lock = qbuild_output_lock_acquire(out_abs)?
+    let pub_lock = qbuild_output_lock_acquire(out_abs, cfg.obs_path)?
     defer qbuild_output_lock_release(pub_lock)
     if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key, output, cfg, link_kind, libraries_str, sess) {
         if link_kind == 1 { kova_obs_cached_symbols(output, obs_mode, release_symbols) }
@@ -3321,11 +3325,13 @@ fn qbuild_stage_run_libraries(libraries: String, output: String, staged: DomainV
 
 fn qbuild_link_native_timed(objects: DomainVec[String], output: String, kind: u32,
                             backend_opts: LilBackendOptions, roots: LilRoots, hot_reload: bool,
-                            timings: HostBuildTimings, timed: bool) -> Result[void, String] {
-    if !timed { return qbuild_link_native(objects, output, kind, backend_opts, roots, hot_reload) }
+                            timings: HostBuildTimings, timed: bool, path: Option[CompilerPath]) -> Result[void, String] {
+    if !timed && path.is_none() { return qbuild_link_native(objects, output, kind, backend_opts, roots, hot_reload) }
     let started_ns = unsafe { keel_monotonic_now_ns() }
     let result = qbuild_link_native(objects, output, kind, backend_opts, roots, hot_reload)
-    host_set_build_timing_metric(timings, 5, (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000)
+    let end = obs_clock(true)
+    if let Some(p) = path { p.add("link", started_ns, end) }
+    if timed { host_set_build_timing_metric(timings, 5, (end - started_ns) / 1000) }
     return result
 }
 
@@ -3463,7 +3469,7 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask,
             let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
             if str_eq(scratch, "") { return Err("cannot create temp dir for object") }
             let tmp_obj = host_path_join(scratch, "cgu.o")
-            let emitted = qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, tmp_obj, debug_cache)
+            let emitted = qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, tmp_obj, debug_cache, task.out_slot)
             if let Err(emsg) = emitted {
                 unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                 return Err(emsg)
@@ -3498,7 +3504,7 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask,
         }
     }
     let fallback_path = host_path_join(cfg.fallback_obj_dir, qbuild_fallback_slot_name(task.out_slot))
-    qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path, debug_cache)?
+    qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path, debug_cache, task.out_slot)?
     return Ok(fallback_path)
 }
 
@@ -3873,7 +3879,9 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
     if miss_tasks.len() > 1 {
         qbuild_sort_shard_tasks_lpt(mut miss_tasks)
     }
+    if let Some(path) = cfg.obs_path { path.prepare(all_paths.len()) }
     qbuild_exec_shard_tasks_parallel(cfg, miss_tasks, mut all_paths)?
+    if let Some(path) = cfg.obs_path { path.join_shards() }
 
     let mut oi: i64 = 0
     while oi < all_paths.len() {
@@ -3978,7 +3986,9 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             while ci < ae.cgu_handles.len() { out_objects.push(ae.cgu_handles.index_get(ci).object_path); ci += 1 }
             if pkg_rep.was_green { extra_hits += ae.cgu_handles.len() }
         } else {
+            if let Some(path) = cfg.obs_path { path.prepare(1) }
             let lower_res = qbuild_lower_view_to_cas(cfg, rec.pkg_name, view, is_entry)
+            if let Some(path) = cfg.obs_path { path.join_shards() }
             let (fresh_handles, h, m) = lower_res?
             extra_hits += h; extra_misses += m
             let mut ci: i64 = 0
@@ -4106,9 +4116,13 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
         driver_option(plan, "--timings-chrome") != None
     let timings = host_begin_build_timings()
     let started_ns = if timings_enabled { unsafe { keel_monotonic_now_ns() } } else { 0 }
+    let profile = qbuild_session_path(plan, driver_option(plan, "--profile-obs") ?? { "" })
+    let path: Option[CompilerPath] = if profile != "" { Some(CompilerPath.begin()) } else { None }
+    defer { if let Some(p) = path { p.destroy() } }
     let result = with (mem: region.mgr()) {
-        qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns, progress)
+        qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns, progress, path, profile)
     }
+    let end = obs_clock(path.is_some())
     let chrome = driver_option(plan, "--timings-chrome") ?? { "" }
     if timings_enabled {
         let wall = (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000
@@ -4122,6 +4136,19 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
         let _ = host_finish_build_timings(timings, chrome, format, wall, whole_build_hit,
             0, 0, 0, host_get_build_timing_metric(timings, 5), hits, misses, rechecked, peak)
     } else { host_close_build_timings(timings) }
+    if result == 0 {
+        if let Some(p) = path {
+            let report = p.json(end) catch err { return qbuild_err(err) }
+            let bytes = DomainBytes.from_str(report) catch { return qbuild_err("obs: profile allocation") }
+            defer bytes.drop()
+            let parent = scan_path_dirname(profile)
+            let dir = if parent == "" { "." } else { parent }
+            if !qbuild_ensure_dir(dir) { return qbuild_err("obs: cannot create " + dir) }
+            let fs = BuildCacheFs.open(dir) catch { return qbuild_err("obs: cannot open " + dir) }
+            defer fs.destroy()
+            fs.write_bytes_atomic(scan_path_basename(profile), bytes) catch { return qbuild_err("obs: cannot write " + profile) }
+        }
+    }
     return result
 }
 
@@ -5233,7 +5260,8 @@ fn qbuild_publish_order(layout: NativePgoLayout, dir: String) -> Result[String, 
     return Ok(qbuild_canonical_output_path(host_path_join(dir, name)))
 }
 
-fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64, progress: ReplayProgress) -> i64 {
+fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64, progress: ReplayProgress,
+                         path: Option[CompilerPath], profile: String) -> i64 {
     let mut affected_test_filters = DomainVec[String].new()
     affected_test_filters.reserve(4)
     defer affected_test_filters.drop()
@@ -5482,7 +5510,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     } else {
         str_slice(blake3_hex(i64_text(exe_st_early.size) + ":" + i64_text(exe_st_early.mtime_ns)), 0, 16)
     }
+    if profile != "" && (pgo_alias(profile, input) || pgo_alias(profile, output_early) || pgo_alias(profile, compiler_exe)) {
+        return qbuild_err("obs: profile aliases a compiler input or output")
+    }
     let cfg_early = QbuildBackendConfig {
+        obs_path: path,
         pgo_build_id: "",
         pgo_use: pgo_use, validate_pgo: validate_tv && profiling,
         verify_llvm: driver_has_option(plan, "--verify-llvm"),
@@ -5582,6 +5614,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qdb_cfg.max_memory_bytes = 0
     }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
+    let resolve_start = obs_clock(path.is_some())
     let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, root_entry, dep_roots, locked_dep_roots, qbuild_resolve_direct_triple(target_triple), metadata, emit_obj && !export_only, false) catch err_msg {
         // Header integrity & coherence admission failures happen before a graph exists.
         // Report them through the same structured JSON protocol as semantic fact failures.
@@ -5620,6 +5653,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             return 1
         }
         return qbuild_err(err_msg)
+    }
+    obs_finish(path, "resolve", resolve_start)
+    if profile != "" {
+        for f in db.files {
+            if !starts_with(f.path, "<sysroot>:") && pgo_alias(profile, f.path) { return qbuild_err("obs: profile aliases source") }
+        }
     }
     // Check the original destinations before emitting even auxiliary files.
     if let Some(outputs) = plan.pgo_outputs {
@@ -5800,6 +5839,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // while keeping lazy BPIR hydration for pure check commands.
     exec_opts.lazy_bpir = !need_artifacts
     if need_objects && !whole_program_prune && !validate_tv && !profiling && !has_pco_facts && !record_evidence {
+        if let Some(p) = path { p.prepare(db.pkgs.len()) }
         exec_opts.has_lower_cb = true
         exec_opts.lower_cb = qbuild_lower_pkg_cb
         exec_opts.lower_ctx = cfg_addr
@@ -5814,6 +5854,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     kova_obs_phase_end(3, hir_start)
     defer rep.destroy()
     let dag_elapsed_ns = if started_ns != 0 { unsafe { keel_monotonic_now_ns() } - dag_start_ns } else { 0 }
+    if let Some(p) = path { p.join_packages(db, rep, need_artifacts, exec_opts.has_lower_cb) }
     let mut frontend_ns: i64 = 0
     let mut backend_ns: i64 = 0
     // Worker timings are already collected by the DAG. Publish on the bound driver thread.
@@ -6062,11 +6103,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // and disk cache flushing.
     let mut coh_err_code = ""
     let mut coh_err_msg = ""
+    let verify_start = obs_clock(path.is_some())
     let closure_coh_diag = qbuild_persist_and_audit_coherence(db, graph) catch cerr {
         coh_err_code = if starts_with(cerr, "E0890") { "E0890" } else { "E0891" }
         coh_err_msg = cerr
         ""
     }
+    obs_finish(path, "verify", verify_start)
     if coh_err_msg == "" && closure_coh_diag != "" {
         coh_err_code = if contains(closure_coh_diag, "E0720") { "E0720" } else { "E0721" }
         coh_err_msg = closure_coh_diag
@@ -6245,14 +6288,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if emit_llvm {
         let emit_llvm_dir = sess.emit_llvm_dir
         if emit_llvm_dir == "" {
+            let render_start = obs_clock(path.is_some())
             let rendered = qbuild_render_package_ll(db, graph.entry_pkg_id, true, ll_target, cfg, validate_tv) catch err { return qbuild_err(err) }
+            obs_finish(path, "llvm", render_start)
             if llvm_only && plan.output_specified {
                 let ir = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM output") }
                 defer ir.drop()
                 let (dir, tmp) = qbuild_make_staged_output(output_early, "") catch err { return qbuild_err(err) }
                 defer qbuild_cleanup_staged_dir(dir)
                 qbuild_write_file_bytes(tmp, ir) catch err { return qbuild_err(err) }
-                let lock = qbuild_output_lock_acquire(qbuild_canonical_output_path(output_early)) catch err { return qbuild_err(err) }
+                let lock = qbuild_output_lock_acquire(qbuild_canonical_output_path(output_early), path) catch err { return qbuild_err(err) }
                 defer qbuild_output_lock_release(lock)
                 let _ = qbuild_install_artifact(dir, tmp, output_early, manifest, cfg, exe_path_early,
                     true, record_evidence, None) catch err { return qbuild_err(err) }
@@ -6407,7 +6452,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         let mut run_opts = backend_opts
         run_opts.libraries = qbuild_stage_run_libraries(libraries_str, exe_path, staged) catch err { return qbuild_err(err) }
-        qbuild_link_native_timed(objects, exe_path, 1, run_opts, roots, hot_reload, timings, started_ns != 0) catch lerr { return qbuild_err(lerr) }
+        qbuild_link_native_timed(objects, exe_path, 1, run_opts, roots, hot_reload, timings, started_ns != 0, path) catch lerr { return qbuild_err(lerr) }
         qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses, sess.zero_kir_trace)
         let asan_opts_override = ""
         let replay = driver_option(plan, "--replay") ?? { "" }
@@ -6535,7 +6580,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     } else { "" }
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
        str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
-        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
+        let pub_lock = qbuild_output_lock_acquire(out_abs, path) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         if let Some(verified_out_st) = qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {
             host_set_build_timing_metric(timings, 7, total_hits)
@@ -6594,7 +6639,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 libc_mode: backend_opts.libc_mode, direct_backend: backend_opts.direct_backend,
                 session: sess
             }
-            qbuild_link_native_timed(objects, keep_obj_path, 0, keep_backend_opts, roots, hot_reload, timings, started_ns != 0) catch lerr { return qbuild_err(lerr) }
+            qbuild_link_native_timed(objects, keep_obj_path, 0, keep_backend_opts, roots, hot_reload, timings, started_ns != 0, path) catch lerr { return qbuild_err(lerr) }
         }
     }
     let mut installed_out_st: Option[QueryFileStat] = None
@@ -6605,7 +6650,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let (stage_dir, tmp_out) = qbuild_make_staged_output(output, link_fp) catch serr { return qbuild_err(serr) }
         defer qbuild_cleanup_staged_dir(stage_dir)
         qbuild_write_file_bytes(tmp_out, obj_bytes) catch werr { return qbuild_err(werr) }
-        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
+        let pub_lock = qbuild_output_lock_acquire(out_abs, path) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         installed_out_st = qbuild_install_artifact(stage_dir, tmp_out, output, manifest, cfg, exe_path_early,
             false, record_evidence, None) catch ierr { return qbuild_err(ierr) }
@@ -6630,7 +6675,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if host_os() == "windows" && !is_wasm_target {
             // COFF has no ld -r. Use the native archive writer for both
             // ordinary and export-only builds, as for --keep-obj.
-            qbuild_link_native_timed(objects, tmp_out, 0, archive_backend_opts, roots, false, timings, started_ns != 0) catch lerr {
+            qbuild_link_native_timed(objects, tmp_out, 0, archive_backend_opts, roots, false, timings, started_ns != 0, path) catch lerr {
                 return qbuild_err(lerr)
             }
         } else {
@@ -6638,7 +6683,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 return qbuild_err(merr)
             }
         }
-        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
+        let pub_lock = qbuild_output_lock_acquire(out_abs, path) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         installed_out_st = qbuild_install_artifact(stage_dir, tmp_out, output, manifest, cfg, exe_path_early,
             false, record_evidence, None) catch ierr { return qbuild_err(ierr) }
@@ -6668,7 +6713,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qbuild_wasm_bundle(objects, tmp, backend_opts, roots, db, packages, graph.entry_pkg_id, base,
             if cfg.no_cache { "" } else { cas_root }, members) catch lerr { return qbuild_err(lerr) }
         if !check_bundle {
-            let lock = qbuild_output_lock_acquire(out_abs) catch err { return qbuild_err(err) }
+            let lock = qbuild_output_lock_acquire(out_abs, path) catch err { return qbuild_err(err) }
             defer qbuild_output_lock_release(lock)
             let _ = qbuild_install_artifact(dir, tmp, output, manifest, cfg, exe_path_early,
                 false, record_evidence, Some(members)) catch err { return qbuild_err(err) }
@@ -6678,7 +6723,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let (stage_dir, tmp_out) = qbuild_make_staged_output(output, link_fp) catch serr { return qbuild_err(serr) }
         defer qbuild_cleanup_staged_dir(stage_dir)
         let want_sidecar = lil_native_sidecar_requested(backend_opts, link_kind) && host_os() != "windows"
-        qbuild_link_native_timed(objects, tmp_out, link_kind, backend_opts, roots, hot_reload, timings, started_ns != 0) catch lerr {
+        qbuild_link_native_timed(objects, tmp_out, link_kind, backend_opts, roots, hot_reload, timings, started_ns != 0, path) catch lerr {
             return qbuild_err(lerr)
         }
         if want_sidecar {
@@ -6689,8 +6734,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         // Hold the per-canonical-output publication lock (while still holding
         // `q_pub_lock` on the quarantine store) across executable install,
         // sidecar/sym swaps, identity verification, and cache/manifest writes.
-        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
+        let pub_lock = qbuild_output_lock_acquire(out_abs, path) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
+        let io_start = obs_clock(path.is_some())
         installed_out_st = if !record_evidence && (want_sidecar || scan_file_exists(tmp_out + ".kprb")) {
             qbuild_publish_staged_bundle(stage_dir, tmp_out, output, want_sidecar) catch ierr {
                 return qbuild_err(ierr)
@@ -6720,6 +6766,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             }
             st_res
         }
+        obs_finish(path, "io", io_start)
         allow_cache_publish = installed_out_st.is_some()
         qbuild_cleanup_staged_dir(stage_dir)
         if link_kind == 1 {

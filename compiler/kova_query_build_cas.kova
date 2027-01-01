@@ -3,6 +3,7 @@
 //! Extracted from `kova_query_build.kova` to separate lowering/CAS from DAG orchestration.
 package kova_stage1
 
+import obs_compiler_path.{CompilerPath, obs_clock}
 import stage1.pgo.kpgo_ir.{PackagePgo}
 import stage1.direct_common.direct_types.{NativePlan}
 import llvm_pgo_plan.{PgoImage, LlvmPgoPlan, llvm_pgo_shard}
@@ -116,6 +117,8 @@ extern "C" fn kova_llvm_bridge_jit_run_objects(
 ) -> i32
 
 struct QbuildBackendConfig {
+    obs_path: Option[CompilerPath] = None,
+    obs_ticket: i64 = 0,
     cache_root: String, target_triple: String, opt_level: i64, size_opt: bool = false, strip_diagnostics: bool = false, compact_rt: bool = false, crt_mode: String = "", allocator_mode: String = "", libc_mode: String = "", rt_cache_id: String = "", rt_compact_path: String = "", sanitizer: u32, sanitize_mem: bool = false,
     pgo_build_id: String, pgo_use: Option[String],
     packages: Option[DomainMap[String, PackagePgo]] = None,
@@ -496,7 +499,7 @@ fn qbuild_cluster(cfg: QbuildBackendConfig, pkg: String, is_entry: bool, blob: D
 
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
-                                out_obj_path: String, mut debug_cache: DebugLineCache) -> Result[void, String] {
+                                out_obj_path: String, mut debug_cache: DebugLineCache, ticket: i64) -> Result[void, String] {
     let want_split_dwarf = qbuild_want_split_dwarf(cfg)
     let direct_mode = qbuild_direct_mode(cfg)
     let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
@@ -518,7 +521,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
                 Ok(dt) => {
                     let tag = dt.backend_tag()
                     let err_prefix = dt.error_prefix()
-                    let t_dir0 = if direct_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
+                    let t_dir0 = obs_clock(direct_trace || cfg.obs_path.is_some())
                     let mut native: Option[NativePlan] = None
                     if let Some(packages) = cfg.packages {
                         let part = packages.get(pkg_name) ?? { return Err("kpgo: missing Direct Native plan") }
@@ -538,6 +541,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
                     match emitted {
                         Ok(obj) => {
                             defer obj.drop()
+                            if let Some(path) = cfg.obs_path { path.record_shard(ticket, "direct_native", t_dir0) }
                             qbuild_write_file_bytes(out_obj_path, obj)?
                             if direct_trace {
                                 let tot_us = (unsafe { keel_monotonic_now_ns() } - t_dir0) / 1000
@@ -570,7 +574,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
     let mut lowering = lil_lower_options(backend_opts, cgu.target, is_entry && defines_vtables)
     lowering.package_object = !is_entry
-    let t_low0 = if direct_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
+    let t_low0 = obs_clock(direct_trace || cfg.obs_path.is_some())
     let typed = qbuild_profile(cfg, pkg_name, shard_fns, is_entry && defines_vtables)?
     defer { if let Some(p) = typed { p.bytes.drop() } }
     let need_opt = lil_cgu_lower_profiled(cgu, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
@@ -588,6 +592,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     if need_opt { lil_cgu_optimize(cgu, backend_opts.opt_level, backend_opts.sanitizer)? }
     let t_obj0 = if direct_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let res = lil_emit_loaded_object(cgu, backend_opts, out_obj_path, storage)
+    if let Some(path) = cfg.obs_path { path.record_shard(ticket, "llvm", t_low0) }
     if res.is_ok() && cfg.validate_pgo {
         let object = qbuild_read_file_bytes(out_obj_path)?
         defer object.drop()
@@ -618,7 +623,7 @@ fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob
     let mut ok = true
     let mut err_raw = ""
     with (mem: shard_region.mgr()) {
-        match qbuild_emit_one_shard_object(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path, debug_cache) {
+        match qbuild_emit_one_shard_object(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path, debug_cache, cfg.obs_ticket) {
             Ok(_) => { ok = true },
             Err(e) => { ok = false; err_raw = e },
         }
@@ -800,8 +805,9 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
 }
 
 fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *mut DagBackendLowerOutput) -> void {
-    let cfg = unsafe { ptr_load[QbuildBackendConfig](ctx, 0) }
+    let mut cfg = unsafe { ptr_load[QbuildBackendConfig](ctx, 0) }
     let inp = unsafe { *in_ptr }
+    cfg.obs_ticket = builtin.to[i64](inp.pkg_id)
     let mut out = unsafe { *out_ptr }
     let lower_region = ScopeArena.new_pass("qbuild.lower.pkg")
     let mut ok = false
