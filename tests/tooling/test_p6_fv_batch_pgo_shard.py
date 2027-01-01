@@ -79,5 +79,27 @@ class VerificationBatch(unittest.TestCase):
         self.assertTrue(failed["counterexample"])
 
 
+class ProfilePlan(unittest.TestCase):
+    def test_shard_tables(self):
+        with tempfile.TemporaryDirectory() as work:
+            exe = Path(work) / "shards"
+            source = Path(__file__).with_name("p6_pgo_shard.kova").resolve()
+            proc = subprocess.run([KOVA, "build", "--opt=0", source, "-o", exe],
+                                  cwd=work, capture_output=True, text=True, timeout=270)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+            subprocess.run([exe], cwd=work, check=True, timeout=240)
+
+    def test_explicit_replay_schema_and_bridge(self):
+        source = (ROOT / "compiler/llvm_ir_tv.kova").read_text()
+        self.assertNotIn("keel_llvm_bridge_", source)
+        self.assertIn("kova_llvm_bridge_canonical_layout_target(", source)
+        for validator in ("annotations", "training"):
+            call = f"tv_validate_pgo_{validator}(reference, profiled, PgoSchema."
+            self.assertIn(call + "V1)", source)
+            self.assertIn(call + "V2)", source)
+            body = source.split(f"fn tv_validate_pgo_{validator}(", 1)[1].split("let ref_lines", 1)[0]
+            self.assertNotIn("contains(profiled", body)
+
+
 if __name__ == "__main__":
     unittest.main()

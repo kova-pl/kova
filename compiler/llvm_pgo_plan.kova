@@ -74,6 +74,77 @@ fn weighted(out: Frame, cat: PgoCatalog, plan: CbpirPgoPlan, e: PgoEvidence, id:
     }
 }
 
+// distribute() appends evidence in catalog order, leaving holes for
+// unmatched sites. Dense packages reuse the catalog's existing first/count
+// index. For a sparse package seek directly in the ordered function keys.
+fn evidence_start(plan: CbpirPgoPlan, function_index: i64) -> i64 {
+    let mut lo: i64 = 0
+    let mut hi = plan.evidence.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if builtin.to[i64](plan.evidence.index_get(mid).site.function_index) < function_index {
+            lo = mid + 1
+        } else { hi = mid }
+    }
+    return lo
+}
+
+struct EvidenceRange {
+    first: i64,
+    end: i64,
+}
+
+fn select_ranges(cat: PgoCatalog, plan: CbpirPgoPlan, members: DomainMap[i64, bool],
+                 whole: bool, ranges: DomainVec[EvidenceRange]) {
+    if plan.evidence.is_empty() { return }
+    if whole {
+        ranges.push(EvidenceRange { first: 0, end: plan.evidence.len() })
+        return
+    }
+    let dense = plan.evidence.len() == cat.sites.len()
+    // Keep selected runs in canonical order regardless of partition order.
+    // Stackless and always-inline bodies can be expanded into any shard.
+    let mut start: i64 = -1
+    for i in 0..cat.functions.len() {
+        let f = cat.functions.index_get(i)
+        let selected = members.contains(builtin.to[i64](f.id)) ||
+            (f.flags & (CBPIR_FN_SL_ENTRY | CBPIR_FN_ALWAYSINLINE)) != 0
+        if selected && start < 0 {
+            start = if dense { f.first } else { evidence_start(plan, i) }
+        } else if !selected && start >= 0 {
+            let end = if dense { f.first } else { evidence_start(plan, i) }
+            if start < end { ranges.push(EvidenceRange { first: start, end: end }) }
+            start = -1
+        }
+    }
+    if start >= 0 && start < plan.evidence.len() {
+        ranges.push(EvidenceRange { first: start, end: plan.evidence.len() })
+    }
+}
+
+// Image indexing orders packages contiguously, with the same signature/CFG
+// order as their catalogs. Translate a local target back to its package
+// FuncId (even for another CGU) so the bridge retains its ABI checks.
+fn target_word(image: PgoImage, cat: PgoCatalog, base: i64, hash: String,
+               words: DomainMap[String, u64], names: Frame) -> Option[u64] {
+    if let Some(word) = words.get(hash) { return Some(word) }
+    if let Some(global_id) = image.indices.get(hash) {
+        let local = global_id - base
+        if local >= 0 && local < cat.functions.len() {
+            let f = cat.functions.index_get(local)
+            if f.sym_hash == hash { return Some(builtin.to[u64](f.id)) }
+        }
+    }
+    let symbol = image.symbols.get(hash) ?? { return None }
+    if symbol == "" { return None }
+    // Intern on first use, after checking membership, quality and ICP
+    // thresholds. Offsets are relative to this shard's string table.
+    let word = (builtin.bitcast[u64](symbol.len()) << 32) | builtin.bitcast[u64](names.bytes.len())
+    names.raw(symbol)
+    let _ = words.insert(hash, word)
+    return Some(word)
+}
+
 pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
                       ids: Option[DomainVec[u32]], entry: bool) -> Result[LlvmPgoPlan, String] {
     if plan.catalog_digest != cat.digest { return Err("kpgo: stale shard plan") }
@@ -82,35 +153,8 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
     if let Some(shard) = ids {
         for id in shard { let _ = members.insert(builtin.to[i64](id), true) }
     }
-    // LLVM expands the shard with stackless children and inline bodies after
-    // partitioning. Only the CGU emitting a body will consume its site rows.
-    if ids.is_some() {
-        for f in cat.functions {
-            if (f.flags & (CBPIR_FN_SL_ENTRY | CBPIR_FN_ALWAYSINLINE)) != 0 {
-                let _ = members.insert(builtin.to[i64](f.id), true)
-            }
-        }
-    }
     let path = if entry { image.path } else { "" }
-    // Use the training catalog slot for a shard-local string table in use mode.
-    // Local targets retain their FuncId and the bridge's ABI checks. Remote
-    // targets have no FuncId here, so carry their link name for LLVM's VP GUID.
-    let targets = DomainMap[String, u64].new()
-    defer targets.drop()
-    let names = Frame.start("")
-    defer names.drop()
-    if image.mode != 1 {
-        for f in cat.functions { let _ = targets.insert(f.sym_hash, builtin.to[u64](f.id)) }
-        for t in plan.targets {
-            if targets.contains(t.sym_hash) { continue }
-            let symbol = image.symbols.get(t.sym_hash) ?? { continue }
-            if symbol == "" { continue }
-            let span = (builtin.bitcast[u64](symbol.len()) << 32) | builtin.bitcast[u64](names.bytes.len())
-            let _ = targets.insert(t.sym_hash, span)
-            names.raw(symbol)
-        }
-    }
-    let catalog = if image.mode != 1 { names.snapshot() } else if entry { image.catalog } else { "" }
+    let catalog = if image.mode == 1 && entry { image.catalog } else { "" }
     let out = Frame.start("")
     put(out, image.counters, 8)
     put(out, image.caches, 8)
@@ -125,6 +169,7 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
             let f = cat.functions.index_get(builtin.to[i64](site.function_index))
             // Address references and vtables may live outside the defining shard.
             if ids.is_some() && !members.contains(builtin.to[i64](f.id)) &&
+                (f.flags & (CBPIR_FN_SL_ENTRY | CBPIR_FN_ALWAYSINLINE)) == 0 &&
                 !(site.kind == 1 && image.caches > 0) { continue }
             let offset = image.offsets.get(site.key) ?? { continue }
             let order = edge_order(cat, site)
@@ -133,43 +178,74 @@ pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
             if site.kind == 1 { put(out, image.indices.index_get(f.sym_hash), 8) }
             else { for edge in order { put(out, edge, 8) } }
         }
+        out.raw(path)
+        out.raw(catalog)
     } else {
-        for e in plan.evidence {
-            if !eligible(e, image.mode) { continue }
-            let site = e.site
-            let f = cat.functions.index_get(builtin.to[i64](site.function_index))
-            if ids.is_some() && !members.contains(builtin.to[i64](f.id)) { continue }
-            if site.kind == 1 {
-                row(out, f.id, site, image.tiers.index_get(f.sym_hash), 1)
-                out.number(plan.counts.index_get(e.first), 8)
-            } else if site.kind == 2 || site.kind == 3 {
-                if e.count != builtin.to[i64](site.edge_count) {
-                    out.drop()
-                    return Err("kpgo: edge shape changed")
-                }
-                weighted(out, cat, plan, e, f.id)
-            } else if site.kind == 4 && e.target_count > 0 {
-                let total = plan.counts.index_get(e.first)
-                let unknown = plan.counts.index_get(e.first + 1)
-                if total < 1000 || unknown > total / 10 || plan.targets.index_get(e.target_offset).calls < total - total / 5 { continue }
-                let values = Frame.start("")
-                defer values.drop()
-                for j in e.target_offset..e.target_offset + e.target_count {
-                    let t = plan.targets.index_get(j)
-                    if let Some(id) = targets.get(t.sym_hash) {
-                        values.number(id, 8)
-                        values.number(t.calls, 8)
+        let ranges = DomainVec[EvidenceRange].new()
+        defer ranges.drop()
+        select_ranges(cat, plan, members, ids.is_none(), ranges)
+        let targets = DomainMap[String, u64].new()
+        defer targets.drop()
+        let names = Frame.start("")
+        defer names.drop()
+        let base = if cat.functions.is_empty() { 0 } else {
+            image.indices.get(cat.functions.index_get(0).sym_hash) ?? -1
+        }
+        // Standalone callers may omit the image-wide index.
+        if base < 0 {
+            for f in cat.functions { let _ = targets.insert(f.sym_hash, builtin.to[u64](f.id)) }
+        }
+        for span in ranges {
+            for pos in span.first..span.end {
+                let e = plan.evidence.index_get(pos)
+                if !eligible(e, image.mode) { continue }
+                let site = e.site
+                let f = cat.functions.index_get(builtin.to[i64](site.function_index))
+                if site.kind == 1 {
+                    row(out, f.id, site, image.tiers.index_get(f.sym_hash), 1)
+                    out.number(plan.counts.index_get(e.first), 8)
+                } else if site.kind == 2 || site.kind == 3 {
+                    if e.count != builtin.to[i64](site.edge_count) {
+                        out.drop()
+                        return Err("kpgo: edge shape changed")
                     }
+                    weighted(out, cat, plan, e, f.id)
+                } else if site.kind == 4 && e.target_count > 0 {
+                    let total = plan.counts.index_get(e.first)
+                    let unknown = plan.counts.index_get(e.first + 1)
+                    if total < 1000 || unknown > total / 10 || plan.targets.index_get(e.target_offset).calls < total - total / 5 { continue }
+                    let values = Frame.start("")
+                    defer values.drop()
+                    for j in e.target_offset..e.target_offset + e.target_count {
+                        let t = plan.targets.index_get(j)
+                        if let Some(id) = target_word(image, cat, base, t.sym_hash, targets, names) {
+                            values.number(id, 8)
+                            values.number(t.calls, 8)
+                        }
+                    }
+                    if values.bytes.len() == 0 { continue }
+                    row(out, f.id, site, 0, 1 + values.bytes.len() / 8)
+                    out.number(total, 8)
+                    out.raw(values.snapshot())
                 }
-                if values.bytes.len() == 0 { continue }
-                row(out, f.id, site, 0, 1 + values.bytes.len() / 8)
-                out.number(plan.counts.index_get(e.first), 8)
-                out.raw(values.snapshot())
             }
         }
+        // The fourth header word is the byte length of the trailing catalog.
+        // Patch it once to avoid copying the entire row stream or a second
+        // traversal of the target lists.
+        let size = builtin.bitcast[u64](names.bytes.len())
+        for i in 0..8 {
+            out.bytes.set(24 + i, builtin.truncate[u8](size >> builtin.bitcast[u64](8 * i))) catch {
+                out.drop()
+                return Err("kpgo: missing shard header")
+            }
+        }
+        out.raw(path)
+        out.bytes.append_bytes(names.bytes) catch {
+            out.drop()
+            return Err("kpgo: target table allocation")
+        }
     }
-    out.raw(path)
-    out.raw(catalog)
     return Ok(LlvmPgoPlan { mode: image.mode, bytes: out.bytes })
 }
 
