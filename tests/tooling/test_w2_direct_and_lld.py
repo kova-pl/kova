@@ -42,11 +42,29 @@ def _resolve_verify_cores_dir() -> Path | None:
 KOVA = _resolve_kova()
 
 
+def _read_cmake_deployment_target(build_dir: Path) -> str:
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return ""
+    for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("CMAKE_OSX_DEPLOYMENT_TARGET:"):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
 class W2BackendLinkAndSchedulerTests(unittest.TestCase):
+    def _require_kova(self) -> Path:
+        if KOVA is None:
+            self.fail("kova binary not found (set KOVA_BIN or build build/kova)")
+        return KOVA
+
     def test_z3_scheduler_admission_aware_escalation(self) -> None:
         src = (ROOT / "compiler" / "verify" / "z3_scheduler.kova").read_text(encoding="utf-8")
         self.assertIn("fn next_escalation(", src)
         self.assertIn("fn claim_with_requeue(", src)
+        self.assertIn("previous_mib", src)
+        self.assertIn("eff_mib", src)
+        self.assertIn("eff_max", src)
         self.assertIn("rlimit: 2000000", src)
         self.assertIn("rlimit: 10000000", src)
         self.assertIn("requeue = Some(Pending {", src)
@@ -69,17 +87,16 @@ class W2BackendLinkAndSchedulerTests(unittest.TestCase):
         self.assertEqual(src.count("derive_arm64_compact_unwind(unit,"), 1)
 
     def test_verify_cores_prove_with_timeout_30000(self) -> None:
-        if KOVA is None:
-            self.skipTest("set KOVA_BIN to run live verify_cores test")
+        kova = self._require_kova()
         cores = _resolve_verify_cores_dir()
         if cores is None:
-            self.skipTest("compiler/v2/verify_cores not present in this tree (set KOVA_VERIFY_CORES_DIR)")
+            self.fail("verify_cores directory not found (expected compiler/v2/verify_cores or KOVA_VERIFY_CORES_DIR)")
         env = dict(os.environ, KOVA_VERIFY_JOBS="1")
         for name in ("cursor_bounds.kova", "request_fsm.kova", "worker_slot_fsm.kova"):
             path = cores / name
             self.assertTrue(path.is_file(), f"missing expected verify_cores fixture: {path}")
             proc = subprocess.run(
-                [str(KOVA), "verify", "--timeout-ms", "30000", "--json", str(path)],
+                [str(kova), "verify", "--timeout-ms", "30000", "--json", str(path)],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -90,8 +107,7 @@ class W2BackendLinkAndSchedulerTests(unittest.TestCase):
             self.assertEqual(report.get("status"), "proved", name)
 
     def test_direct_native_and_inprocess_lld_build_and_run(self) -> None:
-        if KOVA is None:
-            self.skipTest("set KOVA_BIN to run live backend build test")
+        kova = self._require_kova()
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             src = tmp_dir / "w2_smoke.kova"
@@ -111,7 +127,7 @@ class W2BackendLinkAndSchedulerTests(unittest.TestCase):
                 env = dict(os.environ, KOVA_NO_CACHE="1", KOVA_LLVM_INPROCESS="1")
                 proc = subprocess.run(
                     [
-                        str(KOVA),
+                        str(kova),
                         "build",
                         "--backend",
                         backend,
@@ -134,16 +150,16 @@ class W2BackendLinkAndSchedulerTests(unittest.TestCase):
 
     @unittest.skipUnless(platform.system() == "Darwin", "macOS only")
     def test_macos_lazy_shim_deployment_target_matches_shared_bridge(self) -> None:
-        if KOVA is None:
-            self.skipTest("set KOVA_BIN to run bridge triple parity check")
-        dylib = KOVA.parent / "libkova_llvm_bridge.dylib"
+        kova = self._require_kova()
+        dylib = kova.parent / "libkova_llvm_bridge.dylib"
         if not dylib.is_file():
-            self.skipTest("libkova_llvm_bridge.dylib not alongside KOVA_BIN")
-        # Query shared bridge default triple (darwin<release> when built without deployment target).
+            self.fail(f"libkova_llvm_bridge.dylib not found alongside KOVA_BIN: {dylib}")
+        # Query shared bridge default triple.
         lib = ctypes.CDLL(str(dylib))
         buf = ctypes.create_string_buffer(256)
         self.assertEqual(lib.kova_llvm_bridge_default_host_triple(buf, 256), 0)
         shared_triple = buf.value.decode("utf-8")
+        deploy_target = _read_cmake_deployment_target(kova.parent)
 
         bridge_dir = ROOT / "compiler" / "backend" / "llvm" / "bridge"
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,21 +176,21 @@ class W2BackendLinkAndSchedulerTests(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            # 1) Default (no KOVA_MACOS_DEPLOYMENT_TARGET): must exactly match shared bridge.
-            subprocess.run(
-                ["cc", "-I", str(bridge_dir), str(bridge_dir / "llvm_bridge_lazy.c"), str(driver), "-o", str(exe)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            out_default = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
-            self.assertEqual(out_default, shared_triple)
+            # 1) Compile lazy shim with the exact same CMAKE_OSX_DEPLOYMENT_TARGET
+            #    as the shared bridge build and verify identical triple output.
+            cc_args = ["cc", "-I", str(bridge_dir)]
+            if deploy_target:
+                cc_args.append(f'-DKOVA_MACOS_DEPLOYMENT_TARGET="{deploy_target}"')
+            cc_args.extend([str(bridge_dir / "llvm_bridge_lazy.c"), str(driver), "-o", str(exe)])
+            subprocess.run(cc_args, check=True, capture_output=True, text=True)
+            out_matching = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(out_matching, shared_triple)
 
             # 2) Explicit KOVA_MACOS_DEPLOYMENT_TARGET="14.0": must emit *-apple-macosx14.0.
             subprocess.run(
                 [
                     "cc",
-                    "-DKOVA_MACOS_DEPLOYMENT_TARGET=\"14.0\"",
+                    '-DKOVA_MACOS_DEPLOYMENT_TARGET="14.0"',
                     "-I",
                     str(bridge_dir),
                     str(bridge_dir / "llvm_bridge_lazy.c"),
@@ -192,11 +208,10 @@ class W2BackendLinkAndSchedulerTests(unittest.TestCase):
 
     @unittest.skipUnless(platform.system() == "Darwin", "macOS only")
     def test_macos_macho_stack_patch_passes_codesign_verify(self) -> None:
-        if KOVA is None:
-            self.skipTest("set KOVA_BIN to run Mach-O codesign check")
-        dylib = KOVA.parent / "libkova_llvm_bridge.dylib"
+        kova = self._require_kova()
+        dylib = kova.parent / "libkova_llvm_bridge.dylib"
         if not dylib.is_file():
-            self.skipTest("libkova_llvm_bridge.dylib not alongside KOVA_BIN")
+            self.fail(f"libkova_llvm_bridge.dylib not found alongside KOVA_BIN: {dylib}")
 
         class BridgeError(ctypes.Structure):
             _fields_ = [("message", ctypes.c_char * 512)]

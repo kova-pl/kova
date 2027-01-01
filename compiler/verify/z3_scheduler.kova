@@ -234,14 +234,15 @@ fn refill(classes: DomainVec[i64], q: i64, mut queue: ClassQueue) -> void {
     }
 }
 
-// Release the previous reservation, optionally enqueue an escalated retry
-// under its target class (so concurrency and total memory limits always hold),
+// Release the previous reservation (using the exact effective memory_mib that
+// was reserved), optionally enqueue an escalated retry under its target class,
 // and claim the next admissible job atomically. Never hold the lock during I/O.
-fn claim_with_requeue(mut state: Admission, previous: i64, requeue: Option[Pending]) -> Option[Pending] {
+fn claim_with_requeue(mut state: Admission, previous: i64, previous_mib: i64,
+    requeue: Option[Pending]) -> Option[(Pending, i64)] {
     if previous >= 0 {
         let mut done = state.queues.index_get(previous)
         done.running -= 1
-        state.memory -= done.budget.memory_mib
+        state.memory -= previous_mib
         state.running -= 1
         let _ = state.queues.set(previous, done)
     }
@@ -255,17 +256,25 @@ fn claim_with_requeue(mut state: Admission, previous: i64, requeue: Option[Pendi
         let q: i64 = if turn < 5 { 0 } else if turn < 7 { 1 } else { 2 }
         let mut queue = state.queues.index_get(q)
         let b = queue.budget
-        if queue.running >= b.max_running || b.memory_mib > state.memory_limit - state.memory { continue }
+        if queue.pending.len() == 0 { continue }
+        let head = queue.pending.index_get(0)
+        let eff_mib = if let Some(eb) = head.budget { eb.memory_mib } else { b.memory_mib }
+        let eff_max = if let Some(eb) = head.budget {
+            if eb.max_running < b.max_running { eb.max_running } else { b.max_running }
+        } else {
+            b.max_running
+        }
+        if queue.running >= eff_max || eff_mib > state.memory_limit - state.memory { continue }
         let Some(job) = queue.pending.remove(0) else { continue }
         queue.running += 1
         refill(state.classes, q, mut queue)
         let _ = state.queues.set(q, queue)
         state.turn = (turn + 1) % 8
-        state.memory += b.memory_mib
+        state.memory += eff_mib
         state.running += 1
         if state.memory > state.peak_memory { state.peak_memory = state.memory }
         if state.running > state.peak_running { state.peak_running = state.running }
-        return Some(job)
+        return Some((job, eff_mib))
     }
     return None
 }
@@ -273,16 +282,19 @@ fn claim_with_requeue(mut state: Admission, previous: i64, requeue: Option[Pendi
 fn run_lane(solver: String, jobs: DomainVec[SolverJob], gate: Mutex[Admission], timeout_ms: i64,
     total_memory_mib: i64, slots: DomainVec[Option[Z3RunResult]], budgets: DomainVec[SolverClassBudget]) -> void {
     let mut previous: i64 = -1
+    let mut previous_mib: i64 = 0
     let mut requeue: Option[Pending] = None
     while true {
         let released = previous
+        let released_mib = previous_mib
         let retry_entry = requeue
         requeue = None
-        let next = gate.with_lock[Option[Pending]](|mut state| -> Option[Pending] {
-            return claim_with_requeue(mut state, released, retry_entry)
+        let next = gate.with_lock[Option[(Pending, i64)]](|mut state| -> Option[(Pending, i64)] {
+            return claim_with_requeue(mut state, released, released_mib, retry_entry)
         })
-        let Some(entry) = next else { return }
+        let Some((entry, reserved_mib)) = next else { return }
         previous = entry.class_id
+        previous_mib = reserved_mib
         let job = jobs.index_get(entry.index)
         let class_budget = budgets.index_get(previous)
         let active_budget = entry.budget ?? class_budget
@@ -315,10 +327,9 @@ fn run_lane(solver: String, jobs: DomainVec[SolverJob], gate: Mutex[Admission], 
         if result.status == VERIFY_STATUS_TIMEOUT && deadline.remaining_ms() > 0 {
             let allow_unbounded = deadline.get_budget_ms() > 5000
             if let Some((next_class, next_budget)) = next_escalation(previous, active_budget, allow_unbounded) {
-                // Ensure the escalated retry's queue reservation fits within the
-                // scheduler's total memory budget before requeuing.
-                let next_queue_budget = budgets.index_get(next_class)
-                if next_queue_budget.memory_mib <= total_memory_mib {
+                // Ensure the escalated retry's effective memory reservation fits
+                // within the scheduler's total memory budget before requeuing.
+                if next_budget.memory_mib <= total_memory_mib {
                     result.destroy()
                     requeue = Some(Pending {
                         index: entry.index,
