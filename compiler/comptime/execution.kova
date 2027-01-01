@@ -11,11 +11,12 @@ import contract.{
     CtTerminalStatus,
     CtEngineKind,
     ct_terminal_status_is_ok,
+    ct_terminal_status_from_code,
     ct_invocation_kind_id,
     ct_failure_result,
 }
 import semantic_policy.{CtJitMode, CtHostEnvironment, CtEngineDecision, ct_resolve_engine_policy}
-import read_set.{CtReadSetRecorder, ct_read_set_is_valid}
+import read_set.{CtReadSetRecorder, ct_read_set_is_valid, ct_read_set_has_conflict}
 import result_cache.{CtResultCache}
 import interpreter.{CtInterpreterStepFn, ct_run_interpreter_invocation}
 import dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
@@ -96,21 +97,26 @@ impl CtExecutionService {
             return stale
         }
 
+        let max_fuel = if invocation.fuel_budget > 0 { invocation.fuel_budget } else { self.fuel_schedule.default_max_fuel }
+        let max_depth = if invocation.depth_budget > 0 { invocation.depth_budget } else { self.fuel_schedule.default_max_depth }
+
         // Stage 1: Engine-independent two-stage Read-Set semantic memo lookup.
-        if let Some(hit) = self.cache.try_lookup(invocation, self.fuel_schedule, world) {
+        if let Some(hit) = self.cache.try_lookup(invocation, self.fuel_schedule, world, max_fuel, max_depth) {
             let res = CtExecutionResult {
                 invocation_id: invocation.invocation_id,
                 revision_id: invocation.revision_id,
-                status: CtTerminalStatus.Success,
+                status: ct_terminal_status_from_code(hit.status_code),
                 engine: CtEngineKind.Cache,
-                value_digest: hit.cached_result_digest,
-                value_tag: 0,
-                fuel_used: 0,
-                depth_peak: 0,
-                primary_span_start: 0,
-                primary_span_len: 0,
-                diag_message: "",
-                emitted_token_count: 0,
+                value_digest: hit.value_digest,
+                value_tag: hit.value_tag,
+                value_hi: hit.value_hi,
+                fuel_used: hit.fuel_used,
+                depth_peak: hit.depth_peak,
+                primary_span_start: hit.primary_span_start,
+                primary_span_len: hit.primary_span_len,
+                diag_count: hit.diag_count,
+                diag_message: hit.diag_message,
+                emitted_token_count: hit.emitted_token_count,
                 read_set_digest: hit.read_set_digest,
                 cache_hit: true,
                 revision_stale: false,
@@ -165,8 +171,9 @@ impl CtExecutionService {
             return res
         }
 
-        // Stage 2: Commit successful results whose read-set still matches `world`.
-        if ct_terminal_status_is_ok(res.status) && !invocation.bypass_cache {
+        // Stage 2: Commit non-conflicted results whose read-set still matches `world`.
+        let has_conflict = recorder.conflicted || ct_read_set_has_conflict(recorder.deps)
+        if ct_terminal_status_is_ok(res.status) && !invocation.bypass_cache && !has_conflict {
             let r_digest = recorder.digest()
             res.read_set_digest = r_digest
             if ct_read_set_is_valid(recorder.deps, world) {
@@ -175,8 +182,9 @@ impl CtExecutionService {
                     self.fuel_schedule,
                     world,
                     recorder.deps,
-                    res.value_digest,
-                    res.fuel_used,
+                    res,
+                    max_fuel,
+                    max_depth,
                 )
             }
         }

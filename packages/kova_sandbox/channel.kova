@@ -1,18 +1,34 @@
 //! Bounded length-prefixed wire framing for parent <-> sandbox worker IPC.
-//! Header layout (12 bytes, little-endian):
-//!   [0..4]  magic = 0x4B534258 ("KSBX")
-//!   [4..8]  kind  (u32 message tag)
-//!   [8..12] payload_len (u32, bounded by `max_frame_bytes`)
+//! Header layout (12 bytes):
+//!   [0..4]  magic = exact ASCII bytes "KSBX" ([0x4B, 0x53, 0x42, 0x58])
+//!   [4..8]  kind  (u32 little-endian message tag)
+//!   [8..12] payload_len (u32 little-endian, bounded by `max_frame_bytes`)
 package kova_sandbox
 
 import std.collections.{Vec}
 
 pub const SANDBOX_FRAME_MAGIC: u32 = 0x4B534258
 pub const SANDBOX_FRAME_HEADER_BYTES: i64 = 12
+const SANDBOX_COMPACT_THRESHOLD: i64 = 4096
 
 pub struct SandboxFrame {
     pub kind: u32,
     pub payload: Vec[u8],
+}
+
+fn push_magic_ascii(mut out: Vec[u8]) -> void {
+    // Exact ASCII bytes "KSBX"
+    out.push(0x4B)
+    out.push(0x53)
+    out.push(0x42)
+    out.push(0x58)
+}
+
+fn has_magic_ascii(buf: Vec[u8], offset: i64) -> bool {
+    return buf[offset] == 0x4B
+        && buf[offset + 1] == 0x53
+        && buf[offset + 2] == 0x42
+        && buf[offset + 3] == 0x58
 }
 
 fn push_u32_le(mut out: Vec[u8], val: u32) -> void {
@@ -36,7 +52,7 @@ pub fn encode_frame(kind: u32, payload: Vec[u8], max_frame_bytes: i64) -> Result
         return Err(SandboxError.FrameTooLarge)
     }
     let mut out = Vec[u8].with_capacity(SANDBOX_FRAME_HEADER_BYTES + plen)
-    push_u32_le(out, SANDBOX_FRAME_MAGIC)
+    push_magic_ascii(out)
     push_u32_le(out, kind)
     push_u32_le(out, builtin.lossy_to[u32](plen))
     let mut i: i64 = 0
@@ -51,8 +67,7 @@ pub fn decode_frame(buf: Vec[u8], max_frame_bytes: i64) -> Result[SandboxFrame, 
     if buf.len() < SANDBOX_FRAME_HEADER_BYTES {
         return Err(SandboxError.TruncatedFrame)
     }
-    let magic = read_u32_le(buf, 0)
-    if magic != SANDBOX_FRAME_MAGIC {
+    if !has_magic_ascii(buf, 0) {
         return Err(SandboxError.CorruptHeader)
     }
     let kind = read_u32_le(buf, 4)
@@ -73,7 +88,8 @@ pub fn decode_frame(buf: Vec[u8], max_frame_bytes: i64) -> Result[SandboxFrame, 
     return Ok(SandboxFrame { kind: kind, payload: payload })
 }
 
-/// Stateful bounded IPC framing channel tracking queued bytes and frame limits.
+/// Stateful bounded IPC framing channel with automatic prefix compaction so
+/// interleaved complete + partial frames stay bounded in memory.
 pub struct SandboxChannel {
     pub max_frame_bytes: i64,
     buffer: Vec[u8],
@@ -92,7 +108,30 @@ impl SandboxChannel {
         })
     }
 
+    fn compact_if_needed(mut self) -> void {
+        let total = self.buffer.len()
+        if self.cursor == 0 {
+            return
+        }
+        if self.cursor >= total {
+            self.buffer.clear()
+            self.cursor = 0
+            return
+        }
+        if self.cursor >= SANDBOX_COMPACT_THRESHOLD || self.cursor * 2 >= total {
+            let rem = total - self.cursor
+            let mut i: i64 = 0
+            while i < rem {
+                self.buffer.set(i, self.buffer[self.cursor + i])
+                i += 1
+            }
+            self.buffer.truncate(rem)
+            self.cursor = 0
+        }
+    }
+
     pub fn push_bytes(mut self, bytes: Vec[u8]) -> Result[void, SandboxError] {
+        self.compact_if_needed()
         let mut i: i64 = 0
         while i < bytes.len() {
             self.buffer.push(bytes[i])
@@ -111,13 +150,21 @@ impl SandboxChannel {
         return self.buffer.len() - self.cursor
     }
 
+    pub fn raw_buffer_len(self) -> i64 {
+        return self.buffer.len()
+    }
+
+    pub fn cursor_offset(self) -> i64 {
+        return self.cursor
+    }
+
     pub fn try_pop_frame(mut self) -> Result[Option[SandboxFrame], SandboxError] {
         let avail = self.buffer.len() - self.cursor
         if avail < SANDBOX_FRAME_HEADER_BYTES {
+            self.compact_if_needed()
             return Ok(None)
         }
-        let magic = read_u32_le(self.buffer, self.cursor)
-        if magic != SANDBOX_FRAME_MAGIC {
+        if !has_magic_ascii(self.buffer, self.cursor) {
             return Err(SandboxError.CorruptHeader)
         }
         let kind = read_u32_le(self.buffer, self.cursor + 4)
@@ -127,6 +174,7 @@ impl SandboxChannel {
         }
         let need = SANDBOX_FRAME_HEADER_BYTES + plen
         if avail < need {
+            self.compact_if_needed()
             return Ok(None)
         }
         let mut payload = Vec[u8].with_capacity(plen)
@@ -137,10 +185,7 @@ impl SandboxChannel {
             i += 1
         }
         self.cursor += need
-        if self.cursor == self.buffer.len() {
-            self.buffer.clear()
-            self.cursor = 0
-        }
+        self.compact_if_needed()
         return Ok(Some(SandboxFrame { kind: kind, payload: payload }))
     }
 

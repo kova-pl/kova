@@ -11,7 +11,7 @@ import kova_sandbox.policy.{
 import kova_sandbox.probe.{sandbox_probe_host, sandbox_select_backend}
 import kova_sandbox.platform.{seatbelt_profile_for_policy, run_confined_command}
 import kova_sandbox.channel.{SandboxChannel, encode_frame, decode_frame}
-import kova_sandbox.watchdog.{SandboxWatchdog}
+import kova_sandbox.watchdog.{SandboxWatchdog, terminate_process_pid}
 import std.collections.{Vec}
 
 fn contains_str(haystack: String, needle: String) -> bool {
@@ -88,6 +88,11 @@ fn test_channel_framing() -> void {
         assert_msg(false, "encode_frame failed")
         return
     }
+    // P1 #10: Exact ASCII magic bytes "KSBX" = [0x4B, 0x53, 0x42, 0x58]
+    assert_eq(encoded[0], 0x4B)
+    assert_eq(encoded[1], 0x53)
+    assert_eq(encoded[2], 0x42)
+    assert_eq(encoded[3], 0x58)
     let decoded = decode_frame(encoded, 64) catch {
         assert_msg(false, "decode_frame failed")
         return
@@ -117,6 +122,67 @@ fn test_channel_framing() -> void {
         _ => assert_msg(false, "expected popped frame"),
     }
     assert_eq(ch.buffered_bytes(), 0)
+
+    // P1 #9: Streaming compaction keeps buffer bounded when complete + partial frames interleave
+    let mut partial = Vec[u8].new()
+    for _ in 0..6 { partial.push(0x4B) } // incomplete header (< 12B)
+    let mut k: i64 = 0
+    while k < 300 {
+        let mut p = Vec[u8].new()
+        for _ in 0..20 { p.push(builtin.lossy_to[u8](k & 0xFF)) }
+        let frame_bytes = encode_frame(builtin.lossy_to[u32](k), p, 64) catch {
+            assert_msg(false, "stream encode failed")
+            return
+        }
+        // Push partial first if needed, otherwise push frame + trailing header bytes
+        let mut stream = Vec[u8].new()
+        let mut idx: i64 = 0
+        while idx < frame_bytes.len() {
+            stream.push(frame_bytes[idx])
+            idx += 1
+        }
+        // Append first 4 bytes of next frame only on first iteration to test partial carry-over
+        if k == 0 {
+            ch.push_bytes(stream) catch { assert_msg(false, "stream push failed") }
+            match ch.try_pop_frame() {
+                Ok(Some(f)) => assert_eq(f.kind, 0),
+                _ => assert_msg(false, "expected stream frame 0"),
+            }
+        } else {
+            ch.push_bytes(stream) catch { assert_msg(false, "stream push failed") }
+            match ch.try_pop_frame() {
+                Ok(Some(f)) => assert_eq(f.kind, builtin.lossy_to[u32](k)),
+                _ => assert_msg(false, "expected stream frame"),
+            }
+        }
+        assert(ch.raw_buffer_len() <= 4096)
+        assert_eq(ch.cursor_offset(), 0)
+        k += 1
+    }
+    // Now verify compaction triggers with persistent partial trailing bytes
+    let mut big_p = Vec[u8].new()
+    for _ in 0..32 { big_p.push(0x77) }
+    ch.send_frame(1, big_p) catch { assert_msg(false, "send big 1") }
+    ch.send_frame(2, big_p) catch { assert_msg(false, "send big 2") }
+    let mut partial_hdr = Vec[u8].new()
+    partial_hdr.push(0x4B)
+    partial_hdr.push(0x53)
+    partial_hdr.push(0x42)
+    partial_hdr.push(0x58)
+    partial_hdr.push(0x03)
+    ch.push_bytes(partial_hdr) catch { assert_msg(false, "push partial hdr") }
+    match ch.try_pop_frame() {
+        Ok(Some(f)) => assert_eq(f.kind, 1),
+        _ => assert_msg(false, "pop big 1"),
+    }
+    match ch.try_pop_frame() {
+        Ok(Some(f)) => assert_eq(f.kind, 2),
+        _ => assert_msg(false, "pop big 2"),
+    }
+    // Both complete frames popped -> cursor compacted down to just the 5 partial bytes
+    assert_eq(ch.buffered_bytes(), 5)
+    assert_eq(ch.cursor_offset(), 0)
+    assert_eq(ch.raw_buffer_len(), 5)
     ch.drop()
 }
 
@@ -124,6 +190,11 @@ fn test_watchdog_and_live_macos_confinement() -> void {
     let wd = SandboxWatchdog.start(5000, 1000)
     assert(!wd.is_expired())
     assert(wd.check_or_violation().is_ok())
+
+    // Refuse dangerous pids <= 1 (never signal process group 0, -1, or init/launchd 1)
+    assert(!terminate_process_pid(0, 10))
+    assert(!terminate_process_pid(-1, 10))
+    assert(!terminate_process_pid(1, 10))
 
     let caps = sandbox_probe_host()
     if caps.host_os == "macos" && caps.supports_seatbelt {

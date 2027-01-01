@@ -7,6 +7,11 @@ package std.mem
 import std.mem.handle_core
 import std.mem.{__alloc_state, __free_sized}
 
+pub enum GenHandleErr {
+    OutOfMemory,
+    CapacityExhausted,
+}
+
 /// ABI-stable 8-byte generational handle `(slot: u32, gen: u32)`.
 /// Generation `0` is reserved as the null / permanently retired sentinel.
 @repr(.c)
@@ -97,16 +102,52 @@ impl[T] GenHandleTable[T] {
     pub fn len(self) -> i64 { return self.live }
     pub fn is_empty(self) -> bool { return self.live == 0 }
     pub fn slot_count(self) -> i64 { return self.slot_len }
+    pub fn capacity(self) -> i64 { return self.cap }
 
-    fn grow(mut self) -> void {
+    /// Fallible slab growth with full rollback on partial OOM:
+    /// existing slabs remain untouched if any of the 4 allocations fails.
+    pub fn try_grow(mut self) -> Result[void, GenHandleErr] {
         let elem_sz = builtin.size_of[T]()
         let stride = if elem_sz > 0 { elem_sz } else { 1 }
-        let new_cap = if self.cap == 0 { 16 } else { self.cap * 2 }
-        let new_val = __alloc_state(new_cap * stride)
-        let new_gen = __alloc_state(new_cap * 4)
+        let new_cap = if self.cap == 0 {
+            16
+        } else {
+            let Some(doubled) = self.cap.checked_mul(2) else {
+                return Err(GenHandleErr.CapacityExhausted)
+            }
+            doubled
+        }
+        if new_cap > 4294967295 {
+            return Err(GenHandleErr.CapacityExhausted)
+        }
+        let Some(val_bytes) = new_cap.checked_mul(stride) else {
+            return Err(GenHandleErr.OutOfMemory)
+        }
+        let Some(u32_bytes) = new_cap.checked_mul(4) else {
+            return Err(GenHandleErr.OutOfMemory)
+        }
+        let new_val = __alloc_state(val_bytes)
+        if new_val == 0 {
+            return Err(GenHandleErr.OutOfMemory)
+        }
+        let new_gen = __alloc_state(u32_bytes)
+        if new_gen == 0 {
+            __free_sized(new_val, val_bytes)
+            return Err(GenHandleErr.OutOfMemory)
+        }
         let new_occ = __alloc_state(new_cap)
-        let new_free = __alloc_state(new_cap * 4)
-        assert_msg(new_val != 0 && new_gen != 0 && new_occ != 0 && new_free != 0, "GenHandleTable OOM")
+        if new_occ == 0 {
+            __free_sized(new_val, val_bytes)
+            __free_sized(new_gen, u32_bytes)
+            return Err(GenHandleErr.OutOfMemory)
+        }
+        let new_free = __alloc_state(u32_bytes)
+        if new_free == 0 {
+            __free_sized(new_val, val_bytes)
+            __free_sized(new_gen, u32_bytes)
+            __free_sized(new_occ, new_cap)
+            return Err(GenHandleErr.OutOfMemory)
+        }
         if self.cap > 0 {
             copy_bytes(new_val, self.values_ptr, self.slot_len * stride)
             copy_bytes(new_gen, self.gens_ptr, self.slot_len * 4)
@@ -122,9 +163,10 @@ impl[T] GenHandleTable[T] {
         self.occ_ptr = new_occ
         self.free_ptr = new_free
         self.cap = new_cap
+        return Ok(())
     }
 
-    pub fn insert(mut self, value: T) -> GenHandle {
+    pub fn try_insert(mut self, move value: T) -> Result[GenHandle, GenHandleErr] {
         let elem_sz = builtin.size_of[T]()
         let stride = if elem_sz > 0 { elem_sz } else { 1 }
         while self.free_len > 0 {
@@ -134,28 +176,37 @@ impl[T] GenHandleTable[T] {
             let gen = unsafe { ptr_load[u32](self.gens_ptr + idx * 4, 0) }
             if gen != 0 {
                 unsafe {
-                    ptr_store[T](self.values_ptr + idx * stride, 0, value)
+                    ptr_store[T](self.values_ptr + idx * stride, 0, move value)
                     ptr_store[u8](self.occ_ptr + idx, 0, 1)
                 }
                 self.live += 1
-                return GenHandle { slot: slot, gen: gen }
+                return Ok(GenHandle { slot: slot, gen: gen })
             }
         }
         if self.slot_len >= self.cap {
-            self.grow()
+            self.try_grow()?
         }
         let idx = self.slot_len
-        assert_msg(idx < 4294967295, "GenHandleTable slot capacity exhausted")
+        if idx >= 4294967295 {
+            return Err(GenHandleErr.CapacityExhausted)
+        }
         let slot = builtin.lossy_to[u32](idx)
         let gen: u32 = 1
         unsafe {
-            ptr_store[T](self.values_ptr + idx * stride, 0, value)
+            ptr_store[T](self.values_ptr + idx * stride, 0, move value)
             ptr_store[u32](self.gens_ptr + idx * 4, 0, gen)
             ptr_store[u8](self.occ_ptr + idx, 0, 1)
         }
         self.slot_len += 1
         self.live += 1
-        return GenHandle { slot: slot, gen: gen }
+        return Ok(GenHandle { slot: slot, gen: gen })
+    }
+
+    pub fn insert(mut self, move value: T) -> GenHandle {
+        return self.try_insert(move value) catch {
+            assert_msg(false, "GenHandleTable insert failed")
+            return GenHandle.null()
+        }
     }
 
     pub fn is_valid(self, handle: GenHandle) -> bool {
@@ -185,18 +236,19 @@ impl[T] GenHandleTable[T] {
         let cur_gen = unsafe { ptr_load[u32](self.gens_ptr + idx * 4, 0) }
         let next_gen = handle_core.recycle(cur_gen)
         unsafe { ptr_store[u32](self.gens_ptr + idx * 4, 0, next_gen) }
-        if next_gen != 0 {
-            if self.free_len >= self.cap {
-                self.grow()
-            }
+        if next_gen != 0 && self.free_len < self.cap {
             unsafe { ptr_store[u32](self.free_ptr + self.free_len * 4, 0, handle.slot) }
             self.free_len += 1
         }
         self.live -= 1
-        return Some(out)
+        return Some(move out)
     }
 
+    /// Clear all live entries, invoking `Drop` exactly once per occupied slot
+    /// before clearing occupancy and advancing slot generations.
     pub fn clear(mut self) -> void {
+        let elem_sz = builtin.size_of[T]()
+        let stride = if elem_sz > 0 { elem_sz } else { 1 }
         self.free_len = 0
         let mut idx: i64 = 0
         while idx < self.slot_len {
@@ -204,13 +256,15 @@ impl[T] GenHandleTable[T] {
             let cur_gen = unsafe { ptr_load[u32](self.gens_ptr + idx * 4, 0) }
             if occ {
                 unsafe { ptr_store[u8](self.occ_ptr + idx, 0, 0) }
+                // Read value out by ownership so `Drop::drop` runs once before reuse.
+                let _evicted = unsafe { ptr_load[T](self.values_ptr + idx * stride, 0) }
                 let next_gen = handle_core.recycle(cur_gen)
                 unsafe { ptr_store[u32](self.gens_ptr + idx * 4, 0, next_gen) }
-                if next_gen != 0 {
+                if next_gen != 0 && self.free_len < self.cap {
                     unsafe { ptr_store[u32](self.free_ptr + self.free_len * 4, 0, builtin.lossy_to[u32](idx)) }
                     self.free_len += 1
                 }
-            } else if cur_gen != 0 {
+            } else if cur_gen != 0 && self.free_len < self.cap {
                 unsafe { ptr_store[u32](self.free_ptr + self.free_len * 4, 0, builtin.lossy_to[u32](idx)) }
                 self.free_len += 1
             }
@@ -219,10 +273,20 @@ impl[T] GenHandleTable[T] {
         self.live = 0
     }
 
+    /// Drop every live entry exactly once, then release all 4 backing slabs.
+    /// Safe to call more than once.
     pub fn drop(mut self) -> void {
         if self.cap == 0 { return }
         let elem_sz = builtin.size_of[T]()
         let stride = if elem_sz > 0 { elem_sz } else { 1 }
+        let mut idx: i64 = 0
+        while idx < self.slot_len {
+            if unsafe { ptr_load[u8](self.occ_ptr + idx, 0) } != 0 {
+                unsafe { ptr_store[u8](self.occ_ptr + idx, 0, 0) }
+                let _evicted = unsafe { ptr_load[T](self.values_ptr + idx * stride, 0) }
+            }
+            idx += 1
+        }
         __free_sized(self.values_ptr, self.cap * stride)
         __free_sized(self.gens_ptr, self.cap * 4)
         __free_sized(self.occ_ptr, self.cap)

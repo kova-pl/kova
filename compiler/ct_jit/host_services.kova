@@ -43,8 +43,8 @@ import comptime.read_set.{
     CT_DEP_KIND_ATTR,
     CT_DEP_KIND_TARGET_ABI,
     CT_DEP_KIND_QUERY,
-    CT_DEP_ABSENT_SENTINEL,
 }
+import stage1.storage.vec.{DomainVec}
 
 /// Worker-private authoritative state backing all 11 `CtHostVtable` slots.
 /// Kept strictly outside guest-writable memory.
@@ -60,7 +60,9 @@ pub struct CtHostState {
     pub arena: CtArena,
     pub handles: CtHandleTable,
     pub diag_sink: CtDiagSink,
+    pub emitted_diag_spans: DomainVec[CtSpan],
     pub token_buf: CtTokenBuffer,
+    pub emitted_token_bufs: DomainVec[CtTokenBuffer],
     pub read_set: CtReadSetRecorder,
     pub emitted_tokens: u32,
     pub target_layout_digest: i64,
@@ -88,7 +90,9 @@ impl CtHostState {
             arena: CtArena.new(arena_capacity_bytes),
             handles: CtHandleTable.new(),
             diag_sink: CtDiagSink.empty(max_diagnostics),
+            emitted_diag_spans: DomainVec[CtSpan].new(),
             token_buf: CtTokenBuffer.empty(),
+            emitted_token_bufs: DomainVec[CtTokenBuffer].new(),
             read_set: CtReadSetRecorder.new(),
             emitted_tokens: 0,
             target_layout_digest: target_layout_digest,
@@ -130,36 +134,39 @@ impl CtHostState {
     }
 
     // Slot 2: read_type_info
-    pub fn svc_read_type_info(mut self, type_id: i64, observed_digest: i64) -> Result[CtHandle, CtStatus] {
+    pub fn svc_read_type_info(mut self, type_id: i64, found: bool, observed_digest: i64) -> Result[CtHandle, CtStatus] {
         self.require_cap(CT_CAP_READ_TYPE_INFO)?
-        self.read_set.record(CT_DEP_KIND_TYPE_INFO, type_id, observed_digest)
-        if observed_digest == CT_DEP_ABSENT_SENTINEL {
+        if !found {
+            self.read_set.record_absent(CT_DEP_KIND_TYPE_INFO, type_id)
             return Ok(CtHandle.null())
         }
+        self.read_set.record(CT_DEP_KIND_TYPE_INFO, type_id, observed_digest)
         return Ok(self.handles.insert(builtin.bitcast[u64](observed_digest)))
     }
 
     // Slot 3: read_ast_node
-    pub fn svc_read_ast_node(mut self, node_id: i64, observed_digest: i64) -> Result[CtHandle, CtStatus] {
+    pub fn svc_read_ast_node(mut self, node_id: i64, found: bool, observed_digest: i64) -> Result[CtHandle, CtStatus] {
         self.require_cap(CT_CAP_READ_AST_NODE)?
-        self.read_set.record(CT_DEP_KIND_AST_NODE, node_id, observed_digest)
-        if observed_digest == CT_DEP_ABSENT_SENTINEL {
+        if !found {
+            self.read_set.record_absent(CT_DEP_KIND_AST_NODE, node_id)
             return Ok(CtHandle.null())
         }
+        self.read_set.record(CT_DEP_KIND_AST_NODE, node_id, observed_digest)
         return Ok(self.handles.insert(builtin.bitcast[u64](observed_digest)))
     }
 
     // Slot 4: read_tokens
-    pub fn svc_read_tokens(mut self, span_id: i64, observed_digest: i64) -> Result[CtHandle, CtStatus] {
+    pub fn svc_read_tokens(mut self, span_id: i64, found: bool, observed_digest: i64) -> Result[CtHandle, CtStatus] {
         self.require_cap(CT_CAP_READ_TOKENS)?
-        self.read_set.record(CT_DEP_KIND_TOKENS, span_id, observed_digest)
-        if observed_digest == CT_DEP_ABSENT_SENTINEL {
+        if !found {
+            self.read_set.record_absent(CT_DEP_KIND_TOKENS, span_id)
             return Ok(CtHandle.null())
         }
+        self.read_set.record(CT_DEP_KIND_TOKENS, span_id, observed_digest)
         return Ok(self.handles.insert(builtin.bitcast[u64](observed_digest)))
     }
 
-    // Slot 5: read_attr (records negative dependency if `present == false`)
+    // Slot 5: read_attr (records explicit negative dependency if `present == false`)
     pub fn svc_read_attr(mut self, attr_id: i64, present: bool, value_digest: i64) -> Result[bool, CtStatus] {
         self.require_cap(CT_CAP_READ_ATTR)?
         if present {
@@ -177,22 +184,22 @@ impl CtHostState {
         return Ok(self.target_layout_digest)
     }
 
-    // Slot 7: read_query (closed enum allowlist + negative dep recording)
-    pub fn svc_read_query(mut self, query_kind: u32, target_id: i64, found: bool, result_digest: i64) -> Result[i64, CtStatus] {
+    // Slot 7: read_query (closed enum allowlist + separate sub_kind/target_id + explicit absence)
+    pub fn svc_read_query(mut self, query_kind: u32, target_id: i64, found: bool, result_digest: i64) -> Result[Option[i64], CtStatus] {
         self.require_cap(CT_CAP_READ_QUERY)?
         if !ct_query_kind_allowed(query_kind) {
             return Err(CtStatus.from_code(CT_STATUS_UNSUPPORTED))
         }
-        let composite_id = (builtin.to[i64](query_kind) << 40) ^ target_id
+        let sub_kind = builtin.to[i64](query_kind)
         if found {
-            self.read_set.record(CT_DEP_KIND_QUERY, composite_id, result_digest)
-            return Ok(result_digest)
+            self.read_set.record_with_sub(CT_DEP_KIND_QUERY, sub_kind, target_id, result_digest)
+            return Ok(Some(result_digest))
         }
-        self.read_set.record_absent(CT_DEP_KIND_QUERY, composite_id)
-        return Ok(CT_DEP_ABSENT_SENTINEL)
+        self.read_set.record_absent_with_sub(CT_DEP_KIND_QUERY, sub_kind, target_id)
+        return Ok(None)
     }
 
-    // Slot 8: emit_diagnostic
+    // Slot 8: emit_diagnostic (preserves every emitted span)
     pub fn svc_emit_diagnostic(mut self, msg_span: CtSpan) -> CtStatus {
         if !ct_cap_allowed(self.authoritative_caps, CT_CAP_EMIT_DIAGNOSTIC) {
             return CtStatus.from_code(CT_STATUS_SANDBOX_VIOLATION)
@@ -201,23 +208,26 @@ impl CtHostState {
         if self.diag_sink.emitted_count >= self.diag_sink.max_count {
             return CtStatus.from_code(CT_STATUS_RESOURCE_LIMIT)
         }
+        self.emitted_diag_spans.push(msg_span)
         self.diag_sink.emitted_count += 1
         self.diag_sink.buf_span = msg_span
         return CtStatus.from_code(CT_STATUS_SUCCESS)
     }
 
-    // Slot 9: emit_tokens
+    // Slot 9: emit_tokens (appends every emitted token buffer without overwriting prior output)
     pub fn svc_emit_tokens(mut self, tok_span: CtSpan, token_count: u32, hygiene_scope: u64) -> CtStatus {
         if !ct_cap_allowed(self.authoritative_caps, CT_CAP_EMIT_TOKENS) {
             return CtStatus.from_code(CT_STATUS_SANDBOX_VIOLATION)
         }
         self.arena.validate_span(tok_span) catch |s| { return s }
-        self.token_buf = CtTokenBuffer {
+        let buf = CtTokenBuffer {
             data_span: tok_span,
             count: token_count,
             capacity: token_count,
             hygiene_scope: hygiene_scope,
         }
+        self.emitted_token_bufs.push(buf)
+        self.token_buf = buf
         self.emitted_tokens += token_count
         return CtStatus.from_code(CT_STATUS_SUCCESS)
     }
@@ -247,7 +257,9 @@ impl CtHostState {
         self.handles.clear()
         self.diag_sink.emitted_count = 0
         self.diag_sink.buf_span = CtSpan.empty()
+        self.emitted_diag_spans.clear()
         self.token_buf = CtTokenBuffer.empty()
+        self.emitted_token_bufs.clear()
         self.read_set.clear()
         self.emitted_tokens = 0
     }
@@ -255,6 +267,8 @@ impl CtHostState {
     pub fn drop(mut self) -> void {
         self.arena.drop()
         self.handles.drop()
+        self.emitted_diag_spans.drop()
+        self.emitted_token_bufs.drop()
         self.read_set.drop()
     }
 }
