@@ -1,0 +1,123 @@
+package tests.sync.singleflight_regression
+
+import std.sync.{Completion, FlightResult, Mutex, Semaphore, SingleFlight}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.testing.{TestDomain}
+import std.time.{Deadline}
+
+fn await_completion(signal: Completion) -> void {
+    let limit = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+    assert_msg(signal.wait_until(limit).is_ok(), "timed out waiting for completion")
+}
+
+@test
+fn singleflight_multi_key_coalescing_and_distinct_key_isolation() {
+    let domain = TestDomain.create(4801)
+    defer domain.destroy()
+
+    {
+        let flight = SingleFlight[i64].new()
+        defer flight.destroy()
+
+        let started_a = Completion.create()
+        defer started_a.destroy()
+        let release_a = Semaphore.create(0)
+        defer release_a.destroy()
+
+        let leader_a_val = Mutex[i64].create(-1)
+        defer leader_a_val.destroy()
+        let leader_a_shared = Mutex[bool].create(true)
+        defer leader_a_shared.destroy()
+
+        let follower_a_val = Mutex[i64].create(-1)
+        defer follower_a_val.destroy()
+        let follower_a_shared = Mutex[bool].create(false)
+        defer follower_a_shared.destroy()
+
+        let calls_a = Mutex[i64].create(0)
+        defer calls_a.destroy()
+
+        let manager = TaskMgr.isolated(4, 16)
+        defer manager.destroy()
+        let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 10000000000))
+        defer scope.destroy()
+
+        // Leader for key A starts and waits on release_a.
+        assert(scope.spawn(move || {
+            let res = flight.do_call("key-a", move || -> i64 {
+                let _ = calls_a.update(|c| { return c + 1 })
+                started_a.complete()
+                release_a.acquire()
+                return 4201
+            },
+            )
+            leader_a_val.set(res.value)
+            leader_a_shared.set(res.shared)
+        }).is_ok())
+
+        await_completion(started_a)
+
+        // Follower joins key A while leader is in flight.
+        assert(scope.spawn(move || {
+            let res = flight.do_call("key-a", || -> i64 { return -999 })
+            follower_a_val.set(res.value)
+            follower_a_shared.set(res.shared)
+        }).is_ok())
+
+        let wait_deadline = monotonic_now_ns() + 3000000000
+        while flight.waiter_count() < 1 && monotonic_now_ns() < wait_deadline {}
+        assert_eq(flight.waiter_count(), 1)
+        assert_eq(flight.in_flight_count(), 1)
+
+        // Concurrent distinct key B executes and completes while key A is active with a waiter.
+        let key_b_res = flight.do_call("key-b", || -> i64 { return 8101 })
+        assert_eq(key_b_res.value, 8101)
+        assert(!key_b_res.shared)
+        assert_eq(flight.in_flight_count(), 1)
+        assert_eq(flight.waiter_count(), 1)
+
+        // Key A must remain intact and its follower must receive the exact value.
+        release_a.release()
+        assert(scope.join().is_ok())
+
+        assert_eq(calls_a.get(), 1)
+        assert_eq(leader_a_val.get(), 4201)
+        assert(!leader_a_shared.get())
+        assert_eq(follower_a_val.get(), 4201)
+        assert(follower_a_shared.get())
+        assert_eq(flight.in_flight_count(), 0)
+        assert_eq(flight.waiter_count(), 0)
+
+        // Key B can subsequently execute cleanly again reusing slots.
+        let recovered = flight.do_call("key-b", || -> i64 { return 9001 })
+        assert_eq(recovered.value, 9001)
+        assert(!recovered.shared)
+        assert_eq(flight.in_flight_count(), 0)
+        assert_eq(flight.waiter_count(), 0)
+    }
+
+    assert_msg(domain.audit(), domain.audit_json())
+}
+
+@test
+fn singleflight_lifecycle_slot_reuse_and_cleanup() {
+    let domain = TestDomain.create(4802)
+    defer domain.destroy()
+
+    let flight = SingleFlight[i64].new()
+    let mut i = 0
+    while i < 64 {
+        let expected = 1000 + i
+        let res = flight.do_call("reuse-key", move || -> i64 { return expected })
+        assert_eq(res.value, expected)
+        assert(!res.shared)
+        i += 1
+    }
+    let second = flight.do_call("distinct-key", || -> i64 { return 7777 })
+    assert_eq(second.value, 7777)
+    assert(!second.shared)
+    assert_eq(flight.in_flight_count(), 0)
+    assert_eq(flight.waiter_count(), 0)
+    flight.destroy()
+    assert_msg(domain.audit(), domain.audit_json())
+}

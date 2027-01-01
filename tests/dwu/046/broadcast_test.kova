@@ -1024,6 +1024,77 @@ fn test_stale_receiver_generation_isolation() -> void {
     require("subscriber count stays one", channel.subscriber_count() == 1)
 }
 
+fn test_multi_round_timeout_wakeup_and_dual_destroy() -> void {
+    // Multi-round recv_timeout expiry and wakeup cycles verify Completion replacement
+    // clears slot.waiting before allocating and never sticks in BroadcastErr.Busy.
+    let channel = Broadcast[i64].create(4)
+    let receiver = channel.subscribe()
+    let mut round = 0
+    while round < 4 {
+        match receiver.recv_timeout(Duration.from_ms(5)) {
+            Err(BroadcastErr.Timeout) => {},
+            _ => { require("multi-round timeout expired", false) },
+        }
+        require("waiting cleared after timeout", !receiver.is_waiting())
+
+        let sent_val = 500 + round
+        let received = Mutex[i64].create(-1)
+        defer received.destroy()
+        let manager = TaskMgr.isolated(2, 4)
+        defer manager.destroy()
+        let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
+        defer scope.destroy()
+        match scope.spawn(move || {
+            let value = match receiver.recv_timeout(Duration.from_ms(2000)) {
+                Ok(item) => item,
+                Err(_) => -2,
+            }
+            received.set(value)
+        }) {
+            Ok(_) => {},
+            Err(_) => { require("multi-round waiter spawn", false) },
+        }
+        let wait_deadline = monotonic_now_ns() + 2000000000
+        while !receiver.is_waiting() && monotonic_now_ns() < wait_deadline {}
+        require("multi-round waiter parked", receiver.is_waiting())
+        match channel.send(sent_val) {
+            Ok(_) => {},
+            Err(_) => { require("multi-round send", false) },
+        }
+        require("multi-round scope join", scope.join().is_ok())
+        require("multi-round received exact value", received.get() == sent_val)
+        require("multi-round waiting cleared after wakeup", !receiver.is_waiting())
+        round += 1
+    }
+    // Order B: Receiver destroyed first -> use Broadcast -> Broadcast destroyed.
+    receiver.destroy()
+    require("receiver destroy first unsubscribes", channel.subscriber_count() == 0)
+    require("receiver destroy first waiting zero", channel.waiting_count() == 0)
+    match channel.send(999) {
+        Ok(_) => {},
+        Err(_) => { require("broadcast send after receiver destroy", false) },
+    }
+    channel.destroy()
+
+    // Order A: Broadcast destroyed first -> use Receiver -> Receiver destroyed.
+    let channel_a = Broadcast[i64].create(2)
+    let receiver_a = channel_a.subscribe()
+    match channel_a.send(777) {
+        Ok(_) => {},
+        Err(_) => { require("order A send", false) },
+    }
+    channel_a.destroy()
+    require_value("order A receiver drains buffered", receiver_a.try_recv(), 777)
+    match receiver_a.recv_timeout(Duration.from_ms(50)) {
+        Err(BroadcastErr.Closed) => {},
+        _ => { require("order A receiver observes closed on recv_timeout", false) },
+    }
+    require("order A receiver not waiting", !receiver_a.is_waiting())
+    receiver_a.close()
+    require("order A receiver reports closed after close", receiver_a.is_closed())
+    receiver_a.destroy()
+}
+
 fn main() -> i64 {
     let domain = TestDomain.create(46)
     defer domain.destroy()
@@ -1048,6 +1119,7 @@ fn main() -> i64 {
     test_concurrent_senders_and_receivers()
     test_generic_payload()
     test_stale_receiver_generation_isolation()
+    test_multi_round_timeout_wakeup_and_dual_destroy()
     require("no live runtime resources", domain.audit())
     println("DWU 046 broadcast PASS")
     return 0
