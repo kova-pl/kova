@@ -12,7 +12,7 @@ Incremental Zstandard frame adapters written in
 - predefined, RLE, compressed, and repeated FSE tables;
 - Huffman literals, including one-stream and four-stream forms;
 - optional XXH64 content checksums;
-- concatenated and skippable frames under `ZstdTrailingPolicy.Concatenated`;
+- skippable frames (single skippable frame under `ZstdTrailingPolicy.Reject`, or concatenated data/skippable frames under `ZstdTrailingPolicy.Concatenated`);
 - strict truncation, trailing-garbage, reserved-bit, and reserved-block checks.
 
 `ZstdLimits` independently bounds the advertised window, compressed input,
