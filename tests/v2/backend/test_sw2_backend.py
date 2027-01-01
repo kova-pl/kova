@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """Track SW2-Direct verification runner for `compiler/v2/backend/**`.
 
-1. Compiles & executes all three Kova test suites via `/tmp/bld-053-int/kova`
-   (`KOVA_STD_DIR` + `KOVA_RT_LIB` + `KOVA_SOURCE_ROOT`):
-   - `tests/v2/backend/test_atom_graph_ag2.kova`
-   - `tests/v2/backend/test_reloc_planner_and_writable_image.kova`
-   - `tests/v2/backend/test_inc_disk_linker_and_lld_protocol.kova`
-2. Runs a small Kova emitter driver to dump live emitted Mach-O ARM64,
-   ELF64 x86-64, and PE/COFF x86-64 binaries and validates every container
-   with both Python header parsers and `llvm-readobj` (when available).
+1. Compiles & executes all three Kova test suites via `/tmp/bld-053-int/kova`.
+2. Validates an independent Python-constructed SDD-06 §5.4 golden AG2 wire
+   fixture (SHA-256 digest, wire relocation IDs 1..15, flags == 0) through
+   Kova `decode_ag2()`.
+3. Dumps live emitted Mach-O ARM64 (with real `LC_CODE_SIGNATURE` + `__got`),
+   ELF64 x86-64 (with `.got` and finalized pre-relocation VAs), and `/Brepro`
+   unpatched PE/COFF x86-64 `.obj` binaries and validates every container with
+   both Python header parsers and `llvm-readobj`.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import struct
@@ -22,8 +23,6 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-BACKEND_DIR = ROOT / "compiler/v2/backend"
-TESTS_DIR = ROOT / "tests/v2/backend"
 
 
 def find_kova() -> str:
@@ -58,11 +57,49 @@ def kova_env() -> dict[str, str]:
     return env
 
 
+def build_golden_ag2_wire() -> bytes:
+    """Construct a bare SDD-06 §5.4 KAG2 fixture independently in Python."""
+    code = b"\xe8\x00\x00\x00\x00\xc3\x90\x90"
+    atom_dg = hashlib.sha256(code).digest()
+    sym_key = hashlib.sha256(b"kova.sym.v2\x00golden_fn").digest()
+    abi_dg = b"\x00" * 32
+
+    # Atom[64]: id=1, kind=Code(0), align_log2=4(16B), flags=0, off=0, fsz=8, msz=8, digest
+    atom = struct.pack("<IBBHQQQ32s", 1, 0, 4, 0, 0, 8, 8, atom_dg)
+    assert len(atom) == 64
+
+    # Symbol[96]: id=10, binding=Global(1), vis_flags=0, res16=0, atom=1, res32=0, off=0, sz=8, key, abi
+    sym = struct.pack("<IBBHIIQQ32s32s", 10, 1, 0, 0, 1, 0, 0, 8, sym_key, abi_dg)
+    assert len(sym) == 96
+
+    # Reloc[32]: atom=1, target=10, off=1, addend=-4, kind=8 (X64Pc32 / SDD-06 §5.6!), width=4, flags=0, pair=0
+    reloc = struct.pack("<IIQqHBBI", 1, 10, 1, -4, 8, 4, 0, 0)
+    assert len(reloc) == 32
+
+    body = (
+        atom
+        + sym
+        + reloc
+        + struct.pack("<I", len(code)) + code
+        + struct.pack("<I", 0)  # pc_metadata
+        + struct.pack("<I", 0)  # unwind_metadata
+    )
+    hdr_zero = struct.pack(
+        "<4sHHII32s32s32s32sIIII",
+        b"KAG2", 2, 160, 3, 0,  # target=Linux x86-64, flags=0 (bare SDD-06 §5.4)
+        b"\x01" * 32, b"\x02" * 32, b"\x03" * 32, b"\x00" * 32,
+        1, 1, 1, 10,
+    )
+    assert len(hdr_zero) == 160
+    dg = hashlib.sha256(hdr_zero + body).digest()
+    hdr = hdr_zero[:112] + dg + hdr_zero[144:]
+    return hdr + body
+
+
 class TestSw2Backend(unittest.TestCase):
     def _run_kova_test(self, rel_path: str) -> None:
-        kova = find_kova()
         proc = subprocess.run(
-            [kova, "test", rel_path],
+            [find_kova(), "test", rel_path],
             cwd=str(ROOT),
             env=kova_env(),
             capture_output=True,
@@ -84,7 +121,44 @@ class TestSw2Backend(unittest.TestCase):
     def test_03_inc_disk_linker_and_lld_protocol(self) -> None:
         self._run_kova_test("tests/v2/backend/test_inc_disk_linker_and_lld_protocol.kova")
 
-    def test_04_validate_emitted_macho_elf_coff_binaries(self) -> None:
+    def test_04_independent_golden_ag2_wire_fixture(self) -> None:
+        wire = build_golden_ag2_wire()
+        byte_list = ", ".join(str(b) for b in wire)
+        with tempfile.TemporaryDirectory(prefix="sw2-ag2-") as td:
+            td_p = Path(td)
+            src = f'''
+package sw2_golden_ag2
+
+import stage1.v2.backend.atom_graph.{{AG2_TARGET_LINUX_X86_64, RelocKind, decode_ag2}}
+
+fn main() {{
+    let buf: [{len(wire)}]u8 = [{byte_list}]
+    let g = decode_ag2(buf.as_slice()) catch e {{ assert_msg(false, e.message()); return }}
+    assert_eq(g.target_id, AG2_TARGET_LINUX_X86_64)
+    assert_eq(g.flags, 0)
+    assert_eq(g.atoms.len(), 1)
+    assert_eq(g.symbols.len(), 1)
+    assert_eq(g.relocations.len(), 1)
+    assert(g.relocations[0].kind == RelocKind.PcRel32)
+    assert_eq(g.relocations[0].addend, -4)
+    assert_eq(g.entry_symbol_id, 10)
+    println("GOLDEN_AG2_OK")
+}}
+'''
+            sp = td_p / "check_golden.kova"
+            sp.write_text(src, encoding="utf-8")
+            proc = subprocess.run(
+                [find_kova(), "run", str(sp)],
+                cwd=str(ROOT),
+                env=kova_env(),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, f"golden AG2 failed:\n{proc.stdout}\n{proc.stderr}")
+            self.assertIn("GOLDEN_AG2_OK", proc.stdout)
+
+    def test_05_validate_emitted_macho_elf_coff_binaries(self) -> None:
         emitter_src = r'''
 package sw2_dump_bins
 
@@ -94,7 +168,8 @@ import stage1.v2.backend.atom_graph.{
     SymbolVisibility,
 }
 import stage1.v2.backend.inc_disk_linker.{
-    LINK_OUT_RELOCATABLE, LinkOptions, link_full_from_graph,
+    LinkOptions, MachoSigningGeometry, link_full_from_graph,
+    verify_macho_codesign,
 }
 import stage1.v2.backend.reloc_planner.{ExternalSymAddr}
 import std.collections.{Vec}
@@ -110,24 +185,31 @@ fn push_u32(mut v: Vec[u8], w: u32) -> void {
 fn main() {
     let empty_exts: Vec[ExternalSymAddr] = Vec.new()
     let z = Digest256.zero()
-
-    // Mach-O ARM64
-    let mut gm = AtomGraph.new(AG2_TARGET_MACOS_ARM64, z, z, z)
-    let mut mc: Vec[u8] = Vec.new()
-    push_u32(mc, 0xd2800000)
-    push_u32(mc, 0xd65f03c0)
     let ro: [8]u8 = [0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x00, 0x00, 0x00]
     let da: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+
+    // Mach-O ARM64 (signed ad-hoc SHA-256 + GOT)
+    let mut gm = AtomGraph.new(AG2_TARGET_MACOS_ARM64, z, z, z)
+    let mut mc: Vec[u8] = Vec.new()
+    push_u32(mc, 0x90000010) // adrp x16, :got:ext_fn
+    push_u32(mc, 0xf9400210) // ldr x16, [x16, :got_lo12:ext_fn]
+    push_u32(mc, 0xd65f03c0) // ret
     let _ = gm.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, mc.as_slice())
     let _ = gm.add_atom_bytes(AtomId { raw: 2 }, AtomKind.Rodata, 8, 0, ro.as_slice())
     let _ = gm.add_atom_bytes(AtomId { raw: 3 }, AtomKind.Data, 8, 0, da.as_slice())
     let _ = gm.add_bss_atom(AtomId { raw: 4 }, 64, 0, 128)
-    let _ = gm.add_symbol(1, "main", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 8, z, 0)
+    let _ = gm.add_symbol(1, "main", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 12, z, 0)
     let _ = gm.add_symbol(2, "msg", SymbolBinding.Local, SymbolVisibility.Hidden, AtomId { raw: 2 }, 0, 8, z, 0)
     let _ = gm.add_symbol(3, "g_data", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 3 }, 0, 8, z, 0)
     let _ = gm.add_symbol(4, "g_bss", SymbolBinding.Local, SymbolVisibility.Hidden, AtomId { raw: 4 }, 0, 128, z, 0)
+    let _ = gm.add_symbol(5, "ext_fn", SymbolBinding.External, SymbolVisibility.Default, AtomId.none(), 0, 0, z, 0)
+    let _ = gm.add_relocation(AtomId { raw: 1 }, 0, 5, RelocKind.GotLoad, 0, 1)
+    let _ = gm.add_relocation(AtomId { raw: 1 }, 4, 5, RelocKind.GotLo12, 0, 1)
     gm.entry_symbol_id = 1
-    let rm = link_full_from_graph(gm, empty_exts.as_slice(), LinkOptions.debug_exe(AG2_TARGET_MACOS_ARM64), 0x100000000) catch { assert_msg(false, "macho"); return }
+    let m_exts: [1]ExternalSymAddr = [ExternalSymAddr { sym_id: 5, addr: 0x100004200 }]
+    let m_opts = LinkOptions.debug_macho_signed(MachoSigningGeometry.adhoc_sha256_16k())
+    let rm = link_full_from_graph(gm, m_exts.as_slice(), m_opts, 0x100000000) catch { assert_msg(false, "macho"); return }
+    assert((verify_macho_codesign(rm.image_bytes.as_slice()) catch { 0 }) > 0)
 
     // ELF64 x86-64
     let mut ge = AtomGraph.new(AG2_TARGET_LINUX_X86_64, z, z, z)
@@ -149,7 +231,7 @@ fn main() {
     ge.entry_symbol_id = 1
     let re = link_full_from_graph(ge, empty_exts.as_slice(), LinkOptions.debug_exe(AG2_TARGET_LINUX_X86_64), 0x400000) catch { assert_msg(false, "elf"); return }
 
-    // COFF x86-64
+    // COFF x86-64 (unpatched template, PcRel32 addend -4 -> 0x00000000!)
     let mut gc = AtomGraph.new(AG2_TARGET_WINDOWS_X86_64, z, z, z)
     let _ = gc.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, ec1.as_slice())
     let _ = gc.add_atom_bytes(AtomId { raw: 2 }, AtomKind.Code, 16, 0, ec2.as_slice())
@@ -161,11 +243,9 @@ fn main() {
     let _ = gc.add_symbol(3, "ro_msg", SymbolBinding.Local, SymbolVisibility.Hidden, AtomId { raw: 3 }, 0, 8, z, 0)
     let _ = gc.add_symbol(4, "g_data", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 4 }, 0, 8, z, 0)
     let _ = gc.add_symbol(5, "g_bss", SymbolBinding.Local, SymbolVisibility.Hidden, AtomId { raw: 5 }, 0, 64, z, 0)
-    let _ = gc.add_relocation(AtomId { raw: 1 }, 1, 2, RelocKind.Rel32, 0, 0)
+    let _ = gc.add_relocation(AtomId { raw: 1 }, 1, 2, RelocKind.PcRel32, -4, 0)
     gc.entry_symbol_id = 1
-    let mut opt_c = LinkOptions.debug_exe(AG2_TARGET_WINDOWS_X86_64)
-    opt_c.output_kind = LINK_OUT_RELOCATABLE
-    let rc = link_full_from_graph(gc, empty_exts.as_slice(), opt_c, 0x140000000) catch { assert_msg(false, "coff"); return }
+    let rc = link_full_from_graph(gc, empty_exts.as_slice(), LinkOptions.debug_coff_obj(), 0) catch { assert_msg(false, "coff"); return }
 
     write_bytes("OUT_MACHO", rm.image_bytes.as_slice()) catch { assert_msg(false, "write macho"); return }
     write_bytes("OUT_ELF", re.image_bytes.as_slice()) catch { assert_msg(false, "write elf"); return }
@@ -185,9 +265,8 @@ fn main() {
                 .replace("OUT_COFF", str(coff_path)),
                 encoding="utf-8",
             )
-            kova = find_kova()
             proc = subprocess.run(
-                [kova, "run", str(src_path)],
+                [find_kova(), "run", str(src_path)],
                 cwd=str(ROOT),
                 env=kova_env(),
                 capture_output=True,
@@ -197,43 +276,38 @@ fn main() {
             self.assertEqual(proc.returncode, 0, f"dump failed:\n{proc.stdout}\n{proc.stderr}")
             self.assertIn("DUMP_OK", proc.stdout)
 
-            # Pure-Python header validation
             macho = macho_path.read_bytes()
             magic, cputype, _cpusub, filetype, ncmds, sizeofcmds, _flags, _res = struct.unpack_from("<IIIIIIII", macho, 0)
             self.assertEqual(magic, 0xFEEDFACF)
             self.assertEqual(cputype, 0x0100000C)
-            self.assertEqual(filetype, 2)  # MH_EXECUTE
-            self.assertEqual(ncmds, 5)
+            self.assertEqual(filetype, 2)
+            self.assertEqual(ncmds, 6)  # +LC_CODE_SIGNATURE
             self.assertGreater(sizeofcmds, 0)
 
             elf = elf_path.read_bytes()
             self.assertEqual(elf[:4], b"\x7fELF")
-            self.assertEqual(elf[4], 2)  # ELFCLASS64
+            self.assertEqual(elf[4], 2)
             e_type, e_machine = struct.unpack_from("<HH", elf, 16)
-            self.assertEqual(e_type, 2)   # ET_EXEC
-            self.assertEqual(e_machine, 62)  # EM_X86_64
+            self.assertEqual(e_type, 2)
+            self.assertEqual(e_machine, 62)
 
             coff = coff_path.read_bytes()
             machine, nsec, timestamp, _symptr, nsyms, _optsz, _chars = struct.unpack_from("<HHIIIHH", coff, 0)
             self.assertEqual(machine, 0x8664)
             self.assertEqual(nsec, 4)
-            self.assertEqual(timestamp, 0)  # /Brepro
+            self.assertEqual(timestamp, 0)
             self.assertEqual(nsyms, 5)
+            # Confirm unpatched COFF reloc field (no double-relocation!)
+            self.assertEqual(coff[181:185], b"\x00\x00\x00\x00")
 
-            # Optional `llvm-readobj` full structural verification
             readobj = find_readobj()
             if readobj:
                 for path, flags, must_contain in (
-                    (macho_path, ["--file-headers", "--sections", "--symbols"], ["Executable (0x2)", "Arm64 (0x100000C)", "_main"]),
-                    (elf_path, ["--file-headers", "--program-headers", "--sections", "--symbols"], ["Executable", "EM_X86_64", ".text", "_start", "callee_fn"]),
+                    (macho_path, ["--file-headers", "--sections", "--symbols"], ["Executable (0x2)", "Arm64 (0x100000C)", "__got", "_main"]),
+                    (elf_path, ["--file-headers", "--program-headers", "--sections", "--symbols"], ["Executable", "EM_X86_64", ".text", ".got", "_start", "callee_fn"]),
                     (coff_path, ["--file-headers", "--sections", "--relocations", "--symbols"], ["IMAGE_FILE_MACHINE_AMD64", "IMAGE_REL_AMD64_REL32", "callee_fn"]),
                 ):
-                    ro = subprocess.run(
-                        [readobj, *flags, str(path)],
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
+                    ro = subprocess.run([readobj, *flags, str(path)], capture_output=True, text=True, timeout=30)
                     self.assertEqual(ro.returncode, 0, f"llvm-readobj failed on {path}:\n{ro.stdout}\n{ro.stderr}")
                     for token in must_contain:
                         self.assertIn(token, ro.stdout, f"missing {token!r} in llvm-readobj output for {path}:\n{ro.stdout}")

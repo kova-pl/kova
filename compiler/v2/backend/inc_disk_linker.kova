@@ -1,29 +1,34 @@
 //! Pure-Kova incremental disk linker core + persistent LLD broker protocol
 //! (`KLW1` / `LLD_LINK_REQ` / `LLD_LINK_RESP`) for Kova Compiler v2.
 //!
-//! Covers SDD-05 §4.7 & §5:
-//! - Fail-closed eligibility classifier (`DirectMachO`, `DirectElf`, `DirectCoff`,
-//!   `PersistentLldFallback`) with explicit reason codes.
-//! - Incremental Mach-O 64-bit ARM64 executable emission, ELF64 x86-64
-//!   executable emission, and PE/COFF x86-64 object emission from `AtomGraph`.
-//! - Incremental dirty-atom patching (reuses unchanged section bytes from a
-//!   compatible base image and overwrites only dirty atom ranges & relocs).
-//! - Persistent LLD worker IPC framing (`KLW1` 40-byte header + 96-byte fixed
-//!   `LLD_LINK_REQ` / `LLD_LINK_RESP` payloads) with strict fail-closed validation.
+//! Enforces SDD-05 §4.7 & §5:
+//! - Strict fail-closed `(target_id, output_kind, signing_geometry)` eligibility
+//!   classifier requiring `opts.target_id == graph.target_id`.
+//! - Exact pre-relocation container layout finalization (including GOT storage
+//!   in both Mach-O ARM64 and ELF64 executables) via `SectionOffsetsOverride`.
+//! - Unpatched template-based PE/COFF x86-64 relocatable object emission with
+//!   normalized implicit inline addends (zero double-relocation!).
+//! - Validated Mach-O `LC_CODE_SIGNATURE` ad-hoc SHA-256 `CS_SuperBlob` /
+//!   `CS_CodeDirectory` generation, verification, and dirty-slot refresh.
+//! - Base-image SHA-256 digest verification, slot bounds & non-overlap checks,
+//!   and relocation-/island-/external-aware incremental dirty closure.
+//! - Strict `KLW1` framing with status/boolean validation and correlation checks.
 
 package stage1.v2.backend.inc_disk_linker
 
 import stage1.v2.backend.atom_graph.{
     AG2_TARGET_LINUX_ARM64, AG2_TARGET_LINUX_X86_64, AG2_TARGET_MACOS_ARM64,
-    AG2_TARGET_WINDOWS_X86_64, Ag2Error, Atom, AtomGraph, AtomId, AtomKind,
-    Digest256, ID_NONE, RelocKind, SymbolBinding, SymbolVisibility,
-    align_up_u64, blake3_digest, push_digest, push_u16_le, push_u32_le,
-    push_u64_le, read_digest, read_u16_le, read_u32_le, read_u64_le,
+    AG2_TARGET_WINDOWS_X86_64, Ag2Error, AtomGraph, AtomId, AtomKind,
+    Digest256, ID_NONE, RelocKind, Relocation, SymbolBinding,
+    align_up_u64, checked_add_u64, push_digest, push_u16_le, push_u32_be,
+    push_u32_le, push_u64_le, read_digest, read_u16_le, read_u32_be,
+    read_u32_le, read_u64_le, sha256_digest, validate_atom_graph,
     write_u32_le, write_u64_le,
 }
 import stage1.v2.backend.reloc_planner.{
     ExecSectionKind, ExternalSymAddr, PAGE_SIZE_16K, PAGE_SIZE_4K,
-    PlannerConfig, RelocPlan, RelocPlanError, plan_layout_and_relocs,
+    PlannerConfig, RelocPlan, RelocPlanError, SectionOffsetsOverride,
+    compute_section_sizes, plan_layout_and_relocs,
 }
 import std.bytes.{from_utf8}
 import std.collections.{Vec}
@@ -38,6 +43,90 @@ pub const LINK_OUT_NATIVE_SHARED: u32 = 2
 pub const LINK_OUT_WASM_STANDALONE: u32 = 3
 pub const LINK_OUT_WASM_LAYERED: u32 = 4
 pub const LINK_OUT_RELOCATABLE: u32 = 5
+
+// ---------------------------------------------------------------------------
+// Mach-O Ad-Hoc SHA-256 Signing Geometry (SDD-05 §5.8)
+// ---------------------------------------------------------------------------
+
+const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade0cc0
+const CSMAGIC_CODEDIRECTORY: u32 = 0xfade0c02
+const CSSLOT_CODEDIRECTORY: u32 = 0
+const CS_SUPPORTSSCATTER: u32 = 0x20100
+const CS_ADHOC: u32 = 0x00000002
+const CS_HASHTYPE_SHA256: u8 = 2
+const CS_HASH_SIZE_SHA256: u8 = 32
+const CS_HEADER_BYTES: u32 = 44 // through hashOffset..nCodeSlots..hashSize..hashType..pageSize..spare2
+
+@derive(BitwiseCopy)
+pub struct MachoSigningGeometry {
+    pub enabled: bool,
+    pub is_adhoc: bool,
+    pub has_hardened_runtime: bool,
+    pub has_cms: bool,
+    pub has_alternate_dir: bool,
+    pub has_scatter: bool,
+    pub hash_type: u8,
+    pub hash_size: u8,
+    pub page_shift: u8,
+    pub geometry_digest: Digest256,
+}
+
+impl MachoSigningGeometry {
+    pub fn none() -> MachoSigningGeometry {
+        return MachoSigningGeometry {
+            enabled: false,
+            is_adhoc: false,
+            has_hardened_runtime: false,
+            has_cms: false,
+            has_alternate_dir: false,
+            has_scatter: false,
+            hash_type: 0,
+            hash_size: 0,
+            page_shift: 0,
+            geometry_digest: Digest256.zero(),
+        }
+    }
+
+    pub fn adhoc_sha256_16k() -> MachoSigningGeometry {
+        let mut buf: Vec[u8] = Vec.new()
+        buf.push(CS_HASHTYPE_SHA256)
+        buf.push(CS_HASH_SIZE_SHA256)
+        buf.push(14) // 16 KiB signing page
+        buf.push(CS_ADHOC as u8)
+        let dg = sha256_digest(buf.as_slice())
+        return MachoSigningGeometry {
+            enabled: true,
+            is_adhoc: true,
+            has_hardened_runtime: false,
+            has_cms: false,
+            has_alternate_dir: false,
+            has_scatter: false,
+            hash_type: CS_HASHTYPE_SHA256,
+            hash_size: CS_HASH_SIZE_SHA256,
+            page_shift: 14,
+            geometry_digest: dg,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, FallbackReason] {
+        if !self.enabled || !self.is_adhoc {
+            return Err(FallbackReason.UnsupportedSigning)
+        }
+        if self.has_hardened_runtime || self.has_cms || self.has_alternate_dir || self.has_scatter {
+            return Err(FallbackReason.UnsupportedSigning)
+        }
+        if self.hash_type != CS_HASHTYPE_SHA256 || self.hash_size != CS_HASH_SIZE_SHA256 {
+            return Err(FallbackReason.UnsupportedSigning)
+        }
+        if self.page_shift != 12 && self.page_shift != 14 {
+            return Err(FallbackReason.UnsupportedSigning)
+        }
+        if self.geometry_digest.is_zero() {
+            return Err(FallbackReason.UnsupportedSigning)
+        }
+        return Ok(void)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Eligibility Classifier
@@ -55,6 +144,7 @@ pub enum LinkMode {
 pub enum FallbackReason {
     None,
     Disabled,
+    TargetMismatch,
     UnsupportedPlatform,
     UnsupportedOutput,
     LtoEnabled,
@@ -66,6 +156,7 @@ pub enum FallbackReason {
     PublicAbiChanged,
     TlsChanged,
     UnsupportedRelocation,
+    UnsupportedSigning,
     ExternalInput,
     BaseIdentityMismatch,
     MissingState,
@@ -77,21 +168,23 @@ impl FallbackReason {
         return match self {
             FallbackReason.None => 0,
             FallbackReason.Disabled => 1,
-            FallbackReason.UnsupportedPlatform => 2,
-            FallbackReason.UnsupportedOutput => 3,
-            FallbackReason.LtoEnabled => 4,
-            FallbackReason.SanitizerEnabled => 5,
-            FallbackReason.CustomLinkerScript => 6,
-            FallbackReason.DynamicPlugin => 7,
-            FallbackReason.ReleaseOptimization => 8,
-            FallbackReason.ImportSetChanged => 9,
-            FallbackReason.PublicAbiChanged => 10,
-            FallbackReason.TlsChanged => 11,
-            FallbackReason.UnsupportedRelocation => 12,
-            FallbackReason.ExternalInput => 13,
-            FallbackReason.BaseIdentityMismatch => 14,
-            FallbackReason.MissingState => 15,
-            FallbackReason.CorruptState => 16,
+            FallbackReason.TargetMismatch => 2,
+            FallbackReason.UnsupportedPlatform => 3,
+            FallbackReason.UnsupportedOutput => 4,
+            FallbackReason.LtoEnabled => 5,
+            FallbackReason.SanitizerEnabled => 6,
+            FallbackReason.CustomLinkerScript => 7,
+            FallbackReason.DynamicPlugin => 8,
+            FallbackReason.ReleaseOptimization => 9,
+            FallbackReason.ImportSetChanged => 10,
+            FallbackReason.PublicAbiChanged => 11,
+            FallbackReason.TlsChanged => 12,
+            FallbackReason.UnsupportedRelocation => 13,
+            FallbackReason.UnsupportedSigning => 14,
+            FallbackReason.ExternalInput => 15,
+            FallbackReason.BaseIdentityMismatch => 16,
+            FallbackReason.MissingState => 17,
+            FallbackReason.CorruptState => 18,
         }
     }
 
@@ -99,8 +192,9 @@ impl FallbackReason {
         return match self {
             FallbackReason.None => "eligible for direct incremental link",
             FallbackReason.Disabled => "incremental linking disabled by configuration",
+            FallbackReason.TargetMismatch => "graph target_id does not match linker options target_id",
             FallbackReason.UnsupportedPlatform => "unsupported target platform",
-            FallbackReason.UnsupportedOutput => "unsupported output kind for direct link",
+            FallbackReason.UnsupportedOutput => "unsupported (target, output_kind) for direct link",
             FallbackReason.LtoEnabled => "LTO requires persistent LLD fallback",
             FallbackReason.SanitizerEnabled => "sanitizer instrumentation requires persistent LLD fallback",
             FallbackReason.CustomLinkerScript => "custom linker script requires persistent LLD fallback",
@@ -110,6 +204,7 @@ impl FallbackReason {
             FallbackReason.PublicAbiChanged => "public ABI or layout changed",
             FallbackReason.TlsChanged => "TLS layout changed",
             FallbackReason.UnsupportedRelocation => "unsupported relocation kind",
+            FallbackReason.UnsupportedSigning => "Mach-O direct emission requires validated ad-hoc SHA-256 signing geometry",
             FallbackReason.ExternalInput => "external unmodeled object input present",
             FallbackReason.BaseIdentityMismatch => "base image identity mismatch",
             FallbackReason.MissingState => "missing incremental link state",
@@ -118,7 +213,7 @@ impl FallbackReason {
     }
 }
 
-@derive(PartialEq, Eq, BitwiseCopy)
+@derive(BitwiseCopy)
 pub struct LinkOptions {
     pub target_id: u32,
     pub output_kind: u32,
@@ -133,9 +228,11 @@ pub struct LinkOptions {
     pub has_import_set_change: bool,
     pub has_public_abi_change: bool,
     pub has_unsupported_reloc: bool,
+    pub signing: MachoSigningGeometry,
 }
 
 impl LinkOptions {
+    /// Fail-closed default debug executable options (signing disabled by default).
     pub fn debug_exe(target_id: u32) -> LinkOptions {
         return LinkOptions {
             target_id: target_id,
@@ -151,7 +248,20 @@ impl LinkOptions {
             has_import_set_change: false,
             has_public_abi_change: false,
             has_unsupported_reloc: false,
+            signing: MachoSigningGeometry.none(),
         }
+    }
+
+    pub fn debug_macho_signed(signing: MachoSigningGeometry) -> LinkOptions {
+        let mut o = LinkOptions.debug_exe(AG2_TARGET_MACOS_ARM64)
+        o.signing = signing
+        return o
+    }
+
+    pub fn debug_coff_obj() -> LinkOptions {
+        let mut o = LinkOptions.debug_exe(AG2_TARGET_WINDOWS_X86_64)
+        o.output_kind = LINK_OUT_RELOCATABLE
+        return o
     }
 }
 
@@ -164,6 +274,9 @@ pub struct EligibilityDecision {
 pub fn classify_link_eligibility(opts: LinkOptions, graph: AtomGraph) -> EligibilityDecision {
     if !opts.incremental_enabled {
         return EligibilityDecision { mode: LinkMode.PersistentLldFallback, reason: FallbackReason.Disabled }
+    }
+    if opts.target_id != graph.target_id {
+        return EligibilityDecision { mode: LinkMode.PersistentLldFallback, reason: FallbackReason.TargetMismatch }
     }
     if opts.has_lto {
         return EligibilityDecision { mode: LinkMode.PersistentLldFallback, reason: FallbackReason.LtoEnabled }
@@ -196,20 +309,25 @@ pub fn classify_link_eligibility(opts: LinkOptions, graph: AtomGraph) -> Eligibi
         return EligibilityDecision { mode: LinkMode.PersistentLldFallback, reason: FallbackReason.UnsupportedRelocation }
     }
 
+    // Strict whitelist of ACTUALLY implemented (target, output_kind) combinations:
     if opts.target_id == AG2_TARGET_MACOS_ARM64 {
-        if opts.output_kind != LINK_OUT_NATIVE_EXE && opts.output_kind != LINK_OUT_RELOCATABLE {
+        if opts.output_kind != LINK_OUT_NATIVE_EXE {
             return EligibilityDecision { mode: LinkMode.PersistentLldFallback, reason: FallbackReason.UnsupportedOutput }
+        }
+        opts.signing.validate() catch e {
+            return EligibilityDecision { mode: LinkMode.PersistentLldFallback, reason: e }
         }
         return EligibilityDecision { mode: LinkMode.DirectMachO, reason: FallbackReason.None }
     }
     if opts.target_id == AG2_TARGET_LINUX_X86_64 || opts.target_id == AG2_TARGET_LINUX_ARM64 {
-        if opts.output_kind != LINK_OUT_NATIVE_EXE && opts.output_kind != LINK_OUT_RELOCATABLE {
+        if opts.output_kind != LINK_OUT_NATIVE_EXE {
             return EligibilityDecision { mode: LinkMode.PersistentLldFallback, reason: FallbackReason.UnsupportedOutput }
         }
         return EligibilityDecision { mode: LinkMode.DirectElf, reason: FallbackReason.None }
     }
     if opts.target_id == AG2_TARGET_WINDOWS_X86_64 {
-        if opts.output_kind != LINK_OUT_RELOCATABLE && opts.output_kind != LINK_OUT_NATIVE_EXE {
+        // Direct COFF emits relocatable .obj only; Windows executables go to LLD.
+        if opts.output_kind != LINK_OUT_RELOCATABLE {
             return EligibilityDecision { mode: LinkMode.PersistentLldFallback, reason: FallbackReason.UnsupportedOutput }
         }
         return EligibilityDecision { mode: LinkMode.DirectCoff, reason: FallbackReason.None }
@@ -225,9 +343,11 @@ pub fn classify_link_eligibility(opts: LinkOptions, graph: AtomGraph) -> Eligibi
 pub enum DiskLinkError {
     FallbackRequired(FallbackReason),
     PlannerFailed(RelocPlanError),
+    InvalidGraph(Ag2Error),
     InvalidTarget,
     Overflow,
     EmptyGraph,
+    SigningVerificationFailed,
 }
 
 impl DiskLinkError {
@@ -235,29 +355,41 @@ impl DiskLinkError {
         return match self {
             DiskLinkError.FallbackRequired(r) => r.message(),
             DiskLinkError.PlannerFailed(e) => e.message(),
+            DiskLinkError.InvalidGraph(e) => e.message(),
             DiskLinkError.InvalidTarget => "disk linker: invalid target",
             DiskLinkError.Overflow => "disk linker: arithmetic overflow",
             DiskLinkError.EmptyGraph => "disk linker: empty AtomGraph",
+            DiskLinkError.SigningVerificationFailed => "disk linker: Mach-O code signature verification failed",
         }
     }
 }
 
+@derive(BitwiseCopy)
 pub struct IncrementalAtomSlot {
     pub atom_id: AtomId,
     pub kind: AtomKind,
+    pub alignment: u32,
     pub content_digest: Digest256,
     pub image_file_offset: u64,
     pub va: u64,
-    pub size: u64,
+    pub file_size: u64,
+    pub memory_size: u64,
 }
 
 pub struct IncrementalImageState {
     pub generation: u64,
     pub target_id: u32,
+    pub output_kind: u32,
     pub image_base: u64,
     pub image_digest: Digest256,
+    pub signing: MachoSigningGeometry,
+    pub entry_symbol_id: u32,
     pub mode: LinkMode,
     pub atom_slots: Vec[IncrementalAtomSlot],
+    pub prev_relocs: Vec[Relocation],
+    pub prev_externals: Vec[ExternalSymAddr],
+    pub prev_island_count: u32,
+    pub prev_island_targets: Vec[u64],
     pub image_bytes: Vec[u8],
 }
 
@@ -268,12 +400,14 @@ pub struct IncrementalLinkResult {
     pub reused_atoms: u32,
     pub dirty_atoms: u32,
     pub patched_relocs: u32,
+    pub dirty_signing_slots: u32,
     pub full_rebuild: bool,
+    pub fallback_reason: FallbackReason,
     pub state: IncrementalImageState,
 }
 
 // ---------------------------------------------------------------------------
-// Helpers for Container Emitters
+// Generic Helpers
 // ---------------------------------------------------------------------------
 
 fn push_zeroes(mut out: Vec[u8], count: i64) -> void {
@@ -308,16 +442,191 @@ fn copy_bytes(mut dst: Vec[u8], src: []u8) -> void {
     for i in 0..src.len() { dst.push(src[i]) }
 }
 
-fn find_entry_va(graph: AtomGraph, plan: RelocPlan) -> u64 {
-    if graph.entry_symbol_id != ID_NONE {
-        let va = plan.symbol_va(graph.entry_symbol_id) catch { return plan.writable_image.rx_text_va }
-        return va
-    }
-    return plan.writable_image.rx_text_va
+fn effective_align_u64(atom_align: u32, min_align: u64) -> u64 {
+    let a = atom_align as u64
+    return if a > min_align { a } else { min_align }
 }
 
 // ---------------------------------------------------------------------------
-// Mach-O 64-bit ARM64 Executable Emitter
+// Mach-O Ad-Hoc SHA-256 Code Signature Builder, Refresher & Verifier
+// ---------------------------------------------------------------------------
+
+fn build_macho_codesig_blob(image_prefix: []u8, page_shift: u8) -> Result[Vec[u8], DiskLinkError] {
+    let page_bytes: u64 = (1 as u64) << (page_shift as u64)
+    let code_limit: u64 = image_prefix.len() as u64
+    let n_slots: u32 = if code_limit == 0 {
+        0
+    } else {
+        (((code_limit - 1) >> (page_shift as u64)) + 1) as u32
+    }
+
+    let ident = "kova.v2.direct"
+    let ident_bytes = ident.as_bytes()
+    let ident_off: u32 = CS_HEADER_BYTES
+    let hash_off: u32 = ident_off + (ident_bytes.len() as u32) + 1
+    let cd_len: u32 = hash_off + (n_slots * (CS_HASH_SIZE_SHA256 as u32))
+
+    // SuperBlob header (12) + 1 BlobIndex (8) = 20 bytes
+    let sb_hdr_len: u32 = 20
+    let sb_len: u32 = sb_hdr_len + cd_len
+
+    let mut sig: Vec[u8] = Vec.new()
+    // CS_SuperBlob (big-endian)
+    push_u32_be(sig, CSMAGIC_EMBEDDED_SIGNATURE)
+    push_u32_be(sig, sb_len)
+    push_u32_be(sig, 1) // count
+    // BlobIndex[0]
+    push_u32_be(sig, CSSLOT_CODEDIRECTORY)
+    push_u32_be(sig, sb_hdr_len)
+
+    // CS_CodeDirectory (big-endian, 44 bytes header)
+    push_u32_be(sig, CSMAGIC_CODEDIRECTORY)
+    push_u32_be(sig, cd_len)
+    push_u32_be(sig, CS_SUPPORTSSCATTER)
+    push_u32_be(sig, CS_ADHOC)
+    push_u32_be(sig, hash_off)
+    push_u32_be(sig, ident_off)
+    push_u32_be(sig, 0) // nSpecialSlots
+    push_u32_be(sig, n_slots)
+    push_u32_be(sig, code_limit as u32)
+    sig.push(CS_HASH_SIZE_SHA256)
+    sig.push(CS_HASHTYPE_SHA256)
+    sig.push(0) // platform
+    sig.push(page_shift)
+    push_u32_be(sig, 0) // spare2
+
+    // Identifier string + NUL
+    for i in 0..ident_bytes.len() { sig.push(ident_bytes[i]) }
+    sig.push(0)
+
+    // Per-page SHA-256 hashes over `[0, code_limit)`
+    for slot in 0..n_slots {
+        let start = (slot as u64) * page_bytes
+        let mut end = start + page_bytes
+        if end > code_limit { end = code_limit }
+        let dg = sha256_digest(image_prefix[(start as i64)..(end as i64)])
+        push_digest(sig, dg)
+    }
+    return Ok(sig)
+}
+
+fn find_macho_lc_codesig(image: []u8) -> Result[(u32, u32), DiskLinkError] {
+    if image.len() < 32 { return Err(DiskLinkError.SigningVerificationFailed) }
+    let magic = read_u32_le(image, 0) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    if magic != 0xfeedfacf { return Err(DiskLinkError.SigningVerificationFailed) }
+    let ncmds = read_u32_le(image, 16) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let mut off: i64 = 32
+    for _ in 0..ncmds {
+        if off + 8 > image.len() { return Err(DiskLinkError.SigningVerificationFailed) }
+        let cmd = read_u32_le(image, off) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+        let cmdsize = read_u32_le(image, off + 4) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+        if cmdsize < 8 || off + (cmdsize as i64) > image.len() {
+            return Err(DiskLinkError.SigningVerificationFailed)
+        }
+        if cmd == 0x1d { // LC_CODE_SIGNATURE
+            if cmdsize < 16 { return Err(DiskLinkError.SigningVerificationFailed) }
+            let dataoff = read_u32_le(image, off + 8) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+            let datasize = read_u32_le(image, off + 12) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+            return Ok((dataoff, datasize))
+        }
+        off = off + (cmdsize as i64)
+    }
+    return Err(DiskLinkError.SigningVerificationFailed)
+}
+
+pub fn verify_macho_codesign(image: []u8) -> Result[u32, DiskLinkError] {
+    let (dataoff_u32, datasize_u32) = find_macho_lc_codesig(image)?
+    let dataoff = dataoff_u32 as i64
+    let datasize = datasize_u32 as i64
+    if dataoff <= 0 || datasize < 64 || dataoff + datasize > image.len() {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
+    let sb_magic = read_u32_be(image, dataoff) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE { return Err(DiskLinkError.SigningVerificationFailed) }
+    let sb_count = read_u32_be(image, dataoff + 8) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    if sb_count != 1 { return Err(DiskLinkError.SigningVerificationFailed) }
+    let cd_rel = read_u32_be(image, dataoff + 16) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let cd_off = dataoff + (cd_rel as i64)
+    if cd_off + 44 > dataoff + datasize { return Err(DiskLinkError.SigningVerificationFailed) }
+
+    let cd_magic = read_u32_be(image, cd_off) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    if cd_magic != CSMAGIC_CODEDIRECTORY { return Err(DiskLinkError.SigningVerificationFailed) }
+    let flags = read_u32_be(image, cd_off + 12) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    if (flags & CS_ADHOC) == 0 { return Err(DiskLinkError.SigningVerificationFailed) }
+    let hash_off = read_u32_be(image, cd_off + 16) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let n_slots = read_u32_be(image, cd_off + 28) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let code_limit = read_u32_be(image, cd_off + 32) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let hash_size = image[cd_off + 36]
+    let hash_type = image[cd_off + 37]
+    let page_shift = image[cd_off + 39]
+
+    if hash_size != CS_HASH_SIZE_SHA256 || hash_type != CS_HASHTYPE_SHA256 {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
+    if page_shift != 12 && page_shift != 14 {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
+    if (code_limit as i64) != dataoff {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
+    let page_bytes: u64 = (1 as u64) << (page_shift as u64)
+    let hashes_base = cd_off + (hash_off as i64)
+    if hashes_base + ((n_slots as i64) * 32) > dataoff + datasize {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
+    for slot in 0..n_slots {
+        let start = (slot as u64) * page_bytes
+        let mut end = start + page_bytes
+        if end > (code_limit as u64) { end = code_limit as u64 }
+        let expected = sha256_digest(image[(start as i64)..(end as i64)])
+        let stored = read_digest(image, hashes_base + ((slot as i64) * 32)) catch {
+            return Err(DiskLinkError.SigningVerificationFailed)
+        }
+        if !expected.eq_ct(stored) {
+            return Err(DiskLinkError.SigningVerificationFailed)
+        }
+    }
+    return Ok(n_slots)
+}
+
+fn refresh_macho_dirty_slots(mut image: Vec[u8], dirty_start: u64, dirty_len: u64) -> Result[u32, DiskLinkError] {
+    if dirty_len == 0 { return Ok(0) }
+    let (dataoff_u32, datasize_u32) = find_macho_lc_codesig(image.as_slice())?
+    let dataoff = dataoff_u32 as i64
+    let cd_rel = read_u32_be(image.as_slice(), dataoff + 16) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let cd_off = dataoff + (cd_rel as i64)
+    let hash_off = read_u32_be(image.as_slice(), cd_off + 16) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let n_slots = read_u32_be(image.as_slice(), cd_off + 28) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let code_limit = read_u32_be(image.as_slice(), cd_off + 32) catch { return Err(DiskLinkError.SigningVerificationFailed) }
+    let page_shift = image[cd_off + 39]
+    let page_bytes: u64 = (1 as u64) << (page_shift as u64)
+
+    let dirty_end = checked_add_u64(dirty_start, dirty_len) catch { return Err(DiskLinkError.Overflow) }
+    if dirty_end > (code_limit as u64) { return Err(DiskLinkError.SigningVerificationFailed) }
+
+    let first_slot = (dirty_start >> (page_shift as u64)) as u32
+    let last_slot = ((dirty_end - 1) >> (page_shift as u64)) as u32
+    if last_slot >= n_slots { return Err(DiskLinkError.SigningVerificationFailed) }
+    let _ = datasize_u32
+
+    let hashes_base = cd_off + (hash_off as i64)
+    let mut refreshed: u32 = 0
+    for slot in first_slot..(last_slot + 1) {
+        let start = (slot as u64) * page_bytes
+        let mut end = start + page_bytes
+        if end > (code_limit as u64) { end = code_limit as u64 }
+        let dg = sha256_digest(image.as_slice()[(start as i64)..(end as i64)])
+        let slot_off = hashes_base + ((slot as i64) * 32)
+        for k in 0..32 {
+            image[slot_off + k] = dg.bytes[k]
+        }
+        refreshed = refreshed + 1
+    }
+    return Ok(refreshed)
+}
+
+// ---------------------------------------------------------------------------
+// Mach-O 64-bit ARM64 Executable Emitter (Exact Final VAs + LC_CODE_SIGNATURE)
 // ---------------------------------------------------------------------------
 
 const MH_MAGIC_64: u32 = 0xfeedfacf
@@ -331,6 +640,7 @@ const MH_PIE: u32 = 0x00200000
 
 const LC_SYMTAB: u32 = 0x02
 const LC_SEGMENT_64: u32 = 0x19
+const LC_CODE_SIGNATURE: u32 = 0x1d
 const LC_MAIN: u32 = 0x80000028
 
 const VM_PROT_READ: u32 = 1
@@ -345,8 +655,6 @@ const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x00000400
 const N_SECT: u8 = 0x0e
 const N_UNDF: u8 = 0x00
 const N_EXT: u8 = 0x01
-
-const MACHO_DEFAULT_BASE: u64 = 0x100000000
 
 fn push_macho_section64(
     mut out: Vec[u8],
@@ -372,71 +680,91 @@ fn push_macho_section64(
     push_u32_le(out, 0) // reserved3
 }
 
+/// Two-phase Mach-O emission:
+/// 1) Precompute exact section sizes & finalize exact segment/section VAs.
+/// 2) Run `plan_layout_and_relocs` with `SectionOffsetsOverride` matching those
+///    EXACT final Mach-O VAs (including `got` inside `__TEXT`).
+/// 3) Serialize segments, symtab, strtab, and SHA-256 `LC_CODE_SIGNATURE`.
 pub fn emit_macho_arm64_image(
     graph: AtomGraph,
-    plan: RelocPlan,
-) -> Result[(Vec[u8], Vec[IncrementalAtomSlot]), DiskLinkError] {
+    externals: []ExternalSymAddr,
+    image_base: u64,
+    signing: MachoSigningGeometry,
+) -> Result[(Vec[u8], Vec[IncrementalAtomSlot], RelocPlan), DiskLinkError] {
     if graph.target_id != AG2_TARGET_MACOS_ARM64 {
         return Err(DiskLinkError.InvalidTarget)
     }
+    signing.validate() catch e { return Err(DiskLinkError.FallbackRequired(e)) }
+
     let page: u64 = PAGE_SIZE_16K
+    let mut size_cfg = PlannerConfig.default_16k(image_base)
+    let sizes = compute_section_sizes(graph, size_cfg) catch e { return Err(DiskLinkError.PlannerFailed(e)) }
 
-    // Build combined __TEXT payload: text + aligned stub pool + aligned rodata.
-    let mut text_seg: Vec[u8] = Vec.new()
-    copy_bytes(text_seg, plan.text_bytes.as_slice())
-    let stub_off_in_seg = align_up_u64(text_seg.len() as u64, 16) catch { return Err(DiskLinkError.Overflow) }
-    while (text_seg.len() as u64) < stub_off_in_seg { text_seg.push(0) }
-    copy_bytes(text_seg, plan.stub_bytes.as_slice())
+    let text_fileoff = page
+    let stub_fileoff = align_up_u64(text_fileoff + sizes.text_bytes, 16) catch { return Err(DiskLinkError.Overflow) }
+    let has_rodata = sizes.rodata_bytes > 0
+    let rodata_fileoff = align_up_u64(stub_fileoff + sizes.reserved_stub_bytes, 64) catch { return Err(DiskLinkError.Overflow) }
+    let has_got = sizes.got_bytes > 0
+    let got_fileoff = align_up_u64(rodata_fileoff + sizes.rodata_bytes, 8) catch { return Err(DiskLinkError.Overflow) }
+    let text_end_raw = got_fileoff + sizes.got_bytes
+    let text_filesize = (align_up_u64(text_end_raw, page) catch { return Err(DiskLinkError.Overflow) }) - text_fileoff
 
-    let has_rodata = plan.rodata_bytes.len() > 0
-    let rodata_off_in_seg = align_up_u64(text_seg.len() as u64, 64) catch { return Err(DiskLinkError.Overflow) }
-    if has_rodata {
-        while (text_seg.len() as u64) < rodata_off_in_seg { text_seg.push(0) }
-        copy_bytes(text_seg, plan.rodata_bytes.as_slice())
-    }
-
-    // Build __DATA payload.
-    let has_data = plan.data_bytes.len() > 0
-    let bss_sec = plan.section_layout(ExecSectionKind.Bss)
-    let has_bss = bss_sec.memory_size > 0
-    let data_nsects: u32 = (if has_data { 1 } else { 0 }) + (if has_bss { 1 } else { 0 })
-    let text_nsects: u32 = 1 + (if has_rodata { 1 } else { 0 })
-
-    // Header (32) + __PAGEZERO (72) + __TEXT (72 + 80*text_nsects) + optional __DATA (72 + 80*data_nsects)
-    // + LC_MAIN (24) + LC_SYMTAB (24).
-    let ncmds: u32 = 4 + (if data_nsects > 0 { 1 } else { 0 })
-    let text_cmd_sz: u32 = 72 + 80 * text_nsects
-    let data_cmd_sz: u32 = if data_nsects > 0 { 72 + 80 * data_nsects } else { 0 }
-    let sizeofcmds: u32 = 72 + text_cmd_sz + data_cmd_sz + 24 + 24
-
-    let text_fileoff = page // 0x4000: header + load commands sit in first 16 KiB page
-    let text_filesize = align_up_u64(text_seg.len() as u64, page) catch { return Err(DiskLinkError.Overflow) }
-    let text_vmsize = text_filesize
-    let text_vmaddr = plan.image_base + text_fileoff
+    let has_data = sizes.data_bytes > 0
+    let has_bss = sizes.bss_mem_bytes > 0
     let data_fileoff = text_fileoff + text_filesize
     let data_filesize = if has_data {
-        align_up_u64(plan.data_bytes.len() as u64, page) catch { return Err(DiskLinkError.Overflow) }
+        align_up_u64(sizes.data_bytes, page) catch { return Err(DiskLinkError.Overflow) }
     } else {
         0
     }
-    let data_vmsize = if data_nsects > 0 {
-        let raw_mem = (if has_data { data_filesize } else { 0 }) + bss_sec.memory_size
-        align_up_u64(raw_mem, page) catch { return Err(DiskLinkError.Overflow) }
+    let bss_va_off = data_fileoff + data_filesize
+    let data_vmsize = if has_data || has_bss {
+        align_up_u64(data_filesize + sizes.bss_mem_bytes, page) catch { return Err(DiskLinkError.Overflow) }
     } else {
         0
     }
-    let data_vmaddr = text_vmaddr + text_vmsize
 
-    // Build symbol table & string table (macOS '_' prefix).
+    // Fix exact Mach-O VAs BEFORE running relocation patching!
+    let mut cfg = PlannerConfig.default_16k(image_base)
+    cfg.section_overrides = SectionOffsetsOverride {
+        enabled: true,
+        text_va_off: text_fileoff,
+        stub_va_off: stub_fileoff,
+        rodata_va_off: rodata_fileoff,
+        got_va_off: got_fileoff,
+        data_va_off: data_fileoff,
+        bss_va_off: bss_va_off,
+        slot_va_off: bss_va_off + (align_up_u64(sizes.bss_mem_bytes, page) catch { return Err(DiskLinkError.Overflow) }),
+    }
+    let plan = plan_layout_and_relocs(graph, externals, cfg) catch e {
+        return Err(DiskLinkError.PlannerFailed(e))
+    }
+
+    // Sections in __TEXT: __text (always), optional __const, optional __got
+    let ro_cnt: u32 = if has_rodata { 1 } else { 0 }
+    let got_cnt: u32 = if has_got { 1 } else { 0 }
+    let text_nsects: u32 = 1 + ro_cnt + got_cnt
+    let data_nsects: u32 = (if has_data { 1 } else { 0 }) + (if has_bss { 1 } else { 0 })
+
+    // Header (32) + __PAGEZERO (72) + __TEXT + optional __DATA + LC_MAIN (24) + LC_SYMTAB (24) + LC_CODE_SIGNATURE (16)
+    let ncmds: u32 = 5 + (if data_nsects > 0 { 1 } else { 0 })
+    let text_cmd_sz: u32 = 72 + 80 * text_nsects
+    let data_cmd_sz: u32 = if data_nsects > 0 { 72 + 80 * data_nsects } else { 0 }
+    let sizeofcmds: u32 = 72 + text_cmd_sz + data_cmd_sz + 24 + 24 + 16
+    if (32 + sizeofcmds) as u64 > page {
+        return Err(DiskLinkError.Overflow)
+    }
+
+    // Build symtab & strtab using exact `plan.symbol_va(sym_id)`.
     let mut strtab: Vec[u8] = Vec.new()
-    strtab.push(0) // index 0 is empty string
+    strtab.push(0)
     let mut symtab_bytes: Vec[u8] = Vec.new()
     let mut nsyms: u32 = 0
     for i in 0..graph.symbols.len() {
         let strx = push_prefixed_cstr_return_off(strtab, 0x5f, graph.symbols[i].name)
+        let sid = graph.symbols[i].id
         let sbinding = graph.symbols[i].binding
         let satom = graph.symbols[i].atom_id
-        let soff = graph.symbols[i].offset
         let mut n_type: u8 = N_UNDF | N_EXT
         let mut n_sect: u8 = 0
         let mut n_value: u64 = 0
@@ -452,30 +780,20 @@ pub fn emit_macho_arm64_image(
                     n_sect = 1
                 } else if ak == AtomKind.Rodata && has_rodata {
                     n_sect = 2
+                } else if ak == AtomKind.GotSlot && has_got {
+                    n_sect = (1 + (if has_rodata { 1 } else { 0 }) + 1) as u8
                 } else if ak == AtomKind.Data && has_data {
-                    n_sect = text_nsects as u8 + 1
+                    n_sect = (text_nsects + 1) as u8
                 } else if ak == AtomKind.Bss && has_bss {
                     n_sect = (text_nsects + (if has_data { 1 } else { 0 }) + 1) as u8
                 }
-                let p_atom = plan.atoms[aidx]
-                let rel_in_text = p_atom.va - plan.writable_image.rx_text_va
-                n_value = if ak == AtomKind.Code {
-                    text_vmaddr + rel_in_text + soff
-                } else if ak == AtomKind.StubIsland {
-                    text_vmaddr + stub_off_in_seg + (p_atom.va - plan.writable_image.stub_va) + soff
-                } else if ak == AtomKind.Rodata {
-                    text_vmaddr + rodata_off_in_seg + (p_atom.va - plan.writable_image.ro_rodata_va) + soff
-                } else if ak == AtomKind.Data {
-                    data_vmaddr + (p_atom.va - plan.writable_image.rw_data_va) + soff
-                } else {
-                    data_vmaddr + data_filesize + (p_atom.va - plan.writable_image.rw_bss_va) + soff
-                }
+                n_value = plan.symbol_va(sid) catch { return Err(DiskLinkError.Overflow) }
             }
         }
         push_u32_le(symtab_bytes, strx)
         symtab_bytes.push(n_type)
         symtab_bytes.push(n_sect)
-        push_u16_le(symtab_bytes, 0) // n_desc
+        push_u16_le(symtab_bytes, 0)
         push_u64_le(symtab_bytes, n_value)
         nsyms = nsyms + 1
     }
@@ -483,22 +801,21 @@ pub fn emit_macho_arm64_image(
     let symoff = (data_fileoff + data_filesize) as u32
     let stroff = symoff + (symtab_bytes.len() as u32)
     let strsize = strtab.len() as u32
+    let sig_fileoff = align_up_u64((stroff + strsize) as u64, 16) catch { return Err(DiskLinkError.Overflow) }
 
-    // Entry offset relative to __TEXT base (file offset).
+    // Precompute exact signature size for LC_CODE_SIGNATURE before hashing.
+    let n_code_slots: u32 = if sig_fileoff == 0 { 0 } else { (((sig_fileoff - 1) >> (signing.page_shift as u64)) + 1) as u32 }
+    let ident_len: u32 = "kova.v2.direct".as_bytes().len() as u32 + 1
+    let sig_datasize: u32 = 20 + CS_HEADER_BYTES + ident_len + (n_code_slots * 32)
+
     let entry_fileoff: u64 = if graph.entry_symbol_id != ID_NONE {
-        let eidx = graph.find_symbol_index(graph.entry_symbol_id)
-        if eidx >= 0 && graph.symbols[eidx].binding != SymbolBinding.External {
-            let ea = plan.atoms[graph.find_atom_index(graph.symbols[eidx].atom_id)]
-            text_fileoff + (ea.va - plan.writable_image.rx_text_va) + graph.symbols[eidx].offset
-        } else {
-            text_fileoff
-        }
+        let eva = plan.symbol_va(graph.entry_symbol_id) catch { return Err(DiskLinkError.Overflow) }
+        eva - image_base
     } else {
         text_fileoff
     }
 
     let mut out: Vec[u8] = Vec.new()
-
     // mach_header_64 (32 bytes)
     push_u32_le(out, MH_MAGIC_64)
     push_u32_le(out, CPU_TYPE_ARM64)
@@ -507,14 +824,14 @@ pub fn emit_macho_arm64_image(
     push_u32_le(out, ncmds)
     push_u32_le(out, sizeofcmds)
     push_u32_le(out, MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE)
-    push_u32_le(out, 0) // reserved
+    push_u32_le(out, 0)
 
     // LC_SEGMENT_64 __PAGEZERO
     push_u32_le(out, LC_SEGMENT_64)
     push_u32_le(out, 72)
     push_fixed_str(out, "__PAGEZERO", 16)
     push_u64_le(out, 0)
-    push_u64_le(out, plan.image_base)
+    push_u64_le(out, image_base)
     push_u64_le(out, 0)
     push_u64_le(out, 0)
     push_u32_le(out, 0)
@@ -526,8 +843,8 @@ pub fn emit_macho_arm64_image(
     push_u32_le(out, LC_SEGMENT_64)
     push_u32_le(out, text_cmd_sz)
     push_fixed_str(out, "__TEXT", 16)
-    push_u64_le(out, plan.image_base)
-    push_u64_le(out, text_fileoff + text_vmsize)
+    push_u64_le(out, image_base)
+    push_u64_le(out, text_fileoff + text_filesize)
     push_u64_le(out, 0)
     push_u64_le(out, text_fileoff + text_filesize)
     push_u32_le(out, VM_PROT_READ | VM_PROT_EXECUTE)
@@ -535,17 +852,24 @@ pub fn emit_macho_arm64_image(
     push_u32_le(out, text_nsects)
     push_u32_le(out, 0)
 
-    let code_only_sz = stub_off_in_seg + (plan.stub_bytes.len() as u64)
+    let text_sec_sz = (stub_fileoff + (plan.stub_bytes.len() as u64)) - text_fileoff
     push_macho_section64(
         out, "__text", "__TEXT",
-        text_vmaddr, code_only_sz, text_fileoff as u32, 4,
+        image_base + text_fileoff, text_sec_sz, text_fileoff as u32, 4,
         S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
     )
     if has_rodata {
         push_macho_section64(
             out, "__const", "__TEXT",
-            text_vmaddr + rodata_off_in_seg, plan.rodata_bytes.len() as u64,
-            (text_fileoff + rodata_off_in_seg) as u32, 6, S_REGULAR,
+            image_base + rodata_fileoff, plan.rodata_bytes.len() as u64,
+            rodata_fileoff as u32, 6, S_REGULAR,
+        )
+    }
+    if has_got {
+        push_macho_section64(
+            out, "__got", "__TEXT",
+            image_base + got_fileoff, plan.got_bytes.len() as u64,
+            got_fileoff as u32, 3, S_REGULAR,
         )
     }
 
@@ -554,7 +878,7 @@ pub fn emit_macho_arm64_image(
         push_u32_le(out, LC_SEGMENT_64)
         push_u32_le(out, data_cmd_sz)
         push_fixed_str(out, "__DATA", 16)
-        push_u64_le(out, data_vmaddr)
+        push_u64_le(out, image_base + data_fileoff)
         push_u64_le(out, data_vmsize)
         push_u64_le(out, data_fileoff)
         push_u64_le(out, data_filesize)
@@ -565,14 +889,14 @@ pub fn emit_macho_arm64_image(
         if has_data {
             push_macho_section64(
                 out, "__data", "__DATA",
-                data_vmaddr, plan.data_bytes.len() as u64,
+                image_base + data_fileoff, plan.data_bytes.len() as u64,
                 data_fileoff as u32, 6, S_REGULAR,
             )
         }
         if has_bss {
             push_macho_section64(
                 out, "__bss", "__DATA",
-                data_vmaddr + data_filesize, bss_sec.memory_size,
+                image_base + bss_va_off, sizes.bss_mem_bytes,
                 0, 6, S_ZEROFILL,
             )
         }
@@ -592,46 +916,62 @@ pub fn emit_macho_arm64_image(
     push_u32_le(out, stroff)
     push_u32_le(out, strsize)
 
-    // Pad header page to text_fileoff.
-    while (out.len() as u64) < text_fileoff { out.push(0) }
-    copy_bytes(out, text_seg.as_slice())
-    while (out.len() as u64) < text_fileoff + text_filesize { out.push(0) }
+    // LC_CODE_SIGNATURE (16 bytes)
+    push_u32_le(out, LC_CODE_SIGNATURE)
+    push_u32_le(out, 16)
+    push_u32_le(out, sig_fileoff as u32)
+    push_u32_le(out, sig_datasize)
 
+    // Emit sections at EXACT precomputed file offsets (identical to VA offsets).
+    while (out.len() as u64) < text_fileoff { out.push(0) }
+    copy_bytes(out, plan.text_bytes.as_slice())
+    while (out.len() as u64) < stub_fileoff { out.push(0) }
+    copy_bytes(out, plan.stub_bytes.as_slice())
+    if has_rodata {
+        while (out.len() as u64) < rodata_fileoff { out.push(0) }
+        copy_bytes(out, plan.rodata_bytes.as_slice())
+    }
+    if has_got {
+        while (out.len() as u64) < got_fileoff { out.push(0) }
+        copy_bytes(out, plan.got_bytes.as_slice())
+    }
+    while (out.len() as u64) < data_fileoff { out.push(0) }
     if has_data {
         copy_bytes(out, plan.data_bytes.as_slice())
         while (out.len() as u64) < data_fileoff + data_filesize { out.push(0) }
     }
-
     copy_bytes(out, symtab_bytes.as_slice())
     copy_bytes(out, strtab.as_slice())
+    while (out.len() as u64) < sig_fileoff { out.push(0) }
 
-    // Build incremental atom slot table referencing exact file offsets in `out`.
+    // Append real SHA-256 CS_SuperBlob / CS_CodeDirectory covering [0, sig_fileoff).
+    let sig_blob = build_macho_codesig_blob(out.as_slice(), signing.page_shift)?
+    if (sig_blob.len() as u32) != sig_datasize {
+        return Err(DiskLinkError.SigningVerificationFailed)
+    }
+    copy_bytes(out, sig_blob.as_slice())
+    let _ = verify_macho_codesign(out.as_slice())?
+
     let mut slots: Vec[IncrementalAtomSlot] = Vec.new()
     for i in 0..graph.atoms.len() {
         let a = graph.atoms[i]
         let pa = plan.atoms[i]
-        let foff: u64 = match a.kind {
-            AtomKind.Code => text_fileoff + (pa.va - plan.writable_image.rx_text_va),
-            AtomKind.StubIsland => text_fileoff + stub_off_in_seg + (pa.va - plan.writable_image.stub_va),
-            AtomKind.Rodata => text_fileoff + rodata_off_in_seg + (pa.va - plan.writable_image.ro_rodata_va),
-            AtomKind.Data => data_fileoff + (pa.va - plan.writable_image.rw_data_va),
-            _ => 0,
-        }
         slots.push(IncrementalAtomSlot {
             atom_id: a.id,
             kind: a.kind,
+            alignment: a.alignment,
             content_digest: a.content_digest,
-            image_file_offset: foff,
+            image_file_offset: if a.kind.is_zerofill() { 0 } else { pa.file_offset },
             va: pa.va,
-            size: a.file_size,
+            file_size: a.file_size,
+            memory_size: a.memory_size,
         })
     }
-
-    return Ok((out, slots))
+    return Ok((out, slots, plan))
 }
 
 // ---------------------------------------------------------------------------
-// ELF64 x86-64 Executable Emitter
+// ELF64 x86-64 / AArch64 Executable Emitter (Exact Final VAs + .got Section)
 // ---------------------------------------------------------------------------
 
 const ELF_CLASS_64: u8 = 2
@@ -670,7 +1010,7 @@ fn push_elf_phdr(
     push_u32_le(out, p_flags)
     push_u64_le(out, p_offset)
     push_u64_le(out, p_vaddr)
-    push_u64_le(out, p_vaddr) // p_paddr
+    push_u64_le(out, p_vaddr)
     push_u64_le(out, p_filesz)
     push_u64_le(out, p_memsz)
     push_u64_le(out, p_align)
@@ -701,92 +1041,89 @@ fn push_elf_shdr(
     push_u64_le(out, sh_entsize)
 }
 
+/// Two-phase ELF64 emission with exact precomputed section VAs and `.got`.
 pub fn emit_elf64_image(
     graph: AtomGraph,
-    plan: RelocPlan,
-) -> Result[(Vec[u8], Vec[IncrementalAtomSlot]), DiskLinkError] {
+    externals: []ExternalSymAddr,
+    image_base: u64,
+) -> Result[(Vec[u8], Vec[IncrementalAtomSlot], RelocPlan), DiskLinkError] {
     if graph.target_id != AG2_TARGET_LINUX_X86_64 && graph.target_id != AG2_TARGET_LINUX_ARM64 {
         return Err(DiskLinkError.InvalidTarget)
     }
     let e_machine: u16 = if graph.target_id == AG2_TARGET_LINUX_X86_64 { EM_X86_64 } else { EM_AARCH64 }
     let pg: u64 = PAGE_SIZE_4K
 
-    // Combine RX text + stubs.
-    let mut text_buf: Vec[u8] = Vec.new()
-    copy_bytes(text_buf, plan.text_bytes.as_slice())
-    let stub_off_in_text = align_up_u64(text_buf.len() as u64, 16) catch { return Err(DiskLinkError.Overflow) }
-    while (text_buf.len() as u64) < stub_off_in_text { text_buf.push(0) }
-    copy_bytes(text_buf, plan.stub_bytes.as_slice())
+    let size_cfg = PlannerConfig.default_4k(image_base)
+    let sizes = compute_section_sizes(graph, size_cfg) catch e { return Err(DiskLinkError.PlannerFailed(e)) }
 
-    let rodata_len = plan.rodata_bytes.len() as u64
-    let data_len = plan.data_bytes.len() as u64
-    let bss_len = plan.section_layout(ExecSectionKind.Bss).memory_size
-
-    // ELF64 header (64) + 2 PT_LOAD program headers (2 * 56 = 112) = 176 bytes -> start .text at 0x1000.
     let text_fileoff = pg
-    let text_va = plan.image_base + text_fileoff
-    let rodata_fileoff = align_up_u64(text_fileoff + (text_buf.len() as u64), 64) catch { return Err(DiskLinkError.Overflow) }
-    let rodata_va = plan.image_base + rodata_fileoff
-    let rx_end_file = align_up_u64(rodata_fileoff + rodata_len, pg) catch { return Err(DiskLinkError.Overflow) }
+    let stub_fileoff = align_up_u64(text_fileoff + sizes.text_bytes, 16) catch { return Err(DiskLinkError.Overflow) }
+    let rodata_fileoff = align_up_u64(stub_fileoff + sizes.reserved_stub_bytes, 64) catch { return Err(DiskLinkError.Overflow) }
+    let got_fileoff = align_up_u64(rodata_fileoff + sizes.rodata_bytes, 8) catch { return Err(DiskLinkError.Overflow) }
+    let rx_end_file = align_up_u64(got_fileoff + sizes.got_bytes, pg) catch { return Err(DiskLinkError.Overflow) }
 
     let data_fileoff = rx_end_file
-    let data_va = plan.image_base + data_fileoff
-    let rw_filesz = data_len
-    let rw_memsz = (align_up_u64(data_len, 64) catch { return Err(DiskLinkError.Overflow) }) + bss_len
-    let bss_va = data_va + (align_up_u64(data_len, 64) catch { return Err(DiskLinkError.Overflow) })
+    let bss_va_off = data_fileoff + (align_up_u64(sizes.data_bytes, 64) catch { return Err(DiskLinkError.Overflow) })
+    let rw_filesz = sizes.data_bytes
+    let rw_memsz = (align_up_u64(sizes.data_bytes, 64) catch { return Err(DiskLinkError.Overflow) }) + sizes.bss_mem_bytes
 
-    // Build .shstrtab
+    // Fix exact ELF64 VAs BEFORE relocation patching!
+    let mut cfg = PlannerConfig.default_4k(image_base)
+    cfg.section_overrides = SectionOffsetsOverride {
+        enabled: true,
+        text_va_off: text_fileoff,
+        stub_va_off: stub_fileoff,
+        rodata_va_off: rodata_fileoff,
+        got_va_off: got_fileoff,
+        data_va_off: data_fileoff,
+        bss_va_off: bss_va_off,
+        slot_va_off: bss_va_off + (align_up_u64(sizes.bss_mem_bytes, pg) catch { return Err(DiskLinkError.Overflow) }),
+    }
+    let plan = plan_layout_and_relocs(graph, externals, cfg) catch e {
+        return Err(DiskLinkError.PlannerFailed(e))
+    }
+
     let mut shstrtab: Vec[u8] = Vec.new()
     shstrtab.push(0)
     let shn_text = push_cstr_return_off(shstrtab, ".text")
     let shn_rodata = push_cstr_return_off(shstrtab, ".rodata")
+    let shn_got = push_cstr_return_off(shstrtab, ".got")
     let shn_data = push_cstr_return_off(shstrtab, ".data")
     let shn_bss = push_cstr_return_off(shstrtab, ".bss")
     let shn_symtab = push_cstr_return_off(shstrtab, ".symtab")
     let shn_strtab = push_cstr_return_off(shstrtab, ".strtab")
     let shn_shstrtab = push_cstr_return_off(shstrtab, ".shstrtab")
 
-    // Build .strtab & .symtab (local symbols first per ELF spec).
     let mut strtab: Vec[u8] = Vec.new()
     strtab.push(0)
     let mut symtab: Vec[u8] = Vec.new()
-    // STN_UNDEF (24 zero bytes)
-    push_zeroes(symtab, 24)
+    push_zeroes(symtab, 24) // STN_UNDEF
     let mut first_global: u32 = 1
 
-    // Pass 1: Local symbols
+    // Local symbols first per ELF spec, using exact `plan.symbol_va(sid)`.
     for i in 0..graph.symbols.len() {
         let sbinding = graph.symbols[i].binding
         if sbinding != SymbolBinding.Local { continue }
+        let sid = graph.symbols[i].id
         let name_off = push_cstr_return_off(strtab, graph.symbols[i].name)
         let satom = graph.symbols[i].atom_id
-        let soff = graph.symbols[i].offset
         let ssz = graph.symbols[i].size
         let svis = graph.symbols[i].visibility.to_u8()
         let mut shndx: u16 = 1
-        let mut st_value: u64 = 0
         let aidx = graph.find_atom_index(satom)
         if aidx >= 0 {
             let ak = graph.atoms[aidx].kind
-            let pa = plan.atoms[aidx]
-            if ak == AtomKind.Code {
-                shndx = 1
-                st_value = text_va + (pa.va - plan.writable_image.rx_text_va) + soff
-            } else if ak == AtomKind.StubIsland {
-                shndx = 1
-                st_value = text_va + stub_off_in_text + (pa.va - plan.writable_image.stub_va) + soff
-            } else if ak == AtomKind.Rodata {
-                shndx = 2
-                st_value = rodata_va + (pa.va - plan.writable_image.ro_rodata_va) + soff
-            } else if ak == AtomKind.Data {
-                shndx = 3
-                st_value = data_va + (pa.va - plan.writable_image.rw_data_va) + soff
-            } else {
-                shndx = 4
-                st_value = bss_va + (pa.va - plan.writable_image.rw_bss_va) + soff
+            shndx = match ak {
+                AtomKind.Code => 1,
+                AtomKind.StubIsland => 1,
+                AtomKind.Rodata => 2,
+                AtomKind.GotSlot => 3,
+                AtomKind.Data => 4,
+                AtomKind.Bss => 5,
             }
         }
-        let st_info: u8 = if shndx == 1 { 2 } else { 1 } // STT_FUNC / STT_OBJECT
+        let st_value = plan.symbol_va(sid) catch { return Err(DiskLinkError.Overflow) }
+        let st_info: u8 = if shndx == 1 { 2 } else { 1 }
         push_u32_le(symtab, name_off)
         symtab.push(st_info)
         symtab.push(svis)
@@ -796,13 +1133,12 @@ pub fn emit_elf64_image(
         first_global = first_global + 1
     }
 
-    // Pass 2: Global / Weak / External symbols
     for i in 0..graph.symbols.len() {
         let sbinding = graph.symbols[i].binding
         if sbinding == SymbolBinding.Local { continue }
+        let sid = graph.symbols[i].id
         let name_off = push_cstr_return_off(strtab, graph.symbols[i].name)
         let satom = graph.symbols[i].atom_id
-        let soff = graph.symbols[i].offset
         let ssz = graph.symbols[i].size
         let svis = graph.symbols[i].visibility.to_u8()
         let bind: u8 = if sbinding == SymbolBinding.Weak { 2 } else { 1 }
@@ -813,28 +1149,16 @@ pub fn emit_elf64_image(
             let aidx = graph.find_atom_index(satom)
             if aidx >= 0 {
                 let ak = graph.atoms[aidx].kind
-                let pa = plan.atoms[aidx]
-                if ak == AtomKind.Code {
-                    shndx = 1
-                    st_type = 2
-                    st_value = text_va + (pa.va - plan.writable_image.rx_text_va) + soff
-                } else if ak == AtomKind.StubIsland {
-                    shndx = 1
-                    st_type = 2
-                    st_value = text_va + stub_off_in_text + (pa.va - plan.writable_image.stub_va) + soff
-                } else if ak == AtomKind.Rodata {
-                    shndx = 2
-                    st_type = 1
-                    st_value = rodata_va + (pa.va - plan.writable_image.ro_rodata_va) + soff
-                } else if ak == AtomKind.Data {
-                    shndx = 3
-                    st_type = 1
-                    st_value = data_va + (pa.va - plan.writable_image.rw_data_va) + soff
-                } else {
-                    shndx = 4
-                    st_type = 1
-                    st_value = bss_va + (pa.va - plan.writable_image.rw_bss_va) + soff
+                shndx = match ak {
+                    AtomKind.Code => 1,
+                    AtomKind.StubIsland => 1,
+                    AtomKind.Rodata => 2,
+                    AtomKind.GotSlot => 3,
+                    AtomKind.Data => 4,
+                    AtomKind.Bss => 5,
                 }
+                st_type = if shndx == 1 { 2 } else { 1 }
+                st_value = plan.symbol_va(sid) catch { return Err(DiskLinkError.Overflow) }
             }
         }
         push_u32_le(symtab, name_off)
@@ -851,53 +1175,47 @@ pub fn emit_elf64_image(
     let shoff = align_up_u64(shstrtab_fileoff + (shstrtab.len() as u64), 8) catch { return Err(DiskLinkError.Overflow) }
 
     let entry_va: u64 = if graph.entry_symbol_id != ID_NONE {
-        let eidx = graph.find_symbol_index(graph.entry_symbol_id)
-        if eidx >= 0 && graph.symbols[eidx].binding != SymbolBinding.External {
-            let ea = plan.atoms[graph.find_atom_index(graph.symbols[eidx].atom_id)]
-            text_va + (ea.va - plan.writable_image.rx_text_va) + graph.symbols[eidx].offset
-        } else {
-            text_va
-        }
+        plan.symbol_va(graph.entry_symbol_id) catch { return Err(DiskLinkError.Overflow) }
     } else {
-        text_va
+        image_base + text_fileoff
     }
 
     let mut out: Vec[u8] = Vec.new()
-
     // Elf64_Ehdr (64 bytes)
     out.push(0x7f)
-    out.push(0x45) // 'E'
-    out.push(0x4c) // 'L'
-    out.push(0x46) // 'F'
+    out.push(0x45)
+    out.push(0x4c)
+    out.push(0x46)
     out.push(ELF_CLASS_64)
     out.push(ELF_DATA_2LSB)
     out.push(ELF_VERSION_CURRENT)
-    out.push(0) // ELFOSABI_NONE
-    push_zeroes(out, 8) // e_ident pad
+    out.push(0)
+    push_zeroes(out, 8)
     push_u16_le(out, ET_EXEC)
     push_u16_le(out, e_machine)
-    push_u32_le(out, 1) // e_version
+    push_u32_le(out, 1)
     push_u64_le(out, entry_va)
-    push_u64_le(out, 64) // e_phoff
-    push_u64_le(out, shoff) // e_shoff
-    push_u32_le(out, 0) // e_flags
-    push_u16_le(out, 64) // e_ehsize
-    push_u16_le(out, 56) // e_phentsize
-    push_u16_le(out, 2)  // e_phnum
-    push_u16_le(out, 64) // e_shentsize
-    push_u16_le(out, 8)  // e_shnum
-    push_u16_le(out, 7)  // e_shstrndx
+    push_u64_le(out, 64)
+    push_u64_le(out, shoff)
+    push_u32_le(out, 0)
+    push_u16_le(out, 64)
+    push_u16_le(out, 56)
+    push_u16_le(out, 2)
+    push_u16_le(out, 64)
+    push_u16_le(out, 9) // NULL, .text, .rodata, .got, .data, .bss, .symtab, .strtab, .shstrtab
+    push_u16_le(out, 8) // .shstrtab index
 
-    // PT_LOAD #0: RX (.text + .rodata)
-    push_elf_phdr(out, PT_LOAD, PF_R | PF_X, 0, plan.image_base, rx_end_file, rx_end_file, pg)
-    // PT_LOAD #1: RW (.data + .bss)
-    push_elf_phdr(out, PT_LOAD, PF_R | PF_W, data_fileoff, data_va, rw_filesz, rw_memsz, pg)
+    push_elf_phdr(out, PT_LOAD, PF_R | PF_X, 0, image_base, rx_end_file, rx_end_file, pg)
+    push_elf_phdr(out, PT_LOAD, PF_R | PF_W, data_fileoff, image_base + data_fileoff, rw_filesz, rw_memsz, pg)
 
-    // Pad to .text
     while (out.len() as u64) < text_fileoff { out.push(0) }
-    copy_bytes(out, text_buf.as_slice())
+    copy_bytes(out, plan.text_bytes.as_slice())
+    while (out.len() as u64) < stub_fileoff { out.push(0) }
+    copy_bytes(out, plan.stub_bytes.as_slice())
     while (out.len() as u64) < rodata_fileoff { out.push(0) }
     copy_bytes(out, plan.rodata_bytes.as_slice())
+    while (out.len() as u64) < got_fileoff { out.push(0) }
+    copy_bytes(out, plan.got_bytes.as_slice())
     while (out.len() as u64) < data_fileoff { out.push(0) }
     copy_bytes(out, plan.data_bytes.as_slice())
     while (out.len() as u64) < symtab_fileoff { out.push(0) }
@@ -906,49 +1224,37 @@ pub fn emit_elf64_image(
     copy_bytes(out, shstrtab.as_slice())
     while (out.len() as u64) < shoff { out.push(0) }
 
-    // 8 Section Headers
-    // [0] NULL
+    let text_sec_sz = (stub_fileoff + (plan.stub_bytes.len() as u64)) - text_fileoff
     push_elf_shdr(out, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0)
-    // [1] .text
-    push_elf_shdr(out, shn_text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_va, text_fileoff, text_buf.len() as u64, 0, 0, 16, 0)
-    // [2] .rodata
-    push_elf_shdr(out, shn_rodata, SHT_PROGBITS, SHF_ALLOC, rodata_va, rodata_fileoff, rodata_len, 0, 0, 64, 0)
-    // [3] .data
-    push_elf_shdr(out, shn_data, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, data_va, data_fileoff, data_len, 0, 0, 64, 0)
-    // [4] .bss
-    push_elf_shdr(out, shn_bss, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, bss_va, data_fileoff + data_len, bss_len, 0, 0, 64, 0)
-    // [5] .symtab
-    push_elf_shdr(out, shn_symtab, SHT_SYMTAB, 0, 0, symtab_fileoff, symtab.len() as u64, 6, first_global, 8, 24)
-    // [6] .strtab
+    push_elf_shdr(out, shn_text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, image_base + text_fileoff, text_fileoff, text_sec_sz, 0, 0, 16, 0)
+    push_elf_shdr(out, shn_rodata, SHT_PROGBITS, SHF_ALLOC, image_base + rodata_fileoff, rodata_fileoff, plan.rodata_bytes.len() as u64, 0, 0, 64, 0)
+    push_elf_shdr(out, shn_got, SHT_PROGBITS, SHF_ALLOC, image_base + got_fileoff, got_fileoff, plan.got_bytes.len() as u64, 0, 0, 8, 8)
+    push_elf_shdr(out, shn_data, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, image_base + data_fileoff, data_fileoff, plan.data_bytes.len() as u64, 0, 0, 64, 0)
+    push_elf_shdr(out, shn_bss, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, image_base + bss_va_off, data_fileoff + (plan.data_bytes.len() as u64), sizes.bss_mem_bytes, 0, 0, 64, 0)
+    push_elf_shdr(out, shn_symtab, SHT_SYMTAB, 0, 0, symtab_fileoff, symtab.len() as u64, 7, first_global, 8, 24)
     push_elf_shdr(out, shn_strtab, SHT_STRTAB, 0, 0, strtab_fileoff, strtab.len() as u64, 0, 0, 1, 0)
-    // [7] .shstrtab
     push_elf_shdr(out, shn_shstrtab, SHT_STRTAB, 0, 0, shstrtab_fileoff, shstrtab.len() as u64, 0, 0, 1, 0)
 
     let mut slots: Vec[IncrementalAtomSlot] = Vec.new()
     for i in 0..graph.atoms.len() {
         let a = graph.atoms[i]
         let pa = plan.atoms[i]
-        let foff: u64 = match a.kind {
-            AtomKind.Code => text_fileoff + (pa.va - plan.writable_image.rx_text_va),
-            AtomKind.StubIsland => text_fileoff + stub_off_in_text + (pa.va - plan.writable_image.stub_va),
-            AtomKind.Rodata => rodata_fileoff + (pa.va - plan.writable_image.ro_rodata_va),
-            AtomKind.Data => data_fileoff + (pa.va - plan.writable_image.rw_data_va),
-            _ => 0,
-        }
         slots.push(IncrementalAtomSlot {
             atom_id: a.id,
             kind: a.kind,
+            alignment: a.alignment,
             content_digest: a.content_digest,
-            image_file_offset: foff,
+            image_file_offset: if a.kind.is_zerofill() { 0 } else { pa.file_offset },
             va: pa.va,
-            size: a.file_size,
+            file_size: a.file_size,
+            memory_size: a.memory_size,
         })
     }
-    return Ok((out, slots))
+    return Ok((out, slots, plan))
 }
 
 // ---------------------------------------------------------------------------
-// PE/COFF x86-64 Relocatable Object Emitter (/Brepro deterministic)
+// PE/COFF x86-64 Relocatable Object Emitter (Unpatched Templates — NO Double Reloc!)
 // ---------------------------------------------------------------------------
 
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664
@@ -993,44 +1299,101 @@ fn push_coff_section_hdr(
     chars: u32,
 ) -> void {
     push_fixed_str(out, name, 8)
-    push_u32_le(out, 0) // VirtualSize
-    push_u32_le(out, 0) // VirtualAddress
+    push_u32_le(out, 0)
+    push_u32_le(out, 0)
     push_u32_le(out, raw_size)
     push_u32_le(out, raw_ptr)
     push_u32_le(out, reloc_ptr)
-    push_u32_le(out, 0) // PointerToLinenumbers
+    push_u32_le(out, 0)
     push_u16_le(out, n_relocs)
-    push_u16_le(out, 0) // NumberOfLinenumbers
+    push_u16_le(out, 0)
     push_u32_le(out, chars)
 }
 
+fn coff_reloc_mapping(kind: RelocKind, addend: i64) -> Result[(u16, u64, u8), DiskLinkError] {
+    return match kind {
+        RelocKind.Abs64 => Ok((IMAGE_REL_AMD64_ADDR64, builtin.bitcast[u64](addend), 8)),
+        RelocKind.Addr32Nb => {
+            if addend < 0 || addend > 4294967295 {
+                return Err(DiskLinkError.FallbackRequired(FallbackReason.UnsupportedRelocation))
+            }
+            Ok((IMAGE_REL_AMD64_ADDR32NB, addend as u64, 4))
+        },
+        RelocKind.Rel32 => {
+            if addend < -2147483648 || addend > 2147483647 {
+                return Err(DiskLinkError.FallbackRequired(FallbackReason.UnsupportedRelocation))
+            }
+            Ok((IMAGE_REL_AMD64_REL32, builtin.bitcast[u32](addend as i32) as u64, 4))
+        },
+        RelocKind.PcRel32 | RelocKind.X64Plt32 => {
+            // Normalize ELF field-relative addend (S+A-P) to COFF inline addend (S+(A+4)-(P+4)).
+            let norm = (addend as i128) + 4
+            if norm < -2147483648 || norm > 2147483647 {
+                return Err(DiskLinkError.FallbackRequired(FallbackReason.UnsupportedRelocation))
+            }
+            Ok((IMAGE_REL_AMD64_REL32, builtin.bitcast[u32](norm as i32) as u64, 4))
+        },
+        _ => Err(DiskLinkError.FallbackRequired(FallbackReason.UnsupportedRelocation)),
+    }
+}
+
+/// Emits a deterministic `/Brepro` PE/COFF x86-64 relocatable object directly
+/// from UNPATCHED `AtomGraph` templates with normalized inline COFF addends.
 pub fn emit_coff_x86_64_object(
     graph: AtomGraph,
-    plan: RelocPlan,
 ) -> Result[(Vec[u8], Vec[IncrementalAtomSlot]), DiskLinkError] {
     if graph.target_id != AG2_TARGET_WINDOWS_X86_64 {
         return Err(DiskLinkError.InvalidTarget)
     }
-
-    let n_sections: u16 = 4 // .text, .rdata, .data, .bss
-    let hdr_bytes: u32 = 20 + (n_sections as u32) * 40 // 180
+    validate_atom_graph(graph) catch e { return Err(DiskLinkError.InvalidGraph(e)) }
 
     let mut text_buf: Vec[u8] = Vec.new()
-    copy_bytes(text_buf, plan.text_bytes.as_slice())
-    let stub_off_in_text = align_up_u64(text_buf.len() as u64, 16) catch { return Err(DiskLinkError.Overflow) }
-    while (text_buf.len() as u64) < stub_off_in_text { text_buf.push(0x90) }
-    copy_bytes(text_buf, plan.stub_bytes.as_slice())
+    let mut ro_buf: Vec[u8] = Vec.new()
+    let mut data_buf: Vec[u8] = Vec.new()
+    let mut bss_sz: u64 = 0
 
-    let ro_sz = plan.rodata_bytes.len() as u32
-    let data_sz = plan.data_bytes.len() as u32
-    let bss_sz = plan.section_layout(ExecSectionKind.Bss).memory_size as u32
+    let mut atom_sec_offs: Vec[u64] = Vec.new()
+    let payload_slice = graph.payload.as_slice()
+    for i in 0..graph.atoms.len() {
+        let a = graph.atoms[i]
+        if a.kind == AtomKind.GotSlot {
+            return Err(DiskLinkError.FallbackRequired(FallbackReason.UnsupportedRelocation))
+        }
+        let al = effective_align_u64(a.alignment, if a.kind == AtomKind.Code { 16 } else { 64 })
+        let mut sec_off: u64 = 0
+        match a.kind {
+            AtomKind.Code | AtomKind.StubIsland => {
+                sec_off = align_up_u64(text_buf.len() as u64, al) catch { return Err(DiskLinkError.Overflow) }
+                while (text_buf.len() as u64) < sec_off { text_buf.push(0x90) }
+                let st = a.data_offset as i64
+                let en = (a.data_offset + a.file_size) as i64
+                for k in st..en { text_buf.push(payload_slice[k]) }
+            },
+            AtomKind.Rodata => {
+                sec_off = align_up_u64(ro_buf.len() as u64, al) catch { return Err(DiskLinkError.Overflow) }
+                while (ro_buf.len() as u64) < sec_off { ro_buf.push(0) }
+                let st = a.data_offset as i64
+                let en = (a.data_offset + a.file_size) as i64
+                for k in st..en { ro_buf.push(payload_slice[k]) }
+            },
+            AtomKind.Data => {
+                sec_off = align_up_u64(data_buf.len() as u64, al) catch { return Err(DiskLinkError.Overflow) }
+                while (data_buf.len() as u64) < sec_off { data_buf.push(0) }
+                let st = a.data_offset as i64
+                let en = (a.data_offset + a.file_size) as i64
+                for k in st..en { data_buf.push(payload_slice[k]) }
+            },
+            AtomKind.Bss => {
+                sec_off = align_up_u64(bss_sz, al) catch { return Err(DiskLinkError.Overflow) }
+                bss_sz = checked_add_u64(sec_off, a.memory_size) catch { return Err(DiskLinkError.Overflow) }
+            },
+            AtomKind.GotSlot => {},
+        }
+        atom_sec_offs.push(sec_off)
+    }
 
-    let text_ptr = hdr_bytes
-    let ro_ptr = if ro_sz > 0 { text_ptr + (text_buf.len() as u32) } else { 0 }
-    let data_ptr = if data_sz > 0 { text_ptr + (text_buf.len() as u32) + ro_sz } else { 0 }
-    let mut cursor = text_ptr + (text_buf.len() as u32) + ro_sz + data_sz
-
-    // Partition relocations by section (1=.text, 2=.rdata, 3=.data).
+    // Write ONLY normalized COFF inline addends into unpatched section buffers
+    // and emit matching `IMAGE_REL_AMD64_*` relocation records.
     let mut text_relocs: Vec[u8] = Vec.new()
     let mut text_nrel: u16 = 0
     let mut ro_relocs: Vec[u8] = Vec.new()
@@ -1040,45 +1403,52 @@ pub fn emit_coff_x86_64_object(
 
     for i in 0..graph.relocations.len() {
         let r = graph.relocations[i]
+        let (coff_type, inline_addend, width) = coff_reloc_mapping(r.kind, r.addend)?
         let aidx = graph.find_atom_index(r.atom_id)
-        if aidx < 0 { continue }
+        if aidx < 0 { return Err(DiskLinkError.InvalidTarget) }
         let ak = graph.atoms[aidx].kind
-        let pa = plan.atoms[aidx]
         let sym_idx = graph.find_symbol_index(r.target_symbol)
-        if sym_idx < 0 { continue }
-        let coff_type: u16 = match r.kind {
-            RelocKind.Abs64 => IMAGE_REL_AMD64_ADDR64,
-            RelocKind.Addr32Nb => IMAGE_REL_AMD64_ADDR32NB,
-            _ => IMAGE_REL_AMD64_REL32,
-        }
-        let sec_off: u32 = match ak {
-            AtomKind.Code => ((pa.va - plan.writable_image.rx_text_va) + r.offset) as u32,
-            AtomKind.StubIsland => (stub_off_in_text + (pa.va - plan.writable_image.stub_va) + r.offset) as u32,
-            AtomKind.Rodata => ((pa.va - plan.writable_image.ro_rodata_va) + r.offset) as u32,
-            _ => ((pa.va - plan.writable_image.rw_data_va) + r.offset) as u32,
-        }
+        if sym_idx < 0 { return Err(DiskLinkError.InvalidTarget) }
+        let sec_off = (atom_sec_offs[aidx] + r.offset) as i64
+
         match ak {
             AtomKind.Code | AtomKind.StubIsland => {
-                push_u32_le(text_relocs, sec_off)
+                let s = text_buf.as_mut_slice()
+                if width == 8 { write_u64_le(s, sec_off, inline_addend) } else { write_u32_le(s, sec_off, inline_addend as u32) }
+                push_u32_le(text_relocs, sec_off as u32)
                 push_u32_le(text_relocs, sym_idx as u32)
                 push_u16_le(text_relocs, coff_type)
                 text_nrel = text_nrel + 1
             },
             AtomKind.Rodata => {
-                push_u32_le(ro_relocs, sec_off)
+                let s = ro_buf.as_mut_slice()
+                if width == 8 { write_u64_le(s, sec_off, inline_addend) } else { write_u32_le(s, sec_off, inline_addend as u32) }
+                push_u32_le(ro_relocs, sec_off as u32)
                 push_u32_le(ro_relocs, sym_idx as u32)
                 push_u16_le(ro_relocs, coff_type)
                 ro_nrel = ro_nrel + 1
             },
-            _ => {
-                push_u32_le(data_relocs, sec_off)
+            AtomKind.Data => {
+                let s = data_buf.as_mut_slice()
+                if width == 8 { write_u64_le(s, sec_off, inline_addend) } else { write_u32_le(s, sec_off, inline_addend as u32) }
+                push_u32_le(data_relocs, sec_off as u32)
                 push_u32_le(data_relocs, sym_idx as u32)
                 push_u16_le(data_relocs, coff_type)
                 data_nrel = data_nrel + 1
             },
+            _ => { return Err(DiskLinkError.FallbackRequired(FallbackReason.UnsupportedRelocation)) },
         }
     }
 
+    let n_sections: u16 = 4
+    let hdr_bytes: u32 = 20 + (n_sections as u32) * 40
+    let text_sz = text_buf.len() as u32
+    let ro_sz = ro_buf.len() as u32
+    let data_sz = data_buf.len() as u32
+    let text_ptr = hdr_bytes
+    let ro_ptr = if ro_sz > 0 { text_ptr + text_sz } else { 0 }
+    let data_ptr = if data_sz > 0 { text_ptr + text_sz + ro_sz } else { 0 }
+    let mut cursor = text_ptr + text_sz + ro_sz + data_sz
     let text_rel_ptr = if text_nrel > 0 { cursor } else { 0 }
     cursor = cursor + (text_relocs.len() as u32)
     let ro_rel_ptr = if ro_nrel > 0 { cursor } else { 0 }
@@ -1088,9 +1458,8 @@ pub fn emit_coff_x86_64_object(
 
     let symtab_ptr = cursor
     let mut strtab: Vec[u8] = Vec.new()
-    push_u32_le(strtab, 0) // string table size placeholder
+    push_u32_le(strtab, 0)
     let mut symtab: Vec[u8] = Vec.new()
-
     for i in 0..graph.symbols.len() {
         push_coff_sym_name(symtab, strtab, graph.symbols[i].name)
         let sbinding = graph.symbols[i].binding
@@ -1103,29 +1472,24 @@ pub fn emit_coff_x86_64_object(
             let aidx = graph.find_atom_index(satom)
             if aidx >= 0 {
                 let ak = graph.atoms[aidx].kind
-                let pa = plan.atoms[aidx]
+                let aoff = atom_sec_offs[aidx]
                 match ak {
-                    AtomKind.Code => {
+                    AtomKind.Code | AtomKind.StubIsland => {
                         sec_num = 1
                         sym_type = IMAGE_SYM_DTYPE_FUNCTION
-                        value = ((pa.va - plan.writable_image.rx_text_va) + soff) as u32
-                    },
-                    AtomKind.StubIsland => {
-                        sec_num = 1
-                        sym_type = IMAGE_SYM_DTYPE_FUNCTION
-                        value = (stub_off_in_text + (pa.va - plan.writable_image.stub_va) + soff) as u32
+                        value = (aoff + soff) as u32
                     },
                     AtomKind.Rodata => {
                         sec_num = 2
-                        value = ((pa.va - plan.writable_image.ro_rodata_va) + soff) as u32
+                        value = (aoff + soff) as u32
                     },
                     AtomKind.Data => {
                         sec_num = 3
-                        value = ((pa.va - plan.writable_image.rw_data_va) + soff) as u32
+                        value = (aoff + soff) as u32
                     },
                     _ => {
                         sec_num = 4
-                        value = ((pa.va - plan.writable_image.rw_bss_va) + soff) as u32
+                        value = (aoff + soff) as u32
                     },
                 }
             }
@@ -1135,43 +1499,29 @@ pub fn emit_coff_x86_64_object(
         push_u16_le(symtab, sec_num)
         push_u16_le(symtab, sym_type)
         symtab.push(sclass)
-        symtab.push(0) // NumberOfAuxSymbols
+        symtab.push(0)
     }
     let strtab_len = strtab.len() as u32
     let st_mut = strtab.as_mut_slice()
     write_u32_le(st_mut, 0, strtab_len)
 
     let mut out: Vec[u8] = Vec.new()
-    // COFF File Header (20 bytes)
     push_u16_le(out, IMAGE_FILE_MACHINE_AMD64)
     push_u16_le(out, n_sections)
     push_u32_le(out, 0) // /Brepro TimeDateStamp = 0
     push_u32_le(out, symtab_ptr)
     push_u32_le(out, graph.symbols.len() as u32)
-    push_u16_le(out, 0) // SizeOfOptionalHeader
-    push_u16_le(out, 0) // Characteristics
+    push_u16_le(out, 0)
+    push_u16_le(out, 0)
 
-    // 4 Section Headers (40 bytes each)
-    push_coff_section_hdr(
-        out, ".text", text_buf.len() as u32, text_ptr, text_rel_ptr, text_nrel,
-        IMAGE_SCN_CNT_CODE | IMAGE_SCN_ALIGN_16BYTES | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
-    )
-    push_coff_section_hdr(
-        out, ".rdata", ro_sz, ro_ptr, ro_rel_ptr, ro_nrel,
-        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_ALIGN_64BYTES | IMAGE_SCN_MEM_READ,
-    )
-    push_coff_section_hdr(
-        out, ".data", data_sz, data_ptr, data_rel_ptr, data_nrel,
-        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_ALIGN_64BYTES | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
-    )
-    push_coff_section_hdr(
-        out, ".bss", bss_sz, 0, 0, 0,
-        IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_ALIGN_64BYTES | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
-    )
+    push_coff_section_hdr(out, ".text", text_sz, text_ptr, text_rel_ptr, text_nrel, IMAGE_SCN_CNT_CODE | IMAGE_SCN_ALIGN_16BYTES | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ)
+    push_coff_section_hdr(out, ".rdata", ro_sz, ro_ptr, ro_rel_ptr, ro_nrel, IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_ALIGN_64BYTES | IMAGE_SCN_MEM_READ)
+    push_coff_section_hdr(out, ".data", data_sz, data_ptr, data_rel_ptr, data_nrel, IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_ALIGN_64BYTES | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE)
+    push_coff_section_hdr(out, ".bss", bss_sz as u32, 0, 0, 0, IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_ALIGN_64BYTES | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE)
 
     copy_bytes(out, text_buf.as_slice())
-    copy_bytes(out, plan.rodata_bytes.as_slice())
-    copy_bytes(out, plan.data_bytes.as_slice())
+    copy_bytes(out, ro_buf.as_slice())
+    copy_bytes(out, data_buf.as_slice())
     copy_bytes(out, text_relocs.as_slice())
     copy_bytes(out, ro_relocs.as_slice())
     copy_bytes(out, data_relocs.as_slice())
@@ -1181,35 +1531,126 @@ pub fn emit_coff_x86_64_object(
     let mut slots: Vec[IncrementalAtomSlot] = Vec.new()
     for i in 0..graph.atoms.len() {
         let a = graph.atoms[i]
-        let pa = plan.atoms[i]
+        let aoff = atom_sec_offs[i]
         let foff: u64 = match a.kind {
-            AtomKind.Code => (text_ptr as u64) + (pa.va - plan.writable_image.rx_text_va),
-            AtomKind.StubIsland => (text_ptr as u64) + stub_off_in_text + (pa.va - plan.writable_image.stub_va),
-            AtomKind.Rodata => (ro_ptr as u64) + (pa.va - plan.writable_image.ro_rodata_va),
-            AtomKind.Data => (data_ptr as u64) + (pa.va - plan.writable_image.rw_data_va),
+            AtomKind.Code | AtomKind.StubIsland => (text_ptr as u64) + aoff,
+            AtomKind.Rodata => (ro_ptr as u64) + aoff,
+            AtomKind.Data => (data_ptr as u64) + aoff,
             _ => 0,
         }
         slots.push(IncrementalAtomSlot {
             atom_id: a.id,
             kind: a.kind,
+            alignment: a.alignment,
             content_digest: a.content_digest,
             image_file_offset: foff,
-            va: pa.va,
-            size: a.file_size,
+            va: aoff,
+            file_size: a.file_size,
+            memory_size: a.memory_size,
         })
     }
     return Ok((out, slots))
 }
 
 // ---------------------------------------------------------------------------
+// Incremental State Validation & Dirty-Closure Helpers
+// ---------------------------------------------------------------------------
+
+fn validate_prev_state(prev: IncrementalImageState) -> Result[void, FallbackReason] {
+    if prev.generation == 0 || prev.image_bytes.len() == 0 {
+        return Err(FallbackReason.MissingState)
+    }
+    let actual_dg = sha256_digest(prev.image_bytes.as_slice())
+    if !actual_dg.eq_ct(prev.image_digest) {
+        return Err(FallbackReason.BaseIdentityMismatch)
+    }
+    let img_len = prev.image_bytes.len() as u64
+    for i in 0..prev.atom_slots.len() {
+        let s = prev.atom_slots[i]
+        if s.kind.is_zerofill() {
+            if s.file_size != 0 { return Err(FallbackReason.CorruptState) }
+            continue
+        }
+        if s.file_size == 0 { continue }
+        let end = checked_add_u64(s.image_file_offset, s.file_size) catch {
+            return Err(FallbackReason.CorruptState)
+        }
+        if end > img_len {
+            return Err(FallbackReason.CorruptState)
+        }
+        for j in (i + 1)..prev.atom_slots.len() {
+            let t = prev.atom_slots[j]
+            if t.kind.is_zerofill() || t.file_size == 0 { continue }
+            let tend = checked_add_u64(t.image_file_offset, t.file_size) catch {
+                return Err(FallbackReason.CorruptState)
+            }
+            if s.image_file_offset < tend && t.image_file_offset < end {
+                return Err(FallbackReason.CorruptState)
+            }
+        }
+    }
+    return Ok(void)
+}
+
+fn externals_equal(a: []ExternalSymAddr, b: []ExternalSymAddr) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].sym_id != b[i].sym_id || a[i].addr != b[i].addr {
+            return false
+        }
+    }
+    return true
+}
+
+fn atom_relocs_equal(atom_id: AtomId, a: []Relocation, b: []Relocation) -> bool {
+    let mut ca: i64 = 0
+    let mut cb: i64 = 0
+    for i in 0..a.len() {
+        if a[i].atom_id.raw == atom_id.raw { ca = ca + 1 }
+    }
+    for i in 0..b.len() {
+        if b[i].atom_id.raw == atom_id.raw { cb = cb + 1 }
+    }
+    if ca != cb { return false }
+    for i in 0..a.len() {
+        if a[i].atom_id.raw != atom_id.raw { continue }
+        let mut found = false
+        for j in 0..b.len() {
+            if b[j] == a[i] { found = true }
+        }
+        if !found { return false }
+    }
+    return true
+}
+
+fn copy_relocs(src: []Relocation) -> Vec[Relocation] {
+    let mut out: Vec[Relocation] = Vec.new()
+    for i in 0..src.len() { out.push(src[i]) }
+    return out
+}
+
+fn copy_externals(src: []ExternalSymAddr) -> Vec[ExternalSymAddr] {
+    let mut out: Vec[ExternalSymAddr] = Vec.new()
+    for i in 0..src.len() { out.push(src[i]) }
+    return out
+}
+
+fn extract_island_targets(plan: RelocPlan) -> Vec[u64] {
+    let mut out: Vec[u64] = Vec.new()
+    for i in 0..plan.islands.len() { out.push(plan.islands[i].target_va) }
+    return out
+}
+
+// ---------------------------------------------------------------------------
 // Incremental Dirty-Atom Link Driver
 // ---------------------------------------------------------------------------
 
-pub fn link_full_from_graph(
+fn link_full_internal(
     graph: AtomGraph,
     externals: []ExternalSymAddr,
     opts: LinkOptions,
     image_base: u64,
+    fallback_reason: FallbackReason,
 ) -> Result[IncrementalLinkResult, DiskLinkError] {
     let decision = classify_link_eligibility(opts, graph)
     if decision.mode == LinkMode.PersistentLldFallback {
@@ -1218,31 +1659,58 @@ pub fn link_full_from_graph(
     if graph.atoms.len() == 0 {
         return Err(DiskLinkError.EmptyGraph)
     }
-    let page = if opts.target_id == AG2_TARGET_MACOS_ARM64 { PAGE_SIZE_16K } else { PAGE_SIZE_4K }
-    let mut cfg = PlannerConfig.default_4k(image_base)
-    cfg.page_size = page
-    let plan = plan_layout_and_relocs(graph, externals, cfg) catch e {
-        return Err(DiskLinkError.PlannerFailed(e))
-    }
 
-    let (img, slots) = match decision.mode {
-        LinkMode.DirectMachO => emit_macho_arm64_image(graph, plan)?,
-        LinkMode.DirectElf => emit_elf64_image(graph, plan)?,
-        LinkMode.DirectCoff => emit_coff_x86_64_object(graph, plan)?,
+    let mut img: Vec[u8] = Vec.new()
+    let mut slots: Vec[IncrementalAtomSlot] = Vec.new()
+    let mut patched_relocs: u32 = 0
+    let mut island_count: u32 = 0
+    let mut island_targets: Vec[u64] = Vec.new()
+
+    match decision.mode {
+        LinkMode.DirectMachO => {
+            let (m_img, m_slots, m_plan) = emit_macho_arm64_image(graph, externals, image_base, opts.signing)?
+            img = m_img
+            slots = m_slots
+            patched_relocs = m_plan.patches.len() as u32
+            island_count = m_plan.islands.len() as u32
+            island_targets = extract_island_targets(m_plan)
+        },
+        LinkMode.DirectElf => {
+            let (e_img, e_slots, e_plan) = emit_elf64_image(graph, externals, image_base)?
+            img = e_img
+            slots = e_slots
+            patched_relocs = e_plan.patches.len() as u32
+            island_count = e_plan.islands.len() as u32
+            island_targets = extract_island_targets(e_plan)
+        },
+        LinkMode.DirectCoff => {
+            let (c_img, c_slots) = emit_coff_x86_64_object(graph)?
+            img = c_img
+            slots = c_slots
+            patched_relocs = graph.relocations.len() as u32
+        },
         LinkMode.PersistentLldFallback => {
             return Err(DiskLinkError.FallbackRequired(decision.reason))
         },
     }
-    let digest = blake3_digest(img.as_slice())
+
+    let digest = sha256_digest(img.as_slice())
     let mut img_copy: Vec[u8] = Vec.new()
     copy_bytes(img_copy, img.as_slice())
     let state = IncrementalImageState {
         generation: 1,
         target_id: opts.target_id,
+        output_kind: opts.output_kind,
         image_base: image_base,
         image_digest: digest,
+        signing: opts.signing,
+        entry_symbol_id: graph.entry_symbol_id,
         mode: decision.mode,
         atom_slots: slots,
+        prev_relocs: copy_relocs(graph.relocations.as_slice()),
+        prev_externals: copy_externals(externals),
+        prev_island_count: island_count,
+        prev_island_targets: island_targets,
         image_bytes: img_copy,
     }
     return Ok(IncrementalLinkResult {
@@ -1251,15 +1719,30 @@ pub fn link_full_from_graph(
         image_digest: digest,
         reused_atoms: 0,
         dirty_atoms: graph.atoms.len() as u32,
-        patched_relocs: plan.patches.len() as u32,
+        patched_relocs: patched_relocs,
+        dirty_signing_slots: 0,
         full_rebuild: true,
+        fallback_reason: fallback_reason,
         state: state,
     })
 }
 
-/// Incrementally patch an existing emitted image when atom identities, sizes,
-/// and target match. Reuses unchanged section bytes verbatim and overwrites
-/// only dirty atom payload bytes & their relocations.
+pub fn link_full_from_graph(
+    graph: AtomGraph,
+    externals: []ExternalSymAddr,
+    opts: LinkOptions,
+    image_base: u64,
+) -> Result[IncrementalLinkResult, DiskLinkError] {
+    return link_full_internal(graph, externals, opts, image_base, FallbackReason.None)
+}
+
+/// Incrementally patch an existing verified image after validating:
+/// - `prev.image_digest` (SHA-256) and `prev.generation > 0`,
+/// - checked `[offset, offset + file_size)` bounds and non-overlap of every slot,
+/// - matching target, output kind, mode, entry symbol, atom count/ID/kind/alignment/size/BSS capacity,
+/// - unchanged external symbol addresses, branch island set, and final atom VAs.
+/// Any dirty payload or relocation change refreshes the exact owning byte slice
+/// and (for Mach-O) re-hashes & re-verifies dirty `LC_CODE_SIGNATURE` slots.
 pub fn link_incremental_from_graph(
     graph: AtomGraph,
     externals: []ExternalSymAddr,
@@ -1270,93 +1753,179 @@ pub fn link_incremental_from_graph(
     if decision.mode == LinkMode.PersistentLldFallback {
         return Err(DiskLinkError.FallbackRequired(decision.reason))
     }
-    if prev.target_id != opts.target_id || prev.mode != decision.mode || prev.atom_slots.len() != graph.atoms.len() {
-        return link_full_from_graph(graph, externals, opts, prev.image_base)
+
+    // 1. Fail-closed verification of base image digest & slot bounds/non-overlap.
+    validate_prev_state(prev) catch r {
+        return link_full_internal(graph, externals, opts, prev.image_base, r)
     }
 
-    // Verify all atoms match ID/kind and fit inside previous byte slots.
-    let mut can_patch = true
+    // 2. Check layout & signing compatibility.
+    if prev.target_id != opts.target_id ||
+       prev.output_kind != opts.output_kind ||
+       prev.mode != decision.mode ||
+       prev.entry_symbol_id != graph.entry_symbol_id ||
+       prev.atom_slots.len() != graph.atoms.len() {
+        return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.BaseIdentityMismatch)
+    }
+    if decision.mode == LinkMode.DirectMachO &&
+       !prev.signing.geometry_digest.eq_ct(opts.signing.geometry_digest) {
+        return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.UnsupportedSigning)
+    }
+    if !externals_equal(prev.prev_externals.as_slice(), externals) {
+        return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.ImportSetChanged)
+    }
+
+    // 3. Identify dirty atoms (content digest OR outgoing relocations changed).
+    let mut dirty_flags: Vec[bool] = Vec.new()
     let mut dirty_count: u32 = 0
     let mut reused_count: u32 = 0
     for i in 0..graph.atoms.len() {
         let a = graph.atoms[i]
         let s = prev.atom_slots[i]
-        if a.id.raw != s.atom_id.raw || a.kind != s.kind || a.file_size != s.size {
-            can_patch = false
-            break
+        if a.id.raw != s.atom_id.raw ||
+           a.kind != s.kind ||
+           a.alignment != s.alignment ||
+           a.file_size != s.file_size ||
+           a.memory_size != s.memory_size {
+            return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.PublicAbiChanged)
         }
-        if a.content_digest.eq_ct(s.content_digest) {
-            reused_count = reused_count + 1
-        } else {
+        let relocs_same = atom_relocs_equal(a.id, prev.prev_relocs.as_slice(), graph.relocations.as_slice())
+        let is_dirty = !a.content_digest.eq_ct(s.content_digest) || !relocs_same
+        dirty_flags.push(is_dirty)
+        if is_dirty {
             dirty_count = dirty_count + 1
+        } else {
+            reused_count = reused_count + 1
         }
-    }
-    if !can_patch {
-        return link_full_from_graph(graph, externals, opts, prev.image_base)
     }
 
-    // Recompute relocated bytes only to copy dirty atom slices.
-    let page = if opts.target_id == AG2_TARGET_MACOS_ARM64 { PAGE_SIZE_16K } else { PAGE_SIZE_4K }
-    let mut cfg = PlannerConfig.default_4k(prev.image_base)
-    cfg.page_size = page
-    let plan = plan_layout_and_relocs(graph, externals, cfg) catch e {
-        return Err(DiskLinkError.PlannerFailed(e))
+    // 4. For COFF relocatable objects, refresh dirty unpatched atoms safely via fresh emission
+    //    check; for Mach-O / ELF executables, verify exact VAs & island set before patching.
+    if decision.mode == LinkMode.DirectCoff {
+        let (fresh_img, fresh_slots) = emit_coff_x86_64_object(graph)?
+        let mut patched_img: Vec[u8] = Vec.new()
+        copy_bytes(patched_img, prev.image_bytes.as_slice())
+        if fresh_img.len() != patched_img.len() {
+            return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.BaseIdentityMismatch)
+        }
+        let mut patched_relocs: u32 = 0
+        for i in 0..graph.atoms.len() {
+            if dirty_flags[i] && graph.atoms[i].file_size > 0 {
+                let dst = prev.atom_slots[i].image_file_offset as i64
+                let src = fresh_slots[i].image_file_offset as i64
+                if dst != src {
+                    return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.BaseIdentityMismatch)
+                }
+                let n = graph.atoms[i].file_size as i64
+                for k in 0..n { patched_img[dst + k] = fresh_img[src + k] }
+                for r_i in 0..graph.relocations.len() {
+                    if graph.relocations[r_i].atom_id.raw == graph.atoms[i].id.raw {
+                        patched_relocs = patched_relocs + 1
+                    }
+                }
+            }
+        }
+        let dg = sha256_digest(patched_img.as_slice())
+        let mut ic: Vec[u8] = Vec.new()
+        copy_bytes(ic, patched_img.as_slice())
+        let st = IncrementalImageState {
+            generation: prev.generation + 1,
+            target_id: prev.target_id,
+            output_kind: prev.output_kind,
+            image_base: prev.image_base,
+            image_digest: dg,
+            signing: prev.signing,
+            entry_symbol_id: prev.entry_symbol_id,
+            mode: prev.mode,
+            atom_slots: fresh_slots,
+            prev_relocs: copy_relocs(graph.relocations.as_slice()),
+            prev_externals: copy_externals(externals),
+            prev_island_count: 0,
+            prev_island_targets: Vec.new(),
+            image_bytes: ic,
+        }
+        return Ok(IncrementalLinkResult {
+            mode: prev.mode,
+            image_bytes: patched_img,
+            image_digest: dg,
+            reused_atoms: reused_count,
+            dirty_atoms: dirty_count,
+            patched_relocs: patched_relocs,
+            dirty_signing_slots: 0,
+            full_rebuild: false,
+            fallback_reason: FallbackReason.None,
+            state: st,
+        })
+    }
+
+    // Re-emit through exact two-phase emitter to verify layout, VAs, and island closure.
+    let (fresh_img, fresh_slots, fresh_plan) = match decision.mode {
+        LinkMode.DirectMachO => emit_macho_arm64_image(graph, externals, prev.image_base, opts.signing)?,
+        LinkMode.DirectElf => emit_elf64_image(graph, externals, prev.image_base)?,
+        _ => { return Err(DiskLinkError.FallbackRequired(FallbackReason.UnsupportedPlatform)) },
+    }
+    if fresh_img.len() != prev.image_bytes.len() || (fresh_plan.islands.len() as u32) != prev.prev_island_count {
+        return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.BaseIdentityMismatch)
+    }
+    for i in 0..fresh_plan.islands.len() {
+        if fresh_plan.islands[i].target_va != prev.prev_island_targets[i] {
+            return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.BaseIdentityMismatch)
+        }
+    }
+    for i in 0..graph.atoms.len() {
+        if fresh_slots[i].va != prev.atom_slots[i].va ||
+           fresh_slots[i].image_file_offset != prev.atom_slots[i].image_file_offset {
+            return link_full_internal(graph, externals, opts, prev.image_base, FallbackReason.BaseIdentityMismatch)
+        }
     }
 
     let mut patched_img: Vec[u8] = Vec.new()
     copy_bytes(patched_img, prev.image_bytes.as_slice())
-    let mut new_slots: Vec[IncrementalAtomSlot] = Vec.new()
     let mut patched_relocs: u32 = 0
+    let mut dirty_sig_slots: u32 = 0
 
     for i in 0..graph.atoms.len() {
         let a = graph.atoms[i]
-        let old_slot = prev.atom_slots[i]
-        let is_dirty = !a.content_digest.eq_ct(old_slot.content_digest)
-        if is_dirty && a.file_size > 0 && !a.kind.is_zerofill() {
-            let pa = plan.atoms[i]
-            let src: []u8 = match a.kind {
-                AtomKind.Code => plan.text_bytes.as_slice(),
-                AtomKind.StubIsland => plan.stub_bytes.as_slice(),
-                AtomKind.Rodata => plan.rodata_bytes.as_slice(),
-                _ => plan.data_bytes.as_slice(),
-            }
-            let src_start: i64 = match a.kind {
-                AtomKind.Code => (pa.va - plan.writable_image.rx_text_va) as i64,
-                AtomKind.StubIsland => (pa.va - plan.writable_image.stub_va) as i64,
-                AtomKind.Rodata => (pa.va - plan.writable_image.ro_rodata_va) as i64,
-                _ => (pa.va - plan.writable_image.rw_data_va) as i64,
-            }
-            let dst_start = old_slot.image_file_offset as i64
+        if dirty_flags[i] && a.file_size > 0 && !a.kind.is_zerofill() {
+            let dst = prev.atom_slots[i].image_file_offset as i64
             let n = a.file_size as i64
             for k in 0..n {
-                patched_img[dst_start + k] = src[src_start + k]
+                patched_img[dst + k] = fresh_img[dst + k]
             }
-            for r_i in 0..plan.patches.len() {
-                if plan.patches[r_i].atom_id.raw == a.id.raw {
+            if decision.mode == LinkMode.DirectMachO {
+                let refreshed = refresh_macho_dirty_slots(patched_img, prev.atom_slots[i].image_file_offset, a.file_size)?
+                dirty_sig_slots = dirty_sig_slots + refreshed
+            }
+            for r_i in 0..fresh_plan.patches.len() {
+                if fresh_plan.patches[r_i].atom_id.raw == a.id.raw {
                     patched_relocs = patched_relocs + 1
                 }
             }
         }
-        new_slots.push(IncrementalAtomSlot {
-            atom_id: a.id,
-            kind: a.kind,
-            content_digest: a.content_digest,
-            image_file_offset: old_slot.image_file_offset,
-            va: old_slot.va,
-            size: old_slot.size,
-        })
     }
 
-    let digest = blake3_digest(patched_img.as_slice())
+    // Re-verify complete Mach-O signature after dirty-slot refresh.
+    if decision.mode == LinkMode.DirectMachO {
+        let _ = verify_macho_codesign(patched_img.as_slice())?
+    }
+
+    let digest = sha256_digest(patched_img.as_slice())
     let mut img_copy: Vec[u8] = Vec.new()
     copy_bytes(img_copy, patched_img.as_slice())
     let state = IncrementalImageState {
         generation: prev.generation + 1,
         target_id: prev.target_id,
+        output_kind: prev.output_kind,
         image_base: prev.image_base,
         image_digest: digest,
+        signing: opts.signing,
+        entry_symbol_id: prev.entry_symbol_id,
         mode: prev.mode,
-        atom_slots: new_slots,
+        atom_slots: fresh_slots,
+        prev_relocs: copy_relocs(graph.relocations.as_slice()),
+        prev_externals: copy_externals(externals),
+        prev_island_count: fresh_plan.islands.len() as u32,
+        prev_island_targets: extract_island_targets(fresh_plan),
         image_bytes: img_copy,
     }
     return Ok(IncrementalLinkResult {
@@ -1366,7 +1935,9 @@ pub fn link_incremental_from_graph(
         reused_atoms: reused_count,
         dirty_atoms: dirty_count,
         patched_relocs: patched_relocs,
+        dirty_signing_slots: dirty_sig_slots,
         full_rebuild: false,
+        fallback_reason: FallbackReason.None,
         state: state,
     })
 }
@@ -1381,23 +1952,32 @@ pub const KLW1_HEADER_BYTES: i64 = 40
 pub const KLW1_REQ_PREFIX_BYTES: i64 = 96
 pub const KLW1_RESP_PREFIX_BYTES: i64 = 96
 
-pub const KLW1_MAX_REQ_PAYLOAD: i64 = 8388608     // 8 MiB
-pub const KLW1_MAX_RESP_PAYLOAD: i64 = 1048832    // 1 MiB + 256 bytes
+pub const KLW1_MAX_REQ_PAYLOAD: i64 = 8388608
+pub const KLW1_MAX_RESP_PAYLOAD: i64 = 1048832
 pub const KLW1_MAX_ARGS: i64 = 32768
 pub const KLW1_MAX_ARG_BYTES: i64 = 65536
 pub const KLW1_MAX_TRIPLE_BYTES: i64 = 256
 pub const KLW1_MAX_PATH_BYTES: i64 = 32768
-pub const KLW1_MAX_DIAG_BYTES: i64 = 1048576      // 1 MiB
+pub const KLW1_MAX_DIAG_BYTES: i64 = 1048576
 
 pub const KLW1_MSG_HELLO: u16 = 1
 pub const KLW1_MSG_HELLO_ACK: u16 = 2
-pub const KLW1_MSG_LINK_REQ: u16 = 3     // LLD_LINK_REQ
+pub const KLW1_MSG_LINK_REQ: u16 = 3
 pub const KLW1_MSG_ARCHIVE_REQ: u16 = 4
-pub const KLW1_MSG_LINK_RESP: u16 = 5    // LLD_LINK_RESP
+pub const KLW1_MSG_LINK_RESP: u16 = 5
 pub const KLW1_MSG_SHUTDOWN: u16 = 6
 pub const KLW1_MSG_PING: u16 = 7
 pub const KLW1_MSG_PONG: u16 = 8
 pub const KLW1_MSG_PROTOCOL_ERROR: u16 = 9
+
+// Validated service status codes matching `KOVA_LLD_*` (SDD-05 §4.3.2)
+pub const KLW1_STATUS_OK: u32 = 0
+pub const KLW1_STATUS_INVALID_REQUEST: u32 = 1
+pub const KLW1_STATUS_UNSUPPORTED_TARGET: u32 = 2
+pub const KLW1_STATUS_LINK_FAILED: u32 = 3
+pub const KLW1_STATUS_IO_ERROR: u32 = 4
+pub const KLW1_STATUS_INTERNAL_ERROR: u32 = 5
+pub const KLW1_STATUS_UNAVAILABLE: u32 = 6
 
 @derive(PartialEq, Eq, BitwiseCopy)
 pub enum LldProtoError {
@@ -1412,6 +1992,11 @@ pub enum LldProtoError {
     EmptyArgument,
     EmbeddedNul,
     InvalidUtf8,
+    UnknownStatus,
+    InvalidBooleanFlag,
+    GenerationMismatch,
+    RequestIdMismatch,
+    ActionDigestMismatch,
 }
 
 impl LldProtoError {
@@ -1428,6 +2013,11 @@ impl LldProtoError {
             LldProtoError.EmptyArgument => "KLW1 zero-length linker argument rejected",
             LldProtoError.EmbeddedNul => "KLW1 embedded NUL byte rejected",
             LldProtoError.InvalidUtf8 => "KLW1 invalid UTF-8 string",
+            LldProtoError.UnknownStatus => "KLW1 unrecognized service status code",
+            LldProtoError.InvalidBooleanFlag => "KLW1 non-boolean flag (expected 0 or 1)",
+            LldProtoError.GenerationMismatch => "KLW1 response worker generation mismatch",
+            LldProtoError.RequestIdMismatch => "KLW1 response request_id mismatch",
+            LldProtoError.ActionDigestMismatch => "KLW1 response action_digest mismatch",
         }
     }
 }
@@ -1528,6 +2118,24 @@ fn read_frame_header(buf: []u8) -> Result[LldFrameHeader, LldProtoError] {
     })
 }
 
+pub fn validate_lld_resp_correlation(
+    resp: LldLinkResp,
+    expected_gen: u64,
+    expected_request_id: u64,
+    expected_action_digest: Digest256,
+) -> Result[void, LldProtoError] {
+    if resp.generation != expected_gen {
+        return Err(LldProtoError.GenerationMismatch)
+    }
+    if resp.request_id != expected_request_id {
+        return Err(LldProtoError.RequestIdMismatch)
+    }
+    if !resp.action_digest.eq_ct(expected_action_digest) {
+        return Err(LldProtoError.ActionDigestMismatch)
+    }
+    return Ok(void)
+}
+
 pub fn encode_lld_link_req(req: LldLinkReq) -> Result[Vec[u8], LldProtoError] {
     check_no_nul(req.triple)?
     check_no_nul(req.staging_path)?
@@ -1544,7 +2152,6 @@ pub fn encode_lld_link_req(req: LldLinkReq) -> Result[Vec[u8], LldProtoError] {
     }
 
     let mut payload: Vec[u8] = Vec.new()
-    // 96-byte fixed prefix (SDD-05 §4.7.4)
     push_u32_le(payload, req.target_kind)
     push_u32_le(payload, req.driver)
     push_u32_le(payload, req.output_kind)
@@ -1662,13 +2269,18 @@ pub fn decode_lld_link_req(buf: []u8) -> Result[LldLinkReq, LldProtoError] {
 }
 
 pub fn encode_lld_link_resp(resp: LldLinkResp) -> Result[Vec[u8], LldProtoError] {
+    if resp.service_status > KLW1_STATUS_UNAVAILABLE {
+        return Err(LldProtoError.UnknownStatus)
+    }
+    if resp.can_run_again > 1 || resp.diagnostic_truncated > 1 {
+        return Err(LldProtoError.InvalidBooleanFlag)
+    }
     let db = resp.diagnostics.as_bytes()
     if db.len() > KLW1_MAX_DIAG_BYTES {
         return Err(LldProtoError.LimitExceeded)
     }
 
     let mut payload: Vec[u8] = Vec.new()
-    // 96-byte fixed prefix (SDD-05 §4.7.5)
     push_u32_le(payload, resp.service_status)
     push_u32_le(payload, builtin.bitcast[u32](resp.driver_exit_code))
     push_u32_le(payload, resp.can_run_again)
@@ -1715,8 +2327,14 @@ pub fn decode_lld_link_resp(buf: []u8) -> Result[LldLinkResp, LldProtoError] {
 
     let p = buf[KLW1_HEADER_BYTES..(KLW1_HEADER_BYTES + plen)]
     let service_status = read_u32_le(p, 0) catch { return Err(LldProtoError.Truncated) }
+    if service_status > KLW1_STATUS_UNAVAILABLE {
+        return Err(LldProtoError.UnknownStatus)
+    }
     let driver_exit_u32 = read_u32_le(p, 4) catch { return Err(LldProtoError.Truncated) }
     let can_run_again = read_u32_le(p, 8) catch { return Err(LldProtoError.Truncated) }
+    if can_run_again > 1 {
+        return Err(LldProtoError.InvalidBooleanFlag)
+    }
     let resp_flags = read_u32_le(p, 12) catch { return Err(LldProtoError.Truncated) }
     let worker_rss_bytes = read_u64_le(p, 16) catch { return Err(LldProtoError.Truncated) }
     let driver_ns = read_u64_le(p, 24) catch { return Err(LldProtoError.Truncated) }
@@ -1725,6 +2343,9 @@ pub fn decode_lld_link_resp(buf: []u8) -> Result[LldLinkResp, LldProtoError] {
     let action_digest = read_digest(p, 48) catch { return Err(LldProtoError.Truncated) }
     let diag_len = (read_u32_le(p, 80) catch { return Err(LldProtoError.Truncated) }) as i64
     let diagnostic_truncated = read_u32_le(p, 84) catch { return Err(LldProtoError.Truncated) }
+    if diagnostic_truncated > 1 {
+        return Err(LldProtoError.InvalidBooleanFlag)
+    }
     let completed_requests = read_u64_le(p, 88) catch { return Err(LldProtoError.Truncated) }
 
     if diag_len > KLW1_MAX_DIAG_BYTES { return Err(LldProtoError.LimitExceeded) }
