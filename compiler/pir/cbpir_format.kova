@@ -1160,7 +1160,7 @@ impl CbpirInternPool {
     // Serialize all 14 tables into an immutable, 8-byte-aligned CBPIR v1 blob.
     pub fn serialize(self, module_flags: u32, pkg_name_sym: u32, entry_fn_id: u32, compute_blake3: bool) -> Result[DomainBytes, String] {
         cbpir_validate_probes(self)?
-        let trailer = cbpir_build_layout_trailer(self)
+        let trailer = cbpir_build_layout_trailer(self)?
         defer trailer.drop()
         let span_scope_count = self.spans.len() + self.scopes.len()
         let counts: [14]i64 = [
@@ -1495,6 +1495,55 @@ pub fn cbpir_validate_blob(bytes: DomainBytes) -> Result[CbpirHeader, String] {
     return Ok(view.header)
 }
 
+fn cbpir_validate_layout_footer(base: i64, ext_off: i64, phys_cnt: i64, ty_cnt: i64) -> Result[i64, String] {
+    if phys_cnt < CBPIR_TYLAYOUT_FOOTER_WORDS {
+        return Err("cbpir: truncated type layout footer")
+    }
+    let body_end = phys_cnt - CBPIR_TYLAYOUT_FOOTER_WORDS
+    let foot = ext_off + body_end * 4
+    let m0 = cbpir_read_u32(base, foot)
+    let ver = cbpir_read_u32(base, foot + 4)
+    let tcnt = cbpir_read_u32(base, foot + 8)
+    let fl64 = cbpir_read_u32(base, foot + 12)
+    let fl32 = cbpir_read_u32(base, foot + 16)
+    let start64 = cbpir_read_u32(base, foot + 20)
+    let start32 = cbpir_read_u32(base, foot + 24)
+    let m1 = cbpir_read_u32(base, foot + 28)
+    let tcnt_i = builtin.to[i64](tcnt)
+    if m0 != CBPIR_TYLAYOUT_MAGIC || m1 != CBPIR_TYLAYOUT_MAGIC ||
+       ver != CBPIR_TYLAYOUT_VERSION || tcnt_i != ty_cnt {
+        return Err("cbpir: invalid type layout footer")
+    }
+    let twords = tcnt_i * 6
+    let fl64_w = builtin.to[i64](fl64) * 4
+    let fl32_w = builtin.to[i64](fl32) * 4
+    let s64 = builtin.to[i64](start64)
+    let s32 = builtin.to[i64](start32)
+    if s64 > body_end || twords > body_end - s64 || fl64_w > body_end - s64 - twords {
+        return Err("cbpir: type layout table64 out of bounds")
+    }
+    if s64 + twords + fl64_w != s32 {
+        return Err("cbpir: non-contiguous type layout tables")
+    }
+    if s32 > body_end || twords > body_end - s32 || fl32_w > body_end - s32 - twords {
+        return Err("cbpir: type layout table32 out of bounds")
+    }
+    if s32 + twords + fl32_w != body_end {
+        return Err("cbpir: non-contiguous type layout footer")
+    }
+    return Ok(s64)
+}
+
+fn cbpir_logical_extra_count(bytes: DomainBytes, base: i64, dir: CbpirSectionDir) -> Result[i64, String] {
+    let phys_cnt = builtin.bitcast[i64](dir.count)
+    let module_flags = cbpir_read_u32(base, CBPIR_HDR_OFF_MODULE_FLAGS)
+    if (module_flags & CBPIR_MOD_HAS_TYPE_LAYOUTS) == 0 {
+        return Ok(phys_cnt)
+    }
+    let ty_dir = cbpir_read_section_dir(bytes, 2)?
+    return cbpir_validate_layout_footer(base, builtin.bitcast[i64](dir.offset), phys_cnt, builtin.bitcast[i64](ty_dir.count))
+}
+
 pub fn cbpir_validate_view(bytes: DomainBytes) -> Result[CbpirView, String] {
     let size = bytes.len()
     if size < CBPIR_PAYLOAD_OFFSET || size > CBPIR_MAX_BYTES {
@@ -1637,6 +1686,12 @@ pub fn cbpir_validate_view(bytes: DomainBytes) -> Result[CbpirView, String] {
            scopes_start + scopes_len > counts[12] {
             return Err("cbpir: pod slice out of bounds")
         }
+    }
+
+    // If the module carries precomputed type layouts, validate the CLYT footer
+    // strictly and expose ONLY the logical operand prefix [0..start64) in counts[10].
+    if (module_flags & CBPIR_MOD_HAS_TYPE_LAYOUTS) != 0 {
+        counts[10] = cbpir_validate_layout_footer(base, offsets[10], counts[10], counts[2])?
     }
 
     // Validate BlockTab bounds.
@@ -1883,9 +1938,10 @@ fn cbpir_decode_inst(base: i64, at: i64) -> Result[CbpirInst, String] {
 pub fn cbpir_read_extra_u32(bytes: DomainBytes, idx: u32) -> Result[u32, String] {
     let base = cbpir_base_ptr(bytes)?
     let dir = cbpir_read_section_dir(bytes, 10)?
-    let i = builtin.to[u64](idx)
-    if i >= dir.count { return Err("cbpir: extra_u32 index out of range") }
-    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 4
+    let logical_cnt = cbpir_logical_extra_count(bytes, base, dir)?
+    let i = builtin.to[i64](idx)
+    if i >= logical_cnt { return Err("cbpir: extra_u32 index out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + i * 4
     return cbpir_decode_extra_u32(base, at)
 }
 
@@ -2131,20 +2187,7 @@ pub fn cbpir_decode_view_to_pool(view: CbpirView) -> Result[(CbpirInternPool, Cb
         }
         pool.insts.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom insts") }
     }
-    let mut ext_cnt = view.counts[10]
-    if (view.header.module_flags & CBPIR_MOD_HAS_TYPE_LAYOUTS) != 0 && ext_cnt >= CBPIR_TYLAYOUT_FOOTER_WORDS {
-        let foot = view.offsets[10] + (ext_cnt - CBPIR_TYLAYOUT_FOOTER_WORDS) * cbpir_section_stride(10)
-        let m0 = cbpir_read_u32(base, foot)
-        let ver = cbpir_read_u32(base, foot + 4)
-        let tcnt = builtin.to[i64](cbpir_read_u32(base, foot + 8))
-        let start64 = builtin.to[i64](cbpir_read_u32(base, foot + 20))
-        let m1 = cbpir_read_u32(base, foot + 28)
-        if m0 == CBPIR_TYLAYOUT_MAGIC && m1 == CBPIR_TYLAYOUT_MAGIC &&
-           ver == CBPIR_TYLAYOUT_VERSION && tcnt == ty_cnt &&
-           start64 <= ext_cnt - CBPIR_TYLAYOUT_FOOTER_WORDS {
-            ext_cnt = start64
-        }
-    }
+    let ext_cnt = view.counts[10]
     for i in 0..ext_cnt {
         let w = cbpir_decode_extra_u32(base, view.offsets[10] + i * cbpir_section_stride(10)) catch err {
             pool.destroy(); return Err(err)
@@ -2236,21 +2279,24 @@ pub fn cbpir_cleanup_count(blob: DomainBytes, handle: u32) -> Result[i64, String
         return Err("cbpir: bad cleanup metadata magic")
     }
     let count = builtin.to[i64](cbpir_read_extra_u32(blob, handle)?)
+    let base = cbpir_base_ptr(blob)?
     let dir = cbpir_read_section_dir(blob, 10)?
-    if builtin.to[i64](handle) + 1 + count * CBPIR_CLEANUP_WORDS > builtin.bitcast[i64](dir.count) {
+    let logical_cnt = cbpir_logical_extra_count(blob, base, dir)?
+    if builtin.to[i64](handle) + 1 + count * CBPIR_CLEANUP_WORDS > logical_cnt {
         return Err("cbpir: truncated cleanup metadata")
     }
     return Ok(count)
 }
 
 pub fn cbpir_cleanup_row(blob: DomainBytes, handle: u32, index: i64) -> Result[CbpirCleanupBinding, String] {
+    let base = cbpir_base_ptr(blob)?
     let dir = cbpir_read_section_dir(blob, 10)?
+    let logical_cnt = cbpir_logical_extra_count(blob, base, dir)?
     let word = builtin.to[i64](handle) + 1 + index * CBPIR_CLEANUP_WORDS
     if handle == 0 || index < 0 || index >= builtin.to[i64](cbpir_read_extra_u32(blob, handle)?) ||
-       word + CBPIR_CLEANUP_WORDS > builtin.bitcast[i64](dir.count) {
+       word + CBPIR_CLEANUP_WORDS > logical_cnt {
         return Err("cbpir: invalid cleanup record index")
     }
-    let base = cbpir_base_ptr(blob)?
     let at = builtin.bitcast[i64](dir.offset) + word * 4
     return Ok(CbpirCleanupBinding {
         inst: cbpir_read_u32(base, at), role: cbpir_read_u32(base, at + 4),
@@ -2978,20 +3024,20 @@ fn cl_emit_table(pool: CbpirInternPool, ptr_bytes: u64, mut out: DomainVec[u32])
     return Ok((table_start, cbpir_u32_id(calc.field_layouts.len())?))
 }
 
-fn cbpir_build_layout_trailer(pool: CbpirInternPool) -> DomainVec[u32] {
+fn cbpir_build_layout_trailer(pool: CbpirInternPool) -> Result[DomainVec[u32], String] {
     let mut out = DomainVec[u32].with_capacity(0)
     let tcnt = pool.types.len()
-    if tcnt == 0 { return out }
-    let r64 = cl_emit_table(pool, 8, mut out) catch { out.drop(); return DomainVec[u32].with_capacity(0) }
-    let r32 = cl_emit_table(pool, 4, mut out) catch { out.drop(); return DomainVec[u32].with_capacity(0) }
-    let tcnt_u = cbpir_u32_id(tcnt) catch { out.drop(); return DomainVec[u32].with_capacity(0) }
-    out.try_push(CBPIR_TYLAYOUT_MAGIC) catch { out.drop(); return DomainVec[u32].with_capacity(0) }
-    out.try_push(CBPIR_TYLAYOUT_VERSION) catch { out.drop(); return DomainVec[u32].with_capacity(0) }
-    out.try_push(tcnt_u) catch { out.drop(); return DomainVec[u32].with_capacity(0) }
-    out.try_push(r64.1) catch { out.drop(); return DomainVec[u32].with_capacity(0) }
-    out.try_push(r32.1) catch { out.drop(); return DomainVec[u32].with_capacity(0) }
-    out.try_push(r64.0) catch { out.drop(); return DomainVec[u32].with_capacity(0) }
-    out.try_push(r32.0) catch { out.drop(); return DomainVec[u32].with_capacity(0) }
-    out.try_push(CBPIR_TYLAYOUT_MAGIC) catch { out.drop(); return DomainVec[u32].with_capacity(0) }
-    return out
+    if tcnt == 0 { return Ok(out) }
+    let r64 = cl_emit_table(pool, 8, mut out) catch err { out.drop(); return Err(err) }
+    let r32 = cl_emit_table(pool, 4, mut out) catch err { out.drop(); return Err(err) }
+    let tcnt_u = cbpir_u32_id(tcnt) catch err { out.drop(); return Err(err) }
+    out.try_push(CBPIR_TYLAYOUT_MAGIC) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(CBPIR_TYLAYOUT_VERSION) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(tcnt_u) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(r64.1) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(r32.1) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(r64.0) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(r32.0) catch { out.drop(); return Err("layout: oom footer") }
+    out.try_push(CBPIR_TYLAYOUT_MAGIC) catch { out.drop(); return Err("layout: oom footer") }
+    return Ok(move out)
 }

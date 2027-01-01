@@ -149,6 +149,8 @@ public:
 
 private:
     bool load_type_layouts(std::string& err);
+    bool check_byvalue_cycles(std::string& err);
+    bool verify_all_type_layouts(std::string& err);
     llvm::Type* get_option_payload_type(uint32_t inner_id, std::string& err);
     llvm::Type* make_align_field(uint64_t align);
     bool build_struct_body(uint32_t type_id, llvm::StructType* st, std::string& err);
@@ -170,6 +172,8 @@ private:
     std::vector<cbpir::CbpirFieldLayout> field_layouts_;
     bool has_layouts_ = false;
     bool layouts_loaded_ = false;
+    bool named_types_defined_ = false;
+    bool defining_named_types_ = false;
     std::unordered_map<uint32_t, PirStructLayoutInfo> struct_info_;
 };
 

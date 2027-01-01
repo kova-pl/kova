@@ -21,13 +21,89 @@ uint64_t fnv1a_64(std::string_view s, uint64_t seed = 0xcbf29ce484222325ull) noe
     return h;
 }
 
-bool is_valid_alignment(uint64_t a) noexcept {
-    return a >= 1u && a <= 4096u && (a & (a - 1u)) == 0u;
+bool is_valid_alignment(uint64_t a) noexcept { return a >= 1u && a <= 4096u && (a & (a - 1u)) == 0u; }
+bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept { if (b > UINT64_MAX - a) return false; out = a + b; return true; }
+bool checked_align_up(uint64_t val, uint64_t align, uint64_t& out) noexcept {
+    if (align <= 1u || val % align == 0u) { out = val; return true; }
+    return checked_add_u64(val, align - (val % align), out);
 }
-
-bool is_storage_void_type(const cbpir::CbpirView& view, uint32_t type_id) noexcept {
-    if (type_id == cbpir::CBPIR_NONE) return true;
-    return type_id < view.type_count && view.types[type_id].kind == cbpir::CBPIR_TY_VOID;
+uint64_t enum_tag_bytes(uint16_t b) noexcept { return b == 8u ? 1u : b == 16u ? 2u : b == 64u ? 8u : 4u; }
+bool is_storage_void_type(const cbpir::CbpirView& v, uint32_t id) noexcept {
+    return id == cbpir::CBPIR_NONE || (id < v.type_count && v.types[id].kind == cbpir::CBPIR_TY_VOID);
+}
+bool is_struct_fixed_order(const cbpir::CbpirType& t, std::string_view name) noexcept {
+    return (t.flags & (cbpir::CBPIR_TYF_PACKED | cbpir::CBPIR_TYF_STRUCT_C |
+                       cbpir::CBPIR_TYF_TRANSPARENT | cbpir::CBPIR_TYF_EXPLICIT_TAG)) != 0u ||
+           starts_with(name, "$tuple_");
+}
+bool compute_sret_agg(const cbpir::CbpirView& view, const std::vector<cbpir::CbpirTypeLayout>& layouts,
+                      uint32_t tid, unsigned depth = 0u) noexcept {
+    if (depth > 64u || tid >= view.type_count) return false;
+    const auto& t = view.types[tid];
+    if (t.kind == cbpir::CBPIR_TY_STRUCT && (t.flags & cbpir::CBPIR_TYF_TRANSPARENT) != 0u) {
+        if (static_cast<size_t>(t.extra_start) + t.extra_len > view.field_count) return false;
+        for (uint32_t i = 0; i < t.extra_len; ++i) {
+            const uint32_t ftid = view.fields[t.extra_start + i].type_id;
+            if (ftid < layouts.size() && layouts[ftid].size != 0u)
+                return compute_sret_agg(view, layouts, ftid, depth + 1u);
+        }
+        return false;
+    }
+    if (t.kind == cbpir::CBPIR_TY_STRUCT || t.kind == cbpir::CBPIR_TY_ARRAY ||
+        t.kind == cbpir::CBPIR_TY_ENUM || t.kind == cbpir::CBPIR_TY_RES) return true;
+    if (t.kind != cbpir::CBPIR_TY_OPT) return false;
+    const auto* inner = t.first < view.type_count ? &view.types[t.first] : nullptr;
+    if (inner && (inner->kind == cbpir::CBPIR_TY_REF || inner->kind == cbpir::CBPIR_TY_DYN)) return false;
+    return (t.tag_bits >= 1u && t.tag_bits <= 5u) ? (inner && inner->kind == cbpir::CBPIR_TY_STRUCT) : true;
+}
+bool validate_layout_flags(const cbpir::CbpirType& t, const cbpir::CbpirTypeLayout& tl, std::string& err) {
+    const uint32_t f = tl.layout_flags;
+    if ((f & ~cbpir::CBPIR_TLF_FLAGS_MASK) != 0u) { err = "cbpir: unknown type layout flag bits"; return false; }
+    const bool s = t.kind == cbpir::CBPIR_TY_STRUCT, o = t.kind == cbpir::CBPIR_TY_OPT;
+    const bool tr = (f & cbpir::CBPIR_TLF_TRANSPARENT) != 0u, pk = (f & cbpir::CBPIR_TLF_PACKED) != 0u;
+    const bool cu = (f & cbpir::CBPIR_TLF_CUSTOM) != 0u, re = (f & cbpir::CBPIR_TLF_REORDERED) != 0u;
+    const bool ni = (f & cbpir::CBPIR_TLF_NICHE_OPT) != 0u, nu = (f & cbpir::CBPIR_TLF_NULLABLE_OPT) != 0u;
+    if (!s && (tr || pk || cu || re)) { err = "cbpir: struct layout flags on non-struct"; return false; }
+    if (tr && (pk || cu)) { err = "cbpir: contradictory transparent struct layout flags"; return false; }
+    if (!o && (ni || nu)) { err = "cbpir: option layout flags on non-option"; return false; }
+    if (ni && nu) { err = "cbpir: contradictory niche and nullable option flags"; return false; }
+    return true;
+}
+bool checked_enum_payload(const cbpir::CbpirView& view, const std::vector<cbpir::CbpirTypeLayout>& layouts,
+                          uint32_t type_id, uint64_t& out_cap, std::string& err) {
+    const auto& t = view.types[type_id];
+    if (static_cast<size_t>(t.extra_start) + t.extra_len > view.variant_count) { err = "cbpir: enum variant range out of bounds"; return false; }
+    if (t.align > 1u && !is_valid_alignment(t.align)) { err = "cbpir: invalid enum alignment"; return false; }
+    uint64_t cap = t.tag_bits == 0u ? 32u : 0u;
+    for (uint32_t vi = 0; vi < t.extra_len; ++vi) {
+        const auto& v = view.variants[t.extra_start + vi];
+        if (static_cast<size_t>(v.params_start) + v.params_len > view.field_count) { err = "cbpir: enum variant payload range out of bounds"; return false; }
+        uint64_t vsize = 0u;
+        for (uint32_t pi = 0; pi < v.params_len; ++pi) {
+            const uint32_t ptid = view.fields[v.params_start + pi].type_id;
+            if (ptid != cbpir::CBPIR_NONE && ptid >= view.type_count) { err = "cbpir: enum payload type_id out of bounds"; return false; }
+            uint64_t item = std::max<uint64_t>(8u, ptid == cbpir::CBPIR_NONE ? 0u : layouts[ptid].size);
+            if (!checked_align_up(item, 8u, item) || !checked_add_u64(vsize, item, vsize)) { err = "cbpir: enum payload overflow"; return false; }
+        }
+        cap = std::max(cap, vsize);
+    }
+    if (cap > UINT32_MAX) { err = "cbpir: enum payload exceeds 4GiB"; return false; }
+    out_cap = cap;
+    return true;
+}
+bool checked_errunion_payload(const cbpir::CbpirView& view, const std::vector<cbpir::CbpirTypeLayout>& layouts,
+                              uint32_t type_id, uint64_t& out_cap, std::string& err) {
+    const auto& t = view.types[type_id];
+    if (static_cast<size_t>(t.extra_start) + t.extra_len > view.extra_u32_count) { err = "cbpir: errunion member range out of bounds"; return false; }
+    uint64_t cap = 40u;
+    for (uint32_t mi = 0; mi < t.extra_len; ++mi) {
+        const uint32_t mtid = view.extra_u32[t.extra_start + mi];
+        if (mtid >= view.type_count) { err = "cbpir: errunion member type_id out of bounds"; return false; }
+        cap = std::max<uint64_t>(cap, layouts[mtid].size);
+    }
+    if (cap > UINT32_MAX) { err = "cbpir: errunion payload exceeds 4GiB"; return false; }
+    out_cap = cap;
+    return true;
 }
 
 } // namespace
@@ -66,49 +142,33 @@ bool PirTypeCache::load_type_layouts(std::string& err) {
         has_layouts_ = false;
         return true;
     }
-    const size_t ext_n = view_.extra_u32_count;
-    if (ext_n < cbpir::CBPIR_TYLAYOUT_FOOTER_WORDS) {
-        err = "cbpir: truncated type layout footer";
+    uint32_t start64 = 0, start32 = 0, fl64 = 0, fl32 = 0;
+    const char* ferr = nullptr;
+    if (!cbpir::CbpirView::parse_layout_footer(view_.extra_u32, view_.raw_extra_u32_count,
+                                               static_cast<uint32_t>(view_.type_count),
+                                               start64, start32, fl64, fl32, &ferr)) {
+        err = ferr ? ferr : "cbpir: invalid type layout footer";
         return false;
     }
-    const uint32_t* foot = view_.extra_u32 + (ext_n - cbpir::CBPIR_TYLAYOUT_FOOTER_WORDS);
-    const uint32_t magic0 = foot[0];
-    const uint32_t version = foot[1];
-    const uint32_t tcnt = foot[2];
-    const uint32_t fl64 = foot[3];
-    const uint32_t fl32 = foot[4];
-    const uint32_t start64 = foot[5];
-    const uint32_t start32 = foot[6];
-    const uint32_t magic1 = foot[7];
-    if (magic0 != cbpir::CBPIR_TYLAYOUT_MAGIC || magic1 != cbpir::CBPIR_TYLAYOUT_MAGIC ||
-        version != cbpir::CBPIR_TYLAYOUT_VERSION || tcnt != view_.type_count) {
-        err = "cbpir: invalid type layout footer";
-        return false;
-    }
-    const size_t body_end = ext_n - cbpir::CBPIR_TYLAYOUT_FOOTER_WORDS;
-    const uint64_t twords = uint64_t(tcnt) * 6u;
-    const uint64_t end64 = uint64_t(start64) + twords + uint64_t(fl64) * 4u;
-    const uint64_t end32 = uint64_t(start32) + twords + uint64_t(fl32) * 4u;
-    if (end64 > start32 || end32 > body_end) {
-        err = "cbpir: type layout table out of bounds";
+    if (static_cast<size_t>(start64) != view_.extra_u32_count) {
+        err = "cbpir: logical extra_u32_count mismatch against type layout start";
         return false;
     }
     const bool use32 = (config_.pointer_bits == 32u);
-    const uint32_t start = use32 ? start32 : start64;
-    const uint32_t fl_cnt = use32 ? fl32 : fl64;
-    layouts_.resize(tcnt);
+    const uint32_t start = use32 ? start32 : start64, fl_cnt = use32 ? fl32 : fl64;
+    const uint64_t twords = uint64_t(view_.type_count) * 6u;
+    layouts_.resize(view_.type_count);
     const uint32_t* tp = view_.extra_u32 + start;
-    for (uint32_t i = 0; i < tcnt; ++i) {
+    for (uint32_t i = 0; i < view_.type_count; ++i) {
         std::memcpy(&layouts_[i], tp + size_t(i) * 6u, sizeof(cbpir::CbpirTypeLayout));
-        if (!is_valid_alignment(layouts_[i].align)) {
-            err = "cbpir: invalid precomputed type alignment";
-            return false;
-        }
+        if (!is_valid_alignment(layouts_[i].align)) { err = "cbpir: invalid precomputed type alignment"; return false; }
+        if (!validate_layout_flags(view_.types[i], layouts_[i], err)) return false;
     }
     field_layouts_.resize(fl_cnt);
     const uint32_t* fp = tp + twords;
     for (uint32_t i = 0; i < fl_cnt; ++i) {
         std::memcpy(&field_layouts_[i], fp + size_t(i) * 4u, sizeof(cbpir::CbpirFieldLayout));
+        if ((field_layouts_[i].flags & ~cbpir::CBPIR_FLF_FLAGS_MASK) != 0u) { err = "cbpir: unknown field layout flag bits"; return false; }
     }
     has_layouts_ = true;
     return true;
@@ -222,8 +282,139 @@ llvm::Type* PirTypeCache::get_option_payload_type(uint32_t inner_id, std::string
     return get_type(inner_id, err);
 }
 
+bool PirTypeCache::check_byvalue_cycles(std::string& err) {
+    std::vector<uint8_t> color(view_.type_count, 0u);
+    auto fail = [&](std::string m) { err = std::move(m); return false; };
+    std::function<bool(uint32_t, unsigned)> dfs = [&](uint32_t tid, unsigned depth) -> bool {
+        if (tid == cbpir::CBPIR_NONE) return true;
+        if (tid >= view_.type_count) return fail("cbpir: type_id out of range");
+        if (depth > 128u) return fail("cbpir: recursive by-value type depth exceeded");
+        if (color[tid] == 2u) return true;
+        if (color[tid] == 1u) return fail("cbpir: cyclic by-value type detected (type_id=" + std::to_string(tid) + ")");
+        color[tid] = 1u;
+        const auto& t = view_.types[tid];
+        switch (t.kind) {
+        case cbpir::CBPIR_TY_ARRAY:
+            if (t.second != cbpir::CBPIR_NONE && t.second >= view_.const_count) return fail("cbpir: array length const_id out of bounds");
+            if (!dfs(t.first, depth + 1u)) return false;
+            break;
+        case cbpir::CBPIR_TY_OPT:
+            if (t.first != cbpir::CBPIR_NONE && t.first >= view_.type_count) return fail("cbpir: option inner type_id out of bounds");
+            if (!is_nullable_opt(tid) && !dfs(t.first, depth + 1u)) return false;
+            break;
+        case cbpir::CBPIR_TY_RES:
+            if (!dfs(t.first, depth + 1u) || !dfs(t.second, depth + 1u)) return false;
+            break;
+        case cbpir::CBPIR_TY_ERRUNION:
+            if (static_cast<size_t>(t.extra_start) + t.extra_len > view_.extra_u32_count) return fail("cbpir: errunion member range out of bounds");
+            for (uint32_t i = 0; i < t.extra_len; ++i) {
+                const uint32_t m = view_.extra_u32[t.extra_start + i];
+                if (m == cbpir::CBPIR_NONE || m >= view_.type_count) return fail("cbpir: errunion member type_id out of bounds");
+                if (!dfs(m, depth + 1u)) return false;
+            }
+            break;
+        case cbpir::CBPIR_TY_ENUM:
+            if (static_cast<size_t>(t.extra_start) + t.extra_len > view_.variant_count) return fail("cbpir: enum variant range out of bounds");
+            for (uint32_t vi = 0; vi < t.extra_len; ++vi) {
+                const auto& v = view_.variants[t.extra_start + vi];
+                if (static_cast<size_t>(v.params_start) + v.params_len > view_.field_count) return fail("cbpir: enum variant payload range out of bounds");
+                for (uint32_t pi = 0; pi < v.params_len; ++pi)
+                    if (!dfs(view_.fields[v.params_start + pi].type_id, depth + 1u)) return false;
+            }
+            break;
+        case cbpir::CBPIR_TY_STRUCT:
+            if (static_cast<size_t>(t.extra_start) + t.extra_len > view_.field_count) return fail("cbpir: struct field range out of bounds");
+            for (uint32_t fi = 0; fi < t.extra_len; ++fi)
+                if (!dfs(view_.fields[t.extra_start + fi].type_id, depth + 1u)) return false;
+            break;
+        default: break;
+        }
+        color[tid] = 2u;
+        return true;
+    };
+    for (uint32_t i = 0; i < view_.type_count; ++i) if (!dfs(i, 0u)) return false;
+    return true;
+}
+
+bool PirTypeCache::verify_all_type_layouts(std::string& err) {
+    if (!has_layouts_) return true;
+    auto fail = [&](std::string m) { err = std::move(m); return false; };
+    for (uint32_t i = 0; i < view_.type_count; ++i) {
+        const auto& t = view_.types[i];
+        const auto& tl = layouts_[i];
+        if (!validate_layout_flags(t, tl, err)) return false;
+        if (((tl.layout_flags & cbpir::CBPIR_TLF_SRET_AGG) != 0u) != compute_sret_agg(view_, layouts_, i))
+            return fail("cbpir: sret layout flag mismatch for type_id=" + std::to_string(i));
+        llvm::Type* ty = get_type(i, err);
+        if (!ty) return false;
+        if (t.kind == cbpir::CBPIR_TY_VOID) {
+            if (!ty->isVoidTy() || tl.size != 0u || tl.align != 1u) return fail("cbpir: void type layout mismatch");
+            continue;
+        }
+        if (!ty->isSized()) return fail("cbpir: unsized LLVM type for type_id=" + std::to_string(i));
+        const uint64_t lsz = dl_.getTypeAllocSize(ty).getFixedValue(), lal = dl_.getABITypeAlign(ty).value();
+        if (lsz != tl.size || lal != tl.align) {
+            return fail("cbpir: LLVM DataLayout mismatch against Kova layout for type_id=" + std::to_string(i) +
+                        " kind=" + std::to_string(t.kind) + " (kova=" + std::to_string(tl.size) + "/" +
+                        std::to_string(tl.align) + " llvm=" + std::to_string(lsz) + "/" + std::to_string(lal) + ")");
+        }
+        if (t.kind == cbpir::CBPIR_TY_STRUCT) {
+            auto* st = llvm::cast<llvm::StructType>(ty);
+            const auto it = struct_info_.find(i);
+            if (it == struct_info_.end()) return fail("cbpir: missing struct field info");
+            auto* inner = (tl.layout_flags & cbpir::CBPIR_TLF_CUSTOM) ? llvm::cast<llvm::StructType>(st->getElementType(0)) : st;
+            const auto* isl = dl_.getStructLayout(inner);
+            for (uint32_t oi = 0; oi < tl.payload_or_fields_len; ++oi) {
+                const auto& fl = field_layouts_[tl.payload_or_fields_start + oi];
+                if ((fl.flags & cbpir::CBPIR_FLF_OMITTED_ZST) != 0u) continue;
+                const auto& fi = it->second.fields[fl.decl_index];
+                const uint64_t loff = isl->getElementOffset(fi.phys_index);
+                const uint64_t fsz = dl_.getTypeAllocSize(inner->getElementType(fi.phys_index)).getFixedValue();
+                if (loff != fl.byte_offset || fsz != fl.size) {
+                    const auto* fty_row = raw_type(fi.type_id);
+                    return fail("cbpir: struct field layout mismatch for " + std::string(view_.sym_str(t.name_sym)) +
+                                " [field " + std::string(fi.name) + " kova=" + std::to_string(fl.byte_offset) + "+" +
+                                std::to_string(fl.size) + " llvm=" + std::to_string(loff) + "+" + std::to_string(fsz) +
+                                " tid=" + std::to_string(fi.type_id) + " kind=" +
+                                (fty_row ? std::to_string(fty_row->kind) : "<invalid>") + " tyname=" +
+                                (fty_row ? std::string(view_.sym_str(fty_row->name_sym)) : "<none>") + "]");
+                }
+            }
+        } else if (t.kind == cbpir::CBPIR_TY_ENUM || t.kind == cbpir::CBPIR_TY_ERRUNION) {
+            auto* st = llvm::cast<llvm::StructType>(ty);
+            const auto* sl = dl_.getStructLayout(st);
+            const uint64_t tag_sz = t.kind == cbpir::CBPIR_TY_ENUM ? enum_tag_bytes(t.tag_bits) : 4u;
+            if (sl->getElementOffset(0) != 0u || sl->getElementOffset(1) != tag_sz ||
+                dl_.getTypeAllocSize(st->getElementType(1)).getFixedValue() != tl.payload_or_fields_start)
+                return fail("cbpir: enum/errunion payload layout mismatch for type_id=" + std::to_string(i));
+        } else if (t.kind == cbpir::CBPIR_TY_OPT) {
+            const bool ni = is_niche_opt(i), nu = is_nullable_opt(i);
+            if (ni != ((tl.layout_flags & cbpir::CBPIR_TLF_NICHE_OPT) != 0u) ||
+                nu != ((tl.layout_flags & cbpir::CBPIR_TLF_NULLABLE_OPT) != 0u))
+                return fail("cbpir: option representation flag mismatch for type_id=" + std::to_string(i));
+            if (!ni && !nu && dl_.getStructLayout(llvm::cast<llvm::StructType>(ty))->getElementOffset(1) != tl.payload_or_fields_start)
+                return fail("cbpir: option payload offset mismatch for type_id=" + std::to_string(i));
+        } else if (t.kind == cbpir::CBPIR_TY_RES) {
+            const auto* sl = dl_.getStructLayout(llvm::cast<llvm::StructType>(ty));
+            if (sl->getElementOffset(1) != tl.payload_or_fields_start || sl->getElementOffset(2) != tl.payload_or_fields_len)
+                return fail("cbpir: result payload offset mismatch for type_id=" + std::to_string(i));
+        }
+    }
+    return true;
+}
+
 bool PirTypeCache::define_named_types(std::string& err) {
+    if (named_types_defined_ || defining_named_types_) return true;
+    defining_named_types_ = true;
+    struct ResetGuard {
+        bool& flag;
+        ~ResetGuard() { flag = false; }
+    } guard{defining_named_types_};
+
     if (!load_type_layouts(err)) return false;
+    // P1 #9: reject by-value cycles (including unnamed array/tuple/option/errunion cycles)
+    // BEFORE any recursive LLVM type materialization.
+    if (!check_byvalue_cycles(err)) return false;
     for (uint32_t i = 0; i < view_.type_count; ++i) {
         const auto& t = view_.types[i];
         if (t.kind != cbpir::CBPIR_TY_STRUCT && t.kind != cbpir::CBPIR_TY_ENUM) continue;
@@ -267,53 +458,8 @@ bool PirTypeCache::define_named_types(std::string& err) {
             return false;
         }
     }
-    // Validate LLVM DataLayout against Kova's precomputed layouts only after ALL
-    // struct/enum bodies are populated (forward-referenced field types are opaque
-    // during Pass 2).
-    if (has_layouts_) {
-        for (uint32_t i = 0; i < view_.type_count; ++i) {
-            const auto& t = view_.types[i];
-            if (t.kind != cbpir::CBPIR_TY_STRUCT && t.kind != cbpir::CBPIR_TY_ENUM) continue;
-            auto* st = llvm::cast<llvm::StructType>(cache_[i]);
-            const auto& tl = layouts_[i];
-            if (dl_.getTypeAllocSize(st).getFixedValue() != tl.size ||
-                dl_.getABITypeAlign(st).value() != tl.align) {
-                const char* kind = (t.kind == cbpir::CBPIR_TY_ENUM) ? "enum" : "struct";
-                err = std::string("cbpir: ") + kind +
-                      " LLVM DataLayout mismatch against Kova layout for " +
-                      std::string(view_.sym_str(t.name_sym)) + " (kova=" +
-                      std::to_string(tl.size) + "/" + std::to_string(tl.align) + " llvm=" +
-                      std::to_string(dl_.getTypeAllocSize(st).getFixedValue()) + "/" +
-                      std::to_string(dl_.getABITypeAlign(st).value()) + ")";
-                if (t.kind == cbpir::CBPIR_TY_STRUCT) {
-                    const auto* sinfo = struct_info_.count(i) ? &struct_info_.at(i) : nullptr;
-                    const auto* sl = dl_.getStructLayout(st);
-                    const bool custom = (tl.layout_flags & cbpir::CBPIR_TLF_CUSTOM) != 0u;
-                    auto* inner = custom ? llvm::cast<llvm::StructType>(st->getElementType(0)) : st;
-                    const auto* isl = custom ? dl_.getStructLayout(inner) : sl;
-                    if (sinfo) {
-                        for (uint32_t oi = 0; oi < tl.payload_or_fields_len; ++oi) {
-                            const auto& fl = field_layouts_[tl.payload_or_fields_start + oi];
-                            if (fl.flags & cbpir::CBPIR_FLF_OMITTED_ZST) continue;
-                            const auto& fi = sinfo->fields[fl.decl_index];
-                            const uint64_t loff = isl->getElementOffset(fi.phys_index);
-                            const uint64_t lsz = dl_.getTypeAllocSize(inner->getElementType(fi.phys_index)).getFixedValue();
-                            if (loff != fl.byte_offset || lsz != fl.size) {
-                                err += " [field " + std::string(fi.name) + " kova=" +
-                                       std::to_string(fl.byte_offset) + "+" + std::to_string(fl.size) +
-                                       " llvm=" + std::to_string(loff) + "+" + std::to_string(lsz) +
-                                       " tid=" + std::to_string(fi.type_id) + " kind=" +
-                                       std::to_string(view_.types[fi.type_id].kind) + " tyname=" +
-                                       std::string(view_.sym_str(view_.types[fi.type_id].name_sym)) + "]";
-                                break;
-                            }
-                        }
-                    }
-                }
-                return false;
-            }
-        }
-    }
+    if (!verify_all_type_layouts(err)) return false;
+    named_types_defined_ = true;
     return true;
 }
 
@@ -332,10 +478,29 @@ bool PirTypeCache::build_struct_body(uint32_t type_id, llvm::StructType* st, std
         err = "cbpir: struct field layout range out of bounds";
         return false;
     }
+    const bool t_transparent = (t.flags & cbpir::CBPIR_TYF_TRANSPARENT) != 0u;
+    const bool t_packed = !t_transparent && (t.flags & cbpir::CBPIR_TYF_PACKED) != 0u;
+    if (!t_transparent && t.align > 0u && !is_valid_alignment(t.align)) {
+        err = "cbpir: invalid struct alignment";
+        return false;
+    }
     const bool transparent = (tl.layout_flags & cbpir::CBPIR_TLF_TRANSPARENT) != 0u;
     const bool packed = (tl.layout_flags & cbpir::CBPIR_TLF_PACKED) != 0u;
     const bool custom = (tl.layout_flags & cbpir::CBPIR_TLF_CUSTOM) != 0u;
+    if (transparent != t_transparent || packed != t_packed) {
+        err = "cbpir: struct layout flags disagree with type declaration flags";
+        return false;
+    }
+    const std::string_view tname = view_.sym_str(t.name_sym);
+    const bool fixed_order = is_struct_fixed_order(t, tname);
+    if (fixed_order && (tl.layout_flags & cbpir::CBPIR_TLF_REORDERED) != 0u) {
+        err = "cbpir: fixed-order struct cannot be reordered";
+        return false;
+    }
+    const bool is_trap = (tname == "$isolate.native_trap");
     const uint64_t type_align = !transparent && t.align > 0u ? t.align : 1u;
+    bool expected_custom = (packed && type_align > 1u);
+    bool saw_reordered = false;
 
     PirStructLayoutInfo sinfo;
     sinfo.custom = custom;
@@ -350,27 +515,78 @@ bool PirTypeCache::build_struct_body(uint32_t type_id, llvm::StructType* st, std
             err = "cbpir: invalid or duplicate field layout decl_index";
             return false;
         }
+        if (fixed_order && fl.decl_index != oi) {
+            err = "cbpir: fixed-order struct field order violation";
+            return false;
+        }
+        if (fl.decl_index != oi) saw_reordered = true;
         seen[fl.decl_index] = 1u;
         const auto& fld = view_.fields[t.extra_start + fl.decl_index];
+        if (fld.type_id != cbpir::CBPIR_NONE && fld.type_id >= view_.type_count) {
+            err = "cbpir: struct field type_id out of bounds";
+            return false;
+        }
+        if (!transparent && fld.align != 0u && !is_valid_alignment(fld.align)) {
+            err = "cbpir: invalid struct field alignment";
+            return false;
+        }
+        const bool is_trap_flag = (fl.flags & cbpir::CBPIR_FLF_TRAP_MESSAGE) != 0u;
+        const bool is_omitted_flag = (fl.flags & cbpir::CBPIR_FLF_OMITTED_ZST) != 0u;
+        const bool is_exp_align_flag = (fl.flags & cbpir::CBPIR_FLF_EXPLICIT_ALIGN) != 0u;
+        if (is_omitted_flag && (is_trap_flag || is_exp_align_flag)) {
+            err = "cbpir: contradictory omitted ZST field layout flags";
+            return false;
+        }
+        const bool want_trap_msg = is_trap && view_.sym_str(fld.name_sym) == "message" && is_text(fld.type_id);
+        if (is_trap_flag != want_trap_msg) {
+            err = "cbpir: invalid CBPIR_FLF_TRAP_MESSAGE flag on field";
+            return false;
+        }
+        const bool field_is_zst = !want_trap_msg &&
+            (is_storage_void_type(view_, fld.type_id) ||
+             (fld.type_id < layouts_.size() && layouts_[fld.type_id].size == 0u));
+        const bool want_omitted_zst = transparent && field_is_zst;
+        if (is_omitted_flag != want_omitted_zst) {
+            err = "cbpir: invalid CBPIR_FLF_OMITTED_ZST flag on field";
+            return false;
+        }
+        const uint32_t requested = (!transparent && fld.align != 0u) ? fld.align : 1u;
+        if (is_exp_align_flag != (requested > 1u)) {
+            err = "cbpir: invalid CBPIR_FLF_EXPLICIT_ALIGN flag on field";
+            return false;
+        }
+        if (requested > 1u) expected_custom = true;
+
         const uint32_t eff_align = (fl.flags & cbpir::CBPIR_FLF_ALIGN_MASK) >> cbpir::CBPIR_FLF_ALIGN_SHIFT;
         if (!is_valid_alignment(eff_align)) {
             err = "cbpir: invalid precomputed field alignment";
             return false;
         }
+        uint32_t nat_al = 1u;
+        if (want_trap_msg) {
+            nat_al = packed ? 1u : (config_.pointer_bits / 8u);
+        } else if (!is_storage_void_type(view_, fld.type_id) && !(transparent && field_is_zst) && !packed) {
+            nat_al = layouts_[fld.type_id].align;
+        }
+        if (eff_align != std::max(requested, nat_al)) {
+            err = "cbpir: field effective alignment mismatch";
+            return false;
+        }
+
         auto& finfo = sinfo.fields[fl.decl_index];
         finfo.name = view_.sym_str(fld.name_sym);
         finfo.type_id = fld.type_id;
-        finfo.field_align = (fl.flags & cbpir::CBPIR_FLF_EXPLICIT_ALIGN) ? fld.align : 1u;
+        finfo.field_align = is_exp_align_flag ? fld.align : 1u;
         finfo.custom_layout = custom;
-        finfo.omitted_zst = (fl.flags & cbpir::CBPIR_FLF_OMITTED_ZST) != 0u;
+        finfo.omitted_zst = is_omitted_flag;
         if (finfo.omitted_zst) continue;
 
-        if (fl.byte_offset < cursor || uint64_t(fl.byte_offset) + fl.size > tl.size) {
+        if (fl.byte_offset < cursor || fl.size > tl.size || fl.byte_offset > tl.size - fl.size) {
             err = "cbpir: field layout offset/size out of bounds";
             return false;
         }
         llvm::Type* fty = nullptr;
-        if ((fl.flags & cbpir::CBPIR_FLF_TRAP_MESSAGE) != 0u) fty = ptr_ty_;
+        if (is_trap_flag) fty = ptr_ty_;
         else if (is_storage_void_type(view_, fld.type_id)) fty = llvm::Type::getInt8Ty(ctx_);
         else fty = get_type(fld.type_id, err);
         if (!fty) return false;
@@ -381,6 +597,15 @@ bool PirTypeCache::build_struct_body(uint32_t type_id, llvm::StructType* st, std
         finfo.phys_index = static_cast<unsigned>(physical.size());
         physical.push_back(fty);
         cursor = uint64_t(fl.byte_offset) + fl.size;
+    }
+
+    if (custom != expected_custom) {
+        err = "cbpir: struct custom layout flag mismatch";
+        return false;
+    }
+    if (((tl.layout_flags & cbpir::CBPIR_TLF_REORDERED) != 0u) != saw_reordered) {
+        err = "cbpir: struct reordered layout flag mismatch";
+        return false;
     }
 
     if (custom) {
@@ -425,7 +650,22 @@ uint64_t PirTypeCache::get_enum_payload_size(uint32_t type_id, std::string& err,
         err = "cbpir: missing required Kova type layout table";
         return 0u;
     }
-    return layouts_[type_id].payload_or_fields_start;
+    uint64_t expected_cap = 0u;
+    if (!checked_enum_payload(view_, layouts_, type_id, expected_cap, err)) return 0u;
+    const auto& tl = layouts_[type_id];
+    const uint64_t tag_sz = enum_tag_bytes(t->tag_bits);
+    const uint64_t want_align = std::max<uint64_t>(tag_sz, t->align > 0u ? t->align : 1u);
+    uint64_t want_size = 0u;
+    if (!checked_add_u64(tag_sz, expected_cap, want_size) ||
+        !checked_align_up(want_size, want_align, want_size)) {
+        err = "cbpir: enum total size overflow";
+        return 0u;
+    }
+    if (tl.payload_or_fields_start != expected_cap || tl.align != want_align || tl.size != want_size) {
+        err = "cbpir: enum layout payload capacity or size/align mismatch";
+        return 0u;
+    }
+    return expected_cap;
 }
 
 uint64_t PirTypeCache::get_errunion_payload_size(uint32_t type_id, std::string& err, unsigned) {
@@ -439,7 +679,20 @@ uint64_t PirTypeCache::get_errunion_payload_size(uint32_t type_id, std::string& 
         err = "cbpir: missing required Kova type layout table";
         return 0u;
     }
-    return layouts_[type_id].payload_or_fields_start;
+    uint64_t expected_cap = 0u;
+    if (!checked_errunion_payload(view_, layouts_, type_id, expected_cap, err)) return 0u;
+    const auto& tl = layouts_[type_id];
+    uint64_t want_size = 0u;
+    if (!checked_add_u64(4u, expected_cap, want_size) ||
+        !checked_align_up(want_size, 4u, want_size)) {
+        err = "cbpir: errunion total size overflow";
+        return 0u;
+    }
+    if (tl.payload_or_fields_start != expected_cap || tl.align != 4u || tl.size != want_size) {
+        err = "cbpir: errunion layout payload capacity or size/align mismatch";
+        return 0u;
+    }
+    return expected_cap;
 }
 
 llvm::Type* PirTypeCache::get_type(uint32_t type_id, std::string& err) {

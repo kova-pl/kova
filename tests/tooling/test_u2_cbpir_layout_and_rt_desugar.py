@@ -264,6 +264,123 @@ fn main() -> i64 {
                 lib.kova_llvm_bridge_cgu_destroy(cgu)
 
     @unittest.skipUnless(KOVA is not None, "requires KOVA_BIN")
+    def test_c4_kova_roundtrip_and_strict_footer_validation(self) -> None:
+        """Decode -> re-serialize round-trip preserves exact operand prefix with a single CLYT trailer,
+        and Kova's cbpir_validate_view / cbpir_decode_to_pool reject bad footer magic, gaps,
+        and operand indices pointing into the trailer."""
+        driver_src = """
+import compiler.pir.cbpir_format.{
+    CbpirField, CbpirInternPool, CbpirType,
+    CBPIR_MOD_HAS_BLAKE3, CBPIR_MOD_HAS_TYPE_LAYOUTS, CBPIR_NONE,
+    CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TYF_STRUCT_C,
+    CBPIR_TYLAYOUT_FOOTER_WORDS, CBPIR_TYLAYOUT_MAGIC, CBPIR_TYLAYOUT_VERSION,
+    cbpir_validate_view, cbpir_decode_to_pool, cbpir_read_extra_u32
+}
+import compiler.storage.bytes.{DomainBytes}
+
+fn read_u32_le(bytes: DomainBytes, off: i64) -> u32 {
+    let b0 = builtin.to[u32](bytes.at(off) ?? 0)
+    let b1 = builtin.to[u32](bytes.at(off + 1) ?? 0)
+    let b2 = builtin.to[u32](bytes.at(off + 2) ?? 0)
+    let b3 = builtin.to[u32](bytes.at(off + 3) ?? 0)
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn write_u32_le(mut out: DomainBytes, off: i64, v: u32) -> void {
+    let _ = out.set(off + 0, builtin.truncate[u8](v & 0xff))
+    let _ = out.set(off + 1, builtin.truncate[u8]((v >> 8) & 0xff))
+    let _ = out.set(off + 2, builtin.truncate[u8]((v >> 16) & 0xff))
+    let _ = out.set(off + 3, builtin.truncate[u8]((v >> 24) & 0xff))
+}
+
+fn read_u64_le(bytes: DomainBytes, off: i64) -> u64 {
+    return builtin.to[u64](read_u32_le(bytes, off)) | (builtin.to[u64](read_u32_le(bytes, off + 4)) << 32)
+}
+
+fn main() -> i64 {
+    let p = CbpirInternPool.create() catch { return 1 }
+    let pkg = p.intern_sym("u2_rt") catch { return 2 }
+    let s_u8 = p.intern_sym("u8") catch { return 2 }
+    let s_i32 = p.intern_sym("i32") catch { return 2 }
+    let s_i64 = p.intern_sym("i64") catch { return 2 }
+    let s_re = p.intern_sym("Reordered") catch { return 2 }
+    let s_fc = p.intern_sym("FixedC") catch { return 2 }
+    let t_u8 = p.intern_type("u8", CbpirType { kind: CBPIR_TY_U8, flags: 0, tag_bits: 0, align: 1, name_sym: s_u8, pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0 }) catch { return 3 }
+    let t_i32 = p.intern_type("i32", CbpirType { kind: CBPIR_TY_I32, flags: 0, tag_bits: 0, align: 4, name_sym: s_i32, pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0 }) catch { return 3 }
+    let t_i64 = p.intern_type("i64", CbpirType { kind: CBPIR_TY_I64, flags: 0, tag_bits: 0, align: 8, name_sym: s_i64, pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0 }) catch { return 3 }
+    let fs0: u32 = 0
+    p.fields.push(CbpirField { name_sym: p.intern_sym("a") catch { return 2 }, type_id: t_u8, align: 0, flags: 0 })
+    p.fields.push(CbpirField { name_sym: p.intern_sym("b") catch { return 2 }, type_id: t_i64, align: 0, flags: 0 })
+    let _ = p.intern_type("Reordered", CbpirType { kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 0, name_sym: s_re, pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: fs0, extra_len: 2 }) catch { return 3 }
+    let fc0: u32 = 2
+    p.fields.push(CbpirField { name_sym: p.intern_sym("x") catch { return 2 }, type_id: t_i32, align: 0, flags: 0 })
+    p.fields.push(CbpirField { name_sym: p.intern_sym("y") catch { return 2 }, type_id: t_i32, align: 0, flags: 0 })
+    let _ = p.intern_type("FixedC", CbpirType { kind: CBPIR_TY_STRUCT, flags: CBPIR_TYF_STRUCT_C, tag_bits: 0, align: 0, name_sym: s_fc, pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: fc0, extra_len: 2 }) catch { return 3 }
+    let _ = p.push_extra(0x11223344) catch { return 3 }
+    let _ = p.push_extra(0x55667788) catch { return 3 }
+    let _ = p.push_extra(0x99aabbcc) catch { return 3 }
+    let orig = p.serialize(0, pkg, CBPIR_NONE, false) catch { return 4 }
+    p.destroy()
+
+    let v1 = cbpir_validate_view(orig) catch { return 5 }
+    let logical1 = v1.counts[10]
+    if logical1 != 3 { return 6 }
+    let ext_off1 = builtin.bitcast[i64](read_u64_le(orig, 64 + 10 * 24 + 8))
+    let phys1 = builtin.bitcast[i64](read_u64_le(orig, 64 + 10 * 24 + 16))
+    if logical1 >= phys1 { return 7 }
+
+    // Reading into [start64..phys1) via cbpir_read_extra_u32 must fail.
+    if let Ok(_) = cbpir_read_extra_u32(orig, 3) { return 8 }
+
+    // Decode -> re-serialize round-trip must preserve exact operand prefix and single CLYT trailer.
+    let (pool, hdr) = cbpir_decode_to_pool(orig) catch { return 9 }
+    if pool.extra_u32.len() != logical1 { return 10 }
+    let rt = pool.serialize(hdr.module_flags, hdr.pkg_name_sym, hdr.entry_fn_id, false) catch { return 11 }
+    pool.destroy()
+    let v2 = cbpir_validate_view(rt) catch { return 12 }
+    if v2.counts[10] != logical1 { return 13 }
+    let ext_off2 = builtin.bitcast[i64](read_u64_le(rt, 64 + 10 * 24 + 8))
+    let phys2 = builtin.bitcast[i64](read_u64_le(rt, 64 + 10 * 24 + 16))
+    if phys2 != phys1 { return 14 }
+    for i in 0..logical1 {
+        if read_u32_le(orig, ext_off1 + i * 4) != read_u32_le(rt, ext_off2 + i * 4) { return 15 }
+    }
+    let foot2 = ext_off2 + (phys2 - CBPIR_TYLAYOUT_FOOTER_WORDS) * 4
+    if read_u32_le(rt, foot2) != CBPIR_TYLAYOUT_MAGIC || read_u32_le(rt, foot2 + 28) != CBPIR_TYLAYOUT_MAGIC { return 16 }
+    if read_u32_le(rt, foot2 + 4) != CBPIR_TYLAYOUT_VERSION { return 17 }
+
+    // Corrupt footer magic -> cbpir_validate_view & cbpir_decode_to_pool must reject.
+    let mut bad_blob = orig.slice_owned(0, orig.len()) catch { return 98 }
+    write_u32_le(mut bad_blob, ext_off1 + (phys1 - 1) * 4, 0xdeadbeef)
+    if let Ok(_) = cbpir_validate_view(bad_blob) { return 18 }
+    if let Ok(_) = cbpir_decode_to_pool(bad_blob) { return 19 }
+
+    // Corrupt start32 (gap between table64 and table32) -> must reject.
+    let mut gap_blob = orig.slice_owned(0, orig.len()) catch { return 99 }
+    let foot1 = ext_off1 + (phys1 - CBPIR_TYLAYOUT_FOOTER_WORDS) * 4
+    let s32 = read_u32_le(orig, foot1 + 24)
+    write_u32_le(mut gap_blob, foot1 + 24, s32 + 1)
+    if let Ok(_) = cbpir_validate_view(gap_blob) { return 20 }
+
+    orig.drop(); rt.drop(); bad_blob.drop(); gap_blob.drop()
+    return 0
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="u2-rt-") as tmp:
+            td = Path(tmp)
+            driver = td / "driver.kova"
+            driver_bin = td / "driver_bin"
+            driver.write_text(driver_src, encoding="utf-8")
+
+            bld = subprocess.run(
+                [str(KOVA), "build", str(driver), "-O0", "-o", str(driver_bin)],
+                cwd=ROOT, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(bld.returncode, 0, bld.stdout + bld.stderr)
+            run = subprocess.run([str(driver_bin)], cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, f"driver exited {run.returncode}: {run.stdout}{run.stderr}")
+
+    @unittest.skipUnless(KOVA is not None, "requires KOVA_BIN")
     def test_c4_sizeof_alignof_parity_all_aggregate_kinds(self) -> None:
         src = """
 struct Reordered { a: u8, b: i64, c: u16, d: u8 }

@@ -759,7 +759,8 @@ struct CbpirView {
     size_t inst_count = 0;
 
     const uint32_t *extra_u32 = nullptr;
-    size_t extra_u32_count = 0;
+    size_t extra_u32_count = 0;     // logical operand word count (excludes CLYT layout trailer)
+    size_t raw_extra_u32_count = 0; // physical EXTRAU32TAB word count (includes CLYT layout trailer)
 
     const CbpirConst *consts = nullptr;
     size_t const_count = 0;
@@ -772,6 +773,25 @@ struct CbpirView {
 
     static constexpr uint64_t align8(uint64_t v) noexcept {
         return (v + 7u) & ~uint64_t{7u};
+    }
+
+    static bool parse_layout_footer(const uint32_t *ext, size_t phys, uint32_t type_count,
+                                    uint32_t &s64, uint32_t &s32, uint32_t &fl64, uint32_t &fl32,
+                                    const char **err = nullptr) noexcept {
+        auto fail = [&](const char *m) { if (err) *err = m; return false; };
+        if (phys < CBPIR_TYLAYOUT_FOOTER_WORDS) return fail("cbpir: truncated type layout footer");
+        const uint32_t *foot = ext + (phys - CBPIR_TYLAYOUT_FOOTER_WORDS);
+        if (foot[0] != CBPIR_TYLAYOUT_MAGIC || foot[7] != CBPIR_TYLAYOUT_MAGIC ||
+            foot[1] != CBPIR_TYLAYOUT_VERSION || foot[2] != type_count)
+            return fail("cbpir: invalid type layout footer");
+        fl64 = foot[3]; fl32 = foot[4]; s64 = foot[5]; s32 = foot[6];
+        const uint64_t end = uint64_t(phys - CBPIR_TYLAYOUT_FOOTER_WORDS), tw = uint64_t(type_count) * 6u;
+        const uint64_t w64 = uint64_t(fl64) * 4u, w32 = uint64_t(fl32) * 4u;
+        if (s64 > end || tw > end - s64 || w64 > end - s64 - tw) return fail("cbpir: type layout table64 out of bounds");
+        if (uint64_t(s64) + tw + w64 != s32) return fail("cbpir: non-contiguous type layout tables");
+        if (s32 > end || tw > end - s32 || w32 > end - s32 - tw) return fail("cbpir: type layout table32 out of bounds");
+        if (uint64_t(s32) + tw + w32 != end) return fail("cbpir: non-contiguous type layout footer");
+        return true;
     }
 
     static bool parse(const uint8_t *blob, size_t size, CbpirView &out, const char **err = nullptr) noexcept {
@@ -838,7 +858,14 @@ struct CbpirView {
         out.insts = reinterpret_cast<const CbpirInst *>(blob + dirs[9].offset);
         out.inst_count = static_cast<size_t>(dirs[9].count);
         out.extra_u32 = reinterpret_cast<const uint32_t *>(blob + dirs[10].offset);
-        out.extra_u32_count = static_cast<size_t>(dirs[10].count);
+        out.raw_extra_u32_count = out.extra_u32_count = static_cast<size_t>(dirs[10].count);
+        if ((hdr->module_flags & CBPIR_MOD_HAS_TYPE_LAYOUTS) != 0u) {
+            uint32_t s64 = 0, s32 = 0, fl64 = 0, fl32 = 0;
+            if (!parse_layout_footer(out.extra_u32, out.raw_extra_u32_count, static_cast<uint32_t>(dirs[2].count),
+                                     s64, s32, fl64, fl32, err))
+                return false;
+            out.extra_u32_count = static_cast<size_t>(s64);
+        }
         out.consts = reinterpret_cast<const CbpirConst *>(blob + dirs[11].offset);
         out.const_count = static_cast<size_t>(dirs[11].count);
         out.span_scopes = reinterpret_cast<const CbpirSpanScopeSlot *>(blob + dirs[12].offset);
