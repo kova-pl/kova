@@ -1,0 +1,275 @@
+//! Kova 0.5.3 Compiler v2 — Unified CT-JIT / Interpreter Semantic Fuel Accounting
+//! & Monotone Budget Deduction Kernel.
+//! Guarantees overflow/underflow-free conservation, monotonicity, and deterministic
+//! exhaustion triggering.
+package kova.v2.verify_cores.ct_fuel_schedule
+
+pub struct FuelBudget {
+    pub initial: u64,
+    pub remaining: u64,
+    pub consumed: u64,
+    pub exhausted: bool,
+}
+
+pub struct FuelStep {
+    pub ok: bool,
+    pub exhausted: bool,
+    pub next: FuelBudget,
+}
+
+pub struct FuelSchedule {
+    pub global: FuelBudget,
+    pub per_frame_limit: u64,
+    pub frame_consumed: u64,
+}
+
+pub struct ScheduleStep {
+    pub ok: bool,
+    pub exhausted: bool,
+    pub next: FuelSchedule,
+}
+
+@spec
+fn conserved(b: FuelBudget) -> bool {
+    return b.remaining <= b.initial &&
+        b.consumed == b.initial - b.remaining &&
+        b.exhausted == (b.remaining == 0)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(conserved(result))
+@ensures(result.initial == limit && result.remaining == limit && result.consumed == 0)
+@ensures(result.exhausted == (limit == 0))
+pub fn new_budget(limit: u64) -> FuelBudget {
+    return FuelBudget {
+        initial: limit,
+        remaining: limit,
+        consumed: 0,
+        exhausted: limit == 0,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(conserved(b))
+@ensures(result == (!b.exhausted && required <= b.remaining))
+pub fn has_fuel(b: FuelBudget, required: u64) -> bool {
+    return !b.exhausted && required <= b.remaining
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(b.remaining <= b.initial && b.consumed <= b.initial && b.exhausted == (b.remaining == 0))
+@ensures(result.next.initial == b.initial)
+@ensures(result.next.remaining <= b.remaining)
+@ensures(result.next.consumed >= b.consumed)
+@ensures(result.next.consumed <= b.initial)
+@ensures(result.exhausted == (result.next.remaining == 0))
+@ensures(result.next.exhausted == (result.next.remaining == 0))
+@ensures(result.ok || result.exhausted)
+pub fn consume_fuel(b: FuelBudget, cost: u64) -> FuelStep {
+    if b.exhausted {
+        return FuelStep { ok: false, exhausted: true, next: b }
+    }
+    let Some(next_rem) = builtin.checked_sub(b.remaining, cost) else {
+        return FuelStep {
+            ok: false,
+            exhausted: true,
+            next: FuelBudget {
+                initial: b.initial,
+                remaining: 0,
+                consumed: b.initial,
+                exhausted: true,
+            },
+        }
+    }
+    let Some(next_used) = builtin.checked_add(b.consumed, cost) else {
+        return FuelStep {
+            ok: false,
+            exhausted: true,
+            next: FuelBudget {
+                initial: b.initial,
+                remaining: 0,
+                consumed: b.initial,
+                exhausted: true,
+            },
+        }
+    }
+    if next_used > b.initial {
+        return FuelStep {
+            ok: false,
+            exhausted: true,
+            next: FuelBudget {
+                initial: b.initial,
+                remaining: 0,
+                consumed: b.initial,
+                exhausted: true,
+            },
+        }
+    }
+    let empty = next_rem == 0
+    return FuelStep {
+        ok: true,
+        exhausted: empty,
+        next: FuelBudget {
+            initial: b.initial,
+            remaining: next_rem,
+            consumed: next_used,
+            exhausted: empty,
+        },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(b.remaining <= b.initial && b.consumed <= b.initial && b.exhausted == (b.remaining == 0))
+@ensures(result.next.initial == b.initial)
+@ensures(result.next.remaining <= b.remaining)
+@ensures(result.next.consumed >= b.consumed)
+@ensures(result.next.consumed <= b.initial)
+@ensures(result.next.exhausted == (result.next.remaining == 0))
+@ensures(result.ok || (result.next.remaining == b.remaining && result.next.consumed == b.consumed))
+@ensures(result.ok || result.exhausted)
+pub fn consume_exact(b: FuelBudget, cost: u64) -> FuelStep {
+    if b.exhausted {
+        return FuelStep { ok: false, exhausted: true, next: b }
+    }
+    let Some(next_rem) = builtin.checked_sub(b.remaining, cost) else {
+        return FuelStep { ok: false, exhausted: true, next: b }
+    }
+    let Some(next_used) = builtin.checked_add(b.consumed, cost) else {
+        return FuelStep { ok: false, exhausted: true, next: b }
+    }
+    if next_used > b.initial {
+        return FuelStep { ok: false, exhausted: true, next: b }
+    }
+    let empty = next_rem == 0
+    return FuelStep {
+        ok: true,
+        exhausted: empty,
+        next: FuelBudget {
+            initial: b.initial,
+            remaining: next_rem,
+            consumed: next_used,
+            exhausted: empty,
+        },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(s.global.remaining <= s.global.initial && s.global.consumed <= s.global.initial && s.global.exhausted == (s.global.remaining == 0) && s.frame_consumed <= s.per_frame_limit)
+@ensures(result.next.global.initial == s.global.initial)
+@ensures(result.next.global.remaining <= s.global.remaining)
+@ensures(result.next.global.consumed >= s.global.consumed)
+@ensures(result.next.global.consumed <= s.global.initial)
+@ensures(result.next.per_frame_limit == s.per_frame_limit)
+@ensures(result.next.frame_consumed <= s.per_frame_limit)
+@ensures(result.next.frame_consumed >= s.frame_consumed)
+@ensures(result.ok || result.exhausted)
+pub fn charge_frame_step(s: FuelSchedule, cost: u64) -> ScheduleStep {
+    if s.global.exhausted {
+        return ScheduleStep { ok: false, exhausted: true, next: s }
+    }
+    let Some(next_rem) = builtin.checked_sub(s.global.remaining, cost) else {
+        return ScheduleStep { ok: false, exhausted: true, next: s }
+    }
+    let Some(next_used) = builtin.checked_add(s.global.consumed, cost) else {
+        return ScheduleStep { ok: false, exhausted: true, next: s }
+    }
+    if next_used > s.global.initial {
+        return ScheduleStep { ok: false, exhausted: true, next: s }
+    }
+    let Some(next_frame) = builtin.checked_add(s.frame_consumed, cost) else {
+        return ScheduleStep { ok: false, exhausted: true, next: s }
+    }
+    if next_frame > s.per_frame_limit {
+        return ScheduleStep { ok: false, exhausted: true, next: s }
+    }
+    let empty = next_rem == 0
+    return ScheduleStep {
+        ok: true,
+        exhausted: empty,
+        next: FuelSchedule {
+            global: FuelBudget {
+                initial: s.global.initial,
+                remaining: next_rem,
+                consumed: next_used,
+                exhausted: empty,
+            },
+            per_frame_limit: s.per_frame_limit,
+            frame_consumed: next_frame,
+        },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(parent.remaining <= parent.initial && parent.consumed <= parent.initial && parent.exhausted == (parent.remaining == 0))
+@ensures(result.next.initial == parent.initial)
+@ensures(result.next.remaining <= parent.remaining)
+@ensures(result.next.consumed >= parent.consumed)
+@ensures(result.next.consumed <= parent.initial)
+@ensures(result.next.exhausted == (result.next.remaining == 0))
+@ensures(!result.ok || child_share > 0)
+@ensures(result.ok || (result.next.remaining == parent.remaining && result.next.consumed == parent.consumed))
+pub fn split_child_budget(parent: FuelBudget, child_share: u64) -> FuelStep {
+    if parent.exhausted || child_share == 0 {
+        return FuelStep { ok: false, exhausted: parent.exhausted, next: parent }
+    }
+    let Some(next_rem) = builtin.checked_sub(parent.remaining, child_share) else {
+        return FuelStep { ok: false, exhausted: false, next: parent }
+    }
+    let Some(next_used) = builtin.checked_add(parent.consumed, child_share) else {
+        return FuelStep { ok: false, exhausted: false, next: parent }
+    }
+    if next_used > parent.initial {
+        return FuelStep { ok: false, exhausted: false, next: parent }
+    }
+    let empty = next_rem == 0
+    return FuelStep {
+        ok: true,
+        exhausted: empty,
+        next: FuelBudget {
+            initial: parent.initial,
+            remaining: next_rem,
+            consumed: next_used,
+            exhausted: empty,
+        },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(parent.remaining <= parent.initial && parent.consumed <= parent.initial && parent.exhausted == (parent.remaining == 0))
+@ensures(result.initial == parent.initial)
+@ensures(result.remaining <= parent.initial)
+@ensures(result.remaining >= parent.remaining)
+@ensures(result.consumed <= parent.consumed)
+@ensures(result.exhausted == (result.remaining == 0))
+pub fn refund_unused_child(parent: FuelBudget, unused: u64) -> FuelBudget {
+    let refund = if unused > parent.consumed { parent.consumed } else { unused }
+    let Some(next_used) = builtin.checked_sub(parent.consumed, refund) else {
+        return parent
+    }
+    let Some(next_rem) = builtin.checked_add(parent.remaining, refund) else {
+        return parent
+    }
+    if next_rem > parent.initial {
+        return parent
+    }
+    return FuelBudget {
+        initial: parent.initial,
+        remaining: next_rem,
+        consumed: next_used,
+        exhausted: next_rem == 0,
+    }
+}

@@ -1,0 +1,132 @@
+//! Kova 0.5.3 Compiler v2 — VK-05: KQEX v2 & KSYS1 Directory & Random-Access
+//! Offset/Length/Table-Index Bounds Safety Kernel.
+package kova.v2.verify_cores.kqex_bounds
+
+pub struct DirectoryCursor {
+    pub previous_end: u64,
+    pub total: u64,
+}
+
+pub struct DirectoryStep {
+    pub accepted: bool,
+    pub next: u64,
+}
+
+pub struct SliceBounds {
+    pub ok: bool,
+    pub start: u64,
+    pub len: u64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(c.previous_end <= c.total)
+@ensures(result.accepted || result.next == c.previous_end)
+@ensures(!result.accepted || offset >= c.previous_end)
+@ensures(!result.accepted || (offset & 7) == 0)
+@ensures(!result.accepted || result.next >= offset)
+@ensures(!result.accepted || result.next - offset == length)
+@ensures(!result.accepted || result.next <= c.total)
+pub fn accept_section(c: DirectoryCursor, offset: u64, length: u64) -> DirectoryStep {
+    if offset < c.previous_end || offset > c.total || (offset & 7) != 0 {
+        return DirectoryStep { accepted: false, next: c.previous_end }
+    }
+    let Some(end) = builtin.checked_add(offset, length) else {
+        return DirectoryStep { accepted: false, next: c.previous_end }
+    }
+    if end > c.total {
+        return DirectoryStep { accepted: false, next: c.previous_end }
+    }
+    return DirectoryStep { accepted: true, next: end }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(c.previous_end <= c.total)
+@ensures(result.accepted || result.next == c.previous_end)
+@ensures(!result.accepted || offset >= c.previous_end)
+@ensures(!result.accepted || result.next >= offset)
+@ensures(!result.accepted || result.next - offset == length)
+@ensures(!result.accepted || result.next <= c.total)
+pub fn accept_packed_section(c: DirectoryCursor, offset: u64, length: u64) -> DirectoryStep {
+    if offset < c.previous_end || offset > c.total {
+        return DirectoryStep { accepted: false, next: c.previous_end }
+    }
+    let Some(end) = builtin.checked_add(offset, length) else {
+        return DirectoryStep { accepted: false, next: c.previous_end }
+    }
+    if end > c.total {
+        return DirectoryStep { accepted: false, next: c.previous_end }
+    }
+    return DirectoryStep { accepted: true, next: end }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (previous <= current && current <= payload))
+pub fn valid_element_end(previous: u64, current: u64, payload: u64) -> bool {
+    return previous <= current && current <= payload
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result.ok == (prev_end <= cur_end && cur_end <= payload_len))
+@ensures(!result.ok || (result.start == prev_end && result.len == cur_end - prev_end))
+@ensures(!result.ok || result.start + result.len <= payload_len)
+@ensures(result.ok || (result.start == 0 && result.len == 0))
+pub fn element_span(prev_end: u64, cur_end: u64, payload_len: u64) -> SliceBounds {
+    let ok = prev_end <= cur_end && cur_end <= payload_len
+    return SliceBounds {
+        ok: ok,
+        start: if ok { prev_end } else { 0 },
+        len: if ok { cur_end - prev_end } else { 0 },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (stride != 0 && count <= bytes / stride && bytes % stride == 0 && count == bytes / stride))
+pub fn exact_table_size(count: u64, stride: u64, bytes: u64) -> bool {
+    if stride == 0 {
+        return false
+    }
+    return bytes % stride == 0 && bytes / stride == count
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result.ok || (result.start == 0 && result.len == 0))
+@ensures(!result.ok || (stride > 0 && index < count))
+@ensures(!result.ok || result.start >= base)
+@ensures(!result.ok || result.len == stride)
+@ensures(!result.ok || result.start + result.len <= limit)
+pub fn table_entry_offset(
+    base: u64,
+    limit: u64,
+    index: u64,
+    count: u64,
+    stride: u64
+) -> SliceBounds {
+    if base > limit || stride == 0 || index >= count {
+        return SliceBounds { ok: false, start: 0, len: 0 }
+    }
+    let Some(rel) = builtin.checked_mul(index, stride) else {
+        return SliceBounds { ok: false, start: 0, len: 0 }
+    }
+    let Some(start) = builtin.checked_add(base, rel) else {
+        return SliceBounds { ok: false, start: 0, len: 0 }
+    }
+    let Some(end) = builtin.checked_add(start, stride) else {
+        return SliceBounds { ok: false, start: 0, len: 0 }
+    }
+    if end > limit {
+        return SliceBounds { ok: false, start: 0, len: 0 }
+    }
+    return SliceBounds { ok: true, start: start, len: stride }
+}
