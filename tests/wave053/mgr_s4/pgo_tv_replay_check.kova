@@ -11,7 +11,7 @@ import stage1.driver_build.{build_prove_package, tv_validate_llvm}
 import stage1.kova_hir_pool.{hir_i64}
 import stage1.kova_query_graph.{QueryDb}
 import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_pir_blob_to_ll}
-import stage1.llvm_ir_tv.{PgoReplayMode, tv_pgo_receipt_matches, tv_validate_artifact, tv_validate_pgo_replay}
+import stage1.llvm_ir_tv.{PgoReplayMode, pgo_replay_mode_name, tv_pgo_receipt_matches, tv_validate_artifact, tv_validate_pgo_replay}
 import stage1.pir.cbpir_emit.{pco_prepare, pco_prepare_verified}
 import stage1.pir.cbpir_format.{CBPIR_FN_COLD, CBPIR_FN_HOT}
 import stage1.pir.pco_plan.{ManagerProviderAuthority, PcoContext, PcoEvidence, pco_build_site_key}
@@ -193,6 +193,61 @@ fn check_pgo_tv_replay() -> i32 {
         pgo_plan, PgoReplayMode.AnnotationOnly, annotated, None) { return 67 }
     if let Ok(_) = tv_validate_pgo_replay(blob, pco_plan, count, blob, opts, ref_ir,
         pgo_plan, PgoReplayMode.TrainingInstrumented, train_ir, None) { return 68 }
+
+    // 2b. [P1] Exact mode serialization for every PgoReplayMode variant.
+    if pgo_replay_mode_name(PgoReplayMode.AnnotationOnly) != "annotation_only" { return 69 }
+    if pgo_replay_mode_name(PgoReplayMode.TrainingInstrumented) != "training_instrumented" { return 70 }
+    if pgo_replay_mode_name(PgoReplayMode.LegacyV1Annotation) != "legacy_v1_annotation" { return 71 }
+    if pgo_replay_mode_name(PgoReplayMode.LegacyV1Training) != "legacy_v1_training" { return 72 }
+
+    // 2c. [P0] v2 training replay must reject unrelated memory writes through pointer params.
+    let ptr_db = QueryDb.new()
+    defer ptr_db.destroy()
+    let ptr_deps = DomainVec[u32].new()
+    defer ptr_deps.drop()
+    let ptr_src = "package ptrsample\npub fn touch(p: *mut i64) -> i64 { return 0 }\n"
+    let ptr_pid = register(ptr_db, "ptrsample.kova", "ptrsample", ptr_src, ptr_deps)
+    let _ = ptr_db.query_pkg_artifact(ptr_pid) catch { return 73 }
+    let ptr_count = build_prove_package(ptr_db, ptr_pid, solver) catch { return 74 }
+    let ptr_blob = ptr_db.pkg_artifacts.index_get(hir_i64(ptr_pid)).cbpir_bytes
+    let ptr_ir = lil_lower_pir_blob_to_ll(ptr_blob, opts).ll
+    let ptr_plan = if let Some(p) = ptr_db.query_pco_plan(ptr_pid) { p.receipt } else { "" }
+    let bad_zero_store = replace_all(ptr_ir, "entry:\n", "entry:\n  store i64 0, ptr %arg0, align 8\n")
+    if bad_zero_store == ptr_ir { return 75 }
+    if let Ok(_) = tv_validate_pgo_replay(ptr_blob, ptr_plan, ptr_count, ptr_blob, opts, ptr_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, bad_zero_store, None) { return 76 }
+    let bad_atomic_store = replace_all(ptr_ir, "entry:\n",
+        "entry:\n  %kpgo.base = load ptr, ptr @kpgo_tls, align 8\n" +
+        "  %kpgo.d = alloca i64, align 8\n" +
+        "  store i64 0, ptr %arg0, align 8\n")
+    if let Ok(_) = tv_validate_pgo_replay(ptr_blob, ptr_plan, ptr_count, ptr_blob, opts, ptr_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, bad_atomic_store, None) { return 77 }
+    let bad_select_param = replace_all(ptr_ir, "entry:\n",
+        "entry:\n  %kpgo.base = load ptr, ptr @kpgo_tls, align 8\n" +
+        "  %kpgo.d = alloca i64, align 8\n" +
+        "  store i64 0, ptr %kpgo.d, align 8\n" +
+        "  %kpgo.s = getelementptr i64, ptr %kpgo.base, i64 0\n" +
+        "  %kpgo.n = icmp eq ptr %kpgo.base, null\n" +
+        "  %kpgo.a = select i1 %kpgo.n, ptr %arg0, ptr %kpgo.s\n" +
+        "  %kpgo.o = load atomic i64, ptr %kpgo.a monotonic, align 8\n" +
+        "  %kpgo.v = add i64 %kpgo.o, 1\n" +
+        "  store atomic i64 %kpgo.v, ptr %kpgo.a release, align 8\n")
+    if let Ok(_) = tv_validate_pgo_replay(ptr_blob, ptr_plan, ptr_count, ptr_blob, opts, ptr_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, bad_select_param, None) { return 78 }
+    let good_v2_probe = replace_all(ptr_ir, "entry:\n",
+        "entry:\n  %kpgo.base = load ptr, ptr @kpgo_tls, align 8\n" +
+        "  %kpgo.d = alloca i64, align 8\n" +
+        "  store i64 0, ptr %kpgo.d, align 8\n" +
+        "  %kpgo.s = getelementptr i64, ptr %kpgo.base, i64 0\n" +
+        "  %kpgo.n = icmp eq ptr %kpgo.base, null\n" +
+        "  %kpgo.a = select i1 %kpgo.n, ptr %kpgo.d, ptr %kpgo.s\n" +
+        "  %kpgo.o = load atomic i64, ptr %kpgo.a monotonic, align 8\n" +
+        "  %kpgo.v = add i64 %kpgo.o, 1\n" +
+        "  store atomic i64 %kpgo.v, ptr %kpgo.a release, align 8\n") +
+        "@kpgo_tls = external thread_local global [6 x ptr]\n"
+    let good_v2_receipt = tv_validate_pgo_replay(ptr_blob, ptr_plan, ptr_count, ptr_blob, opts, ptr_ir,
+        pgo_plan, PgoReplayMode.TrainingInstrumented, good_v2_probe, None) catch { return 79 }
+    if !good_v2_receipt.passed || good_v2_receipt.training_probes != 1 { return 80 }
 
     // 3. Reject legacy bogus temperatures (1 / 2) and unapproved metadata/instructions.
     let old_temp_1 = replace_all(ref_ir, " {\nentry:", " !kova.pgo !{i32 1} {\nentry:")

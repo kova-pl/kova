@@ -1,0 +1,104 @@
+// Regression: one rejected SMT script inside a VC batch must fail only its
+// own slot, producing identical outcomes for KOVA_VERIFY_JOBS=1 and 4.
+package p6_vc_batch_reject
+
+import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract}
+import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
+import stage1.kova_query_graph.{QueryDb}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.hir_to_smt.{VerifyVcGoal, UsedAxiomRecord}
+import stage1.verify.proof_api.{Verdict}
+import stage1.verify.proof_session.{ProofSession, VcBatch, proof_key,
+    verify_function, open_session_pool, close_session_pool, solve_vc_batch, commit_vc}
+import stage1.verify.smt_emit.{SmtParamInfo}
+import stage1.verify.z3_runner.{VERIFY_STATUS_PROVED, VERIFY_STATUS_FAILED, VERIFY_STATUS_SOLVER_ERROR,
+    z3_resolve_solver, z3_probe_solver_version}
+import stage1.verify.z3_scheduler.{solver_telemetry}
+
+fn make_goal(name: String, span: AstSpan, smt2: String) -> VerifyVcGoal {
+    return VerifyVcGoal {
+        fn_name: "mixed",
+        goal_name: name,
+        kind: "ensures",
+        proof_mode: "exact",
+        detail: name,
+        pco_fact_kind: "",
+        expr_fingerprint: name,
+        span: span,
+        smt2: smt2,
+        semantic_smt: smt2,
+        params: DomainVec[SmtParamInfo].new(),
+        used_axioms: DomainVec[UsedAxiomRecord].new(),
+    }
+}
+
+fn run_with_jobs(hir: TypedHir, f: HirFunc, solver: String, version: String, jobs: i64) -> Result[void, String] {
+    let session = ProofSession {
+        root: "",
+        solver: solver,
+        policy: "test-policy-v1",
+        target: "host",
+        timeout_ms: 5000,
+        unroll: 8,
+        rlimit: 200000,
+    }
+    let key = proof_key(session, "pkg", "mixed", "mixed", "local", "contract", "measure", "deps", "frame")
+    let pool = open_session_pool(session, version, jobs)
+    defer close_session_pool(pool)
+    let contracts = DomainVec[HirContract].new()
+    defer contracts.drop()
+    let streams = DomainVec[SyntaxTokenStream].new()
+    defer streams.drop()
+    let mut proof = verify_function(session, key, hir, f, contracts, "mixed.kova", streams, false)
+    defer proof.destroy()
+    proof.bundle.goals.clear()
+    proof.bundle.goals.push(make_goal("g_unsat", f.span, "(set-logic QF_BV)\n(assert false)\n(check-sat)\n"))
+    proof.bundle.goals.push(make_goal("g_reject", f.span, "(set-logic QF_BV)\n(echo \"unsat\")\n(check-sat)\n"))
+    proof.bundle.goals.push(make_goal("g_sat", f.span, "(set-logic QF_BV)\n(assert true)\n(check-sat)\n"))
+    let batch = VcBatch.new()
+    defer batch.drop()
+    let mut stats = solver_telemetry()
+    solve_vc_batch(batch, pool, session, key, proof, hir, f, false, mut stats)
+    let (r0, o0, h0) = commit_vc(batch, session, mut proof, hir, f)
+    defer r0.destroy()
+    let (r1, o1, h1) = commit_vc(batch, session, mut proof, hir, f)
+    defer r1.destroy()
+    let (r2, o2, h2) = commit_vc(batch, session, mut proof, hir, f)
+    defer r2.destroy()
+    if h0 || h1 || h2 { return Err("unexpected cache hit") }
+    if r0.status != VERIFY_STATUS_PROVED || r0.raw_verdict != "unsat" {
+        return Err("goal 0 should be proved")
+    }
+    match o0.verdict { Verdict.Proved => {}, _ => { return Err("goal 0 verdict") } }
+    if r1.status != VERIFY_STATUS_SOLVER_ERROR || r1.raw_verdict != "rejected" {
+        return Err("goal 1 should be rejected")
+    }
+    match o1.verdict { Verdict.Error => {}, _ => { return Err("goal 1 verdict") } }
+    if r2.status != VERIFY_STATUS_FAILED || r2.raw_verdict != "sat" {
+        return Err("goal 2 should be counterexample")
+    }
+    match o2.verdict { Verdict.Counterexample => {}, _ => { return Err("goal 2 verdict") } }
+    if stats.rejected != 1 || stats.launched != 2 || stats.completed != 2 {
+        return Err("unexpected telemetry counts")
+    }
+    return Ok(void)
+}
+
+fn main() -> i32 {
+    let solver = z3_resolve_solver("") ?? { return 1 }
+    let version = z3_probe_solver_version(solver)
+    let db = QueryDb.new()
+    defer db.destroy()
+    let files = DomainVec[u32].new()
+    defer files.drop()
+    files.push(db.register_file("mixed.kova", "package pkg\npub fn mixed() -> i64 { return 0 }\n", 0, -1))
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let pid = db.register_package("pkg", files, deps)
+    let _ = db.query_pkg_hir(pid)
+    let hir = db.pkg_hirs.index_get(0).hir
+    let f = hir.funcs.index_get(0)
+    run_with_jobs(hir, f, solver, version, 1) catch { return 2 }
+    run_with_jobs(hir, f, solver, version, 4) catch { return 3 }
+    return 0
+}

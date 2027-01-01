@@ -79,6 +79,15 @@ class VerificationBatch(unittest.TestCase):
         self.assertEqual(failed["raw_solver_verdict"], "sat")
         self.assertTrue(failed["counterexample"])
 
+    def test_rejected_vc_isolated_from_batch_siblings(self):
+        with tempfile.TemporaryDirectory() as work:
+            exe = Path(work) / "batch_reject"
+            source = Path(__file__).with_name("p6_vc_batch_reject.kova").resolve()
+            proc = subprocess.run([KOVA, "build", "--opt=0", source, "-o", exe],
+                                  cwd=work, capture_output=True, text=True, timeout=270)
+            self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+            subprocess.run([exe], cwd=work, check=True, timeout=240)
+
 
 class ProfilePlan(unittest.TestCase):
     def test_shard_tables(self):
