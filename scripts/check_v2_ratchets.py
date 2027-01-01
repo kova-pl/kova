@@ -193,8 +193,14 @@ def _check_receipt(
     if not isinstance(data, dict):
         return False, [f"receipt {filename} must be a JSON object"], {"receipt_present": True, "receipt_valid": False}
 
-    # Resolve repository HEAD independently and reject mismatched/forged SHAs.
+    # Resolve repository HEAD independently and fail closed in enforce mode even if --head-sha is supplied.
     repo_head = _resolve_repo_head_sha(ctx.root)
+    if ctx.mode == "enforce" and not repo_head:
+        return (
+            False,
+            [f"cannot resolve repository HEAD SHA to verify receipt {filename}"],
+            {"receipt_present": True, "receipt_valid": False},
+        )
     if ctx.head_sha is not None:
         if not SHA_RE.fullmatch(ctx.head_sha):
             return False, [f"invalid --head-sha {ctx.head_sha!r}"], {"receipt_present": True, "receipt_valid": False}
@@ -204,12 +210,7 @@ def _check_receipt(
                 [f"--head-sha {ctx.head_sha!r} does not match repository HEAD {repo_head!r}"],
                 {"receipt_present": True, "receipt_valid": False},
             )
-        expected_sha = ctx.head_sha
-    else:
-        expected_sha = repo_head
-
-    if ctx.mode == "enforce" and not expected_sha:
-        return False, [f"cannot resolve repository HEAD SHA to verify receipt {filename}"], {"receipt_present": True, "receipt_valid": False}
+    expected_sha = repo_head or ctx.head_sha
     receipt_sha = data.get("head_sha")
     if expected_sha and receipt_sha != expected_sha:
         return (

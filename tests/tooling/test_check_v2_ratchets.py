@@ -155,6 +155,21 @@ class CheckV2RatchetsTests(unittest.TestCase):
             forged_report = ratchets.run_ratchets(root, mode="enforce", receipts_dir=receipts, head_sha="c" * 40)
             self.assertFalse(forged_report["passed"])
 
+    def test_enforce_fails_closed_on_non_git_dir_even_with_head_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "non_git_repo"
+            receipts = Path(tmp) / "receipts"
+            _make_clean_repo(root, receipts)
+            # Remove .git so HEAD cannot be independently resolved.
+            import shutil
+            shutil.rmtree(root / ".git")
+            _write_receipts(receipts, HEAD_SHA)
+            report = ratchets.run_ratchets(
+                root, mode="enforce", only={"R04"}, receipts_dir=receipts, head_sha=HEAD_SHA
+            )
+            self.assertFalse(report["passed"])
+            self.assertIn("cannot resolve repository HEAD SHA", report["ratchets"][0]["violations"][0])
+
     def test_enforce_fails_closed_without_receipts_even_if_placeholder_files_exist(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
