@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# verify_cmd: python3 -B -m unittest tests/tooling/test_bench_053_harnesses.py && git diff --check
 """Stage 3 comparison suite. Runtime measurements are scoped, not release certification."""
 import argparse
 import ast

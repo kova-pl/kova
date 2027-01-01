@@ -1,3 +1,4 @@
+# verify_cmd: python3 -B -m unittest tests/tooling/test_bench_053_harnesses.py && git diff --check
 """Offline CLI and report contracts for the Stage 3 and Stage 4 runners."""
 import json
 from pathlib import Path
