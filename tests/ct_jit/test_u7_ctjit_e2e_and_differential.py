@@ -782,15 +782,21 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kova-u7-cli-") as td_s:
             td = Path(td_s)
             src = td / "main.kova"
-            # Real user program with non-trivial const fn globals (zero driver fixtures!).
+            # Real user program with non-trivial const fn globals incl. sequential `let` bindings (zero driver fixtures!).
             src.write_text(
                 "package main\n"
                 "const fn compute(a: i64, b: i64) -> i64 { return (a + b) * 3 }\n"
                 "const fn compute2(x: i64) -> i64 { return if x > 10 { x * 7 - 5 } else { 0 } }\n"
+                "const fn with_let(a: i64, b: i64) -> i64 {\n"
+                "    let sum = a + b\n"
+                "    let scaled = sum * 3\n"
+                "    return scaled - 1\n"
+                "}\n"
                 "const ANS: i64 = compute(17, 25)\n"
                 "const ANS2: i64 = compute2(13)\n"
+                "const ANS3: i64 = with_let(10, 5)\n"
                 "fn main() -> i32 {\n"
-                "    println(f\"ANS={ANS} ANS2={ANS2}\")\n"
+                "    println(f\"ANS={ANS} ANS2={ANS2} ANS3={ANS3}\")\n"
                 "    return 0\n"
                 "}\n",
                 encoding="utf-8",
@@ -865,7 +871,7 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
             env_real = env.copy()
             env_real["KOVA_CT_WORKER_BIN"] = str(wrapper)
 
-            # off: NEVER touches worker wrapper (0 invocations!) and computes ANS=126 ANS2=86.
+            # off: NEVER touches worker wrapper (0 invocations!) and computes ANS=126 ANS2=86 ANS3=44.
             if log_file.exists():
                 log_file.unlink()
             exe_off = td / "prog_off"
@@ -876,9 +882,9 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
             self.assertEqual(proc_off.returncode, 0, proc_off.stderr)
             self.assertFalse(log_file.exists(), "off mode MUST NOT invoke worker binary!")
             run_off = subprocess.run([str(exe_off)], text=True, capture_output=True, timeout=10)
-            self.assertEqual(run_off.stdout.strip(), "ANS=126 ANS2=86")
+            self.assertEqual(run_off.stdout.strip(), "ANS=126 ANS2=86 ANS3=44")
 
-            # on: probes AND dispatches real worker evals for both user const globals!
+            # on: probes AND dispatches real worker evals for all 3 user const globals!
             exe_on = td / "prog_on"
             proc_on = subprocess.run(
                 [str(u7_kova), "build", "--ct-jit=on", str(src), "-o", str(exe_on)],
@@ -886,9 +892,9 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
             )
             self.assertEqual(proc_on.returncode, 0, proc_on.stderr)
             calls_on = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertGreaterEqual(len(calls_on), 3, f"expected --probe + 2 real const evals, got {calls_on}")
+            self.assertGreaterEqual(len(calls_on), 4, f"expected --probe + 3 real const evals, got {calls_on}")
             run_on = subprocess.run([str(exe_on)], text=True, capture_output=True, timeout=10)
-            self.assertEqual(run_on.stdout.strip(), "ANS=126 ANS2=86")
+            self.assertEqual(run_on.stdout.strip(), "ANS=126 ANS2=86 ANS3=44")
 
             # diff: probes AND dispatches real worker evals with differential verification!
             log_file.unlink()
@@ -899,13 +905,41 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
             )
             self.assertEqual(proc_diff.returncode, 0, proc_diff.stderr)
             calls_diff = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertGreaterEqual(len(calls_diff), 3, f"expected --probe + 2 real diff evals, got {calls_diff}")
+            self.assertGreaterEqual(len(calls_diff), 4, f"expected --probe + 3 real diff evals, got {calls_diff}")
             run_diff = subprocess.run([str(exe_diff)], text=True, capture_output=True, timeout=10)
-            self.assertEqual(run_diff.stdout.strip(), "ANS=126 ANS2=86")
+            self.assertEqual(run_diff.stdout.strip(), "ANS=126 ANS2=86 ANS3=44")
 
-            # 4. Tampered worker (passes --probe, returns 999 instead of real value):
+            # Terra R5 [P1 #1]: Unsupported foldable const fn (with `while`) MUST fail closed
+            # under --ct-jit=on and --ct-jit=diff (never silently bypass worker!), while off passes.
+            src_unsup = td / "unsup.kova"
+            src_unsup.write_text(
+                "package main\n"
+                "const fn sum_loop(n: i64) -> i64 {\n"
+                "    let mut i: i64 = 0\n"
+                "    let mut acc: i64 = 0\n"
+                "    while i < n { acc += i; i += 1 }\n"
+                "    return acc\n"
+                "}\n"
+                "const L: i64 = sum_loop(5)\n"
+                "fn main() -> i32 { println(f\"{L}\"); return 0 }\n",
+                encoding="utf-8",
+            )
+            proc_unsup_off = subprocess.run(
+                [str(u7_kova), "check", "--ct-jit=off", str(src_unsup)],
+                cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+            )
+            self.assertEqual(proc_unsup_off.returncode, 0, proc_unsup_off.stderr)
+            for mode in ("on", "diff"):
+                proc_unsup = subprocess.run(
+                    [str(u7_kova), "check", f"--ct-jit={mode}", str(src_unsup)],
+                    cwd=td_s, env=env_real, text=True, capture_output=True, timeout=60,
+                )
+                self.assertNotEqual(proc_unsup.returncode, 0, f"unsupported const fn must fail closed on --ct-jit={mode}!")
+                self.assertIn("CT-JIT:", proc_unsup.stderr)
+
+            # 4. Tampered worker (valid canonical 104B CTJ1 EVAL_RESULT returning 999):
             #    - diff MUST FAIL CLOSED with differential mismatch!
-            #    - on ACTUALLY consumes worker output (ANS=999 ANS2=999)!
+            #    - on ACTUALLY consumes worker output (ANS=999 ANS2=999 ANS3=999)!
             tampered = td / "tampered_worker.py"
             tampered.write_text(
                 "#!/usr/bin/env python3\n"
@@ -930,9 +964,10 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
                 "    if plen: read_exact(plen)\n"
                 "    if kind == 10: send(11, b'')\n"
                 "    elif kind == 12:\n"
-                "        rp = struct.pack('<IIIIIIIIQQQQQQQQ',\n"
-                "            0x43544A31, 1, 2, 64, 1, 0, 0, 0,\n"
-                "            2, 999, 0, 0, 0, 0, 0, 0)\n"
+                "        # Exact canonical 104B CTJ1 CtWireInvokeResponse + 24B trailer\n"
+                "        rp = b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ',\n"
+                "            1, 2, 64, 1, 0, 0, 2, 0, 999, 0, 0, 0, 0, 0)\n"
+                "        rp += struct.pack('<IQIII', 0, 0, 0, 0, 0)\n"
                 "        send(15, rp)\n"
                 "    elif kind == 18:\n"
                 "        send(19, b''); sys.exit(0)\n",
@@ -956,9 +991,69 @@ class TestU7CtJitE2EAndDifferential(unittest.TestCase):
             self.assertEqual(proc_tamp_on.returncode, 0, proc_tamp_on.stderr)
             run_tamp_on = subprocess.run([str(exe_tamp)], text=True, capture_output=True, timeout=10)
             self.assertEqual(
-                run_tamp_on.stdout.strip(), "ANS=999 ANS2=999",
+                run_tamp_on.stdout.strip(), "ANS=999 ANS2=999 ANS3=999",
                 f"--ct-jit=on must consume worker result, got {run_tamp_on.stdout!r}",
             )
+
+            # 4b. Terra R5 [P1 #2]: Malformed EVAL_RESULT payloads with status=0 and valid tag/val
+            #     MUST fail closed on --ct-jit=on and kill/reap the worker!
+            bad_payload_cases = [
+                ("bad_magic", "b'XXXX' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_version", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 2, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_msg_kind", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 9, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_payload_len", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 60, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_inv_id", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 77, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_vflags", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 1, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("bad_vhi", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 0, 126, 1, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0)"),
+                ("trailing_byte", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0) + struct.pack('<IQIII', 0, 0, 0, 0, 0) + b'\\x00'"),
+                ("truncated_80b", "b'CTJ1' + struct.pack('<IIIQIIIIQQIIQQ', 1, 2, 64, 1, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0)"),
+            ]
+            for cname, cexpr in bad_payload_cases:
+                mpid_file = td / f"mal_{cname}.pid"
+                mal = td / f"mal_{cname}.py"
+                mal.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, struct, sys, time\n"
+                    "if len(sys.argv) >= 2 and sys.argv[1] == '--probe':\n"
+                    "    print('KOVA_CT_WORKER_V1 arch=aarch64 confined=1 wx=1')\n"
+                    "    sys.exit(0)\n"
+                    f"open({str(mpid_file)!r}, 'w').write(str(os.getpid()))\n"
+                    "inp, out = sys.stdin.buffer, sys.stdout.buffer\n"
+                    "def read_exact(n):\n"
+                    "    b = b''\n"
+                    "    while len(b) < n:\n"
+                    "        c = inp.read(n - len(b))\n"
+                    "        if not c: sys.exit(0)\n"
+                    "        b += c\n"
+                    "    return b\n"
+                    "def send(kind, payload):\n"
+                    "    out.write(b'KSBX' + struct.pack('<II', kind, len(payload)) + payload)\n"
+                    "    out.flush()\n"
+                    "hdr = read_exact(12); _, kind, plen = struct.unpack('<4sII', hdr)\n"
+                    "if plen: read_exact(plen)\n"
+                    "send(11, b'')\n"
+                    "hdr = read_exact(12); _, kind, plen = struct.unpack('<4sII', hdr)\n"
+                    "if plen: read_exact(plen)\n"
+                    f"send(15, {cexpr})\n"
+                    "time.sleep(30)\n",
+                    encoding="utf-8",
+                )
+                mal.chmod(0o755)
+                env_mal = env.copy()
+                env_mal["KOVA_CT_WORKER_BIN"] = str(mal)
+                proc_mal = subprocess.run(
+                    [str(u7_kova), "check", "--ct-jit=on", str(src)],
+                    cwd=td_s, env=env_mal, text=True, capture_output=True, timeout=15,
+                )
+                self.assertNotEqual(proc_mal.returncode, 0, f"malformed result {cname} must fail closed on --ct-jit=on!")
+                self.assertIn("CT-JIT:", proc_mal.stderr, f"missing CT-JIT error for {cname}: {proc_mal.stderr}")
+                if mpid_file.exists():
+                    mpid = int(mpid_file.read_text(encoding="utf-8").strip())
+                    try:
+                        os.kill(mpid, 0)
+                        self.fail(f"malformed worker {cname} PID {mpid} was NOT killed!")
+                    except ProcessLookupError:
+                        pass
 
             # 5. Terra R4 [P1 #3]: Stalled worker passing --probe MUST be SIGKILLed in bounded time!
             import time as _time

@@ -19,7 +19,9 @@ import comptime.contract.{
     ct_failure_result,
 }
 import comptime.semantic_policy.{CtJitMode, CtHostEnvironment, CtEngineDecision, ct_resolve_engine_policy}
+import host_abi.{CT_STATUS_SANDBOX_VIOLATION, CT_VAL_AGGREGATE_SPAN}
 import host_services.{CtHostState}
+import protocol.{ct_wire_decode_invoke_resp}
 import ct_ir.{CtHostQuerySnapshot, ct_ir_decode, ct_ir_interpret}
 import std.collections.{Vec}
 import std.process.{Cmd}
@@ -593,31 +595,60 @@ fn stub_spawn_and_eval_ctir(
     }
     if err_msg == "" {
         let (rk, rp) = stub_recv_ksbx(w_out, deadline_ns) catch |e| { err_msg = e; (0, Vec[u8].new()) }
-        if err_msg == "" && (rk != 15 || rp.len() < 80) {
-            err_msg = "bad EVAL_RESULT from worker"
+        if err_msg == "" && rk != 15 {
+            err_msg = "bad EVAL_RESULT frame kind from worker"
+        } else if err_msg == "" && rp.len() < 104 {
+            err_msg = "truncated EVAL_RESULT payload from worker"
         } else if err_msg == "" {
-            let status = stub_read_u32(rp, 24)
-            let vtag = stub_read_u32(rp, 32)
-            let vbits = stub_read_u64(rp, 40)
-            let fuel = stub_read_u64(rp, 64)
-            if is_diff {
-                if status != interp_status || vtag != interp_vtag || vbits != interp_vbits {
-                    err_msg = "differential mismatch in worker eval"
-                } else if fuel != interp_fuel {
-                    err_msg = "differential fuel mismatch in worker eval"
-                } else if status != 0 {
-                    err_msg = "worker eval trapped"
-                } else {
-                    worker_val = builtin.bitcast[i64](vbits)
-                }
-            } else {
-                if status != 0 {
-                    err_msg = "worker eval trapped"
-                } else if vtag != interp_vtag {
-                    err_msg = "worker eval returned unexpected value tag"
-                } else {
-                    worker_val = builtin.bitcast[i64](vbits)
-                }
+            let mut rb = Vec[u8].with_capacity(80)
+            let mut bi: i64 = 0
+            while bi < 80 { rb.push(rp[bi]); bi += 1 }
+            let resp_res = ct_wire_decode_invoke_resp(rb)
+            match resp_res {
+                Err(_) => {
+                    err_msg = "malformed CTJ1 invoke response from worker"
+                },
+                Ok(resp) => {
+                    let dr_len = builtin.to[i64](stub_read_u32(rp, 92))
+                    let tp_len = builtin.to[i64](stub_read_u32(rp, 96))
+                    let th_len = builtin.to[i64](stub_read_u32(rp, 100))
+                    let expected_len = 104 + dr_len + tp_len + th_len
+                    if rp.len() != expected_len {
+                        err_msg = "EVAL_RESULT trailer length mismatch from worker"
+                    } else if resp.invocation_id != 1 {
+                        err_msg = "EVAL_RESULT invocation_id mismatch from worker"
+                    } else if resp.status.code > CT_STATUS_SANDBOX_VIOLATION {
+                        err_msg = "EVAL_RESULT invalid status code from worker"
+                    } else if resp.value.tag > CT_VAL_AGGREGATE_SPAN {
+                        err_msg = "EVAL_RESULT invalid value tag from worker"
+                    } else if resp.value.flags != 0 || resp.value.payload_hi != 0 {
+                        err_msg = "EVAL_RESULT non-zero reserved value fields from worker"
+                    } else {
+                        let status = resp.status.code
+                        let vtag = resp.value.tag
+                        let vbits = resp.value.payload_lo
+                        let fuel = resp.fuel_used
+                        if is_diff {
+                            if status != interp_status || vtag != interp_vtag || vbits != interp_vbits {
+                                err_msg = "differential mismatch in worker eval"
+                            } else if fuel != interp_fuel {
+                                err_msg = "differential fuel mismatch in worker eval"
+                            } else if status != 0 {
+                                err_msg = "worker eval trapped"
+                            } else {
+                                worker_val = builtin.bitcast[i64](vbits)
+                            }
+                        } else {
+                            if status != 0 {
+                                err_msg = "worker eval trapped"
+                            } else if vtag != interp_vtag {
+                                err_msg = "worker eval returned unexpected value tag"
+                            } else {
+                                worker_val = builtin.bitcast[i64](vbits)
+                            }
+                        }
+                    }
+                },
             }
         }
     }

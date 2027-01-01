@@ -1360,19 +1360,67 @@ fn ctir_lookup_param_reg(b: HirCtIrBuf, local_id: u32) -> Option[u32] {
     return None
 }
 
+fn ctir_restore_locals(mut b: HirCtIrBuf, saved_len: i64) -> void {
+    while b.param_locals.len() > saved_len {
+        let _ = b.param_locals.pop()
+        let _ = b.param_regs.pop()
+    }
+}
+
 fn ctir_lower_block(hir: TypedHir, getters: DomainVec[u32], bid: u32, mut b: HirCtIrBuf, depth: i64) -> Result[u32, String] {
     let block = hir.blocks.index_get(hir_i64(bid))
-    if block.stmt_len == 0 && block.tail_expr != HIR_NONE {
-        return ctir_lower_expr(hir, getters, block.tail_expr, mut b, depth)
-    }
-    if block.stmt_len == 1 {
-        let sid = hir.extra_u32.index_get(hir_i64(block.stmt_start))
+    let saved_len = b.param_locals.len()
+    let mut si: i64 = 0
+    while si < hir_i64(block.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(block.stmt_start) + si)
         let stmt = hir.stmts.index_get(hir_i64(sid))
-        if stmt.kind == HIR_STMT_RETURN && stmt.data0 != HIR_NONE {
-            return ctir_lower_expr(hir, getters, stmt.data0, mut b, depth)
+        if stmt.kind == HIR_STMT_EMPTY {
+            si += 1
+            continue
         }
+        if stmt.kind == HIR_STMT_LET {
+            if stmt.data1 == HIR_NONE {
+                ctir_restore_locals(mut b, saved_len)
+                return Err("let binding without initializer in CT-IR lowering")
+            }
+            let vr = ctir_lower_expr(hir, getters, stmt.data1, mut b, depth + 1) catch |e| {
+                ctir_restore_locals(mut b, saved_len)
+                return Err(e)
+            }
+            if stmt.data2 != HIR_NONE {
+                b.param_locals.push(stmt.data2)
+                b.param_regs.push(vr)
+            } else if stmt.data0 != HIR_NONE {
+                let pat = hir.pats.index_get(hir_i64(stmt.data0))
+                if pat.kind == HIR_PAT_BIND && pat.local_id != HIR_NONE {
+                    b.param_locals.push(pat.local_id)
+                    b.param_regs.push(vr)
+                } else if pat.kind != HIR_PAT_WILDCARD {
+                    ctir_restore_locals(mut b, saved_len)
+                    return Err("unsupported let pattern in CT-IR lowering")
+                }
+            } else {
+                ctir_restore_locals(mut b, saved_len)
+                return Err("let binding missing local id in CT-IR lowering")
+            }
+            si += 1
+            continue
+        }
+        if stmt.kind == HIR_STMT_RETURN && stmt.data0 != HIR_NONE {
+            let res = ctir_lower_expr(hir, getters, stmt.data0, mut b, depth)
+            ctir_restore_locals(mut b, saved_len)
+            return res
+        }
+        ctir_restore_locals(mut b, saved_len)
+        return Err("block statement not eligible for direct CT-IR lowering")
     }
-    return Err("block not eligible for direct CT-IR lowering")
+    if block.tail_expr != HIR_NONE {
+        let res = ctir_lower_expr(hir, getters, block.tail_expr, mut b, depth)
+        ctir_restore_locals(mut b, saved_len)
+        return res
+    }
+    ctir_restore_locals(mut b, saved_len)
+    return Err("block has no return/tail expression for CT-IR lowering")
 }
 
 fn ctir_lower_expr(hir: TypedHir, getters: DomainVec[u32], eid: ExprId, mut b: HirCtIrBuf, depth: i64) -> Result[u32, String] {
@@ -1629,8 +1677,16 @@ pub fn hir_eval_const_fn_globals(mut hir: TypedHir, ctx: HirResolveContext, prov
             continue
         }
         globals.index_set(i, folded)
-        if ct_jit_active && folded.has_const_int {
-            if let Ok(hex) = ctir_lower_global_to_hex(hir, getters, folded) {
+        if ct_jit_active && folded.has_const_int && !hir_is_trusted_std_pkg(hir.module.pkg_name) {
+            let is_ctir_scalar = folded.type_id == HIR_TID_I64
+                || folded.type_id == HIR_TID_I32
+                || folded.type_id == HIR_TID_U64
+                || folded.type_id == HIR_TID_BOOL
+            if is_ctir_scalar {
+                let hex = ctir_lower_global_to_hex(hir, getters, folded) catch |lower_err| {
+                    hir.diags.error("E0202", folded.span, "CT-JIT: failed to lower const global to CT-IR: " + lower_err)
+                    continue
+                }
                 let k_str = ctir_i64_to_dec(ct_jit_count)
                 let _ = hir.attributes.insert("$ctjit_gid$" + k_str, ctir_i64_to_dec(i))
                 let _ = hir.attributes.insert("$ctjit_hex$" + k_str, hex)
