@@ -1675,9 +1675,11 @@ typedef struct kova_khp2_pin {
 
 typedef struct kova_dispatch_root {
     _Atomic(uint64_t) active_idx;
+    _Atomic(uint64_t) published_epoch;
     _Atomic(uint64_t) next_pin_token;
     _Atomic(uint64_t) reclaim_lock;
     _Atomic(uint32_t) closing;
+    _Atomic(uint32_t) active_ops;
     _Atomic(uint64_t) hazards[KOVA_KHP2_MAX_HAZARD_SLOTS];
     kova_dispatch_generation_t gens[KOVA_KHP2_MAX_GENERATIONS];
     _Atomic(uint64_t) reclaimed_count;
@@ -1768,9 +1770,11 @@ int kova_khp2_root_init(kova_dispatch_root_t *root, uint32_t slot_count, void *c
     if (!table) return (int)KOVA_KHP2_ERR;
     if (initial_slots) memcpy(table, initial_slots, (size_t)slot_count * sizeof(void *));
     atomic_init(&root->active_idx, 0u);
+    atomic_init(&root->published_epoch, 0u);
     atomic_init(&root->next_pin_token, 1u);
     atomic_init(&root->reclaim_lock, 0u);
     atomic_init(&root->closing, 0u);
+    atomic_init(&root->active_ops, 0u);
     atomic_init(&root->reclaimed_count, 0u);
     for (uint32_t h = 0; h < KOVA_KHP2_MAX_HAZARD_SLOTS; ++h)
         atomic_init(&root->hazards[h], 0u);
@@ -1806,7 +1810,8 @@ int kova_khp2_root_begin_close_and_drain(kova_dispatch_root_t *root, uint32_t ti
     atomic_store_explicit(&root->closing, 1u, memory_order_seq_cst);
     uint64_t deadline = khp2_now_ns() + (uint64_t)timeout_ms * 1000000ULL;
     for (;;) {
-        if (khp2_all_hazards_clear(root)) return (int)KOVA_KHP2_OK;
+        uint32_t ops = atomic_load_explicit(&root->active_ops, memory_order_seq_cst);
+        if (ops == 0u && khp2_all_hazards_clear(root)) return (int)KOVA_KHP2_OK;
         if (khp2_now_ns() >= deadline) return (int)KOVA_KHP2_ACQUIRE_CONTENTION;
         sched_yield();
         usleep(1000);
@@ -1856,14 +1861,7 @@ int kova_khp2_root_release_pin(kova_dispatch_root_t *root, const kova_khp2_pin_t
 
 uint64_t kova_khp2_root_active_epoch(const kova_dispatch_root_t *root) {
     if (!root) return 0u;
-    kova_khp2_pin_t pin;
-    if (kova_khp2_root_acquire_pin((kova_dispatch_root_t *)root, &pin) == (int)KOVA_KHP2_OK) {
-        uint64_t ep = pin.epoch;
-        (void)kova_khp2_root_release_pin((kova_dispatch_root_t *)root, &pin);
-        return ep;
-    }
-    uint64_t idx = atomic_load_explicit((_Atomic(uint64_t) *)&root->active_idx, memory_order_seq_cst);
-    return (idx < KOVA_KHP2_MAX_GENERATIONS) ? root->gens[idx].epoch : 0u;
+    return atomic_load_explicit((_Atomic(uint64_t) *)&root->published_epoch, memory_order_acquire);
 }
 
 uint64_t kova_khp2_root_reclaimed_count(const kova_dispatch_root_t *root) {
@@ -1878,44 +1876,64 @@ bool kova_khp2_root_is_gen_protected(const kova_dispatch_root_t *root, uint32_t 
 
 int kova_khp2_root_acquire_pin_in_slot(kova_dispatch_root_t *root, uint32_t slot, kova_khp2_pin_t *out_pin) {
     if (!root || !out_pin || slot >= KOVA_KHP2_MAX_HAZARD_SLOTS) return (int)KOVA_KHP2_INVALID_PIN;
+    atomic_fetch_add_explicit(&root->active_ops, 1u, memory_order_seq_cst);
+    int rc = (int)KOVA_KHP2_ACQUIRE_CONTENTION;
     for (uint32_t attempt = 0; attempt < KOVA_KHP2_MAX_ACQUIRE_RETRIES; ++attempt) {
-        if (atomic_load_explicit(&root->closing, memory_order_seq_cst) != 0u) return (int)KOVA_KHP2_ERR;
+        if (atomic_load_explicit(&root->closing, memory_order_seq_cst) != 0u) {
+            rc = (int)KOVA_KHP2_ERR;
+            break;
+        }
         uint64_t idx = atomic_load_explicit(&root->active_idx, memory_order_seq_cst);
         uint64_t tok = 0u;
         int trc = khp2_alloc_pin_token(root, &tok);
-        if (trc != (int)KOVA_KHP2_OK) return trc;
+        if (trc != (int)KOVA_KHP2_OK) {
+            rc = trc;
+            break;
+        }
         uint64_t packed = khp2_pack_hazard(tok, idx);
         uint64_t expect = 0u;
         if (!atomic_compare_exchange_strong_explicit(&root->hazards[slot], &expect, packed,
                                                      memory_order_seq_cst, memory_order_seq_cst)) {
-            return (int)KOVA_KHP2_SLOT_BUSY;
+            rc = (int)KOVA_KHP2_SLOT_BUSY;
+            break;
         }
         if (atomic_load_explicit(&root->closing, memory_order_seq_cst) != 0u) {
             atomic_compare_exchange_strong_explicit(&root->hazards[slot], &packed, 0u,
                                                     memory_order_seq_cst, memory_order_seq_cst);
-            return (int)KOVA_KHP2_ERR;
+            rc = (int)KOVA_KHP2_ERR;
+            break;
         }
         if (atomic_load_explicit(&root->active_idx, memory_order_seq_cst) == idx) {
             out_pin->hazard_slot = slot;
             out_pin->gen_idx = (uint32_t)idx;
             out_pin->epoch = root->gens[idx].epoch;
             out_pin->token = tok;
-            return (int)KOVA_KHP2_OK;
+            rc = (int)KOVA_KHP2_OK;
+            break;
         }
         atomic_compare_exchange_strong_explicit(&root->hazards[slot], &packed, 0u,
                                                 memory_order_seq_cst, memory_order_seq_cst);
     }
-    return (int)KOVA_KHP2_ACQUIRE_CONTENTION;
+    atomic_fetch_sub_explicit(&root->active_ops, 1u, memory_order_seq_cst);
+    return rc;
 }
 
 int kova_khp2_root_acquire_pin(kova_dispatch_root_t *root, kova_khp2_pin_t *out_pin) {
     if (!root || !out_pin) return (int)KOVA_KHP2_INVALID_PIN;
+    atomic_fetch_add_explicit(&root->active_ops, 1u, memory_order_seq_cst);
+    int rc = (int)KOVA_KHP2_ACQUIRE_CONTENTION;
     for (uint32_t attempt = 0; attempt < KOVA_KHP2_MAX_ACQUIRE_RETRIES; ++attempt) {
-        if (atomic_load_explicit(&root->closing, memory_order_seq_cst) != 0u) return (int)KOVA_KHP2_ERR;
+        if (atomic_load_explicit(&root->closing, memory_order_seq_cst) != 0u) {
+            rc = (int)KOVA_KHP2_ERR;
+            break;
+        }
         uint64_t idx = atomic_load_explicit(&root->active_idx, memory_order_seq_cst);
         uint64_t tok = 0u;
         int trc = khp2_alloc_pin_token(root, &tok);
-        if (trc != (int)KOVA_KHP2_OK) return trc;
+        if (trc != (int)KOVA_KHP2_OK) {
+            rc = trc;
+            break;
+        }
         uint64_t packed = khp2_pack_hazard(tok, idx);
         int claimed = -1;
         for (uint32_t h = 0; h < KOVA_KHP2_MAX_HAZARD_SLOTS; ++h) {
@@ -1926,23 +1944,29 @@ int kova_khp2_root_acquire_pin(kova_dispatch_root_t *root, kova_khp2_pin_t *out_
                 break;
             }
         }
-        if (claimed < 0) return (int)KOVA_KHP2_HAZARD_SLOTS_FULL;
+        if (claimed < 0) {
+            rc = (int)KOVA_KHP2_HAZARD_SLOTS_FULL;
+            break;
+        }
         if (atomic_load_explicit(&root->closing, memory_order_seq_cst) != 0u) {
             atomic_compare_exchange_strong_explicit(&root->hazards[claimed], &packed, 0u,
                                                     memory_order_seq_cst, memory_order_seq_cst);
-            return (int)KOVA_KHP2_ERR;
+            rc = (int)KOVA_KHP2_ERR;
+            break;
         }
         if (atomic_load_explicit(&root->active_idx, memory_order_seq_cst) == idx) {
             out_pin->hazard_slot = (uint32_t)claimed;
             out_pin->gen_idx = (uint32_t)idx;
             out_pin->epoch = root->gens[idx].epoch;
             out_pin->token = tok;
-            return (int)KOVA_KHP2_OK;
+            rc = (int)KOVA_KHP2_OK;
+            break;
         }
         atomic_compare_exchange_strong_explicit(&root->hazards[claimed], &packed, 0u,
                                                 memory_order_seq_cst, memory_order_seq_cst);
     }
-    return (int)KOVA_KHP2_ACQUIRE_CONTENTION;
+    atomic_fetch_sub_explicit(&root->active_ops, 1u, memory_order_seq_cst);
+    return rc;
 }
 
 int kova_khp2_root_release_pin(kova_dispatch_root_t *root, const kova_khp2_pin_t *pin) {
@@ -1950,13 +1974,19 @@ int kova_khp2_root_release_pin(kova_dispatch_root_t *root, const kova_khp2_pin_t
         pin->gen_idx >= KOVA_KHP2_MAX_GENERATIONS || pin->token == 0u) {
         return (int)KOVA_KHP2_INVALID_PIN;
     }
+    /* Keep active_ops elevated across hazard clear AND deferred reclaim so
+     * teardown cannot race with kova_khp2_root_drain_reclaimable(). */
+    atomic_fetch_add_explicit(&root->active_ops, 1u, memory_order_seq_cst);
     uint64_t expected = khp2_pack_hazard(pin->token, pin->gen_idx);
+    int rc = (int)KOVA_KHP2_OK;
     if (!atomic_compare_exchange_strong_explicit(&root->hazards[pin->hazard_slot], &expected, 0u,
                                                  memory_order_seq_cst, memory_order_seq_cst)) {
-        return (int)KOVA_KHP2_INVALID_PIN;
+        rc = (int)KOVA_KHP2_INVALID_PIN;
+    } else {
+        kova_khp2_root_drain_reclaimable(root);
     }
-    kova_khp2_root_drain_reclaimable(root);
-    return (int)KOVA_KHP2_OK;
+    atomic_fetch_sub_explicit(&root->active_ops, 1u, memory_order_seq_cst);
+    return rc;
 }
 
 int kova_khp2_root_read_slot(const kova_dispatch_root_t *root, const kova_khp2_pin_t *pin,
@@ -2015,6 +2045,7 @@ int kova_khp2_root_publish_next(kova_dispatch_root_t *root, uint64_t new_epoch,
     atomic_store_explicit(&root->gens[new_idx].state, KOVA_GEN_ACTIVE, memory_order_seq_cst);
     /* Single atomic SeqCst store switches every slot simultaneously. */
     atomic_store_explicit(&root->active_idx, (uint64_t)new_idx, memory_order_seq_cst);
+    atomic_store_explicit(&root->published_epoch, new_epoch, memory_order_release);
     atomic_store_explicit(&root->gens[old_idx].state, KOVA_GEN_RETIRED, memory_order_seq_cst);
     khp2_drain_reclaimable_locked(root);
     khp2_unlock_reclaim(root);
@@ -2095,6 +2126,7 @@ static int khp2_root_publish_batch_locked(kova_dispatch_root_t *root, uint64_t e
     root->gens[new_idx].slot_table = new_table;
     atomic_store_explicit(&root->gens[new_idx].state, KOVA_GEN_ACTIVE, memory_order_seq_cst);
     atomic_store_explicit(&root->active_idx, (uint64_t)new_idx, memory_order_seq_cst);
+    atomic_store_explicit(&root->published_epoch, new_epoch, memory_order_release);
     atomic_store_explicit(&root->gens[old_idx].state, KOVA_GEN_RETIRED, memory_order_seq_cst);
     khp2_drain_reclaimable_locked(root);
     khp2_unlock_reclaim(root);
@@ -2331,6 +2363,27 @@ static void *hp_rev3_resolve_update(const kova_khp2_slot_update_t *u, void *user
             memcmp(t->entry_symbol, u->entry_symbol, 32u) == 0 &&
             memcmp(t->abi_digest, u->abi_digest, 32u) == 0) {
             return t->fn_ptr;
+        }
+    }
+    /* Production default resolver: resolve entry_symbol against the live
+     * ctx->manifest and ctx->exports tables. Fails closed if unknown or zero. */
+    if (st->ctx && u->entry_symbol[0] != 0u) {
+        char sym[33];
+        memcpy(sym, u->entry_symbol, 32u);
+        sym[32] = '\0';
+        const keel_hp_manifest_t *m = st->ctx->manifest;
+        if (m && m->symbols && m->pool) {
+            for (uint32_t i = 0; i < m->count; ++i) {
+                const keel_hp_symbol_t *s = &m->symbols[i];
+                if (hp_string(m, s->name) && strcmp(sym, m->pool + s->name) == 0) {
+                    return (s->address != 0u) ? (void *)s->address : NULL;
+                }
+            }
+        }
+        for (struct hp_export *e = st->ctx->exports; e; e = e->next) {
+            if (strcmp(sym, e->name) == 0) {
+                return (e->addr != 0u) ? (void *)e->addr : NULL;
+            }
         }
     }
     return NULL;

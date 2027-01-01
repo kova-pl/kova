@@ -609,13 +609,15 @@ static void test_rev3_and_hazard_dispatch(void) {
         assert(sr.status == KOVA_KHP2_OK && srep.state == 5u && srep.flags == 0u);
     }
 
-    /* 8. HAZARD_SLOTS_FULL & GEN_TABLE_FULL bounds */
+    /* 8. HAZARD_SLOTS_FULL, race-free active_epoch under saturation, & GEN_TABLE_FULL bounds */
+    uint64_t sat_expected_ep = kova_khp2_root_active_epoch(root);
     khp2_r3_pin_t all_pins[KOVA_KHP2_MAX_HAZARD_SLOTS];
     for (uint32_t i = 0; i < KOVA_KHP2_MAX_HAZARD_SLOTS; ++i) {
         assert(kova_khp2_root_acquire_pin(root, &all_pins[i]) == (int)KOVA_KHP2_OK);
     }
     khp2_r3_pin_t overflow_pin;
     assert(kova_khp2_root_acquire_pin(root, &overflow_pin) == (int)KOVA_KHP2_HAZARD_SLOTS_FULL);
+    assert(kova_khp2_root_active_epoch(root) == sat_expected_ep);
     for (uint32_t i = 0; i < KOVA_KHP2_MAX_HAZARD_SLOTS; ++i) {
         assert(kova_khp2_root_release_pin(root, &all_pins[i]) == (int)KOVA_KHP2_OK);
     }
@@ -678,6 +680,45 @@ static void test_rev3_and_hazard_dispatch(void) {
     char lock_p[128];
     snprintf(lock_p, sizeof lock_p, "%s.lock", r3_path);
     unlink(lock_p);
+
+    /* Production default resolver test: NO set_resolver() or register_target() hook!
+     * Uses registered live export via keel_hp_register_export over real UDS IPC. */
+    char prod_path[96];
+    snprintf(prod_path, sizeof prod_path, "/tmp/kova-hp3-prod-%d.sock", getpid());
+    keel_dev_ctx_t prod_ctx;
+    assert(!keel_hp_init_v2(&prod_ctx, prod_path, cookie, NULL));
+    assert(!keel_hp_register_export(&prod_ctx, "prod_fn_v1", (uintptr_t)&r3_fn_gen_a));
+    r3_ctx_ptr = &prod_ctx;
+    memcpy(path, prod_path, sizeof path);
+    fd = dial();
+    keel_hp_poll_once(r3_ctx_ptr, 1000);
+    assert(rpc_r3(KOVA_KHP2_OP_HELLO, cookie, 16u, &hello, sizeof hello).status == KOVA_KHP2_OK);
+    khp2_r3_begin_t pbeg = {1u, 0u};
+    assert(rpc_r3(KOVA_KHP2_OP_BEGIN, &pbeg, sizeof pbeg, NULL, 0u).status == KOVA_KHP2_OK);
+    uint8_t pput[sizeof(khp2_r3_put_hdr_t) + sizeof(khp2_r3_slot_upd_t)];
+    memset(pput, 0, sizeof pput);
+    khp2_r3_put_hdr_t pph = {1u, 1u, 0u};
+    memcpy(pput, &pph, sizeof pph);
+    khp2_r3_slot_upd_t *pupd = (khp2_r3_slot_upd_t *)(pput + sizeof pph);
+    pupd->slot_id = 0u;
+    memcpy(pupd->entry_symbol, "prod_fn_v1", 10u);
+    assert(rpc_r3(KOVA_KHP2_OP_PUT_GRAPH, pput, sizeof pput, NULL, 0u).status == KOVA_KHP2_OK);
+    uint8_t pd[32] = {0x55};
+    khp2_r3_tx_digest_t pprep = {1u};
+    memcpy(pprep.batch_digest, pd, 32u);
+    assert(rpc_r3(KOVA_KHP2_OP_PREPARE, &pprep, sizeof pprep, NULL, 0u).status == KOVA_KHP2_OK);
+    khp2_r3_commit_t pcom = {1u, 0u};
+    memcpy(pcom.batch_digest, pd, 32u);
+    khp2_r3_reply_t pcr = rpc_r3(KOVA_KHP2_OP_COMMIT_BATCH, &pcom, sizeof pcom, NULL, 0u);
+    assert(pcr.status == KOVA_KHP2_OK && pcr.active_epoch == 1u);
+    int32_t prod_val = 0;
+    assert(kova_khp2_ctx_call_i32(r3_ctx_ptr, 0u, &prod_val) == (int)KOVA_KHP2_OK && prod_val == 111);
+    assert(keel_hp_slot_entry(r3_ctx_ptr, 0u) == (uintptr_t)&r3_fn_gen_a);
+    close(fd);
+    keel_hp_shutdown(r3_ctx_ptr, prod_path);
+    char plock_p[128];
+    snprintf(plock_p, sizeof plock_p, "%s.lock", prod_path);
+    unlink(plock_p);
 
     memcpy(path, saved_path, sizeof path);
     printf("KHP2-rev3 hazards=64 gens=64 journal=1024+ack commits=100+1024 reader_checks=%llu torn=0 token_exhaust+drain OK\n",
