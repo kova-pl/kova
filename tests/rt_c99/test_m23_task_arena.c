@@ -1125,6 +1125,82 @@ static void test_offload_async_notify_and_cancel_lifecycle(void) {
             "detached RUNNING job_a must finish cleanly on pool shutdown without notify");
 }
 
+
+static void test_offload_async_precancel_and_concurrent_lifecycle(void) {
+    /* 1. Pre-canceled token negative path (wait_admission false & true). */
+    keel_offload_pool_t* pool = keel_offload_pool_create(2, 8);
+    require(pool != NULL, "precancel pool create failed");
+    keel_cancel_state_t pre_cancel;
+    keel_cancel_init(&pre_cancel, NULL, 0);
+    keel_cancel_trigger(&pre_cancel);
+    for (int wait_adm = 0; wait_adm < 2; ++wait_adm) {
+        _Atomic int ran = 0;
+        offload_notify_probe_t probe;
+        memset(&probe, 0, sizeof(probe));
+        atomic_init(&probe.magic, 0x5A5A1234u);
+        void* job = (void*)(uintptr_t)0x1;
+        int32_t st = kova_offload_arm_async(pool, (void*)(uintptr_t)offload_should_not_run, &ran,
+                                            &pre_cancel, wait_adm != 0, offload_probe_notify_cb, &probe, &job);
+        require(st == 4 && job == NULL,
+                "pre-canceled arm must return IO_CANCELED(4) and NULL job: st=%d job=%p", st, job);
+        require(load_atomic_int(&ran) == 0 && load_atomic_int(&probe.entered) == 0,
+                "pre-canceled job must not run or invoke notify_cb");
+    }
+    keel_offload_pool_destroy(pool);
+
+    /* 2. Multi-worker high-frequency submit + poll/release + interleaved cancel (release -> pool_destroy). */
+    keel_offload_pool_t* race_pool = keel_offload_pool_create(4, 16);
+    require(race_pool != NULL, "race pool create failed");
+    for (int i = 0; i < 64; ++i) {
+        keel_cancel_state_t c;
+        keel_cancel_init(&c, NULL, 0);
+        offload_notify_probe_t probe;
+        memset(&probe, 0, sizeof(probe));
+        atomic_init(&probe.magic, 0x5A5A1234u);
+        void* job = NULL;
+        int32_t arm_st = kova_offload_arm_async(race_pool, (void*)(uintptr_t)offload_fast_42, NULL,
+                                                &c, true, offload_probe_notify_cb, &probe, &job);
+        require(arm_st == 0 && job != NULL, "race arm failed at iter %d: %d", i, arm_st);
+        if ((i & 1) != 0) {
+            keel_cancel_trigger(&c);
+        }
+        int32_t st = -1;
+        int64_t res = 0;
+        while (!kova_offload_poll_async(job, &st, &res)) {
+            keel_wait_spin_yield();
+        }
+        kova_offload_release_async(job);
+        require(st == 0 || st == 4, "unexpected race status at iter %d: %d", i, st);
+        if (st == 0) {
+            require(res == 42, "unexpected race result at iter %d: %" PRId64, i, res);
+        }
+    }
+    keel_offload_pool_destroy(race_pool);
+
+    /* 3. Pool destroy draining active detached job (pool_destroy waits for active job). */
+    keel_offload_pool_t* drain_pool = keel_offload_pool_create(2, 4);
+    require(drain_pool != NULL, "drain pool create failed");
+    offload_gate_t gate;
+    atomic_init(&gate.started, 0);
+    atomic_init(&gate.allow_finish, 0);
+    atomic_init(&gate.exited, 0);
+    offload_notify_probe_t probe_d;
+    memset(&probe_d, 0, sizeof(probe_d));
+    atomic_init(&probe_d.magic, 0x5A5A1234u);
+    void* active_job = NULL;
+    require(kova_offload_arm_async(drain_pool, (void*)(uintptr_t)offload_gated_worker, &gate,
+                                   NULL, true, offload_probe_notify_cb, &probe_d, &active_job) == 0 &&
+                active_job != NULL,
+            "drain active arm failed");
+    while (load_atomic_int(&gate.started) == 0) {
+        keel_wait_spin_yield();
+    }
+    kova_offload_release_async(active_job);
+    atomic_store(&gate.allow_finish, 1);
+    keel_offload_pool_destroy(drain_pool);
+    require(load_atomic_int(&gate.exited) == 1, "pool_destroy must wait for active job");
+}
+
 typedef struct {
     int64_t port;
     int64_t* out_fd;
@@ -2642,6 +2718,7 @@ int main(void) {
     test_tcp_http_reactor_stackless();
     test_offload_and_vscope_stackless();
     test_offload_async_notify_and_cancel_lifecycle();
+    test_offload_async_precancel_and_concurrent_lifecycle();
     test_tcp_connect_addr_detached_and_cancel_ownership();
     test_tcp_connect_loopback_ownership_and_cancel();
     test_waitop_and_select_destroy_under_foreign_tls();
