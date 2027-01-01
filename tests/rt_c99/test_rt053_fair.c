@@ -480,6 +480,36 @@ static void promotion(void) {
     teardown(&f);
 }
 
+static void distant_lanes(void) {
+    fixture_t f = {0};
+    setup(&f);
+    f.sched.num_workers = 130;
+    ws_worker_t far = {.sched = &f.sched, .index = 129};
+    ws_worker_t mid = {.sched = &f.sched, .index = 64};
+    managed_t tasks[5] = {0};
+    for (unsigned i = 0; i < 5; ++i)
+        init_task(tasks+i, f.g, i < 2 ? 2 : 0, i < 3 ? 0 : 9-i, false);
+    tasks[2].task.run.pin = (uintptr_t)&far;
+    CHECK(kova_fair_ingest(&far, sl_item(&tasks[0].task), 1));
+    CHECK(kova_fair_ingest(&mid, sl_item(&tasks[1].task), 2));
+    CHECK(kova_fair_ingest(&far, sl_item(&tasks[2].task), 3));
+    CHECK(kova_fair_ingest(&mid, sl_item(&tasks[3].task), 4));
+    CHECK(kova_fair_ingest(&far, sl_item(&tasks[4].task), 5));
+    CHECK(turn(&mid, 6, 1000) == sl_item(&tasks[4].task));
+    CHECK(turn(f.w, 7, 1000) == sl_item(&tasks[3].task));
+    CHECK(turn(&mid, 500001, 1000) == sl_item(&tasks[0].task));
+    CHECK(turn(f.w, 500002, 1000) == sl_item(&tasks[1].task));
+    kova_run_lease_t lease;
+    CHECK(!kova_fair_take(&mid, 500003, &lease));
+    CHECK(turn(&far, 500004, 1000) == sl_item(&tasks[2].task));
+    ready_task_t a = {.group = f.g}, b = {.group = f.g};
+    CHECK(kova_fair_ingest(&mid, &a, 500005));
+    CHECK(kova_fair_ingest(&far, &b, 500005));
+    CHECK(turn(&far, 500006, 1000) == &b);
+    CHECK(turn(&far, 500007, 1000) == &a);
+    teardown(&f);
+}
+
 static void deadline_pages(void) {
     fixture_t f = {0};
     setup(&f);
@@ -754,6 +784,7 @@ int main(void) {
     pinned_deadline_credit();
     refill_order();
     deadline_rate();
+    distant_lanes();
     deadline_pages();
     promotion();
     sparse_groups();

@@ -86,6 +86,7 @@ typedef struct {
 typedef struct {
     group_t* group;
     size_t worker, native_claims;
+    node_t head[NONE - BG];
     queue_t queue[2]; /* separate physical pins from movable work */
 } local_t;
 
@@ -112,7 +113,11 @@ struct group {
     size_t backlog[NONE];
     uint64_t sequence;
     int64_t deficit[3], cleanup, deadline_credit;
-    uint64_t *eligible, *pinned_only;
+    /* Movable normal/high sources plus worker eligibility by pin class.
+     * Each bitmap has a summary of nonempty words and one top word. */
+    uint64_t* bits;
+    size_t words, stride, locals;
+    heap_t heads[NONE - BG];
     /* Registry groups have an S3 ledger in shared. Never reinterpret that
      * object as S4 storage. A scheduler owns one parallel credit tree. */
     kova_resource_group_t policy;
@@ -197,6 +202,7 @@ static void free_group(fair_pool_t* p, group_t* g) {
         }
         free(l);
     }
+    for (unsigned i = BG; i < NONE; ++i) free(g->heads[i-BG].items);
     free(g->children.items);
     if (g->policy.shared) kova_credit_destroy(&g->policy);
     keel_task_aligned_free(g);
@@ -279,7 +285,8 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
     group_t* parent = ensure_group(p, owner->parent, now);
     if (!parent) return NULL;
     keel_lightlock_unlock(&p->gate);
-    size_t bytes = sizeof(group_t) + p->workers * sizeof(local_t*) + 16 * p->words;
+    size_t stride = p->words + (p->words + 63) / 64 + 1;
+    size_t bytes = sizeof(group_t) + p->workers * sizeof(local_t*) + 4 * sizeof(uint64_t) * stride;
     bytes = (bytes + 63) & ~(size_t)63;
     group_t* fresh = keel_task_aligned_alloc(bytes);
     if (!fresh) {
@@ -296,8 +303,9 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
     fresh->cleanup_bps = owner->cleanup_bps ? owner->cleanup_bps : 625;
     fresh->deadline_credit = KOVA_CPU_BASE_NS;
     fresh->cursor = HIGH;
-    fresh->eligible = (void*)(fresh->local + p->workers);
-    fresh->pinned_only = fresh->eligible + p->words;
+    fresh->bits = (void*)(fresh->local + p->workers);
+    fresh->words = p->words;
+    fresh->stride = stride;
     if (owner->ledger) {
         fresh->policy = (kova_resource_group_t){
             .parent = parent == p->root ? NULL : &parent->policy,
@@ -338,6 +346,13 @@ static local_t* ensure_local(fair_pool_t* p, group_t* g, size_t worker) {
         local_t* l = calloc(1, sizeof(*l));
         keel_lightlock_lock(&p->gate);
         if (!g->local[worker] && l) {
+            for (unsigned i = BG; i < NONE; ++i) {
+                if (!reserve_heap(&g->heads[i-BG], g->locals + 1)) {
+                    free(l);
+                    return NULL;
+                }
+            }
+            ++g->locals;
             l->group = g;
             l->worker = worker;
             g->local[worker] = l;
@@ -429,14 +444,58 @@ static void settle_entity(group_t* g, bool aggregate, uint64_t reserved, uint64_
     update_min(aggregate ? g->parent : g, e);
 }
 
-static void mark(local_t* l) {
-    size_t word = l->worker / 64;
-    uint64_t bit = UINT64_C(1) << (l->worker % 64);
-    group_t* g = l->group;
-    g->eligible[word] &= ~bit;
-    g->pinned_only[word] &= ~bit;
-    if (l->queue[0].count || l->queue[1].count) g->eligible[word] |= bit;
-    if (!l->queue[0].count && l->queue[1].count) g->pinned_only[word] |= bit;
+enum { MOVABLE = 2, PINNED = 3 };
+
+static unsigned first_bit(uint64_t bits) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_ctzll(bits);
+#else
+    unsigned n = 0;
+    while (!(bits & 1)) { bits >>= 1; ++n; }
+    return n;
+#endif
+}
+
+static void set_worker(group_t* g, unsigned map, size_t worker, bool present) {
+    uint64_t* bits = g->bits + map*g->stride;
+    uint64_t* summary = bits + g->words;
+    uint64_t* top = bits + g->stride - 1;
+    size_t word = worker / 64, block = word / 64;
+    uint64_t bit = UINT64_C(1) << (worker % 64);
+    uint64_t mask = UINT64_C(1) << (word % 64);
+    if (present) {
+        bits[word] |= bit;
+        summary[block] |= mask;
+        *top |= UINT64_C(1) << block;
+    } else if (!(bits[word] &= ~bit) && !(summary[block] &= ~mask)) {
+        *top &= ~(UINT64_C(1) << block);
+    }
+}
+
+static bool has_worker(group_t* g, unsigned map, size_t worker) {
+    return (g->bits[map*g->stride + worker/64] >> (worker%64)) & 1;
+}
+
+/* Find the first source in cyclic order from dest. At most 65535
+ * workers, so even the largest pool has only 16 summary words. */
+static local_t* first_worker(group_t* g, unsigned map, size_t dest) {
+    uint64_t* bits = g->bits + map*g->stride;
+    uint64_t* summary = bits + g->words;
+    uint64_t top = bits[g->stride - 1];
+    if (!top) return NULL;
+    size_t word = dest / 64, block = word / 64;
+    uint64_t candidates = bits[word] & (UINT64_MAX << (dest%64));
+    if (!candidates) {
+        uint64_t words = summary[block] & ((UINT64_MAX - 1) << (word%64));
+        if (!words) {
+            uint64_t blocks = top & ((UINT64_MAX - 1) << block);
+            block = first_bit(blocks ? blocks : top);
+            words = summary[block];
+        }
+        word = block*64 + first_bit(words);
+        candidates = bits[word];
+    }
+    return g->local[word*64 + first_bit(candidates)];
 }
 
 static deadline_t* entry(queue_t* q, size_t i) {
@@ -498,6 +557,24 @@ static void deadline_pop(queue_t* q) {
 static uint64_t waiting_since(ready_task_t* item) {
     keel_sl_task_layout_t* sl = stackless(item);
     return sl ? kova_sched_sidecar(sl)->ready_since_ns : 0;
+}
+
+/* The three ordered lanes need more than a nonempty bit. Index only
+ * the changed source head. Pinned queues are local to their claimant. */
+static void mark(local_t* l, unsigned lane) {
+    group_t* g = l->group;
+    queue_t* q = &l->queue[0];
+    set_worker(g, MOVABLE, l->worker, q->count != 0);
+    set_worker(g, PINNED, l->worker, l->queue[1].count != 0);
+    if (lane < BG) {
+        set_worker(g, lane, l->worker, q->head[lane] != NULL);
+        return;
+    }
+    deadline_t* d = lane == EDF && q->deadlines ? entry(q, 0) : NULL;
+    ready_task_t* head = lane == EDF ? (d ? d->item : NULL) : q->head[lane];
+    uint64_t key = d ? d->ns : head ? waiting_since(head) : 0;
+    index_node(&g->heads[lane-BG], &l->head[lane-BG], head ? l : NULL,
+               key, d ? d->sequence : l->worker);
 }
 
 static bool overdue(ready_task_t* item, uint64_t now, uint64_t threshold) {
@@ -575,27 +652,28 @@ static bool select_lane(fair_pool_t* p, ws_worker_t* w, local_t** src, uint64_t 
     local_t* source[NONE] = {0};
     queue_t* selected[NONE] = {0};
     unsigned mask = 0;
-    /* Scan local pins once, then every movable queue. Pinning only limits
-     * eligibility, so the best source can be different for each lane. */
-    for (size_t k = 0; k <= p->workers; ++k) {
-        local_t* l = g->local[(w->index + (k ? k-1 : 0)) % p->workers];
-        if (!l) continue;
-        queue_t* q = &l->queue[k == 0];
-        if (!q->count) continue;
-        for (unsigned i = 0; i < EDF; ++i) {
-            if (!q->head[i]) continue;
-            if (!selected[i] || (i >= BG && waiting_since(q->head[i]) <
-                waiting_since(selected[i]->head[i]))) {
-                source[i] = l;
-                selected[i] = q;
-            }
-            if (i <= BG) mask |= 1u << i;
+    local_t* home = g->local[w->index];
+    queue_t* pin = has_worker(g, PINNED, w->index) ? &home->queue[1] : NULL;
+    for (unsigned i = 0; i < NONE; ++i) {
+        local_t* l;
+        if (i < BG) l = first_worker(g, i, w->index);
+        else {
+            heap_t* h = &g->heads[i-BG];
+            l = h->count ? h->items[1]->owner : NULL;
+            if (l && i != EDF && home && home->queue[0].head[i] &&
+                waiting_since(home->queue[0].head[i]) == h->items[1]->key) l = home;
         }
-        if (q->deadlines && (!selected[EDF] ||
-            sooner(*entry(q,0), *entry(selected[EDF],0)))) {
-            source[EDF] = l;
-            selected[EDF] = q;
+        queue_t* q = l ? &l->queue[0] : NULL;
+        if (pin && (i == EDF
+                ? pin->deadlines && (!q || sooner(*entry(pin,0), *entry(q,0)))
+                : pin->head[i] && (!q || i < BG ||
+                    waiting_since(pin->head[i]) <= waiting_since(q->head[i])))) {
+            l = home;
+            q = pin;
         }
+        source[i] = l;
+        selected[i] = q;
+        if (l && i <= BG) mask |= 1u << i;
     }
     bool contested = g->backlog[0] || g->backlog[1] || g->backlog[2] || g->backlog[CLEAN];
     bool due = source[CLEAN] && (g->cleanup >= 0 || atomic_load(&w->sched->stopped) ||
@@ -740,7 +818,7 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
         append(q, item, lane);
     }
     ++q->count;
-    mark(l);
+    mark(l, lane);
     atomic_fetch_add_explicit(&p->pending, 1, memory_order_release);
     keel_lightlock_unlock(&p->gate);
     return true;
@@ -767,9 +845,7 @@ static unsigned rank_local(local_t* l, size_t dest, uint64_t turn) {
     group_t* g = l->group;
     if (g->blocked_turn == turn) return 3;
     if (l->worker == dest && l->queue[1].count) return 1;
-    size_t word = l->worker / 64;
-    uint64_t mask = g->eligible[word] & ~g->pinned_only[word];
-    return (mask >> (l->worker % 64)) & 1 ? 1 : 3;
+    return has_worker(g, MOVABLE, l->worker) ? 1 : 3;
 }
 
 static bool before(local_t* a, local_t* b, size_t dest, uint64_t turn) {
@@ -860,7 +936,7 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
         --g->backlog[lane];
         --q->count;
         link_item(item, NULL);
-        mark(l);
+        mark(l, c.lane);
         /* Retain the source heap slot through native admission. Rejection
          * can then restore the exact lane without any fallible allocation. */
         if (c.native_dispatch) {
@@ -908,7 +984,7 @@ static void account(fair_pool_t* p, claim_t c, uint64_t actual) {
             ++g->backlog[c.lane];
             ++g->self.runnable;
             for (group_t* a = g; a != p->root; a = a->parent) ++a->aggregate.runnable;
-            mark(l);
+            mark(l, c.lane);
             uint64_t now = kova_sched_sample_wall();
             uint64_t retry = next_grant(g->owner, c.lane, now);
             /* A parallelism denial has no token refill time. */
