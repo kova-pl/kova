@@ -455,6 +455,7 @@ struct keel_os_sched { admission_t admission; };
 enum { KEEL_MAIL_STEALABLE, KEEL_MAIL_PINNED };
 ready_task_t* kova_fair_pick_now(ws_worker_t*, bool* stolen);
 #ifdef KOVA_RT_TEST_HOOKS
+size_t kova_fair_storage(ws_worker_t*, size_t* locals);
 uint64_t kova_sched_test_tick_worker(ws_worker_t*);
 #endif
 

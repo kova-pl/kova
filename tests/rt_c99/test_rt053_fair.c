@@ -347,6 +347,42 @@ static ready_task_t* turn(ws_worker_t* w, uint64_t now, uint64_t cpu) {
     return item;
 }
 
+static void sparse_groups(void) {
+    enum { GROUPS = 1024 };
+    fixture_t f = {0};
+    setup(&f);
+    kova_resource_group_t* groups = keel_task_aligned_alloc(GROUPS * sizeof(*groups));
+    kova_group_shared_t* credits = keel_task_aligned_alloc(GROUPS * sizeof(*credits));
+    ready_task_t* tasks = calloc(GROUPS, sizeof(*tasks));
+    CHECK(groups && credits && tasks);
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        groups[i] = (kova_resource_group_t){
+            .id = 100+i, .generation = 1, .parent = f.g, .refs = 1,
+            .weight = 1024, .max_parallelism = 3, .cpu_rate_ns = UINT64_MAX
+        };
+        CHECK(kova_credit_init(groups+i, credits+i, 0));
+        tasks[i].group = groups+i;
+        CHECK(kova_fair_ingest(f.w+i%3, tasks+i, 1));
+    }
+#ifdef KOVA_RT_TEST_HOOKS
+    size_t locals;
+    CHECK(kova_fair_storage(f.w, &locals) == GROUPS+1 && locals == GROUPS);
+#endif
+    /* Equal shares across all workers, including remote claims. */
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        ready_task_t* task = turn(f.w+(i+1)%3, i+2, 10000);
+        CHECK(task->group->shared->next_lease_id == 1);
+        CHECK(kova_fair_ingest(f.w+(task-tasks)%3, task, i+3));
+    }
+    for (unsigned i = 0; i < GROUPS; ++i)
+        CHECK(turn(f.w+i%3, GROUPS+i+3, 10000)->group->shared->next_lease_id == 2);
+    for (unsigned i = 0; i < GROUPS; ++i) kova_credit_destroy(groups+i);
+    free(tasks);
+    keel_task_aligned_free(credits);
+    keel_task_aligned_free(groups);
+    teardown(&f);
+}
+
 static void rejected_native(void) {
     fixture_t f = {0};
     setup(&f);
@@ -694,6 +730,7 @@ int main(void) {
     deadline_rate();
     deadline_pages();
     promotion();
+    sparse_groups();
     simultaneous();
     rejected_native();
     parent_share();

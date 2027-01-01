@@ -53,7 +53,8 @@ struct group {
      * object as S4 storage. A scheduler owns one parallel credit tree. */
     kova_resource_group_t policy;
     kova_group_shared_t credit;
-    local_t local[];
+    size_t publishers;
+    local_t* local[];
 };
 
 typedef struct {
@@ -78,6 +79,8 @@ struct fair_pool {
     keel_lightlock_t gate;
     size_t workers, words;
     group_t *groups;
+    group_t** table;
+    size_t group_count, capacity, local_count;
     group_t* root;
     uint64_t turn;
     _Atomic size_t pending;
@@ -118,22 +121,30 @@ static fair_pool_t* pool(ws_worker_t* w) {
     return atomic_load_explicit(kova_fair_cell(w), memory_order_acquire);
 }
 
+static void free_group(fair_pool_t* p, group_t* g) {
+    for (size_t i = 0; i < p->workers; ++i) {
+        local_t* l = g->local[i];
+        if (!l) continue;
+        for (unsigned j = 0; j < 2; ++j) {
+            queue_t* q = &l->queue[j];
+            for (size_t k = 0; k < q->page_count; ++k) free(q->pages[k]);
+            free(q->pages);
+        }
+        free(l);
+    }
+    if (g->policy.shared) kova_credit_destroy(&g->policy);
+    keel_task_aligned_free(g);
+}
+
 void kova_fair_destroy(fair_pool_t* p) {
     if (!p) return;
     for (size_t i = 0; i < p->workers; ++i) free(p->worker[i].heap);
     while (p->groups) {
         group_t* g = p->groups;
         p->groups = g->next;
-        for (size_t i = 0; i < p->workers; ++i) {
-            for (unsigned j = 0; j < 2; ++j) {
-                queue_t* q = &g->local[i].queue[j];
-                for (size_t k = 0; k < q->page_count; ++k) free(q->pages[k]);
-                free(q->pages);
-            }
-        }
-        if (g->policy.shared) kova_credit_destroy(&g->policy);
-        keel_task_aligned_free(g);
+        free_group(p, g);
     }
+    free(p->table);
     keel_task_aligned_free(p->root);
     keel_lightlock_destroy(&p->gate);
     free(p);
@@ -161,26 +172,53 @@ static fair_pool_t* ensure_pool(ws_worker_t* w) {
     return empty;
 }
 
-static group_t* lookup(fair_pool_t* p, kova_resource_group_t* owner) {
-    for (group_t* g = p->groups; g; g = g->next)
-        if (g->owner == owner && g->generation == owner->generation) return g;
-    return NULL;
+/* Keep the linear-probe table at most half full. Addresses alone are
+ * insufficient because the resource registry reuses storage. */
+static size_t slot(fair_pool_t* p, kova_resource_group_t* owner, uint64_t generation) {
+    uint64_t key = ((uintptr_t)owner >> 6) ^ (generation * UINT64_C(0x9e3779b97f4a7c15));
+    key = (key ^ (key >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    size_t i = (key ^ (key >> 27)) & (p->capacity - 1);
+    while (p->table[i] && (p->table[i]->owner != owner || p->table[i]->generation != generation))
+        i = (i + 1) & (p->capacity - 1);
+    return i;
 }
 
-/* Groups only disappear at pool teardown. Allocate outside arbitration,
- * then recheck since concurrent first publications can share an ancestor. */
+static group_t* lookup(fair_pool_t* p, kova_resource_group_t* owner) {
+    return p->capacity ? p->table[slot(p, owner, owner->generation)] : NULL;
+}
+
+static bool grow_table(fair_pool_t* p) {
+    if (p->group_count < p->capacity / 2) return true;
+    size_t capacity = p->capacity ? 2 * p->capacity : 16;
+    group_t** table = calloc(capacity, sizeof(*table));
+    if (!table) return false;
+    free(p->table);
+    p->table = table;
+    p->capacity = capacity;
+    for (group_t* g = p->groups; g; g = g->next)
+        table[slot(p, g->owner, g->generation)] = g;
+    return true;
+}
+
+/* Enter and return locked. A publisher pins the path while the gate
+ * is dropped for queue storage or construction of a child policy. */
 static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint64_t now) {
-    if (!owner) return p->root;
-    keel_lightlock_lock(&p->gate);
-    group_t* g = lookup(p, owner);
-    keel_lightlock_unlock(&p->gate);
-    if (g) return g;
+    group_t* g = owner ? lookup(p, owner) : p->root;
+    if (g) {
+        ++g->publishers;
+        return g;
+    }
     group_t* parent = ensure_group(p, owner->parent, now);
     if (!parent) return NULL;
-    size_t bytes = sizeof(group_t) + p->workers * sizeof(local_t) + 16 * p->words;
+    keel_lightlock_unlock(&p->gate);
+    size_t bytes = sizeof(group_t) + p->workers * sizeof(local_t*) + 16 * p->words;
     bytes = (bytes + 63) & ~(size_t)63;
     group_t* fresh = keel_task_aligned_alloc(bytes);
-    if (!fresh) return NULL;
+    if (!fresh) {
+        keel_lightlock_lock(&p->gate);
+        --parent->publishers;
+        return NULL;
+    }
     memset(fresh, 0, bytes);
     fresh->parent = parent;
     fresh->owner = owner;
@@ -192,8 +230,6 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
     fresh->cursor = HIGH;
     fresh->eligible = (void*)(fresh->local + p->workers);
     fresh->pinned_only = fresh->eligible + p->words;
-    for (size_t i = 0; i < p->workers; ++i)
-        fresh->local[i] = (local_t){.worker = i, .group = fresh};
     if (owner->ledger) {
         fresh->policy = (kova_resource_group_t){
             .parent = parent == p->root ? NULL : &parent->policy,
@@ -204,20 +240,41 @@ static group_t* ensure_group(fair_pool_t* p, kova_resource_group_t* owner, uint6
         };
         if (!kova_credit_init(&fresh->policy, &fresh->credit, now)) {
             keel_task_aligned_free(fresh);
+            keel_lightlock_lock(&p->gate);
+            --parent->publishers;
             return NULL;
         }
     }
     keel_lightlock_lock(&p->gate);
+    --parent->publishers;
     g = lookup(p, owner);
-    if (!g) {
+    if (!g && grow_table(p)) {
+        p->table[slot(p, owner, fresh->generation)] = fresh;
+        ++p->group_count;
         fresh->next = p->groups;
         p->groups = fresh;
+        g = fresh;
+    } else {
+        if (fresh->policy.shared) kova_credit_destroy(&fresh->policy);
+        keel_task_aligned_free(fresh);
     }
-    keel_lightlock_unlock(&p->gate);
-    if (!g) return fresh;
-    if (fresh->policy.shared) kova_credit_destroy(&fresh->policy);
-    keel_task_aligned_free(fresh);
+    if (g) ++g->publishers;
     return g;
+}
+
+static local_t* ensure_local(fair_pool_t* p, group_t* g, size_t worker) {
+    if (!g->local[worker]) {
+        keel_lightlock_unlock(&p->gate);
+        local_t* l = calloc(1, sizeof(*l));
+        keel_lightlock_lock(&p->gate);
+        if (!g->local[worker] && l) {
+            l->group = g;
+            l->worker = worker;
+            g->local[worker] = l;
+            ++p->local_count;
+        } else free(l);
+    }
+    return g->local[worker];
 }
 
 static uint64_t effective(entity_t* e) {
@@ -432,7 +489,8 @@ static bool select_lane(fair_pool_t* p, ws_worker_t* w, local_t** src, uint64_t 
     /* Scan local pins once, then every movable queue. Pinning only limits
      * eligibility, so the best source can be different for each lane. */
     for (size_t k = 0; k <= p->workers; ++k) {
-        local_t* l = &g->local[(w->index + (k ? k-1 : 0)) % p->workers];
+        local_t* l = g->local[(w->index + (k ? k-1 : 0)) % p->workers];
+        if (!l) continue;
         queue_t* q = &l->queue[k == 0];
         if (!q->count) continue;
         for (unsigned i = 0; i < EDF; ++i) {
@@ -524,29 +582,30 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
         owner->depth > KOVA_GROUP_MAX_DEPTH || owner->lifecycle == KOVA_GROUP_RETIRED) return false;
     fair_pool_t* p = ensure_pool(w);
     if (!p || w->index >= p->workers) return false;
-    group_t* g = ensure_group(p, owner, now);
-    if (!g) return false;
-    worker_t* worker = &p->worker[w->index];
-    local_t* l = g->local + w->index;
     keel_lightlock_lock(&p->gate);
+    group_t* g = ensure_group(p, owner, now);
+    if (!g) {
+        keel_lightlock_unlock(&p->gate);
+        return false;
+    }
+    worker_t* worker = &p->worker[w->index];
+    local_t* l = ensure_local(p, g, w->index);
+    if (!l) goto failed;
     queue_t* q = &l->queue[sl ? !!sl->run.pin : item->owner_only];
     bool cleanup = sl ? atomic_load(&sl->run.destroying) != 0 : item->admission_lane != 0;
     unsigned lane = cleanup ? CLEAN : sl && sl->sched_deadline_ns ? EDF :
                     sl && sl->sched_priority <= BG ? sl->sched_priority : NORMAL;
     for (;;) {
         if (lane == EDF && q->deadlines == q->page_count * PAGE_SIZE) {
-            if (!reserve_page(p, q)) {
-                keel_lightlock_unlock(&p->gate);
-                return false;
-            }
+            if (!reserve_page(p, q)) goto failed;
             continue;
         }
         if (worker->count < worker->capacity) break;
         size_t cap = worker->capacity ? worker->capacity * 2 : 8;
         keel_lightlock_unlock(&p->gate);
         local_t** heap = calloc(cap, sizeof(*heap));
-        if (!heap) return false;
         keel_lightlock_lock(&p->gate);
+        if (!heap) goto failed;
         if (worker->capacity < cap) {
             if (worker->count) memcpy(heap, worker->heap, worker->count * sizeof(*heap));
             local_t** old = worker->heap;
@@ -558,6 +617,7 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
         free(heap);
         keel_lightlock_lock(&p->gate);
     }
+    --g->publishers;
     if (!l->native_claims && !l->queue[0].count && !l->queue[1].count) {
         worker->heap[worker->count++] = l;
         atomic_store_explicit(&worker->published_groups, worker->count, memory_order_relaxed);
@@ -591,6 +651,10 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
     atomic_fetch_add_explicit(&p->pending, 1, memory_order_release);
     keel_lightlock_unlock(&p->gate);
     return true;
+failed:
+    --g->publishers;
+    keel_lightlock_unlock(&p->gate);
+    return false;
 }
 
 /* Compare siblings immediately below the common ancestor. */
@@ -860,3 +924,14 @@ uint64_t kova_fair_next_refill(ws_worker_t* w, uint64_t now) {
     keel_lightlock_unlock(&p->gate);
     return when < now ? now : when;
 }
+
+#ifdef KOVA_RT_TEST_HOOKS
+size_t kova_fair_storage(ws_worker_t* w, size_t* locals) {
+    fair_pool_t* p = pool(w);
+    keel_lightlock_lock(&p->gate);
+    *locals = p->local_count;
+    size_t groups = p->group_count;
+    keel_lightlock_unlock(&p->gate);
+    return groups;
+}
+#endif
