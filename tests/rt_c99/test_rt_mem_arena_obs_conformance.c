@@ -21,6 +21,7 @@
 #endif
 #include "../../runtime/native/rt_mem_internal.h"
 #include "kova/runtime/kova_obs.h"
+#include "kova/runtime/kova_obs_v3.h"
 #include "kova/runtime/rt_core.h"
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_obs_stub.h"
@@ -589,11 +590,16 @@ static void test_scenario_5_missed_or_dropped_release_event(void) {
     check(kova_obs_ring_init(175, NULL), "init obs ring for Scenario 5a");
     const kova_obs_ring_header_t* hdr = kova_obs_ring_acquire_worker(0);
     check(hdr != NULL && hdr->slot_count > 0, "acquire obs ring worker 0");
-    const unsigned emit_count = hdr->slot_count + 32u;
+    /* A full segment rotates to a spare. Pin the reader epoch to prevent
+     * collector recycling and exhaust even the maximum 16-segment pool. */
+    kova_obs_reader_t* reader = NULL;
+    check(!kova_obs_reader_acquire(&reader), "pin obs reader for Scenario 5a");
+    const unsigned emit_count = hdr->slot_count * 16u + 32u;
     for (unsigned i = 0; i < emit_count; ++i) {
         kova_obs_emit(KOVA_OBS_EV_ARENA_RELEASE_OS, 0, i, 0, 175, KEEL_CHUNK_SIZE);
     }
     const uint64_t ring_dropped = hdr->dropped_events;
+    kova_obs_reader_release(reader);
     check(ring_dropped > 0, "obs ring recorded real dropped release events");
 
     keel_chunk_mgr_t* arena_ring_gap = keel_chunk_mgr_create(12 * KEEL_CHUNK_SIZE);
