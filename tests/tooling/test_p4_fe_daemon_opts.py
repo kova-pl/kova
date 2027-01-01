@@ -1,6 +1,7 @@
 """Direct stage1 regression probes. Set KOVA_BIN to the compiler under test."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -33,6 +34,42 @@ class FrontendDaemonTests(unittest.TestCase):
             result = subprocess.run(cmd, cwd=ROOT, env=self.env, text=True,
                                     capture_output=True, timeout=240)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "Unix daemon socket required")
+    def test_daemon_metadata_lifetime(self):
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="p4-") as tmp:
+            sock = str(Path(tmp) / "daemon.sock")
+            env = dict(self.env, KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1",
+                       KOVA_DAEMON_SOCK=sock, KEEL_GLOBAL_CACHE_DIR=str(self.root / "cache"))
+            src = self.root / "main.kova"
+            src.write_text("package app\nfn main() -> i64 { return 0 }\n")
+
+            def invoke(*args):
+                run = subprocess.run([KOVA, *args], env=env, cwd=self.root, text=True,
+                                     capture_output=True, timeout=240)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                return run.stdout
+
+            samples = []
+            try:
+                for i in range(72):
+                    invoke("check", src)
+                    if i % 8 != 7:
+                        continue
+                    status = json.loads(invoke("daemon", "status", "--socket", sock, "--json"))
+                    self.assertEqual(status["queued"], 0)
+                    self.assertEqual(status["tokens_in_use"], 0)
+                    self.assertEqual(len(status["workers"]), 1)
+                    worker = status["workers"][0]
+                    self.assertEqual(Path(worker["workspace"]).resolve(), self.root)
+                    rss = int(subprocess.check_output(
+                        ["ps", "-o", "rss=", "-p", str(status["pid"])], timeout=10))
+                    samples.append((status["pid"], worker["pid"], rss))
+                self.assertEqual(len({row[:2] for row in samples}), 1, samples)
+                self.assertLess(samples[-1][2] - samples[1][2], 8192, samples)
+            finally:
+                subprocess.run([KOVA, "daemon", "stop", "--socket", sock], env=env,
+                               capture_output=True, timeout=30)
 
     def test_identifier_interning(self):
         self.probe("""package probe

@@ -5,6 +5,7 @@ import daemon_protocol
 import host_platform
 import host_uds
 import runtime_abi
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.region.{ScopeArena}
 
@@ -124,13 +125,13 @@ pub struct Worker {
     pub control: i32,
     pub stdout: i32,
     pub stderr: i32,
-    pub workspace: String,
+    pub workspace: DomainBytes,
     pub llvm: bool,
     pub busy: bool,
     pub slot: i32,
 }
 
-pub fn worker_spawn(exe: String, workspace: String, llvm: bool) -> Option[Worker] {
+pub fn worker_spawn(exe: String, workspace: DomainBytes, llvm: bool) -> Option[Worker] {
     let args = DomainVec[String].new()
     defer args.drop()
     args.push(exe)
@@ -143,12 +144,21 @@ pub fn worker_spawn(exe: String, workspace: String, llvm: bool) -> Option[Worker
     defer channels.drop()
     channels.set_len(12)
     let base = unsafe { builtin.lossy_to[i64](builtin.addr(channels.as_mut_ptr())) }
+    // Idle workers outlive the creating job and its connection.
+    let root = DomainBytes.owned_with_capacity(workspace.len()) catch { return None }
+    root.append_bytes(workspace) catch {
+        root.drop()
+        return None
+    }
     let pid = unsafe { kd_spawn_worker(exe, argv, keel_rt_host_environ(), base) }
-    if pid <= 1 { return None }
+    if pid <= 1 {
+        root.drop()
+        return None
+    }
     return Some(Worker {
         pid: pid, control: unsafe { ptr_load[i32](base, 0) },
         stdout: unsafe { ptr_load[i32](base, 1) }, stderr: unsafe { ptr_load[i32](base, 2) },
-        workspace: workspace, llvm: llvm, busy: false, slot: -1,
+        workspace: root, llvm: llvm, busy: false, slot: -1,
     })
 }
 
@@ -157,4 +167,5 @@ pub fn worker_retire(worker: Worker) {
     host_uds_close(worker.control)
     host_uds_close(worker.stdout)
     host_uds_close(worker.stderr)
+    worker.workspace.drop()
 }
