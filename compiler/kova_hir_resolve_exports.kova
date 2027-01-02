@@ -2351,7 +2351,14 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
 }
 
 fn hir_resolve_type_key_in_pkg(hir: TypedHir, ctx: HirResolveContext, owner_pkg: String, key: String) -> TypeId {
+    if str_eq(key, "i64") { return HIR_TID_I64 }
+    if str_eq(key, "bool") { return HIR_TID_BOOL }
     if str_eq(key, "") || str_eq(key, "void") { return HIR_TID_VOID }
+    if str_eq(key, "String") { return HIR_TID_STRING }
+    if str_eq(key, "u32") { return HIR_TID_U32 }
+    if str_eq(key, "u64") { return HIR_TID_U64 }
+    if str_eq(key, "i32") { return HIR_TID_I32 }
+    if str_eq(key, "u8") { return HIR_TID_U8 }
     if str_eq(key, "unknown") { return HIR_TID_UNKNOWN }
     if str_eq(key, "<error>") { return HIR_TID_ERROR }
     let prim = hir.pool.lookup_primitive(key)
@@ -3277,6 +3284,15 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     let owners = DomainMap[String, String].with_capacity(16)
     for t in imports.types { hir_note_instance(owners, t.pkg_name) }
     for f in imports.funcs { hir_note_instance(owners, f.pkg_name) }
+    // Pre-size HIR tables once to avoid repeated doubling reallocations under the arena chunk lock.
+    if imports.types.len() > 8 { hir.types.reserve(hir.types.len() + imports.types.len()) }
+    if imports.fields.len() > 16 { hir.fields.reserve(hir.fields.len() + imports.fields.len()) }
+    if imports.variants.len() > 8 { hir.variants.reserve(hir.variants.len() + imports.variants.len()) }
+    if imports.funcs.len() > 16 {
+        hir.funcs.reserve(hir.funcs.len() + imports.funcs.len())
+        hir.params.reserve(hir.params.len() + imports.funcs.len() * 2)
+    }
+
     // Pass A: Register imported types first so fields/funcs can refer to them
     let imported_def_ids = DomainVec[u32].with_capacity(imports.types.len() + 1)
     let last_nom_idx = DomainMap[String, i64].with_capacity(imports.types.len())
@@ -3608,6 +3624,24 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     // Hydrate exported impl evidence before imported functions are checked.
     // The target key may name a primitive, so resolve it through the same type
     // key path used for imported signatures instead of relying on a nominal ID.
+    let impls_by_head = DomainMap[u32, DomainVec[i64]].with_capacity(imports.impls.len() + 8)
+    defer {
+        for bucket in impls_by_head { bucket.value.drop() }
+        impls_by_head.drop()
+    }
+    let mut exist_ii: i64 = 0
+    while exist_ii < hir.impls.len() {
+        let ex_im = hir.impls.index_get(exist_ii)
+        let ex_head = hir.impl_head_types.get(hir_i64(ex_im.def_id)) ?? ex_im.target_type_id
+        if let Some(b) = impls_by_head.get(ex_head) {
+            b.push(exist_ii)
+        } else {
+            let b = DomainVec[i64].with_capacity(4)
+            b.push(exist_ii)
+            let _ = impls_by_head.insert(ex_head, b)
+        }
+        exist_ii += 1
+    }
     i = 0
     while i < imports.impls.len() {
         let ei = imports.impls.index_get(i)
@@ -3640,37 +3674,43 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 taj += 1
             }
             let mut duplicate = false
-            let mut hi: i64 = 0
-            while hi < hir.impls.len() {
-                let existing = hir.impls.index_get(hi)
-                let existing_head = hir.impl_head_types.get(hir_i64(existing.def_id)) ?? existing.target_type_id
-                let existing_tr_id = hir.impl_trait_ids.get(hir_i64(existing.def_id)) ?? HIR_NONE
-                let same_trait = existing_tr_id == trait_id
-                if existing_head == target_tid &&
-                   same_trait &&
-                   hir_i64(existing.trait_arg_len) == imp_targs.len() {
-                    let mut args_same = true
-                    let mut ak: i64 = 0
-                    while ak < imp_targs.len() {
-                        if hir.extra_u32.index_get(hir_i64(existing.trait_arg_start) + ak) != imp_targs.index_get(ak) {
-                            args_same = false
+            if let Some(bucket) = impls_by_head.get(target_tid) {
+                let mut bi: i64 = 0
+                while bi < bucket.len() {
+                    let existing = hir.impls.index_get(bucket.index_get(bi))
+                    let existing_tr_id = hir.impl_trait_ids.get(hir_i64(existing.def_id)) ?? HIR_NONE
+                    if existing_tr_id == trait_id && hir_i64(existing.trait_arg_len) == imp_targs.len() {
+                        let mut args_same = true
+                        let mut ak: i64 = 0
+                        while ak < imp_targs.len() {
+                            if hir.extra_u32.index_get(hir_i64(existing.trait_arg_start) + ak) != imp_targs.index_get(ak) {
+                                args_same = false
+                                break
+                            }
+                            ak += 1
+                        }
+                        if args_same && (hir.manager_candidate(trait_id) ||
+                            (hir.attributes.get("$impl_pkg$" + hir_fmt_u32(existing.def_id)) ?? hir.module.pkg_name) == ei.pkg_name) {
+                            if hir.manager_candidate(trait_id) {
+                                hir.diags.error("E0223", existing.span, "duplicate imported manager provider")
+                            }
+                            duplicate = true
                             break
                         }
-                        ak += 1
                     }
-                    if args_same && (hir.manager_candidate(trait_id) ||
-                        (hir.attributes.get("$impl_pkg$" + hir_fmt_u32(existing.def_id)) ?? hir.module.pkg_name) == ei.pkg_name) {
-                        if hir.manager_candidate(trait_id) {
-                            hir.diags.error("E0223", existing.span, "duplicate imported manager provider")
-                        }
-                        duplicate = true
-                        break
-                    }
+                    bi += 1
                 }
-                hi += 1
             }
             if !duplicate {
-                let impl_id = hir_u32(hir.impls.len())
+                let new_impl_idx = hir.impls.len()
+                let impl_id = hir_u32(new_impl_idx)
+                if let Some(b) = impls_by_head.get(target_tid) {
+                    b.push(new_impl_idx)
+                } else {
+                    let b = DomainVec[i64].with_capacity(4)
+                    b.push(new_impl_idx)
+                    let _ = impls_by_head.insert(target_tid, b)
+                }
                 let ta_start = if imp_targs.len() > 0 { hir.push_extra_vec(imp_targs) } else { hir_u32(0) }
                 let first_targ = if imp_targs.len() > 0 { imp_targs.index_get(0) } else { HIR_NONE }
                 hir.impls.push(HirImplDef {
@@ -3791,6 +3831,23 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         i += 1
     }
 
+    // Pre-intern common synthetic parameter names (`self`, `p0`..`p7`) and
+    // cache mangled package link prefixes so large transitive export sets avoid
+    // repeating string allocation & byte-by-byte package mangling per function.
+    let sym_self = hir.pool.intern_sym("self")
+    let sym_p = DomainVec[u32].with_capacity(8)
+    defer sym_p.drop()
+    sym_p.push(hir.pool.intern_sym("p0"))
+    sym_p.push(hir.pool.intern_sym("p1"))
+    sym_p.push(hir.pool.intern_sym("p2"))
+    sym_p.push(hir.pool.intern_sym("p3"))
+    sym_p.push(hir.pool.intern_sym("p4"))
+    sym_p.push(hir.pool.intern_sym("p5"))
+    sym_p.push(hir.pool.intern_sym("p6"))
+    sym_p.push(hir.pool.intern_sym("p7"))
+    let pkg_link_pfx = DomainMap[String, String].with_capacity(32)
+    defer pkg_link_pfx.drop()
+
     i = 0
     while i < imports.funcs.len() {
         let ef = imports.funcs.index_get(i)
@@ -3809,21 +3866,26 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let mut p_is_self = false
             let mut p_is_mut = false
             let mut p_is_move = false
+            let mut is_static = false
             let mut pkey = raw_pkey
-            let is_static = str_starts_with(pkey, "$static:")
-            if is_static {
-                pkey = str_slice(pkey, 8, str_len(pkey))
-            } else if str_starts_with(pkey, "$self:") {
-                p_is_self = true
-                pkey = str_slice(pkey, 6, str_len(pkey))
-            }
-            if str_starts_with(pkey, "$move:") {
-                p_is_move = true
-                pkey = str_slice(pkey, 6, str_len(pkey))
-            }
-            if str_starts_with(pkey, "$mut:") {
-                p_is_mut = true
-                pkey = str_slice(pkey, 5, str_len(pkey))
+            if str_len(pkey) > 0 && str_at(pkey, 0) == 36 {
+                is_static = str_starts_with(pkey, "$static:")
+                if is_static {
+                    pkey = str_slice(pkey, 8, str_len(pkey))
+                } else if str_starts_with(pkey, "$self:") {
+                    p_is_self = true
+                    pkey = str_slice(pkey, 6, str_len(pkey))
+                }
+                if str_len(pkey) > 0 && str_at(pkey, 0) == 36 {
+                    if str_starts_with(pkey, "$move:") {
+                        p_is_move = true
+                        pkey = str_slice(pkey, 6, str_len(pkey))
+                    }
+                    if str_len(pkey) > 0 && str_at(pkey, 0) == 36 && str_starts_with(pkey, "$mut:") {
+                        p_is_mut = true
+                        pkey = str_slice(pkey, 5, str_len(pkey))
+                    }
+                }
             }
             let pty = hir_resolve_type_key_in_pkg(hir, ctx, ef.pkg_name, pkey)
             // Older export records did not encode the receiver role.
@@ -3840,8 +3902,15 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                     p_is_mut = (ef.cbpir_flags & CBPIR_FN_BORROW_MUT_SELF) != 0
                 }
             }
+            let pname_sym = if p_is_self {
+                sym_self
+            } else if j < 8 {
+                sym_p.index_get(j)
+            } else {
+                hir.pool.intern_sym("p" + hir_fmt_i64(j))
+            }
             hir.params.push(HirParam {
-                name_sym: hir.pool.intern_sym(if p_is_self { "self" } else { "p" + hir_fmt_i64(j) }),
+                name_sym: pname_sym,
                 type_id: pty,
                 is_mut: p_is_mut,
                 is_move: p_is_move,
@@ -3866,8 +3935,24 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let owner = hir.pool.sym_text(hir.pool.type_row(owner_tid).name_sym)
             if owner == "" { ef.name } else { owner + "." + ef.name }
         } else if is_meth { hir_last_dot_segment(ef.owner_type) + "." + ef.name } else { ef.name }
-        let link_str = if ef.link_name != "" { ef.link_name } else {
-            hir_mangle_fn_link(ef.pkg_name, full_name, is_ext, is_meth, ef.type_param_count > 0)
+        let link_str = if ef.link_name != "" {
+            ef.link_name
+        } else if is_ext {
+            full_name
+        } else if !is_meth && str_eq(full_name, "main") {
+            "kova_fn_main"
+        } else {
+            let pfx = match pkg_link_pfx.get(ef.pkg_name) {
+                Some(cached) => cached,
+                None => {
+                    let pm = hir_mangle_pkg_name(ef.pkg_name)
+                    let computed = if !str_eq(pm, "") { "kova_fn_" + pm + "__" } else { "kova_fn_" }
+                    let _ = pkg_link_pfx.insert(ef.pkg_name, computed)
+                    computed
+                },
+            }
+            let base = pfx + full_name
+            if ef.type_param_count > 0 { base + "$poly" } else { base }
         }
         let pkg_abi_bit: u32 = if !is_ext { CBPIR_FN_PACKAGE_ABI } else { 0 }
         hir.funcs.push(HirFunc {
@@ -4303,7 +4388,7 @@ pub fn hir_type_param_has_builtin_bound(hir: TypedHir, fn_id: DefId, param_idx: 
 }
 
 pub fn hir_type_has_explicit_drop(hir: TypedHir, tid: TypeId) -> bool {
-    if tid == HIR_NONE { return false }
+    if tid == HIR_NONE || hir.impls.is_empty() { return false }
     let row = hir.pool.type_row(tid)
     let def_id = if row.def_id != HIR_NONE {
         row.def_id
@@ -4317,13 +4402,11 @@ pub fn hir_type_has_explicit_drop(hir: TypedHir, tid: TypeId) -> bool {
     while i < hir.impls.len() {
         let im = hir.impls.index_get(i)
         if im.trait_sym != HIR_NONE {
-            let tname = hir.pool.sym_text(im.trait_sym)
-            if str_eq(tname, "Drop") || str_eq(hir_last_dot_segment(tname), "Drop") {
-                if im.target_type_id == owner_tid || im.target_type_id == tid {
-                    return true
-                }
-                let im_row = hir.pool.type_row(im.target_type_id)
-                if def_id != HIR_NONE && im_row.def_id == def_id {
+            let target_matches = im.target_type_id == owner_tid || im.target_type_id == tid ||
+                (def_id != HIR_NONE && hir.pool.type_row(im.target_type_id).def_id == def_id)
+            if target_matches {
+                let tname = hir.pool.sym_text(im.trait_sym)
+                if str_eq(tname, "Drop") || str_eq(hir_last_dot_segment(tname), "Drop") {
                     return true
                 }
             }

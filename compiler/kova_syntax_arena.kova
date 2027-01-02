@@ -1252,14 +1252,22 @@ pub const PSTATE_TYPE_DEPTH: i64 = 2
 pub const PSTATE_STMT_DEPTH: i64 = 3
 pub const PSTATE_PAT_DEPTH: i64 = 4
 
+struct SyntaxParserBacking {
+    stream: Option[SyntaxTokenStream],
+    raw_kinds: i64,
+    raw_texts: i64,
+    raw_lines: i64,
+    raw_cols: i64,
+    raw_offsets: i64,
+}
+
 pub struct SyntaxParser {
     pub arena: AstArena,
-    pub stream: Option[SyntaxTokenStream],
-    pub raw_kinds: i64,
-    pub raw_texts: i64,
-    pub raw_lines: i64,
-    pub raw_cols: i64,
-    pub raw_offsets: i64,
+    backing: DomainVec[SyntaxParserBacking],
+    kinds_narrow: DomainVec[i32],
+    texts_vec: DomainVec[String],
+    narrow_len: i64,
+    has_fast_stream: bool,
     pub tok_len: i64,
     pub file_id: u16,
     pub state: DomainVec[i64],
@@ -1286,14 +1294,22 @@ impl SyntaxParser {
         state.push(0)
         state.push(0)
         state.push(0)
-        return SyntaxParser {
-            arena: arena,
+        let backing = DomainVec[SyntaxParserBacking].with_capacity(1)
+        backing.push(SyntaxParserBacking {
             stream: Some(stream),
             raw_kinds: 0,
             raw_texts: 0,
             raw_lines: 0,
             raw_cols: 0,
             raw_offsets: 0,
+        })
+        return SyntaxParser {
+            arena: arena,
+            backing: backing,
+            kinds_narrow: stream.kinds.narrow,
+            texts_vec: stream.texts,
+            narrow_len: stream.kinds.narrow.len(),
+            has_fast_stream: true,
             tok_len: stream.len(),
             file_id: file_id,
             state: state,
@@ -1309,14 +1325,22 @@ impl SyntaxParser {
         state.push(0)
         state.push(0)
         state.push(0)
-        return SyntaxParser {
-            arena: AstArena.new(file_id),
+        let backing = DomainVec[SyntaxParserBacking].with_capacity(1)
+        backing.push(SyntaxParserBacking {
             stream: None,
             raw_kinds: tok_kinds,
             raw_texts: tok_texts,
             raw_lines: tok_lines,
             raw_cols: tok_cols,
             raw_offsets: tok_offsets,
+        })
+        return SyntaxParser {
+            arena: AstArena.new(file_id),
+            backing: backing,
+            kinds_narrow: DomainVec[i32].new(),
+            texts_vec: DomainVec[String].new(),
+            narrow_len: 0,
+            has_fast_stream: false,
             tok_len: ivec_len(tok_kinds),
             file_id: file_id,
             state: state,
@@ -1338,42 +1362,64 @@ impl SyntaxParser {
 
     pub fn token_kind_at(self, idx: i64) -> i64 {
         if idx < 0 || idx >= self.tok_len { return TOK_EOF }
-        if let Some(s) = self.stream {
+        if idx < self.narrow_len {
+            return builtin.to[i64](self.kinds_narrow.index_get(idx))
+        }
+        let b = self.backing.index_get(0)
+        if let Some(s) = b.stream {
             return s.kinds.index_get(idx)
         }
-        return ivec_get(self.raw_kinds, idx)
+        return ivec_get(b.raw_kinds, idx)
     }
 
     pub fn token_text_at(self, idx: i64) -> String {
         if idx < 0 || idx >= self.tok_len { return "" }
-        if let Some(s) = self.stream {
-            return s.texts.index_get(idx)
+        if self.has_fast_stream {
+            return self.texts_vec.index_get(idx)
         }
-        return svec_get(self.raw_texts, idx)
+        let b = self.backing.index_get(0)
+        return svec_get(b.raw_texts, idx)
     }
 
     pub fn token_line_at(self, idx: i64) -> i64 {
         if idx < 0 || idx >= self.tok_len { return 0 }
-        if let Some(s) = self.stream {
+        let b = self.backing.index_get(0)
+        if let Some(s) = b.stream {
             return s.lines.index_get(idx)
         }
-        return ivec_get(self.raw_lines, idx)
+        return ivec_get(b.raw_lines, idx)
     }
 
     pub fn peek_kind(self) -> i64 {
-        return self.token_kind_at(self.pos())
+        let cur = self.state.index_get(PSTATE_POS)
+        if cur >= 0 && cur < self.narrow_len {
+            return builtin.to[i64](self.kinds_narrow.index_get(cur))
+        }
+        return self.token_kind_at(cur)
     }
 
     pub fn peek_kind_at(self, offset: i64) -> i64 {
-        return self.token_kind_at(self.pos() + offset)
+        let idx = self.state.index_get(PSTATE_POS) + offset
+        if idx >= 0 && idx < self.narrow_len {
+            return builtin.to[i64](self.kinds_narrow.index_get(idx))
+        }
+        return self.token_kind_at(idx)
     }
 
     pub fn peek_text(self) -> String {
-        return self.token_text_at(self.pos())
+        let cur = self.state.index_get(PSTATE_POS)
+        if self.has_fast_stream && cur >= 0 && cur < self.tok_len {
+            return self.texts_vec.index_get(cur)
+        }
+        return self.token_text_at(cur)
     }
 
     pub fn peek_text_at(self, offset: i64) -> String {
-        return self.token_text_at(self.pos() + offset)
+        let idx = self.state.index_get(PSTATE_POS) + offset
+        if self.has_fast_stream && idx >= 0 && idx < self.tok_len {
+            return self.texts_vec.index_get(idx)
+        }
+        return self.token_text_at(idx)
     }
 
     pub fn at_eof(self) -> bool {
@@ -1381,37 +1427,90 @@ impl SyntaxParser {
     }
 
     pub fn advance(self) -> void {
-        let cur = self.pos()
-        if cur < self.tok_len && self.token_kind_at(cur) != TOK_EOF {
-            self.set_pos(cur + 1)
+        let cur = self.state.index_get(PSTATE_POS)
+        if cur < self.tok_len {
+            let k = if cur >= 0 && cur < self.narrow_len {
+                builtin.to[i64](self.kinds_narrow.index_get(cur))
+            } else {
+                self.token_kind_at(cur)
+            }
+            if k != TOK_EOF {
+                let _ok = self.state.set(PSTATE_POS, cur + 1)
+            }
         }
     }
 
     pub fn same_line_as_prev(self) -> bool {
-        let cur = self.pos()
+        let cur = self.state.index_get(PSTATE_POS)
         if cur <= 0 { return true }
         return self.token_line_at(cur) == self.token_line_at(cur - 1)
     }
 
     pub fn at_kw(self, kw: String) -> bool {
-        return self.peek_kind() == TOK_IDENT && str_eq(self.peek_text(), kw)
+        let cur = self.state.index_get(PSTATE_POS)
+        let k = if cur >= 0 && cur < self.narrow_len {
+            builtin.to[i64](self.kinds_narrow.index_get(cur))
+        } else {
+            self.token_kind_at(cur)
+        }
+        if k != TOK_IDENT { return false }
+        let t = if self.has_fast_stream && cur >= 0 && cur < self.tok_len {
+            self.texts_vec.index_get(cur)
+        } else {
+            self.token_text_at(cur)
+        }
+        return str_eq(t, kw)
     }
 
     pub fn at_kw_at(self, offset: i64, kw: String) -> bool {
-        return self.peek_kind_at(offset) == TOK_IDENT && str_eq(self.peek_text_at(offset), kw)
+        let idx = self.state.index_get(PSTATE_POS) + offset
+        let k = if idx >= 0 && idx < self.narrow_len {
+            builtin.to[i64](self.kinds_narrow.index_get(idx))
+        } else {
+            self.token_kind_at(idx)
+        }
+        if k != TOK_IDENT { return false }
+        let t = if self.has_fast_stream && idx >= 0 && idx < self.tok_len {
+            self.texts_vec.index_get(idx)
+        } else {
+            self.token_text_at(idx)
+        }
+        return str_eq(t, kw)
     }
 
     pub fn consume_kind(self, kind: i64) -> bool {
-        if self.peek_kind() == kind {
-            self.advance()
+        let cur = self.state.index_get(PSTATE_POS)
+        let k = if cur >= 0 && cur < self.narrow_len {
+            builtin.to[i64](self.kinds_narrow.index_get(cur))
+        } else {
+            self.token_kind_at(cur)
+        }
+        if k == kind {
+            if cur < self.tok_len && k != TOK_EOF {
+                let _ok = self.state.set(PSTATE_POS, cur + 1)
+            }
             return true
         }
         return false
     }
 
     pub fn consume_kw(self, kw: String) -> bool {
-        if self.at_kw(kw) {
-            self.advance()
+        let cur = self.state.index_get(PSTATE_POS)
+        let k = if cur >= 0 && cur < self.narrow_len {
+            builtin.to[i64](self.kinds_narrow.index_get(cur))
+        } else {
+            self.token_kind_at(cur)
+        }
+        if k != TOK_IDENT { return false }
+        let t = if self.has_fast_stream && cur >= 0 && cur < self.tok_len {
+            self.texts_vec.index_get(cur)
+        } else {
+            self.token_text_at(cur)
+        }
+        if str_eq(t, kw) {
+            if cur < self.tok_len {
+                let _ok = self.state.set(PSTATE_POS, cur + 1)
+            }
             return true
         }
         return false
@@ -1420,11 +1519,18 @@ impl SyntaxParser {
     pub fn source_span(self, start: i64, end: i64, site: i64) -> AstSpan {
         let mut span = ast_span(start, end, self.file_id)
         if site >= 0 && site < self.tok_len {
-            span.line = syn_to_u32(self.token_line_at(site))
-            let mut col = 0
-            if let Some(s) = self.stream { col = s.cols.index_get(site) }
-            else if self.raw_cols != 0 { col = ivec_get(self.raw_cols, site) }
-            if col > 0 && col <= 65535 { span.col = builtin.lossy_to[u16](col) }
+            let b = self.backing.index_get(0)
+            if let Some(s) = b.stream {
+                span.line = syn_to_u32(s.lines.index_get(site))
+                let col = s.cols.index_get(site)
+                if col > 0 && col <= 65535 { span.col = builtin.lossy_to[u16](col) }
+            } else {
+                span.line = syn_to_u32(ivec_get(b.raw_lines, site))
+                if b.raw_cols != 0 {
+                    let col = ivec_get(b.raw_cols, site)
+                    if col > 0 && col <= 65535 { span.col = builtin.lossy_to[u16](col) }
+                }
+            }
         }
         return span
     }
