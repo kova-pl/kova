@@ -440,6 +440,7 @@ pub struct ProcessSupervisor {
     pub active: u32,
     pub quarantined: u32,
     pub next_generation: u64,
+    pub total_completed_drains: u64,
     pub operations: Vec[ProcessOperation],
     pub completed_drains: Vec[DrainRecord],
 }
@@ -453,9 +454,18 @@ impl ProcessSupervisor {
             active: 0,
             quarantined: 0,
             next_generation: 1,
+            total_completed_drains: 0,
             operations: Vec[ProcessOperation].new(),
             completed_drains: Vec[DrainRecord].new(),
         }
+    }
+
+    fn record_completed_drain(mut self, rec: DrainRecord) -> void {
+        self.total_completed_drains += 1
+        if self.completed_drains.len() >= 64 {
+            let _ = self.completed_drains.remove(0)
+        }
+        self.completed_drains.push(rec)
     }
 
     pub fn is_quiescent(self) -> bool {
@@ -490,6 +500,36 @@ impl ProcessSupervisor {
         }
         let gen = self.next_generation
         self.next_generation = next_gen
+        // Reuse a reaped slot with a fresh ABA generation to keep daemon memory bounded.
+        let mut reuse_idx: i64 = -1
+        for i in 0..self.operations.len() {
+            if self.operations[i].state == ProcessState.Reaped {
+                reuse_idx = i
+                break
+            }
+        }
+        if reuse_idx >= 0 {
+            let idx = builtin.lossy_to[u32](reuse_idx)
+            let key = ProcessKey {
+                host: self.host_id.value,
+                index: idx,
+                generation: gen,
+            }
+            let drain = DrainRecord.new(key, request, spec.kind, now_ns)
+            self.operations.as_mut_slice()[reuse_idx] = ProcessOperation {
+                key: key,
+                operation: operation,
+                request: request,
+                state: ProcessState.Running,
+                spec: spec,
+                launched_ns: now_ns,
+                cancel_reason: None,
+                exit: None,
+                drain: drain,
+            }
+            self.active += 1
+            return Ok(key)
+        }
         let idx = builtin.lossy_to[u32](self.operations.len())
         let key = ProcessKey {
             host: self.host_id.value,
@@ -644,7 +684,7 @@ impl ProcessSupervisor {
             self.active -= 1
         }
         let rec = self.operations[idx].drain
-        self.completed_drains.push(rec)
+        self.record_completed_drain(rec)
         return Ok(rec)
     }
 
@@ -715,7 +755,7 @@ impl ProcessSupervisor {
         self.operations.as_mut_slice()[idx].drain.reap_and_release_ns = Some(now_ns)
         self.active -= 1
         let rec = self.operations[idx].drain
-        self.completed_drains.push(rec)
+        self.record_completed_drain(rec)
         if neg_bytes {
             return Err(ProcessError.InvalidSpec)
         }
@@ -723,6 +763,26 @@ impl ProcessSupervisor {
             return Err(ProcessError.OutputLimit)
         }
         return Ok(rec)
+    }
+
+    /// Execute the canonical 5-step cancellation & quiescence sequence when the
+    /// daemon has signalled, closed channels, terminated, and reaped a worker process.
+    pub fn cancel_and_reap_five_step(
+        mut self,
+        key: ProcessKey,
+        reason: CancelReason,
+        exit: ProcessExit,
+        now_ns: i64
+    ) -> Result[DrainRecord, ProcessError] {
+        let Some(idx) = self.find_index(key) else {
+            return Err(ProcessError.NotFound)
+        }
+        let grace_ns = self.operations[idx].spec.limits.terminate_grace_ns
+        self.signal_cancel(key, reason, now_ns)?
+        self.close_channels(key, now_ns)?
+        let _ = self.evaluate_grace_deadline(key, now_ns + grace_ns)?
+        self.force_terminate(key, now_ns + grace_ns)?
+        return self.reap_and_release(key, exit, true, now_ns + grace_ns)
     }
 
     pub fn begin_quiesce(mut self) -> void {
