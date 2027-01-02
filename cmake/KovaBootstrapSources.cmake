@@ -332,6 +332,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     set(_keel_seed_debug_os_inputs)
     set(_keel_seed_io_inputs)
     set(_keel_seed_fs_cache_inputs)
+    set(_keel_seed_llvm_bridge_inputs)
     if(NOT KEEL_PREBUILT_RUNTIME_DIR OR KEEL_BOOTSTRAP_FROM_SEED OR NOT KEEL_PREBUILT_STAGE1_COMPILER)
         add_library(keel_seed_cold_stubs OBJECT bootstrap/seed_cold_stubs.c)
         target_include_directories(keel_seed_cold_stubs PRIVATE runtime/abi/include)
@@ -363,6 +364,9 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         add_library(keel_seed_fs_cache_stubs OBJECT bootstrap/seed_fs_cache_stubs.c)
         target_include_directories(keel_seed_fs_cache_stubs PRIVATE runtime/abi/include runtime/native)
         set(_keel_seed_fs_cache_inputs "$<TARGET_OBJECTS:keel_seed_fs_cache_stubs>")
+        add_library(keel_seed_llvm_bridge_compat OBJECT bootstrap/seed_llvm_bridge_compat.c)
+        target_include_directories(keel_seed_llvm_bridge_compat PRIVATE compiler/backend/llvm/bridge)
+        set(_keel_seed_llvm_bridge_inputs "$<TARGET_OBJECTS:keel_seed_llvm_bridge_compat>")
     endif()
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
         if(NOT KEEL_PREBUILT_RUNTIME_DIR OR KEEL_BOOTSTRAP_FROM_SEED OR NOT KEEL_PREBUILT_STAGE1_COMPILER)
@@ -1006,13 +1010,13 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${_keel_verified_seed}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=2 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
-                ${_keel_seed_mem_inputs} ${_keel_seed_types_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
+                ${_keel_seed_mem_inputs} ${_keel_seed_types_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs} ${_keel_seed_llvm_bridge_inputs}
                 "${_keel_seed_context_lib}"
                 "${_keel_seed_rt_core_lib}"
                 "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
         DEPENDS kova-seed-boot kova_rt kova_crypto_rt kova_rt_compact
                 "${_keel_seed_context_lib}" "${_keel_seed_rt_core_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
-                ${_keel_seed_mem_inputs} ${_keel_seed_types_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
+                ${_keel_seed_mem_inputs} ${_keel_seed_types_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs} ${_keel_seed_llvm_bridge_inputs}
                 "${KEEL_BOOTSTRAP_SEED}" "${KOVA_BOOTSTRAP_SEED_MANIFEST}" "${_kova_seed_fetcher}"
                 "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
