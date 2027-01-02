@@ -278,11 +278,12 @@ class TestN4DagScalingEndToEnd(unittest.TestCase):
             self.assertEqual(run_exe(exe, proj, env).strip(), "15")
 
     def test_warm_disk_hydrated_sync_hof_specialization(self) -> None:
-        """Warm rebuild with disk-hydrated upstream pub suspending HOF must hydrate on demand for @no_suspend caller."""
+        """Warm rebuild with disk-hydrated upstream pub suspending HOF must hydrate on demand so downstream @no_suspend caller stays valid."""
         with tempfile.TemporaryDirectory(prefix="n4-synchof-") as td:
             base = Path(td)
             proj = base / "proj"
             (proj / "src" / "hof").mkdir(parents=True)
+            (proj / "src" / "mid").mkdir(parents=True)
             (proj / "mod.kova").write_text(
                 'Mod { name: "n4hof", version: "0.1.0", paths: ["src"] }\n',
                 encoding="utf-8",
@@ -294,16 +295,24 @@ class TestN4DagScalingEndToEnd(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            main_path = proj / "src" / "main.kova"
-            main_path.write_text(
-                "package n4hof.app\n"
+            mid_path = proj / "src" / "mid" / "mid.kova"
+            mid_path.write_text(
+                "package n4hof.mid\n"
                 "import hof\n"
-                "@no_suspend\n"
-                "fn run_sync(v: i64) -> i64 {\n"
+                "pub fn run_sync(v: i64) -> i64 {\n"
                 "    return apply_cb(v, |n: i64| -> i64 { return n * 2 })\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "main.kova").write_text(
+                "package n4hof.app\n"
+                "import mid\n"
+                "@no_suspend\n"
+                "fn verify_sync(v: i64) -> i64 {\n"
+                "    return run_sync(v)\n"
                 "}\n"
                 "fn main() -> i64 {\n"
-                "    println(run_sync(10))\n"
+                "    println(verify_sync(10))\n"
                 "    return 0\n"
                 "}\n",
                 encoding="utf-8",
@@ -311,23 +320,19 @@ class TestN4DagScalingEndToEnd(unittest.TestCase):
             exe_suffix = ".exe" if os.name == "nt" else ""
             exe = base / f"app{exe_suffix}"
             env = base_env(base / "cache", 4)
-            # 1. Cold build populates disk cache for `n4hof.hof`.
+            # 1. Cold build populates disk cache for `n4hof.hof`; `n4hof.mid.run_sync`
+            #    specializes `apply_cb` so `@no_suspend verify_sync` compiles cleanly.
             run_kova(self.kova, ["build", str(proj), "-o", str(exe)], proj, env)
             self.assertEqual(run_exe(exe, proj, env).strip(), "21")
 
-            # 2. Edit downstream caller only: `n4hof.hof` hydrates from disk (no live HIR),
-            #    yet `@no_suspend` caller `run_sync` must still trigger on-demand HIR hydration
-            #    so `specialize_sync_hof_calls` specializes `apply_cb`.
-            main_path.write_text(
-                "package n4hof.app\n"
+            # 2. Edit `mid` only: `n4hof.hof` hydrates from disk (no live HIR),
+            #    yet `mid` must still trigger on-demand HIR hydration so
+            #    `specialize_sync_hof_calls` keeps `run_sync` non-suspending for `@no_suspend verify_sync`.
+            mid_path.write_text(
+                "package n4hof.mid\n"
                 "import hof\n"
-                "@no_suspend\n"
-                "fn run_sync(v: i64) -> i64 {\n"
+                "pub fn run_sync(v: i64) -> i64 {\n"
                 "    return apply_cb(v, |n: i64| -> i64 { return n * 3 })\n"
-                "}\n"
-                "fn main() -> i64 {\n"
-                "    println(run_sync(10))\n"
-                "    return 0\n"
                 "}\n",
                 encoding="utf-8",
             )
