@@ -11696,15 +11696,21 @@ pub fn check_borrows(input: TypedHir, target: HirTargetLayout) -> TypedHir {
     let mut hir = input
     hir.borrow_type_queries = Some(queries)
     let module_origin = hir.module.sdk_origin
-    let mut bi: i64 = 0
-    while bi < hir.bodies.len() {
-        let mut body = hir.bodies.index_get(bi)
-        let f = hir.funcs.index_get(hir_i64(body.fn_id))
-        let drop_start = hir_u32(hir.drops.len())
-        // CFG, loan and ownership tables die with this body. Keep the
-        // walk itself in package storage for diagnostics and attributes.
+    let total_bodies = hir.bodies.len()
+    let mut batch_start: i64 = 0
+    while batch_start < total_bodies {
+        // Amortize `ScopeArena` create/destroy (which acquires the global chunk-pool lock)
+        // across batches of 64 bodies while keeping scratch memory tightly bounded.
         let scratch = ScopeArena.new_pass("hir.borrow.body")
-        let mut bs = with (mem: scratch.mgr()) { BorrowState.new(hir, body, target) }
+        let batch_end = if batch_start + 64 < total_bodies { batch_start + 64 } else { total_bodies }
+        let mut bi: i64 = batch_start
+        while bi < batch_end {
+            let mut body = hir.bodies.index_get(bi)
+            let f = hir.funcs.index_get(hir_i64(body.fn_id))
+            let drop_start = hir_u32(hir.drops.len())
+            // CFG, loan and ownership tables die with this batch. Keep the
+            // walk itself in package storage for diagnostics and attributes.
+            let mut bs = with (mem: scratch.mgr()) { BorrowState.new(hir, body, target) }
         bs.init_fields(hir, body)
         let template = hir.mono_origin_fn.get(hir_i64(body.fn_id)) ?? body.fn_id
         hir.module.sdk_origin = if hir.attributes.contains("$std_body$" + hir_fmt_u32(template)) {
@@ -11785,6 +11791,8 @@ pub fn check_borrows(input: TypedHir, target: HirTargetLayout) -> TypedHir {
         bodies_ref.index_set(bi, body)
         bs.destroy()
         bi += 1
+        }
+        batch_start = batch_end
     }
     hir.module.sdk_origin = module_origin
     // Publish cross-package return-source parameter masks for multi-parameter
