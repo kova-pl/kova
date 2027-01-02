@@ -18,9 +18,15 @@ import kova_query_graph
 import kova_query_scan
 import kova_query_dag
 import stage1.diagnostics.repair
+import stage1.v2.diag.diagnostics.{
+    DiagnosticBag, DiagnosticCode, DiagFact, LocalCollector,
+    FAM_SYNTAX, FAM_RESOLVE, FAM_TYPE, FAM_OWNERSHIP, FAM_EFFECT, FAM_INTERNAL,
+    PHASE_PARSE, PHASE_RESOLVE, PHASE_TYPECHECK,
+    SEV_ERROR, SEV_WARNING,
+}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import std.text.{copy_string, byte_at, byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
+import std.text.{copy_string, byte_at, byte_len, byte_slice, find_byte_offset, starts_with, ends_with, contains, trim_ascii, to_lower}
 import std.fmt.{fmt_i64}
 
 // ── Public LSP Query Result Models ────────────────────────────────────────────
@@ -1397,6 +1403,51 @@ pub fn lspq_extract_doc_comment(source: String, decl_offset: i64) -> String {
 }
 
 
+fn lspq_v2_diag_code(code: String, is_syntax: bool) -> DiagnosticCode {
+    let fam: u16 = if is_syntax { FAM_SYNTAX }
+        else if starts_with(code, "E01") { FAM_RESOLVE }
+        else if starts_with(code, "E02") || starts_with(code, "E03") { FAM_TYPE }
+        else if starts_with(code, "E04") || starts_with(code, "E05") { FAM_OWNERSHIP }
+        else if starts_with(code, "E06") || starts_with(code, "E19") { FAM_EFFECT }
+        else { FAM_INTERNAL }
+    let mut num: u32 = 0
+    let n = byte_len(code)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(code, i)
+        if ch >= 48 && ch <= 57 {
+            num = num * 10 + builtin.truncate[u32](ch - 48)
+        }
+        i += 1
+    }
+    return DiagnosticCode.new(fam, num)
+}
+
+fn lspq_emit_v2_diag(
+    mut collector: LocalCollector,
+    file_id: u32,
+    code: String,
+    severity: i64,
+    message: String,
+    offset: i64,
+    length: i64,
+    phase: u8,
+) -> void {
+    let is_syntax = phase == PHASE_PARSE
+    let start_i = if offset > 0 { offset } else { 0 }
+    let end_i = if length > 0 { start_i + length } else { start_i }
+    let mut fact = DiagFact.new(
+        file_id,
+        builtin.truncate[u32](start_i),
+        lspq_v2_diag_code(code, is_syntax),
+        if severity == 2 { SEV_WARNING } else { SEV_ERROR },
+        phase,
+        code + "\x1f" + message,
+    )
+    fact.byte_end = builtin.truncate[u32](end_i)
+    let _ = collector.emit(move fact)
+}
+
 pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_id: u32,
                                  out: DomainVec[LspQueryDiag]) -> (i64, i64) {
     let fidx = qdb_i64(file_id)
@@ -1406,10 +1457,7 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
     let st = engine.ensure_stream(file_id)
     let src_len = byte_len(ft.content)
 
-    let seen = DomainMap[String, bool].with_capacity(16)
-
-    let mut syn_count: i64 = 0
-    let mut sem_count: i64 = 0
+    let mut collector = LocalCollector.new(file_id, PHASE_TYPECHECK, 0)
 
     // 1. Unresolved local imports (E0151) from fast import graph
     let fmeta = engine.file_metas.index_get(fidx)
@@ -1437,20 +1485,7 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
                 Some(reason) => "cannot load imported module `" + missing + "`: " + reason,
                 None => "cannot resolve imported module `" + missing + "`",
             }
-            let key = "E0151:" + fmt_i64(off) + ":" + msg
-            if !seen.contains(key) {
-                let _old = seen.insert(key, true)
-                out.push(LspQueryDiag {
-                    file: ft.path,
-                    code: "E0151",
-                    severity: 1,
-                    message: msg,
-                    offset: off,
-                    length: len,
-                    is_syntax: false,
-                })
-                sem_count += 1
-            }
+            lspq_emit_v2_diag(mut collector, file_id, "E0151", 1, msg, off, len, PHASE_RESOLVE)
             ui += 1
         }
     }
@@ -1490,20 +1525,7 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
             }
         }
         let msg = engine.pkg_cycle_message(pkg_id)
-        let key = "E0152:" + fmt_i64(off) + ":" + msg
-        if !seen.contains(key) {
-            let _old = seen.insert(key, true)
-            out.push(LspQueryDiag {
-                file: ft.path,
-                code: "E0152",
-                severity: 1,
-                message: msg,
-                offset: off,
-                length: len,
-                is_syntax: false,
-            })
-            sem_count += 1
-        }
+        lspq_emit_v2_diag(mut collector, file_id, "E0152", 1, msg, off, len, PHASE_RESOLVE)
     }
 
     // 2. Syntax diagnostics directly from `kova_syntax` (`AstArena`)
@@ -1519,20 +1541,7 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
             }
             let hint = diagnostic_hint_suffix(d3_repair_hint(sd.code, ""))
             let msg = sd.msg + hint
-            let key = sd.code + ":" + fmt_i64(off) + ":" + sd.msg
-            if !seen.contains(key) {
-                let _old = seen.insert(key, true)
-                out.push(LspQueryDiag {
-                    file: ft.path,
-                    code: sd.code,
-                    severity: 1,
-                    message: msg,
-                    offset: off,
-                    length: len,
-                    is_syntax: true,
-                })
-                syn_count += 1
-            }
+            lspq_emit_v2_diag(mut collector, file_id, sd.code, 1, msg, off, len, PHASE_PARSE)
             i += 1
         }
     }
@@ -1554,25 +1563,43 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
             }
             if !hir_is_synthetic_span(diag_span) && diag_span.file_id == fid16 {
                 let (off, len) = lspq_span_bytes(st, diag_span, src_len)
-                let key = hd.code + ":" + fmt_i64(off) + ":" + hd.msg
-                if !seen.contains(key) {
-                    let _old = seen.insert(key, true)
-                    let hint = diagnostic_hint_suffix(d3_repair_hint(hd.code, ""))
-                    let sev: i64 = if hd.severity == HIR_DIAG_WARNING { 2 } else { 1 }
-                    out.push(LspQueryDiag {
-                        file: ft.path,
-                        code: hd.code,
-                        severity: sev,
-                        message: hd.msg + hint,
-                        offset: off,
-                        length: len,
-                        is_syntax: false,
-                    })
-                    if sev == 1 { sem_count += 1 }
-                }
+                let hint = diagnostic_hint_suffix(d3_repair_hint(hd.code, ""))
+                let sev: i64 = if hd.severity == HIR_DIAG_WARNING { 2 } else { 1 }
+                lspq_emit_v2_diag(mut collector, file_id, hd.code, sev, hd.msg + hint, off, len, PHASE_TYPECHECK)
             }
             i += 1
         }
+    }
+
+    // 4. Deterministic canonical sort, deduplication, and sealing via V2 `DiagnosticBag`.
+    let mut bag = DiagnosticBag.new(0, 0)
+    bag.merge_collector(move collector)
+    let _digest = bag.seal()
+
+    let mut syn_count: i64 = 0
+    let mut sem_count: i64 = 0
+    let fs = bag.facts.as_slice()
+    for fi in 0..fs.len() {
+        let raw = fs[fi].message
+        let sep = find_byte_offset(raw, "\x1f", 0) ?? { -1 }
+        let code = if sep >= 0 { copy_string(byte_slice(raw, 0, sep)) } else { "E0000" }
+        let msg = if sep >= 0 { copy_string(byte_slice(raw, sep + 1, byte_len(raw))) } else { copy_string(raw) }
+        let off = builtin.to[i64](fs[fi].byte_offset)
+        let end_off = builtin.to[i64](fs[fi].byte_end)
+        let len = if end_off > off { end_off - off } else { 0 }
+        let sev: i64 = if fs[fi].severity == SEV_WARNING { 2 } else { 1 }
+        let is_syn = fs[fi].phase == PHASE_PARSE
+        out.push(LspQueryDiag {
+            file: ft.path,
+            code: code,
+            severity: sev,
+            message: msg,
+            offset: off,
+            length: len,
+            is_syntax: is_syn,
+        })
+        if is_syn { syn_count += 1 }
+        else if sev == 1 { sem_count += 1 }
     }
     return (syn_count, sem_count)
 }

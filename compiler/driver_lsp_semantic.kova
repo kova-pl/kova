@@ -10,6 +10,12 @@ import driver_lsp_query_nav
 import fmt_layout
 import runtime_abi
 import kinds
+import stage1.v2.syntax.outline.{
+    scan_file_outline,
+    DECL_FN, DECL_STRUCT, DECL_ENUM, DECL_TRAIT, DECL_IMPL,
+    DECL_CONST, DECL_TYPE_ALIAS, DECL_EXTERN_FN, DECL_TEST,
+}
+import stage1.v2.sema.def_index.{DefIndex, make_pkg_key}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
@@ -785,30 +791,54 @@ fn lsp_signature_help(snap: LspQuerySnapshot, path: String, source: String, curs
         lsp_join_vec(parameters, ",") + "]}],\"activeSignature\":0,\"activeParameter\":" + fmt_i64(active) + "}"
 }
 
-fn lsp_workspace_symbols(cancel: Option[Mutex[bool]], query_arena: ArenaMgr, engine: LspQueryEngine,
-                         documents: DomainVec[LspDocument], query: String) -> String {
+fn lsp_v2_decl_symbol_kind(kind: u8) -> i64 {
+    if kind == DECL_FN || kind == DECL_EXTERN_FN || kind == DECL_TEST { return 12 }
+    if kind == DECL_STRUCT { return 23 }
+    if kind == DECL_ENUM { return 10 }
+    if kind == DECL_TRAIT { return 11 }
+    if kind == DECL_CONST { return 14 }
+    if kind == DECL_TYPE_ALIAS { return 26 }
+    return 13
+}
+
+/// Zero-AST, zero-HIR workspace symbol lookup backed by V2 `FileOutline`
+/// (`stage1.v2.syntax.outline`) and `DefIndex` (`stage1.v2.sema.def_index`).
+/// Does not touch `LspQueryEngine` or `query_arena`.
+fn lsp_workspace_symbols_v2(cancel: Option[Mutex[bool]], documents: DomainVec[LspDocument], query: String) -> String {
     let items = DomainVec[String].with_capacity(16)
     let needle = to_lower(query)
+    let mut doc_idx: u32 = 0
     for document in documents {
         if let Some(token) = cancel { if token.get() { break } }
         let path = lsp_path_for(document.uri)
         if path == "" { continue }
-        let snap = with (mem: query_arena) {
-            lsp_query_build_snapshot(engine, lsp_engine_path_key(engine, path))
-        }
-        defer snap.destroy()
+        let bytes = document.text.as_bytes()
+        let outline = scan_file_outline(bytes)
+        let pkg_name = if outline.has_package {
+            trim_ascii(String.from_utf8_lossy(outline.package_name.slice(bytes)))
+        } else { "main" }
+        let mut def_idx = DefIndex.new(make_pkg_key(pkg_name))
+        let _ = def_idx.add_file_outline(doc_idx, path, bytes, move outline)
+        doc_idx += 1
         let line_idx = lsp_line_index_build(document.text); defer lsp_line_index_destroy(line_idx)
         let uri_quoted = lsp_quote(document.uri)
-        for sym in snap.symbols {
-            if sym.file != path || sym.owner != "" || sym.kind == "local" || sym.kind == "param" ||
-                sym.kind == "impl" || (needle != "" && !contains(to_lower(sym.name), needle)) { continue }
+        let es = def_idx.entries.as_slice()
+        for ei in 0..es.len() {
+            if es[ei].kind == DECL_IMPL || es[ei].name == "" { continue }
+            if needle != "" && !contains(to_lower(es[ei].name), needle) { continue }
             let loc = "{\"uri\":" + uri_quoted + ",\"range\":" +
-                lsp_line_index_range_json(line_idx, document.text, sym.offset, sym.length) + "}"
-            items.push("{\"name\":" + lsp_quote(sym.name) + ",\"kind\":" +
-                fmt_i64(lsp_symbol_kind(sym)) + ",\"location\":" + loc + "}")
+                lsp_line_index_range_json(line_idx, document.text,
+                    builtin.to[i64](es[ei].name_range.start), builtin.to[i64](es[ei].name_range.len())) + "}"
+            items.push("{\"name\":" + lsp_quote(es[ei].name) + ",\"kind\":" +
+                fmt_i64(lsp_v2_decl_symbol_kind(es[ei].kind)) + ",\"location\":" + loc + "}")
         }
     }
     return "[" + lsp_join_vec(items, ",") + "]"
+}
+
+fn lsp_workspace_symbols(cancel: Option[Mutex[bool]], query_arena: ArenaMgr, engine: LspQueryEngine,
+                         documents: DomainVec[LspDocument], query: String) -> String {
+    return lsp_workspace_symbols_v2(cancel, documents, query)
 }
 
 fn lsp_inlay_hints(engine: LspQueryEngine, snap: LspQuerySnapshot, path: String, source: String, params: String) -> String {
@@ -1085,9 +1115,7 @@ fn lsp_semantic_dispatch_engine(cancel: Option[Mutex[bool]], query_arena: ArenaM
     }
     if method == "textDocument/codeAction" { return Ok("[]") }
     if method == "textDocument/documentSymbol" {
-        let snap = with (mem: query_arena) {
-            lsp_query_build_outline_snapshot(engine, lsp_engine_path_key(engine, path))
-        }
+        let snap = lsp_query_build_outline_snapshot_from_source(path, source)
         defer snap.destroy()
         return Ok(lsp_outline_from_snapshot(snap, path, source))
     }
@@ -1166,6 +1194,12 @@ fn lsp_semantic_dispatch_engine(cancel: Option[Mutex[bool]], query_arena: ArenaM
 
 // Stateless single-shot entrypoint (creates an ephemeral `LspQueryEngine` inside a scratch arena).
 pub fn lsp_semantic_query(method: String, params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
+    if method == "textDocument/documentSymbol" {
+        return lsp_document_symbol_scratch(params, documents)
+    }
+    if method == "workspace/symbol" {
+        return lsp_workspace_symbol_scratch(None, params, documents)
+    }
     let scratch = ArenaMgr.create(ByteSize.b(67108864))
     defer scratch.destroy()
     let output = with (mem: scratch) {
@@ -1183,6 +1217,50 @@ pub fn lsp_semantic_query(method: String, params: String, documents: DomainVec[L
     let text = copy.to_str() catch { return Err("invalid semantic query result") }
     if success { return Ok(text) }
     return Err(text)
+}
+
+fn lsp_document_symbol_in_arena(params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
+    let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch error {
+        return Err(lsp_query_error(-32602, error))
+    }
+    if path == "" || !lsp_source_exists(path, documents) {
+        return Ok(lsp_empty_result("textDocument/documentSymbol"))
+    }
+    let source = lsp_semantic_source(path, documents)
+    let snap = lsp_query_build_outline_snapshot_from_source(path, source)
+    defer snap.destroy()
+    return Ok(lsp_outline_from_snapshot(snap, path, source))
+}
+
+fn lsp_document_symbol_scratch(params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
+    let scratch = ArenaMgr.create(ByteSize.b(67108864))
+    defer scratch.destroy()
+    let output = with (mem: scratch) {
+        match lsp_document_symbol_in_arena(params, documents) {
+            Ok(body) => (true, DomainBytes.owned_from_str(body)),
+            Err(error) => (false, DomainBytes.owned_from_str(error)),
+        }
+    }
+    let (success, encoded) = output
+    let copy = encoded catch { return Err("cannot retain documentSymbol result") }
+    defer copy.drop()
+    let text = copy.to_str() catch { return Err("invalid documentSymbol result") }
+    if success { return Ok(text) }
+    return Err(text)
+}
+
+fn lsp_workspace_symbol_scratch(cancel: Option[Mutex[bool]], params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
+    let scratch = ArenaMgr.create(ByteSize.b(67108864))
+    defer scratch.destroy()
+    let output = with (mem: scratch) {
+        let query = lsp_item_text(params, "query")
+        let body = lsp_workspace_symbols_v2(cancel, documents, query)
+        DomainBytes.owned_from_str(body)
+    }
+    let copy = output catch { return Err("cannot retain workspace/symbol result") }
+    defer copy.drop()
+    let text = copy.to_str() catch { return Err("invalid workspace/symbol result") }
+    return Ok(text)
 }
 
 fn lsp_format_document_in_arena(params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
@@ -1330,12 +1408,11 @@ fn lsp_file_needs_warm(engine: LspQueryEngine, path: String) -> bool {
 fn lsp_collect_warm_paths(engine: LspQueryEngine, method: String, params: String,
                           documents: DomainVec[LspDocument]) -> DomainVec[String] {
     let paths = DomainVec[String].with_capacity(4)
-    if method == "workspace/symbol" || method == "textDocument/references" || method == "textDocument/rename" {
+    if method == "textDocument/references" || method == "textDocument/rename" {
         for doc in documents {
             let p = lsp_path_for(doc.uri)
             if p != "" && lsp_file_needs_warm(engine, p) { paths.push(p) }
         }
-        if method == "workspace/symbol" { return paths }
     }
     let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch { return paths }
     if path != "" && lsp_source_exists(path, documents) && lsp_file_needs_warm(engine, path) {
@@ -1347,10 +1424,17 @@ fn lsp_collect_warm_paths(engine: LspQueryEngine, method: String, params: String
 // Persistent-QueryDb entrypoint owned by `LspServer` across `didOpen`/`didChange`/`didSave`/`didClose`.
 pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: String,
                                  documents: DomainVec[LspDocument]) -> Result[String, String] {
-    // Formatting does not touch `LspQueryEngine`; run in a short-lived scratch
-    // arena so formatting allocations never accumulate in `query_arena`.
+    // Formatting, documentSymbol, and workspace/symbol do not touch `LspQueryEngine`;
+    // run them in a short-lived scratch arena so allocations never accumulate in
+    // `query_arena` and zero AST/HIR warm-up occurs.
     if method == "textDocument/formatting" {
         return lsp_format_document_scratch(params, documents)
+    }
+    if method == "textDocument/documentSymbol" {
+        return lsp_document_symbol_scratch(params, documents)
+    }
+    if method == "workspace/symbol" {
+        return lsp_workspace_symbol_scratch(server.cancel, params, documents)
     }
     let query_arena = lsp_server_ensure_query_arena(mut server)
     // Overlay sync and warm-up can allocate even when dispatch is cancelled.

@@ -10,7 +10,15 @@ import kova_hir_pool
 import kova_hir_model
 import kova_query_model
 import kova_query_graph
+import kova_query_scan.{scan_normalize_path}
 import driver_lsp_query
+import stage1.v2.syntax.outline.{
+    scan_file_outline, scan_decl_members_range, outline_impl_target_range,
+    DECL_FN, DECL_STRUCT, DECL_ENUM, DECL_TRAIT, DECL_IMPL,
+    DECL_CONST, DECL_TYPE_ALIAS, DECL_EXTERN_FN, DECL_TEST,
+    MEMBER_FIELD, MEMBER_VARIANT, MEMBER_METHOD, VIS_PUBLIC,
+}
+import stage1.v2.sema.def_index.{DefIndex, make_pkg_key}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.text.{copy_string, byte_at, byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
@@ -977,25 +985,171 @@ pub fn lsp_query_build_snapshot(engine: LspQueryEngine, path: String) -> LspQuer
     return snap
 }
 
-pub fn lsp_query_build_outline_snapshot(engine: LspQueryEngine, path: String) -> LspQuerySnapshot {
-    let snap = LspQuerySnapshot.empty()
-    let t0 = unsafe { keel_monotonic_now_ns() }
-    let before = engine.db.stats()
-    let Some((_fid, pkg_id)) = engine.ensure_file_ready(path) else { return snap }
-    let he = engine.db.pkg_hirs.index_get(qdb_i64(pkg_id))
-    if he.has_hir {
-        lspq_append_hir_symbols(engine, he.hir, path, snap.symbols)
+fn lspq_outline_compact_sig(raw: String) -> String {
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    let n = byte_len(raw)
+    let mut i: i64 = 0
+    let mut need_space = false
+    let mut started = false
+    while i < n {
+        let c = byte_at(raw, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if started { need_space = true }
+        } else {
+            if need_space { buf_push_byte(b, 32); need_space = false }
+            buf_push_byte(b, c)
+            started = true
+        }
+        i += 1
     }
-    let after = engine.db.stats()
+    return copy_string(buf_as_str(b))
+}
+
+fn lspq_v2_decl_kind_str(kind: u8) -> String {
+    if kind == DECL_STRUCT { return "struct" }
+    if kind == DECL_ENUM { return "enum" }
+    if kind == DECL_TRAIT { return "trait" }
+    if kind == DECL_CONST { return "const" }
+    if kind == DECL_TYPE_ALIAS { return "type" }
+    if kind == DECL_FN || kind == DECL_EXTERN_FN || kind == DECL_TEST { return "fn" }
+    return ""
+}
+
+fn lspq_outline_source_for_path(engine: LspQueryEngine, path: String) -> Option[String] {
+    let norm = scan_normalize_path(path)
+    if let Some(fid) = engine.db.file_by_path.get(norm) {
+        let idx = qdb_i64(fid)
+        if idx >= 0 && idx < engine.file_metas.len() && engine.file_metas.index_get(idx).active {
+            return Some(engine.db.files.index_get(idx).content)
+        }
+    }
+    if lspq_disk_file_exists(norm) {
+        return Some(unsafe { keel_read_file(norm) })
+    }
+    if lspq_disk_file_exists(path) {
+        return Some(unsafe { keel_read_file(path) })
+    }
+    return None
+}
+
+/// Zero-AST, zero-HIR document outline directly from `source` backed by V2
+/// `FileOutline` (`stage1.v2.syntax.outline`) and `DefIndex` (`stage1.v2.sema.def_index`).
+/// Does not touch `LspQueryEngine` or `query_arena`.
+pub fn lsp_query_build_outline_snapshot_from_source(path: String, source: String) -> LspQuerySnapshot {
+    let snap = LspQuerySnapshot.empty()
+    let bytes = source.as_bytes()
+    let outline = scan_file_outline(bytes)
+    let pkg_name = if outline.has_package {
+        copy_string(trim_ascii(String.from_utf8_lossy(outline.package_name.slice(bytes))))
+    } else { "main" }
+    let mut def_idx = DefIndex.new(make_pkg_key(pkg_name))
+    let _ = def_idx.add_file_outline(0, path, bytes, move outline)
+    let es = def_idx.entries.as_slice()
+    for i in 0..es.len() {
+        if es[i].kind == DECL_IMPL {
+            let target_range = outline_impl_target_range(bytes, es[i].header)
+            let owner_name = copy_string(String.from_utf8_lossy(target_range.slice(bytes)))
+            if str_eq(owner_name, "") { continue }
+            let members = scan_decl_members_range(bytes, es[i].kind, es[i].visibility, es[i].body, es[i].has_body)
+            let ms = members.as_slice()
+            for mi in 0..ms.len() {
+                let m = ms[mi]
+                let mname = copy_string(String.from_utf8_lossy(m.name.slice(bytes)))
+                if str_eq(mname, "") { continue }
+                let m_sp_s = builtin.to[i64](m.full.start)
+                let m_sp_e = builtin.to[i64](m.full.end)
+                snap.symbols.push(LspQuerySymbol {
+                    file: path,
+                    offset: builtin.to[i64](m.name.start),
+                    length: builtin.to[i64](m.name.len()),
+                    span_start: m_sp_s,
+                    span_end: m_sp_e,
+                    name: mname,
+                    kind: "fn",
+                    owner: owner_name,
+                    signature: lspq_outline_compact_sig(String.from_utf8_lossy(m.header.slice(bytes))),
+                    receiver: m.has_receiver,
+                    ty: "",
+                    doc: lspq_extract_doc_comment(source, m_sp_s),
+                    is_pub: m.visibility == VIS_PUBLIC,
+                })
+            }
+            continue
+        }
+        let dkind = lspq_v2_decl_kind_str(es[i].kind)
+        if str_eq(dkind, "") || str_eq(es[i].name, "") { continue }
+        let sp_s = builtin.to[i64](es[i].full.start)
+        let sp_e = builtin.to[i64](es[i].full.end)
+        let dname = copy_string(es[i].name)
+        snap.symbols.push(LspQuerySymbol {
+            file: path,
+            offset: builtin.to[i64](es[i].name_range.start),
+            length: builtin.to[i64](es[i].name_range.len()),
+            span_start: sp_s,
+            span_end: sp_e,
+            name: dname,
+            kind: dkind,
+            owner: "",
+            signature: lspq_outline_compact_sig(String.from_utf8_lossy(es[i].header.slice(bytes))),
+            receiver: false,
+            ty: if es[i].kind == DECL_STRUCT || es[i].kind == DECL_ENUM || es[i].kind == DECL_TRAIT { dname } else { "" },
+            doc: lspq_extract_doc_comment(source, sp_s),
+            is_pub: es[i].visibility == VIS_PUBLIC,
+        })
+        if es[i].kind == DECL_STRUCT || es[i].kind == DECL_ENUM || es[i].kind == DECL_TRAIT {
+            let members = scan_decl_members_range(bytes, es[i].kind, es[i].visibility, es[i].body, es[i].has_body)
+            let ms = members.as_slice()
+            for mi in 0..ms.len() {
+                let m = ms[mi]
+                let mname = copy_string(String.from_utf8_lossy(m.name.slice(bytes)))
+                if str_eq(mname, "") { continue }
+                let mkind = if m.kind == MEMBER_FIELD { "field" }
+                    else if m.kind == MEMBER_VARIANT { "variant" }
+                    else { "fn" }
+                let m_sp_s = builtin.to[i64](m.full.start)
+                let m_sp_e = builtin.to[i64](m.full.end)
+                let msig = if m.kind == MEMBER_VARIANT {
+                    dname + "." + mname
+                } else {
+                    lspq_outline_compact_sig(String.from_utf8_lossy(m.header.slice(bytes)))
+                }
+                snap.symbols.push(LspQuerySymbol {
+                    file: path,
+                    offset: builtin.to[i64](m.name.start),
+                    length: builtin.to[i64](m.name.len()),
+                    span_start: m_sp_s,
+                    span_end: m_sp_e,
+                    name: mname,
+                    kind: mkind,
+                    owner: dname,
+                    signature: msig,
+                    receiver: m.has_receiver,
+                    ty: if m.kind == MEMBER_VARIANT { dname } else { "" },
+                    doc: lspq_extract_doc_comment(source, m_sp_s),
+                    is_pub: m.visibility == VIS_PUBLIC,
+                })
+            }
+        }
+    }
+    return snap
+}
+
+/// Zero-AST, zero-HIR document outline backed directly by V2 `FileOutline`
+/// (`stage1.v2.syntax.outline`) and `DefIndex` (`stage1.v2.sema.def_index`).
+pub fn lsp_query_build_outline_snapshot(engine: LspQueryEngine, path: String) -> LspQuerySnapshot {
+    let t0 = unsafe { keel_monotonic_now_ns() }
+    let Some(source) = lspq_outline_source_for_path(engine, path) else { return LspQuerySnapshot.empty() }
+    let snap = lsp_query_build_outline_snapshot_from_source(path, source)
     let elapsed = unsafe { keel_monotonic_now_ns() } - t0
     engine.set_last_metrics(LspQueryMetrics {
         elapsed_ns: elapsed,
-        ast_recomputes: after.ast_recomputes - before.ast_recomputes,
-        ast_green_hits: after.ast_green_hits - before.ast_green_hits,
-        exports_green_cutoffs: after.exports_green_cutoffs - before.exports_green_cutoffs,
-        exports_red_changes: after.exports_red_changes - before.exports_red_changes,
-        hir_recomputes: after.hir_recomputes - before.hir_recomputes,
-        hir_green_hits: after.hir_green_hits - before.hir_green_hits,
+        ast_recomputes: 0,
+        ast_green_hits: 0,
+        exports_green_cutoffs: 0,
+        exports_red_changes: 0,
+        hir_recomputes: 0,
+        hir_green_hits: 0,
         syntax_errors: 0,
         semantic_errors: 0,
     })
