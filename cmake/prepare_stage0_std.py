@@ -243,10 +243,6 @@ def seed_compiler_source(name, text):
             first = text.index(start)
             last = text.index(end, first) + len(end)
             text = text[:first] + body + text[last:]
-    # The pinned TCP framing API also uses an integer byte limit.
-    if name == "persistent_test_host.kova":
-        text = text.replace("let limit = ByteSize.b(builtin.bitcast[u64](TEST_HOST_MAX_FRAME))",
-                            "let limit = TEST_HOST_MAX_FRAME")
     if name == "host_platform_governance.kova":
         text = text.replace('cmd.env("CI", "true")', "cmd")
     # The seed cannot track evacuation of nested diagnostic snapshots.

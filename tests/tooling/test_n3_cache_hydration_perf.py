@@ -29,10 +29,11 @@ def find_kova() -> Path:
     env_bin = os.environ.get("KOVA_BIN")
     candidates = [Path(env_bin)] if env_bin else [
         REPO_ROOT / "build" / ("kova" + EXE_SUFFIX),
-        Path("/tmp/bld-n3/kova" + EXE_SUFFIX),
+        REPO_ROOT / "build" / "Release" / ("kova" + EXE_SUFFIX),
+        REPO_ROOT / "build" / "Debug" / ("kova" + EXE_SUFFIX),
     ]
     for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
+        if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
             return cand.resolve()
     raise FileNotFoundError(f"kova binary not found (tried {candidates})")
 

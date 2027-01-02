@@ -1812,66 +1812,87 @@ pub fn cache_ensure_upstreams_full_exports(cache_dir: String, db: QueryDb, pids:
     }
 
     let mut reloaded: i64 = 0
-    let mut any_cleared = false
+    let mut epoch_seq: i64 = pids.len() + 1
     let mut ci: i64 = 0
-    while ci < to_check.len() {
-        let up_id = to_check.index_get(ci)
-        ci += 1
-        let up_idx = qdb_i64(up_id)
-        let rec = db.pkgs.index_get(up_idx)
-        let ee = db.pkg_exports.index_get(up_idx)
-        if !ee.has_exports { continue }
-        if !cache_exports_is_header_only_stub(ee.exports, rec.pkg_name) { continue }
-        let ok = hydrate_pkg_from_cache_fs(fs, db, up_id, true) catch { false }
-        if ok {
-            reloaded += 1
-        } else {
-            any_cleared = true
-            let mut pe = db.pkg_exports.index_get(up_idx)
-            pe.has_exports = false
-            let mut pes = db.pkg_exports
-            pes.index_set(up_idx, pe)
-            let mut ae = db.pkg_artifacts.index_get(up_idx)
-            ae.cbpir_bytes.drop()
-            ae.has_artifact = false
-            ae.cbpir_digest = 0
-            ae.cbpir_bytes = DomainBytes.new()
-            let mut aes = db.pkg_artifacts
-            aes.index_set(up_idx, ae)
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut any_cleared = false
+        while ci < to_check.len() {
+            let up_id = to_check.index_get(ci)
+            ci += 1
+            let up_idx = qdb_i64(up_id)
+            let rec = db.pkgs.index_get(up_idx)
+            let ee = db.pkg_exports.index_get(up_idx)
+            if !ee.has_exports { continue }
+            if !cache_exports_is_header_only_stub(ee.exports, rec.pkg_name) { continue }
+            let ok = hydrate_pkg_from_cache_fs(fs, db, up_id, true) catch { false }
+            if ok {
+                reloaded += 1
+            } else {
+                any_cleared = true
+                let mut pe = db.pkg_exports.index_get(up_idx)
+                pe.has_exports = false
+                let mut pes = db.pkg_exports
+                pes.index_set(up_idx, pe)
+                let mut ae = db.pkg_artifacts.index_get(up_idx)
+                ae.cbpir_bytes.drop()
+                ae.has_artifact = false
+                ae.cbpir_digest = 0
+                ae.cbpir_bytes = DomainBytes.new()
+                let mut aes = db.pkg_artifacts
+                aes.index_set(up_idx, ae)
+            }
         }
-    }
-    while any_cleared {
-        any_cleared = false
-        let mut di: i64 = 0
-        while di < n {
-            if db.pkg_exports.index_get(di).has_exports {
-                let rec = db.pkgs.index_get(di)
-                let mut broken = false
-                let mut k: i64 = 0
-                while k < rec.dep_pkg_ids.len() {
-                    let dep_idx = qdb_i64(rec.dep_pkg_ids.index_get(k))
-                    k += 1
-                    if dep_idx >= 0 && dep_idx < n && !db.pkg_exports.index_get(dep_idx).has_exports {
-                        broken = true
-                        break
+        while any_cleared {
+            any_cleared = false
+            let mut di: i64 = 0
+            while di < n {
+                if db.pkg_exports.index_get(di).has_exports {
+                    let rec = db.pkgs.index_get(di)
+                    let mut broken = false
+                    let mut k: i64 = 0
+                    while k < rec.dep_pkg_ids.len() {
+                        let dep_idx = qdb_i64(rec.dep_pkg_ids.index_get(k))
+                        k += 1
+                        if dep_idx >= 0 && dep_idx < n && !db.pkg_exports.index_get(dep_idx).has_exports {
+                            broken = true
+                            break
+                        }
+                    }
+                    if broken {
+                        any_cleared = true
+                        let mut pe = db.pkg_exports.index_get(di)
+                        pe.has_exports = false
+                        let mut pes = db.pkg_exports
+                        pes.index_set(di, pe)
+                        let mut ae = db.pkg_artifacts.index_get(di)
+                        ae.cbpir_bytes.drop()
+                        ae.has_artifact = false
+                        ae.cbpir_digest = 0
+                        ae.cbpir_bytes = DomainBytes.new()
+                        let mut aes = db.pkg_artifacts
+                        aes.index_set(di, ae)
+                        // Queue newly-cleared dependent's transitive upstreams so sibling
+                        // header-only branches in diamonds are also upgraded to full exports.
+                        epoch_seq += 1
+                        let ups2 = kqc_collect_upstream_epoch(db, qdb_u32(di), seen_epoch, qdb_u32(epoch_seq))
+                        let mut ui2: i64 = 0
+                        while ui2 < ups2.len() {
+                            let up_id2 = ups2.index_get(ui2)
+                            ui2 += 1
+                            let up_idx2 = qdb_i64(up_id2)
+                            if up_idx2 >= 0 && up_idx2 < n && !queued.index_get(up_idx2) {
+                                queued_mut.index_set(up_idx2, true)
+                                to_check.push(up_id2)
+                                changed = true
+                            }
+                        }
+                        ups2.drop()
                     }
                 }
-                if broken {
-                    any_cleared = true
-                    let mut pe = db.pkg_exports.index_get(di)
-                    pe.has_exports = false
-                    let mut pes = db.pkg_exports
-                    pes.index_set(di, pe)
-                    let mut ae = db.pkg_artifacts.index_get(di)
-                    ae.cbpir_bytes.drop()
-                    ae.has_artifact = false
-                    ae.cbpir_digest = 0
-                    ae.cbpir_bytes = DomainBytes.new()
-                    let mut aes = db.pkg_artifacts
-                    aes.index_set(di, ae)
-                }
+                di += 1
             }
-            di += 1
         }
     }
     return Ok(reloaded)
@@ -2713,7 +2734,7 @@ pub fn hydrate_db_from_cache_ex(cache_dir: String, db: QueryDb, topo_order: Doma
         }
     }
 
-    if (idx_had_corrupt_tail || idx_bytes > KQ_INDEX_COMPACT_BYTES) && !index_map.is_empty() {
+    if idx_had_corrupt_tail || (idx_bytes > KQ_INDEX_COMPACT_BYTES && !index_map.is_empty()) {
         cache_compact_hydration_index(fs, index_map)
     }
     if t0 != 0 {

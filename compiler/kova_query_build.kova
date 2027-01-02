@@ -5504,7 +5504,7 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask,
         let full_obj = host_path_join(cfg.cache_root, rel)
         if let Ok(fs) = BuildCacheFs.open(cfg.cache_root) {
             defer fs.destroy()
-            if fs.is_file(rel) && qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
+            if !cfg.session.verify_cache && fs.is_file(rel) && qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
                 fs.touch_cache_hit(rel)
                 return Ok(QbuildShardEmitResult { path: full_obj, content_digest: "", content_stamp: qbuild_empty_file_stat() })
             }
@@ -6484,7 +6484,7 @@ fn qbuild_reach_plan_try_fastpath(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbui
             }
             let obj_rel = qbuild_cas_rel_obj(key, mono)
             let full_obj = host_path_join(cfg.cache_root, obj_rel)
-            if qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
+            if !cfg.session.verify_cache && qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
                 cas_hits += 1
                 let dig_rec = qbuild_cached_obj_digest_for_hit_fs(cfg.cache_root, Some(fs), full_obj)
                 if !build_digest_valid(dig_rec.digest) || !dig_rec.stamp.has_identity {
@@ -6774,7 +6774,7 @@ fn qbuild_prep_one_pkg(cfg: QbuildBackendConfig, pkg: QbuildPrunedPkg, view: Cbp
             qbuild_shard_cache_key_ext(cfg, pkg.pkg_name, owner_digest, sh.shard_id, shard_count, pkg.is_entry, fn_dig, true)
         }
         let mut hit_path = ""
-        if use_cas {
+        if use_cas && !cfg.session.verify_cache {
             let rel = qbuild_cas_rel_obj(key, mono)
             let full_obj = host_path_join(cfg.cache_root, rel)
             if qbuild_cached_object_valid(full_obj, want_dwo) {
@@ -7305,7 +7305,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
                                     qbuild_shard_cache_key_ext(cfg, pkg.pkg_name, owner_digest, sh.shard_id, shard_count, pkg.is_entry, fn_dig, true)
                                 }
                                 let mut hit_path = ""
-                                if use_cas {
+                                if use_cas && !cfg.session.verify_cache {
                                     let rel = qbuild_cas_rel_obj(key, mono)
                                     let full_obj = host_path_join(cfg.cache_root, rel)
                                     if qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
@@ -7505,7 +7505,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
                 qbuild_shard_cache_key_ext(cfg, pkg.pkg_name, owner_digest, sh.shard_id, shard_count, pkg.is_entry, fn_dig, true)
             }
             let mut hit_path = ""
-            if use_cas {
+            if use_cas && !cfg.session.verify_cache {
                 let rel = qbuild_cas_rel_obj(key, sh.shard_id == QBUILD_MONO_SHARD)
                 let full_obj = host_path_join(cfg.cache_root, rel)
                 if qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
@@ -7759,7 +7759,8 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
                 } else {
                     qbuild_shard_cache_key_ext(cfg, rec.pkg_name, owner_digest, h.cgu_index, ae.cgu_handles.len(), is_entry, sh_digest, true)
                 }
-                if h.cgu_digest != query_hash_fnv64(expected_key) ||
+                if cfg.session.verify_cache ||
+                   h.cgu_digest != query_hash_fnv64(expected_key) ||
                    !qbuild_cached_object_valid(h.object_path, qbuild_want_split_dwarf(cfg)) {
                     all_valid = false; break
                 }
@@ -9649,7 +9650,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // Profile use must match the catalog and compute the order digest before
     // consulting the link cache. Only unprofiled builds can skip discovery.
     let cache_link = !record_evidence && !has_pco_facts && obs_mode != "train" && !validate_tv && link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
-    let cache_manifest = cache_link && !profiling
+    let cache_manifest = cache_link && !profiling && !sess.verify_cache
     if plan.command == "build" && !prove_stats && !driver_has_option(plan, "--emit-llvm") && cache_manifest &&
        str_eq(emit_analysis_path, "") &&
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
@@ -9938,12 +9939,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // cached exports can omit or reorder otherwise unused imported methods.
     let parity_dump = emit_cbpir_path != "" && direct_backend != ""
     let has_any_cap_ceiling = graph.has_capability_ceiling || graph.pkg_cap_restricted.len() > 0
-    let needs_hir = record_evidence || has_pco_facts || parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir || graph.has_allow_unsafe || has_any_cap_ceiling
+    let needs_hir = record_evidence || has_pco_facts || parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir || graph.has_allow_unsafe || has_any_cap_ceiling || driver_has_option(plan, "--emit-sema-json")
     let whole_program_prune = !hot_reload && need_objects && !emit_obj && !shared && !export_only &&
         // Retain the same reachable objects that feed the executable link.
         (base.packs.len() > 0 || sess.prune_reachable != "0")
     let reach_plan_eligible = whole_program_prune && !is_test_cmd && !hot_reload && !wasm_layered && base.packs.len() == 0 &&
-        !no_cache && !str_eq(cas_root, "") && !str_eq(qdb_cache_dir, "") &&
+        !no_cache && !sess.verify_cache && !str_eq(cas_root, "") && !str_eq(qdb_cache_dir, "") &&
         !has_pco_facts && !profiling && !validate_tv && !record_evidence &&
         !emit_llvm && str_eq(emit_cbpir_path, "") && !prove_stats &&
         qbuild_cgu_cache_enabled(cfg_early)
@@ -10648,6 +10649,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                     let mut aes_c = db.pkg_artifacts
                     aes_c.index_set(ci, ae_c)
                 }
+                if !str_eq(qdb_cache_dir, "") {
+                    let _ = cache_ensure_upstreams_full_exports(qdb_cache_dir, db, corrupt_pids) catch { 0 }
+                }
                 let mut recov_opts = exec_opts
                 recov_opts.lazy_bpir = false
                 if cached_raw_hashes.iter_len() > 0 {
@@ -10959,7 +10963,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     } else { "" }
     let link_fp = if !str_eq(reloc_link_fp, "") { reloc_link_fp + ":" + out_abs } else { "" }
-    if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
+    if !sess.verify_cache && rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
        str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
         let pub_lock = qbuild_output_lock_acquire(out_abs, path) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)

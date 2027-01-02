@@ -317,6 +317,43 @@ print("OK", st1, st2, msg1[:120])
             self.assertEqual(r_off.returncode, 0, r_off.stderr)
             self.assertFalse(sym.exists())
 
+    def test_verify_cache_detects_and_repairs_corrupted_obj_and_output(self) -> None:
+        """--verify-cache / KOVA_VERIFY_CACHE=1 bypasses stat-only shortcuts and repairs corrupted cached .o and output."""
+        with tempfile.TemporaryDirectory(prefix="n1-verify-cache-") as tmp:
+            td = Path(tmp).resolve()
+            cache = td / "cache"
+            src = td / "main.kova"
+            src.write_text('package main\nfn main() -> i32 { println("verify-ok"); return 0 }\n', encoding="utf-8")
+            exe = _exe(td, "app")
+            env = self._base_env(cache)
+            r1 = subprocess.run(
+                [str(self.kova), "build", str(src), "-o", str(exe)],
+                cwd=td, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(subprocess.run([str(exe)], capture_output=True, text=True, timeout=30).stdout.strip(), "verify-ok")
+
+            # Corrupt every cached .o file AND corrupt the output binary (preserving size).
+            obj_files = [p for p in cache.rglob("*.o") if p.is_file()]
+            self.assertGreater(len(obj_files), 0, "expected cached .o files")
+            for obj in obj_files:
+                st = obj.stat()
+                os.chmod(obj, 0o644)
+                obj.write_bytes(b"\x00" * st.st_size)
+                os.chmod(obj, 0o444)
+            exe_st = exe.stat()
+            exe.write_bytes(b"\x00" * exe_st.st_size)
+
+            # Rebuilding with --verify-cache must bypass stat-only shortcuts, re-emit clean .o, and repair output.
+            r2 = subprocess.run(
+                [str(self.kova), "build", "--verify-cache", str(src), "-o", str(exe)],
+                cwd=td, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            run2 = subprocess.run([str(exe)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+            self.assertEqual(run2.returncode, 0, run2.stderr)
+            self.assertEqual(run2.stdout.strip(), "verify-ok")
+
 
 if __name__ == "__main__":
     unittest.main()
