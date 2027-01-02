@@ -2,6 +2,7 @@
 """Track N1 regression suite: trusted local CAS, safe in-process lldMain, fast obs sidecar, and --verify-cache."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import platform
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -152,6 +154,75 @@ class TrackN1FastlinkAndCasTests(unittest.TestCase):
             self.assertGreater(r_fail.returncode, 0, "expected clean non-zero link error, not signal")
             self.assertIn("n1_missing_symbol_xyz_999", r_fail.stdout + r_fail.stderr)
 
+            # Unwritable output path (parent is a regular file) must exit cleanly with captured diagnostic
+            # and keep JSON diagnostic stream clean.
+            blocker = td / "not_a_dir"
+            blocker.write_text("x", encoding="utf-8")
+            r_fatal = subprocess.run(
+                [str(self.kova), "build", "--format=json", str(src), "-o", str(blocker / "app")],
+                env=self._base_env(cache, {"KOVA_NO_CACHE": "1"}),
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertGreater(r_fatal.returncode, 0, "expected clean non-zero exit on unwritable output path")
+            combined_fatal = r_fatal.stdout + r_fatal.stderr
+            self.assertTrue(len(combined_fatal.strip()) > 0, "expected diagnostic message on fatal link failure")
+
+            # Corrupt .o passed via --link-lib triggers fatal LLD archive/object error; must recover cleanly.
+            corrupt_obj = td / "corrupt.o"
+            corrupt_obj.write_bytes(b"NOT_A_VALID_OBJECT_FILE_1234567890")
+            r_corrupt = subprocess.run(
+                [str(self.kova), "build", str(src), "--link-lib", str(corrupt_obj), "-o", str(td / "corrupt_app")],
+                env=self._base_env(cache, {"KOVA_NO_CACHE": "1"}),
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertGreater(r_corrupt.returncode, 0, "expected clean non-zero exit on corrupt object")
+            self.assertTrue(len((r_corrupt.stdout + r_corrupt.stderr).strip()) > 0)
+
+    @unittest.skipUnless(platform.system() == "Darwin", "macOS shared bridge ctypes probe")
+    def test_inprocess_lld_fatal_captured_and_poison_latch(self) -> None:
+        dylib = self.kova.parent / "libkova_llvm_bridge.dylib"
+        if not dylib.is_file():
+            self.skipTest(f"libkova_llvm_bridge.dylib not found alongside {self.kova}")
+        with tempfile.TemporaryDirectory(prefix="n1-bridge-fatal-") as tmp:
+            td = Path(tmp).resolve()
+            corrupt = td / "bad.o"
+            corrupt.write_bytes(b"CORRUPT_MACHO_OBJECT_BYTES")
+            missing_out = td / "nonexistent_dir_xyz" / "out_exe"
+            probe = f"""
+import ctypes, sys
+class Err(ctypes.Structure):
+    _fields_ = [("message", ctypes.c_char * 512)]
+class Target(ctypes.Structure):
+    _fields_ = [("kind", ctypes.c_uint32), ("triple", ctypes.c_char_p)]
+class Opts(ctypes.Structure):
+    _fields_ = [
+        ("target", Target),
+        ("kind", ctypes.c_uint32),
+        ("output_path", ctypes.c_char_p),
+        ("arguments", ctypes.POINTER(ctypes.c_char_p)),
+        ("argument_count", ctypes.c_size_t),
+    ]
+lib = ctypes.CDLL({str(dylib)!r})
+lib.kova_llvm_bridge_link_native.argtypes = [ctypes.POINTER(Opts), ctypes.POINTER(Err)]
+lib.kova_llvm_bridge_link_native.restype = ctypes.c_int32
+args = (ctypes.c_char_p * 1)({str(corrupt)!r}.encode())
+opts = Opts(Target(0, None), 1, {str(missing_out)!r}.encode(), args, 1)
+err = Err()
+st1 = lib.kova_llvm_bridge_link_native(ctypes.byref(opts), ctypes.byref(err))
+msg1 = err.message.decode("utf-8", errors="replace")
+assert st1 != 0 and len(msg1) > 0, (st1, msg1)
+# Second call in same process must either cleanly report link error or lld_poisoned (never crash).
+err2 = Err()
+st2 = lib.kova_llvm_bridge_link_native(ctypes.byref(opts), ctypes.byref(err2))
+msg2 = err2.message.decode("utf-8", errors="replace")
+assert st2 != 0 and len(msg2) > 0, (st2, msg2)
+print("OK", st1, st2, msg1[:80])
+"""
+            r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+            self.assertEqual(r.stderr.strip(), "", f"LLD leaked raw diagnostics to stderr: {r.stderr!r}")
+            self.assertIn("OK ", r.stdout)
+
     def test_trusted_cas_no_temp_leftovers_and_posix_readonly(self) -> None:
         with tempfile.TemporaryDirectory(prefix="n1-cas-") as tmp:
             td = Path(tmp).resolve()
@@ -170,7 +241,9 @@ class TrackN1FastlinkAndCasTests(unittest.TestCase):
                 self.assertEqual(subprocess.run([str(exe)], timeout=30).returncode, 0)
 
             self.assertEqual(list(cache.rglob(".ktmp-*")), [], "no leftover .ktmp-* files in cache")
+            self.assertEqual(list(cache.rglob(".keel-*")), [], "no leftover .keel-* files in cache")
             self.assertEqual(list(td.glob(".ktmp-*")), [], "no leftover .ktmp-* files in output dir")
+            self.assertEqual(list(td.glob(".keel-*")), [], "no leftover .keel-* files in output dir")
             if os.name == "posix":
                 cas_blobs = [p for p in (cache / "cas").rglob("*") if p.is_file() and "tmp" not in p.parts]
                 self.assertGreater(len(cas_blobs), 0, "expected published CAS blobs")

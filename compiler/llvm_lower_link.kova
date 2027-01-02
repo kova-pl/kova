@@ -42,6 +42,7 @@ pub struct LilNativeRuntimeLibs {
 
 extern "C" fn keel_rt_host_executable_access(path: String) -> i32
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
+extern "C" fn keel_rt_host_daemon_in_server() -> i32
 extern "C" fn kova_llvm_bridge_default_host_triple(out: *mut u8, capacity: usize) -> i32
 extern "C" fn kova_llvm_bridge_is_host_target(triple: String) -> i32
 extern "C" fn kova_llvm_bridge_gzip_size(data: *const u8, length: i64) -> i64
@@ -390,11 +391,12 @@ fn lil_find_link_debug_dylib_arg(args: DomainVec[String]) -> String {
 }
 
 fn lil_use_inprocess_link(from_daemon: bool) -> bool {
+    if from_daemon || unsafe { keel_rt_host_daemon_in_server() } != 0 { return false }
     let v = env_get("KOVA_LLVM_INPROCESS") ?? ""
     if v == "0" || v == "false" { return false }
     if v == "1" || v == "true" { return true }
     if (env_get("KOVA_LLVM_BRIDGE_WORKER_EXE") ?? "") != "" { return false }
-    return !from_daemon
+    return true
 }
 
 fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: DomainVec[String], storage: DomainVec[DomainBytes]) -> Result[void, String] {
@@ -451,6 +453,12 @@ fn lil_bridge_link_for(cgu: LilCgu, kind: u32, output: String, args: DomainVec[S
         let pointer = ptr.from_addr[*mut LilBridgeLinkOptions](builtin.addr(payload.as_mut_ptr()))
         if kind <= 2 { kova_llvm_bridge_link_native(pointer, cgu.error.as_mut_ptr()) }
         else { kova_llvm_bridge_link_wasm(pointer, cgu.error.as_mut_ptr()) }
+    }
+    if status != 0 {
+        let diag = lil_read_cstr(builtin.addr(cgu.error.as_mut_ptr()), cgu.error.len())
+        if contains(diag, "lld_poisoned:") {
+            return llvm_worker_run_link(kind, cgu.target.kind, cgu.target.triple, output, use_args)
+        }
     }
     return lil_bridge_check(status, cgu.error, "link LLVM objects")
 }
@@ -1542,20 +1550,21 @@ fn lil_obs_try_fast_macho_doc(output: String, workspace_root: String) -> Option[
             hdr.build_id_len = 16
             for b in 0..16 { hdr.build_id[b] = unsafe { ptr_load[u8](raw, at + 8 + b) } }
         } else if cmd == 0x19 && n >= 72 {
-            if lil_obs_raw_cstr(raw, at + 8, at + 24) == "__TEXT" {
+            let is_text_seg = lil_obs_raw_cstr(raw, at + 8, at + 24) == "__TEXT"
+            if is_text_seg {
                 base = lil_obs_raw_word(raw, len, at + 24, 8)
-            }
-            let sections = lil_obs_raw_word(raw, len, at + 64, 4)
-            if sections * 80 > n - 72 { return None }
-            for j in 0..sections {
-                let s = at + 72 + j * 80
-                if lil_obs_raw_cstr(raw, s, s + 16) == "__text" &&
-                   lil_obs_raw_cstr(raw, s + 16, s + 32) == "__TEXT" {
-                    text = lil_obs_raw_word(raw, len, s + 32, 8)
-                    let sec_size = lil_obs_raw_word(raw, len, s + 40, 8)
-                    if base < 0 || text < base || sec_size < 0 || sec_size > len ||
-                       text > 9223372036854775807 - sec_size { return None }
-                    text_end = text + sec_size
+                let sections = lil_obs_raw_word(raw, len, at + 64, 4)
+                if sections * 80 > n - 72 { return None }
+                for j in 0..sections {
+                    let s = at + 72 + j * 80
+                    if lil_obs_raw_cstr(raw, s, s + 16) == "__text" &&
+                       lil_obs_raw_cstr(raw, s + 16, s + 32) == "__TEXT" {
+                        text = lil_obs_raw_word(raw, len, s + 32, 8)
+                        let sec_size = lil_obs_raw_word(raw, len, s + 40, 8)
+                        if base < 0 || text < base || sec_size < 0 || sec_size > len ||
+                           text > 9223372036854775807 - sec_size { return None }
+                        text_end = text + sec_size
+                    }
                 }
             }
         } else if cmd == 2 && n == 24 {
@@ -1605,7 +1614,7 @@ fn lil_obs_try_fast_macho_doc(output: String, workspace_root: String) -> Option[
             i += 1
         }
         let end = if i < rows.len() && rows.index_get(i).start < r.end { rows.index_get(i).start } else { r.end }
-        if end <= r.start || end > 4294967295 { continue }
+        if r.start < 0 || end <= r.start || end > 4294967295 { continue }
         doc.rvas.push(KovaObsSymRva {
             rva_start: builtin.lossy_to[u32](r.start),
             rva_end: builtin.lossy_to[u32](end),
@@ -1622,6 +1631,10 @@ fn lil_obs_try_fast_macho_doc(output: String, workspace_root: String) -> Option[
 // Materialize after cache restoration as well as fresh links. Optional
 // diagnostics must never turn a successful executable link into a failure.
 pub fn kova_obs_emit_symbols(output: String, mode: String) {
+    kova_obs_emit_symbols_for(output, mode, false)
+}
+
+pub fn kova_obs_emit_symbols_for(output: String, mode: String, release_symbols: bool) {
     let path = output + ".kova_sym"
     let is_staged = str_starts_with(host_path_basename(host_path_dirname(output)), ".kova-stage-")
     if mode == "off" {
@@ -1631,7 +1644,7 @@ pub fn kova_obs_emit_symbols(output: String, mode: String) {
         return
     }
     let cwd = unsafe { keel_rt_host_realpath(".") }
-    let mut doc = if mode == "lite" {
+    let mut doc = if mode == "lite" && !release_symbols {
         if let Some(fast_doc) = lil_obs_try_fast_macho_doc(output, cwd) {
             move fast_doc
         } else {
@@ -1682,14 +1695,14 @@ pub fn kova_obs_index_header(output: String, debug_suffix: String) {
 
 pub fn kova_obs_cached_symbols(output: String, mode: String, release_symbols: bool) {
     if mode == "off" {
-        kova_obs_emit_symbols(output, mode)
+        kova_obs_emit_symbols_for(output, mode, release_symbols)
         return
     }
     if !lil_file_exists(output + ".kova_sym") {
-        kova_obs_emit_symbols(output, mode)
+        kova_obs_emit_symbols_for(output, mode, release_symbols)
         if !release_symbols { return }
     } else {
-        kova_obs_restore_probes(output) catch { kova_obs_emit_symbols(output, mode) }
+        kova_obs_restore_probes(output) catch { kova_obs_emit_symbols_for(output, mode, release_symbols) }
         if lil_file_exists(kova_obs_index_path()) { return }
     }
     let os = unsafe { keel_rt_host_os() }
@@ -1796,8 +1809,8 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
                     return lil_bridge_link_for(cgu, kind, output, arguments, storage, from_daemon)
                 })?
                 lil_verify_order(output, options)?
-                if options.obs_mode != "off" { kova_obs_emit_symbols(output, options.obs_mode) }
-                else { kova_obs_emit_symbols(output, "off") }
+                if options.obs_mode != "off" { kova_obs_emit_symbols_for(output, options.obs_mode, options.release_symbols) }
+                else { kova_obs_emit_symbols_for(output, "off", options.release_symbols) }
                 return Ok(void)
             }
         }
@@ -1809,7 +1822,7 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
     }
     if kind == 1 {
         lil_verify_order(output, options)?
-        kova_obs_emit_symbols(output, options.obs_mode)
+        kova_obs_emit_symbols_for(output, options.obs_mode, options.release_symbols)
         if options.sanitizer != 0 && !options.release_symbols {
             lil_write_sanitizer_dsym(output)
         }
@@ -2124,7 +2137,7 @@ pub fn lil_link_single_object(object: String, output: String, options: LilBacken
     let sess = compile_session_config_resolve(options.session)
     lil_native_inputs(args, objects, options, cgu.target, host_llvm_default_roots_for(sess), false, output)?
     lil_bridge_link_for(cgu, 1, output, args, storage, sess.from_daemon)?
-    kova_obs_emit_symbols(output, options.obs_mode)
+    kova_obs_emit_symbols_for(output, options.obs_mode, options.release_symbols)
     if options.release_symbols { lil_write_release_sidecar(output)? }
     else if options.sanitizer != 0 { lil_write_sanitizer_dsym(output) }
     return Ok(void)

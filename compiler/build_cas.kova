@@ -4,7 +4,7 @@ import std.internal.rt
 import build_dag_json
 import build_dag
 import runtime_abi
-import session_config.{compile_session_config_from_env}
+import session_config.{CompileSessionConfig, compile_session_config_from_env, compile_session_config_resolve}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.text.{domain_split}
@@ -209,8 +209,8 @@ pub fn build_cas_trace_enabled() -> bool {
     return compile_session_config_from_env().cache_trace
 }
 
-pub fn build_cas_verify_enabled() -> bool {
-    return compile_session_config_from_env().verify_cache
+pub fn build_cas_verify_enabled(sess: CompileSessionConfig) -> bool {
+    return compile_session_config_resolve(sess).verify_cache
 }
 
 pub fn build_cas_durable_fsync() -> bool {
@@ -768,6 +768,7 @@ pub extern "C" fn keel_fs_os_open(root: String) -> i64
 pub extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 pub extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i64
 pub extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+pub extern "C" fn keel_fs_os_write_bytes_atomic_nofsync(fs: i64, path: String, bytes: i64) -> i64
 pub extern "C" fn keel_fs_os_cache_publish(fs: i64, path: String, digest: String, bytes: i64) -> i64
 pub extern "C" fn keel_fs_os_rename(fs: i64, from: String, to: String) -> i64
 pub extern "C" fn keel_fs_os_cache_sync_parent(fs: i64, path: String) -> i64
@@ -778,12 +779,6 @@ pub extern "C" fn keel_fs_os_cache_available(fs: i64) -> i64
 pub extern "C" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
 pub extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
 pub extern "C" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
-pub extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
-pub extern "C" fn keel_fs_stream_open(fs: i64, path: String, path_len: i64, mode: i64) -> i64
-pub extern "C" fn keel_fs_stream_write(file: i64, offset: i64, bytes: i64) -> i64
-pub extern "C" fn keel_fs_stream_close(file: i64) -> i64
-pub extern "C" fn keel_os_pid() -> i64
-pub extern "C" fn keel_resource_next_incarnation() -> u64
 pub extern "C" fn keel_fs_os_last_err() -> i64
 pub extern "C" fn keel_fs_os_destroy(fs: i64)
 @repr(.c)
@@ -846,38 +841,19 @@ impl BuildCacheFs {
         if unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, bytes.runtime_handle()) } != 0 { return Err("cannot write CAS blob") }
         return Ok(void)
     }
-    // Atomic temp-file + rename without per-file fsync barriers for trusted local
-    // dev cache writes; opt into full fsync barriers via KEEL_CAS_DURABLE_FSYNC=1.
-    pub fn write_bytes_handle_atomic(self, path: String, handle: i64, length: i64) -> Result[void, String] {
-        if !build_cas_durable_fsync() && length >= 0 {
-            let dir = host_path_dirname(path)
-            let pid = unsafe { keel_os_pid() }
-            let seq = builtin.lossy_to[i64](unsafe { keel_resource_next_incarnation() })
-            let leaf = ".ktmp-" + build_i64_text(pid) + "-" + build_i64_text(seq) + ".tmp"
-            let tmp = if dir == "" || dir == "." { leaf } else { host_path_join(dir, leaf) }
-            // WRITE (2) | CREATE (4) | EXCLUSIVE (8) = 14
-            let file = unsafe { keel_fs_stream_open(self.handle, tmp, tmp.len(), 14) }
-            if file > 0 {
-                let wrote = if length > 0 { unsafe { keel_fs_stream_write(file, 0, handle) } } else { 0 }
-                let closed = unsafe { keel_fs_stream_close(file) }
-                if wrote == length && closed == 0 {
-                    if unsafe { keel_fs_os_rename(self.handle, tmp, path) } == 0 {
-                        return Ok(void)
-                    }
-                }
-                let _ = unsafe { keel_fs_os_remove(self.handle, tmp) }
-            }
+    // Atomic CSPRNG temp-file + full transfer + open-handle rename (rejecting
+    // symlinks/directories fail-closed) without per-file fsync barriers for
+    // trusted local dev cache writes; opt into fsync via KEEL_CAS_DURABLE_FSYNC=1.
+    pub fn write_bytes_handle_atomic(self, path: String, handle: i64, _length: i64) -> Result[void, String] {
+        let rc = if build_cas_durable_fsync() {
+            unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, handle) }
+        } else {
+            unsafe { keel_fs_os_write_bytes_atomic_nofsync(self.handle, path, handle) }
         }
-        if unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, handle) } != 0 { return Err("cannot write CAS blob") }
+        if rc != 0 { return Err("cannot write CAS blob") }
         return Ok(void)
     }
     pub fn write_atomic(self, path: String, text: String) -> Result[void, String] {
-        if !build_cas_durable_fsync() {
-            if let Ok(bytes) = DomainBytes.from_str(text) {
-                defer bytes.drop()
-                return self.write_bytes_handle_atomic(path, bytes.runtime_handle(), bytes.len())
-            }
-        }
         return self.write_atomic_durable(path, text)
     }
     pub fn write_bytes_atomic(self, path: String, bytes: DomainBytes) -> Result[void, String] {

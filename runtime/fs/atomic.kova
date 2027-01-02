@@ -220,7 +220,7 @@ pub fn publish(stage: Walk, temp: Temporary, target: Walk, readonly: bool) -> i3
     return unsafe { keel_pal_fs_rename(temp.fd, stage.parent, temp.name, target.parent, target.leaf, readonly) }
 }
 
-pub fn write_atomic(fs: usize, readonly: bool, path: PathView, data: usize, size: usize) -> i32 {
+pub fn write_atomic_with_sync(fs: usize, readonly: bool, path: PathView, data: usize, size: usize, durable: bool) -> i32 {
     if readonly { return READ_ONLY }
     if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
     if data == 0 && size != 0 { return OTHER }
@@ -233,13 +233,18 @@ pub fn write_atomic(fs: usize, readonly: bool, path: PathView, data: usize, size
     let temp = temporary(target, target.leaf) catch error { return error }
     defer release_temp(temp)
     let mut status = transfer(temp.fd, 0, data, size, true, 0)
-    if status == OK { status = unsafe { keel_pal_fs_sync(temp.fd, 0) } }
+    if durable && status == OK { status = unsafe { keel_pal_fs_sync(temp.fd, 0) } }
     if status == OK { status = publish(target, temp, target, false) }
     if status != OK {
         if discard(target, temp) == DENIED { return DENIED }
         return status
     }
+    if !durable { return OK }
     return sync_parent_dir_fd(target.parent)
+}
+
+pub fn write_atomic(fs: usize, readonly: bool, path: PathView, data: usize, size: usize) -> i32 {
+    return write_atomic_with_sync(fs, readonly, path, data, size, true)
 }
 
 @no_suspend

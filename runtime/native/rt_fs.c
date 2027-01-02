@@ -86,6 +86,20 @@ int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t byte
     return result;
 }
 
+int64_t keel_fs_os_write_bytes_atomic_nofsync(int64_t fs, const char* path, int64_t bytes_handle) {
+    if (!fs) return KEEL_IO_CLOSED;
+    if (!path) return KEEL_IO_INVALID_PATH;
+    if (!bytes_handle) return KEEL_IO_OTHER;
+    const uint8_t* data = (const uint8_t*)keel_bytes_data(bytes_handle);
+    int64_t len = keel_bytes_len(bytes_handle);
+    if (len < 0 || (!data && len > 0)) return KEEL_IO_OTHER;
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    keel_path_view_t name = cstr_path(path);
+    keel_io_err_t result = keel_osfs_write_atomic_nofsync(handle, name.ptr, name.len, data, (size_t)len);
+    keel_osfs_release_handle(handle);
+    return result;
+}
+
 static const char* osfs_read_string(keel_osfs_t* fs, const char* path, size_t limit) {
     keel_fs_t view = keel_osfs_as_fs(fs);
     keel_path_view_t name = cstr_path(path);

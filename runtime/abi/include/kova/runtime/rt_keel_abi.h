@@ -247,6 +247,7 @@ int32_t keel_fs_os_replace_checked(int64_t fs, const char* path, uintptr_t snaps
                                    const char* expected, const char* replacement);
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle);
+int64_t keel_fs_os_write_bytes_atomic_nofsync(int64_t fs, const char* path, int64_t bytes_handle);
 int64_t keel_fs_cache_crc32(int64_t bytes_handle);
 int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* digest, int64_t bytes_handle);
 int64_t keel_fs_os_cache_sync_parent(int64_t fs, const char* path);

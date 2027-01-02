@@ -55,6 +55,8 @@ void keel_osfs_release_handle(keel_osfs_t* fs);
 /* Atomic replacement flushes the new file before publishing its directory
  * entry. Crash persistence of the directory entry is filesystem-dependent. */
 keel_fs_t keel_osfs_as_fs(keel_osfs_t* fs);
+keel_io_err_t keel_osfs_write_atomic_nofsync(keel_osfs_t* fs, const char* path_ptr, size_t path_len,
+                                             const uint8_t* data, size_t len);
 /* Positional operations report progress via out_n. Reads can end at EOF;
  * writes create a missing file and can extend it. */
 keel_io_err_t keel_osfs_read_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t offset,
