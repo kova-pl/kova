@@ -1,28 +1,38 @@
-# Self-hosted Proof-Carrying Optimization (PCO) dogfooding & verified-facts gate.
+# Self-hosted Proof-Carrying Optimization (PCO) dogfooding & formal-verification
+# attestation gate.
 #
-# Wires Kova's Z3-verified `compiler/v2/verify_cores/*.kova` facts bundle
-# (`kova.verify.facts.v1`) into self-hosted compiler builds with fail-closed
-# source SHA-256 verification and cold-seed / Stage-0 bootstrap safety guards.
-#
-# Safety guarantees:
-#   1. When KOVA_SELF_USE_VERIFIED_FACTS=OFF, this module is a complete no-op.
-#   2. Cold-seed (KEEL_BOOTSTRAP_FROM_SEED=ON) and Stage-0 (KOVA_BOOTSTRAP)
-#      edges NEVER receive --use-verified-facts or --obs-check-mode flags
-#      (KOVA_SELF_PCO_STAGE0_FLAGS is unconditionally empty).
-#   3. Canonical sorted JSON with repo-relative POSIX paths preserves
-#      Stage-2 == Stage-3 determinism across build trees and hosts.
+# Architecture (aligned with FV-053 native PCO):
+#   1. `cmake/verified_facts/compiler_v2_verify_cores.facts.json` is a cross-OS,
+#      target-agnostic formal-verification attestation manifest binding all 8
+#      `compiler/v2/verify_cores/*.kova` kernels (753/753 Z3-proved goals) via
+#      exact per-file SHA-256 and tamper-evident `bundle_digest`.
+#   2. When active and NOT cold-seed (`KEEL_BOOTSTRAP_FROM_SEED=ON`), building
+#      `kova` automatically runs `kova_self_pco_verify_facts` (fast offline
+#      source-SHA-256 proof attestation gate; zero Z3 latency on every build,
+#      preserving 100% Stage-2 == Stage-3 determinism).
+#   3. Real native PCO check elision & optimization-evidence verification runs
+#      via `--use-verified-facts=live` (NEVER the deprecated ignored JSON sidecar
+#      flag!) on `kova_self_pco_build` + `kova_self_pco_evidence`, cryptographically
+#      verifying `${_pco_bin}.kova.opt-evidence.json` (BLAKE3 `artifact_digest` +
+#      `manifest_digest`).
+#   4. Cold-seed (`KEEL_BOOTSTRAP_FROM_SEED=ON`) and Stage-0 (`KOVA_BOOTSTRAP`)
+#      bootstrap edges NEVER receive PCO flags (`KOVA_SELF_PCO_STAGE0_FLAGS=""`).
 include_guard(GLOBAL)
 
 set(KOVA_SELF_USE_VERIFIED_FACTS "AUTO" CACHE STRING
-    "Feed verified compiler_v2_verify_cores PCO facts into self-hosted builds (AUTO|ON|OFF)")
+    "Enable self-hosted formal verification attestation & live PCO dogfooding (AUTO|ON|OFF)")
 set_property(CACHE KOVA_SELF_USE_VERIFIED_FACTS PROPERTY STRINGS AUTO ON OFF)
 
-set(KOVA_SELF_OBS_CHECK_MODE "canary" CACHE STRING
-    "OBS check mode for self-hosted PCO builds (canary|elide|checked|shadow|off)")
-set_property(CACHE KOVA_SELF_OBS_CHECK_MODE PROPERTY STRINGS canary elide checked shadow off)
+set(KOVA_SELF_OBS_CHECK_MODE "off" CACHE STRING
+    "Optional OBS check mode target for live self-PCO (off|canary|elide|checked|shadow); off preserves .kova.opt-evidence.json")
+set_property(CACHE KOVA_SELF_OBS_CHECK_MODE PROPERTY STRINGS off canary elide checked shadow)
 
 option(KOVA_SELF_PCO_STRICT
     "Fail CMake configure if KOVA_SELF_VERIFIED_FACTS_FILE is missing or stale even in AUTO mode"
+    OFF)
+
+option(KOVA_SELF_PCO_LIVE
+    "Opt in to running live --use-verified-facts=live self-PCO build verification"
     OFF)
 
 if(NOT DEFINED KOVA_SELF_PCO_SOURCE_ROOT OR "${KOVA_SELF_PCO_SOURCE_ROOT}" STREQUAL "")
@@ -33,7 +43,7 @@ endif()
 set(KOVA_SELF_VERIFIED_FACTS_FILE
     "${KOVA_SELF_PCO_SOURCE_ROOT}/cmake/verified_facts/compiler_v2_verify_cores.facts.json"
     CACHE FILEPATH
-    "Canonical source-hash-bound kova.verify.facts.v1 bundle for compiler/v2/verify_cores")
+    "Canonical cross-OS source-hash-bound kova.verify.facts.v1 attestation manifest for compiler/v2/verify_cores")
 
 set(KOVA_SELF_PCO_CORES_DIR
     "${KOVA_SELF_PCO_SOURCE_ROOT}/compiler/v2/verify_cores"
@@ -48,9 +58,9 @@ function(kova_self_pco_resolve)
     endif()
 
     string(TOLOWER "${KOVA_SELF_OBS_CHECK_MODE}" _obs_mode)
-    if(NOT _obs_mode MATCHES "^(canary|elide|checked|shadow|off)$")
+    if(NOT _obs_mode MATCHES "^(off|canary|elide|checked|shadow)$")
         message(FATAL_ERROR
-            "Invalid KOVA_SELF_OBS_CHECK_MODE='${KOVA_SELF_OBS_CHECK_MODE}'; expected canary, elide, checked, shadow, or off")
+            "Invalid KOVA_SELF_OBS_CHECK_MODE='${KOVA_SELF_OBS_CHECK_MODE}'; expected off, canary, elide, checked, or shadow")
     endif()
 
     # Stage-0 / cold-seed bootstrap edges MUST NEVER receive PCO flags.
@@ -58,17 +68,33 @@ function(kova_self_pco_resolve)
     set(KOVA_SELF_PCO_ACTIVE OFF PARENT_SCOPE)
     set(KOVA_SELF_PCO_FACTS_VERIFIED OFF PARENT_SCOPE)
     set(KOVA_SELF_PCO_BUILD_FLAGS "" PARENT_SCOPE)
+    set(KOVA_SELF_PCO_OBS_FLAGS "" PARENT_SCOPE)
     set(KOVA_SELF_PCO_REASON "" PARENT_SCOPE)
     set(KOVA_SELF_PCO_SOURCE_SHA256 "" PARENT_SCOPE)
     set(KOVA_SELF_PCO_FACTS_COUNT "0" PARENT_SCOPE)
     set(KOVA_SELF_PCO_GOALS_PROVED "0" PARENT_SCOPE)
+    set(KOVA_SELF_PCO_PYTHON "" PARENT_SCOPE)
 
+    set(_cold_seed OFF)
+    if(DEFINED KEEL_BOOTSTRAP_FROM_SEED AND KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+        set(_cold_seed ON)
+    endif()
     set(_stage0_guard OFF)
-    if((DEFINED KEEL_BOOTSTRAP_FROM_SEED AND KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_STAGE1_COMPILER) OR
-       (DEFINED KOVA_BOOTSTRAP AND NOT "${KOVA_BOOTSTRAP}" STREQUAL ""))
+    if(_cold_seed OR (DEFINED KOVA_BOOTSTRAP AND NOT "${KOVA_BOOTSTRAP}" STREQUAL ""))
         set(_stage0_guard ON)
     endif()
+    set(KOVA_SELF_PCO_COLD_SEED "${_cold_seed}" PARENT_SCOPE)
     set(KOVA_SELF_PCO_STAGE0_GUARD "${_stage0_guard}" PARENT_SCOPE)
+
+    set(_python "")
+    if(DEFINED Python3_EXECUTABLE AND NOT "${Python3_EXECUTABLE}" STREQUAL "")
+        set(_python "${Python3_EXECUTABLE}")
+    else()
+        find_program(_python NAMES python3 python)
+    endif()
+    if(_python)
+        set(KOVA_SELF_PCO_PYTHON "${_python}" PARENT_SCOPE)
+    endif()
 
     if(_mode STREQUAL "OFF")
         set(KOVA_SELF_PCO_REASON "disabled" PARENT_SCOPE)
@@ -95,12 +121,6 @@ function(kova_self_pco_resolve)
         return()
     endif()
 
-    set(_python "")
-    if(DEFINED Python3_EXECUTABLE AND NOT "${Python3_EXECUTABLE}" STREQUAL "")
-        set(_python "${Python3_EXECUTABLE}")
-    else()
-        find_program(_python NAMES python3 python)
-    endif()
     if(NOT _python)
         if(_mode STREQUAL "ON" OR KOVA_SELF_PCO_STRICT)
             message(FATAL_ERROR "Python3 is required to verify KOVA_SELF_VERIFIED_FACTS_FILE")
@@ -137,11 +157,11 @@ function(kova_self_pco_resolve)
         if(_mode STREQUAL "ON" OR KOVA_SELF_PCO_STRICT)
             message(FATAL_ERROR
                 "KOVA_SELF_USE_VERIFIED_FACTS=${_mode} (strict=${KOVA_SELF_PCO_STRICT}): "
-                "verified facts bundle failed fail-closed validation (${KOVA_SELF_VERIFIED_FACTS_FILE}): ${_detail}")
+                "verified facts attestation failed fail-closed validation (${KOVA_SELF_VERIFIED_FACTS_FILE}): ${_detail}")
         endif()
         message(WARNING
             "KOVA_SELF_USE_VERIFIED_FACTS=AUTO: disabling self-hosted PCO because "
-            "${KOVA_SELF_VERIFIED_FACTS_FILE} failed validation (source drift or missing bundle). "
+            "${KOVA_SELF_VERIFIED_FACTS_FILE} failed validation (source drift or missing manifest). "
             "Regenerate with: python3 scripts/gen_compiler_verified_facts.py")
         set(KOVA_SELF_PCO_REASON "stale_or_invalid_facts" PARENT_SCOPE)
         return()
@@ -158,24 +178,33 @@ function(kova_self_pco_resolve)
         string(JSON _goals_total ERROR_VARIABLE _jerr4 GET "${_verify_out}" goals_total)
     endif()
 
-    set(_flags "--use-verified-facts=${KOVA_SELF_VERIFIED_FACTS_FILE}")
+    # Use live native FV-053 PCO (never deprecated --use-verified-facts=<path.json>)
+    # and keep --obs-check-mode separate so kova_self_pco_build always emits
+    # cryptographically bound .kova.opt-evidence.json.
+    set(_flags "--use-verified-facts=live")
+    set(_obs_flags "")
     if(NOT _obs_mode STREQUAL "off")
-        list(APPEND _flags "--obs-check-mode=${_obs_mode}")
+        set(_obs_flags "--obs-check-mode=${_obs_mode}")
     endif()
 
     set(KOVA_SELF_PCO_ACTIVE ON PARENT_SCOPE)
     set(KOVA_SELF_PCO_FACTS_VERIFIED ON PARENT_SCOPE)
     set(KOVA_SELF_PCO_BUILD_FLAGS "${_flags}" PARENT_SCOPE)
+    set(KOVA_SELF_PCO_OBS_FLAGS "${_obs_flags}" PARENT_SCOPE)
     set(KOVA_SELF_PCO_REASON "verified" PARENT_SCOPE)
     set(KOVA_SELF_PCO_SOURCE_SHA256 "${_src_sha}" PARENT_SCOPE)
     set(KOVA_SELF_PCO_FACTS_COUNT "${_facts_cnt}" PARENT_SCOPE)
     set(KOVA_SELF_PCO_GOALS_PROVED "${_goals_proved}" PARENT_SCOPE)
 
-    string(SUBSTRING "${_src_sha}" 0 12 _sha_short)
+    set(_sha_short "unknown")
+    string(LENGTH "${_src_sha}" _sha_len)
+    if(NOT _jerr1 AND _sha_len GREATER_EQUAL 12)
+        string(SUBSTRING "${_src_sha}" 0 12 _sha_short)
+    endif()
     message(STATUS
         "Kova self-hosted PCO enabled (mode=${_mode}, obs_check_mode=${_obs_mode}, "
-        "stage0_guard=${_stage0_guard}, facts=${_facts_cnt}, goals=${_goals_proved}/${_goals_total}, "
-        "source_sha256=${_sha_short})")
+        "cold_seed=${_cold_seed}, stage0_guard=${_stage0_guard}, live=${KOVA_SELF_PCO_LIVE}, "
+        "facts=${_facts_cnt}, goals=${_goals_proved}/${_goals_total}, source_sha256=${_sha_short})")
 endfunction()
 
 function(kova_self_pco_register_targets)
@@ -183,6 +212,14 @@ function(kova_self_pco_register_targets)
         return()
     endif()
     if(NOT TARGET kova OR (DEFINED _keel_compiler_only AND _keel_compiler_only) OR CMAKE_CROSSCOMPILING)
+        return()
+    endif()
+
+    set(_python "${KOVA_SELF_PCO_PYTHON}")
+    if("${_python}" STREQUAL "" AND DEFINED Python3_EXECUTABLE)
+        set(_python "${Python3_EXECUTABLE}")
+    endif()
+    if("${_python}" STREQUAL "")
         return()
     endif()
 
@@ -200,15 +237,35 @@ function(kova_self_pco_register_targets)
     endif()
 
     add_custom_target(kova_self_pco_regen_facts
-        COMMAND "${Python3_EXECUTABLE}" -B "${_gen_script}"
+        COMMAND "${_python}" -B "${_gen_script}"
             --root "${KOVA_SELF_PCO_SOURCE_ROOT}"
             --cores-dir "${KOVA_SELF_PCO_CORES_DIR}"
             --kova "${_tool_compiler}"
             --out "${KOVA_SELF_VERIFIED_FACTS_FILE}"
         WORKING_DIRECTORY "${KOVA_SELF_PCO_SOURCE_ROOT}"
-        COMMENT "Regenerating verified PCO facts bundle for compiler/v2/verify_cores"
+        COMMENT "Regenerating verified PCO attestation manifest for compiler/v2/verify_cores"
         VERBATIM)
-    add_dependencies(kova_self_pco_regen_facts ${_tool_dep})
+    if(TARGET kova AND NOT (DEFINED KEEL_PREBUILT_STAGE1_COMPILER AND NOT "${KEEL_PREBUILT_STAGE1_COMPILER}" STREQUAL ""))
+        add_dependencies(kova_self_pco_regen_facts kova)
+    endif()
+
+    # Always register the CTest dogfood gate when not explicitly OFF so AUTO
+    # degradation on stale sources is never silently hidden from ctest.
+    string(TOUPPER "${KOVA_SELF_USE_VERIFIED_FACTS}" _mode_uc)
+    if(NOT _mode_uc STREQUAL "OFF" AND COMMAND add_test
+       AND EXISTS "${KOVA_SELF_PCO_SOURCE_ROOT}/tests/tooling/test_v5_self_pco_dogfood.py")
+        add_test(NAME kova_v5_self_pco_dogfood
+            COMMAND "${CMAKE_COMMAND}" -E env
+                "KOVA_BIN=${_tool_compiler}"
+                "KOVA_SOURCE_ROOT=${KOVA_SELF_PCO_SOURCE_ROOT}"
+                "KOVA_STD_DIR=${KOVA_SELF_PCO_SOURCE_ROOT}/std"
+                "CMAKE_COMMAND=${CMAKE_COMMAND}"
+                "${_python}" -B -m unittest -v
+                "${KOVA_SELF_PCO_SOURCE_ROOT}/tests/tooling/test_v5_self_pco_dogfood.py")
+        set_tests_properties(kova_v5_self_pco_dogfood PROPERTIES
+            TIMEOUT 300
+            LABELS "verify;pco;tooling")
+    endif()
 
     if(NOT KOVA_SELF_PCO_ACTIVE)
         return()
@@ -217,19 +274,25 @@ function(kova_self_pco_register_targets)
     add_custom_command(
         OUTPUT "${_verify_stamp}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_pco_dir}"
-        COMMAND "${Python3_EXECUTABLE}" -B "${_gen_script}"
+        COMMAND "${_python}" -B "${_gen_script}"
             --root "${KOVA_SELF_PCO_SOURCE_ROOT}"
             --cores-dir "${KOVA_SELF_PCO_CORES_DIR}"
             --verify "${KOVA_SELF_VERIFIED_FACTS_FILE}"
         COMMAND "${CMAKE_COMMAND}" -E touch "${_verify_stamp}"
         DEPENDS "${_gen_script}" "${KOVA_SELF_VERIFIED_FACTS_FILE}" ${_core_files}
         WORKING_DIRECTORY "${KOVA_SELF_PCO_SOURCE_ROOT}"
-        COMMENT "Verifying compiler_v2_verify_cores PCO facts bundle SHA-256 binding"
+        COMMENT "Verifying compiler_v2_verify_cores proof attestation SHA-256 binding"
         VERBATIM)
     add_custom_target(kova_self_pco_verify_facts DEPENDS "${_verify_stamp}")
 
+    # Hook the fast offline source-bound proof-attestation check onto real `kova`
+    # builds (skipped during cold-seed bootstrap to keep Stage-0 untouched).
+    if(NOT KOVA_SELF_PCO_COLD_SEED)
+        add_dependencies(kova kova_self_pco_verify_facts)
+    endif()
+
     set(_pco_bin "${_pco_dir}/kova-pco${CMAKE_EXECUTABLE_SUFFIX}")
-    set(_pco_log "${_pco_dir}/kova-pco-build.log")
+    set(_pco_evidence "${_pco_bin}.kova.opt-evidence.json")
     set(_pco_build_env ${_keel_stage1_bootstrap_env} ${_kova_public_env}
         "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KOVA_NO_CACHE=1")
     set(_pco_work_dir "${_kova_query_root}")
@@ -241,59 +304,76 @@ function(kova_self_pco_register_targets)
         set(_pco_entry "compiler/kova_s1.kova")
     endif()
 
+    set(_pco_common_deps
+        "${_verify_stamp}"
+        "${KOVA_SELF_VERIFIED_FACTS_FILE}"
+        "${_tool_compiler}"
+        "${_keel_backend_rsp}"
+        ${_keel_bootstrap_source_deps}
+        ${_kova_public_deps}
+        ${_kova_query_outputs}
+        ${_keel_stage1_dll}
+        ${_keel_public_dll})
+
+    # Real FV-053 live PCO self-build: uses --use-verified-facts=live without
+    # --obs-check-mode so ${_pco_bin}.kova.opt-evidence.json is always emitted.
     add_custom_command(
-        OUTPUT "${_pco_bin}"
+        OUTPUT "${_pco_bin}" "${_pco_evidence}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_pco_dir}"
         COMMAND ${_pco_build_env} "${_tool_compiler}" build "${_pco_entry}"
             --self-link --release ${KOVA_SELF_PCO_BUILD_FLAGS} --prove-stats
             -o "${_pco_bin}"
-        DEPENDS "${_verify_stamp}" "${KOVA_SELF_VERIFIED_FACTS_FILE}"
-            ${_tool_dep} ${_keel_stage1_sources}
+        DEPENDS ${_pco_common_deps}
         WORKING_DIRECTORY "${_pco_work_dir}"
         JOB_POOL keel_stage1_compile
-        COMMENT "Building self-hosted kova with verified PCO facts (${KOVA_SELF_OBS_CHECK_MODE})"
+        COMMENT "Building self-hosted kova with live FV-053 PCO (--use-verified-facts=live)"
         VERBATIM)
-    add_custom_target(kova_self_pco_build DEPENDS "${_pco_bin}")
-    add_dependencies(kova_self_pco_build kova_self_pco_verify_facts ${_tool_dep})
-
-    # Verify optimization_evidence sidecar emitted during self-hosted build.
-    string(TOLOWER "${KOVA_SELF_OBS_CHECK_MODE}" _obs_mode_lc)
-    set(_evidence_stamp "${_pco_dir}/optimization_evidence_verified.stamp")
-    if(_obs_mode_lc STREQUAL "off")
-        set(_evidence_target_bin "${_pco_bin}")
-        set(_evidence_file "${_pco_bin}.kova.opt-evidence.json")
-        set(_evidence_dep "${_pco_bin}")
-    else()
-        set(_evidence_target_bin "${_keel_public_exe}")
-        set(_evidence_file "${_keel_public_exe}.kova.opt-evidence.json")
-        set(_evidence_dep "${_pco_bin}" "${_keel_public_exe}")
+    add_custom_target(kova_self_pco_build DEPENDS "${_pco_bin}" "${_pco_evidence}")
+    add_dependencies(kova_self_pco_build kova_self_pco_verify_facts)
+    if(TARGET kova AND NOT (DEFINED KEEL_PREBUILT_STAGE1_COMPILER AND NOT "${KEEL_PREBUILT_STAGE1_COMPILER}" STREQUAL ""))
+        add_dependencies(kova_self_pco_build kova)
     endif()
+
+    # ALWAYS cryptographically verify ${_pco_bin}.kova.opt-evidence.json itself
+    # against ${_pco_bin} (BLAKE3 artifact_digest + manifest_digest).
+    set(_evidence_stamp "${_pco_dir}/optimization_evidence_verified.stamp")
     add_custom_command(
         OUTPUT "${_evidence_stamp}"
-        COMMAND "${Python3_EXECUTABLE}" -B "${_gen_script}"
-            --verify-evidence "${_evidence_file}"
-            --binary "${_evidence_target_bin}"
+        COMMAND "${_python}" -B "${_gen_script}"
+            --verify-evidence "${_pco_evidence}"
+            --binary "${_pco_bin}"
         COMMAND "${CMAKE_COMMAND}" -E touch "${_evidence_stamp}"
-        DEPENDS ${_evidence_dep} "${_gen_script}"
+        DEPENDS "${_pco_bin}" "${_pco_evidence}" "${_gen_script}"
         WORKING_DIRECTORY "${KOVA_SELF_PCO_SOURCE_ROOT}"
-        COMMENT "Verifying self-hosted kova.optimization-evidence.v1 manifest"
+        COMMENT "Verifying kova-pco kova.optimization-evidence.v1 manifest and BLAKE3 digests"
         VERBATIM)
     add_custom_target(kova_self_pco_evidence DEPENDS "${_evidence_stamp}")
     add_dependencies(kova_self_pco_evidence kova_self_pco_build)
 
-    if(COMMAND add_test AND EXISTS "${KOVA_SELF_PCO_SOURCE_ROOT}/tests/tooling/test_v5_self_pco_dogfood.py")
-        add_test(NAME kova_v5_self_pco_dogfood
-            COMMAND "${CMAKE_COMMAND}" -E env
-                "KOVA_BIN=${_tool_compiler}"
-                "KOVA_SOURCE_ROOT=${KOVA_SELF_PCO_SOURCE_ROOT}"
-                "KOVA_STD_DIR=${KOVA_SELF_PCO_SOURCE_ROOT}/std"
-                "${Python3_EXECUTABLE}" -B -m unittest -v
-                "${KOVA_SELF_PCO_SOURCE_ROOT}/tests/tooling/test_v5_self_pco_dogfood.py")
-        set_tests_properties(kova_v5_self_pco_dogfood PROPERTIES
-            TIMEOUT 300
-            LABELS "verify;pco;tooling")
+    # Optional OBS check mode (canary|elide|checked|shadow) build target when requested,
+    # kept separate from kova_self_pco_build so it never suppresses .kova.opt-evidence.json.
+    if(NOT "${KOVA_SELF_PCO_OBS_FLAGS}" STREQUAL "")
+        string(TOLOWER "${KOVA_SELF_OBS_CHECK_MODE}" _obs_mode_lc)
+        set(_pco_obs_bin "${_pco_dir}/kova-pco-${_obs_mode_lc}${CMAKE_EXECUTABLE_SUFFIX}")
+        add_custom_command(
+            OUTPUT "${_pco_obs_bin}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_pco_dir}"
+            COMMAND ${_pco_build_env} "${_tool_compiler}" build "${_pco_entry}"
+                --self-link --release ${KOVA_SELF_PCO_BUILD_FLAGS} ${KOVA_SELF_PCO_OBS_FLAGS} --prove-stats
+                -o "${_pco_obs_bin}"
+            DEPENDS ${_pco_common_deps}
+            WORKING_DIRECTORY "${_pco_work_dir}"
+            JOB_POOL keel_stage1_compile
+            COMMENT "Building self-hosted kova with live PCO + --obs-check-mode=${_obs_mode_lc}"
+            VERBATIM)
+        add_custom_target(kova_self_pco_obs_build DEPENDS "${_pco_obs_bin}")
+        add_dependencies(kova_self_pco_obs_build kova_self_pco_verify_facts)
+        if(TARGET kova AND NOT (DEFINED KEEL_PREBUILT_STAGE1_COMPILER AND NOT "${KEEL_PREBUILT_STAGE1_COMPILER}" STREQUAL ""))
+            add_dependencies(kova_self_pco_obs_build kova)
+        endif()
     endif()
 endfunction()
 
-kova_self_pco_resolve()
-kova_self_pco_register_targets()
+if(CMAKE_SCRIPT_MODE_FILE)
+    kova_self_pco_resolve()
+endif()

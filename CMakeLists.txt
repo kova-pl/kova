@@ -5,6 +5,9 @@ project(kova VERSION 0.5.3 LANGUAGES NONE)
 option(KOVA_RT053_TESTS "Build runtime 0.5.3 verification targets" OFF)
 option(KOVA_RT053_TEST_HOOKS "Enable deterministic runtime test hooks" OFF)
 
+# Declare self-hosted PCO options before project target definition.
+include(cmake/KovaSelfPCO.cmake)
+
 # The project implementation is organized into focused CMake modules.
 include(cmake/KovaProject.cmake)
 
@@ -16,8 +19,9 @@ list(FILTER _kova_job_pools EXCLUDE REGEX "^keel_stage1_compile=")
 list(APPEND _kova_job_pools "keel_stage1_compile=1")
 set_property(GLOBAL PROPERTY JOB_POOLS "${_kova_job_pools}")
 
-# Self-hosted Proof-Carrying Optimization (PCO) dogfooding & verified facts gate.
-include(cmake/KovaSelfPCO.cmake)
+# Resolve verified facts attestation and wire self-PCO targets & `kova` gate.
+kova_self_pco_resolve()
+kova_self_pco_register_targets()
 
 # Keep the training collector and its Kova codec out of normal runtime links.
 if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
