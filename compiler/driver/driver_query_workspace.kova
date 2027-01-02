@@ -16,9 +16,19 @@ import std.sys.workspace.governance.{workspace_path_excluded, workspace_path_seg
 import kova_query_model.{QueryDb, query_hash_blake3_hex}
 import kova_query_scan.{
     scan_load_package_graph_into_db, scan_load_workspace_packages_into_db,
-    scan_declared_package, scan_package_imports_detailed, scan_normalize_path, scan_file_exists,
+    scan_declared_package, scan_normalize_path, scan_file_exists,
     scan_dir_exists, scan_path_join, scan_path_dirname,
 }
+import stage1.v2.syntax.outline.{
+    ByteRange, FileOutline, MemberOutline,
+    scan_file_outline, scan_decl_members_range, outline_import_module_path, outline_impl_target_range,
+    DECL_FN, DECL_STRUCT, DECL_ENUM, DECL_TRAIT, DECL_IMPL,
+    DECL_CONST, DECL_TYPE_ALIAS, DECL_EXTERN_FN, DECL_TEST,
+    MEMBER_FIELD, MEMBER_VARIANT, MEMBER_METHOD,
+    VIS_PRIVATE, VIS_PACKAGE, VIS_PUBLIC,
+}
+import stage1.v2.sema.def_index.{DefIndex, make_pkg_key}
+import std.hash.blake3.{blake3}
 import driver.driver_query_v3.{
     QUERY_V3_SCHEMA_ID, Qv3SurfaceItem,
     driver_query_v3_hydrate_sysroot, driver_query_v3_extract_pkg_surface, qv3_relative_source_path,
@@ -35,7 +45,81 @@ import std.text.{
 const WS_API_SURFACE_SCHEMA: String = "kova.api-surface.v1"
 const WS_INDEX_REL_PATH: String = "target/.kova/workspace_query.index"
 // This is the persisted record revision. The client envelopes stay at v2/v3.
-const WS_INDEX_ID_PREFIX: String = "query-v3-workspace-origin-4-"
+const WS_INDEX_ID_PREFIX: String = "query-v3-workspace-origin-5-"
+
+fn ws_digest32_hex(digest: [32]u8) -> String {
+    let hex = "0123456789abcdef"
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    for i in 0..32 {
+        let byte = builtin.to[i64](digest[i])
+        buf_push_byte(b, str_at(hex, (byte >> 4) & 15))
+        buf_push_byte(b, str_at(hex, byte & 15))
+    }
+    return copy_string(buf_as_str(b))
+}
+
+fn ws_outline_compact_text(text: String) -> String {
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    let n = str_len(text)
+    let mut i: i64 = 0
+    let mut need_space = false
+    let mut started = false
+    while i < n {
+        let c = str_at(text, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if started { need_space = true }
+        } else {
+            if need_space { buf_push_byte(b, 32); need_space = false }
+            buf_push_byte(b, c)
+            started = true
+        }
+        i += 1
+    }
+    return copy_string(buf_as_str(b))
+}
+
+fn ws_line_at_offset(text: String, byte_offset: i64) -> i64 {
+    let n = str_len(text)
+    let lim = if byte_offset < 0 { 0 } else if byte_offset > n { n } else { byte_offset }
+    let mut line: i64 = 1
+    let mut i: i64 = 0
+    while i < lim {
+        if str_at(text, i) == 10 { line += 1 }
+        i += 1
+    }
+    return line
+}
+
+fn ws_outline_decl_kind_str(kind: u8) -> String {
+    if kind == DECL_STRUCT { return "struct" }
+    if kind == DECL_ENUM { return "enum" }
+    if kind == DECL_TRAIT { return "trait" }
+    if kind == DECL_CONST { return "const" }
+    if kind == DECL_TYPE_ALIAS { return "type" }
+    if kind == DECL_FN || kind == DECL_EXTERN_FN || kind == DECL_TEST { return "fn" }
+    return ""
+}
+
+fn ws_outline_vis_str(vis: u8) -> String {
+    if vis == VIS_PUBLIC { return "pub" }
+    if vis == VIS_PACKAGE { return "pub(pkg)" }
+    return "private"
+}
+
+fn ws_compute_pkg_surface_digest(def_idx: DefIndex) -> String {
+    let mut buf = Vec[u8].new()
+    for i in 0..32 { buf.push(def_idx.name_set_digest[i]) }
+    let es = def_idx.entries.as_slice()
+    for i in 0..es.len() {
+        if es[i].visibility == VIS_PRIVATE || es[i].recovered { continue }
+        buf.push(es[i].kind)
+        buf.push(es[i].visibility)
+        for b in 0..32 { buf.push(es[i].shape_digest[b]) }
+    }
+    return ws_digest32_hex(blake3(buf.as_slice()))
+}
 
 // ── String & Filesystem Helpers ───────────────────────────────────────────────
 
@@ -183,6 +267,7 @@ struct WsSourceFile {
 struct WsPkgInfo {
     package_name: String,
     files_digest: String,
+    surface_digest: String,
     deps_csv: String,
     entry_files_csv: String,
 }
@@ -341,10 +426,16 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
     if scan_file_exists(resolved) && ends_with(resolved, ".kova") && !str_eq(host_path_basename(resolved), "mod.kova") {
         let dir = scan_path_dirname(resolved)
         let content = driver_tool_read(resolved)?
-        let hdr = scan_package_imports_detailed(content)
-        let pkg = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { "main" })
-        hdr.destroy()
-        let digest = query_hash_blake3_hex(content)
+        let src_bytes = content.as_bytes()
+        let outline = scan_file_outline(src_bytes)
+        let raw_pkg = if outline.has_package {
+            trim(String.from_utf8_lossy(outline.package_name.slice(src_bytes)))
+        } else { "" }
+        let pkg = copy_string(if !str_eq(raw_pkg, "") { raw_pkg } else { "main" })
+        let digest = ws_digest32_hex(outline.source_digest)
+        let mut def_idx = DefIndex.new(make_pkg_key(pkg))
+        let _ = def_idx.add_file_outline(0, host_path_basename(resolved), src_bytes, move outline)
+        let surface_digest = ws_compute_pkg_surface_digest(def_idx)
         let mut sdirs = Vec[String].with_capacity(2)
         sdirs.push(dir)
         let mut files = Vec[WsSourceFile].with_capacity(1)
@@ -360,6 +451,7 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
         pkgs.push(WsPkgInfo {
             package_name: pkg,
             files_digest: digest,
+            surface_digest: surface_digest,
             deps_csv: "",
             entry_files_csv: resolved
         })
@@ -477,21 +569,29 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
     }
     let manifest_digest = query_hash_blake3_hex(copy_string(buf_as_str(mbuf)))
 
-    // Scan each workspace .kova file for its declared package, BLAKE3 digest, and imports.
+    // Scan each workspace .kova file with zero-AST V2 `FileOutline` for its
+    // declared package, BLAKE3 digest, and imports in one linear byte pass.
     let mut files = Vec[WsSourceFile].with_capacity(unique_files.len())
+    let mut file_contents = Vec[String].with_capacity(unique_files.len())
     let mut pkg_name_list = Vec[String].with_capacity(16)
     let mut pkg_seen = HashMap[String, bool].new()
     for fpath in unique_files.as_slice() {
         let content = driver_tool_read(fpath) catch { continue }
-        let hdr = scan_package_imports_detailed(content)
-        let pkg = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { "main" })
-        let mut imps = Vec[String].with_capacity(hdr.imports.len())
-        let mut ii: i64 = 0
-        while ii < hdr.imports.len() {
-            ws_push_unique(mut imps, copy_string(hdr.imports.index_get(ii).path))
-            ii += 1
+        let src_bytes = content.as_bytes()
+        let outline = scan_file_outline(src_bytes)
+        let raw_pkg = if outline.has_package {
+            trim(String.from_utf8_lossy(outline.package_name.slice(src_bytes)))
+        } else { "" }
+        let pkg = copy_string(if !str_eq(raw_pkg, "") { raw_pkg } else { "main" })
+        let mut imps = Vec[String].with_capacity(outline.imports.len())
+        let imp_slice = outline.imports.as_slice()
+        for ii in 0..imp_slice.len() {
+            let mod_range = outline_import_module_path(src_bytes, imp_slice[ii])
+            if mod_range.len() > 0 {
+                let imp_path = copy_string(String.from_utf8_lossy(mod_range.slice(src_bytes)))
+                ws_push_unique(mut imps, imp_path)
+            }
         }
-        hdr.destroy()
         ws_sort_strings(mut imps)
         let ib = buf_new()
         for k in 0..imps.len() {
@@ -500,7 +600,7 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
         }
         let imports_csv = copy_string(buf_as_str(ib))
         unsafe { keel_buf_free(ib) }
-        let digest = query_hash_blake3_hex(content)
+        let digest = ws_digest32_hex(outline.source_digest)
         let rel = ws_rel_path(ws_root, fpath)
         files.push(WsSourceFile {
             abs_path: fpath,
@@ -510,6 +610,7 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
             digest: digest,
             imports_csv: imports_csv
         })
+        file_contents.push(content)
         if !pkg_seen.contains(pkg) {
             let _ = pkg_seen.insert(pkg, true)
             pkg_name_list.push(pkg)
@@ -534,8 +635,10 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
         let dbuf = buf_new()
         let fbuf = buf_new()
         let mut dep_list = Vec[String].with_capacity(8)
+        let mut def_idx = DefIndex.new(make_pkg_key(pn))
         let mut fcount: i64 = 0
-        for sf in files.as_slice() {
+        for fi in 0..files.len() {
+            let sf = files.as_slice()[fi]
             if !str_eq(sf.pkg_name, pn) { continue }
             buf_push_str(dbuf, sf.rel_path)
             buf_push_byte(dbuf, 58)
@@ -545,6 +648,9 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
             buf_push_byte(dbuf, 10)
             if fcount > 0 { buf_push_byte(fbuf, 10) }
             buf_push_str(fbuf, sf.abs_path)
+            let f_bytes = file_contents.as_slice()[fi].as_bytes()
+            let f_outline = scan_file_outline(f_bytes)
+            let _ = def_idx.add_file_outline(builtin.truncate[u32](fcount), sf.rel_path, f_bytes, move f_outline)
             fcount += 1
             if !str_eq(sf.imports_csv, "") {
                 let parts = split_vec(sf.imports_csv, ",")
@@ -557,6 +663,7 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
             }
         }
         let files_digest = query_hash_blake3_hex(copy_string(buf_as_str(dbuf)))
+        let surface_digest = ws_compute_pkg_surface_digest(def_idx)
         let entry_files_csv = copy_string(buf_as_str(fbuf))
         unsafe { keel_buf_free(dbuf) }
         unsafe { keel_buf_free(fbuf) }
@@ -571,6 +678,7 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
         packages.push(WsPkgInfo {
             package_name: pn,
             files_digest: files_digest,
+            surface_digest: surface_digest,
             deps_csv: deps_csv,
             entry_files_csv: entry_files_csv
         })
@@ -725,9 +833,188 @@ fn ws_extract_packages_surface(
     return Ok(move normalized)
 }
 
+// ── Zero-AST V2 Outline Surface Extraction (`--syntax-only`) ─────────────────
+
+fn ws_extract_packages_surface_v2_outline(
+    layout: WsLayout,
+    target_pkgs: []String,
+    include_private: bool,
+) -> Result[(Vec[Qv3SurfaceItem], u64), String] {
+    let mut want = HashMap[String, bool].new()
+    let filter_active = target_pkgs.len() > 0
+    for tp in target_pkgs { let _ = want.insert(tp, true) }
+
+    let mut items = Vec[Qv3SurfaceItem].with_capacity(32)
+    let mut total_bodies_skipped: u64 = 0
+
+    for sf in layout.files.as_slice() {
+        if filter_active && !want.contains(sf.pkg_name) { continue }
+        let content = driver_tool_read(sf.abs_path) catch { continue }
+        let bytes = content.as_bytes()
+        let outline = scan_file_outline(bytes)
+        total_bodies_skipped += builtin.to[u64](outline.bodies_skipped)
+        let mut def_idx = DefIndex.new(make_pkg_key(sf.pkg_name))
+        let _ = def_idx.add_file_outline(0, sf.rel_path, bytes, move outline)
+        let es = def_idx.entries.as_slice()
+        for i in 0..es.len() {
+            if es[i].kind == DECL_IMPL {
+                let target_range = outline_impl_target_range(bytes, es[i].header)
+                let owner_name = copy_string(String.from_utf8_lossy(target_range.slice(bytes)))
+                if str_eq(owner_name, "") { continue }
+                let members = scan_decl_members_range(bytes, es[i].kind, es[i].visibility, es[i].body, es[i].has_body)
+                let ms = members.as_slice()
+                for mi in 0..ms.len() {
+                    let m = ms[mi]
+                    if !include_private && m.visibility == VIS_PRIVATE { continue }
+                    let mname = copy_string(String.from_utf8_lossy(m.name.slice(bytes)))
+                    if str_eq(mname, "") { continue }
+                    let msig = ws_outline_compact_text(String.from_utf8_lossy(m.header.slice(bytes)))
+                    let msym = sf.pkg_name + "." + owner_name + "." + mname
+                    let mline = ws_line_at_offset(content, builtin.to[i64](m.name.start))
+                    let mut mb = JsonBuilder.create()
+                    mb.begin_object()
+                    mb.field_str("symbol", msym)
+                    mb.field_str("kind", "method")
+                    mb.field_str("package", sf.pkg_name)
+                    mb.field_str("owner", owner_name)
+                    mb.field_str("signature", msig)
+                    mb.field_str("file", sf.rel_path)
+                    mb.field_i64("line", mline)
+                    mb.end_object()
+                    let mjson = mb.finish()
+                    mb.close()
+                    items.push(Qv3SurfaceItem {
+                        symbol: msym,
+                        canonical_symbol: msym,
+                        reexport_of: "",
+                        name: mname,
+                        owner: owner_name,
+                        trait_name: "",
+                        kind: "method",
+                        package_name: sf.pkg_name,
+                        visibility: ws_outline_vis_str(m.visibility),
+                        signature: msig,
+                        file: sf.rel_path,
+                        line: mline,
+                        import_line: "import " + sf.pkg_name + ".{" + owner_name + "}",
+                        ownership_kind: "value",
+                        data_movement: "copy",
+                        failure_mode: "infallible",
+                        is_unique: false,
+                        destructor: "",
+                        layer: "workspace",
+                        source_digest: sf.digest,
+                        item_json: mjson,
+                        openness: "sealed",
+                    })
+                }
+                continue
+            }
+            if !include_private && es[i].visibility == VIS_PRIVATE { continue }
+            let dkind = ws_outline_decl_kind_str(es[i].kind)
+            let ename = copy_string(es[i].name)
+            if str_eq(dkind, "") || str_eq(ename, "") { continue }
+            let dsig = ws_outline_compact_text(String.from_utf8_lossy(es[i].header.slice(bytes)))
+            let dsym = sf.pkg_name + "." + ename
+            let dline = ws_line_at_offset(content, builtin.to[i64](es[i].name_range.start))
+            let mut db = JsonBuilder.create()
+            db.begin_object()
+            db.field_str("symbol", dsym)
+            db.field_str("kind", dkind)
+            db.field_str("package", sf.pkg_name)
+            db.field_str("signature", dsig)
+            db.field_str("file", sf.rel_path)
+            db.field_i64("line", dline)
+            db.field_str("shape_digest", ws_digest32_hex(es[i].shape_digest))
+            db.end_object()
+            let djson = db.finish()
+            db.close()
+            items.push(Qv3SurfaceItem {
+                symbol: dsym,
+                canonical_symbol: dsym,
+                reexport_of: "",
+                name: ename,
+                owner: "",
+                trait_name: "",
+                kind: dkind,
+                package_name: sf.pkg_name,
+                visibility: ws_outline_vis_str(es[i].visibility),
+                signature: dsig,
+                file: sf.rel_path,
+                line: dline,
+                import_line: "import " + sf.pkg_name + ".{" + ename + "}",
+                ownership_kind: "value",
+                data_movement: "copy",
+                failure_mode: "infallible",
+                is_unique: false,
+                destructor: "",
+                layer: "workspace",
+                source_digest: sf.digest,
+                item_json: djson,
+                openness: "sealed",
+            })
+
+            if es[i].kind == DECL_STRUCT || es[i].kind == DECL_ENUM || es[i].kind == DECL_TRAIT {
+                let members = scan_decl_members_range(bytes, es[i].kind, es[i].visibility, es[i].body, es[i].has_body)
+                let ms = members.as_slice()
+                for mi in 0..ms.len() {
+                    let m = ms[mi]
+                    if !include_private && m.visibility == VIS_PRIVATE { continue }
+                    let mname = copy_string(String.from_utf8_lossy(m.name.slice(bytes)))
+                    if str_eq(mname, "") { continue }
+                    let mkind = if m.kind == MEMBER_FIELD { "field" }
+                        else if m.kind == MEMBER_VARIANT { "variant" }
+                        else { "method" }
+                    let msig = ws_outline_compact_text(String.from_utf8_lossy(m.header.slice(bytes)))
+                    let msym = sf.pkg_name + "." + ename + "." + mname
+                    let mline = ws_line_at_offset(content, builtin.to[i64](m.name.start))
+                    let mut mb = JsonBuilder.create()
+                    mb.begin_object()
+                    mb.field_str("symbol", msym)
+                    mb.field_str("kind", mkind)
+                    mb.field_str("package", sf.pkg_name)
+                    mb.field_str("owner", ename)
+                    mb.field_str("signature", msig)
+                    mb.field_str("file", sf.rel_path)
+                    mb.field_i64("line", mline)
+                    mb.end_object()
+                    let mjson = mb.finish()
+                    mb.close()
+                    items.push(Qv3SurfaceItem {
+                        symbol: msym,
+                        canonical_symbol: msym,
+                        reexport_of: "",
+                        name: mname,
+                        owner: ename,
+                        trait_name: if es[i].kind == DECL_TRAIT { ename } else { "" },
+                        kind: mkind,
+                        package_name: sf.pkg_name,
+                        visibility: ws_outline_vis_str(m.visibility),
+                        signature: msig,
+                        file: sf.rel_path,
+                        line: mline,
+                        import_line: "import " + sf.pkg_name + ".{" + ename + "}",
+                        ownership_kind: "value",
+                        data_movement: "copy",
+                        failure_mode: "infallible",
+                        is_unique: false,
+                        destructor: "",
+                        layer: "workspace",
+                        source_digest: sf.digest,
+                        item_json: mjson,
+                        openness: "sealed",
+                    })
+                }
+            }
+        }
+    }
+    items.sort_by(|a: Qv3SurfaceItem, b: Qv3SurfaceItem| { return ws_surface_item_less(a, b) })
+    return Ok((move items, total_bodies_skipped))
+}
+
 // ── CLI: `kova inspect api-surface` ───────────────────────────────────────────
 
-pub const INSPECT_API_SURFACE_USAGE: String = "Usage: kova inspect api-surface [file.kova|dir] [--json|--format=json|text] [--package <pkg>] [--include-private]\n"
+pub const INSPECT_API_SURFACE_USAGE: String = "Usage: kova inspect api-surface [file.kova|dir] [--json|--format=json|text] [--package <pkg>] [--include-private] [--syntax-only]\n"
 
 pub fn driver_inspect_api_surface_cli(
     args: []String,
@@ -740,6 +1027,7 @@ pub fn driver_inspect_api_surface_cli(
     let mut json_mode = false
     let mut pkg_filter = ""
     let mut include_private = false
+    let mut syntax_only = false
     let mut i: i64 = 1
     while i < args.len() {
         let arg = args[i]
@@ -757,6 +1045,10 @@ pub fn driver_inspect_api_surface_cli(
         }
         if str_eq(arg, "--include-private") {
             include_private = true
+            continue
+        }
+        if str_eq(arg, "--syntax-only") {
+            syntax_only = true
             continue
         }
         if str_eq(arg, "--package") || str_eq(arg, "-p") {
@@ -795,8 +1087,17 @@ pub fn driver_inspect_api_surface_cli(
     }
     let mut filter_pkgs = Vec[String].with_capacity(1)
     if !str_eq(pkg_filter, "") { filter_pkgs.push(pkg_filter) }
-    let items = ws_extract_packages_surface(layout, filter_pkgs.as_slice(), include_private, compiler_exe) catch e {
-        return driver_write("kova inspect api-surface: " + e + "\n", err, DRIVER_FAILURE)
+    let mut bodies_skipped: u64 = 0
+    let items = if syntax_only {
+        let (v2_items, skipped) = ws_extract_packages_surface_v2_outline(layout, filter_pkgs.as_slice(), include_private) catch e {
+            return driver_write("kova inspect api-surface: " + e + "\n", err, DRIVER_FAILURE)
+        }
+        bodies_skipped = skipped
+        move v2_items
+    } else {
+        ws_extract_packages_surface(layout, filter_pkgs.as_slice(), include_private, compiler_exe) catch e {
+            return driver_write("kova inspect api-surface: " + e + "\n", err, DRIVER_FAILURE)
+        }
     }
 
     if json_mode {
@@ -806,6 +1107,11 @@ pub fn driver_inspect_api_surface_cli(
         b.field_str("schema", WS_API_SURFACE_SCHEMA)
         b.field_i64("schema_version", 1)
         b.field_str("query_schema", QUERY_V3_SCHEMA_ID)
+        if syntax_only {
+            b.field_bool("syntax_only", true)
+            b.field_i64("ast_nodes_allocated", 0)
+            b.field_i64("bodies_skipped", builtin.lossy_to[i64](bodies_skipped))
+        }
         b.field_str("workspace_root", ws_normalize_slashes(layout.workspace_root))
         b.begin_field_array("packages")
         for p in layout.packages.as_slice() {
@@ -1242,6 +1548,7 @@ struct WsCachedMeta {
     files: Vec[WsSourceFile],
     pkg_names: Vec[String],
     pkg_digests: Vec[String],
+    pkg_surface_digests: Vec[String],
     pkg_deps: Vec[String],
     items: Vec[Qv3SurfaceItem],
 }
@@ -1336,6 +1643,7 @@ fn ws_encode_meta_json(layout: WsLayout, version: String, items: []Qv3SurfaceIte
         b.begin_object()
         b.field_str("package", p.package_name)
         b.field_str("files_digest", p.files_digest)
+        b.field_str("surface_digest", p.surface_digest)
         b.field_str("deps", p.deps_csv)
         b.begin_field_array("items")
         for item in items {
@@ -1357,6 +1665,7 @@ fn ws_decode_meta(index: WsIndexHandle) -> WsCachedMeta {
         files: Vec[WsSourceFile].with_capacity(0),
         pkg_names: Vec[String].with_capacity(0),
         pkg_digests: Vec[String].with_capacity(0),
+        pkg_surface_digests: Vec[String].with_capacity(0),
         pkg_deps: Vec[String].with_capacity(0),
         items: Vec[Qv3SurfaceItem].with_capacity(0)
     }
@@ -1376,6 +1685,7 @@ fn ws_decode_meta(index: WsIndexHandle) -> WsCachedMeta {
         files: Vec[WsSourceFile].with_capacity(16),
         pkg_names: Vec[String].with_capacity(8),
         pkg_digests: Vec[String].with_capacity(8),
+        pkg_surface_digests: Vec[String].with_capacity(8),
         pkg_deps: Vec[String].with_capacity(8),
         items: Vec[Qv3SurfaceItem].with_capacity(32)
     }
@@ -1413,12 +1723,14 @@ fn ws_decode_meta(index: WsIndexHandle) -> WsCachedMeta {
                 c.expect_object_start() catch { return empty }
                 let mut pn = ""
                 let mut pdig = ""
+                let mut psurf = ""
                 let mut pdeps = ""
                 while true {
                     let pnx = c.next_object_field() catch { return empty }
                     let Some(pk) = pnx else { break }
                     if str_eq(pk, "package") { pn = c.read_string() catch { return empty } }
                     else if str_eq(pk, "files_digest") { pdig = c.read_string() catch { return empty } }
+                    else if str_eq(pk, "surface_digest") { psurf = c.read_string() catch { return empty } }
                     else if str_eq(pk, "deps") { pdeps = c.read_string() catch { return empty } }
                     else if str_eq(pk, "items") {
                         c.expect_array_start() catch { return empty }
@@ -1433,6 +1745,7 @@ fn ws_decode_meta(index: WsIndexHandle) -> WsCachedMeta {
                 }
                 meta.pkg_names.push(pn)
                 meta.pkg_digests.push(pdig)
+                meta.pkg_surface_digests.push(psurf)
                 meta.pkg_deps.push(pdeps)
             }
         } else {
@@ -1710,6 +2023,7 @@ pub fn ws_ensure_workspace_index(
         files: Vec[WsSourceFile].with_capacity(0),
         pkg_names: Vec[String].with_capacity(0),
         pkg_digests: Vec[String].with_capacity(0),
+        pkg_surface_digests: Vec[String].with_capacity(0),
         pkg_deps: Vec[String].with_capacity(0),
         items: Vec[Qv3SurfaceItem].with_capacity(0)
     }
@@ -1745,13 +2059,17 @@ pub fn ws_ensure_workspace_index(
     let mut state = "rebuilt"
 
     if can_incremental {
-        // Build old package digest map.
+        // Build old package digest & V2 surface_digest maps.
         let mut old_digest = HashMap[String, String].new()
+        let mut old_surface = HashMap[String, String].new()
         let mut old_deps = HashMap[String, String].new()
         let mut oi: i64 = 0
         while oi < cached.pkg_names.len() {
             let pn = cached.pkg_names.as_slice()[oi]
             let _ = old_digest.insert(pn, cached.pkg_digests.as_slice()[oi])
+            if oi < cached.pkg_surface_digests.len() {
+                let _ = old_surface.insert(pn, cached.pkg_surface_digests.as_slice()[oi])
+            }
             let _ = old_deps.insert(pn, cached.pkg_deps.as_slice()[oi])
             oi += 1
         }
@@ -1760,39 +2078,60 @@ pub fn ws_ensure_workspace_index(
             let _ = cur_pkgs.insert(p.package_name, true)
         }
 
-        // Identify directly dirty packages (new, modified files, or changed dep list).
+        // Identify directly dirty packages (new, modified files, or changed dep list)
+        // and separately track surface-dirty packages (V2 `DefIndex` + `FileOutline`
+        // shape digest early cutoff: body-only edits refresh the edited package
+        // without invalidating clean reverse dependents!).
         let mut dirty = HashMap[String, bool].new()
+        let mut surface_dirty = HashMap[String, bool].new()
         for p in layout.packages.as_slice() {
             let mut is_dirty = false
+            let mut is_surface_dirty = false
             if let Some(od) = old_digest.get(p.package_name) {
                 if !str_eq(od[0], p.files_digest) { is_dirty = true }
             } else {
                 is_dirty = true
+                is_surface_dirty = true
             }
-            if !is_dirty {
-                if let Some(odep) = old_deps.get(p.package_name) {
-                    if !str_eq(odep[0], p.deps_csv) { is_dirty = true }
-                } else {
-                    is_dirty = true
+            if let Some(osurf) = old_surface.get(p.package_name) {
+                if str_eq(osurf[0], "") || !str_eq(osurf[0], p.surface_digest) {
+                    is_surface_dirty = true
                 }
+            } else {
+                is_surface_dirty = true
+            }
+            if let Some(odep) = old_deps.get(p.package_name) {
+                if !str_eq(odep[0], p.deps_csv) {
+                    is_dirty = true
+                    is_surface_dirty = true
+                }
+            } else {
+                is_dirty = true
+                is_surface_dirty = true
             }
             if is_dirty { let _ = dirty.insert(p.package_name, true) }
+            if is_dirty && is_surface_dirty { let _ = surface_dirty.insert(p.package_name, true) }
         }
         // Any removed package also dirties dependents.
         for opn in cached.pkg_names.as_slice() {
-            if !cur_pkgs.contains(opn) { let _ = dirty.insert(opn, true) }
+            if !cur_pkgs.contains(opn) {
+                let _ = dirty.insert(opn, true)
+                let _ = surface_dirty.insert(opn, true)
+            }
         }
-        // Propagate dirty along reverse dependency edges so re-exports & cross-pkg types refresh.
+        // Propagate ONLY surface-dirty edges along reverse dependencies so
+        // body-only edits cut off cleanly while public API changes refresh dependents.
         let mut changed = true
         while changed {
             changed = false
             for p in layout.packages.as_slice() {
-                if dirty.contains(p.package_name) { continue }
+                if surface_dirty.contains(p.package_name) { continue }
                 if str_eq(p.deps_csv, "") { continue }
                 let deps = split_vec(p.deps_csv, ",")
                 for d in deps.as_slice() {
-                    if !str_eq(d, "") && dirty.contains(d) {
+                    if !str_eq(d, "") && surface_dirty.contains(d) {
                         let _ = dirty.insert(p.package_name, true)
+                        let _ = surface_dirty.insert(p.package_name, true)
                         changed = true
                         break
                     }
