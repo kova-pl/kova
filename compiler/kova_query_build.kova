@@ -2437,6 +2437,7 @@ fn qbuild_resolve_runtime_identity(link_kind: u32, is_wasm_target: bool, target_
         sanitizer: sanitizer,
         sanitize_mem: sanitize_mem,
         release_symbols: release_symbols,
+        order_symbols: None,
         session: sess,
     }
     let libs = lil_resolve_native_runtime_libs(host_llvm_default_roots_for(sess), rt_opts, shared, sess)?
@@ -3090,6 +3091,7 @@ fn qbuild_resolve_all_link_archives(cfg: QbuildBackendConfig, link_kind: u32, li
         test_heap_budget: cfg.is_test,
         release_cgus: false,
         macho_hotpatch: false,
+        order_symbols: None,
     }
     let roots = host_llvm_default_roots_for(cfg.session)
     let (ext_files, ext_dirs, uncacheable) = qbuild_collect_external_link_inputs(
@@ -4978,7 +4980,7 @@ fn qbuild_wasm_link(inputs: DomainVec[String], name: String,
     if cache != "" && options.libraries == "" {
         if let Ok(fs) = BuildCacheFs.open(cache) {
             defer fs.destroy()
-            let _ = fs.publish_cache_file("wasm/" + blake3_hex(key) + ".wasm", data)
+            fs.publish_cache_file("wasm/" + blake3_hex(key) + ".wasm", data) catch {}
         }
     }
     return Ok(data)
@@ -5463,6 +5465,7 @@ fn qbuild_try_emit_direct_bytes(cfg: QbuildBackendConfig, pkg_name: String, blob
             let emitted = if cfg.hot_reload {
                 if dt != DirectTarget.MacOsArm64 { return Err("--hot-reload requires macOS arm64") }
                 arm64_object_bytes_with_cache(lil_bytes_addr(blob), blob.len(), DirectLowerOptions {
+                    pgo_plan: None,
                     target: dt, source_name: "cgu.kova", emit_entry: is_entry && defines_vtables,
                     export_only: false, shard_fns: shard_fns
                 }, true, debug_cache)
@@ -9632,6 +9635,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     }
     let cfg_early = QbuildBackendConfig {
+        packages: None,
+        image: None,
         obs_path: path,
         pgo_build_id: "",
         pgo_use: pgo_use, validate_pgo: validate_tv && profiling,
@@ -10489,7 +10494,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 let entry = pid == graph.entry_pkg_id
                 if (entry && emit_llvm) || qbuild_is_sysroot_pkg(db, pid) { continue }
                 if !entry && !db.query_pco_plan(pid).is_some() { continue }
-                let _ = qbuild_render_package_ll(db, pid, entry, ll_target, cfg, true) catch err { return qbuild_err(err) }
+                let _rendered_ll = qbuild_render_package_ll(db, pid, entry, ll_target, cfg, true) catch err { return qbuild_err(err) }
             }
         }
     }
@@ -10507,7 +10512,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 qbuild_write_file_bytes(tmp, ir) catch err { return qbuild_err(err) }
                 let lock = qbuild_output_lock_acquire(qbuild_canonical_output_path(output_early), path) catch err { return qbuild_err(err) }
                 defer qbuild_output_lock_release(lock)
-                let _ = qbuild_install_artifact(dir, tmp, output_early, manifest, cfg, exe_path_early,
+                let _installed_early = qbuild_install_artifact(dir, tmp, output_early, manifest, cfg, exe_path_early,
                     true, record_evidence, None) catch err { return qbuild_err(err) }
             } else if !stage1_stdout(rendered) { return qbuild_err("cannot write LLVM output") }
         } else {
@@ -10719,7 +10724,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 let rel_path = copy_string(
                     cache_pkg_stem_for_test(rec.pkg_name, input_digest, db.config().target.test_package) + ".bpir"
                 )
-                let _ = lazy_locators.insert(pid, QbuildLazyBpirLocator {
+                let _prev_loc = lazy_locators.insert(pid, QbuildLazyBpirLocator {
                     rel_path: rel_path,
                     expected_digest: ae.cbpir_digest,
                     pkg_name: copy_string(rec.pkg_name),
@@ -10779,7 +10784,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         session: sess,
         keep_object: "", inspect_shared: false, freestanding_archive: "", export_only: false,
         package_object: false, retain_debug_object: false, split_dwarf_name: "", split_dwarf_output: "",
-        verify_llvm: true, require_materialization: false, release_cgus: false, macho_hotpatch: false
+        verify_llvm: true, require_materialization: false, release_cgus: false, macho_hotpatch: false,
+        order_symbols: None,
     }
     if let Some(layout) = order {
         if layout.supported && layout.ordered_symbols.len() > 0 {
@@ -11019,7 +11025,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         keep_object: "", inspect_shared: false, freestanding_archive: "", export_only: false,
         package_object: false, retain_debug_object: false, split_dwarf_name: "", split_dwarf_output: "",
         verify_llvm: true, wasm_debug: false, wasm_bridge: false, require_materialization: false,
-        test_heap_budget: false, release_cgus: false, macho_hotpatch: false
+        test_heap_budget: false, release_cgus: false, macho_hotpatch: false, order_symbols: None,
     }
     if !str_eq(keep_obj_path, "") {
         if objects.len() == 1 {
@@ -11046,6 +11052,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 test_heap_budget: false,
                 release_cgus: false,
                 macho_hotpatch: false,
+                order_symbols: None,
                 target: backend_opts.target, cpu: backend_opts.cpu, opt_level: backend_opts.opt_level,
                 size_opt: backend_opts.size_opt, strip_diagnostics: backend_opts.strip_diagnostics,
                 compact_rt: backend_opts.compact_rt, crt_mode: backend_opts.crt_mode, allocator_mode: backend_opts.allocator_mode,
@@ -11134,7 +11141,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if !check_bundle {
             let lock = qbuild_output_lock_acquire(out_abs, path) catch err { return qbuild_err(err) }
             defer qbuild_output_lock_release(lock)
-            let _ = qbuild_install_artifact(dir, tmp, output, manifest, cfg, exe_path_early,
+            let _installed_out = qbuild_install_artifact(dir, tmp, output, manifest, cfg, exe_path_early,
                 false, record_evidence, Some(members)) catch err { return qbuild_err(err) }
         }
         if started_ns != 0 { host_set_build_timing_metric(timings, 5, (unsafe { keel_monotonic_now_ns() } - bundle_start) / 1000) }
@@ -11181,7 +11188,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 }
             }
             if scan_file_exists(tmp_out + ".kprb") {
-                let _ = qbuild_atomic_install_output(stage_dir, tmp_out + ".kprb", output + ".kprb") catch { None }
+                let _kprb_st = qbuild_atomic_install_output(stage_dir, tmp_out + ".kprb", output + ".kprb") catch { None }
             }
             st_res
         }

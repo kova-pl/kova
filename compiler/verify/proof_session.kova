@@ -301,10 +301,11 @@ impl Reader {
             if smt == "" || kind == "unsupported" { return false }
             let axioms = DomainVec[UsedAxiomRecord].new()
             if !self.axioms(axioms) { return false }
-            bundle.goals.push(VerifyVcGoal { fn_name: bundle.fn_name, goal_name: name, kind: kind,
+            bundle.goals.push(VerifyVcGoal { origin: None, fn_name: bundle.fn_name, goal_name: name, kind: kind,
                 proof_mode: bundle.proof_mode, detail: detail, pco_fact_kind: fact, span: span,
                 expr_fingerprint: legacy_fingerprint(bundle.fn_hir_fingerprint, name, detail, span),
-                semantic_smt: smt, smt2: "", params: DomainVec[SmtParamInfo].new(), used_axioms: axioms })
+                semantic_smt: smt, smt2: "", params: DomainVec[SmtParamInfo].new(), used_axioms: axioms,
+                assumption_ids: None })
         }
         return count > 0 && self.pos == self.raw.len()
     }
@@ -380,12 +381,14 @@ pub fn verify_function(session: ProofSession, key: FunctionKey, hir: TypedHir, f
                     kova_type: smt_type_from_hir_bits(hir, p.type_id, ptr_bits).type_name,
                     line: hir_i64(span.line), col: builtin.to[i64](span.col) })
             }
-            let bundle = FnVerifyBundle { fn_name: hir.pool.sym_text(f.name_sym), span: f.span,
+            let bundle = FnVerifyBundle { coverage: None, fn_name: hir.pool.sym_text(f.name_sym), span: f.span,
                 ret_type_name: smt_type_from_hir_bits(hir, f.ret_type, ptr_bits).type_name, proof_mode: mode,
                 fn_hir_fingerprint: hir_fn_fingerprint(hir, contracts, f.def_id), unsupported_reason: "",
                 uses_builtin_assume: false, inputs: inputs, goals: DomainVec[VerifyVcGoal].new(),
                 used_axioms: DomainVec[UsedAxiomRecord].new(), debug_guards: DomainVec[DebugGuardRecord].new(),
-                builtin_assumes: DomainVec[BuiltinAssumeRecord].new(), trusted_premises: DomainVec[TrustedPremiseRecord].new() }
+                builtin_assumes: DomainVec[BuiltinAssumeRecord].new(), trusted_premises: DomainVec[TrustedPremiseRecord].new(),
+                owner_fn_id: HIR_NONE,
+                incomplete: None, optional_goals: None, trivial_true: None }
             if reader.restore(bundle, streams.index_get(file_id)) { return FunctionProof.new(key, bundle, true) }
             bundle.destroy()
         }
@@ -424,7 +427,7 @@ fn logical_vc_key(session: ProofSession, vc_context: FunctionKey, goal: VerifyVc
 
 fn cached_result(premise: bool) -> Z3RunResult {
     let expected = if premise { "sat" } else { "unsat" }
-    return Z3RunResult { status: if premise { VERIFY_STATUS_FAILED } else { VERIFY_STATUS_PROVED },
+    return Z3RunResult { witness: None, status: if premise { VERIFY_STATUS_FAILED } else { VERIFY_STATUS_PROVED },
         raw_verdict: expected, raw_output: expected, error_msg: "", elapsed_ms: 0,
         counterexample: DomainVec[CounterexampleBinding].new() }
 }
@@ -441,6 +444,7 @@ fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
     let (mode, reason) = z3_smt2_classify(goal.smt2)
     if mode == "reject" {
         return (Z3RunResult {
+            witness: None,
             status: VERIFY_STATUS_SOLVER_ERROR,
             raw_verdict: "rejected",
             raw_output: "",
@@ -698,7 +702,7 @@ pub struct CallObligation {
 pub fn summary_member(session: ProofSession, key: FunctionKey, hir: TypedHir, f: HirFunc,
         goals: DomainVec[CallObligation], receipts: DomainVec[FormulaReceipt]) -> Result[FunctionProof, String] {
     let name = hir.pool.sym_text(f.name_sym)
-    let bundle = FnVerifyBundle { fn_name: name, span: f.span, ret_type_name: hir.pool.canonical_type_key(f.ret_type),
+    let bundle = FnVerifyBundle { coverage: None, incomplete: None, optional_goals: None, trivial_true: None, owner_fn_id: HIR_NONE, fn_name: name, span: f.span, ret_type_name: hir.pool.canonical_type_key(f.ret_type),
         proof_mode: "exact", fn_hir_fingerprint: key.format(), unsupported_reason: "", uses_builtin_assume: false,
         inputs: DomainVec[FnParamSpec].new(), goals: DomainVec[VerifyVcGoal].new(),
         used_axioms: DomainVec[UsedAxiomRecord].new(), debug_guards: DomainVec[DebugGuardRecord].new(),
@@ -712,12 +716,12 @@ pub fn summary_member(session: ProofSession, key: FunctionKey, hir: TypedHir, f:
         if receipts.index_get(i).digest != digest { return Err("unverified formula") }
         let candidate = item.operation != HIR_NONE
         let kind = if candidate { "safety" } else if item.premise { "premise_consistency" } else { "call" }
-        let goal = VerifyVcGoal { fn_name: name, goal_name: if candidate { item.name } else { kind },
+        let goal = VerifyVcGoal { origin: None, fn_name: name, goal_name: if candidate { item.name } else { kind },
             kind: kind, proof_mode: "exact", detail: "", expr_fingerprint: digest,
             pco_fact_kind: if candidate { "proved_no_overflow" } else { "" },
             span: if candidate { hir.exprs.index_get(hir_i64(item.operation)).span } else { f.span },
             smt2: item.script, semantic_smt: item.script, params: DomainVec[SmtParamInfo].new(),
-            used_axioms: DomainVec[UsedAxiomRecord].new() }
+            used_axioms: DomainVec[UsedAxiomRecord].new(), assumption_ids: None }
         bundle.goals.push(goal)
         record_verified(session, mut proof, hir, f, goal)
     }
@@ -748,7 +752,7 @@ impl VcBatch {
 }
 
 fn solver_failure(message: String) -> Z3RunResult {
-    return Z3RunResult { status: VERIFY_STATUS_SOLVER_ERROR, raw_verdict: "solver_error",
+    return Z3RunResult { witness: None, status: VERIFY_STATUS_SOLVER_ERROR, raw_verdict: "solver_error",
         raw_output: "", error_msg: message, elapsed_ms: 0, counterexample: DomainVec[CounterexampleBinding].new() }
 }
 
@@ -769,7 +773,7 @@ pub fn solve_vc_batch(batch: VcBatch, pool: Z3Pool, session: ProofSession, vc_co
     // become a cache hit just because a different worker happened to finish.
     for goal in proof.bundle.goals {
         let premise = goal.kind == "premise_consistency"
-        let mut slot = VcSlot { cache_key: "" }
+        let mut slot = VcSlot { result: None, cache_key: "" }
         if !matched {
             slot.result = Some(solver_failure("solver pool partition mismatch with proof session"))
         } else if proof.restored {
@@ -788,6 +792,7 @@ pub fn solve_vc_batch(batch: VcBatch, pool: Z3Pool, session: ProofSession, vc_co
                     slot.cache_key = ""
                     stats.rejected += 1
                     slot.result = Some(Z3RunResult {
+                        witness: None,
                         status: VERIFY_STATUS_SOLVER_ERROR,
                         raw_verdict: "rejected",
                         raw_output: "",
@@ -842,7 +847,7 @@ pub fn commit_vc(batch: VcBatch, session: ProofSession, mut proof: FunctionProof
     let index = proof.outcomes.len()
     let goal = proof.bundle.goals.index_get(index)
     let slot = batch.slots.index_get(index)
-    let _ = batch.slots.set(index, VcSlot { cache_key: "" })
+    let _ = batch.slots.set(index, VcSlot { result: None, cache_key: "" })
     let result = slot.result ?? solver_failure("missing solver result")
     let hit = slot.hit
     // Only independent UNSAT proofs have a standalone key. SAT can witness

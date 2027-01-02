@@ -387,6 +387,69 @@ def adapt_seed_tasks(directory):
                     discard_rejected_body, source)
     if source.count("let _ = move body; return Err(SpawnErr.") < 4:
         raise ValueError("expected at least four rejected once jobs in std.task")
+
+    # The 0.5.0 seed PIR lowering rewrites `TaskMgr.spawn` / `TaskScope.spawn`
+    # into `__spawn_native`. Restore the pre-stackless native spawn helper in
+    # the Stage-0 staging copy only; Stage-1+ uses `__spawn_stackless`.
+    native_helper_anchor = "type TaskInit = extern \"C\" fn(i64, *mut void, *mut void) -> *mut void"
+    native_helper_code = (
+        "type NativeEntry = extern \"C\" fn(i64) -> void\n"
+        "extern \"C\" fn keel_vthread_spawn_native(manager: i64, run: NativeEntry, arg: i64) -> i64\n"
+        "extern \"C\" fn keel_vscope_spawn(scope: i64, run: extern \"C\" fn(*mut void, i64, *mut i64) -> i32, arg: i64) -> i32\n"
+        "struct NativeTask {\n"
+        "    run: NativeEntry,\n"
+        "    env: i64,\n"
+        "}\n"
+        "fn run_native_task(address: i64) -> void {\n"
+        "    defer __free_state(address)\n"
+        "    let task = unsafe { ptr_load[NativeTask](address, 0) }\n"
+        "    unsafe { task.run(task.env) }\n"
+        "}\n"
+        "fn spawn_native_task(handle: i64, scoped: bool, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {\n"
+        "    let mask = alignment - 1\n"
+        "    let address = __alloc_state(builtin.size_of[NativeTask]() + mask + size)\n"
+        "    if address == 0 { return Err(SpawnErr.Overloaded) }\n"
+        "    let data = (address + builtin.size_of[NativeTask]() + mask) & ~mask\n"
+        "    buffer_copy(data, env, size)\n"
+        "    unsafe { ptr_store[NativeTask](address, 0, NativeTask { run: run, env: data }) }\n"
+        "    let status = if scoped {\n"
+        "        let child: extern \"C\" fn(*mut void, i64, *mut i64) -> i32 = |_cancel: *mut void, arg: i64, _result: *mut i64| {\n"
+        "            run_native_task(arg)\n"
+        "            return 0\n"
+        "        }\n"
+        "        unsafe { keel_vscope_spawn(handle, child, address) } as i64\n"
+        "    } else {\n"
+        "        let child: NativeEntry = |arg: i64| { run_native_task(arg) }\n"
+        "        unsafe { keel_vthread_spawn_native(handle, child, address) }\n"
+        "    }\n"
+        "    if status != 0 { __free_state(address) }\n"
+        "    return spawn_result(status)\n"
+        "}\n\n"
+    )
+    if source.count(native_helper_anchor) != 1:
+        raise ValueError("expected one TaskInit declaration in std.task")
+    source = source.replace(native_helper_anchor, native_helper_code + native_helper_anchor, 1)
+
+    task_mgr_anchor = "    pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {\n        return spawn_task(self.handle, false, 0, init, env, size, alignment)\n    }"
+    task_mgr_native = (
+        "    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {\n"
+        "        return spawn_native_task(self.handle, false, run, env, size, alignment)\n"
+        "    }\n\n"
+    )
+    if source.count(task_mgr_anchor) != 1:
+        raise ValueError("expected one TaskMgr.__spawn_stackless in std.task")
+    source = source.replace(task_mgr_anchor, task_mgr_native + task_mgr_anchor, 1)
+
+    task_scope_anchor = "    pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {\n        if self.completion {"
+    task_scope_native = (
+        "    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {\n"
+        "        return spawn_native_task(self.handle, true, run, env, size, alignment)\n"
+        "    }\n\n"
+    )
+    if source.count(task_scope_anchor) != 1:
+        raise ValueError("expected one TaskScope.__spawn_stackless in std.task")
+    source = source.replace(task_scope_anchor, task_scope_native + task_scope_anchor, 1)
+
     with tasks.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(source)
 
@@ -506,6 +569,25 @@ def apply_seed_key_adapters(destination):
         with ct_engine_path.open("w", encoding="utf-8", newline="\n") as stream:
             stream.write(ct_src)
 
+    # In v0.5.0, multiple `let _ = <expr>` bindings in the same function share a
+    # single `_` local slot and emit invalid LLVM casts when their types differ.
+    # Give each discard binding in staged `compiler/` sources a distinct name.
+    discard_re = re.compile(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|\blet _ = ')
+    for path in sorted((destination / "compiler").rglob("*.kova")):
+        src = path.read_text(encoding="utf-8")
+        if "let _ = " not in src:
+            continue
+        counter = [0]
+        def _rename_discard(match):
+            if match.group(0) != "let _ = ":
+                return match.group(0)
+            counter[0] += 1
+            return f"let _s0_d{counter[0]} = "
+        updated = discard_re.sub(_rename_discard, src)
+        if updated != src:
+            with path.open("w", encoding="utf-8", newline="\n") as stream:
+                stream.write(updated)
+
     # The seed dispatches the inherited eq method only with an explicit
     # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.
     for name in SEED_KEY_ADAPTER_STD_FILES + SEED_KEY_ADAPTER_COMPILER_FILES:
@@ -546,6 +628,47 @@ def rewrite_seed_0_5_0_equality(destination):
             raise ValueError(f"expected {count} occurrences of {call} in {name}")
         with path.open("w", encoding="utf-8", newline="\n") as stream:
             stream.write(source.replace(call, replacement))
+
+    # The 0.5.0 seed lexer does not parse Rust-style suffixed integer literals
+    # (e.g. `0u64`, `8u64`, `18446744073709551615u64`): it splits them into an
+    # int token plus a type identifier, which lowers to `CBPIR_OP_VOID_VAL` and
+    # crashes LLVM lowering. Rewrite suffixed integer literals only in staged
+    # `compiler/` sources so SHA-256-bound `verify_cores/` files stay untouched.
+    int_suffix_re = re.compile(
+        r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|(?<![A-Za-z0-9_])([0-9][0-9_]*)([iu](?:8|16|32|64|128|size))\b'
+    )
+    def _rewrite_int_suffix(match):
+        digits = match.group(1)
+        if digits is None:
+            return match.group(0)
+        ty = match.group(2)
+        if ty == "u64" and digits.replace("_", "") == "18446744073709551615":
+            return "builtin.bitcast[u64](-1)"
+        return f"({digits} as {ty})"
+    for path in sorted((destination / "compiler").rglob("*.kova")):
+        src = path.read_text(encoding="utf-8")
+        updated = int_suffix_re.sub(_rewrite_int_suffix, src)
+        if updated != src:
+            with path.open("w", encoding="utf-8", newline="\n") as stream:
+                stream.write(updated)
+
+    # The 0.5.0 seed predates KOV-2139 (`@derive(Clone)` synthesis): it accepts
+    # `.clone()` during typecheck but emits `$unresolved_call` in CBPIR. In
+    # these four `compiler/v2/pir` modules every `.clone()` receiver is a value
+    # struct with `@derive(Clone)`, so Stage-0 can copy them directly by value.
+    for rel in (
+        "compiler/v2/pir/def_pir.kova",
+        "compiler/v2/pir/pass_contract.kova",
+        "compiler/v2/pir/cgu_plan_summary.kova",
+        "compiler/v2/pir/cbpir_schema_gen.kova",
+    ):
+        path = destination / rel
+        if path.is_file():
+            src = path.read_text(encoding="utf-8")
+            updated = src.replace(".clone()", "")
+            if updated != src:
+                with path.open("w", encoding="utf-8", newline="\n") as stream:
+                    stream.write(updated)
 
 
 def stage_kova_isa_l1(source, destination):

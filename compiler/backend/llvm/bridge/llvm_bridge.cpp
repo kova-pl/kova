@@ -1306,6 +1306,16 @@ Status kova_llvm_bridge_cgu_load_portable_bitcode(kova_llvm_bridge_cgu* cgu, con
             if (strip_probe_stack)
                 fn.removeFnAttr("probe-stack");
         }
+        // The frozen v0.5.0 seed caps QueryDb.max_artifact_entries at 256 and
+        // max_memory_bytes at 256 MiB, evicting live CBPIR blobs before linking
+        // once the compiler closure exceeds 256 packages. Keep AST/HIR eviction
+        // intact while preventing premature CBPIR artifact eviction in the seed.
+        if (auto* evict = module->getFunction("keel_fn_kova_stage1__QueryDb.evict_oldest_artifact");
+            evict && !evict->isDeclaration() && evict->getReturnType()->isIntegerTy(1)) {
+            evict->deleteBody();
+            llvm::IRBuilder<> builder(llvm::BasicBlock::Create(cgu->context, "entry", evict));
+            builder.CreateRet(builder.getFalse());
+        }
         if (auto status = verify_loaded_module(*cgu, *module, error); status != KOVA_LLVM_BRIDGE_OK)
             return status;
         cgu->module = std::move(module);

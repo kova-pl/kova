@@ -989,6 +989,11 @@ elseif(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         "KOVA_RT_LIB=$<TARGET_FILE:kova_rt>")
 endif()
 if(KEEL_BOOTSTRAP_FROM_SEED)
+    # The frozen v0.5.0 seed marks cross-package shared generic specializations
+    # (e.g. x.isa WReg/Gpr32 helpers instantiated by both direct_* and ct_jit)
+    # as PRUNABLE_LOCAL (internal linkage) while emitting external references
+    # from other CGUs. Disable shared-generics hoisting for the Stage-0 seed only.
+    list(APPEND _keel_bootstrap_std_env "KOVA_SHARE_GENERICS=0")
     if(UNIX)
         # The portable seed emits suspension attributes after debug metadata.
         # O2 omits that metadata until the current compiler takes over.
