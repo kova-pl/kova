@@ -160,7 +160,7 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
             exe = base / "app"
             run_build(self.kova, proj, exe, env)
             self.assertEqual(run_exe(exe, proj, env), "18")
-            plans = list((cache / "m22-reach-plan").rglob("*.v2"))
+            plans = list((cache / "m22-reach-plan").rglob("*.v3"))
             self.assertGreaterEqual(len(plans), 1, "expected reachability plan snapshot")
 
             # 1. Pure constant edit in private leaf function -> MUST HIT reachability plan fastpath
@@ -189,7 +189,7 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
             self.assertEqual(run_exe(exe, proj, env), "222")
 
             # 3. Corrupt reachability plan snapshot -> fail closed and rebuild cleanly
-            for p in (cache / "m22-reach-plan").rglob("*.v2"):
+            for p in (cache / "m22-reach-plan").rglob("*.v3"):
                 raw = bytearray(p.read_bytes())
                 raw[len(raw) // 2] ^= 0xFF
                 p.write_bytes(raw)
@@ -433,6 +433,222 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
             self.assertEqual(t2.get("lld_link_us"), 0)
             self.assertEqual(sha256_file(out1), sha256_file(out2))
             self.assertEqual(generators.verify_checksum(run_exe(out2, wt2, env, strip=False), expected_root, "wt2"), expected_root)
+
+    def test_verify_cache_env_and_graph_cache_invalidation_soundness(self) -> None:
+        """Track N2 regression: KOVA_VERIFY_CACHE=1 verifies clean .o files and graph cache invalidates on new files/imports."""
+        with tempfile.TemporaryDirectory(prefix="n2-gcache-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            proj = base / "proj"
+            (proj / "src" / "a").mkdir(parents=True)
+            (proj / "src" / "b").mkdir(parents=True)
+            (proj / "mod.kova").write_text(
+                'Mod { name: "n2gc", version: "0.1.0", paths: ["src"] }\n',
+                encoding="utf-8",
+            )
+            a_path = proj / "src" / "a" / "a.kova"
+            b_path = proj / "src" / "b" / "b.kova"
+            a_path.write_text(
+                "package n2gc.a\n"
+                "pub fn val_a() -> i64 { return 11 }\n",
+                encoding="utf-8",
+            )
+            b_path.write_text(
+                "package n2gc.b\n"
+                "pub fn val_b() -> i64 { return 22 }\n",
+                encoding="utf-8",
+            )
+            main_path = proj / "src" / "main.kova"
+            main_path.write_text(
+                "package n2gc.app\n"
+                "import a\n"
+                "fn main() -> i64 { println(val_a()); return 0 }\n",
+                encoding="utf-8",
+            )
+            exe = base / ("app.exe" if sys.platform == "win32" else "app")
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "11")
+            if sys.platform != "win32":
+                gcache = list((cache / "m22-graph-cache").rglob("*.v1"))
+                self.assertGreaterEqual(len(gcache), 1, "expected workspace graph cache snapshot")
+
+            # 1. Under KOVA_VERIFY_CACHE=1, graph cache is bypassed and reach-plan slow-path verifies clean .o files
+            a_path.write_text(
+                "package n2gc.a\n"
+                "pub fn val_a() -> i64 { return 15 }\n",
+                encoding="utf-8",
+            )
+            _, err_v = run_build_with_stderr(
+                self.kova, proj, exe, dict(env, KOVA_CGU_TIMINGS="1", KOVA_VERIFY_CACHE="1")
+            )
+            if sys.platform != "win32":
+                self.assertIn("[reach-plan] hit=1", err_v)
+            self.assertEqual(run_exe(exe, proj, env), "15")
+
+            # 2. Adding a new import in main.kova MUST invalidate graph cache & reach-plan cleanly
+            main_path.write_text(
+                "package n2gc.app\n"
+                "import a\n"
+                "import b\n"
+                "fn main() -> i64 { println(val_a() + val_b()); return 0 }\n",
+                encoding="utf-8",
+            )
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "37")
+
+            # 3. Adding a new sibling .kova file in package dir MUST invalidate dir stamp in graph cache
+            (proj / "src" / "a" / "extra.kova").write_text(
+                "package n2gc.a\n"
+                "pub fn val_a_extra() -> i64 { return 5 }\n",
+                encoding="utf-8",
+            )
+            main_path.write_text(
+                "package n2gc.app\n"
+                "import a\n"
+                "import b\n"
+                "fn main() -> i64 { println(val_a() + val_b() + val_a_extra()); return 0 }\n",
+                encoding="utf-8",
+            )
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "42")
+
+    def test_graph_cache_green_generic_template_provider_soundness(self) -> None:
+        """P0-1 regression: green upstream generic template provider must materialize for downstream template instantiation."""
+        with tempfile.TemporaryDirectory(prefix="n2-tmpl-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            proj = base / "proj"
+            (proj / "src" / "gen").mkdir(parents=True)
+            (proj / "src" / "leaf").mkdir(parents=True)
+            (proj / "mod.kova").write_text(
+                'Mod { name: "n2tmpl", version: "0.1.0", paths: ["src"] }\n',
+                encoding="utf-8",
+            )
+            (proj / "src" / "gen" / "gen.kova").write_text(
+                "package n2tmpl.gen\n"
+                "pub fn pick_first[T](a: T, _b: T) -> T { return a }\n",
+                encoding="utf-8",
+            )
+            leaf_path = proj / "src" / "leaf" / "leaf.kova"
+            leaf_path.write_text(
+                "package n2tmpl.leaf\n"
+                "import gen\n"
+                "pub fn run_leaf() -> i64 { return pick_first[i64](19, 99) }\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "main.kova").write_text(
+                "package n2tmpl.app\n"
+                "import leaf\n"
+                "fn main() -> i64 { println(run_leaf()); return 0 }\n",
+                encoding="utf-8",
+            )
+            exe = base / ("app.exe" if sys.platform == "win32" else "app")
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "19")
+
+            # Edit leaf body so `gen` stays green in cache while `leaf` re-instantiates `pick_first[i64]`
+            # and also instantiates a new type specialization `pick_first[i32]`.
+            leaf_path.write_text(
+                "package n2tmpl.leaf\n"
+                "import gen\n"
+                "pub fn run_leaf() -> i64 {\n"
+                "    let x: i32 = pick_first[i32](7, 0)\n"
+                "    return pick_first[i64](35, 1) + builtin.to[i64](x)\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "42")
+
+    def test_graph_cache_corrupt_and_cyclic_recovers_cleanly(self) -> None:
+        """P0-3 regression: corrupt or cyclic m22-graph-cache/*.v1 must fail closed without polluting QueryDb."""
+        import struct
+
+        def fnv64_bytes(buf: bytes) -> int:
+            h = 0xcbf29ce484222325
+            for b in buf:
+                h ^= b
+                h = (h * 0x100000001b3) & 0xffffffffffffffff
+            return h
+
+        with tempfile.TemporaryDirectory(prefix="n2-gccyc-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            proj = base / "proj"
+            (proj / "src" / "up").mkdir(parents=True)
+            (proj / "src" / "leaf").mkdir(parents=True)
+            (proj / "mod.kova").write_text(
+                'Mod { name: "n2cyc", version: "0.1.0", paths: ["src"] }\n',
+                encoding="utf-8",
+            )
+            (proj / "src" / "up" / "up.kova").write_text(
+                "package n2cyc.up\n"
+                "pub fn base_v() -> i64 { return 30 }\n",
+                encoding="utf-8",
+            )
+            leaf_path = proj / "src" / "leaf" / "leaf.kova"
+            leaf_path.write_text(
+                "package n2cyc.leaf\n"
+                "import up\n"
+                "pub fn calc() -> i64 { return base_v() + 5 }\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "main.kova").write_text(
+                "package n2cyc.app\n"
+                "import leaf\n"
+                "fn main() -> i64 { println(calc()); return 0 }\n",
+                encoding="utf-8",
+            )
+            exe = base / ("app.exe" if sys.platform == "win32" else "app")
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "35")
+
+            gfiles = list((cache / "m22-graph-cache").rglob("*.v1"))
+            if sys.platform != "win32":
+                self.assertGreaterEqual(len(gfiles), 1)
+            # 1. Corrupt bytes -> fail closed & rebuild
+            for gf in gfiles:
+                raw = bytearray(gf.read_bytes())
+                raw[len(raw) // 2] ^= 0x5A
+                gf.write_bytes(raw)
+            leaf_path.write_text(
+                "package n2cyc.leaf\n"
+                "import up\n"
+                "pub fn calc() -> i64 { return base_v() + 10 }\n",
+                encoding="utf-8",
+            )
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "40")
+
+            # 2. Rewrite valid-checksum graph cache to inject a self-cycle on `n2cyc.up` -> must fail closed before mutating QueryDb!
+            gfiles = list((cache / "m22-graph-cache").rglob("*.v1"))
+            for gf in gfiles:
+                raw = gf.read_bytes()
+                payload = bytearray(raw[:-8])
+                # Patch the trailing pkgs section: locate `n2cyc.up` dep count = 0 and inject a self-dep `n2cyc.up`.
+                marker = struct.pack("<I", len(b"n2cyc.up")) + b"n2cyc.up"
+                pos = payload.rfind(marker)
+                if pos >= 0:
+                    # Skip pkg_name + file_indices
+                    q = pos + len(marker)
+                    fn_cnt = struct.unpack_from("<I", payload, q)[0]
+                    q += 4 + 4 * fn_cnt
+                    # Replace dep_count (0) with 1 and append marker (`n2cyc.up`)
+                    dep_cnt = struct.unpack_from("<I", payload, q)[0]
+                    if dep_cnt == 0:
+                        patched = bytes(payload[:q]) + struct.pack("<I", 1) + marker + bytes(payload[q + 4:])
+                        gf.write_bytes(patched + struct.pack("<Q", fnv64_bytes(patched)))
+            leaf_path.write_text(
+                "package n2cyc.leaf\n"
+                "import up\n"
+                "pub fn calc() -> i64 { return base_v() + 12 }\n",
+                encoding="utf-8",
+            )
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "42")
 
 
 if __name__ == "__main__":

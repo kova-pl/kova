@@ -25,6 +25,8 @@ import stage1.pir.cbpir_format.{
     cbpir_read_const, cbpir_read_field, cbpir_read_section_dir,
     cbpir_view_block, cbpir_view_const, cbpir_view_field, cbpir_view_inst, cbpir_view_pod,
     cbpir_view_span, cbpir_view_type, cbpir_view_extra_u32, cbpir_view_sym_str,
+    cbpir_view_base_ptr, cbpir_view_inst_opcode_at, cbpir_view_inst_at, cbpir_view_func_at,
+    cbpir_view_sym_starts_with_dollar,
     cbpir_read_sym_str, cbpir_read_type, cbpir_read_variant, cbpir_strip_sl_parent_name,
     CbpirView, cbpir_validate_view, cbpir_view_func, cbpir_view_global,
 }
@@ -639,12 +641,21 @@ fn cgu_enqueue_calls_epoch(view: CbpirView, pod_id: u32, names: DomainMap[String
                            mut seen_epoch: DomainVec[u32], cur_epoch: u32,
                            queue: DomainVec[i64]) -> Result[void, String] {
     let pod = cbpir_view_pod(view, pod_id)?
-    for k in 0..builtin.to[i64](pod.insts_len) {
-        let index = cbpir_cgu_index_add(pod.insts_start, cgu_u32(k)) ?? {
-            return Err("cbpir: instruction index overflow")
+    let ilen = builtin.to[i64](pod.insts_len)
+    if ilen == 0 { return Ok(void) }
+    let istart = builtin.to[i64](pod.insts_start)
+    if istart + ilen > view.counts[9] { return Err("cbpir: inst_id out of range") }
+    let base = cbpir_view_base_ptr(view)?
+    let insts_off = view.offsets[9]
+    for k in 0..ilen {
+        let idx = istart + k
+        let op = cbpir_view_inst_opcode_at(base, insts_off, idx)
+        if op != CBPIR_OP_CALL && op != CBPIR_OP_CALL_RESOLVED && op != CBPIR_OP_MUST_TAIL_CALL &&
+           op != CBPIR_OP_ADDRESS_OF && op != CBPIR_OP_CLOSURE && op != CBPIR_OP_FN_ADDR &&
+           op != CBPIR_OP_SPAWN_CLOSURE {
+            continue
         }
-        let ins = cbpir_view_inst(view, index)?
-        let op = ins.opcode
+        let ins = cbpir_view_inst_at(base, insts_off, idx)
         let mut sym = CBPIR_NONE
         if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
             if (ins.flags & CBPIR_IF_AUX_A) != 0 { sym = ins.op2 }
@@ -1229,14 +1240,20 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
     let pkg_count = views.len()
     let pkg_fn_counts = DomainVec[i64].with_capacity(pkg_count + 1)
     defer pkg_fn_counts.drop()
-    let pkg_entry_ids = DomainVec[u32].with_capacity(pkg_count + 1)
-    defer pkg_entry_ids.drop()
+    let pkg_bases = DomainVec[i64].with_capacity(pkg_count + 1)
+    defer pkg_bases.drop()
+    let pkg_has_sl = DomainVec[bool].with_capacity(pkg_count + 1)
+    defer pkg_has_sl.drop()
+    let pkg_tls_dtors = DomainVec[DomainVec[i64]].with_capacity(pkg_count + 1)
     let pkg_sym_to_fn = DomainVec[DomainMap[String, i64]].with_capacity(pkg_count + 1)
     let pkg_sl_to_parent = DomainVec[DomainVec[i64]].with_capacity(pkg_count + 1)
     let pkg_parent_sl_head = DomainVec[DomainVec[i64]].with_capacity(pkg_count + 1)
     let pkg_sl_next = DomainVec[DomainVec[i64]].with_capacity(pkg_count + 1)
     defer {
         let mut ci: i64 = 0
+        while ci < pkg_tls_dtors.len() { pkg_tls_dtors.index_get(ci).drop(); ci += 1 }
+        pkg_tls_dtors.drop()
+        ci = 0
         while ci < pkg_sym_to_fn.len() { pkg_sym_to_fn.index_get(ci).drop(); ci += 1 }
         pkg_sym_to_fn.drop()
         ci = 0
@@ -1255,47 +1272,57 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
     let pkg_total_defined = DomainVec[i64].with_capacity(pkg_count + 1)
     let pkg_reachable_defined = DomainVec[i64].with_capacity(pkg_count + 1)
 
-    let strong_defs = DomainMap[String, i64].with_capacity(2048)
+    let def_cap = if pkg_count * 16 > 2048 { pkg_count * 16 } else { 2048 }
+    let strong_defs = DomainMap[String, i64].with_capacity(def_cap)
     defer strong_defs.drop()
-    let weak_defs = DomainMap[String, i64].with_capacity(2048)
+    let weak_defs = DomainMap[String, i64].with_capacity(if def_cap / 2 > 1024 { def_cap / 2 } else { 1024 })
     defer weak_defs.drop()
-    let weak_owned = DomainMap[String, bool].with_capacity(2048)
+    let weak_owned = DomainMap[String, bool].with_capacity(if def_cap / 2 > 1024 { def_cap / 2 } else { 1024 })
     defer weak_owned.drop()
+
+    let q_pkg = DomainVec[i64].with_capacity(if pkg_count * 8 > 512 { pkg_count * 8 } else { 512 })
+    defer q_pkg.drop()
+    let q_fn = DomainVec[i64].with_capacity(if pkg_count * 8 > 512 { pkg_count * 8 } else { 512 })
+    defer q_fn.drop()
 
     let mut total_defined_all: i64 = 0
     let mut p: i64 = 0
     while p < pkg_count {
         let view = views.index_get(p)
+        let base = cbpir_view_base_ptr(view)?
         let hdr = view.header
         let pkg_name = cbpir_view_sym_str(view, hdr.pkg_name_sym) catch { "" }
         let prefix = cgu_mangle_pkg_prefix(pkg_name)
         let fn_count = view.counts[6]
+        let funcs_off = view.offsets[6]
+        let is_entry = p < is_entry_flags.len() && is_entry_flags.index_get(p)
 
         pkg_fn_counts.push(fn_count)
-        pkg_entry_ids.push(hdr.entry_fn_id)
+        pkg_bases.push(base)
         pkg_live.push(false)
         pkg_reachable_defined.push(0)
 
         let local_sym = DomainMap[String, i64].with_capacity(fn_count * 2 + 4)
-        let vis = DomainVec[bool].with_capacity(fn_count + 1)
-        let sl_parent = DomainVec[i64].with_capacity(fn_count + 1)
-        let sl_head = DomainVec[i64].with_capacity(fn_count + 1)
-        let sl_next = DomainVec[i64].with_capacity(fn_count + 1)
+        let mut vis = DomainVec[bool].with_capacity(fn_count + 1)
         let mut fi: i64 = 0
         while fi < fn_count {
             vis.push(false)
-            sl_parent.push(-1)
-            sl_head.push(-1)
-            sl_next.push(-1)
             fi += 1
         }
+        pkg_fn_visited.push(vis)
 
+        if is_entry && hdr.entry_fn_id != CBPIR_NONE {
+            cgu_wp_enqueue(p, builtin.to[i64](hdr.entry_fn_id), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+        }
+
+        let tls_dtors = DomainVec[i64].new()
+        let mut has_sl = false
         let mut pkg_def_cnt: i64 = 0
         fi = 0
         while fi < fn_count {
-            let fd = cbpir_view_func(view, cgu_u32(fi))?
+            let fd = cbpir_view_func_at(base, funcs_off, fi)
             let name = cbpir_view_sym_str(view, fd.name_sym)?
-            let mut link = if fd.link_sym != CBPIR_NONE {
+            let mut link = if fd.link_sym != CBPIR_NONE && fd.link_sym != fd.name_sym {
                 cbpir_view_sym_str(view, fd.link_sym)?
             } else { name }
             if link == "" { link = name }
@@ -1304,6 +1331,10 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
             let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
             let is_tls = (fd.flags & CBPIR_FN_TLS_CELL) != 0 || starts_with(name, "$tls.")
             let is_sl = (fd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0
+            if is_sl { has_sl = true }
+            if fd.tls_dtor_fn != CBPIR_NONE {
+                tls_dtors.push(builtin.to[i64](fd.tls_dtor_fn))
+            }
             let is_defined = !is_extern && !is_imported && !is_tls && fd.pod_index != CBPIR_NONE
 
             if name != "" && (is_defined || !local_sym.contains(name)) {
@@ -1312,10 +1343,8 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
             if link != "" && link != name && (is_defined || !local_sym.contains(link)) {
                 let _ = local_sym.insert(link, fi)
             }
-            if is_defined && !is_sl {
-                pkg_def_cnt += 1
-            }
             if is_defined {
+                if !is_sl { pkg_def_cnt += 1 }
                 let packed = cgu_wp_pack(p, fi)
                 let is_weak = (fd.flags & CBPIR_FN_WEAK_ODR) != 0
                 if !is_weak {
@@ -1332,72 +1361,6 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
                         let _ = weak_owned.insert(link, owns)
                     }
                 }
-            }
-            fi += 1
-        }
-
-        // Wire `$sl_*` parent <-> child links within this package
-        fi = 0
-        while fi < fn_count {
-            let fd = cbpir_view_func(view, cgu_u32(fi))?
-            if (fd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0 {
-                let name = cbpir_view_sym_str(view, fd.name_sym)?
-                let mut parent_opt: Option[i64] = None
-                let base = cbpir_strip_sl_parent_name(name, fd.effect_mask)
-                if base != "" {
-                    parent_opt = local_sym.get(base)
-                }
-                if parent_opt.is_none() && fd.link_sym != CBPIR_NONE {
-                    let lstr = cbpir_view_sym_str(view, fd.link_sym) catch { "" }
-                    let lbase = cbpir_strip_sl_parent_name(lstr, fd.effect_mask)
-                    if lbase != "" { parent_opt = local_sym.get(lbase) }
-                }
-                if let Some(pid) = parent_opt {
-                    if pid >= 0 && pid < fn_count {
-                        let _ = sl_parent.set(fi, pid)
-                        let prev_h = sl_head.index_get(pid)
-                        let _ = sl_next.set(fi, prev_h)
-                        let _ = sl_head.set(pid, fi)
-                    }
-                }
-            }
-            fi += 1
-        }
-
-        pkg_total_defined.push(pkg_def_cnt)
-        total_defined_all += pkg_def_cnt
-        pkg_sym_to_fn.push(local_sym)
-        pkg_fn_visited.push(vis)
-        pkg_sl_to_parent.push(sl_parent)
-        pkg_parent_sl_head.push(sl_head)
-        pkg_sl_next.push(sl_next)
-        p += 1
-    }
-
-    let q_pkg = DomainVec[i64].with_capacity(512)
-    defer q_pkg.drop()
-    let q_fn = DomainVec[i64].with_capacity(512)
-    defer q_fn.drop()
-
-    // Seed roots: entry package entry_fn_id/main/tests, exports and post-link descriptor functions
-    p = 0
-    while p < pkg_count {
-        let view = views.index_get(p)
-        let fn_count = pkg_fn_counts.index_get(p)
-        let is_entry = p < is_entry_flags.len() && is_entry_flags.index_get(p)
-        let entry_id = pkg_entry_ids.index_get(p)
-        if is_entry && entry_id != CBPIR_NONE {
-            cgu_wp_enqueue(p, builtin.to[i64](entry_id), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
-        }
-        let mut fi: i64 = 0
-        while fi < fn_count {
-            let fd = cbpir_view_func(view, cgu_u32(fi))?
-            let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
-            let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
-            let name = cbpir_view_sym_str(view, fd.name_sym)?
-            let is_tls = (fd.flags & CBPIR_FN_TLS_CELL) != 0 || starts_with(name, "$tls.")
-            let is_defined = !is_extern && !is_imported && !is_tls && fd.pod_index != CBPIR_NONE
-            if is_defined {
                 let is_root =
                     (is_entry && (name == "main" || name == "keel_vthread_entry" ||
                                   name == "keel_vthread_entry$sl_init" || is_test_mode)) ||
@@ -1408,6 +1371,55 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
             }
             fi += 1
         }
+
+        // Only allocate and wire `$sl_*` parent <-> child links when this package has coroutines
+        let sl_parent = DomainVec[i64].with_capacity(if has_sl { fn_count + 1 } else { 0 })
+        let sl_head = DomainVec[i64].with_capacity(if has_sl { fn_count + 1 } else { 0 })
+        let sl_next = DomainVec[i64].with_capacity(if has_sl { fn_count + 1 } else { 0 })
+        if has_sl {
+            fi = 0
+            while fi < fn_count {
+                sl_parent.push(-1)
+                sl_head.push(-1)
+                sl_next.push(-1)
+                fi += 1
+            }
+            fi = 0
+            while fi < fn_count {
+                let fd = cbpir_view_func_at(base, funcs_off, fi)
+                if (fd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0 {
+                    let name = cbpir_view_sym_str(view, fd.name_sym)?
+                    let mut parent_opt: Option[i64] = None
+                    let base_nm = cbpir_strip_sl_parent_name(name, fd.effect_mask)
+                    if base_nm != "" {
+                        parent_opt = local_sym.get(base_nm)
+                    }
+                    if parent_opt.is_none() && fd.link_sym != CBPIR_NONE {
+                        let lstr = cbpir_view_sym_str(view, fd.link_sym) catch { "" }
+                        let lbase = cbpir_strip_sl_parent_name(lstr, fd.effect_mask)
+                        if lbase != "" { parent_opt = local_sym.get(lbase) }
+                    }
+                    if let Some(pid) = parent_opt {
+                        if pid >= 0 && pid < fn_count {
+                            let _ = sl_parent.set(fi, pid)
+                            let prev_h = sl_head.index_get(pid)
+                            let _ = sl_next.set(fi, prev_h)
+                            let _ = sl_head.set(pid, fi)
+                        }
+                    }
+                }
+                fi += 1
+            }
+        }
+
+        pkg_has_sl.push(has_sl)
+        pkg_tls_dtors.push(tls_dtors)
+        pkg_total_defined.push(pkg_def_cnt)
+        total_defined_all += pkg_def_cnt
+        pkg_sym_to_fn.push(local_sym)
+        pkg_sl_to_parent.push(sl_parent)
+        pkg_parent_sl_head.push(sl_head)
+        pkg_sl_next.push(sl_next)
         p += 1
     }
 
@@ -1418,10 +1430,12 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
         while p < pkg_count {
             if p < is_entry_flags.len() && is_entry_flags.index_get(p) {
                 let view = views.index_get(p)
+                let base = pkg_bases.index_get(p)
+                let funcs_off = view.offsets[6]
                 let fn_count = pkg_fn_counts.index_get(p)
                 let mut fi: i64 = 0
                 while fi < fn_count {
-                    let fd = cbpir_view_func(view, cgu_u32(fi))?
+                    let fd = cbpir_view_func_at(base, funcs_off, fi)
                     if (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED | CBPIR_FN_TLS_CELL)) == 0 &&
                        fd.pod_index != CBPIR_NONE {
                         cgu_wp_enqueue(p, fi, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
@@ -1443,9 +1457,9 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
         qh += 1
 
         let view = views.index_get(cp)
+        let base = pkg_bases.index_get(cp)
         let fn_count = pkg_fn_counts.index_get(cp)
-        let fd = cbpir_view_func(view, cgu_u32(fi))?
-        let name = cbpir_view_sym_str(view, fd.name_sym)?
+        let fd = cbpir_view_func_at(base, view.offsets[6], fi)
 
         if fd.tls_dtor_fn != CBPIR_NONE {
             cgu_wp_enqueue(cp, builtin.to[i64](fd.tls_dtor_fn), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
@@ -1453,13 +1467,23 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
 
         let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
         let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
-        let is_tls = (fd.flags & CBPIR_FN_TLS_CELL) != 0 || starts_with(name, "$tls.")
+        let maybe_tls = (fd.flags & CBPIR_FN_TLS_CELL) != 0 ||
+            cbpir_view_sym_starts_with_dollar(view, base, fd.name_sym)
+        let mut is_tls = (fd.flags & CBPIR_FN_TLS_CELL) != 0
+        let mut cached_name = ""
+        let mut has_name = false
+        if !is_tls && maybe_tls {
+            cached_name = cbpir_view_sym_str(view, fd.name_sym)?
+            has_name = true
+            is_tls = starts_with(cached_name, "$tls.")
+        }
         let is_defined = !is_extern && !is_imported && !is_tls && fd.pod_index != CBPIR_NONE
 
         if !is_defined {
             // Follow cross-package edge to the defining package
             if !is_tls {
-                let mut link = if fd.link_sym != CBPIR_NONE {
+                let name = if has_name { cached_name } else { cbpir_view_sym_str(view, fd.name_sym)? }
+                let mut link = if fd.link_sym != CBPIR_NONE && fd.link_sym != fd.name_sym {
                     cbpir_view_sym_str(view, fd.link_sym) catch { name }
                 } else { name }
                 if link == "" { link = name }
@@ -1503,105 +1527,120 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
                     gi += 1
                 }
             }
-            let sl_par_vec = pkg_sl_to_parent.index_get(cp)
-            let mut ai: i64 = 0
-            while ai < fn_count {
-                let afd = cbpir_view_func(view, cgu_u32(ai)) catch { break }
-                if afd.tls_dtor_fn != CBPIR_NONE {
-                    cgu_wp_enqueue(cp, builtin.to[i64](afd.tls_dtor_fn), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
-                }
-                if (afd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0 &&
-                   (afd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
-                   afd.pod_index != CBPIR_NONE {
-                    let par = sl_par_vec.index_get(ai)
-                    let mut par_defined = false
-                    if par >= 0 && par < fn_count {
-                        if let Ok(pfd) = cbpir_view_func(view, cgu_u32(par)) {
+            let dtors = pkg_tls_dtors.index_get(cp)
+            let mut di: i64 = 0
+            while di < dtors.len() {
+                cgu_wp_enqueue(cp, dtors.index_get(di), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                di += 1
+            }
+            if pkg_has_sl.index_get(cp) {
+                let sl_par_vec = pkg_sl_to_parent.index_get(cp)
+                let funcs_off = view.offsets[6]
+                let mut ai: i64 = 0
+                while ai < fn_count {
+                    let afd = cbpir_view_func_at(base, funcs_off, ai)
+                    if (afd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0 &&
+                       (afd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
+                       afd.pod_index != CBPIR_NONE {
+                        let par = sl_par_vec.index_get(ai)
+                        let mut par_defined = false
+                        if par >= 0 && par < fn_count {
+                            let pfd = cbpir_view_func_at(base, funcs_off, par)
                             par_defined = (pfd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
                                           pfd.pod_index != CBPIR_NONE
                         }
+                        if !par_defined {
+                            cgu_wp_enqueue(cp, ai, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                        }
                     }
-                    if !par_defined {
-                        cgu_wp_enqueue(cp, ai, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
-                    }
+                    ai += 1
                 }
-                ai += 1
             }
         }
 
         // Propagate parent <-> `$sl_*` coroutine children
-        let sl_head_vec = pkg_parent_sl_head.index_get(cp)
-        let sl_next_vec = pkg_sl_next.index_get(cp)
-        let mut cur_sl = sl_head_vec.index_get(fi)
-        while cur_sl >= 0 {
-            cgu_wp_enqueue(cp, cur_sl, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
-            cur_sl = sl_next_vec.index_get(cur_sl)
-        }
-        let my_par = pkg_sl_to_parent.index_get(cp).index_get(fi)
-        if my_par >= 0 {
-            cgu_wp_enqueue(cp, my_par, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+        if pkg_has_sl.index_get(cp) {
+            let sl_head_vec = pkg_parent_sl_head.index_get(cp)
+            let sl_next_vec = pkg_sl_next.index_get(cp)
+            let mut cur_sl = sl_head_vec.index_get(fi)
+            while cur_sl >= 0 {
+                cgu_wp_enqueue(cp, cur_sl, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                cur_sl = sl_next_vec.index_get(cur_sl)
+            }
+            let my_par = pkg_sl_to_parent.index_get(cp).index_get(fi)
+            if my_par >= 0 {
+                cgu_wp_enqueue(cp, my_par, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+            }
         }
 
         // Scan body instructions for direct/indirect calls, closures, function addresses & spawns
         let pod = cbpir_view_pod(view, fd.pod_index)?
         let ilen = builtin.to[i64](pod.insts_len)
-        let mut k: i64 = 0
-        while k < ilen {
-            let inst_index = cbpir_cgu_index_add(pod.insts_start, cgu_u32(k)) ?? {
+        if ilen > 0 {
+            let istart = builtin.to[i64](pod.insts_start)
+            if istart + ilen > view.counts[9] {
                 return Err("cbpir: instruction index overflow")
             }
-            let ins = cbpir_view_inst(view, inst_index)?
-            let op = ins.opcode
-            if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
-                if (ins.flags & CBPIR_IF_AUX_A) != 0 {
-                    if let Ok(s) = cbpir_view_sym_str(view, ins.op2) {
+            let insts_off = view.offsets[9]
+            let mut k: i64 = 0
+            while k < ilen {
+                let idx = istart + k
+                let op = cbpir_view_inst_opcode_at(base, insts_off, idx)
+                if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
+                    let ins = cbpir_view_inst_at(base, insts_off, idx)
+                    if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                        if let Ok(s) = cbpir_view_sym_str(view, ins.op2) {
+                            cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
+                                pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                        }
+                    } else if ins.op2 != CBPIR_NONE {
+                        cgu_wp_enqueue(cp, builtin.to[i64](ins.op2), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                    }
+                } else if op == CBPIR_OP_ADDRESS_OF {
+                    let ins = cbpir_view_inst_at(base, insts_off, idx)
+                    if let Ok(s) = cbpir_view_sym_str(view, ins.op0) {
                         cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
                             pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
                     }
-                } else if ins.op2 != CBPIR_NONE {
-                    cgu_wp_enqueue(cp, builtin.to[i64](ins.op2), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
-                }
-            } else if op == CBPIR_OP_ADDRESS_OF {
-                if let Ok(s) = cbpir_view_sym_str(view, ins.op0) {
-                    cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
-                        pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
-                }
-            } else if op == CBPIR_OP_CLOSURE || op == CBPIR_OP_FN_ADDR {
-                let cand = builtin.to[i64](ins.op0)
-                if ins.op0 != CBPIR_NONE && cand < fn_count {
-                    cgu_wp_enqueue(cp, cand, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
-                } else {
-                    let sid = if op == CBPIR_OP_CLOSURE { ins.op2 } else { ins.op1 }
-                    if let Ok(s) = cbpir_view_sym_str(view, sid) {
-                        cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
-                            pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
-                    }
-                }
-            } else if op == CBPIR_OP_SPAWN_CLOSURE {
-                let mut pos: i64 = 0
-                let wlen = builtin.to[i64](ins.op1)
-                while pos + 1 < wlen {
-                    let tag_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos)) ?? { break }
-                    let tag = cbpir_view_extra_u32(view, tag_index) catch { break }
-                    if tag == CBPIR_XTAG_BINDING {
-                        pos += 3
-                        continue
-                    }
-                    if tag == CBPIR_XTAG_SYM {
-                        let sid_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos + 1)) ?? { break }
-                        if let Ok(sid) = cbpir_view_extra_u32(view, sid_index) {
-                            if let Ok(s) = cbpir_view_sym_str(view, sid) {
-                                cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
-                                    pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
-                                cgu_wp_resolve_sym_from_pkg(cp, s + "$sl_init", pkg_sym_to_fn, strong_defs, weak_defs,
-                                    pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
-                            }
+                } else if op == CBPIR_OP_CLOSURE || op == CBPIR_OP_FN_ADDR {
+                    let ins = cbpir_view_inst_at(base, insts_off, idx)
+                    let cand = builtin.to[i64](ins.op0)
+                    if ins.op0 != CBPIR_NONE && cand < fn_count {
+                        cgu_wp_enqueue(cp, cand, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                    } else {
+                        let sid = if op == CBPIR_OP_CLOSURE { ins.op2 } else { ins.op1 }
+                        if let Ok(s) = cbpir_view_sym_str(view, sid) {
+                            cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
+                                pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
                         }
                     }
-                    pos += 2
+                } else if op == CBPIR_OP_SPAWN_CLOSURE {
+                    let ins = cbpir_view_inst_at(base, insts_off, idx)
+                    let mut pos: i64 = 0
+                    let wlen = builtin.to[i64](ins.op1)
+                    while pos + 1 < wlen {
+                        let tag_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos)) ?? { break }
+                        let tag = cbpir_view_extra_u32(view, tag_index) catch { break }
+                        if tag == CBPIR_XTAG_BINDING {
+                            pos += 3
+                            continue
+                        }
+                        if tag == CBPIR_XTAG_SYM {
+                            let sid_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos + 1)) ?? { break }
+                            if let Ok(sid) = cbpir_view_extra_u32(view, sid_index) {
+                                if let Ok(s) = cbpir_view_sym_str(view, sid) {
+                                    cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
+                                        pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                                    cgu_wp_resolve_sym_from_pkg(cp, s + "$sl_init", pkg_sym_to_fn, strong_defs, weak_defs,
+                                        pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                                }
+                            }
+                        }
+                        pos += 2
+                    }
                 }
+                k += 1
             }
-            k += 1
         }
     }
 
