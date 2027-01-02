@@ -275,8 +275,42 @@ fn skip_ws_and_comments(bytes: []u8, start: i64) -> i64 {
     return p
 }
 
-/// Skips a single quoted string literal starting at `start` (`bytes[start] == '"'`),
-/// handling escapes and triple-quoted strings.
+/// Skips horizontal whitespace (`' '`, `'\t'`) and single-line `/* ... */`
+/// inline comments without crossing `\n` or `\r`.
+@pure
+@no_alloc
+@no_suspend
+fn skip_horiz_ws_and_inline_comments(bytes: []u8, start: i64) -> i64 {
+    let total = bytes.len()
+    let mut p = start
+    while p < total {
+        let b = bytes[p]
+        if b == 32 || b == 9 {
+            p += 1
+            continue
+        }
+        if b == 47 && p + 1 < total && bytes[p + 1] == 42 {
+            let (end_c, _) = skip_block_comment(bytes, p)
+            let mut has_nl = false
+            for k in p..end_c {
+                if bytes[k] == 10 || bytes[k] == 13 {
+                    has_nl = true
+                    break
+                }
+            }
+            if has_nl {
+                break
+            }
+            p = end_c
+            continue
+        }
+        break
+    }
+    return p
+}
+
+/// Skips a single-line `"..."` string literal (stopping at `\n`/`\r` if unclosed)
+/// or a raw triple-quoted `"""..."""` string literal (without backslash escaping).
 @pure
 @no_alloc
 @no_suspend
@@ -285,10 +319,6 @@ fn skip_string_literal(bytes: []u8, start: i64) -> i64 {
     if start + 2 < total && bytes[start + 1] == 34 && bytes[start + 2] == 34 {
         let mut p = start + 3
         while p < total {
-            if bytes[p] == 92 && p + 1 < total {
-                p += 2
-                continue
-            }
             if bytes[p] == 34 && p + 2 < total && bytes[p + 1] == 34 && bytes[p + 2] == 34 {
                 return p + 3
             }
@@ -298,16 +328,148 @@ fn skip_string_literal(bytes: []u8, start: i64) -> i64 {
     }
     let mut p = start + 1
     while p < total {
-        if bytes[p] == 92 && p + 1 < total {
+        let c = bytes[p]
+        if c == 10 || c == 13 {
+            return p
+        }
+        if c == 92 && p + 1 < total && bytes[p + 1] != 10 && bytes[p + 1] != 13 {
             p += 2
             continue
         }
-        if bytes[p] == 34 {
+        if c == 34 {
             return p + 1
         }
         p += 1
     }
     return total
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_template_tag_slice(bytes: []u8, start: i64, end: i64) -> bool {
+    let len = end - start
+    if len == 1 {
+        return bytes[start] == 102 // "f"
+    }
+    if len == 3 {
+        let s = bytes[start..end]
+        return bytes_eq_str(s, "sql") || bytes_eq_str(s, "cmd") || bytes_eq_str(s, "log")
+    }
+    return false
+}
+
+const MAX_TEMPLATE_SKIP_DEPTH: i64 = 32
+
+@pure
+@no_alloc
+@no_suspend
+fn skip_template_hole(bytes: []u8, start: i64, depth: i64) -> i64 {
+    let total = bytes.len()
+    let mut p = start
+    let mut brace_depth: i64 = 0
+    let mut delim_depth: i64 = 0
+    while p < total {
+        let b = bytes[p]
+        if b == 10 || b == 13 {
+            return p
+        }
+        if b == 34 {
+            p = skip_string_literal(bytes, p)
+            continue
+        }
+        if b == 39 {
+            p = skip_char_literal(bytes, p)
+            continue
+        }
+        if b == 47 && p + 1 < total {
+            if bytes[p + 1] == 47 {
+                while p < total && bytes[p] != 10 && bytes[p] != 13 { p += 1 }
+                return p
+            }
+            if bytes[p + 1] == 42 {
+                let (end_c, _) = skip_block_comment(bytes, p)
+                p = end_c
+                continue
+            }
+        }
+        if is_ident_start(b) {
+            let id_end = scan_ident_end(bytes, p)
+            if id_end < total && bytes[id_end] == 34 && is_template_tag_slice(bytes, p, id_end) {
+                p = skip_template_literal(bytes, id_end, depth + 1)
+                continue
+            }
+            p = id_end
+            continue
+        }
+        if b == 123 {
+            brace_depth += 1
+            p += 1
+            continue
+        }
+        if b == 125 {
+            if brace_depth == 0 {
+                return p + 1
+            }
+            brace_depth -= 1
+            p += 1
+            continue
+        }
+        if b == 40 || b == 91 { delim_depth += 1 }
+        else if (b == 41 || b == 93) && delim_depth > 0 { delim_depth -= 1 }
+        else if brace_depth == 0 && delim_depth == 0 && b == 58 && (p + 1 >= total || bytes[p + 1] != 58) {
+            p += 1
+            while p < total && bytes[p] != 10 && bytes[p] != 13 && bytes[p] != 125 && bytes[p] != 34 {
+                p += 1
+            }
+            if p < total && bytes[p] == 125 {
+                return p + 1
+            }
+            return p
+        }
+        p += 1
+    }
+    return p
+}
+
+/// Skips a Kova template string literal (`f"..."`, `sql"..."`, `cmd"..."`, `log"..."`)
+/// starting at the opening `"` byte, handling nested `{ ... }` interpolation holes
+/// containing string/char/template literals and braces.
+@pure
+@no_alloc
+@no_suspend
+fn skip_template_literal(bytes: []u8, quote_pos: i64, depth: i64) -> i64 {
+    let total = bytes.len()
+    if quote_pos >= total || bytes[quote_pos] != 34 {
+        return quote_pos
+    }
+    if depth >= MAX_TEMPLATE_SKIP_DEPTH {
+        return skip_string_literal(bytes, quote_pos)
+    }
+    let mut p = quote_pos + 1
+    while p < total {
+        let b = bytes[p]
+        if b == 10 || b == 13 {
+            return p
+        }
+        if b == 92 && p + 1 < total && bytes[p + 1] != 10 && bytes[p + 1] != 13 {
+            p += 2
+            continue
+        }
+        if b == 34 {
+            return p + 1
+        }
+        if (b == 123 || b == 125) && p + 1 < total && bytes[p + 1] == b {
+            p += 2
+            continue
+        }
+        if b == 123 {
+            p = skip_template_hole(bytes, p + 1, depth + 1)
+            continue
+        }
+        p += 1
+    }
+    return p
 }
 
 /// Skips a character literal starting at `start` (`bytes[start] == '\''`).
@@ -334,13 +496,13 @@ fn skip_char_literal(bytes: []u8, start: i64) -> i64 {
 }
 
 /// Skips a balanced delimiter group starting at `start` where `bytes[start]` is
-/// `open_byte`, ignoring braces/parens inside strings, chars, line comments, and
-/// nested block comments. Returns `(end_exclusive, balanced)`.
+/// `open_byte`, ignoring braces/parens inside strings, template literals, chars,
+/// line comments, and nested block comments. Returns `(end_exclusive, balanced)`.
 @pure
 @no_alloc
 @no_suspend
-fn skip_balanced_bytes(bytes: []u8, start: i64, open_byte: u8, close_byte: u8) -> (i64, bool) {
-    let total = bytes.len()
+fn skip_balanced_bytes_limit(bytes: []u8, start: i64, limit: i64, open_byte: u8, close_byte: u8) -> (i64, bool) {
+    let total = if limit < bytes.len() { limit } else { bytes.len() }
     if start >= total || bytes[start] != open_byte {
         return (start, false)
     }
@@ -350,10 +512,12 @@ fn skip_balanced_bytes(bytes: []u8, start: i64, open_byte: u8, close_byte: u8) -
         let b = bytes[p]
         if b == 34 { // '"'
             p = skip_string_literal(bytes, p)
+            if p > total { p = total }
             continue
         }
         if b == 39 { // '\''
             p = skip_char_literal(bytes, p)
+            if p > total { p = total }
             continue
         }
         if b == 47 && p + 1 < total {
@@ -366,9 +530,20 @@ fn skip_balanced_bytes(bytes: []u8, start: i64, open_byte: u8, close_byte: u8) -
             }
             if bytes[p + 1] == 42 { // /* */
                 let (end_c, _) = skip_block_comment(bytes, p)
-                p = end_c
+                p = if end_c > total { total } else { end_c }
                 continue
             }
+        }
+        if is_ident_start(b) {
+            let id_end = scan_ident_end(bytes, p)
+            let clamped = if id_end > total { total } else { id_end }
+            if clamped < total && bytes[clamped] == 34 && is_template_tag_slice(bytes, p, clamped) {
+                let end_t = skip_template_literal(bytes, clamped, 0)
+                p = if end_t > total { total } else { end_t }
+                continue
+            }
+            p = clamped
+            continue
         }
         if b == open_byte {
             depth += 1
@@ -378,6 +553,13 @@ fn skip_balanced_bytes(bytes: []u8, start: i64, open_byte: u8, close_byte: u8) -
         p += 1
     }
     return (p, depth == 0)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn skip_balanced_bytes(bytes: []u8, start: i64, open_byte: u8, close_byte: u8) -> (i64, bool) {
+    return skip_balanced_bytes_limit(bytes, start, bytes.len(), open_byte, close_byte)
 }
 
 @pure
@@ -482,6 +664,15 @@ fn scan_line_or_semi_end(bytes: []u8, start: i64) -> i64 {
                 continue
             }
         }
+        if is_ident_start(b) {
+            let id_end = scan_ident_end(bytes, p)
+            if id_end < total && bytes[id_end] == 34 && is_template_tag_slice(bytes, p, id_end) {
+                p = skip_template_literal(bytes, id_end, 0)
+                continue
+            }
+            p = id_end
+            continue
+        }
         if b == 40 { paren_depth += 1 }
         else if b == 41 && paren_depth > 0 { paren_depth -= 1 }
         else if b == 91 { bracket_depth += 1 }
@@ -514,9 +705,10 @@ fn hash_slice_tagged(tag: u8, bytes: []u8) -> [32]u8 {
 /// Computes `shape_digest` for declarations per SDD-04 §3.4:
 /// - `DECL_STRUCT` / `DECL_ENUM`: hashes header AND full body (fields, types,
 ///   variants, payloads, discriminants).
-/// - `DECL_TRAIT`: hashes header AND member signatures inside braces while
-///   skipping executable default method bodies (`{ ... }`).
-/// - All others (`fn`, `impl`, `const`, `type`, `extern fn`, `test`): hashes header.
+/// - `DECL_TRAIT` / `DECL_IMPL`: hashes header AND member signatures inside braces
+///   while skipping executable method bodies (`{ ... }`) and comments.
+/// - `DECL_CONST` / `DECL_TYPE_ALIAS`: hashes full declaration (header + `=` RHS).
+/// - All others (`fn`, `extern fn`, `test`): hashes header.
 fn compute_shape_digest(dkind: u8, bytes: []u8, header: ByteRange, body: ByteRange, has_body: bool) -> [32]u8 {
     if !has_body {
         return hash_slice_tagged(dkind, header.slice(bytes))
@@ -531,14 +723,14 @@ fn compute_shape_digest(dkind: u8, bytes: []u8, header: ByteRange, body: ByteRan
         for i in 0..bs.len() { buf.push(bs[i]) }
         return blake3(buf.as_slice())
     }
-    if dkind == DECL_TRAIT {
+    if dkind == DECL_TRAIT || dkind == DECL_IMPL {
         let hs = header.slice(bytes)
         let bs = body.slice(bytes)
         let mut buf = Vec[u8].with_capacity(hs.len() + bs.len() + 2)
         buf.push(dkind)
         for i in 0..hs.len() { buf.push(hs[i]) }
         buf.push(0)
-        // Walk inside outer `{ ... }` of trait body, skipping nested default method `{ ... }` bodies.
+        // Walk inside outer `{ ... }` of trait/impl body, skipping nested method `{ ... }` bodies.
         let mut p: i64 = if bs.len() > 0 && bs[0] == 123 { 1 } else { 0 }
         let limit: i64 = if bs.len() > 1 && bs[bs.len() - 1] == 125 { bs.len() - 1 } else { bs.len() }
         while p < limit {
@@ -567,8 +759,22 @@ fn compute_shape_digest(dkind: u8, bytes: []u8, header: ByteRange, body: ByteRan
                     continue
                 }
             }
-            if c == 123 { // default method body `{ ... }` -> replace with sentinel `{}`
-                let (end_m, _) = skip_balanced_bytes(bs, p, 123, 125)
+            if is_ident_start(c) {
+                let id_end = scan_ident_end(bs, p)
+                let clamped = if id_end > limit { limit } else { id_end }
+                if clamped < limit && bs[clamped] == 34 && is_template_tag_slice(bs, p, clamped) {
+                    let end_t = skip_template_literal(bs, clamped, 0)
+                    let tc = if end_t > limit { limit } else { end_t }
+                    for k in p..tc { buf.push(bs[k]) }
+                    p = tc
+                    continue
+                }
+                for k in p..clamped { buf.push(bs[k]) }
+                p = clamped
+                continue
+            }
+            if c == 123 { // method body `{ ... }` -> replace with sentinel `{}`
+                let (end_m, _) = skip_balanced_bytes_limit(bs, p, limit, 123, 125)
                 buf.push(123)
                 buf.push(125)
                 p = end_m
@@ -693,48 +899,56 @@ pub fn scan_file_outline(bytes: []u8) -> FileOutline {
 
         // package a.b.c
         if kw == OKW_PACKAGE {
-            let name_s = skip_ws_and_comments(bytes, kw_end)
+            let name_s = skip_horiz_ws_and_inline_comments(bytes, kw_end)
             let end_p = scan_line_or_semi_end(bytes, name_s)
             let mut name_e = end_p
             while name_e > name_s && (bytes[name_e - 1] == 32 || bytes[name_e - 1] == 9 || bytes[name_e - 1] == 59 || bytes[name_e - 1] == 13) {
                 name_e -= 1
             }
-            has_package = true
-            package_name = ByteRange { start: builtin.truncate[u32](name_s), end: builtin.truncate[u32](name_e) }
-            package_full = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](end_p) }
+            if name_e > name_s {
+                has_package = true
+                package_name = ByteRange { start: builtin.truncate[u32](name_s), end: builtin.truncate[u32](name_e) }
+                package_full = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](end_p) }
+            } else {
+                complete = false
+            }
             p = end_p
             continue
         }
 
         // import a.b.{c, d}
         if kw == OKW_IMPORT {
-            let path_s = skip_ws_and_comments(bytes, kw_end)
+            let path_s = skip_horiz_ws_and_inline_comments(bytes, kw_end)
             let end_p = scan_line_or_semi_end(bytes, path_s)
             let mut path_e = end_p
             while path_e > path_s && (bytes[path_e - 1] == 32 || bytes[path_e - 1] == 9 || bytes[path_e - 1] == 59 || bytes[path_e - 1] == 13) {
                 path_e -= 1
             }
-            let mut wildcard = false
-            let mut has_braces = false
-            let mut has_alias = false
-            for idx in path_s..path_e {
-                let ch = bytes[idx]
-                if ch == 42 { wildcard = true }
-                if ch == 123 { has_braces = true }
-                if ch == 97 && idx + 3 <= path_e && bytes[idx + 1] == 115 && bytes[idx + 2] == 32 {
-                    if idx > path_s && bytes[idx - 1] == 32 {
-                        has_alias = true
+            if path_e > path_s {
+                let mut wildcard = false
+                let mut has_braces = false
+                let mut has_alias = false
+                for idx in path_s..path_e {
+                    let ch = bytes[idx]
+                    if ch == 42 { wildcard = true }
+                    if ch == 123 { has_braces = true }
+                    if ch == 97 && idx + 3 <= path_e && bytes[idx + 1] == 115 && bytes[idx + 2] == 32 {
+                        if idx > path_s && bytes[idx - 1] == 32 {
+                            has_alias = true
+                        }
                     }
                 }
+                imports.push(ImportOutline {
+                    path: ByteRange { start: builtin.truncate[u32](path_s), end: builtin.truncate[u32](path_e) },
+                    full: ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](end_p) },
+                    visibility: item_vis,
+                    wildcard: wildcard,
+                    has_alias: has_alias,
+                    has_braces: has_braces,
+                })
+            } else {
+                complete = false
             }
-            imports.push(ImportOutline {
-                path: ByteRange { start: builtin.truncate[u32](path_s), end: builtin.truncate[u32](path_e) },
-                full: ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](end_p) },
-                visibility: item_vis,
-                wildcard: wildcard,
-                has_alias: has_alias,
-                has_braces: has_braces,
-            })
             p = end_p
             continue
         }
@@ -800,16 +1014,17 @@ pub fn scan_file_outline(bytes: []u8) -> FileOutline {
                 ByteRange.empty()
             }
             let dkind = if kw == OKW_TYPE { DECL_TYPE_ALIAS } else { DECL_CONST }
+            let full_decl = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](end_p) }
             decls.push(DeclOutline {
                 kind: dkind,
                 visibility: item_vis,
                 name: ByteRange { start: builtin.truncate[u32](ns), end: builtin.truncate[u32](ne) },
-                full: ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](end_p) },
+                full: full_decl,
                 header: hdr,
                 body: body,
                 has_body: eq_pos >= 0,
                 attr_affects: item_attrs,
-                shape_digest: hash_slice_tagged(dkind, hdr.slice(bytes)),
+                shape_digest: hash_slice_tagged(dkind, full_decl.slice(bytes)),
                 body_digest: if eq_pos >= 0 { hash_slice_tagged(200, body.slice(bytes)) } else { empty_digest },
                 recovered: item_recovered,
             })
@@ -1012,37 +1227,117 @@ pub fn outline_import_module_path(bytes: []u8, imp: ImportOutline) -> ByteRange 
     }
 }
 
-/// Resolves the target owner type name range for an `impl` header:
-/// - `impl Foo` -> `Foo`
-/// - `impl[T] Foo[T]` -> `Foo`
-/// - `impl[T] Trait[T] for Foo[T]` -> `Foo`
+/// Parsed metadata from an `impl` header:
+/// - `impl Foo` -> `target = Foo`, `is_trait_impl = false`
+/// - `impl[T] pkg.Foo[T]` -> `target = Foo`, `is_trait_impl = false`
+/// - `impl[T] std.fmt.Display[T] for pkg.Foo[T]` -> `trait_name = Display`, `target = Foo`, `is_trait_impl = true`
+pub struct ImplHeaderInfo {
+    pub target: ByteRange,
+    pub trait_name: ByteRange,
+    pub is_trait_impl: bool,
+}
+
 @pure
 @no_alloc
 @no_suspend
-pub fn outline_impl_target_range(bytes: []u8, header: ByteRange) -> ByteRange {
+fn skip_ws_and_comments_limit(bytes: []u8, start: i64, limit: i64) -> i64 {
+    let total = if limit < bytes.len() { limit } else { bytes.len() }
+    let mut p = start
+    while p < total {
+        let b = bytes[p]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p += 1
+            continue
+        }
+        if b == 47 && p + 1 < total {
+            if bytes[p + 1] == 47 {
+                p += 2
+                while p < total && bytes[p] != 10 { p += 1 }
+                continue
+            }
+            if bytes[p + 1] == 42 {
+                let (end_c, _) = skip_block_comment(bytes, p)
+                p = if end_c > total { total } else { end_c }
+                continue
+            }
+        }
+        break
+    }
+    return p
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn scan_ident_end_limit(bytes: []u8, start: i64, limit: i64) -> i64 {
+    let total = if limit < bytes.len() { limit } else { bytes.len() }
+    let mut p = start
+    if p < total && is_ident_start(bytes[p]) {
+        p += 1
+        while p < total && is_ident_continue(bytes[p]) {
+            p += 1
+        }
+    }
+    return p
+}
+
+/// Scans a dotted type path `a.b.Type[T]` strictly within `[start, limit)` and
+/// returns `(leaf_ident_range, end_pos)`.
+@pure
+@no_alloc
+@no_suspend
+fn scan_dotted_type_leaf(bytes: []u8, start: i64, limit: i64) -> (ByteRange, i64) {
+    let mut p = skip_ws_and_comments_limit(bytes, start, limit)
+    let mut leaf = ByteRange.empty()
+    while p < limit && is_ident_start(bytes[p]) {
+        let id_s = p
+        let id_e = scan_ident_end_limit(bytes, id_s, limit)
+        leaf = ByteRange { start: builtin.truncate[u32](id_s), end: builtin.truncate[u32](id_e) }
+        p = skip_ws_and_comments_limit(bytes, id_e, limit)
+        if p < limit && bytes[p] == 91 { // optional `[...]` generics on segment
+            let (after_g, _) = skip_balanced_bytes_limit(bytes, p, limit, 91, 93)
+            p = skip_ws_and_comments_limit(bytes, after_g, limit)
+        }
+        if p < limit && bytes[p] == 46 { // '.'
+            let next = skip_ws_and_comments_limit(bytes, p + 1, limit)
+            if next < limit && is_ident_start(bytes[next]) {
+                p = next
+                continue
+            }
+        }
+        break
+    }
+    return (leaf, p)
+}
+
+/// Parses `impl` header strictly within `[header.start, header.end)`.
+@pure
+@no_alloc
+@no_suspend
+pub fn outline_impl_header_info(bytes: []u8, header: ByteRange) -> ImplHeaderInfo {
     let total = bytes.len()
     let hs = builtin.to[i64](header.start)
     let he = builtin.to[i64](header.end)
     if hs < 0 || he <= hs || he > total {
-        return ByteRange.empty()
+        return ImplHeaderInfo { target: ByteRange.empty(), trait_name: ByteRange.empty(), is_trait_impl: false }
     }
-    // Locate the `impl` keyword inside the header (skipping attributes/modifiers).
+    // Locate the `impl` keyword inside `[hs, he)` (skipping attributes/modifiers).
     let mut p = hs
     let mut impl_end: i64 = -1
     while p < he {
-        p = skip_ws_and_comments(bytes, p)
+        p = skip_ws_and_comments_limit(bytes, p, he)
         if p >= he { break }
         if bytes[p] == 64 { // '@'
-            p = scan_ident_end(bytes, p + 1)
-            let ap = skip_ws_and_comments(bytes, p)
+            p = scan_ident_end_limit(bytes, p + 1, he)
+            let ap = skip_ws_and_comments_limit(bytes, p, he)
             if ap < he && bytes[ap] == 40 {
-                let (end_a, _) = skip_balanced_bytes(bytes, ap, 40, 41)
+                let (end_a, _) = skip_balanced_bytes_limit(bytes, ap, he, 40, 41)
                 p = end_a
             }
             continue
         }
         if is_ident_start(bytes[p]) {
-            let ke = scan_ident_end(bytes, p)
+            let ke = scan_ident_end_limit(bytes, p, he)
             if lookup_outline_kw(bytes, p, ke - p) == OKW_IMPL {
                 impl_end = ke
                 break
@@ -1053,39 +1348,42 @@ pub fn outline_impl_target_range(bytes: []u8, header: ByteRange) -> ByteRange {
         p += 1
     }
     if impl_end < 0 {
-        return ByteRange.empty()
+        return ImplHeaderInfo { target: ByteRange.empty(), trait_name: ByteRange.empty(), is_trait_impl: false }
     }
-    let mut q = skip_ws_and_comments(bytes, impl_end)
-    if q < he && bytes[q] == 91 { // '[' generics
-        let (after_g, _) = skip_balanced_bytes(bytes, q, 91, 93)
-        q = skip_ws_and_comments(bytes, after_g)
+    let mut q = skip_ws_and_comments_limit(bytes, impl_end, he)
+    if q < he && bytes[q] == 91 { // '[' binder generics
+        let (after_g, _) = skip_balanced_bytes_limit(bytes, q, he, 91, 93)
+        q = skip_ws_and_comments_limit(bytes, after_g, he)
     }
-    let n1_start = q
-    let n1_end = scan_ident_end(bytes, n1_start)
-    if n1_end <= n1_start {
-        return ByteRange.empty()
+    let (first_leaf, after_first) = scan_dotted_type_leaf(bytes, q, he)
+    if first_leaf.len() == 0 {
+        return ImplHeaderInfo { target: ByteRange.empty(), trait_name: ByteRange.empty(), is_trait_impl: false }
     }
-    q = skip_ws_and_comments(bytes, n1_end)
-    if q < he && bytes[q] == 91 {
-        let (after_t, _) = skip_balanced_bytes(bytes, q, 91, 93)
-        q = skip_ws_and_comments(bytes, after_t)
-    }
-    // Check for `for TargetType`
-    let fw_end = scan_ident_end(bytes, q)
-    if fw_end > q && bytes_eq_str(bytes[q..fw_end], "for") {
-        let t_start = skip_ws_and_comments(bytes, fw_end)
-        let t_end = scan_ident_end(bytes, t_start)
-        if t_end > t_start {
-            return ByteRange {
-                start: builtin.truncate[u32](t_start),
-                end: builtin.truncate[u32](t_end),
+    let fw_s = skip_ws_and_comments_limit(bytes, after_first, he)
+    let fw_e = scan_ident_end_limit(bytes, fw_s, he)
+    if fw_e > fw_s && bytes_eq_str(bytes[fw_s..fw_e], "for") {
+        let (target_leaf, _) = scan_dotted_type_leaf(bytes, fw_e, he)
+        if target_leaf.len() > 0 {
+            return ImplHeaderInfo {
+                target: target_leaf,
+                trait_name: first_leaf,
+                is_trait_impl: true,
             }
         }
     }
-    return ByteRange {
-        start: builtin.truncate[u32](n1_start),
-        end: builtin.truncate[u32](n1_end),
+    return ImplHeaderInfo {
+        target: first_leaf,
+        trait_name: ByteRange.empty(),
+        is_trait_impl: false,
     }
+}
+
+/// Resolves the target owner type leaf name range for an `impl` header.
+@pure
+@no_alloc
+@no_suspend
+pub fn outline_impl_target_range(bytes: []u8, header: ByteRange) -> ByteRange {
+    return outline_impl_header_info(bytes, header).target
 }
 
 @pure
@@ -1251,35 +1549,53 @@ pub fn scan_decl_members_range(
             p = skip_ws_and_comments(bytes, p)
             if p >= limit { break }
             let mut item_start: i64 = -1
+            let mut vis: u8 = decl_vis
             while p < limit && bytes[p] == 64 {
                 if item_start < 0 { item_start = p }
-                p = scan_ident_end(bytes, p + 1)
-                let ap = skip_ws_and_comments(bytes, p)
+                p = scan_ident_end_limit(bytes, p + 1, limit)
+                let ap = skip_ws_and_comments_limit(bytes, p, limit)
                 if ap < limit && bytes[ap] == 40 {
-                    let (ea, _) = skip_balanced_bytes(bytes, ap, 40, 41)
-                    p = if ea > limit { limit } else { ea }
+                    let (ea, _) = skip_balanced_bytes_limit(bytes, ap, limit, 40, 41)
+                    p = ea
                 }
-                p = skip_ws_and_comments(bytes, p)
+                p = skip_ws_and_comments_limit(bytes, p, limit)
             }
             if p >= limit { break }
             if !is_ident_start(bytes[p]) {
                 p += 1
                 continue
             }
-            let ns = p
-            let ne = scan_ident_end(bytes, ns)
-            if item_start < 0 { item_start = ns }
+            let w1_s = p
+            let w1_e = scan_ident_end_limit(bytes, w1_s, limit)
+            if item_start < 0 { item_start = w1_s }
+            let mut ns = w1_s
+            let mut ne = w1_e
+            if lookup_outline_kw(bytes, w1_s, w1_e - w1_s) == OKW_PUB {
+                vis = VIS_PUBLIC
+                let mut np = skip_ws_and_comments_limit(bytes, w1_e, limit)
+                if np < limit && bytes[np] == 40 {
+                    vis = VIS_PACKAGE
+                    let (ev, _) = skip_balanced_bytes_limit(bytes, np, limit, 40, 41)
+                    np = skip_ws_and_comments_limit(bytes, ev, limit)
+                }
+                ns = np
+                ne = scan_ident_end_limit(bytes, ns, limit)
+            }
+            if ne <= ns {
+                p = if w1_e > p { w1_e } else { p + 1 }
+                continue
+            }
             let mut sig_end = ne
-            let ap = skip_ws_and_comments(bytes, ne)
+            let ap = skip_ws_and_comments_limit(bytes, ne, limit)
             if ap < limit && (bytes[ap] == 40 || bytes[ap] == 123) {
                 let close_ch: u8 = if bytes[ap] == 40 { 41 } else { 125 }
-                let (eb, _) = skip_balanced_bytes(bytes, ap, bytes[ap], close_ch)
-                sig_end = if eb > limit { limit } else { eb }
+                let (eb, _) = skip_balanced_bytes_limit(bytes, ap, limit, bytes[ap], close_ch)
+                sig_end = eb
             }
             let span = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](sig_end) }
             out.push(MemberOutline {
                 kind: MEMBER_VARIANT,
-                visibility: decl_vis,
+                visibility: vis,
                 name: ByteRange { start: builtin.truncate[u32](ns), end: builtin.truncate[u32](ne) },
                 full: span,
                 header: span,
@@ -1354,22 +1670,28 @@ pub fn scan_decl_members_range(
                 let mut first_lparen: i64 = -1
                 let mut found_brace: i64 = -1
                 let mut found_end: i64 = -1
+                let mut last_non_ws_is_cont = false
+                let mut in_where = false
                 while q < limit {
                     let c = bytes[q]
                     if c == 34 {
                         q = skip_string_literal(bytes, q)
                         if q > limit { q = limit }
+                        last_non_ws_is_cont = false
                         continue
                     }
                     if c == 39 {
                         q = skip_char_literal(bytes, q)
                         if q > limit { q = limit }
+                        last_non_ws_is_cont = false
                         continue
                     }
                     if c == 47 && q + 1 < limit {
                         if bytes[q + 1] == 47 {
-                            found_end = q
-                            break
+                            // Skip trailing line comment; let the newline check decide continuation.
+                            q += 2
+                            while q < limit && bytes[q] != 10 && bytes[q] != 13 { q += 1 }
+                            continue
                         }
                         if bytes[q + 1] == 42 {
                             let (ec, _) = skip_block_comment(bytes, q)
@@ -1382,10 +1704,17 @@ pub fn scan_decl_members_range(
                             first_lparen = q
                         }
                         paren_depth += 1
-                    } else if c == 41 && paren_depth > 0 { paren_depth -= 1 }
-                    else if c == 91 { bracket_depth += 1 }
-                    else if c == 93 && bracket_depth > 0 { bracket_depth -= 1 }
-                    else if paren_depth == 0 && bracket_depth == 0 {
+                        last_non_ws_is_cont = false
+                    } else if c == 41 && paren_depth > 0 {
+                        paren_depth -= 1
+                        last_non_ws_is_cont = false
+                    } else if c == 91 {
+                        bracket_depth += 1
+                        last_non_ws_is_cont = false
+                    } else if c == 93 && bracket_depth > 0 {
+                        bracket_depth -= 1
+                        last_non_ws_is_cont = false
+                    } else if paren_depth == 0 && bracket_depth == 0 {
                         if c == 123 {
                             found_brace = q
                             break
@@ -1394,19 +1723,66 @@ pub fn scan_decl_members_range(
                             found_end = q + 1
                             break
                         }
-                        if c == 10 || c == 13 {
-                            // Keep scanning if continuation starts with `->` or `{`
-                            let peek = skip_ws_and_comments(bytes, q + 1)
-                            if peek + 1 < limit && bytes[peek] == 45 && bytes[peek + 1] == 62 {
-                                q = peek + 2
-                                continue
+                        if c == 45 && q + 1 < limit && bytes[q + 1] == 62 { // '->'
+                            last_non_ws_is_cont = true
+                            q += 2
+                            continue
+                        }
+                        if c == 44 { // ',' (e.g. multi-line where predicates)
+                            last_non_ws_is_cont = true
+                            q += 1
+                            continue
+                        }
+                        if is_ident_start(c) {
+                            let we = scan_ident_end_limit(bytes, q, limit)
+                            if bytes_eq_str(bytes[q..we], "where") {
+                                in_where = true
+                                last_non_ws_is_cont = true
+                            } else {
+                                last_non_ws_is_cont = false
                             }
+                            q = we
+                            continue
+                        }
+                        if c == 10 || c == 13 {
+                            // Keep scanning if continuation starts with `->`, `where`, `{`,
+                            // or previous line ended with `->` / `,` / `where`.
+                            let peek = skip_ws_and_comments_limit(bytes, q + 1, limit)
                             if peek < limit && bytes[peek] == 123 {
                                 found_brace = peek
                                 break
                             }
+                            if peek + 1 < limit && bytes[peek] == 45 && bytes[peek + 1] == 62 {
+                                last_non_ws_is_cont = true
+                                q = peek + 2
+                                continue
+                            }
+                            if peek < limit && is_ident_start(bytes[peek]) {
+                                let pe = scan_ident_end_limit(bytes, peek, limit)
+                                if bytes_eq_str(bytes[peek..pe], "where") {
+                                    in_where = true
+                                    last_non_ws_is_cont = true
+                                    q = pe
+                                    continue
+                                }
+                            }
+                            if last_non_ws_is_cont {
+                                q = peek
+                                continue
+                            }
+                            if in_where && peek < limit && bytes[peek] != 64 {
+                                let pe = scan_ident_end_limit(bytes, peek, limit)
+                                let pkw = lookup_outline_kw(bytes, peek, pe - peek)
+                                if pkw != OKW_PUB && pkw != OKW_FN && pkw != OKW_ASYNC && pkw != OKW_UNSAFE && pkw != OKW_COMPTIME && pkw != OKW_TYPE && pkw != OKW_CONST {
+                                    q = peek
+                                    continue
+                                }
+                            }
                             found_end = q
                             break
+                        }
+                        if c != 32 && c != 9 {
+                            last_non_ws_is_cont = false
                         }
                     }
                     q += 1

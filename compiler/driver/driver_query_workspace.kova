@@ -20,8 +20,9 @@ import kova_query_scan.{
     scan_dir_exists, scan_path_join, scan_path_dirname,
 }
 import stage1.v2.syntax.outline.{
-    ByteRange, FileOutline, MemberOutline,
-    scan_file_outline, scan_decl_members_range, outline_import_module_path, outline_impl_target_range,
+    ByteRange, FileOutline, MemberOutline, ImplHeaderInfo,
+    scan_file_outline, scan_decl_members_range, outline_import_module_path,
+    outline_impl_target_range, outline_impl_header_info,
     DECL_FN, DECL_STRUCT, DECL_ENUM, DECL_TRAIT, DECL_IMPL,
     DECL_CONST, DECL_TYPE_ALIAS, DECL_EXTERN_FN, DECL_TEST,
     MEMBER_FIELD, MEMBER_VARIANT, MEMBER_METHOD,
@@ -108,16 +109,39 @@ fn ws_outline_vis_str(vis: u8) -> String {
     return "private"
 }
 
-fn ws_compute_pkg_surface_digest(def_idx: DefIndex) -> String {
+fn ws_append_outline_extra_surface(src_bytes: []u8, outline: FileOutline, mut extra: Vec[u8]) -> void {
+    let imps = outline.imports.as_slice()
+    for i in 0..imps.len() {
+        let imp = imps[i]
+        if imp.visibility == VIS_PRIVATE { continue }
+        extra.push(1)
+        extra.push(imp.visibility)
+        let ps = imp.path.slice(src_bytes)
+        let plen = builtin.truncate[u32](ps.len())
+        extra.push(builtin.truncate[u8](plen & 255))
+        extra.push(builtin.truncate[u8]((plen >> 8) & 255))
+        extra.push(builtin.truncate[u8]((plen >> 16) & 255))
+        extra.push(builtin.truncate[u8]((plen >> 24) & 255))
+        for k in 0..ps.len() { extra.push(ps[k]) }
+    }
+    if !outline.complete {
+        extra.push(2)
+        for b in 0..32 { extra.push(outline.source_digest[b]) }
+    }
+}
+
+fn ws_compute_pkg_surface_digest(def_idx: DefIndex, extra_surface: []u8) -> String {
     let mut buf = Vec[u8].new()
     for i in 0..32 { buf.push(def_idx.name_set_digest[i]) }
     let es = def_idx.entries.as_slice()
     for i in 0..es.len() {
-        if es[i].visibility == VIS_PRIVATE || es[i].recovered { continue }
+        if (es[i].visibility == VIS_PRIVATE && es[i].kind != DECL_IMPL) || es[i].recovered { continue }
         buf.push(es[i].kind)
         buf.push(es[i].visibility)
         for b in 0..32 { buf.push(es[i].shape_digest[b]) }
     }
+    buf.push(255)
+    for k in 0..extra_surface.len() { buf.push(extra_surface[k]) }
     return ws_digest32_hex(blake3(buf.as_slice()))
 }
 
@@ -433,9 +457,11 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
         } else { "" }
         let pkg = copy_string(if !str_eq(raw_pkg, "") { raw_pkg } else { "main" })
         let digest = ws_digest32_hex(outline.source_digest)
+        let mut extra_surface = Vec[u8].new()
+        ws_append_outline_extra_surface(src_bytes, outline, mut extra_surface)
         let mut def_idx = DefIndex.new(make_pkg_key(pkg))
         let _ = def_idx.add_file_outline(0, host_path_basename(resolved), src_bytes, move outline)
-        let surface_digest = ws_compute_pkg_surface_digest(def_idx)
+        let surface_digest = ws_compute_pkg_surface_digest(def_idx, extra_surface.as_slice())
         let mut sdirs = Vec[String].with_capacity(2)
         sdirs.push(dir)
         let mut files = Vec[WsSourceFile].with_capacity(1)
@@ -636,6 +662,7 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
         let fbuf = buf_new()
         let mut dep_list = Vec[String].with_capacity(8)
         let mut def_idx = DefIndex.new(make_pkg_key(pn))
+        let mut extra_surface = Vec[u8].new()
         let mut fcount: i64 = 0
         for fi in 0..files.len() {
             let sf = files.as_slice()[fi]
@@ -650,6 +677,7 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
             buf_push_str(fbuf, sf.abs_path)
             let f_bytes = file_contents.as_slice()[fi].as_bytes()
             let f_outline = scan_file_outline(f_bytes)
+            ws_append_outline_extra_surface(f_bytes, f_outline, mut extra_surface)
             let _ = def_idx.add_file_outline(builtin.truncate[u32](fcount), sf.rel_path, f_bytes, move f_outline)
             fcount += 1
             if !str_eq(sf.imports_csv, "") {
@@ -663,7 +691,7 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
             }
         }
         let files_digest = query_hash_blake3_hex(copy_string(buf_as_str(dbuf)))
-        let surface_digest = ws_compute_pkg_surface_digest(def_idx)
+        let surface_digest = ws_compute_pkg_surface_digest(def_idx, extra_surface.as_slice())
         let entry_files_csv = copy_string(buf_as_str(fbuf))
         unsafe { keel_buf_free(dbuf) }
         unsafe { keel_buf_free(fbuf) }
@@ -858,14 +886,18 @@ fn ws_extract_packages_surface_v2_outline(
         let es = def_idx.entries.as_slice()
         for i in 0..es.len() {
             if es[i].kind == DECL_IMPL {
-                let target_range = outline_impl_target_range(bytes, es[i].header)
-                let owner_name = copy_string(String.from_utf8_lossy(target_range.slice(bytes)))
+                let impl_info = outline_impl_header_info(bytes, es[i].header)
+                let owner_name = copy_string(String.from_utf8_lossy(impl_info.target.slice(bytes)))
+                let impl_trait = if impl_info.is_trait_impl {
+                    copy_string(String.from_utf8_lossy(impl_info.trait_name.slice(bytes)))
+                } else { "" }
                 if str_eq(owner_name, "") { continue }
                 let members = scan_decl_members_range(bytes, es[i].kind, es[i].visibility, es[i].body, es[i].has_body)
                 let ms = members.as_slice()
                 for mi in 0..ms.len() {
                     let m = ms[mi]
-                    if !include_private && m.visibility == VIS_PRIVATE { continue }
+                    let eff_vis = if impl_info.is_trait_impl && m.visibility == VIS_PRIVATE { VIS_PUBLIC } else { m.visibility }
+                    if !include_private && eff_vis == VIS_PRIVATE { continue }
                     let mname = copy_string(String.from_utf8_lossy(m.name.slice(bytes)))
                     if str_eq(mname, "") { continue }
                     let msig = ws_outline_compact_text(String.from_utf8_lossy(m.header.slice(bytes)))
@@ -877,6 +909,7 @@ fn ws_extract_packages_surface_v2_outline(
                     mb.field_str("kind", "method")
                     mb.field_str("package", sf.pkg_name)
                     mb.field_str("owner", owner_name)
+                    if !str_eq(impl_trait, "") { mb.field_str("trait", impl_trait) }
                     mb.field_str("signature", msig)
                     mb.field_str("file", sf.rel_path)
                     mb.field_i64("line", mline)
@@ -889,10 +922,10 @@ fn ws_extract_packages_surface_v2_outline(
                         reexport_of: "",
                         name: mname,
                         owner: owner_name,
-                        trait_name: "",
+                        trait_name: impl_trait,
                         kind: "method",
                         package_name: sf.pkg_name,
-                        visibility: ws_outline_vis_str(m.visibility),
+                        visibility: ws_outline_vis_str(eff_vis),
                         signature: msig,
                         file: sf.rel_path,
                         line: mline,
