@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -529,11 +530,12 @@ class KpgoQualificationGatesTest(unittest.TestCase):
             "candidate_binary": str(cand), "candidate_sha256": cand_sha,
             "gates": {g: {"passed": True} for g in qual.MANDATORY_PROMOTION_GATES},
         }))
+        kova_exe_name = "kova.exe" if sys.platform == "win32" else "kova"
         out_sym = self.base / "out_sym"
         out_sym.mkdir()
         target_victim = self.base / "victim"
         target_victim.write_bytes(b"victim")
-        os.symlink(target_victim, out_sym / "kova")
+        os.symlink(target_victim, out_sym / kova_exe_name)
         with self.assertRaisesRegex(RuntimeError, "symlink"):
             qual.promote_binary(dec_ok, out_sym)
         self.assertEqual(target_victim.read_bytes(), b"victim")
@@ -541,7 +543,7 @@ class KpgoQualificationGatesTest(unittest.TestCase):
         # Forbidden overwrite path must fail closed!
         out_forb = self.base / "out_forb"
         out_forb.mkdir()
-        prod = out_forb / "kova"
+        prod = out_forb / kova_exe_name
         prod.write_bytes(b"bootstrap")
         with self.assertRaisesRegex(RuntimeError, "producer/bootstrap"):
             qual.promote_binary(dec_ok, out_forb, forbid_overwrite=[prod])

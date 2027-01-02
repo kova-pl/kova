@@ -691,6 +691,14 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
     llvm::sys::fs::file_status before, after;
     const bool coff = flavor == lld::WinLink;
     const bool had_output = coff && !llvm::sys::fs::status(options.output_path, before);
+    llvm::SmallString<256> coff_implib_path;
+    bool had_implib = false;
+    if (coff) {
+        coff_implib_path = options.output_path;
+        llvm::sys::path::replace_extension(coff_implib_path, ".lib");
+        llvm::sys::fs::file_status implib_status;
+        had_implib = !llvm::sys::fs::status(coff_implib_path, implib_status);
+    }
     const auto t_lld_start = profile_link ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto driver = flavor == lld::Wasm ? &lld::wasm::link : native_link();
     const bool ok = driver(argv, llvm::nulls(), llvm::errs(), /*exitEarly=*/false, /*disableOutput=*/false);
@@ -711,7 +719,12 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
                      << " prep_us=" << prep_us << " lld_us=" << lld_us
                      << " post_us=" << post_us << " total_us=" << (prep_us + lld_us + post_us) << "\n";
     }
-    if (status != KOVA_LLVM_BRIDGE_OK || !coff)
+    if (status != KOVA_LLVM_BRIDGE_OK) {
+        if (coff && !had_implib && !coff_implib_path.empty())
+            llvm::sys::fs::remove(coff_implib_path);
+        return status;
+    }
+    if (!coff)
         return status;
     // Verify that LLD wrote a fresh PE at the requested path.
     llvm::file_magic magic;
@@ -719,8 +732,11 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
         (had_output && before.getUniqueID() == after.getUniqueID() &&
          before.getLastModificationTime() == after.getLastModificationTime() &&
          before.getSize() == after.getSize()) ||
-        llvm::identify_magic(options.output_path, magic) || magic != llvm::file_magic::pecoff_executable)
+        llvm::identify_magic(options.output_path, magic) || magic != llvm::file_magic::pecoff_executable) {
+        if (!had_implib && !coff_implib_path.empty())
+            llvm::sys::fs::remove(coff_implib_path);
         return fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "COFF linker did not produce the requested PE image");
+    }
     return KOVA_LLVM_BRIDGE_OK;
 }
 

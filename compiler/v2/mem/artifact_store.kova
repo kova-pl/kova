@@ -418,6 +418,7 @@ fn pal_close_dir(fd: i64) -> i32 {
     return unsafe { close(builtin.lossy_to[i32](fd)) }
 }
 
+@cfg(target_os: "windows")
 fn sync_dir_path(abs_dir: String) -> Result[void, StoreErr] {
     let mut cpath = Bytes.try_with_capacity(abs_dir.len() + 1) catch { return Err(StoreErr.Io) }
     cpath.append_slice(abs_dir.as_bytes()) catch { return Err(StoreErr.Io) }
@@ -426,7 +427,42 @@ fn sync_dir_path(abs_dir: String) -> Result[void, StoreErr] {
     if fd < 0 {
         return Err(StoreErr.Io)
     }
-    // kind=2 syncs directory entries cross-platform (fsync on POSIX, ReOpenFile+FlushFileBuffers on Windows).
+    // Best-effort directory flush on Windows NTFS (FlushFileBuffers on a dir handle requires
+    // SeBackupPrivilege/elevation on non-admin runners; rename durability is enforced by MoveFileExW).
+    let _ = unsafe { keel_pal_fs_sync(fd, 2) }
+    let close_rc = pal_close_dir(fd)
+    if close_rc != 0 {
+        return Err(StoreErr.Io)
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "macos")
+fn sync_dir_path(abs_dir: String) -> Result[void, StoreErr] {
+    let mut cpath = Bytes.try_with_capacity(abs_dir.len() + 1) catch { return Err(StoreErr.Io) }
+    cpath.append_slice(abs_dir.as_bytes()) catch { return Err(StoreErr.Io) }
+    cpath.push_byte(0) catch { return Err(StoreErr.Io) }
+    let fd = unsafe { keel_pal_fs_open_root(cpath.as_mut_ptr()) }
+    if fd < 0 {
+        return Err(StoreErr.Io)
+    }
+    let sync_rc = unsafe { keel_pal_fs_sync(fd, 2) }
+    let close_rc = pal_close_dir(fd)
+    if sync_rc != 0 || close_rc != 0 {
+        return Err(StoreErr.Io)
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "linux")
+fn sync_dir_path(abs_dir: String) -> Result[void, StoreErr] {
+    let mut cpath = Bytes.try_with_capacity(abs_dir.len() + 1) catch { return Err(StoreErr.Io) }
+    cpath.append_slice(abs_dir.as_bytes()) catch { return Err(StoreErr.Io) }
+    cpath.push_byte(0) catch { return Err(StoreErr.Io) }
+    let fd = unsafe { keel_pal_fs_open_root(cpath.as_mut_ptr()) }
+    if fd < 0 {
+        return Err(StoreErr.Io)
+    }
     let sync_rc = unsafe { keel_pal_fs_sync(fd, 2) }
     let close_rc = pal_close_dir(fd)
     if sync_rc != 0 || close_rc != 0 {

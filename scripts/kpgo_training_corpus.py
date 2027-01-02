@@ -648,7 +648,7 @@ def _write_fixtures(out_dir: Path, fixture_map: Mapping[str, list[FixtureFile]])
         for fx in fixtures:
             target = out_dir / fx.relpath
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(fx.content, encoding="utf-8")
+            target.write_bytes(fx.content.encode("utf-8"))
 
 
 def _peak_rss_kb(rusage_obj: Any | None = None) -> int:
