@@ -260,8 +260,8 @@ print("OK", st1, st2, msg1[:120])
                 cas_blobs = [
                     p for p in cache.rglob("*")
                     if p.is_file()
-                    and "tmp" not in p.parts
-                    and ("cas" in p.parts or ("m22-obj" in p.parts and p.suffix == ".o"))
+                    and "tmp" not in p.relative_to(cache).parts
+                    and ("cas" in p.relative_to(cache).parts or ("m22-obj" in p.relative_to(cache).parts and p.suffix == ".o"))
                 ]
                 self.assertGreater(len(cas_blobs), 0, "expected published CAS/object blobs")
                 for blob in cas_blobs:
