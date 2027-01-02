@@ -160,7 +160,7 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
             exe = base / "app"
             run_build(self.kova, proj, exe, env)
             self.assertEqual(run_exe(exe, proj, env), "18")
-            plans = list((cache / "m22-reach-plan").rglob("*.v2"))
+            plans = list((cache / "m22-reach-plan").rglob("*.v3"))
             self.assertGreaterEqual(len(plans), 1, "expected reachability plan snapshot")
 
             # 1. Pure constant edit in private leaf function -> MUST HIT reachability plan fastpath
@@ -189,7 +189,7 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
             self.assertEqual(run_exe(exe, proj, env), "222")
 
             # 3. Corrupt reachability plan snapshot -> fail closed and rebuild cleanly
-            for p in (cache / "m22-reach-plan").rglob("*.v2"):
+            for p in (cache / "m22-reach-plan").rglob("*.v3"):
                 raw = bytearray(p.read_bytes())
                 raw[len(raw) // 2] ^= 0xFF
                 p.write_bytes(raw)
@@ -433,6 +433,83 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
             self.assertEqual(t2.get("lld_link_us"), 0)
             self.assertEqual(sha256_file(out1), sha256_file(out2))
             self.assertEqual(generators.verify_checksum(run_exe(out2, wt2, env, strip=False), expected_root, "wt2"), expected_root)
+
+    def test_verify_cache_env_and_graph_cache_invalidation_soundness(self) -> None:
+        """Track N2 regression: KOVA_VERIFY_CACHE=1 verifies clean .o files and graph cache invalidates on new files/imports."""
+        with tempfile.TemporaryDirectory(prefix="n2-gcache-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            proj = base / "proj"
+            (proj / "src" / "a").mkdir(parents=True)
+            (proj / "src" / "b").mkdir(parents=True)
+            (proj / "mod.kova").write_text(
+                'Mod { name: "n2gc", version: "0.1.0", paths: ["src"] }\n',
+                encoding="utf-8",
+            )
+            a_path = proj / "src" / "a" / "a.kova"
+            b_path = proj / "src" / "b" / "b.kova"
+            a_path.write_text(
+                "package n2gc.a\n"
+                "pub fn val_a() -> i64 { return 11 }\n",
+                encoding="utf-8",
+            )
+            b_path.write_text(
+                "package n2gc.b\n"
+                "pub fn val_b() -> i64 { return 22 }\n",
+                encoding="utf-8",
+            )
+            main_path = proj / "src" / "main.kova"
+            main_path.write_text(
+                "package n2gc.app\n"
+                "import a\n"
+                "fn main() -> i64 { println(val_a()); return 0 }\n",
+                encoding="utf-8",
+            )
+            exe = base / "app"
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "11")
+            gcache = list((cache / "m22-graph-cache").rglob("*.v1"))
+            self.assertGreaterEqual(len(gcache), 1, "expected workspace graph cache snapshot")
+
+            # 1. Leaf body edit hits graph cache + reach-plan even under KOVA_VERIFY_CACHE=1
+            a_path.write_text(
+                "package n2gc.a\n"
+                "pub fn val_a() -> i64 { return 15 }\n",
+                encoding="utf-8",
+            )
+            _, err_v = run_build_with_stderr(
+                self.kova, proj, exe, dict(env, KOVA_CGU_TIMINGS="1", KOVA_VERIFY_CACHE="1")
+            )
+            self.assertIn("[reach-plan] hit=1", err_v)
+            self.assertEqual(run_exe(exe, proj, env), "15")
+
+            # 2. Adding a new import in main.kova MUST invalidate graph cache & reach-plan cleanly
+            main_path.write_text(
+                "package n2gc.app\n"
+                "import a\n"
+                "import b\n"
+                "fn main() -> i64 { println(val_a() + val_b()); return 0 }\n",
+                encoding="utf-8",
+            )
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "37")
+
+            # 3. Adding a new sibling .kova file in package dir MUST invalidate dir stamp in graph cache
+            (proj / "src" / "a" / "extra.kova").write_text(
+                "package n2gc.a\n"
+                "pub fn val_a_extra() -> i64 { return 5 }\n",
+                encoding="utf-8",
+            )
+            main_path.write_text(
+                "package n2gc.app\n"
+                "import a\n"
+                "import b\n"
+                "fn main() -> i64 { println(val_a() + val_b() + val_a_extra()); return 0 }\n",
+                encoding="utf-8",
+            )
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "42")
 
 
 if __name__ == "__main__":

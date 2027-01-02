@@ -1474,7 +1474,7 @@ pub fn cbpir_read_section_dir(bytes: DomainBytes, index: i64) -> Result[CbpirSec
 pub struct CbpirView {
     pub blob: DomainBytes,
     pub header: CbpirHeader,
-    offsets: [14]i64,
+    pub offsets: [14]i64,
     pub counts: [14]i64,
 }
 
@@ -1762,6 +1762,58 @@ pub fn cbpir_read_sym_str(bytes: DomainBytes, sym_id: u32) -> Result[String, Str
     return cbpir_decode_sym_str(bytes, base, at, builtin.bitcast[i64](str_dir.offset))
 }
 
+pub fn cbpir_view_base_ptr(view: CbpirView) -> Result[i64, String] {
+    return cbpir_base_ptr(view.blob)
+}
+
+pub fn cbpir_view_inst_opcode_at(base: i64, insts_off: i64, idx: i64) -> u16 {
+    return cbpir_read_u16(base, insts_off + idx * 32)
+}
+
+pub fn cbpir_view_inst_at(base: i64, insts_off: i64, idx: i64) -> CbpirInst {
+    let at = insts_off + idx * 32
+    return CbpirInst {
+        opcode: cbpir_read_u16(base, at),
+        flags: cbpir_read_u16(base, at + 2),
+        result_id: cbpir_read_u32(base, at + 4),
+        type_id: cbpir_read_u32(base, at + 8),
+        op0: cbpir_read_u32(base, at + 12),
+        op1: cbpir_read_u32(base, at + 16),
+        op2: cbpir_read_u32(base, at + 20),
+        span_id: cbpir_read_u32(base, at + 24),
+        scope_id: cbpir_read_u32(base, at + 28),
+    }
+}
+
+pub fn cbpir_view_func_at(base: i64, funcs_off: i64, idx: i64) -> CbpirFuncDecl {
+    let at = funcs_off + idx * 48
+    let effects = cbpir_read_u64(base, at + 40)
+    let shared_flag: u32 = if (effects & CBPIR_WIRE_SHARED_MONO) != 0 { CBPIR_LOCAL_SHARED_MONO } else { 0 }
+    return CbpirFuncDecl {
+        name_sym: cbpir_read_u32(base, at),
+        link_sym: cbpir_read_u32(base, at + 4),
+        export_sym: cbpir_read_u32(base, at + 8),
+        ret_type: cbpir_read_u32(base, at + 12),
+        params_start: cbpir_read_u32(base, at + 16),
+        params_len: cbpir_read_u32(base, at + 20),
+        decl_span: cbpir_read_u32(base, at + 24),
+        tls_dtor_fn: cbpir_read_u32(base, at + 28),
+        flags: cbpir_read_u32(base, at + 32) | shared_flag,
+        pod_index: cbpir_read_u32(base, at + 36),
+        effect_mask: effects & ~CBPIR_WIRE_SHARED_MONO,
+    }
+}
+
+pub fn cbpir_view_sym_starts_with_dollar(view: CbpirView, base: i64, sym_id: u32) -> bool {
+    let idx = builtin.to[i64](sym_id)
+    if idx >= view.counts[1] { return false }
+    let at = view.offsets[1] + idx * 16
+    let str_len = builtin.to[i64](cbpir_read_u32(base, at + 4))
+    if str_len <= 0 { return false }
+    let str_off = builtin.to[i64](cbpir_read_u32(base, at))
+    return unsafe { ptr_load[u8](base, view.offsets[0] + str_off) } == 36
+}
+
 pub fn cbpir_view_sym_str(view: CbpirView, sym_id: u32) -> Result[String, String] {
     let idx = builtin.to[i64](sym_id)
     if idx >= view.counts[1] { return Err("cbpir: sym_id out of range") }
@@ -1771,6 +1823,7 @@ pub fn cbpir_view_sym_str(view: CbpirView, sym_id: u32) -> Result[String, String
 fn cbpir_decode_sym_str(bytes: DomainBytes, base: i64, at: i64, strings: i64) -> Result[String, String] {
     let str_off = builtin.to[i64](cbpir_read_u32(base, at))
     let str_len = builtin.to[i64](cbpir_read_u32(base, at + 4))
+    if str_len == 0 { return Ok("") }
     let start = strings + str_off
     let slice = bytes.slice(start, start + str_len) catch { return Err("cbpir: oom sym slice") }
     defer slice.drop()
