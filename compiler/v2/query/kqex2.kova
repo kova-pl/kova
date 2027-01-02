@@ -25,22 +25,7 @@ package query
 import std.collections.{Vec}
 import std.hash.blake3.{Blake3Hasher}
 import std.text.ops.{from_utf8_lossy}
-import keys.{
-    Digest,
-    PkgId,
-    DefId,
-    StablePkgKey,
-    StableDefKey,
-    digest_zero,
-    digest_eq,
-    digest_cmp,
-    canon_hasher_new,
-    raw_blake3,
-    read_le64_from_digest,
-    le16_bytes,
-    le32_bytes,
-    le64_bytes,
-}
+import keys
 
 // ── Wire Format Constants (SDD-03 §5.1–5.3) ──────────────────────────────────
 
@@ -827,7 +812,7 @@ pub fn encode_borrow_elem(relocs: []RelocEntry, r: BorrowProjRecord) -> Vec[u8] 
     // Exact SDD-03 §5.11 108-byte fixed prefix
     buf_push_digest(mut body, r.subject_key)
     buf_push_u8(mut body, r.return_origin)
-    buf_push_u8(mut body, if r.captures_known { 1 } else { 0 })
+    buf_push_u8(mut body, if r.captures_known { 1 as u8 } else { 0 as u8 })
     buf_push_u8(mut body, r.exit_drop_mask)
     buf_push_u8(mut body, r.precondition_mask)
     buf_push_u16(mut body, r.unknown_flags)
@@ -885,11 +870,11 @@ pub fn encode_effect_elem(relocs: []RelocEntry, r: EffectRecord) -> Vec[u8] {
 }
 
 pub fn encode_impl_elem(relocs: []RelocEntry, r: ImplRecord) -> Vec[u8] {
-    let tail_bytes = r.generic_name_relocs.len() * 2
-        + r.trait_arg_relocs.len() * 2
-        + r.bound_trait_relocs.len() * 2
-        + r.assoc_name_relocs.len() * 4
-        + r.method_relocs.len() * 2
+    let tail_bytes = r.generic_name_relocs.len() * 2 +
+        r.trait_arg_relocs.len() * 2 +
+        r.bound_trait_relocs.len() * 2 +
+        r.assoc_name_relocs.len() * 4 +
+        r.method_relocs.len() * 2
     let mut body = Vec[u8].with_capacity(116 + tail_bytes)
     defer body.drop()
     // Exact SDD-03 §5.13 112-byte fixed prefix + priority + ALL 5 counted tails
@@ -1232,13 +1217,13 @@ impl Kqex2Writer {
         while i < n_lookups {
             let prev = sorted.index_get(i - 1)
             let cur = sorted.index_get(i)
-            if prev.ns_len >= 1 && cur.ns_len >= 1
-                && kb[prev.ns_start] == KQX_NS_IDENTITY
-                && kb[cur.ns_start] == KQX_NS_IDENTITY
-                && prev.ns_hash == cur.ns_hash && prev.name_hash == cur.name_hash
+            if prev.ns_len >= 1 && cur.ns_len >= 1 &&
+                kb[prev.ns_start] == KQX_NS_IDENTITY &&
+                kb[cur.ns_start] == KQX_NS_IDENTITY &&
+                prev.ns_hash == cur.ns_hash && prev.name_hash == cur.name_hash
             {
-                if kqx_bytes_cmp(kb[prev.ns_start..prev.ns_start + prev.ns_len], kb[cur.ns_start..cur.ns_start + cur.ns_len]) == 0
-                    && kqx_bytes_cmp(kb[prev.name_start..prev.name_start + prev.name_len], kb[cur.name_start..cur.name_start + cur.name_len]) == 0
+                if kqx_bytes_cmp(kb[prev.ns_start..prev.ns_start + prev.ns_len], kb[cur.ns_start..cur.ns_start + cur.ns_len]) == 0 &&
+                    kqx_bytes_cmp(kb[prev.name_start..prev.name_start + prev.name_len], kb[cur.name_start..cur.name_start + cur.name_len]) == 0
                 {
                     return Err(ExportError.InvalidLookup)
                 }
@@ -1418,6 +1403,16 @@ impl Kqex2Writer {
         let integrity = kqx_compute_integrity(out.as_slice())
         buf_write_digest_at(mut out, 224, integrity)
         return Ok(move out)
+    }
+
+    pub fn destroy(move self) -> void {
+        self.foreign_pkgs.drop()
+        self.sec_bytes.drop()
+        self.sec_spans.drop()
+        self.sec_ids.drop()
+        self.sec_local_idx.drop()
+        self.lookup_rows.drop()
+        self.lookup_key_bytes.drop()
     }
 }
 
@@ -1746,8 +1741,8 @@ pub fn open_kqex2(pkg_id: PkgId, bytes: []u8) -> Result[Kqex2View, ExportError] 
         let rns = bytes[kp_off + builtin.to[i64](row.namespace_offset)..kp_off + builtin.to[i64](row.namespace_offset) + builtin.to[i64](row.namespace_bytes)]
         let rname = bytes[kp_off + builtin.to[i64](row.name_offset)..kp_off + builtin.to[i64](row.name_offset) + builtin.to[i64](row.name_bytes)]
         // Verify stored hashes match actual key bytes!
-        if row.namespace_hash != kqx_lookup_namespace_hash(rns)
-            || row.name_hash != kqx_lookup_name_hash(rname)
+        if row.namespace_hash != kqx_lookup_namespace_hash(rns) ||
+            row.name_hash != kqx_lookup_name_hash(rname)
         {
             return Err(ExportError.InvalidLookup)
         }
@@ -1825,11 +1820,11 @@ pub fn open_kqex2_strict(
     expected_content_digest: Digest
 ) -> Result[Kqex2View, ExportError] {
     let view = open_kqex2_with_digest(pkg_id, bytes, expected_content_digest)?
-    if !digest_eq(view.header.compiler_identity, expected_compiler)
-        || !digest_eq(view.header.target_identity, expected_target)
-        || !digest_eq(view.header.feature_identity, expected_features)
-        || !digest_eq(view.header.package_identity, expected_package)
-        || !digest_eq(view.header.action_identity, expected_action)
+    if !digest_eq(view.header.compiler_identity, expected_compiler) ||
+        !digest_eq(view.header.target_identity, expected_target) ||
+        !digest_eq(view.header.feature_identity, expected_features) ||
+        !digest_eq(view.header.package_identity, expected_package) ||
+        !digest_eq(view.header.action_identity, expected_action)
     {
         return Err(ExportError.IdentityMismatch)
     }
@@ -2464,10 +2459,10 @@ impl Kqex2View {
         let cap_known = kqx_read_u64(bytes, poff + 108)?
         let cap_granted = kqx_read_u64(bytes, poff + 116)?
 
-        if (precondition_mask & 0xe0) != 0
-            || (exit_drop_mask & 0xf0) != 0
-            || (invalidation_mask & 0x80) != 0
-            || (cap_granted & (cap_known ^ 0xffffffffffffffff)) != 0
+        if (precondition_mask & 0xe0) != 0 ||
+            (exit_drop_mask & 0xf0) != 0 ||
+            (invalidation_mask & 0x80) != 0 ||
+            (cap_granted & (cap_known ^ 0xffffffffffffffff)) != 0
         {
             return Err(ExportError.InvalidRecord)
         }
@@ -2554,10 +2549,10 @@ impl Kqex2View {
         if rsv != 0 {
             return Err(ExportError.InvalidRecord)
         }
-        if (may_mask & 0xe0) != 0
-            || (unknown_mask & 0xe0) != 0
-            || (guarantee_mask & 0xe0) != 0
-            || (positive_mask & 0xe0) != 0
+        if (may_mask & 0xe0) != 0 ||
+            (unknown_mask & 0xe0) != 0 ||
+            (guarantee_mask & 0xe0) != 0 ||
+            (positive_mask & 0xe0) != 0
         {
             return Err(ExportError.InvalidRecord)
         }

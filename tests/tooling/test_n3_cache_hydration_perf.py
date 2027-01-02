@@ -19,6 +19,7 @@ import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 B10_DIR = REPO_ROOT / "benchmarks" / "b10_monorepo_incremental"
 sys.path.insert(0, str(B10_DIR))
 import generators  # type: ignore  # noqa: E402
@@ -27,8 +28,8 @@ import generators  # type: ignore  # noqa: E402
 def find_kova() -> Path:
     env_bin = os.environ.get("KOVA_BIN")
     candidates = [Path(env_bin)] if env_bin else [
-        Path("/tmp/bld-n3/kova"),
-        REPO_ROOT / "build" / "kova",
+        REPO_ROOT / "build" / ("kova" + EXE_SUFFIX),
+        Path("/tmp/bld-n3/kova" + EXE_SUFFIX),
     ]
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
@@ -49,7 +50,15 @@ def parse_timings(stdout: str) -> dict:
 
 def run_build(kova: Path, src: Path, out: Path, env: dict[str, str], extra: list[str] | None = None) -> tuple[dict, str]:
     cmd = [str(kova), "build", str(src), "-o", str(out), "--timings", "--format=json", *(extra or [])]
-    res = subprocess.run(cmd, cwd=src if src.is_dir() else src.parent, env=env, capture_output=True, text=True)
+    res = subprocess.run(
+        cmd,
+        cwd=src if src.is_dir() else src.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     if res.returncode != 0:
         raise AssertionError(
             f"command failed ({res.returncode}): {' '.join(cmd)}\n"
@@ -59,7 +68,15 @@ def run_build(kova: Path, src: Path, out: Path, env: dict[str, str], extra: list
 
 
 def run_exe(exe: Path, cwd: Path, env: dict[str, str], *, strip: bool = True) -> str:
-    res = subprocess.run([str(exe)], cwd=cwd if cwd.is_dir() else cwd.parent, env=env, capture_output=True, text=True)
+    res = subprocess.run(
+        [str(exe)],
+        cwd=cwd if cwd.is_dir() else cwd.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     if res.returncode != 0:
         raise AssertionError(f"{exe} exited {res.returncode}\n{res.stderr}")
     return res.stdout.strip() if strip else res.stdout
@@ -147,7 +164,7 @@ class TestN3CacheHydrationEndToEnd(unittest.TestCase):
             env = self._base_env(cache)
             proj = base / "proj"
             _root_p, _mid_p, leaf_p = self._make_three_pkg_proj(proj)
-            exe = base / "app"
+            exe = base / ("app" + EXE_SUFFIX)
 
             # 1. Cold build populates kq_index.v2 with KQX2-framed records.
             run_build(self.kova, proj, exe, env)
@@ -219,7 +236,7 @@ class TestN3CacheHydrationEndToEnd(unittest.TestCase):
             env = self._base_env(cache)
             proj = base / "proj"
             _root_p, _mid_p, leaf_p = self._make_three_pkg_proj(proj)
-            exe = base / "app"
+            exe = base / ("app" + EXE_SUFFIX)
 
             run_build(self.kova, proj, exe, env)
             self.assertEqual(run_exe(exe, proj, env), "34")
@@ -246,7 +263,7 @@ class TestN3CacheHydrationEndToEnd(unittest.TestCase):
             expected_leaf = generators.expected_checksum(graph, edited_leaf=leaf)
             expected_root = generators.expected_checksum(graph, edited_leaf=leaf, edited_root=True)
 
-            out = base / "app"
+            out = base / ("app" + EXE_SUFFIX)
             run_build(self.kova, ws.root, out, env)
             self.assertEqual(generators.verify_checksum(run_exe(out, ws.root, env, strip=False), expected_orig, "cold"), expected_orig)
 
@@ -257,6 +274,133 @@ class TestN3CacheHydrationEndToEnd(unittest.TestCase):
             generators.edit_root_interface(ws)
             run_build(self.kova, ws.root, out, env)
             self.assertEqual(generators.verify_checksum(run_exe(out, ws.root, env, strip=False), expected_root, "root"), expected_root)
+
+    def test_diamond_corruption_cascade_under_lazy_bpir(self) -> None:
+        """Corrupting one upstream branch in a diamond under lazy_bpir must cascade cleanly and decode sibling full exports."""
+        with tempfile.TemporaryDirectory(prefix="n3-diamond-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            proj = base / "proj"
+            for d in ("root_good", "root_bad", "mid", "leaf"):
+                (proj / "src" / d).mkdir(parents=True)
+            (proj / "mod.kova").write_text(
+                'Mod { name: "dia", version: "0.1.0", paths: ["src"] }\n',
+                encoding="utf-8",
+            )
+            (proj / "src" / "root_good" / "root_good.kova").write_text(
+                "package dia.root_good\n"
+                "pub struct Good { pub x: i64, pub y: i64 }\n"
+                "pub fn make_good(v: i64) -> Good { return Good { x: v + 10, y: v * 3 } }\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "root_bad" / "root_bad.kova").write_text(
+                "package dia.root_bad\n"
+                "pub fn bad_bias(v: i64) -> i64 { return v + 5 }\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "mid" / "mid.kova").write_text(
+                "package dia.mid\n"
+                "import root_good\n"
+                "import root_bad\n"
+                "pub fn join_val(v: i64) -> i64 { let g = make_good(v); return g.x + g.y + bad_bias(v) }\n",
+                encoding="utf-8",
+            )
+            leaf_p = proj / "src" / "leaf" / "leaf.kova"
+            leaf_p.write_text(
+                "package dia.leaf\n"
+                "import mid\n"
+                "pub fn leaf_out(v: i64) -> i64 { return join_val(v) + 1 }\n",
+                encoding="utf-8",
+            )
+            (proj / "src" / "main.kova").write_text(
+                "package dia.app\n"
+                "import leaf\n"
+                "fn main() -> i64 { println(leaf_out(4)); return 0 }\n",
+                encoding="utf-8",
+            )
+            exe = base / ("dia" + EXE_SUFFIX)
+            run_build(self.kova, proj, exe, env)
+            # make_good(4) -> (14, 12) => 26; bad_bias(4) -> 9; join=35; leaf=36
+            self.assertEqual(run_exe(exe, proj, env), "36")
+
+            # Corrupt `root_bad`'s `.exports` while `root_good` remains valid and `leaf` is edited.
+            bad_exps = list(cache.rglob("dia_root_bad-*.exports"))
+            self.assertGreaterEqual(len(bad_exps), 1)
+            for p in bad_exps:
+                p.write_bytes(b"CORRUPT_DIAMOND_BRANCH")
+            leaf_p.write_text(
+                "package dia.leaf\n"
+                "import mid\n"
+                "pub fn leaf_out(v: i64) -> i64 { return join_val(v) + 100 }\n",
+                encoding="utf-8",
+            )
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "135")
+
+    def test_build_and_test_share_kq_index_v2_without_collision(self) -> None:
+        """`kova build` and `kova test` sharing the same cache dir must not collide or false-miss in kq_index.v2."""
+        with tempfile.TemporaryDirectory(prefix="n3-test-share-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = self._base_env(cache)
+            proj = base / "proj"
+            _root_p, _mid_p, leaf_p = self._make_three_pkg_proj(proj)
+            (proj / "src" / "leaf" / "leaf_test.kova").write_text(
+                "package n3proj.leaf\n"
+                "test \"leaf sum\" { assert(leaf_val(10) == 34) }\n",
+                encoding="utf-8",
+            )
+            exe = base / ("app" + EXE_SUFFIX)
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "34")
+
+            # Run `kova test` against the same cache dir — non-test deps hit kq_index.v2 cleanly.
+            res = subprocess.run(
+                [str(self.kova), "test", str(proj)],
+                cwd=str(proj),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+            )
+            self.assertEqual(res.returncode, 0, f"kova test failed:\n{res.stdout}\n{res.stderr}")
+
+            # Edit leaf and rebuild normal binary — must still produce updated output without test-stem collision.
+            leaf_p.write_text(
+                "package n3proj.leaf\n"
+                "import mid\n"
+                "fn bias() -> i64 { return 9 }\n"
+                "pub fn leaf_val(x: i64) -> i64 { return mid_sum(x) + bias() }\n",
+                encoding="utf-8",
+            )
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "40")
+
+    def test_durable_fsync_mode_roundtrip(self) -> None:
+        """KEEL_CAS_DURABLE_FSYNC=1 must flush via fsync atomic path and re-hydrate cleanly."""
+        with tempfile.TemporaryDirectory(prefix="n3-fsync-") as td:
+            base = Path(td)
+            cache = base / "cache"
+            env = dict(self._base_env(cache), KEEL_CAS_DURABLE_FSYNC="1")
+            proj = base / "proj"
+            _root_p, _mid_p, leaf_p = self._make_three_pkg_proj(proj)
+            exe = base / ("app" + EXE_SUFFIX)
+
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "34")
+
+            leaf_p.write_text(
+                "package n3proj.leaf\n"
+                "import mid\n"
+                "fn bias() -> i64 { return 21 }\n"
+                "pub fn leaf_val(x: i64) -> i64 { return mid_sum(x) + bias() }\n",
+                encoding="utf-8",
+            )
+            run_build(self.kova, proj, exe, env)
+            self.assertEqual(run_exe(exe, proj, env), "52")
 
     def test_v2_kqex2_and_query_db_v2_bridge_live(self) -> None:
         """Compile and run a harness calling cache_encode_pkg_kqex2_index, cache_open_pkg_kqex2_view, and cache_v2_record_hydrated_stamps."""
@@ -360,7 +504,7 @@ fn main() -> i64 {
         with tempfile.TemporaryDirectory(prefix="n3-v2-bridge-") as td:
             base = Path(td)
             src = base / "bridge_test.kova"
-            out = base / "bridge_test"
+            out = base / ("bridge_test" + EXE_SUFFIX)
             src.write_text(harness, encoding="utf-8")
             env = dict(os.environ)
             env["KOVA_NO_CACHE"] = "1"
@@ -370,10 +514,21 @@ fn main() -> i64 {
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=180,
             )
             self.assertEqual(res.returncode, 0, f"bridge build failed:\n{res.stdout}\n{res.stderr}")
-            run = subprocess.run([str(out)], cwd=str(base), env=env, capture_output=True, text=True, timeout=30)
+            run = subprocess.run(
+                [str(out)],
+                cwd=str(base),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
             self.assertEqual(run.returncode, 0, f"bridge run failed:\n{run.stdout}\n{run.stderr}")
             self.assertIn("n3_v2_bridge_ok", run.stdout)
 
