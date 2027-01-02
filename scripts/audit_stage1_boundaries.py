@@ -39,7 +39,10 @@ BANNED_LEGACY_FILES = frozenset({
 
 def compiler_package_layer(module):
     """Map every stage1 module onto the 5-package acyclic compiler DAG (0..4)."""
-    if module.startswith(("storage/", "workspace/", "kova_syntax_")) or module in (
+    if module.startswith((
+        "storage/", "workspace/", "kova_syntax_",
+        "v2/verify_cores/", "v2/mem/", "v2/syntax/", "v2/diag/",
+    )) or module in (
         "kinds",
         "abi_flags",
         "runtime_abi",
@@ -50,10 +53,11 @@ def compiler_package_layer(module):
         "verify/proof_api",
     ):
         return 0
-    if module.startswith(("kova_hir_", "hir/", "hir_facts/")):
+    if module.startswith(("kova_hir_", "hir/", "hir_facts/", "v2/sema/", "v2/query/")):
         return 1
     if module.startswith((
         "pir/", "direct_aarch64/", "direct_common/", "direct_x86_64/", "compile_baseline/",
+        "v2/pir/", "v2/backend/",
     )) or module in (
         "direct_backend",
         "pkg/solver",

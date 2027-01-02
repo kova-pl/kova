@@ -47,6 +47,7 @@ REQUIRED_FACADES = {
     "llvm_ir_analysis",
     "obs_runtime_contract",
     "pir/hir_to_cbpir",
+    "v2/jit/mod",
 }
 
 BOUNDARY_STEP_NAME = "Enforce Stage-1 architecture boundaries"
