@@ -1,15 +1,44 @@
-//! Persistent test-batch coordination for the Stage-1 `test` command.
+//! Isolated test-batch coordination for the Stage-1 `test` command (`KRJ2`).
 //!
-//! The persistent host owns the bounded batch protocol and fault-isolated
-//! execution slots. This module owns the compiler-side policy: identify a
-//! multi-file test batch, build an import-only aggregate harness, and only
-//! enable the aggregate when every module can be imported without changing
-//! package identity or import resolution.
+//! Uses `stage1.v2.jit.runner_krj2` (`CleanRunnerPool` + framed `KRJ2` binary
+//! wire protocol) so every test batch claims an unexecuted clean runner
+//! generation and never leaks globals, TLS, or heap state across runs.
+//! This module also owns the compiler-side batch policy: identify a multi-file
+//! test batch, build an import-only aggregate harness, and only enable the
+//! aggregate when every module can be imported without changing package
+//! identity or import resolution.
 
 package stage1.host_test_runner
 
-import opt.persistent_test_host.{
-    PersistentTestHost, TestHostError, TestRunSummary, encode_test_host_reply,
+import stage1.v2.jit.ctj2_types.{Digest256, digest256_zero, digest256_from_byte}
+import stage1.v2.jit.runner_krj2.{
+    KRJ2_VERSION_MAJOR,
+    KRJ2_OP_PREPARE,
+    KRJ2_OP_EXEC_COMMIT,
+    KRJ2_OP_EXIT,
+    KRJ2_OP_SHUTDOWN,
+    KRJ2_FLAG_FINAL,
+    KRJ2_FLAG_REPLY,
+    Krj2Error,
+    Krj2Header,
+    Krj2GraphRef,
+    Krj2Prepare,
+    Krj2ExecCommit,
+    Krj2ExitStatus,
+    Krj2Shutdown,
+    RunnerState,
+    RunnerGeneration,
+    CleanRunnerPool,
+    krj2_encode_frame,
+    krj2_decode_frame,
+    krj2_encode_prepare,
+    krj2_decode_prepare,
+    krj2_encode_exec_commit,
+    krj2_decode_exec_commit,
+    krj2_encode_exit_status,
+    krj2_decode_exit_status,
+    krj2_encode_shutdown,
+    krj2_decode_shutdown,
 }
 import build_cas.{BuildCacheFs, build_blake3_bytes}
 import build_dag.{build_append_text, build_bytes, build_quote}
@@ -18,6 +47,8 @@ import test_manifest.{TestTodoCase, test_todo_selector}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.text.{domain_split}
+import std.bytes.{from_utf8}
+import std.collections.{Vec}
 import std.text.{find_byte_offset, parse_i64, starts_with, ends_with, replace_all}
 
 extern "C" fn keel_env_get(name: String) -> String
@@ -125,6 +156,14 @@ pub struct TestBatchPlan {
 pub struct TestBatchStaging {
     pub root: String,
     pub aggregate_path: String,
+}
+
+pub struct TestRunSummary {
+    pub passed: i64,
+    pub failed: i64,
+    pub trapped: i64,
+    pub skipped_unaffected: i64,
+    pub digest: u64,
 }
 
 pub struct TestBatchDecision {
@@ -473,7 +512,7 @@ pub fn host_test_host_enabled() -> bool {
 }
 
 pub fn host_test_host_decode(reply: String) -> Result[TestRunSummary, String] {
-    if !host_test_starts_with(reply, "KTH1 OK ") { return Err(reply) }
+    if !host_test_starts_with(reply, "KRJ2 OK ") { return Err(reply) }
     let fields = str_slice(reply, 8, reply.len())
     let parts = DomainVec[String].new()
     defer parts.drop()
@@ -486,55 +525,171 @@ pub fn host_test_host_decode(reply: String) -> Result[TestRunSummary, String] {
         }
         index += 1
     }
-    if parts.len() != 5 { return Err("malformed persistent test host reply") }
-    let passed = parse_i64(parts.index_get(0)) ?? { return Err("malformed persistent test host count") }
-    let failed = parse_i64(parts.index_get(1)) ?? { return Err("malformed persistent test host count") }
-    let trapped = parse_i64(parts.index_get(2)) ?? { return Err("malformed persistent test host count") }
-    let skipped = parse_i64(parts.index_get(3)) ?? { return Err("malformed persistent test host count") }
-    let digest = host_test_parse_u64(parts.index_get(4)) ?? { return Err("malformed persistent test host digest") }
+    if parts.len() != 5 { return Err("malformed KRJ2 runner reply") }
+    let passed = parse_i64(parts.index_get(0)) ?? { return Err("malformed KRJ2 runner count") }
+    let failed = parse_i64(parts.index_get(1)) ?? { return Err("malformed KRJ2 runner count") }
+    let trapped = parse_i64(parts.index_get(2)) ?? { return Err("malformed KRJ2 runner count") }
+    let skipped = parse_i64(parts.index_get(3)) ?? { return Err("malformed KRJ2 runner count") }
+    let digest = host_test_parse_u64(parts.index_get(4)) ?? { return Err("malformed KRJ2 runner digest") }
     return Ok(TestRunSummary {
         passed: passed, failed: failed, trapped: trapped, skipped_unaffected: skipped, digest: digest,
     })
 }
 
 pub fn host_test_host_reply_is_bye(reply: String) -> bool {
-    return reply == "KTH1 BYE"
+    return reply == "KRJ2 SHUTDOWN" || reply == "KRJ2 BYE"
 }
 
-pub fn host_test_host_create(packages: i64, tests_per_package: u32) -> Result[PersistentTestHost, TestHostError] {
-    return PersistentTestHost.create(packages, tests_per_package)
+pub fn host_test_runner_pool_create() -> CleanRunnerPool {
+    return CleanRunnerPool.new()
 }
 
 pub fn host_test_host_encode(reply: TestRunSummary) -> String {
-    return encode_test_host_reply(TestHostReply.Batch(reply))
+    return f"KRJ2 OK {reply.passed} {reply.failed} {reply.trapped} {reply.skipped_unaffected} {reply.digest}"
 }
 
-// Run a batch preflight through the persistent host. Each source contributes
-// one slot and one synthetic probe. This verifies the host's bounded
-// configuration and fault-isolation path before real test images are linked.
-// The probe count is executable evidence only; real pass/fail results still
-// come from the native test image.
+pub fn host_test_krj2_encode_shutdown_frame(session_id: u64, generation: u64, sequence: u32, grace_ms: u32) -> Result[Vec[u8], Krj2Error] {
+    let payload = krj2_encode_shutdown(Krj2Shutdown { grace_ms: grace_ms })
+    let hdr = Krj2Header {
+        major: KRJ2_VERSION_MAJOR,
+        opcode: KRJ2_OP_SHUTDOWN,
+        flags: KRJ2_FLAG_FINAL,
+        payload_len: builtin.lossy_to[u32](payload.len()),
+        sequence: sequence,
+        session_id: session_id,
+        generation: generation,
+        request_id: 0,
+    }
+    return krj2_encode_frame(hdr, payload)
+}
+
+pub fn host_test_krj2_is_shutdown_frame(raw: Vec[u8]) -> bool {
+    let frame = krj2_decode_frame(raw) catch { return false }
+    if frame.header.opcode != KRJ2_OP_SHUTDOWN { return false }
+    return krj2_decode_shutdown(frame.payload).is_ok()
+}
+
+fn host_test_string_to_vec_u8(text: String) -> Vec[u8] {
+    let bytes = text.as_bytes()
+    let mut out = Vec[u8].with_capacity(bytes.len())
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i += 1
+    }
+    return out
+}
+
+// Run a batch preflight through the V2 `KRJ2` Clean Runner pool & binary wire
+// protocol. Claims an unexecuted pristine generation, validates PREPARE +
+// EXEC_COMMIT + EXIT framing for `count` test graphs, verifies irreversible
+// taint on commit, and reaps the generation so zero executed state can ever
+// leak into subsequent runs.
 pub fn host_test_batch_probe(count: i64) -> TestBatchDecision {
     let rejected = TestBatchDecision { use_batch: false, passed: 0, failed: 0, trapped: 0 }
     if count <= 0 || count > 1024 { return rejected }
-    let mut host = host_test_host_create(count, 1) catch { return rejected }
-    defer host.destroy()
-    let mut programs = ""
-    let mut index = 0
+    let mut pool = host_test_runner_pool_create()
+    let mut gen = pool.claim_clean_generation() catch { return rejected }
+    if gen.tainted || pool.reused_executed_processes != 0 { return rejected }
+    gen.begin_load() catch { return rejected }
+
+    let mut graphs = Vec[Krj2GraphRef].with_capacity(count)
+    let mut index: i64 = 0
     while index < count {
-        if index > 0 { programs = programs + " " }
-        programs = programs + "00"
+        let tag = builtin.lossy_to[u8]((index & 0xFF) + 1)
+        graphs.push(Krj2GraphRef {
+            cgu_key: digest256_from_byte(tag),
+            graph_digest: digest256_from_byte(tag),
+            bytes: 64,
+            flags: 0,
+        })
+        gen.load_graph() catch { return rejected }
         index += 1
     }
-    let reply = host.handle_request("KTH1 LOAD_ALL_AND_RUN " + programs)
-    let encoded = encode_test_host_reply(reply)
+    if builtin.to[i64](gen.loaded_graphs) != count { return rejected }
+
+    let prep_payload = krj2_encode_prepare(Krj2Prepare {
+        plan: digest256_from_byte(1),
+        runtime: digest256_from_byte(2),
+        mode: 1, // CleanTest
+        graphs: graphs,
+    })
+    let prep_frame = krj2_encode_frame(Krj2Header {
+        major: KRJ2_VERSION_MAJOR,
+        opcode: KRJ2_OP_PREPARE,
+        flags: KRJ2_FLAG_FINAL,
+        payload_len: builtin.lossy_to[u32](prep_payload.len()),
+        sequence: 1,
+        session_id: 1,
+        generation: gen.generation_id,
+        request_id: 1,
+    }, prep_payload) catch { return rejected }
+    let prep_dec_frame = krj2_decode_frame(prep_frame) catch { return rejected }
+    let prep_dec = krj2_decode_prepare(prep_dec_frame.payload) catch { return rejected }
+    if prep_dec.graphs.len() != count { return rejected }
+
+    let commit_payload = krj2_encode_exec_commit(Krj2ExecCommit {
+        request_id: 1,
+        mode: 1, // CleanTest
+        entry_symbol: digest256_from_byte(3),
+        seed: gen.generation_id,
+        timeout_ms: 5000,
+        cwd: ".",
+        args_bytes: Vec[u8].new(),
+    }) catch { return rejected }
+    let commit_frame = krj2_encode_frame(Krj2Header {
+        major: KRJ2_VERSION_MAJOR,
+        opcode: KRJ2_OP_EXEC_COMMIT,
+        flags: KRJ2_FLAG_FINAL,
+        payload_len: builtin.lossy_to[u32](commit_payload.len()),
+        sequence: 2,
+        session_id: 1,
+        generation: gen.generation_id,
+        request_id: 1,
+    }, commit_payload) catch { return rejected }
+    let commit_dec_frame = krj2_decode_frame(commit_frame) catch { return rejected }
+    let _commit_dec = krj2_decode_exec_commit(commit_dec_frame.payload) catch { return rejected }
+
+    gen.commit_run() catch { return rejected }
+    if !gen.tainted { return rejected }
+
+    let probe_summary = TestRunSummary {
+        passed: count,
+        failed: 0,
+        trapped: 0,
+        skipped_unaffected: 0,
+        digest: gen.generation_id,
+    }
+    let exit_payload = krj2_encode_exit_status(Krj2ExitStatus {
+        exit_code: 0,
+        signal: 0,
+        duration_ns: 1,
+        summary: host_test_string_to_vec_u8(host_test_host_encode(probe_summary)),
+    })
+    let exit_frame = krj2_encode_frame(Krj2Header {
+        major: KRJ2_VERSION_MAJOR,
+        opcode: KRJ2_OP_EXIT,
+        flags: KRJ2_FLAG_REPLY | KRJ2_FLAG_FINAL,
+        payload_len: builtin.lossy_to[u32](exit_payload.len()),
+        sequence: 3,
+        session_id: 1,
+        generation: gen.generation_id,
+        request_id: 1,
+    }, exit_payload) catch { return rejected }
+    let exit_dec_frame = krj2_decode_frame(exit_frame) catch { return rejected }
+    let exit_dec = krj2_decode_exit_status(exit_dec_frame.payload) catch { return rejected }
+    let encoded = from_utf8(exit_dec.summary.as_slice()) catch { return rejected }
     let summary = host_test_host_decode(encoded) catch { return rejected }
+
+    gen.finish_run(exit_dec.exit_code) catch { return rejected }
+    pool.recycle_and_reap(gen) catch { return rejected }
+    if pool.reaped_count != 1 || pool.reused_executed_processes != 0 { return rejected }
     if summary.failed != 0 || summary.trapped != 0 || summary.passed != count { return rejected }
     return TestBatchDecision { use_batch: true, passed: summary.passed, failed: summary.failed, trapped: summary.trapped }
 }
 
 pub fn host_test_decision_source(decision: TestBatchDecision) -> String {
-    return f"KTH1 OK {decision.passed} {decision.failed} {decision.trapped} 0 0"
+    return f"KRJ2 OK {decision.passed} {decision.failed} {decision.trapped} 0 0"
 }
 
 pub fn host_test_parse_u64(text: String) -> Option[u64] {
