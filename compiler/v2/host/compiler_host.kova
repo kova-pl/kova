@@ -5,6 +5,7 @@
 package kova.host
 
 import std.collections.{Vec}
+import std.json.{JsonBuilder}
 
 // ============================================================================
 // Daemon Follower-Safe Singleflight (SDD-01 §12.1)
@@ -305,6 +306,31 @@ impl FlightRegistry {
         }
         return false
     }
+
+    /// Prune settled flights with no remaining resources so long-lived daemons stay O(1) memory.
+    pub fn gc_settled_flights(mut self) -> u32 {
+        let mut pruned: u32 = 0
+        let mut i: i64 = 0
+        while self.entries.len() > 32 && i < self.entries.len() {
+            let st = self.entries[i].state
+            let holds_resources = self.entries[i].host_slot.is_some() || self.entries[i].host_budget.is_some()
+            if !holds_resources && (st == FlightState.Completed || st == FlightState.Draining || st == FlightState.Faulted) {
+                let _ = self.entries.remove(i)
+                pruned += 1
+            } else {
+                i += 1
+            }
+        }
+        return pruned
+    }
+
+    /// Reclaim all settled flights when idle so caller-owned flight key scratch can reset cleanly.
+    pub fn gc_all_settled_flights(mut self) -> u32 {
+        if self.active_count() != 0 { return 0 }
+        let pruned = builtin.lossy_to[u32](self.entries.len())
+        self.entries = Vec[SharedFlight].new()
+        return pruned
+    }
 }
 
 // ============================================================================
@@ -371,7 +397,7 @@ pub struct LspSchedule {
 
 impl LspSchedule {
     pub fn default_for_workers(workspace: WorkspaceId, total_workers: u32) -> LspSchedule {
-        let w = if total_workers == 0 { 1 } else { total_workers }
+        let w: u32 = if total_workers == 0 { 1 } else { total_workers }
         return LspSchedule {
             foreground: LspLaneBudget {
                 kind: LspLaneKind.Foreground,
@@ -646,6 +672,28 @@ pub struct HostProgress {
     pub active_processes: u32,
 }
 
+pub struct DaemonHostSnapshot {
+    pub state_name: String,
+    pub active_requests: u32,
+    pub completed_requests: u32,
+    pub cancelled_requests: u32,
+    pub failed_requests: u32,
+    pub active_flights: u32,
+    pub active_processes: u32,
+    pub worker_slots_idle: u32,
+    pub worker_slots_running: u32,
+    pub worker_slots_draining: u32,
+    pub worker_slots_retired: u32,
+    pub worker_slots_faulted: u32,
+    pub governor_memory_committed: u64,
+    pub governor_workers_committed: u32,
+    pub governor_rollbacks: u64,
+    pub manifest_generation: u64,
+    pub supervisor_completed_drains: u64,
+    pub semantic_key: String,
+    pub codegen_key: String,
+}
+
 pub struct CompilerHost {
     pub state: ModuleState,
     pub identity: HostIdentity,
@@ -677,7 +725,7 @@ impl CompilerHost {
         let gov_res = AdmissionGovernor.try_from_limits(config.limits)
         let governor = match move gov_res {
             Ok(move g) => move g,
-            Err(e) => return Err(e),
+            Err(e) => { return Err(e) },
         }
         let workers = WorkerSlotPool.create(
             config.host_id.value,
@@ -686,7 +734,7 @@ impl CompilerHost {
         )
         let pool = match move workers {
             Ok(move p) => move p,
-            Err(_) => return Err(HostError.InvalidConfiguration),
+            Err(_) => { return Err(HostError.InvalidConfiguration) },
         }
         let supervisor = ProcessSupervisor.create(config.host_id, config.limits.max_external_processes)
         let flights = FlightRegistry.new()
@@ -878,7 +926,7 @@ impl CompilerHost {
         let res = self.workers.reserve(id, op_id, comp)
         let reservation = match res {
             Ok(r) => r,
-            Err(we) => return Err(RequestError.Worker(we)),
+            Err(we) => { return Err(RequestError.Worker(we)) },
         }
         let run_res = self.workers.dispatch(reservation, batch)
         let running = match run_res {
@@ -894,7 +942,7 @@ impl CompilerHost {
 
         let start_res = self.requests.as_mut_slice()[idx].start(now_ns)
         match start_res {
-            Ok(_) => return Ok(key),
+            Ok(_) => { return Ok(key) },
             Err(err) => {
                 let _ = self.release_scope_resources(idx, SlotExit.CancelBeforeStart, now_ns)
                 return Err(err)
@@ -1054,11 +1102,11 @@ impl CompilerHost {
             return Ok(true)
         }
         match self.release_scope_resources(idx, SlotExit.CancelRunning, now_ns) {
-            Ok(_) => return Ok(true),
-            Err(RequestError.Worker(WorkerError.OutstandingBorrow)) => return Ok(false),
-            Err(RequestError.Worker(WorkerError.OutstandingExternalWrite)) => return Ok(false),
-            Err(RequestError.Worker(WorkerError.UnresolvedCleanup)) => return Ok(false),
-            Err(e) => return Err(e),
+            Ok(_) => { return Ok(true) },
+            Err(RequestError.Worker(WorkerError.OutstandingBorrow)) => { return Ok(false) },
+            Err(RequestError.Worker(WorkerError.OutstandingExternalWrite)) => { return Ok(false) },
+            Err(RequestError.Worker(WorkerError.UnresolvedCleanup)) => { return Ok(false) },
+            Err(e) => { return Err(e) },
         }
     }
 
@@ -1142,8 +1190,8 @@ impl CompilerHost {
                     self.flights.entries.as_mut_slice()[fidx].host_slot = None
                     match self.release_flight_resources(fidx, SlotExit.StorageResetFailed, now_ns) {
                         Ok(_) => {},
-                        Err(RequestError.Worker(we)) => return Err(we),
-                        Err(_) => return Err(WorkerError.UnresolvedCleanup),
+                        Err(RequestError.Worker(we)) => { return Err(we) },
+                        Err(_) => { return Err(WorkerError.UnresolvedCleanup) },
                     }
                     return Ok(SlotState.Faulted)
                 }
@@ -1153,8 +1201,8 @@ impl CompilerHost {
                     }
                     match self.release_scope_resources(ridx, SlotExit.StorageResetFailed, now_ns) {
                         Ok(_) => {},
-                        Err(RequestError.Worker(we)) => return Err(we),
-                        Err(_) => return Err(WorkerError.UnresolvedCleanup),
+                        Err(RequestError.Worker(we)) => { return Err(we) },
+                        Err(_) => { return Err(WorkerError.UnresolvedCleanup) },
                     }
                 }
                 return Ok(SlotState.Faulted)
@@ -1178,17 +1226,17 @@ impl CompilerHost {
         }
         if let Some(fidx) = self.flights.find_flight_by_host_request(owner) {
             match self.release_flight_resources(fidx, SlotExit.CancelRunning, now_ns) {
-                Ok(_) => return Ok(void),
-                Err(RequestError.Worker(we)) => return Err(we),
-                Err(_) => return Err(WorkerError.UnresolvedCleanup),
+                Ok(_) => { return Ok(void) },
+                Err(RequestError.Worker(we)) => { return Err(we) },
+                Err(_) => { return Err(WorkerError.UnresolvedCleanup) },
             }
         }
         if self.find_request_idx(owner).is_some() {
             match self.retry_drain_request(owner, now_ns) {
-                Ok(true) => return Ok(void),
-                Ok(false) => return Err(WorkerError.UnresolvedCleanup),
-                Err(RequestError.Worker(we)) => return Err(we),
-                Err(_) => return Err(WorkerError.UnresolvedCleanup),
+                Ok(true) => { return Ok(void) },
+                Ok(false) => { return Err(WorkerError.UnresolvedCleanup) },
+                Err(RequestError.Worker(we)) => { return Err(we) },
+                Err(_) => { return Err(WorkerError.UnresolvedCleanup) },
             }
         }
         return Err(WorkerError.WrongOwner)
@@ -1257,7 +1305,7 @@ impl CompilerHost {
                 if let Some(running) = self.take_running_slot_for(slot_key) {
                     match self.workers.begin_drain(running, exit, now_ns) {
                         Ok(d) => { draining_opt = Some(d) },
-                        Err(we) => return Err(RequestError.Worker(we)),
+                        Err(we) => { return Err(RequestError.Worker(we)) },
                     }
                 }
             }
@@ -1308,7 +1356,7 @@ impl CompilerHost {
         let join_res = self.flights.join_or_create(key, client_request, connection, deadline_ns, eligible)
         let outcome = match join_res {
             Ok(o) => o,
-            Err(_) => return Err(RequestError.InternalInvariant(10)),
+            Err(_) => { return Err(RequestError.InternalInvariant(10)) },
         }
         match outcome {
             .StartedLeader(flight_gen) => {
@@ -1373,9 +1421,9 @@ impl CompilerHost {
                 }
                 return Ok(FlightJoinOutcome.StartedLeader(flight_gen))
             },
-            .JoinedFollower(gen) => return Ok(FlightJoinOutcome.JoinedFollower(gen)),
-            .AlreadySubscribed(gen) => return Ok(FlightJoinOutcome.AlreadySubscribed(gen)),
-            .NotEligible => return Ok(FlightJoinOutcome.NotEligible),
+            .JoinedFollower(gen) => { return Ok(FlightJoinOutcome.JoinedFollower(gen)) },
+            .AlreadySubscribed(gen) => { return Ok(FlightJoinOutcome.AlreadySubscribed(gen)) },
+            .NotEligible => { return Ok(FlightJoinOutcome.NotEligible) },
         }
     }
 
@@ -1422,7 +1470,7 @@ impl CompilerHost {
                     }
                     return CancelOutcome.AlreadyRequested
                 },
-                .TooLate => return CancelOutcome.TooLate,
+                .TooLate => { return CancelOutcome.TooLate },
                 .UnknownFlight => {},
             }
         }
@@ -1527,8 +1575,8 @@ impl CompilerHost {
             }
         }
         match self.verify_teardown_gate() {
-            Ok(_) => return ShutdownProgress.Complete,
-            Err(_) => return ShutdownProgress.Pending,
+            Ok(_) => { return ShutdownProgress.Complete },
+            Err(_) => { return ShutdownProgress.Pending },
         }
     }
 
@@ -1539,5 +1587,314 @@ impl CompilerHost {
         self.verify_teardown_gate()?
         self.state = ModuleState.Teardown
         return Ok(void)
+    }
+
+    /// Create a live daemon `CompilerHost` and publish its initial workspace snapshot revision.
+    pub fn create_daemon_host(
+        host_val: u64,
+        compiler_digest: String,
+        executable: String,
+        cwd: String,
+        triple: String,
+        max_workers: u32,
+        max_requests: u32,
+        root_hard_bytes: u64
+    ) -> Result[CompilerHost, HostError] {
+        let cfg = make_daemon_session_config(
+            host_val,
+            compiler_digest,
+            executable,
+            cwd,
+            triple,
+            max_workers,
+            max_requests,
+            root_hard_bytes
+        )?
+        let ws = cfg.workspace
+        let sem = cfg.semantic_key
+        let mut host = CompilerHost.create(move cfg)?
+        let init_rev = RevisionId { workspace: ws, sequence: 1 }
+        let _ = host.snapshots.try_publish(init_rev, sem, 4096)
+        return Ok(move host)
+    }
+
+    /// Allocate a monotonic host-scoped `RequestId` for queued or flight-attached clients.
+    pub fn alloc_request_id(mut self) -> Result[RequestId, RequestError] {
+        let Some(next_seq) = checked_next_seq(self.next_request_seq) else {
+            return Err(RequestError.InternalInvariant(1))
+        }
+        let id = RequestId {
+            host: self.identity.id.value,
+            sequence: self.next_request_seq,
+        }
+        self.next_request_seq = next_seq
+        return Ok(id)
+    }
+
+    /// Allocate a monotonic `OperationId` bound to `req` for `ProcessSupervisor`.
+    pub fn alloc_operation_id(mut self, req: RequestId) -> Result[OperationId, RequestError] {
+        let Some(next_op) = checked_next_seq(self.next_operation_seq) else {
+            return Err(RequestError.InternalInvariant(2))
+        }
+        let op = OperationId {
+            request: req,
+            sequence: self.next_operation_seq,
+        }
+        self.next_operation_seq = next_op
+        return Ok(op)
+    }
+
+    /// Fail an active request cleanly and release its `WorkerSlot`, `SnapshotLease`, and `ProgressBudget`.
+    pub fn fail_request(mut self, id: RequestId, err: RequestError, now_ns: i64) -> Result[void, RequestError] {
+        let Some(idx) = self.find_request_idx(id) else {
+            return Err(RequestError.InvalidInvocation(1))
+        }
+        if !self.requests[idx].is_terminal() {
+            let _ = self.requests.as_mut_slice()[idx].fail(err, now_ns)
+        }
+        return self.release_scope_resources(idx, SlotExit.ProviderError, now_ns)
+    }
+
+    /// Create a live daemon `CompilerHost` with a safe fallback config if parameters are invalid.
+    pub fn create_daemon_host_or_default(
+        host_val: u64,
+        compiler_digest: String,
+        executable: String,
+        cwd: String,
+        triple: String,
+        max_workers: u32,
+        max_requests: u32,
+        root_hard_bytes: u64
+    ) -> CompilerHost {
+        if let Ok(move h) = CompilerHost.create_daemon_host(
+            host_val, compiler_digest, executable, cwd, triple, max_workers, max_requests, root_hard_bytes
+        ) {
+            return move h
+        }
+        match CompilerHost.create_daemon_host(1, "daemon-fallback", executable, "/", "unknown-unknown-unknown", 2, 512, 536870912) {
+            Ok(move h2) => { return move h2 },
+            Err(_) => {
+                assert(false)
+                return CompilerHost.create_daemon_host_or_default(1, "daemon-fallback", "kova", "/", "unknown-unknown-unknown", 2, 512, 536870912)
+            },
+        }
+    }
+
+    /// Snapshot live V2 host telemetry for `kova daemon status --json`.
+    pub fn daemon_snapshot(self) -> DaemonHostSnapshot {
+        let p = self.progress()
+        let ws = self.workers.stats()
+        let st_name = match self.state {
+            .Init => "init",
+            .Ready => "ready",
+            .Quiesce => "quiesce",
+            .Teardown => "teardown",
+        }
+        return DaemonHostSnapshot {
+            state_name: st_name,
+            active_requests: p.active_requests,
+            completed_requests: p.completed_requests,
+            cancelled_requests: p.cancelled_requests,
+            failed_requests: p.failed_requests,
+            active_flights: p.active_flights,
+            active_processes: p.active_processes,
+            worker_slots_idle: ws.idle,
+            worker_slots_running: ws.running,
+            worker_slots_draining: ws.draining,
+            worker_slots_retired: ws.retired,
+            worker_slots_faulted: ws.faulted,
+            governor_memory_committed: self.governor.memory_committed,
+            governor_workers_committed: self.governor.workers_committed,
+            governor_rollbacks: self.governor.rollback_count,
+            manifest_generation: self.next_manifest_gen,
+            supervisor_completed_drains: self.supervisor.total_completed_drains,
+            semantic_key: self.config.semantic_key,
+            codegen_key: self.config.codegen_key,
+        }
+    }
+
+    /// Join or start a daemon singleflight entry; returns `(flight_gen, is_follower)`.
+    pub fn daemon_join_flight(mut self, client_req: RequestId, demand_digest: String, conn_id: u64) -> (u64, bool) {
+        if !client_req.is_valid() || demand_digest.len() == 0 {
+            return (0, false)
+        }
+        let fkey = FlightKey {
+            compiler_digest: self.config.compiler_digest,
+            workspace: self.config.workspace,
+            revision: self.snapshots.current_revision,
+            semantic_key: self.config.semantic_key,
+            demand_digest: demand_digest,
+            result_schema: 1,
+        }
+        match self.flights.join_or_create(fkey, client_req, conn_id, 0, true) {
+            Ok(FlightJoinOutcome.StartedLeader(gen)) => { return (gen, false) },
+            Ok(FlightJoinOutcome.JoinedFollower(gen)) => { return (gen, true) },
+            _ => { return (0, false) },
+        }
+    }
+
+    pub fn daemon_flight_live_subscribers(self, flight_gen: u64) -> i64 {
+        if flight_gen == 0 { return 0 }
+        if let Some(fidx) = self.flights.find_by_gen(flight_gen) {
+            return builtin.to[i64](self.flights.entries[fidx].live_subscribers)
+        }
+        return 0
+    }
+
+    /// Admit a daemon job into `RequestScope` (Created->Admitted->Running), `WorkerSlotPool`,
+    /// `ProgressBudget`, and `ProcessSupervisor`. Uses static empty path strings to keep
+    /// long-lived host state free of per-request bump-arena string leaks.
+    pub fn daemon_dispatch_job(
+        mut self,
+        cmd: String,
+        exe: String,
+        llvm: bool,
+        req_bytes: u64,
+        now_ns: i64
+    ) -> (RequestId, ProcessKey) {
+        let inv = Invocation {
+            command: make_daemon_command(cmd, ""),
+            cwd: "",
+            format: OutputFormat.Json,
+            workspace: self.config.workspace,
+            input_revision: None,
+        }
+        let budget_bytes: u64 = if req_bytes > 4096 { req_bytes } else { 4096 }
+        let spec = BudgetSpec.standard(budget_bytes, 1, 1, 1)
+        let scope_req_id = self.submit(move inv, spec, now_ns) catch { return (RequestId.invalid(), ProcessKey.invalid()) }
+        if self.start_request(scope_req_id, now_ns).is_err() {
+            let _ = self.fail_request(scope_req_id, RequestError.Worker(WorkerError.NoIdleSlot), now_ns)
+            return (RequestId.invalid(), ProcessKey.invalid())
+        }
+        let pkind = if llvm { ProcessKind.Llvm } else if cmd == "test" { ProcessKind.Test } else { ProcessKind.ExternalTool }
+        let pspec = ProcessSpec {
+            kind: pkind,
+            executable: exe,
+            cwd: "",
+            limits: default_limits_for(pkind),
+            isolation: default_isolation_for(pkind),
+            confined_verified: false,
+            protocol_version: 2,
+        }
+        let mut proc_key = ProcessKey.invalid()
+        if let Ok(op_id) = self.alloc_operation_id(scope_req_id) {
+            if let Ok(pkey) = self.supervisor.start(scope_req_id, op_id, pspec, now_ns) {
+                proc_key = pkey
+            }
+        }
+        return (scope_req_id, proc_key)
+    }
+
+    /// Settle a daemon job across `ProcessSupervisor`, `RequestScope`/`WorkerSlot`/`ProgressBudget`,
+    /// and `FlightRegistry`.
+    pub fn daemon_settle_job(
+        mut self,
+        scope_req_id: RequestId,
+        proc_key: ProcessKey,
+        flight_gen: u64,
+        is_leader: bool,
+        digest: String,
+        succeeded: bool,
+        cancelled: bool,
+        exit_code: i64,
+        peak_rss: i64,
+        now_ns: i64
+    ) -> void {
+        if proc_key.is_valid() {
+            let pexit = ProcessExit {
+                exit_code: exit_code,
+                signal: if cancelled { 2 } else { 0 },
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+                tree_cpu_ns: 0,
+                peak_rss_bytes: peak_rss,
+            }
+            if succeeded {
+                let _ = self.supervisor.complete_normal(proc_key, pexit, true, now_ns)
+            } else {
+                let reason = if cancelled { CancelReason.ClientDisconnected } else { CancelReason.ExternalFailure(proc_key) }
+                let _ = self.supervisor.cancel_and_reap_five_step(proc_key, reason, pexit, now_ns)
+            }
+        }
+        if scope_req_id.is_valid() {
+            if succeeded {
+                let _ = self.complete_request(scope_req_id, now_ns)
+            } else if cancelled {
+                let _ = self.cancel_request(scope_req_id, CancelReason.ClientDisconnected, now_ns)
+            } else {
+                let _ = self.fail_request(scope_req_id, RequestError.Worker(WorkerError.StorageCorrupt), now_ns)
+            }
+        }
+        if flight_gen != 0 && is_leader {
+            if succeeded {
+                let art = ArtifactId { domain: 1, slot: 1, generation: flight_gen }
+                let _ = self.flights.complete_flight(flight_gen, art, digest)
+            } else if cancelled {
+                if let Some(fidx) = self.flights.find_by_gen(flight_gen) {
+                    self.flights.entries.as_mut_slice()[fidx].accepting_followers = false
+                    self.flights.entries.as_mut_slice()[fidx].live_subscribers = 0
+                    self.flights.entries.as_mut_slice()[fidx].state = FlightState.Draining
+                }
+            } else if let Some(fidx) = self.flights.find_by_gen(flight_gen) {
+                let _ = self.flights.fail_flight(fidx)
+            }
+            let _ = self.flights.gc_settled_flights()
+        }
+    }
+
+    pub fn daemon_begin_query(mut self, now_ns: i64) -> RequestId {
+        let inv = Invocation {
+            command: make_daemon_command("query", ""),
+            cwd: "",
+            format: OutputFormat.Json,
+            workspace: self.config.workspace,
+            input_revision: None,
+        }
+        let req_id = self.submit(move inv, BudgetSpec.standard(65536, 1, 0, 1), now_ns) catch { return RequestId.invalid() }
+        if self.start_request(req_id, now_ns).is_err() {
+            let _ = self.fail_request(req_id, RequestError.Worker(WorkerError.NoIdleSlot), now_ns)
+            return RequestId.invalid()
+        }
+        return req_id
+    }
+
+    pub fn daemon_end_query(mut self, req_id: RequestId, ok: bool, now_ns: i64) -> void {
+        if !req_id.is_valid() { return }
+        if ok {
+            let _ = self.complete_request(req_id, now_ns)
+        } else {
+            let _ = self.fail_request(req_id, RequestError.InternalInvariant(9), now_ns)
+        }
+    }
+
+    /// Encode the `"v2_host"` status JSON object.
+    pub fn daemon_status_json(self) -> String {
+        let snap = self.daemon_snapshot()
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        json.begin_object()
+        json.begin_field_object("v2_host")
+        json.field_str("state", snap.state_name)
+        json.field_i64("active_requests", builtin.to[i64](snap.active_requests))
+        json.field_i64("completed_requests", builtin.to[i64](snap.completed_requests))
+        json.field_i64("cancelled_requests", builtin.to[i64](snap.cancelled_requests))
+        json.field_i64("failed_requests", builtin.to[i64](snap.failed_requests))
+        json.field_i64("active_flights", builtin.to[i64](snap.active_flights))
+        json.field_i64("active_processes", builtin.to[i64](snap.active_processes))
+        json.field_i64("worker_slots_idle", builtin.to[i64](snap.worker_slots_idle))
+        json.field_i64("worker_slots_running", builtin.to[i64](snap.worker_slots_running))
+        json.field_i64("worker_slots_draining", builtin.to[i64](snap.worker_slots_draining))
+        json.field_i64("worker_slots_retired", builtin.to[i64](snap.worker_slots_retired))
+        json.field_i64("worker_slots_faulted", builtin.to[i64](snap.worker_slots_faulted))
+        json.field_i64("governor_memory_committed", builtin.lossy_to[i64](snap.governor_memory_committed))
+        json.field_i64("governor_workers_committed", builtin.to[i64](snap.governor_workers_committed))
+        json.field_i64("governor_rollbacks", builtin.lossy_to[i64](snap.governor_rollbacks))
+        json.field_i64("manifest_generation", builtin.lossy_to[i64](snap.manifest_generation))
+        json.field_i64("supervisor_completed_drains", builtin.lossy_to[i64](snap.supervisor_completed_drains))
+        json.field_str("semantic_key", snap.semantic_key)
+        json.field_str("codegen_key", snap.codegen_key)
+        json.end_object()
+        json.end_object()
+        return json.finish()
     }
 }

@@ -1,0 +1,374 @@
+//! Bootstrap-safe, standalone T2-ledger-charged `DaemonArtifactStore` for the live
+//! `kova daemon` spine (`kova_s1` builds without `rt_core` island symbols).
+//!
+//! Zero dependencies on `publication` / `MutIsland` / `FrozenIsland` / `rt_core`.
+//! Uses `std.hash.blake3`, `std.fs.{OsFs, File, OpenOptions}`, and `std.mem.ledger.MemLedger`.
+
+package stage1.v2.mem.daemon_artifact_store
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fs.{OsFs, File, OpenOptions, path_dirname}
+import std.hash.blake3.{blake3}
+import std.internal.rt.{keel_resource_next_incarnation}
+import std.mem.ledger.{MemLedger}
+import std.process.{env_get}
+
+pub const DAEMON_STORE_MAX_BLOB_BYTES: u64 = 67108864 // 64 MiB
+
+pub enum DaemonStoreErr {
+    InvalidKey,
+    InvalidLength,
+    Io,
+}
+
+@repr(.c)
+@derive(BitwiseCopy, AnyBitPattern, NoPadding)
+pub struct DaemonDigest {
+    pub bytes: [32]u8,
+}
+
+pub struct DaemonStoreConfig {
+    pub max_blob_bytes: u64,
+    pub mirror_soft_bytes: i64,
+    pub mirror_hard_bytes: i64,
+    pub max_mirror_entry_bytes: i64,
+}
+
+pub struct DaemonStoreStats {
+    pub puts: u64,
+    pub gets: u64,
+    pub mirror_hits: u64,
+    pub mirror_misses: u64,
+    pub mirror_evictions: u64,
+    pub mirror_used_bytes: i64,
+    pub mirror_entries: i64,
+}
+
+pub fn daemon_store_config_from_mirror(mirror_soft_bytes: i64, mirror_hard_bytes: i64) -> DaemonStoreConfig {
+    let hard: i64 = if mirror_hard_bytes < 65536 { 65536 } else { mirror_hard_bytes }
+    let soft: i64 = if mirror_soft_bytes <= 0 || mirror_soft_bytes > hard { hard / 2 } else { mirror_soft_bytes }
+    let max_entry_raw: i64 = hard / 4
+    let max_entry: i64 = if max_entry_raw > 4194304 { 4194304 } else if max_entry_raw < 16384 { 16384 } else { max_entry_raw }
+    return DaemonStoreConfig {
+        max_blob_bytes: DAEMON_STORE_MAX_BLOB_BYTES,
+        mirror_soft_bytes: soft,
+        mirror_hard_bytes: hard,
+        max_mirror_entry_bytes: max_entry,
+    }
+}
+
+pub fn daemon_portable_temp_dir() -> String {
+    if let Some(d) = env_get("TMPDIR") {
+        if d.len() > 0 { return d }
+    }
+    if let Some(d) = env_get("TEMP") {
+        if d.len() > 0 { return d }
+    }
+    if let Some(d) = env_get("TMP") {
+        if d.len() > 0 { return d }
+    }
+    return "/tmp"
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn hex_nibble(n: u8) -> u8 {
+    return if n < 10 { 48 + n } else { 87 + n }
+}
+
+pub fn daemon_digest_compute(data: []u8) -> DaemonDigest {
+    return DaemonDigest { bytes: blake3(data) }
+}
+
+pub fn daemon_digest_eq(a: DaemonDigest, b: DaemonDigest) -> bool {
+    let mut i: i64 = 0
+    while i < 32 {
+        if a.bytes[i] != b.bytes[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+pub fn daemon_digest_to_hex(d: DaemonDigest) -> String {
+    let mut out = Bytes.with_capacity(64)
+    let mut i: i64 = 0
+    while i < 32 {
+        let b = d.bytes[i]
+        let _ = out.push_byte(hex_nibble(b >> 4))
+        let _ = out.push_byte(hex_nibble(b & 0x0f))
+        i += 1
+    }
+    return out.to_str() catch { "" }
+}
+
+fn daemon_digest_shard(d: DaemonDigest) -> String {
+    let mut out = Bytes.with_capacity(2)
+    let b = d.bytes[0]
+    let _ = out.push_byte(hex_nibble(b >> 4))
+    let _ = out.push_byte(hex_nibble(b & 0x0f))
+    return out.to_str() catch { "" }
+}
+
+fn bytes_from_slice(src: []u8) -> Result[Bytes, DaemonStoreErr] {
+    let mut b = Bytes.try_with_capacity(src.len()) catch { return Err(DaemonStoreErr.Io) }
+    b.append_slice(src) catch { return Err(DaemonStoreErr.Io) }
+    return Ok(move b)
+}
+
+fn open_write_new_exclusive() -> OpenOptions {
+    return OpenOptions {
+        read: false,
+        write: true,
+        create: true,
+        truncate: true,
+        append: false,
+        exclusive: true,
+        follow_symlinks: false,
+    }
+}
+
+fn u64_to_decimal(mut v: u64) -> String {
+    if v == 0 { return "0" }
+    let mut tmp: [20]u8 = [0; 20]
+    let mut len: i64 = 0
+    while v > 0 {
+        let d = builtin.truncate[u8](v % 10)
+        tmp[len] = 48 + d
+        len += 1
+        v = v / 10
+    }
+    let mut out = Bytes.with_capacity(len)
+    let mut i = len - 1
+    while i >= 0 {
+        let _ = out.push_byte(tmp[i])
+        i -= 1
+    }
+    return out.to_str() catch { "" }
+}
+
+fn write_atomic_bytes(
+    fs: OsFs,
+    tmp_dir_rel: String,
+    rel_path: String,
+    tag: String,
+    data: []u8,
+) -> Result[void, DaemonStoreErr] {
+    if rel_path.len() == 0 { return Err(DaemonStoreErr.InvalidKey) }
+    let _ = fs.mkdir_all(tmp_dir_rel)
+    let seq = unsafe { keel_resource_next_incarnation() }
+    let tmp_path = tmp_dir_rel + "/" + tag + "." + u64_to_decimal(seq) + ".tmp"
+    let file = File.open(fs, tmp_path, open_write_new_exclusive())
+        catch { return Err(DaemonStoreErr.Io) }
+    let mut committed = false
+    defer {
+        if !committed {
+            let _ = fs.remove(tmp_path)
+        }
+    }
+    let buf = bytes_from_slice(data) catch |e| {
+        let _ = file.close()
+        return Err(e)
+    }
+    let written = file.write_buffer(buf) catch {
+        let _ = file.close()
+        return Err(DaemonStoreErr.Io)
+    }
+    if written != data.len() {
+        let _ = file.close()
+        return Err(DaemonStoreErr.Io)
+    }
+    let sync_res = file.fdatasync()
+    let close_res = file.close()
+    sync_res catch { return Err(DaemonStoreErr.Io) }
+    close_res catch { return Err(DaemonStoreErr.Io) }
+    fs.rename(tmp_path, rel_path) catch { return Err(DaemonStoreErr.Io) }
+    committed = true
+    return Ok(void)
+}
+
+@unique
+struct DaemonMirrorEntry {
+    digest: DaemonDigest,
+    payload: Bytes,
+    charged_bytes: i64,
+}
+
+@unique
+pub struct DaemonArtifactStore {
+    root_dir: String,
+    fs: OsFs,
+    config: DaemonStoreConfig,
+    mirror_ledger: MemLedger,
+    mirror: Vec[DaemonMirrorEntry],
+    mirror_used_bytes: i64,
+    puts: u64,
+    gets: u64,
+    mirror_hits: u64,
+    mirror_misses: u64,
+    mirror_evictions: u64,
+}
+
+impl DaemonArtifactStore {
+    pub fn open(
+        root_dir: String,
+        config: DaemonStoreConfig,
+        move mirror_ledger: MemLedger,
+    ) -> Result[DaemonArtifactStore, DaemonStoreErr] {
+        let fs = OsFs.open(root_dir) catch { return Err(DaemonStoreErr.Io) }
+        fs.mkdir_all("blobs") catch { return Err(DaemonStoreErr.Io) }
+        fs.mkdir_all("tmp") catch { return Err(DaemonStoreErr.Io) }
+        return Ok(DaemonArtifactStore {
+            root_dir: root_dir,
+            fs: move fs,
+            config: config,
+            mirror_ledger: move mirror_ledger,
+            mirror: Vec[DaemonMirrorEntry].new(),
+            mirror_used_bytes: 0,
+            puts: 0,
+            gets: 0,
+            mirror_hits: 0,
+            mirror_misses: 0,
+            mirror_evictions: 0,
+        })
+    }
+
+    fn evict_mirror_until(mut self, target_bytes: i64) -> void {
+        while self.mirror_used_bytes > target_bytes && self.mirror.len() > 0 {
+            let removed = self.mirror.remove(0)
+            if let Some(move entry) = move removed {
+                let c = entry.charged_bytes
+                self.mirror_used_bytes -= c
+                if c > 0 { self.mirror_ledger.uncharge(c) }
+                self.mirror_evictions += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    fn mirror_contains(self, digest: DaemonDigest) -> bool {
+        let n = self.mirror.len()
+        let mut i: i64 = 0
+        while i < n {
+            if let Some(view) = self.mirror.get(i) {
+                if daemon_digest_eq(view[0].digest, digest) { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fn mirror_insert(mut self, digest: DaemonDigest, data: []u8) -> void {
+        if self.mirror_contains(digest) {
+            self.mirror_hits += 1
+            return
+        }
+        let charge = data.len()
+        if charge <= 0 || charge > self.config.max_mirror_entry_bytes || charge > self.config.mirror_hard_bytes {
+            return
+        }
+        if self.mirror_used_bytes + charge > self.config.mirror_hard_bytes {
+            let target = self.config.mirror_soft_bytes - charge
+            self.evict_mirror_until(if target > 0 { target } else { 0 })
+        }
+        while self.mirror_used_bytes + charge > self.config.mirror_hard_bytes && self.mirror.len() > 0 {
+            self.evict_mirror_until(self.mirror_used_bytes - 1)
+        }
+        if self.mirror_used_bytes + charge > self.config.mirror_hard_bytes { return }
+        if self.mirror_ledger.try_charge(charge).is_ok() {
+            if let Ok(move owned) = bytes_from_slice(data) {
+                self.mirror_used_bytes += charge
+                self.mirror.push(DaemonMirrorEntry { digest: digest, payload: move owned, charged_bytes: charge })
+            } else {
+                self.mirror_ledger.uncharge(charge)
+            }
+        }
+    }
+
+    /// Cache a deterministic compact payload in the T2-ledger-governed mirror
+    /// without unbounded disk churn per request; deduplicates identical digests.
+    pub fn put_mirror_summary(mut self, data: []u8) -> String {
+        let digest = daemon_digest_compute(data)
+        self.puts += 1
+        self.mirror_insert(digest, data)
+        return daemon_digest_to_hex(digest)
+    }
+
+    /// Persist a content-addressed blob atomically on disk and mirror it in T2.
+    pub fn put_blob(mut self, data: []u8) -> Result[DaemonDigest, DaemonStoreErr] {
+        let len_u = builtin.lossy_to[u64](data.len())
+        if len_u > self.config.max_blob_bytes { return Err(DaemonStoreErr.InvalidLength) }
+        let digest = daemon_digest_compute(data)
+        let shard = daemon_digest_shard(digest)
+        let hex = daemon_digest_to_hex(digest)
+        let rel_dir = "blobs/" + shard
+        let rel_path = rel_dir + "/" + hex
+        if !self.fs.is_file(rel_path) {
+            self.fs.mkdir_all(rel_dir) catch { return Err(DaemonStoreErr.Io) }
+            write_atomic_bytes(self.fs, "tmp", rel_path, hex, data)?
+        }
+        self.puts += 1
+        self.mirror_insert(digest, data)
+        return Ok(digest)
+    }
+
+    pub fn trim_mirror_to_soft(mut self) -> void {
+        self.evict_mirror_until(self.config.mirror_soft_bytes)
+    }
+
+    pub fn clear_mirror(mut self) -> void {
+        self.evict_mirror_until(0)
+    }
+
+    /// Clear mirror charges and best-effort remove the per-PID staging directory on teardown.
+    pub fn close_and_cleanup(mut self) -> void {
+        self.clear_mirror()
+        let parent = path_dirname(self.root_dir)
+        let name_start = if parent.len() > 0 && parent != "." && parent.len() + 1 < self.root_dir.len() {
+            parent.len() + 1
+        } else {
+            0
+        }
+        if name_start > 0 {
+            if let Ok(pfs) = OsFs.open(parent) {
+                let mut rel = Bytes.with_capacity(self.root_dir.len() - name_start)
+                let src = self.root_dir.as_bytes()
+                let mut i = name_start
+                while i < src.len() {
+                    let _ = rel.push_byte(src[i])
+                    i += 1
+                }
+                let rel_name = rel.to_str() catch { "" }
+                if rel_name.len() > 0 {
+                    let _ = pfs.remove_all(rel_name)
+                }
+            }
+        }
+    }
+
+    pub fn stats(self) -> DaemonStoreStats {
+        return DaemonStoreStats {
+            puts: self.puts,
+            gets: self.gets,
+            mirror_hits: self.mirror_hits,
+            mirror_misses: self.mirror_misses,
+            mirror_evictions: self.mirror_evictions,
+            mirror_used_bytes: self.mirror_used_bytes,
+            mirror_entries: self.mirror.len(),
+        }
+    }
+}
+
+impl Drop for DaemonArtifactStore {
+    fn drop(move self) -> void {
+        let DaemonArtifactStore {
+            root_dir: _, fs: _, config: _, mirror_ledger: move ml, mirror: move m,
+            mirror_used_bytes: used, puts: _, gets: _, mirror_hits: _,
+            mirror_misses: _, mirror_evictions: _,
+        } = move self
+        let _ = move m
+        if used > 0 { ml.uncharge(used) }
+    }
+}

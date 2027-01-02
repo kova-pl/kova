@@ -8,6 +8,7 @@ import runtime_abi
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.region.{ScopeArena}
+import stage1.v2.mem.ledger.{MemManager, MemoryTier, daemon_budget_config}
 
 extern "C" fn keel_rt_host_set_args(argc: i32, argv: i64)
 extern "C" fn keel_rt_host_daemon_set_in_server(active: i32)
@@ -109,11 +110,15 @@ pub fn daemon_worker_main(args: DomainVec[String], exe: String, digest: String,
     let argv = daemon_build_c_argv(args, storage)
     defer daemon_free_c_argv(argv, storage)
     prewarm_fn()
+    let mut worker_mem = MemManager.create(daemon_budget_config(268435456, 1)) catch { return 1 }
     while true {
         let region = ScopeArena.new_request("daemon.worker.request")
+        let charged = worker_mem.try_charge(MemoryTier.T4_WorkerScratch, 65536).is_ok()
         let keep = with (mem: region.mgr()) {
             worker_request(exe, digest, builtin.lossy_to[i32](args.len()), argv, exec_fn, reset_fn)
         }
+        if charged { worker_mem.release_charge(MemoryTier.T4_WorkerScratch, 65536) }
+        let _ = worker_mem.checkpoint_pressure()
         region.close()
         if !keep { break }
     }

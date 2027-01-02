@@ -15,6 +15,7 @@ package compiler.v2.mem.ledger
 import rt.atomic.{atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
 import std.bytes.bytesize.{ByteSize}
 import std.internal.rt.{keel_resource_next_incarnation}
+import std.json.{JsonBuilder}
 import std.mem.ledger.{MemLedger, LedgerQuota, LedgerErr, LedgerStats, PressureLevel as StdPressureLevel}
 import std.mem.pinned_buffer.{PinnedBuffer}
 
@@ -234,6 +235,71 @@ pub fn hysteresis_margin(hard: i64) -> i64 {
 @no_suspend
 fn valid_tier_limit(limit: TierLimit) -> bool {
     return limit.soft > 0 && limit.soft <= limit.high && limit.high <= limit.hard
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pressure_name(level: PressureLevel) -> String {
+    return match level {
+        .Normal => "normal",
+        .Soft => "soft",
+        .High => "high",
+        .Hard => "hard",
+    }
+}
+
+/// Build a validated five-tier `TierBudgetConfig` scaled to a daemon RSS cap.
+pub fn daemon_budget_config(max_rss_bytes: i64, worker_count: u32) -> TierBudgetConfig {
+    let min_cap: i64 = 67108864 // 64 MiB
+    let max_cap: i64 = 68719476736 // 64 GiB
+    let cap: i64 = if max_rss_bytes < min_cap {
+        min_cap
+    } else if max_rss_bytes > max_cap {
+        max_cap
+    } else {
+        max_rss_bytes
+    }
+    let workers: u32 = if worker_count == 0 { 1 } else { worker_count }
+    let t0_hard = cap / 10
+    let t1_hard = cap * 15 / 100
+    let t2_hard = cap * 45 / 100
+    let t3_hard = cap / 5
+    let t4_hard = cap / 10
+    let mirror_hard_raw = cap / 8
+    let mirror_hard = if mirror_hard_raw > 67108864 {
+        67108864
+    } else if mirror_hard_raw > t2_hard {
+        t2_hard
+    } else {
+        mirror_hard_raw
+    }
+    let mirror_soft = mirror_hard / 2
+    let cleanup_res = if DEFAULT_CLEANUP_RESERVE_BYTES < t0_hard / 2 {
+        DEFAULT_CLEANUP_RESERVE_BYTES
+    } else {
+        t0_hard / 4
+    }
+    return TierBudgetConfig {
+        root: TierLimit { soft: cap * 3 / 4, high: cap * 7 / 8, hard: cap },
+        t0: TierLimit { soft: t0_hard * 3 / 4, high: t0_hard * 7 / 8, hard: t0_hard },
+        t1: TierLimit { soft: t1_hard * 3 / 4, high: t1_hard * 7 / 8, hard: t1_hard },
+        t2: TierLimit { soft: t2_hard * 3 / 4, high: t2_hard * 7 / 8, hard: t2_hard },
+        t3: TierLimit { soft: t3_hard * 3 / 4, high: t3_hard * 7 / 8, hard: t3_hard },
+        t4: TierLimit { soft: t4_hard * 3 / 4, high: t4_hard * 7 / 8, hard: t4_hard },
+        worker_count: workers,
+        max_query_depth: 64,
+        worker_scratch_soft: t4_hard / 2,
+        worker_scratch_hard: t4_hard * 3 / 4,
+        oversized_grant_max: t3_hard / 2,
+        scratch_first_chunk: DEFAULT_SCRATCH_FIRST_CHUNK,
+        quota_quantum: DEFAULT_QUOTA_QUANTUM,
+        intern_segment_bytes: DEFAULT_INTERN_SEGMENT_BYTES,
+        mirror_soft_bytes: mirror_soft,
+        mirror_hard_bytes: mirror_hard,
+        snapshot_budget_bytes: t2_hard * 7 / 8,
+        cleanup_reserve_bytes: cleanup_res,
+    }
 }
 
 pub fn default_budget_config() -> TierBudgetConfig {
@@ -1006,6 +1072,45 @@ impl MemManager {
 
     pub fn is_admitting(self) -> bool {
         return self.admitting && !self.closed
+    }
+
+    /// Encode the `"v2_mem"` status JSON object combining five-tier telemetry and ArtifactStore stats.
+    pub fn daemon_mem_status_json(
+        self,
+        puts: u64,
+        gets: u64,
+        mirror_hits: u64,
+        mirror_evictions: u64,
+        mirror_bytes: i64,
+        mirror_entries: i64
+    ) -> String {
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        let root_st = self.root_stats()
+        let t0_st = self.tier_stats(MemoryTier.T0_HostPermanent)
+        let t1_st = self.tier_stats(MemoryTier.T1_SessionIntern)
+        let t2_st = self.tier_stats(MemoryTier.T2_QuerySnapshot)
+        let t3_st = self.tier_stats(MemoryTier.T3_RequestEphemeral)
+        let t4_st = self.tier_stats(MemoryTier.T4_WorkerScratch)
+        json.begin_object()
+        json.begin_field_object("v2_mem")
+        json.field_i64("root_used_bytes", root_st.used_bytes)
+        json.field_i64("root_hard_bytes", root_st.hard_limit_bytes)
+        json.field_str("root_pressure", pressure_name(root_st.level))
+        json.field_i64("t0_used_bytes", t0_st.used_bytes)
+        json.field_i64("t1_used_bytes", t1_st.used_bytes)
+        json.field_i64("t2_used_bytes", t2_st.used_bytes)
+        json.field_i64("t3_used_bytes", t3_st.used_bytes)
+        json.field_i64("t4_used_bytes", t4_st.used_bytes)
+        json.field_i64("artifact_store_puts", builtin.lossy_to[i64](puts))
+        json.field_i64("artifact_store_gets", builtin.lossy_to[i64](gets))
+        json.field_i64("artifact_store_mirror_hits", builtin.lossy_to[i64](mirror_hits))
+        json.field_i64("artifact_store_mirror_evictions", builtin.lossy_to[i64](mirror_evictions))
+        json.field_i64("artifact_store_mirror_bytes", mirror_bytes)
+        json.field_i64("artifact_store_mirror_entries", mirror_entries)
+        json.end_object()
+        json.end_object()
+        return json.finish()
     }
 
     pub fn shutdown(move mut self) -> Result[void, MemErr] {
