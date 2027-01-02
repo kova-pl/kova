@@ -16,6 +16,9 @@ list(FILTER _kova_job_pools EXCLUDE REGEX "^keel_stage1_compile=")
 list(APPEND _kova_job_pools "keel_stage1_compile=1")
 set_property(GLOBAL PROPERTY JOB_POOLS "${_kova_job_pools}")
 
+# Self-hosted Proof-Carrying Optimization (PCO) dogfooding & verified facts gate.
+include(cmake/KovaSelfPCO.cmake)
+
 # Keep the training collector and its Kova codec out of normal runtime links.
 if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
     set(kpgo_export_obj "${CMAKE_CURRENT_BINARY_DIR}/kpgo_export${CMAKE_C_OUTPUT_EXTENSION}")
