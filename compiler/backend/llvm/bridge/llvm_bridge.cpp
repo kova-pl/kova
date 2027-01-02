@@ -25,6 +25,7 @@
 #include <llvm/Option/OptTable.h>
 #endif
 #include <llvm/Support/CommandLine.h>
+#include <llvm/Support/CrashRecoveryContext.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/InitLLVM.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -701,10 +702,32 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
     }
     const auto t_lld_start = profile_link ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto driver = flavor == lld::Wasm ? &lld::wasm::link : native_link();
-    const bool ok = driver(argv, llvm::nulls(), llvm::errs(), /*exitEarly=*/false, /*disableOutput=*/false);
+    bool ok = false;
+    std::string lld_diag;
+    {
+        static std::mutex lld_mutex;
+        static bool lld_can_run_again = true;
+        std::lock_guard<std::mutex> lock(lld_mutex);
+        if (!lld_can_run_again)
+            return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR,
+                        "lld_poisoned: in-process LLD state cannot be reused after a prior fatal error");
+        struct CrashRecoveryGuard {
+            CrashRecoveryGuard() { llvm::CrashRecoveryContext::Enable(); }
+            ~CrashRecoveryGuard() { llvm::CrashRecoveryContext::Disable(); }
+        } crc_guard;
+        llvm::raw_string_ostream lld_err_os(lld_diag);
+        const lld::DriverDef drivers[] = {{flavor, driver}};
+        const lld::Result res = lld::lldMain(argv, llvm::nulls(), lld_err_os, drivers);
+        lld_err_os.flush();
+        if (!res.canRunAgain)
+            lld_can_run_again = false;
+        ok = (res.retCode == 0);
+    }
     const auto t_lld_end = profile_link ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const llvm::StringRef diag_msg = llvm::StringRef(lld_diag).trim();
     const auto status = ok ? KOVA_LLVM_BRIDGE_OK
-                           : fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "LLVM linker failed");
+                           : fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED,
+                                  diag_msg.empty() ? llvm::StringRef("LLVM linker failed") : diag_msg);
 #ifdef __APPLE__
     if (status == KOVA_LLVM_BRIDGE_OK && flavor == lld::Darwin && options.kind == KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
         !kova_macho_stack(options.output_path, inputs.data(), inputs.size()))

@@ -223,6 +223,10 @@ void keel_osfs_release_handle(keel_osfs_t *fs) { (void)fs; }
 keel_fs_t keel_osfs_as_fs(keel_osfs_t *fs) {
     return (keel_fs_t){fs, false, seed_read_bounded, seed_write_atomic, seed_remove_entry};
 }
+keel_io_err_t keel_osfs_write_atomic_nofsync(keel_osfs_t *fs, const char *path_ptr, size_t path_len,
+                                             const uint8_t *data, size_t len) {
+    return seed_write_atomic(fs, false, path_ptr, path_len, data, len);
+}
 keel_io_err_t keel_osfs_read_at_bytes(int64_t fs, const char *path, size_t path_len,
                                       uint64_t offset, uint8_t *out, size_t size, size_t *count) {
     if (!count) return KEEL_IO_OTHER;

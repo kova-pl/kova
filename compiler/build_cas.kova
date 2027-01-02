@@ -4,7 +4,7 @@ import std.internal.rt
 import build_dag_json
 import build_dag
 import runtime_abi
-import session_config.{compile_session_config_from_env}
+import session_config.{CompileSessionConfig, compile_session_config_from_env, compile_session_config_resolve}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.text.{domain_split}
@@ -209,6 +209,14 @@ pub fn build_cas_trace_enabled() -> bool {
     return compile_session_config_from_env().cache_trace
 }
 
+pub fn build_cas_verify_enabled(sess: CompileSessionConfig) -> bool {
+    return compile_session_config_resolve(sess).verify_cache
+}
+
+pub fn build_cas_durable_fsync() -> bool {
+    return unsafe { keel_env_get("KEEL_CAS_DURABLE_FSYNC") } == "1"
+}
+
 pub fn build_cas_trace(layer: String, root: String, hits: i64, misses: i64, key: String, hint: String) {
     if !build_cas_trace_enabled() { return }
     let mut json = JsonBuilder.create()
@@ -249,8 +257,10 @@ pub fn build_cas_put(cache: BuildCas, bytes: DomainBytes) -> Result[String, Stri
             existing.drop()
         }
         if same {
-            if unsafe { keel_fs_os_cache_sync_parent(cache.fs.handle, path) } != 0 {
-                return Err("cannot sync cache file parent " + path)
+            if build_cas_durable_fsync() {
+                if unsafe { keel_fs_os_cache_sync_parent(cache.fs.handle, path) } != 0 {
+                    return Err("cannot sync cache file parent " + path)
+                }
             }
             return Ok(digest)
         }
@@ -758,6 +768,7 @@ pub extern "C" fn keel_fs_os_open(root: String) -> i64
 pub extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 pub extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i64
 pub extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+pub extern "C" fn keel_fs_os_write_bytes_atomic_nofsync(fs: i64, path: String, bytes: i64) -> i64
 pub extern "C" fn keel_fs_os_cache_publish(fs: i64, path: String, digest: String, bytes: i64) -> i64
 pub extern "C" fn keel_fs_os_rename(fs: i64, from: String, to: String) -> i64
 pub extern "C" fn keel_fs_os_cache_sync_parent(fs: i64, path: String) -> i64
@@ -767,6 +778,7 @@ pub extern "C" fn keel_fs_os_cache_touch(fs: i64, path: String, debounce: i64)
 pub extern "C" fn keel_fs_os_cache_available(fs: i64) -> i64
 pub extern "C" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
 pub extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
+pub extern "C" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
 pub extern "C" fn keel_fs_os_last_err() -> i64
 pub extern "C" fn keel_fs_os_destroy(fs: i64)
 @repr(.c)
@@ -799,12 +811,20 @@ impl BuildCacheFs {
         unsafe { keel_fs_os_cache_touch(self.handle, path, 3600) }
     }
     pub fn publish_cache_file(self, path: String, bytes: DomainBytes) -> Result[void, String] {
-        self.mkdir_all(host_path_dirname(path))?
-        let staging_key = sha256_hex(path)
+        let parent = host_path_dirname(path)
+        if parent != "" && parent != "." && unsafe { keel_fs_os_is_dir(self.handle, parent) } == 0 {
+            self.mkdir_all(parent)?
+        }
+        let staging_key = build_blake3_hex(path)
         if unsafe { keel_fs_os_cache_publish(self.handle, path, staging_key, bytes.runtime_handle()) } != 0 {
             return Err("cannot publish cache file " + path)
         }
         return Ok(void)
+    }
+    // Single-write atomic trusted local cache publish (POSIX 0444 read-only,
+    // zero fsync barriers unless KEEL_CAS_DURABLE_FSYNC=1).
+    pub fn publish_cache_file_fast(self, path: String, bytes: DomainBytes) -> Result[void, String] {
+        return self.publish_cache_file(path, bytes)
     }
     pub fn rename_file(self, from: String, to: String) -> Result[void, String] {
         if unsafe { keel_fs_os_rename(self.handle, from, to) } != 0 {
@@ -813,13 +833,31 @@ impl BuildCacheFs {
         return Ok(void)
     }
     pub fn write_all(self, path: String, text: String) -> Result[void, String] { return self.write_atomic(path, text) }
-    pub fn write_atomic(self, path: String, text: String) -> Result[void, String] {
+    pub fn write_atomic_durable(self, path: String, text: String) -> Result[void, String] {
         if unsafe { keel_fs_os_write_atomic(self.handle, path, text) } != 0 { return Err("cannot write cache record") }
         return Ok(void)
     }
-    pub fn write_bytes_atomic(self, path: String, bytes: DomainBytes) -> Result[void, String] {
+    pub fn write_bytes_atomic_durable(self, path: String, bytes: DomainBytes) -> Result[void, String] {
         if unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, bytes.runtime_handle()) } != 0 { return Err("cannot write CAS blob") }
         return Ok(void)
+    }
+    // Atomic CSPRNG temp-file + full transfer + open-handle rename (rejecting
+    // symlinks/directories fail-closed) without per-file fsync barriers for
+    // trusted local dev cache writes; opt into fsync via KEEL_CAS_DURABLE_FSYNC=1.
+    pub fn write_bytes_handle_atomic(self, path: String, handle: i64, _length: i64) -> Result[void, String] {
+        let rc = if build_cas_durable_fsync() {
+            unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, handle) }
+        } else {
+            unsafe { keel_fs_os_write_bytes_atomic_nofsync(self.handle, path, handle) }
+        }
+        if rc != 0 { return Err("cannot write CAS blob") }
+        return Ok(void)
+    }
+    pub fn write_atomic(self, path: String, text: String) -> Result[void, String] {
+        return self.write_atomic_durable(path, text)
+    }
+    pub fn write_bytes_atomic(self, path: String, bytes: DomainBytes) -> Result[void, String] {
+        return self.write_bytes_handle_atomic(path, bytes.runtime_handle(), bytes.len())
     }
     pub fn read_to_string(self, path: String, limit: i64) -> Result[String, String] { let text = unsafe { keel_fs_os_read_string(self.handle, path, limit) }
         if unsafe { keel_fs_os_last_err() } != 0 { return Err("cannot read cache record") }
