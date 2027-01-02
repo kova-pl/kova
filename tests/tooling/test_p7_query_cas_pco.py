@@ -78,7 +78,7 @@ class TrackP7StructureAndParity(unittest.TestCase):
         cas = (COMPILER / "kova_query_build_cas.kova").read_text()
         fn = extract_fn(llvm_lower, "lil_cgu_lower_profiled_with_analysis")
         self.assertIn("lil_check_link_abi(", fn)
-        self.assertIn("if analysis_addr != 0", fn)
+        self.assertIn("if use_analysis_addr != 0", fn)
         self.assertIn("build_cgu_analysis(", fn)
         emit_fn = extract_fn(cas, "qbuild_emit_one_shard_object_with_lifetime")
         self.assertIn("qbuild_pkg_lifetime_get_analysis(", emit_fn)
@@ -161,7 +161,7 @@ class TrackP7StructureAndParity(unittest.TestCase):
         self.assertIn("st.inode != 0", pub_fn)
         self.assertLess(pub_fn.index("query_stat_file(stage_full)"), pub_fn.index("fs.rename_file(stage_rel, rel)"))
 
-        link_fp = extract_fn(qbuild, "qbuild_link_fingerprint")
+        link_fp = extract_fn(qbuild, "qbuild_link_fingerprint_reloc")
         self.assertIn("qbuild_object_digest_matches(", link_fp)
         # R2 #3: digest reuse is bound to (expected_path, device, inode, size, mtime_ns)
         # with inode != 0 and MUST NOT require ctime_ns (POSIX rename updates ctime_ns).
@@ -363,13 +363,16 @@ class TrackP7EndToEnd(unittest.TestCase):
             self.assertEqual(r1.returncode, 0, r1.stderr[-3000:])
             self.assertEqual(subprocess.run([str(exe)], timeout=15).returncode, 0)
 
-            # Corrupt CAS blob payloads on disk; rebuild must repair cleanly.
-            cas_files = [p for p in cache.rglob("*") if p.is_file() and "/cas/" in str(p).replace("\\", "/")]
-            self.assertGreater(len(cas_files), 0, f"expected CAS blobs under {cache}")
+            # Corrupt published object/CAS payloads on disk; rebuild under KOVA_VERIFY_CACHE=1 must repair cleanly.
+            cas_files = [
+                p for p in cache.rglob("*")
+                if p.is_file() and ("/cas/" in str(p).replace("\\", "/") or ("/m22-obj/" in str(p).replace("\\", "/") and p.suffix == ".o"))
+            ]
+            self.assertGreater(len(cas_files), 0, f"expected CAS/object blobs under {cache}")
             for p in cas_files:
                 p.chmod(0o644)
                 p.write_bytes(b"corrupted-cas-payload")
-            r2 = run_kova(["build", proj, "-o", exe], root, env)
+            r2 = run_kova(["build", "--verify-cache", proj, "-o", exe], root, env)
             self.assertEqual(r2.returncode, 0, r2.stderr[-3000:])
             self.assertEqual(subprocess.run([str(exe)], timeout=15).returncode, 0)
 

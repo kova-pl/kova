@@ -257,8 +257,13 @@ print("OK", st1, st2, msg1[:120])
             self.assertEqual(list(td.glob(".ktmp-*")), [], "no leftover .ktmp-* files in output dir")
             self.assertEqual(list(td.glob(".keel-*")), [], "no leftover .keel-* files in output dir")
             if os.name == "posix":
-                cas_blobs = [p for p in (cache / "cas").rglob("*") if p.is_file() and "tmp" not in p.parts]
-                self.assertGreater(len(cas_blobs), 0, "expected published CAS blobs")
+                cas_blobs = [
+                    p for p in cache.rglob("*")
+                    if p.is_file()
+                    and "tmp" not in p.parts
+                    and ("cas" in p.parts or ("m22-obj" in p.parts and p.suffix == ".o"))
+                ]
+                self.assertGreater(len(cas_blobs), 0, "expected published CAS/object blobs")
                 for blob in cas_blobs:
                     self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o444, f"expected 0444 on {blob}")
 

@@ -473,7 +473,7 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
                 gcache = list((cache / "m22-graph-cache").rglob("*.v1"))
                 self.assertGreaterEqual(len(gcache), 1, "expected workspace graph cache snapshot")
 
-            # 1. Under KOVA_VERIFY_CACHE=1, graph cache is bypassed and reach-plan slow-path verifies clean .o files
+            # 1. Under KOVA_VERIFY_CACHE=1, stat-only graph-cache & reach-plan shortcuts are bypassed so objects are verified/recomputed cleanly
             a_path.write_text(
                 "package n2gc.a\n"
                 "pub fn val_a() -> i64 { return 15 }\n",
@@ -483,7 +483,7 @@ class TestW1HotPathEndToEnd(unittest.TestCase):
                 self.kova, proj, exe, dict(env, KOVA_CGU_TIMINGS="1", KOVA_VERIFY_CACHE="1")
             )
             if sys.platform != "win32":
-                self.assertIn("[reach-plan] hit=1", err_v)
+                self.assertNotIn("[reach-plan] hit=1", err_v)
             self.assertEqual(run_exe(exe, proj, env), "15")
 
             # 2. Adding a new import in main.kova MUST invalidate graph cache & reach-plan cleanly
