@@ -27,7 +27,7 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.region.{ScopeArena}
 import stage1.storage.vec.{DomainVec}
 import stage1.v2.host.compiler_host.{CompilerHost}
-import stage1.v2.mem.artifact_store.{DaemonArtifactStore}
+import stage1.v2.mem.daemon_artifact_store.{DaemonArtifactStore, daemon_portable_temp_dir, daemon_store_config_from_mirror}
 import stage1.v2.mem.ledger.{MemManager, MemoryTier, daemon_budget_config}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder, JsonCursor}
@@ -180,14 +180,8 @@ fn daemon_status_add_v2_mem(base: String, mem_mgr: MemManager, artifact_store: D
 
 fn daemon_trim_query_memory(workspaces: DomainVec[WorkspaceDb], mut mem_mgr: MemManager,
                             mut artifact_store: DaemonArtifactStore, now_ns: i64) {
-    if !workspaces.is_empty() {
-        flat_cas_store_clear(workspaces.index_get(0).flat_cas)
-    }
-    if mem_mgr.is_hard(MemoryTier.T2_QuerySnapshot) {
-        artifact_store.clear_mirror()
-    } else {
-        artifact_store.trim_mirror_to_soft()
-    }
+    if !workspaces.is_empty() { flat_cas_store_clear(workspaces.index_get(0).flat_cas) }
+    if mem_mgr.is_hard(MemoryTier.T2_QuerySnapshot) { artifact_store.clear_mirror() } else { artifact_store.trim_mirror_to_soft() }
     let _ = workspace_dehydrate_idle(workspaces, now_ns)
     let _ = mem_mgr.checkpoint_pressure()
 }
@@ -197,15 +191,12 @@ fn daemon_rpc(sock_path: String, request_json: String, connect_ms: i64, io_ms: i
     if fd < 0 { return Err("cannot connect to kova daemon at " + sock_path) }
     defer host_uds_close(fd)
     let io_deadline = daemon_deadline_ms(io_ms)
-    if !daemon_send(fd, KD_REQUEST, request_json, io_deadline) {
-        return Err("failed to send daemon request")
-    }
+    if !daemon_send(fd, KD_REQUEST, request_json, io_deadline) { return Err("failed to send daemon request") }
     return daemon_recv_frame(fd, io_deadline)
 }
 
 fn daemon_ping(sock_path: String, timeout_ms: i64) -> Result[DaemonPingResponse, String] {
-    let req = daemon_encode_simple_request("ping")
-    let raw = daemon_rpc(sock_path, req, timeout_ms, timeout_ms)?
+    let raw = daemon_rpc(sock_path, daemon_encode_simple_request("ping"), timeout_ms, timeout_ms)?
     return daemon_decode_ping_response(raw)
 }
 
@@ -216,7 +207,7 @@ struct DaemonConnOutcome {
     last_activity_ms: i64,
 }
 
-fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
+fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr, flight_arena: ArenaMgr,
                             pid: i64, sock_path: String, compiler_exe: String, compiler_digest: String,
                             start_ms: i64, idle_ttl_ms: i64,
                             pool: Scheduler, mut host: CompilerHost,
@@ -318,15 +309,16 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
         last_activity_ms = daemon_now_ms()
         // HIR reads the process environment. Never mutate it across requests.
         let strict = (daemon_env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? { "" }) == "1"
-        let q_req_id = with (mem: server_arena) {
-            host.daemon_begin_query(copy_string(req.entry_path), copy_string(req.cwd), unsafe { keel_monotonic_now_ns() })
-        }
+        let q_req_id = host.daemon_begin_query(unsafe { keel_monotonic_now_ns() })
         let q_t3 = if q_req_id.is_valid() && mem_mgr.try_charge(MemoryTier.T3_RequestEphemeral, 65536).is_ok() { 65536 } else { 0 }
         let mode_ok = strict == req.strict_openness
         let encoded = if mode_ok { workspace_query(workspaces, compiler_exe, req) }
                       else { daemon_encode_error_response("openness mode mismatch") }
-        if mode_ok && encoded.len() > 0 && encoded.len() <= 65536 {
-            let _ = artifact_store.put_bytes_hex(encoded.as_bytes())
+        if mode_ok && encoded.len() > 0 {
+            let summary = req.entry_path + "|" + req.target + "|" + req.mode
+            if summary.len() > 0 && summary.len() <= 16384 {
+                let _ = artifact_store.put_mirror_summary(summary.as_bytes())
+            }
         }
         if q_t3 > 0 { mem_mgr.release_charge(MemoryTier.T3_RequestEphemeral, q_t3) }
         host.daemon_end_query(q_req_id, mode_ok, unsafe { keel_monotonic_now_ns() })
@@ -338,7 +330,7 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
     if req.op == "exec" || req.op == "dev_build" {
         requests_served += 1
         last_activity_ms = daemon_now_ms()
-        retained = scheduler_enqueue(pool, mut host, server_arena, req, raw, client_fd)
+        retained = scheduler_enqueue(pool, mut host, server_arena, flight_arena, req, raw, client_fd)
         if !retained {
             let _ = daemon_send_frame(client_fd, daemon_encode_error_response("invalid or overloaded worker request"), daemon_deadline_ms(500))
         }
@@ -378,68 +370,58 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
         defer { unsafe { keel_rt_host_daemon_set_in_server(0) } }
 
         let pid = unsafe { keel_rt_host_get_pid() }
-        let pool = scheduler_new()
-        let mut host = scheduler_create_host(pool, pid, compiler_exe, compiler_digest)
-        let mem_cfg = daemon_budget_config(pool.watermark, builtin.lossy_to[u32](pool.budget + 1))
+        let cores = unsafe { kd_cores() }
+        let rss_mb = hps_unsigned(daemon_env_get("KOVA_DAEMON_MAX_RSS_MB") ?? { "" }) ?? { 1536 }
+        let rss_cap = if rss_mb == 0 || rss_mb > 1048576 { 1536 } else { builtin.lossy_to[i64](rss_mb) }
+        let init_workers = if cores > 1 { cores } else { 2 }
+        let mem_cfg = daemon_budget_config(rss_cap * 1048576, builtin.lossy_to[u32](init_workers))
         let mut mem_mgr = MemManager.create(mem_cfg) catch {
             return driver_write("kova daemon: failed to initialize V2 MemManager\n", err, DRIVER_FAILURE)
         }
+        let store_cfg = daemon_store_config_from_mirror(mem_cfg.mirror_soft_bytes, mem_cfg.mirror_hard_bytes)
         let art_dir = host_path_join(host_path_dirname(sock_path), "v2-artifacts-" + i64_text(pid))
         let _ = hps_create_directory(art_dir)
-        let mut artifact_store = DaemonArtifactStore.open_default(art_dir, mem_mgr.mirror_ledger()) catch {
-            let fallback_dir = "/tmp/kova-v2-art-" + i64_text(pid)
+    let mut artifact_store = DaemonArtifactStore.open(art_dir, store_cfg, mem_mgr.mirror_ledger()) catch {
+            let fallback_dir = host_path_join(daemon_portable_temp_dir(), "kova-v2-art-" + i64_text(pid))
             let _ = hps_create_directory(fallback_dir)
-            DaemonArtifactStore.open_default(fallback_dir, mem_mgr.mirror_ledger()) catch {
+            DaemonArtifactStore.open(fallback_dir, store_cfg, mem_mgr.mirror_ledger()) catch {
                 return driver_write("kova daemon: failed to open V2 ArtifactStore\n", err, DRIVER_FAILURE)
             }
         }
-
-        // Hold persistent QueryDb pre-hydrated with std.sysroot (if available) and bounded LRU.
+        let pool = scheduler_new()
+        let mut host = scheduler_create_host(pool, pid, compiler_exe, compiler_digest)
+        let mut flight_arena = ScopeArena.new_request("daemon.flights").into_raw()
+        defer flight_arena.destroy()
         let query_state = daemon_query_state_new(compiler_exe)
         defer daemon_query_state_destroy(query_state)
         let workspaces = DomainVec[WorkspaceDb].new()
-        defer {
-            for ws in workspaces { workspace_drop(ws) }
-            workspaces.drop()
-            flat_cas_global_clear()
-        }
-
+        defer { for ws in workspaces { workspace_drop(ws) }; workspaces.drop(); flat_cas_global_clear() }
         let start_ms = daemon_now_ms()
         let mut last_activity_ms = start_ms
         let max_idle_secs: i64 = 9223372036854775
-        let idle_ttl_ms = if idle_secs > 0 {
-            if idle_secs > max_idle_secs { max_idle_secs * 1000 } else { idle_secs * 1000 }
-        } else { 0 }
+        let idle_ttl_ms = if idle_secs > 0 { if idle_secs > max_idle_secs { max_idle_secs * 1000 } else { idle_secs * 1000 } } else { 0 }
         let mut requests_served: i64 = 0
         let mut next_session_num: i64 = 0
         let watches = session_watches()
         let sessions = DomainVec[DaemonDevSession].new()
         defer session_close(watches, sessions)
-
         let mut exit_code: i64 = 0
         let mut running = true
-        if ready_fd >= 0 && unsafe { kd_ready_fd(ready_fd) } == 0 {
-            exit_code = DRIVER_FAILURE
-            running = false
-        }
+        if ready_fd >= 0 && unsafe { kd_ready_fd(ready_fd) } == 0 { exit_code = DRIVER_FAILURE; running = false }
         while running {
             if unsafe { keel_rt_host_daemon_stop_requested() } != 0 { break }
             let now_ms = daemon_now_ms()
             if !pool.jobs.is_empty() { last_activity_ms = now_ms }
-            if idle_ttl_ms > 0 && sessions.is_empty() && now_ms - last_activity_ms >= idle_ttl_ms {
-                break
-            }
+            if idle_ttl_ms > 0 && sessions.is_empty() && now_ms - last_activity_ms >= idle_ttl_ms { break }
             let now_ns = unsafe { keel_monotonic_now_ns() }
             let _ = workspace_dehydrate_idle(workspaces, now_ns)
             if host_daemon_rss_exceeded() || mem_mgr.is_soft_or_above(MemoryTier.T2_QuerySnapshot) {
                 daemon_trim_query_memory(workspaces, mut mem_mgr, mut artifact_store, now_ns)
-                if host_daemon_rss_exceeded() && pool.jobs.is_empty() && sessions.len() == 0 {
-                    break
-                }
+                if host_daemon_rss_exceeded() && pool.jobs.is_empty() && sessions.len() == 0 { break }
             }
             let tick_region = ScopeArena.new_request("daemon.tick")
             let incoming = with (mem: tick_region.mgr()) {
-                scheduler_dispatch(pool, mut host, mut mem_mgr, server_arena, compiler_exe)
+                scheduler_dispatch(pool, mut host, mut mem_mgr, compiler_exe)
                 let listener = unsafe { kd_add(listen_fd) }
                 scheduler_interest(pool)
                 session_interest(watches, sessions)
@@ -451,13 +433,17 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
                 count > 0 && unsafe { kd_ready(listener) } != 0
             }
             tick_region.close()
+            if scheduler_reclaim_idle_flights(pool, mut host) && flight_arena.used() > 0 {
+                flight_arena.destroy()
+                flight_arena = ScopeArena.new_request("daemon.flights").into_raw()
+            }
             if !incoming { continue }
             let client_fd = host_uds_accept(listen_fd, 0)
             if client_fd == -2 { continue }
             if client_fd < 0 { break }
             let conn_region = ScopeArena.new_request("daemon.connection")
             let outcome = with (mem: conn_region.mgr()) {
-                daemon_handle_connection(client_fd, server_arena, pid, sock_path, compiler_exe, compiler_digest,
+                daemon_handle_connection(client_fd, server_arena, flight_arena, pid, sock_path, compiler_exe, compiler_digest,
                     start_ms, idle_ttl_ms, pool, mut host, mut mem_mgr, mut artifact_store,
                     watches, sessions, query_state, workspaces,
                     requests_served, next_session_num, last_activity_ms)
@@ -469,7 +455,7 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
             if outcome.stop_after { running = false }
         }
         scheduler_drop(pool, mut host, mut mem_mgr)
-        artifact_store.clear_mirror()
+        artifact_store.close_and_cleanup()
         exit_code
     }
 }

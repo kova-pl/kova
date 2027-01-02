@@ -188,18 +188,26 @@ pub fn scheduler_drop(pool: Scheduler, mut host: CompilerHost, mut mem_mgr: MemM
     pool.stats.drop()
 }
 
-pub fn scheduler_enqueue(pool: Scheduler, mut host: CompilerHost, arena: ArenaMgr,
+pub fn scheduler_reclaim_idle_flights(pool: Scheduler, mut host: CompilerHost) -> bool {
+    if pool.jobs.is_empty() && host.flights.active_count() == 0 {
+        let _ = host.flights.gc_all_settled_flights()
+        return true
+    }
+    return false
+}
+
+pub fn scheduler_enqueue(pool: Scheduler, mut host: CompilerHost, arena: ArenaMgr, flight_arena: ArenaMgr,
                          req: DaemonRequest, raw: String, fd: i32) -> bool {
     if req.argv.len() < 2 || pool.jobs.len() >= 512 { return false }
     let cmd = req.argv.index_get(1)
-    if cmd != "check" && cmd != "build" && cmd != "test" && cmd != "run" { return false }
-    let mut llvm = cmd != "check"
+    let cmd_lit = if cmd == "check" { "check" } else if cmd == "build" { "build" } else if cmd == "test" { "test" } else if cmd == "run" { "run" } else { return false }
+    let mut llvm = cmd_lit != "check"
     let mut input = ""
     let mut prev = ""
     for arg in req.argv {
         if arg == "--" { break }
         if arg == "--backend=direct" || (prev == "--backend" && arg == "direct") { llvm = false }
-        if prev == cmd && !starts_with(arg, "-") { input = arg }
+        if prev == cmd_lit && !starts_with(arg, "-") { input = arg }
         prev = arg
     }
     let cwd = hps_real(req.cwd)
@@ -223,7 +231,7 @@ pub fn scheduler_enqueue(pool: Scheduler, mut host: CompilerHost, arena: ArenaMg
     let mut flight_gen: u64 = 0
     if !key.is_empty() {
         let conn_id: u64 = if fd >= 0 { builtin.lossy_to[u64](fd) } else { 0 }
-        let key_owned = with (mem: arena) { copy_string(key_str) }
+        let key_owned = with (mem: flight_arena) { copy_string(key_str) }
         let (fgen, is_flw) = host.daemon_join_flight(client_req_id, key_owned, conn_id)
         flight_gen = fgen
         follower = is_flw
@@ -231,11 +239,10 @@ pub fn scheduler_enqueue(pool: Scheduler, mut host: CompilerHost, arena: ArenaMg
         if follower { stats.hits += 1; stats.coalesced_pkgs += 1 } else { stats.misses += 1 }
         pool.stats.set(0, stats)
     }
-    let cmd_copy = with (mem: arena) { copy_string(cmd) }
     with (mem: arena) {
         pool.jobs.push(Job {
-            request: bytes, key: key, cmd: cmd_copy, emitted: false, workspace: workspace, llvm: llvm,
-            priority: if req.op == "dev_build" { 0 } else if cmd == "test" { 2 } else { 1 },
+            request: bytes, key: key, cmd: cmd_lit, emitted: false, workspace: workspace, llvm: llvm,
+            priority: if req.op == "dev_build" { 0 } else if cmd_lit == "test" { 2 } else { 1 },
             client: fd, slot: -1, pid: if follower { -1 } else { 0 },
             client_req_id: client_req_id, scope_req_id: RequestId.invalid(),
             flight_gen: flight_gen, proc_key: ProcessKey.invalid(), t3_charged: 0,
@@ -306,8 +313,7 @@ fn scheduler_dispatchable(mut pool: Scheduler, job: Job) -> bool {
     return true
 }
 
-pub fn scheduler_dispatch(pool: Scheduler, mut host: CompilerHost, mut mem_mgr: MemManager,
-                          arena: ArenaMgr, exe: String) {
+pub fn scheduler_dispatch(pool: Scheduler, mut host: CompilerHost, mut mem_mgr: MemManager, exe: String) {
     while true {
         let mut best: i64 = -1
         let mut i: i64 = 0
@@ -326,11 +332,8 @@ pub fn scheduler_dispatch(pool: Scheduler, mut host: CompilerHost, mut mem_mgr: 
             scheduler_finish(pool, best, daemon_encode_error_response("worker spawn failed"))
             continue
         }
-        let ws_str = job.workspace.to_str_raw() catch { "" }
-        let (scope_id, pkey) = with (mem: arena) {
-            host.daemon_dispatch_job(job.cmd, copy_string(ws_str), exe, job.llvm,
-                builtin.lossy_to[u64](job.request.len()), unsafe { keel_monotonic_now_ns() })
-        }
+        let (scope_id, pkey) = host.daemon_dispatch_job(job.cmd, exe, job.llvm,
+            builtin.lossy_to[u64](job.request.len()), unsafe { keel_monotonic_now_ns() })
         job.scope_req_id = scope_id
         job.proc_key = pkey
         let t3_req: i64 = if job.request.len() > 4096 { job.request.len() } else { 4096 }
@@ -607,7 +610,7 @@ pub fn scheduler_service(pool: Scheduler, mut host: CompilerHost, mut mem_mgr: M
     let mut si: i64 = 0
     while si < pool.jobs.len() {
         let sj = pool.jobs.index_get(si)
-        if sj.pid == -1 && sj.client < 0 && sj.flight_gen != 0 { let _ = host.flights.cancel_subscriber(sj.flight_gen, sj.client_req_id) }
+        if sj.client < 0 && sj.flight_gen != 0 { let _ = host.flights.cancel_subscriber(sj.flight_gen, sj.client_req_id) }
         si += 1
     }
     let mut i = pool.jobs.len()

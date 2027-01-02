@@ -13,11 +13,25 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
+
+
+def _resolve_kova_bin() -> Path:
+    env_bin = os.environ.get("KOVA_BIN")
+    if env_bin:
+        return Path(env_bin).resolve()
+    exe = "kova.exe" if os.name == "nt" else "kova"
+    for candidate in (ROOT / "build" / exe, ROOT / "build" / "Release" / exe):
+        if candidate.is_file():
+            return candidate.resolve()
+    return (ROOT / "build" / exe).resolve()
+
+
+KOVA = _resolve_kova_bin()
 
 
 def _clean_env(cache: Path, socket_path: Path, **extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("KEEL_", "KOVA_"))}
+    keep = ("PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "COMSPEC", "SDKROOT", "DEVELOPER_DIR", "CC", "CXX")
+    env = {k: v for k, v in os.environ.items() if k in keep}
     env.update(
         KEEL_GLOBAL_CACHE_DIR=str(cache),
         KEEL_SOURCE_ROOT=str(ROOT),
@@ -49,9 +63,9 @@ class TestV1DaemonHostCutoverStatic(unittest.TestCase):
         self.assertIn("daemon_settle_job", sched)
 
         self.assertIn("import stage1.v2.host.compiler_host.{CompilerHost}", driver)
-        self.assertIn("import stage1.v2.mem.artifact_store.{DaemonArtifactStore}", driver)
+        self.assertIn("import stage1.v2.mem.daemon_artifact_store.{DaemonArtifactStore", driver)
         self.assertIn("import stage1.v2.mem.ledger.{MemManager, MemoryTier", driver)
-        self.assertIn("artifact_store.put_bytes_hex", driver)
+        self.assertIn("artifact_store.put_mirror_summary", driver)
 
         self.assertIn("import stage1.v2.mem.ledger.{MemManager, MemoryTier", worker)
         self.assertIn("T4_WorkerScratch", worker)
@@ -63,7 +77,7 @@ class TestV1DaemonHostCutoverStatic(unittest.TestCase):
 @unittest.skipUnless(os.name != "nt", "daemon integration requires Unix sockets")
 class TestV1DaemonHostCutoverLive(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="v1-host-cutover-", dir="/tmp")
+        self._tmp = tempfile.TemporaryDirectory(prefix="v1-hc-", dir=tempfile.gettempdir())
         self.root = Path(self._tmp.name)
         self.cache = self.root / "cache"
         self.cache.mkdir()
@@ -75,6 +89,8 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
                 [str(KOVA), "daemon", "stop", "--socket", str(self.socket)],
                 env=_clean_env(self.cache, self.socket),
                 capture_output=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
         finally:
@@ -99,6 +115,8 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
             [str(KOVA), "daemon", "status", "--socket", str(self.socket), "--json"],
             env=_clean_env(self.cache, self.socket),
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=20,
         )
@@ -128,6 +146,8 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
             [str(KOVA), "daemon", "start", "--socket", str(self.socket), "--idle-secs", "60", "--json"],
             env=env,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=30,
         )
@@ -160,6 +180,8 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
             cwd=proj,
             env=env,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=120,
         )
@@ -185,6 +207,8 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
             cwd=proj,
             env=env,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=120,
         )
@@ -211,6 +235,8 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
                 [str(thin), "daemon", "status", "--socket", str(self.socket), "--json"],
                 env=thin_env,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 timeout=20,
             )
@@ -230,6 +256,8 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
             cwd=proj_a,
             env=env,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=120,
         )
@@ -242,12 +270,15 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
         os.kill(worker_pid, signal.SIGSTOP)
         leader = None
         follower = None
+        coalesced = False
         try:
             leader = subprocess.Popen(
                 [str(KOVA), "check", str(proj_a)],
                 cwd=proj_a,
                 env=env,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -263,11 +294,12 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
                 cwd=proj_b,
                 env=env,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
             deadline = time.monotonic() + 15.0
-            coalesced = False
             while time.monotonic() < deadline:
                 st = self._status()
                 if st.get("singleflight_hits", 0) >= 1:
@@ -279,15 +311,27 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
             # Kill leader while follower is attached -> FlightRegistry preserves shared flight & worker!
             leader.kill()
             leader.wait(timeout=10)
-            if leader.stdout:
-                leader.stdout.close()
-            if leader.stderr:
-                leader.stderr.close()
         finally:
             try:
                 os.kill(worker_pid, signal.SIGCONT)
             except ProcessLookupError:
                 pass
+            if leader is not None:
+                if leader.poll() is None:
+                    leader.kill()
+                    leader.wait(timeout=10)
+                if leader.stdout:
+                    leader.stdout.close()
+                if leader.stderr:
+                    leader.stderr.close()
+            if not coalesced and follower is not None:
+                if follower.poll() is None:
+                    follower.kill()
+                    follower.wait(timeout=10)
+                if follower.stdout:
+                    follower.stdout.close()
+                if follower.stderr:
+                    follower.stderr.close()
 
         assert follower is not None
         flw_out, flw_err = follower.communicate(timeout=120)
@@ -317,6 +361,8 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
                 cwd=proj_a,
                 env=env,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -327,15 +373,19 @@ class TestV1DaemonHostCutoverLive(unittest.TestCase):
                 time.sleep(0.05)
             victim.kill()
             victim.wait(timeout=10)
-            if victim.stdout:
-                victim.stdout.close()
-            if victim.stderr:
-                victim.stderr.close()
         finally:
             try:
                 os.kill(worker_pid2, signal.SIGCONT)
             except ProcessLookupError:
                 pass
+            if victim is not None:
+                if victim.poll() is None:
+                    victim.kill()
+                    victim.wait(timeout=10)
+                if victim.stdout:
+                    victim.stdout.close()
+                if victim.stderr:
+                    victim.stderr.close()
 
         st_cancel = self._wait_idle()
         v2h_c = st_cancel["v2_host"]
