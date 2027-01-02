@@ -993,7 +993,12 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
     # (e.g. x.isa WReg/Gpr32 helpers instantiated by both direct_* and ct_jit)
     # as PRUNABLE_LOCAL (internal linkage) while emitting external references
     # from other CGUs. Disable shared-generics hoisting for the Stage-0 seed only.
-    list(APPEND _keel_bootstrap_std_env "KOVA_SHARE_GENERICS=0")
+    # Also serialize LLVM CGU lowering during cold-seed bootstrap so the 0.5.0
+    # seed stays well below the 12 GiB aggregate RSS ratchet.
+    list(APPEND _keel_bootstrap_std_env
+        "KOVA_SHARE_GENERICS=0"
+        "KEEL_CGU_JOBS=1"
+        "KOVA_CGU_JOBS=1")
     if(UNIX)
         # The portable seed emits suspension attributes after debug metadata.
         # O2 omits that metadata until the current compiler takes over.

@@ -8,6 +8,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__GLIBC__)
+extern int malloc_trim(size_t pad);
+#endif
+#if !defined(_MSC_VER) && !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+#define S_HAS_C11_ATOMICS 1
+#else
+#define S_HAS_C11_ATOMICS 0
+#endif
 
 /* -------------------------------------------------------------------------
  * Minimal CBPIR v1 wire mirror for v0.5.0 cold-seed compatibility.
@@ -449,6 +458,18 @@ typedef struct {
     uint8_t trap_message;
 } s_fl_entry;
 
+static uint32_t s_effective_struct_align(const s_cbpir_type* t) {
+    /* v0.5.0 kova_hir_resolve.kova defaulted every struct without explicit
+     * align to 8, including @repr(.c)/@repr(.packed)/@repr(.transparent).
+     * 0.5.3 fixed this to 0 so natural field alignment governs C ABI layout
+     * (e.g. CAbiPieceV1 = 12B align 4, not 16B align 8). */
+    if ((t->flags & (S_TYF_STRUCT_C | S_TYF_PACKED | S_TYF_TRANSPARENT)) != 0u &&
+        t->align == 8u) {
+        return 0u;
+    }
+    return t->align;
+}
+
 static int s_cl_compute(s_layout_calc* c, uint32_t tid, unsigned depth);
 
 static int s_cl_payload(s_layout_calc* c, uint32_t tid, unsigned depth, uint64_t* out_sz, uint32_t* out_al) {
@@ -623,10 +644,11 @@ static int s_cl_compute(s_layout_calc* c, uint32_t tid, unsigned depth) {
         if ((uint64_t)t->extra_start + flen > v->field_count) return 0;
         int transparent = (t->flags & S_TYF_TRANSPARENT) != 0u;
         int packed = !transparent && ((t->flags & S_TYF_PACKED) != 0u);
-        if (!transparent && t->align > 0u && !s_is_pow2_align(t->align)) return 0;
+        uint32_t eff_talign = s_effective_struct_align(t);
+        if (!transparent && eff_talign > 0u && !s_is_pow2_align(eff_talign)) return 0;
         if (transparent) lflags |= S_TLF_TRANSPARENT;
         if (packed) lflags |= S_TLF_PACKED;
-        uint32_t type_align = (!transparent && t->align > 0u) ? t->align : 1u;
+        uint32_t type_align = (!transparent && eff_talign > 0u) ? eff_talign : 1u;
         uint32_t nlen = 0;
         const char* name = s_sym_ptr(v, t->name_sym, &nlen);
         int is_trap = s_str_eq(name, nlen, "$isolate.native_trap");
@@ -799,6 +821,13 @@ static int s_upgrade_blob_with_layouts(
         size_t orig_bytes = (size_t)(v->dirs[i].count * v->dirs[i].stride);
         if (orig_bytes > 0u) {
             memcpy(buf + new_dirs[i].offset, v->blob + v->dirs[i].offset, orig_bytes);
+        }
+    }
+
+    s_cbpir_type* out_types = (s_cbpir_type*)(buf + new_dirs[2].offset);
+    for (uint32_t i = 0; i < tc; ++i) {
+        if (out_types[i].kind == S_TY_STRUCT) {
+            out_types[i].align = s_effective_struct_align(&out_types[i]);
         }
     }
 
@@ -1839,6 +1868,15 @@ kova_llvm_bridge_status keel_llvm_bridge_cgu_create(
     const kova_llvm_bridge_cgu_options* options,
     kova_llvm_bridge_cgu** out_cgu,
     kova_llvm_bridge_error* error) {
+    if (options && options->codegen_opt_level > 0u) {
+        kova_llvm_bridge_cgu_options capped = *options;
+        /* Frozen v0.5.0 seed does not shard --self-link modules; running full
+         * O2/O3 machine codegen on the monolithic kova_stage1 module spikes
+         * RSS by +5 GiB. Use FastISel in Stage-0 seed only; Stage-1+ uses
+         * kova_llvm_bridge_cgu_create directly at full optimization. */
+        capped.codegen_opt_level = 0u;
+        return kova_llvm_bridge_cgu_create(&capped, out_cgu, error);
+    }
     return kova_llvm_bridge_cgu_create(options, out_cgu, error);
 }
 
@@ -1847,6 +1885,11 @@ kova_llvm_bridge_status keel_llvm_bridge_cgu_create_with_cpu(
     const char* target_cpu,
     kova_llvm_bridge_cgu** out_cgu,
     kova_llvm_bridge_error* error) {
+    if (options && options->codegen_opt_level > 0u) {
+        kova_llvm_bridge_cgu_options capped = *options;
+        capped.codegen_opt_level = 0u;
+        return kova_llvm_bridge_cgu_create_with_cpu(&capped, target_cpu, out_cgu, error);
+    }
     return kova_llvm_bridge_cgu_create_with_cpu(options, target_cpu, out_cgu, error);
 }
 
@@ -1864,6 +1907,77 @@ kova_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
     kova_llvm_bridge_error* error) {
     return kova_llvm_bridge_cgu_load_ir(cgu, ir, ir_size, error);
 }
+
+/* Small open-addressed table tracking monolithic v0.5.0 CGUs whose unsharded
+ * function count would blow LLVM's NewPM FunctionAnalysisManager memory past
+ * the 12 GiB CI aggregate RSS ratchet. Stage-0 seed only. */
+enum { S_GIANT_CGU_SLOTS = 64u };
+#if S_HAS_C11_ATOMICS
+static _Atomic(uintptr_t) g_giant_cgus[S_GIANT_CGU_SLOTS];
+
+static void s_mark_giant_cgu(kova_llvm_bridge_cgu* cgu) {
+    uintptr_t key = (uintptr_t)cgu;
+    if (key == 0u) return;
+    for (uint32_t i = 0u; i < S_GIANT_CGU_SLOTS; ++i) {
+        uintptr_t cur = atomic_load_explicit(&g_giant_cgus[i], memory_order_acquire);
+        if (cur == key) return;
+        if (cur == 0u) {
+            uintptr_t expected = 0u;
+            if (atomic_compare_exchange_strong_explicit(
+                    &g_giant_cgus[i], &expected, key, memory_order_acq_rel, memory_order_acquire)) {
+                return;
+            }
+            if (expected == key) return;
+        }
+    }
+}
+
+static int s_is_giant_cgu(const kova_llvm_bridge_cgu* cgu) {
+    uintptr_t key = (uintptr_t)cgu;
+    if (key == 0u) return 0;
+    for (uint32_t i = 0u; i < S_GIANT_CGU_SLOTS; ++i) {
+        if (atomic_load_explicit(&g_giant_cgus[i], memory_order_acquire) == key) return 1;
+    }
+    return 0;
+}
+
+static void s_unmark_giant_cgu(const kova_llvm_bridge_cgu* cgu) {
+    uintptr_t key = (uintptr_t)cgu;
+    if (key == 0u) return;
+    for (uint32_t i = 0u; i < S_GIANT_CGU_SLOTS; ++i) {
+        uintptr_t expected = key;
+        (void)atomic_compare_exchange_strong_explicit(
+            &g_giant_cgus[i], &expected, (uintptr_t)0u, memory_order_acq_rel, memory_order_acquire);
+    }
+}
+#else
+static kova_llvm_bridge_cgu* g_giant_cgus[S_GIANT_CGU_SLOTS];
+
+static void s_mark_giant_cgu(kova_llvm_bridge_cgu* cgu) {
+    if (!cgu) return;
+    for (uint32_t i = 0u; i < S_GIANT_CGU_SLOTS; ++i) {
+        if (g_giant_cgus[i] == cgu || g_giant_cgus[i] == NULL) {
+            g_giant_cgus[i] = cgu;
+            return;
+        }
+    }
+}
+
+static int s_is_giant_cgu(const kova_llvm_bridge_cgu* cgu) {
+    if (!cgu) return 0;
+    for (uint32_t i = 0u; i < S_GIANT_CGU_SLOTS; ++i) {
+        if (g_giant_cgus[i] == cgu) return 1;
+    }
+    return 0;
+}
+
+static void s_unmark_giant_cgu(const kova_llvm_bridge_cgu* cgu) {
+    if (!cgu) return;
+    for (uint32_t i = 0u; i < S_GIANT_CGU_SLOTS; ++i) {
+        if (g_giant_cgus[i] == cgu) g_giant_cgus[i] = NULL;
+    }
+}
+#endif
 
 kova_llvm_bridge_status keel_llvm_bridge_cgu_lower_pir(
     kova_llvm_bridge_cgu* cgu,
@@ -1939,6 +2053,9 @@ kova_llvm_bridge_status keel_llvm_bridge_cgu_lower_pir(
         kova_llvm_bridge_error clear_err;
         (void)kova_llvm_bridge_cgu_set_c_abi_plan(cgu, NULL, &clear_err);
     }
+    if (st == KOVA_LLVM_BRIDGE_OK && (pir_size >= (4u * 1024u * 1024u) || orig_view.func_count >= 2500u)) {
+        s_mark_giant_cgu(cgu);
+    }
 
     s_free_cabi(&cabi);
     s_free_cgu_an(&an);
@@ -1955,7 +2072,11 @@ kova_llvm_bridge_status keel_llvm_bridge_cgu_load_portable_bitcode(
 
 kova_llvm_bridge_status keel_llvm_bridge_cgu_optimize(
     kova_llvm_bridge_cgu* cgu, uint32_t opt_level, kova_llvm_bridge_error* error) {
-    return kova_llvm_bridge_cgu_optimize(cgu, opt_level, error);
+    if (opt_level > 0u && s_is_giant_cgu(cgu)) {
+        return KOVA_LLVM_BRIDGE_OK;
+    }
+    uint32_t capped = (opt_level > 2u) ? 2u : opt_level;
+    return kova_llvm_bridge_cgu_optimize(cgu, capped, error);
 }
 
 kova_llvm_bridge_status keel_llvm_bridge_cgu_optimize_sanitized(
@@ -1963,7 +2084,11 @@ kova_llvm_bridge_status keel_llvm_bridge_cgu_optimize_sanitized(
     uint32_t opt_level,
     uint32_t sanitizer,
     kova_llvm_bridge_error* error) {
-    return kova_llvm_bridge_cgu_optimize_sanitized(cgu, opt_level, sanitizer, error);
+    if (sanitizer == 0u && opt_level > 0u && s_is_giant_cgu(cgu)) {
+        return KOVA_LLVM_BRIDGE_OK;
+    }
+    uint32_t capped = (opt_level > 2u) ? 2u : opt_level;
+    return kova_llvm_bridge_cgu_optimize_sanitized(cgu, capped, sanitizer, error);
 }
 
 kova_llvm_bridge_status keel_llvm_bridge_cgu_run_coroutine_passes(
@@ -1993,7 +2118,11 @@ kova_llvm_bridge_status keel_llvm_bridge_cgu_emit_object(
 }
 
 void keel_llvm_bridge_cgu_destroy(kova_llvm_bridge_cgu* cgu) {
+    s_unmark_giant_cgu(cgu);
     kova_llvm_bridge_cgu_destroy(cgu);
+#if defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
 }
 
 kova_llvm_bridge_status keel_llvm_bridge_write_archive(

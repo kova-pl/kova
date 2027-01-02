@@ -670,6 +670,42 @@ def rewrite_seed_0_5_0_equality(destination):
                 with path.open("w", encoding="utf-8", newline="\n") as stream:
                     stream.write(updated)
 
+    # In v0.5.0 (prior to CBPIR_IF_INVOKE_STACKLESS), a coro package like
+    # `kova_stage1` wraps closures passed to non-`@no_suspend` `fn(...)` params
+    # in suspend-ABI `$sl_sync_thunk` wrappers, while non-coro split packages
+    # (`stage1.session_config`, `stage1.build_cas`, etc.) lower calls to those
+    # parameters using the sync ABI. Mark synchronous cross-package callback
+    # parameters/fields in non-`kova_stage1` compiler packages `@no_suspend` in
+    # Stage-0 staging so both sides agree on the sync closure ABI.
+    sync_cb_rewrites = (
+        ("compiler/session_config.kova", "lookup: fn(String) -> String", "lookup: @no_suspend fn(String) -> String"),
+        ("compiler/runtime_abi.kova", "lookup: fn(String) -> String", "lookup: @no_suspend fn(String) -> String"),
+        ("compiler/build_cas.kova", "execute: fn() -> Result[BuildActionOutput, String]", "execute: @no_suspend fn() -> Result[BuildActionOutput, String]"),
+        ("compiler/host_test_runner.kova", "run: fn(String) -> i64", "run: @no_suspend fn(String) -> i64"),
+        ("compiler/host_test_runner.kova", "out: fn(String) -> bool", "out: @no_suspend fn(String) -> bool"),
+        ("compiler/host_test_runner.kova", "err: fn(String) -> bool", "err: @no_suspend fn(String) -> bool"),
+        ("compiler/opt/input_discovery_index.kova", "pub list: fn(String, String, DomainVec[InputDirectoryEntry]) -> Result[bool, String]", "pub list: @no_suspend fn(String, String, DomainVec[InputDirectoryEntry]) -> Result[bool, String]"),
+        ("compiler/opt/input_discovery_index.kova", "pub observe: fn(String, String) -> Result[InputFileStamp, String]", "pub observe: @no_suspend fn(String, String) -> Result[InputFileStamp, String]"),
+        ("compiler/opt/input_discovery_index.kova", "pub read: fn(String, String, i64) -> Result[DomainBytes, String]", "pub read: @no_suspend fn(String, String, i64) -> Result[DomainBytes, String]"),
+        ("compiler/opt/hotpatch_uds_protocol.kova", "transfer: fn(DomainBytes, bool) -> bool", "transfer: @no_suspend fn(DomainBytes, bool) -> bool"),
+        ("compiler/opt/table_derive_json.kova", "field_at: fn(i64) -> JsonField", "field_at: @no_suspend fn(i64) -> JsonField"),
+        ("compiler/pgo/kpgo_inspect.kova", "quote: fn(String) -> String", "quote: @no_suspend fn(String) -> String"),
+        ("compiler/verify/verify_driver.kova", "file_digest: fn(String) -> String", "file_digest: @no_suspend fn(String) -> String"),
+        ("compiler/verify/verify_driver.kova", "write_file: fn(String, String) -> Result[void, String]", "write_file: @no_suspend fn(String, String) -> Result[void, String]"),
+        ("compiler/verify/verify_driver.kova", "read_file: fn(String) -> Result[String, String]", "read_file: @no_suspend fn(String) -> Result[String, String]"),
+        ("compiler/comptime/execution.kova", "interp_fn: fn(CtInvocation, CtFuelSchedule, CtReadSetRecorder) -> CtExecutionResult", "interp_fn: @no_suspend fn(CtInvocation, CtFuelSchedule, CtReadSetRecorder) -> CtExecutionResult"),
+        ("compiler/dev_cache/macho_adhoc_codesign.kova", "write_range: fn(i64, i64) -> bool", "write_range: @no_suspend fn(i64, i64) -> bool"),
+        ("compiler/dev_cache/macho_adhoc_codesign.kova", "hash_range: fn(i64, i64, i64) -> bool", "hash_range: @no_suspend fn(i64, i64, i64) -> bool"),
+        ("compiler/pir/hir_to_cbpir_agg.kova", "Option[fn(H2cCtx, PodBuilder, u32, TypeId) -> Result[(u32, PodBuilder), String]]", "Option[@no_suspend fn(H2cCtx, PodBuilder, u32, TypeId) -> Result[(u32, PodBuilder), String]]"),
+    )
+    for rel, old, new in sync_cb_rewrites:
+        path = destination / rel
+        if path.is_file():
+            src = path.read_text(encoding="utf-8")
+            if old in src:
+                with path.open("w", encoding="utf-8", newline="\n") as stream:
+                    stream.write(src.replace(old, new))
+
 
 def stage_kova_isa_l1(source, destination):
     # Stage ONLY the closed 7-file L1 allowlist from cmake/KovaIsaBootstrapSources.cmake
