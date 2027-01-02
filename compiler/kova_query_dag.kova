@@ -274,6 +274,7 @@ struct DagPkgFrontendOutput {
     final_exports_digest: u64,
     has_new_exports: bool,
     has_templates: bool,
+    has_sync_hof: bool,
     new_exports: PkgExports,
     new_hir: Option[TypedHir],
     new_hir_digest: u64,
@@ -868,6 +869,7 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
     fe_out.final_exports_digest = sidecar.exports_digest
     fe_out.has_new_exports = true
     fe_out.has_templates = dag_exports_has_templates(sidecar.exports)
+    fe_out.has_sync_hof = dag_exports_has_sync_hof_candidate(sidecar.exports)
     fe_out.new_exports = sidecar.exports
     fe_out.new_hir_digest = sidecar.hir_digest
     fe_out.has_new_deps = true
@@ -1044,7 +1046,9 @@ fn dag_find_missing_template_pids(shared: DagSharedContext, hir: TypedHir, dep_q
             while efi < u_exp.funcs.len() {
                 let ef = u_exp.funcs.index_get(efi)
                 efi += 1
-                if ef.type_param_count == 0 && ef.effects_of_mask == 0 { continue }
+                let is_sync_hof = (ef.cbpir_flags & CBPIR_FN_EXTERN) == 0 && str_eq(ef.owner_type, "") &&
+                    ((ef.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 || (ef.effect_flags & HIR_EFF_MAY_SUSPEND) != 0)
+                if ef.type_param_count == 0 && ef.effects_of_mask == 0 && !is_sync_hof { continue }
                 let elink = dag_export_func_link_sym(ef)
                 if dag_vec_contains_str(missing_links, elink) {
                     matched = true
@@ -1065,6 +1069,19 @@ fn dag_exports_has_templates(exp: PkgExports) -> bool {
         let ef = exp.funcs.index_get(efi)
         efi += 1
         if ef.type_param_count > 0 || ef.effects_of_mask != 0 { return true }
+    }
+    return false
+}
+
+fn dag_exports_has_sync_hof_candidate(exp: PkgExports) -> bool {
+    let mut efi: i64 = 0
+    while efi < exp.funcs.len() {
+        let ef = exp.funcs.index_get(efi)
+        efi += 1
+        if (ef.cbpir_flags & CBPIR_FN_EXTERN) == 0 && str_eq(ef.owner_type, "") &&
+           ((ef.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 || (ef.effect_flags & HIR_EFF_MAY_SUSPEND) != 0) {
+            return true
+        }
     }
     return false
 }
@@ -1309,8 +1326,8 @@ fn dag_deep_clone_pkg_exports(src: PkgExports) -> PkgExports {
     let gt_len = src.generic_templates.len()
     let gt = DomainBytes.new()
     if gt_len > 0 {
-        let _ = gt.reserve(gt_len)
-        let _ = gt.append_range(src.generic_templates, 0, gt_len)
+        assert_msg(gt.reserve(gt_len).is_ok(), "dag: generic_templates reserve failed")
+        assert_msg(gt.append_range(src.generic_templates, 0, gt_len).is_ok(), "dag: generic_templates append failed")
     }
 
     return PkgExports {
@@ -1352,6 +1369,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         fe_out.upstream_verified_green = true
         fe_out.final_exports_digest = inp.prev_exports_digest
         fe_out.has_templates = inp.had_prev_exports && dag_exports_has_templates(inp.prev_exports)
+        fe_out.has_sync_hof = inp.had_prev_exports && dag_exports_has_sync_hof_candidate(inp.prev_exports)
         fe_out.new_hir_digest = inp.prev_hir_digest
         fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
         be_out.cbpir_digest = inp.prev_artifact_digest
@@ -1476,12 +1494,13 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
 fn dag_lower_with_templates(shared: DagSharedContext, inp: DagPkgInput, asts: DomainVec[AstArena],
                             merged: PkgExports, upstream: DomainVec[TypedHir], mut loaded: DomainVec[bool],
                             mut loaded_map: DomainVec[Option[TypedHir]],
-                            hydrated: DomainVec[TypedHir], has_unloaded_tpl: bool,
+                            hydrated: DomainVec[TypedHir], has_unloaded_hydratable: bool,
                             mut out: DagPkgFrontendOutput) -> TypedHir {
-    if !has_unloaded_tpl {
-        // No unloaded upstream package exports generic/effects_of templates:
-        // lower once directly in the enclosing frontend/worker arena with zero
-        // extra ScopeArena lock traffic and zero post-HIR template scan.
+    if !has_unloaded_hydratable {
+        // No unloaded upstream package exports generic/effects_of templates or
+        // pub suspending sync-HOF candidates: lower once directly in the enclosing
+        // frontend/worker arena with zero extra ScopeArena lock traffic and zero
+        // post-HIR template scan.
         return lower_package_hir_with_file_origins(asts, merged, upstream, shared.target_layout, inp.sdk_origin,
             dag_collect_file_sdk_origins(shared, inp), Some(inp.dependency_imports))
     }
@@ -1660,6 +1679,7 @@ fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: Da
     }
     let mut loaded_hir_map_mut = loaded_hir_map
     let mut has_unloaded_tpl = false
+    let mut has_unloaded_hydratable = false
     let mut mi = dep_q.len()
     while mi > 0 {
         mi -= 1
@@ -1668,12 +1688,15 @@ fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: Da
         let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_i * fe_out_stride, 0) }
         let dep_in = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + dep_i * inp_stride, 0) }
         let mut dep_has_tpl = false
+        let mut dep_has_sync_hof = false
         if dep_out.has_new_exports {
             merged_deps.merge_from(dep_out.new_exports)
             dep_has_tpl = dep_out.has_templates
+            dep_has_sync_hof = dep_out.has_sync_hof
         } else if dep_in.had_prev_exports {
             merged_deps.merge_from(dep_in.prev_exports)
             dep_has_tpl = dag_exports_has_templates(dep_in.prev_exports)
+            dep_has_sync_hof = dag_exports_has_sync_hof_candidate(dep_in.prev_exports)
         }
         if !dep_out.hir_private {
             if let Some(nh) = dep_out.new_hir {
@@ -1684,11 +1707,13 @@ fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: Da
                 upstream_hirs.push(dep_in.prev_hir)
                 loaded_hir.index_set(dep_i, true)
                 loaded_hir_map_mut.index_set(dep_i, Some(dep_in.prev_hir))
-            } else if dep_has_tpl {
-                has_unloaded_tpl = true
+            } else {
+                if dep_has_tpl { has_unloaded_tpl = true }
+                if dep_has_tpl || dep_has_sync_hof { has_unloaded_hydratable = true }
             }
         } else {
             if dep_has_tpl { has_unloaded_tpl = true }
+            if dep_has_tpl || dep_has_sync_hof { has_unloaded_hydratable = true }
             if let Some(attrs) = dep_out.exported_attrs {
                 let mut shell = TypedHir.new("")
                 shell.attributes = attrs
@@ -1728,10 +1753,10 @@ fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: Da
     }
 
     // Isolated per-package HIR lowering with bounded retry arenas and on-demand
-    // generic template hydration for green/disk-hydrated upstream providers.
+    // generic template / sync-HOF hydration for green/disk-hydrated upstream providers.
     let mut hir = dag_lower_with_templates(shared, inp, asts, merged_deps, upstream_hirs,
                                             mut loaded_hir, mut loaded_hir_map_mut, on_demand_hirs,
-                                            has_unloaded_tpl, mut fe_out)
+                                            has_unloaded_hydratable, mut fe_out)
     let ct_route = shared.target_layout.ct_jit_route
     if (ct_route == "native-worker" || ct_route == "native-diff") && !hir_is_trusted_std_pkg(hir.module.pkg_name) {
         if let Some(cnt_str) = hir.attributes.get("$ctjit_count$") {
@@ -1854,6 +1879,7 @@ fn dag_lower_frontend(shared: DagSharedContext, inp: DagPkgInput, mut fe_out: Da
     fe_out.final_exports_digest = new_exp_digest
     fe_out.has_new_exports = true
     fe_out.has_templates = dag_exports_has_templates(exp_clone)
+    fe_out.has_sync_hof = dag_exports_has_sync_hof_candidate(exp_clone)
     fe_out.new_exports = exp_clone
     fe_out.new_hir = Some(hir)
     fe_out.new_hir_digest = hir_digest
@@ -2691,8 +2717,9 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             has_computed_ident.push(false)
             computed_decls.push(previous_decl_index)
             computed_bodies.push(BodyHashMap.empty())
-        } else if previous_decl_index.digest == 0 {
-            // Cold package (no prior identity): defer qualified body-hash scanning
+        } else if previous_decl_index.digest == 0 && !ee.has_exports {
+            // Cold package (no prior identity and no in-memory exports that could
+            // take the in-memory GREEN path): defer qualified body-hash scanning
             // out of the serial pre-loop into parallel worker threads (and skip
             // completely when disk hydration supplies cached identity).
             let (current_identity, legacy_bodies) = query_current_pkg_identity(db, rec.pkg_id)
@@ -2780,6 +2807,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 final_exports_digest: 0,
                 has_new_exports: false,
                 has_templates: false,
+                has_sync_hof: false,
                 new_exports: PkgExports.empty(),
                 frontend_arena: None,
                 hir_arena: None,

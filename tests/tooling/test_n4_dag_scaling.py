@@ -28,11 +28,12 @@ import generators  # type: ignore  # noqa: E402
 def find_kova() -> Path:
     env_bin = os.environ.get("KOVA_BIN")
     candidates = [Path(env_bin)] if env_bin else [
-        Path("/tmp/bld-n4/kova"),
+        REPO_ROOT / "build" / "kova.exe",
+        REPO_ROOT / "build" / "Release" / "kova.exe",
         REPO_ROOT / "build" / "kova",
     ]
     for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
+        if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
             return cand.resolve()
     raise FileNotFoundError(f"kova binary not found (tried {candidates})")
 
@@ -74,7 +75,15 @@ def base_env(cache_dir: Path, jobs: int) -> dict[str, str]:
 
 def run_kova(kova: Path, args: list[str], cwd: Path, env: dict[str, str]) -> tuple[float, dict]:
     t0 = time.perf_counter()
-    res = subprocess.run([str(kova), *args, "--timings", "--format=json"], cwd=cwd, env=env, capture_output=True, text=True)
+    res = subprocess.run(
+        [str(kova), *args, "--timings", "--format=json"],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     wall_ms = (time.perf_counter() - t0) * 1000.0
     if res.returncode != 0:
         raise AssertionError(
@@ -85,7 +94,15 @@ def run_kova(kova: Path, args: list[str], cwd: Path, env: dict[str, str]) -> tup
 
 
 def run_exe(exe: Path, cwd: Path, env: dict[str, str]) -> str:
-    res = subprocess.run([str(exe)], cwd=cwd, env=env, capture_output=True, text=True)
+    res = subprocess.run(
+        [str(exe)],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     if res.returncode != 0:
         raise AssertionError(f"{exe} exited {res.returncode}\n{res.stderr}")
     return res.stdout
@@ -101,6 +118,8 @@ class TestN4DagScalingStructure(unittest.TestCase):
         self.assertIn("keel_mem_spin_pause", qdag)
         self.assertIn("keel_carrier_spin_yield", qdag)
         self.assertIn("be_backpressure_limit", qdag)
+        self.assertIn("fn dag_exports_has_sync_hof_candidate(", qdag)
+        self.assertIn("has_unloaded_hydratable", qdag)
 
     def test_borrow_checker_batches_scope_arena(self) -> None:
         borrow = (REPO_ROOT / "compiler" / "kova_hir_borrow.kova").read_text(encoding="utf-8")
@@ -132,10 +151,11 @@ class TestN4DagScalingEndToEnd(unittest.TestCase):
             expected_leaf = generators.expected_checksum(graph, edited_leaf=leaf)
             expected_root = generators.expected_checksum(graph, edited_leaf=leaf, edited_root=True)
 
+            exe_suffix = ".exe" if os.name == "nt" else ""
             cache1 = base / "cache_j1"
             cache8 = base / "cache_j8"
-            out1 = base / "app_j1"
-            out8 = base / "app_j8"
+            out1 = base / f"app_j1{exe_suffix}"
+            out8 = base / f"app_j8{exe_suffix}"
             env1 = base_env(cache1, 1)
             env8 = base_env(cache8, 8)
 
@@ -251,10 +271,68 @@ class TestN4DagScalingEndToEnd(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
-            exe = base / "app"
+            exe_suffix = ".exe" if os.name == "nt" else ""
+            exe = base / f"app{exe_suffix}"
             env = base_env(base / "cache", 4)
             run_kova(self.kova, ["build", str(proj), "-o", str(exe)], proj, env)
             self.assertEqual(run_exe(exe, proj, env).strip(), "15")
+
+    def test_warm_disk_hydrated_sync_hof_specialization(self) -> None:
+        """Warm rebuild with disk-hydrated upstream pub suspending HOF must hydrate on demand for @no_suspend caller."""
+        with tempfile.TemporaryDirectory(prefix="n4-synchof-") as td:
+            base = Path(td)
+            proj = base / "proj"
+            (proj / "src" / "hof").mkdir(parents=True)
+            (proj / "mod.kova").write_text(
+                'Mod { name: "n4hof", version: "0.1.0", paths: ["src"] }\n',
+                encoding="utf-8",
+            )
+            (proj / "src" / "hof" / "hof.kova").write_text(
+                "package n4hof.hof\n"
+                "pub fn apply_cb(x: i64, f: fn(i64) -> i64) -> i64 {\n"
+                "    return f(x) + 1\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            main_path = proj / "src" / "main.kova"
+            main_path.write_text(
+                "package n4hof.app\n"
+                "import hof\n"
+                "@no_suspend\n"
+                "fn run_sync(v: i64) -> i64 {\n"
+                "    return apply_cb(v, |n: i64| -> i64 { return n * 2 })\n"
+                "}\n"
+                "fn main() -> i64 {\n"
+                "    println(run_sync(10))\n"
+                "    return 0\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            exe_suffix = ".exe" if os.name == "nt" else ""
+            exe = base / f"app{exe_suffix}"
+            env = base_env(base / "cache", 4)
+            # 1. Cold build populates disk cache for `n4hof.hof`.
+            run_kova(self.kova, ["build", str(proj), "-o", str(exe)], proj, env)
+            self.assertEqual(run_exe(exe, proj, env).strip(), "21")
+
+            # 2. Edit downstream caller only: `n4hof.hof` hydrates from disk (no live HIR),
+            #    yet `@no_suspend` caller `run_sync` must still trigger on-demand HIR hydration
+            #    so `specialize_sync_hof_calls` specializes `apply_cb`.
+            main_path.write_text(
+                "package n4hof.app\n"
+                "import hof\n"
+                "@no_suspend\n"
+                "fn run_sync(v: i64) -> i64 {\n"
+                "    return apply_cb(v, |n: i64| -> i64 { return n * 3 })\n"
+                "}\n"
+                "fn main() -> i64 {\n"
+                "    println(run_sync(10))\n"
+                "    return 0\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            run_kova(self.kova, ["build", str(proj), "-o", str(exe)], proj, env)
+            self.assertEqual(run_exe(exe, proj, env).strip(), "31")
 
 
 if __name__ == "__main__":
