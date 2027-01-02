@@ -193,6 +193,21 @@ def blake3_hex(data: bytes) -> str:
 
 
 def blake3_file_hex(path: Path) -> str:
+    try:
+        import blake3 as _b3  # type: ignore[import-not-found]
+        h = _b3.blake3()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except ImportError:
+        pass
+    b3sum = shutil.which("b3sum")
+    if b3sum:
+        res = subprocess.run([b3sum, "--no-names", str(path)], capture_output=True, text=True)
+        digest = res.stdout.strip()
+        if res.returncode == 0 and HEX64_RE.match(digest):
+            return digest
     return blake3_hex(path.read_bytes())
 
 
@@ -1082,9 +1097,20 @@ def verify_optimization_evidence_file(
             vrd = row.get("validation_receipt_digest")
             if not isinstance(vrd, str) or not HEX64_RE.match(vrd):
                 errors.append(f"evidence.rows[{ridx}].validation_receipt_digest invalid: {vrd!r}")
-            for rfield in ("backend", "function_key", "opt_kind", "site_key"):
+            for rfield in ("backend", "opt_kind"):
                 if not isinstance(row.get(rfield), str) or not row.get(rfield):
                     errors.append(f"evidence.rows[{ridx}].{rfield} must be non-empty string")
+            jkind = row.get("justification_kind")
+            if jkind not in ("VerifiedVC", "RangeBCE", "CoroCert"):
+                errors.append(f"evidence.rows[{ridx}].justification_kind invalid: {jkind!r}")
+            elif jkind == "VerifiedVC":
+                for vc_field in ("function_key", "site_key", "proof_vc_key", "entry_authority_digest"):
+                    if not isinstance(row.get(vc_field), str) or not row.get(vc_field):
+                        errors.append(f"evidence.rows[{ridx}].{vc_field} must be non-empty string for VerifiedVC")
+            else:
+                cd = row.get("cert_digest")
+                if not isinstance(cd, str) or not HEX64_RE.match(cd):
+                    errors.append(f"evidence.rows[{ridx}].cert_digest must be 64-char hex for {jkind}: {cd!r}")
 
     phase_digests = doc.get("phase_digests")
     if not isinstance(phase_digests, list) or not phase_digests:

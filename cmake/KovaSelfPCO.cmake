@@ -307,13 +307,19 @@ function(kova_self_pco_register_targets)
     set(_pco_common_deps
         "${_verify_stamp}"
         "${KOVA_SELF_VERIFIED_FACTS_FILE}"
-        "${_tool_compiler}"
+        ${_tool_dep}
         "${_keel_backend_rsp}"
         ${_keel_bootstrap_source_deps}
         ${_kova_public_deps}
         ${_kova_query_outputs}
         ${_keel_stage1_dll}
         ${_keel_public_dll})
+    if(TARGET keel_stage1_backend)
+        list(APPEND _pco_common_deps keel_stage1_backend)
+    endif()
+    if(TARGET kova_llvm_bridge_shared)
+        list(APPEND _pco_common_deps kova_llvm_bridge_shared)
+    endif()
 
     # Real FV-053 live PCO self-build: uses --use-verified-facts=live without
     # --obs-check-mode so ${_pco_bin}.kova.opt-evidence.json is always emitted.
@@ -347,7 +353,11 @@ function(kova_self_pco_register_targets)
         WORKING_DIRECTORY "${KOVA_SELF_PCO_SOURCE_ROOT}"
         COMMENT "Verifying kova-pco kova.optimization-evidence.v1 manifest and BLAKE3 digests"
         VERBATIM)
-    add_custom_target(kova_self_pco_evidence DEPENDS "${_evidence_stamp}")
+    if(KOVA_SELF_PCO_LIVE AND NOT KOVA_SELF_PCO_COLD_SEED)
+        add_custom_target(kova_self_pco_evidence ALL DEPENDS "${_evidence_stamp}")
+    else()
+        add_custom_target(kova_self_pco_evidence DEPENDS "${_evidence_stamp}")
+    endif()
     add_dependencies(kova_self_pco_evidence kova_self_pco_build)
 
     # Optional OBS check mode (canary|elide|checked|shadow) build target when requested,

@@ -347,6 +347,52 @@ class TestV5SelfPcoDogfood(unittest.TestCase):
             self.assertNotEqual(bad_md.returncode, 0, "tampered evidence MUST fail manifest_digest verification")
             self.assertTrue(any("manifest_digest mismatch" in e for e in json.loads(bad_md.stdout)["errors"]))
 
+            # 1c. RangeBCE evidence row with empty function_key/site_key and valid 64-hex cert_digest is accepted,
+            #     while RangeBCE missing cert_digest is rejected fail-closed.
+            sys.path.insert(0, str(ROOT / "scripts"))
+            try:
+                from gen_compiler_verified_facts import blake3_hex as _b3_hex
+            finally:
+                sys.path.pop(0)
+            base_ev = json.loads(live_ev.read_text(encoding="utf-8"))
+            base_ev.pop("manifest_digest", None)
+            range_row = dict(base_ev["rows"][0])
+            range_row["justification_kind"] = "RangeBCE"
+            range_row["function_key"] = ""
+            range_row["site_key"] = ""
+            range_row["proof_vc_key"] = ""
+            range_row["entry_authority_digest"] = ""
+            range_row["cert_digest"] = "a" * 64
+            base_ev["rows"] = [range_row]
+            canon_range = json.dumps(base_ev, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            schema_tag = "kova.optimization-evidence.v1"
+            base_ev["manifest_digest"] = _b3_hex(
+                f"{len(schema_tag)}:{schema_tag}{len(canon_range.encode('utf-8'))}:{canon_range}".encode("utf-8")
+            )
+            range_ev_path = work / "range_bce.kova.opt-evidence.json"
+            range_ev_path.write_text(json.dumps(base_ev, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+            ok_range = self.run_gen(
+                "--verify-evidence", str(range_ev_path),
+                "--binary", str(bin_live),
+                "--min-elided", "1",
+                "--json",
+            )
+            self.assertEqual(ok_range.returncode, 0, ok_range.stdout + ok_range.stderr)
+
+            bad_range_ev = dict(base_ev)
+            bad_range_ev.pop("manifest_digest", None)
+            bad_row = dict(range_row)
+            bad_row["cert_digest"] = ""
+            bad_range_ev["rows"] = [bad_row]
+            canon_bad = json.dumps(bad_range_ev, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            bad_range_ev["manifest_digest"] = _b3_hex(
+                f"{len(schema_tag)}:{schema_tag}{len(canon_bad.encode('utf-8'))}:{canon_bad}".encode("utf-8")
+            )
+            bad_range_path = work / "range_bce_bad.kova.opt-evidence.json"
+            bad_range_path.write_text(json.dumps(bad_range_ev, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+            fail_range = self.run_gen("--verify-evidence", str(bad_range_path), "--binary", str(bin_live), "--json")
+            self.assertNotEqual(fail_range.returncode, 0, "RangeBCE without 64-hex cert_digest MUST fail closed")
+
             # 2. Mode-B taint (`builtin.assume`) MUST NEVER elide checks!
             taint_src = work / "mode_b_taint.kova"
             taint_src.write_text(MODE_B_TAINTED_PROGRAM, encoding="utf-8")
