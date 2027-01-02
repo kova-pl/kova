@@ -30,7 +30,6 @@ import stage1.comptime.read_set.{CtReadSetRecorder, ct_read_set_is_valid}
 import stage1.dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
 import stage1.storage.vec.{DomainVec}
 import stage1.v2.jit.ctj2_types.{
-    Digest256,
     CtTier,
     CtWorkerState,
     CtSourceSpan,
@@ -39,6 +38,7 @@ import stage1.v2.jit.ctj2_types.{
     digest256_from_byte,
     ct_tier_id,
     ct_worker_state_id,
+    ct_status_code,
 }
 import stage1.v2.jit.ctj2_protocol.{
     CTJ2_VERSION_MAJOR,
@@ -177,8 +177,8 @@ fn ct_obs_emit(enabled: bool, name: String, site_id: u32, val: u64) -> void {
     }, 256)
 }
 
-fn ct_v2_digest_from_u64(val: u64, domain_tag: u8) -> Digest256 {
-    let mut d: Digest256 = digest256_zero()
+fn ct_v2_digest_from_u64(val: u64, domain_tag: u8) -> [32]u8 {
+    let mut d: [32]u8 = digest256_zero()
     d[0] = domain_tag
     d[1] = builtin.lossy_to[u8](val & 0xFF)
     d[2] = builtin.lossy_to[u8]((val >> 8) & 0xFF)
@@ -268,7 +268,7 @@ fn ct_v2_build_eval_plan(
     }
 }
 
-fn ct_v2_compiled_key(inv: CtInvocation) -> Digest256 {
+fn ct_v2_compiled_key(inv: CtInvocation) -> [32]u8 {
     let fn_d = ct_v2_digest_from_u64(builtin.bitcast[u64](inv.fn_logic_digest), 1)
     let tgt_d = ct_v2_digest_from_u64(builtin.bitcast[u64](inv.target.target_digest), 2)
     return compute_compiled_key(CompiledKeyInput {
@@ -285,29 +285,37 @@ fn ct_v2_compiled_key(inv: CtInvocation) -> Digest256 {
     })
 }
 
-fn ct_v2_ensure_worker_slot(mut pool: CtWorkerPool, policy_digest: Digest256) -> bool {
+/// Ensure slot 0 in `CtWorkerPool` is in `Idle` with verified OS confinement.
+/// Returns `(ready, respawned)` so callers can account for worker respawns
+/// and fail closed (or fall back in Auto mode) when confinement is not verified.
+fn ct_v2_ensure_worker_slot(mut pool: CtWorkerPool, policy_digest: [32]u8, confined: bool) -> (bool, bool) {
+    if !confined {
+        return (false, false)
+    }
     if pool.slots.len() == 0 {
-        let idx = pool.spawn_slot(policy_digest) catch { return false }
-        pool.begin_handshake(idx) catch { return false }
-        pool.complete_handshake(idx, true, CTJ2_COMPULSORY_FEATURES) catch { return false }
-        return true
+        let idx = pool.spawn_slot(policy_digest) catch { return (false, false) }
+        pool.begin_handshake(idx) catch { return (false, false) }
+        pool.complete_handshake(idx, confined, CTJ2_COMPULSORY_FEATURES) catch { return (false, false) }
+        return (true, false)
     }
     let st = ct_worker_state_id(pool.slots[0].state)
     if st == 2 {
-        return true
+        return (pool.slots[0].confinement_verified, false)
     }
     if st == 4 {
         let _ = pool.reap_slot(0)
         let _ = pool.respawn_slot(0, policy_digest)
         let _ = pool.begin_handshake(0)
-        return pool.complete_handshake(0, true, CTJ2_COMPULSORY_FEATURES).is_ok()
+        let ok = pool.complete_handshake(0, confined, CTJ2_COMPULSORY_FEATURES).is_ok()
+        return (ok, true)
     }
     if st == 5 {
         let _ = pool.respawn_slot(0, policy_digest)
         let _ = pool.begin_handshake(0)
-        return pool.complete_handshake(0, true, CTJ2_COMPULSORY_FEATURES).is_ok()
+        let ok = pool.complete_handshake(0, confined, CTJ2_COMPULSORY_FEATURES).is_ok()
+        return (ok, true)
     }
-    return false
+    return (false, false)
 }
 
 /// Unified compile-time evaluation engine serving all 4 surfaces:
@@ -337,7 +345,9 @@ impl CtEvalEngine {
             CtJitCliMode.Auto => CtJitMode.Auto,
             CtJitCliMode.Diff => CtJitMode.Auto,
         }
-        let mut svc = CtExecutionService.new(svc_mode, host_env, CtFuelSchedule.v1())
+        let mut sched = CtFuelSchedule.v1()
+        sched.version = CT_FUEL_SCHEDULE_VERSION_V2
+        let mut svc = CtExecutionService.new(svc_mode, host_env, sched)
         svc.obs_enabled = obs_enabled
         return CtEvalEngine {
             cli_mode: cli_mode,
@@ -370,7 +380,9 @@ impl CtEvalEngine {
 
     pub fn v2_select_tier_for(self, prog: CtIrProgram, inv: CtInvocation, semantic_cache_hit: bool) -> CtDispatchDecision {
         let env = ct_v2_build_dispatch_env(self.cli_mode, self.service.host_env, semantic_cache_hit)
-        let installed = self.v2_pool.slots.len() > 0 && self.v2_pool.native_cache.entries.len() > 0
+        let key = ct_v2_compiled_key(inv)
+        let installed = self.v2_pool.slots.len() > 0 &&
+            self.v2_pool.native_cache.contains_key(self.v2_pool.slots[0].generation, key)
         let plan = ct_v2_build_eval_plan(prog, inv, self.service.host_env.native_backend_available, installed)
         return select_ct_tier(env, plan)
     }
@@ -384,15 +396,20 @@ impl CtEvalEngine {
         sequence: u32,
         image_id: u64,
     ) -> Result[Vec[u8], String] {
+        let raw_scratch = if inv.arena_budget_bytes > 0 { inv.arena_budget_bytes } else { CT_DEFAULT_ARENA_BUDGET_BYTES }
+        if raw_scratch > 4294967295 {
+            return Err("arena_budget_bytes exceeds u32 CTJ2 scratch_limit")
+        }
+        let eff_caps = inv.capabilities_mask & ct_capabilities_for_kind(inv.kind)
         let req = Ctj2InvokeReq {
             image_id: image_id,
             revision_id: inv.revision_id,
             invocation_kind: ct_invocation_kind_id(inv.kind),
             fuel_schedule_version: self.v2_fuel_schedule_version,
-            granted_caps: inv.capabilities_mask,
+            granted_caps: eff_caps,
             fuel_limit: normalize_fuel_budget(inv.fuel_budget),
             max_depth: normalize_depth_budget(inv.depth_budget),
-            scratch_limit: builtin.lossy_to[u32](if inv.arena_budget_bytes > 0 { inv.arena_budget_bytes } else { CT_DEFAULT_ARENA_BUDGET_BYTES }),
+            scratch_limit: builtin.lossy_to[u32](raw_scratch),
             wall_deadline_ms: 2000,
             max_host_queries: 64,
             compiled_key_digest: ct_v2_compiled_key(inv),
@@ -420,6 +437,7 @@ impl CtEvalEngine {
         self.counters.worker_respawns += 1
         ct_obs_emit(self.obs_enabled, "ct_jit.worker_respawns", 1, self.counters.worker_respawns)
         if self.v2_pool.slots.len() > 0 {
+            let confined = self.service.host_env.confinement_available && !self.service.host_env.confinement_denied_by_host
             let st = ct_worker_state_id(self.v2_pool.slots[0].state)
             if st != 5 {
                 if st != 4 {
@@ -429,7 +447,7 @@ impl CtEvalEngine {
             }
             let _ = self.v2_pool.respawn_slot(0, digest256_from_byte(1))
             let _ = self.v2_pool.begin_handshake(0)
-            let _ = self.v2_pool.complete_handshake(0, true, CTJ2_COMPULSORY_FEATURES)
+            let _ = self.v2_pool.complete_handshake(0, confined, CTJ2_COMPULSORY_FEATURES)
         }
     }
 
@@ -502,7 +520,7 @@ impl CtEvalEngine {
         let policy = ct_resolve_engine_policy(self.service.mode, self.service.host_env, eff_inv)
         let v2_compiled_key = ct_v2_compiled_key(eff_inv)
         let v2_installed = if self.v2_pool.slots.len() > 0 {
-            self.v2_pool.native_cache.lookup(self.v2_pool.slots[0].generation, v2_compiled_key).is_some()
+            self.v2_pool.native_cache.contains_key(self.v2_pool.slots[0].generation, v2_compiled_key)
         } else {
             false
         }
@@ -510,10 +528,12 @@ impl CtEvalEngine {
         let v2_plan = ct_v2_build_eval_plan(prog, eff_inv, self.service.host_env.native_backend_available, v2_installed)
         let v2_dec = select_ct_tier(v2_env, v2_plan)
         self.last_v2_tier = v2_dec.tier
+        let host_confined = self.service.host_env.confinement_available && !self.service.host_env.confinement_denied_by_host
         let policy_allows_native = match policy.decision {
             CtEngineDecision.UseNativeWorker => v2_dec.ok,
             _ => false,
         }
+        let v2_auto_allows_native = policy_allows_native && ct_tier_id(v2_dec.tier) == 3
         let v2_policy_digest = digest256_from_byte(1)
         let v2_image_bytes: u64 = if v2_plan.image_bytes > 0 { v2_plan.image_bytes } else { 64 }
 
@@ -540,11 +560,16 @@ impl CtEvalEngine {
         match self.cli_mode {
             CtJitCliMode.Diff => {
                 if !policy_allows_native {
-                    let fail_st = match policy.decision {
-                        CtEngineDecision.FailClosed => policy.failure_status,
-                        _ => CtTerminalStatus.RuntimeUnavailable,
+                    let fail_st = if !v2_dec.ok {
+                        ct_terminal_status_from_code(ct_status_code(v2_dec.failure_status))
+                    } else {
+                        match policy.decision {
+                            CtEngineDecision.FailClosed => policy.failure_status,
+                            _ => CtTerminalStatus.RuntimeUnavailable,
+                        }
                     }
-                    let fail = ct_failure_result(invocation, CtEngineKind.None, fail_st, policy.reason, 0, 0)
+                    let fail_reason = if !v2_dec.ok { v2_dec.reason } else { policy.reason }
+                    let fail = ct_failure_result(invocation, CtEngineKind.None, fail_st, fail_reason, 0, 0)
                     hs_interp.drop()
                     hs_native.drop()
                     return (fail, None)
@@ -553,27 +578,38 @@ impl CtEvalEngine {
                 let it = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
                 let nt = match native_fn {
                     Some(nfn) => {
-                        let pool_ready = ct_v2_ensure_worker_slot(self.v2_pool, v2_policy_digest)
-                        let mut pool_inv_id: u64 = 0
-                        if pool_ready {
-                            if let Ok(img_id) = self.v2_pool.install_image(0, v2_compiled_key, v2_image_bytes) {
-                                if let Ok(inv_id) = self.v2_pool.begin_execute(0, img_id) {
-                                    pool_inv_id = inv_id
-                                }
-                            }
+                        let (pool_ready, respawned) = ct_v2_ensure_worker_slot(self.v2_pool, v2_policy_digest, host_confined)
+                        if respawned {
+                            self.counters.worker_respawns += 1
+                            ct_obs_emit(self.obs_enabled, "ct_jit.worker_respawns", 1, self.counters.worker_respawns)
+                        }
+                        if !pool_ready {
+                            let fail_st = if !host_confined { CtTerminalStatus.SandboxViolation } else { CtTerminalStatus.EngineFault }
+                            let fail = ct_failure_result(invocation, CtEngineKind.NativeWorker, fail_st, "CTJ2 worker pool slot unavailable or unconfined", 0, 0)
+                            hs_interp.drop()
+                            hs_native.drop()
+                            return (fail, None)
+                        }
+                        let img_id = self.v2_pool.install_image(0, v2_compiled_key, v2_image_bytes) catch {
+                            let fail = ct_failure_result(invocation, CtEngineKind.NativeWorker, CtTerminalStatus.EngineFault, "CTJ2 worker image installation rejected", 0, 0)
+                            hs_interp.drop()
+                            hs_native.drop()
+                            return (fail, None)
+                        }
+                        let pool_inv_id = self.v2_pool.begin_execute(0, img_id) catch {
+                            let fail = ct_failure_result(invocation, CtEngineKind.NativeWorker, CtTerminalStatus.EngineFault, "CTJ2 worker begin_execute rejected", 0, 0)
+                            hs_interp.drop()
+                            hs_native.drop()
+                            return (fail, None)
                         }
                         let nres = nfn(prog, args, hs_native, snaps, sched, kind_id)
                         match move nres {
                             Ok(move t) => {
-                                if pool_inv_id != 0 {
-                                    let _ = self.v2_pool.complete_execute(0, pool_inv_id, true)
-                                }
+                                let _ = self.v2_pool.complete_execute(0, pool_inv_id, true)
                                 move t
                             },
                             Err(err) => {
-                                if pool_inv_id != 0 {
-                                    let _ = self.v2_pool.complete_execute(0, pool_inv_id, false)
-                                }
+                                let _ = self.v2_pool.complete_execute(0, pool_inv_id, false)
                                 let fail = ct_failure_result(invocation, CtEngineKind.NativeWorker, CtTerminalStatus.EngineFault, err, 0, 0)
                                 hs_interp.drop()
                                 hs_native.drop()
@@ -616,36 +652,53 @@ impl CtEvalEngine {
             },
             CtJitCliMode.On => {
                 if !policy_allows_native {
-                    let fail = ct_failure_result(invocation, CtEngineKind.None, policy.failure_status, policy.reason, 0, 0)
+                    let fail_st = if !v2_dec.ok {
+                        ct_terminal_status_from_code(ct_status_code(v2_dec.failure_status))
+                    } else {
+                        policy.failure_status
+                    }
+                    let fail_reason = if !v2_dec.ok { v2_dec.reason } else { policy.reason }
+                    let fail = ct_failure_result(invocation, CtEngineKind.None, fail_st, fail_reason, 0, 0)
                     hs_interp.drop()
                     hs_native.drop()
                     return (fail, None)
                 }
                 match native_fn {
                     Some(nfn) => {
-                        let pool_ready = ct_v2_ensure_worker_slot(self.v2_pool, v2_policy_digest)
-                        let mut pool_inv_id: u64 = 0
-                        if pool_ready {
-                            if let Ok(img_id) = self.v2_pool.install_image(0, v2_compiled_key, v2_image_bytes) {
-                                if let Ok(inv_id) = self.v2_pool.begin_execute(0, img_id) {
-                                    pool_inv_id = inv_id
-                                }
-                            }
+                        let (pool_ready, respawned) = ct_v2_ensure_worker_slot(self.v2_pool, v2_policy_digest, host_confined)
+                        if respawned {
+                            self.counters.worker_respawns += 1
+                            ct_obs_emit(self.obs_enabled, "ct_jit.worker_respawns", 1, self.counters.worker_respawns)
+                        }
+                        if !pool_ready {
+                            let fail_st = if !host_confined { CtTerminalStatus.SandboxViolation } else { CtTerminalStatus.EngineFault }
+                            let fail = ct_failure_result(invocation, CtEngineKind.NativeWorker, fail_st, "CTJ2 worker pool slot unavailable or unconfined", 0, 0)
+                            hs_interp.drop()
+                            hs_native.drop()
+                            return (fail, None)
+                        }
+                        let img_id = self.v2_pool.install_image(0, v2_compiled_key, v2_image_bytes) catch {
+                            let fail = ct_failure_result(invocation, CtEngineKind.NativeWorker, CtTerminalStatus.EngineFault, "CTJ2 worker image installation rejected", 0, 0)
+                            hs_interp.drop()
+                            hs_native.drop()
+                            return (fail, None)
+                        }
+                        let pool_inv_id = self.v2_pool.begin_execute(0, img_id) catch {
+                            let fail = ct_failure_result(invocation, CtEngineKind.NativeWorker, CtTerminalStatus.EngineFault, "CTJ2 worker begin_execute rejected", 0, 0)
+                            hs_interp.drop()
+                            hs_native.drop()
+                            return (fail, None)
                         }
                         let nres = nfn(prog, args, hs_native, snaps, sched, kind_id)
                         match move nres {
                             Ok(move t) => {
-                                if pool_inv_id != 0 {
-                                    let _ = self.v2_pool.complete_execute(0, pool_inv_id, true)
-                                }
+                                let _ = self.v2_pool.complete_execute(0, pool_inv_id, true)
                                 chosen_trace = move t
                                 chosen_engine = CtEngineKind.NativeWorker
                                 chosen_deps = hs_native.read_set.deps
                             },
                             Err(err) => {
-                                if pool_inv_id != 0 {
-                                    let _ = self.v2_pool.complete_execute(0, pool_inv_id, false)
-                                }
+                                let _ = self.v2_pool.complete_execute(0, pool_inv_id, false)
                                 let fail = ct_failure_result(invocation, CtEngineKind.NativeWorker, CtTerminalStatus.EngineFault, err, 0, 0)
                                 hs_interp.drop()
                                 hs_native.drop()
@@ -662,10 +715,14 @@ impl CtEvalEngine {
                 }
             },
             CtJitCliMode.Auto => {
-                if policy_allows_native {
+                if v2_auto_allows_native {
                     match native_fn {
                         Some(nfn) => {
-                            let pool_ready = ct_v2_ensure_worker_slot(self.v2_pool, v2_policy_digest)
+                            let (pool_ready, respawned) = ct_v2_ensure_worker_slot(self.v2_pool, v2_policy_digest, host_confined)
+                            if respawned {
+                                self.counters.worker_respawns += 1
+                                ct_obs_emit(self.obs_enabled, "ct_jit.worker_respawns", 1, self.counters.worker_respawns)
+                            }
                             let mut pool_inv_id: u64 = 0
                             if pool_ready {
                                 if let Ok(img_id) = self.v2_pool.install_image(0, v2_compiled_key, v2_image_bytes) {
@@ -674,26 +731,30 @@ impl CtEvalEngine {
                                     }
                                 }
                             }
-                            let nres = nfn(prog, args, hs_native, snaps, sched, kind_id)
-                            match move nres {
-                                Ok(move t) => {
-                                    if pool_inv_id != 0 {
+                            if pool_inv_id == 0 {
+                                self.counters.fallback_count += 1
+                                ct_obs_emit(self.obs_enabled, "ct_jit.fallback_count", kind_id, self.counters.fallback_count)
+                                chosen_trace = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
+                                chosen_engine = CtEngineKind.Interpreter
+                                chosen_deps = hs_interp.read_set.deps
+                            } else {
+                                let nres = nfn(prog, args, hs_native, snaps, sched, kind_id)
+                                match move nres {
+                                    Ok(move t) => {
                                         let _ = self.v2_pool.complete_execute(0, pool_inv_id, true)
-                                    }
-                                    chosen_trace = move t
-                                    chosen_engine = CtEngineKind.NativeWorker
-                                    chosen_deps = hs_native.read_set.deps
-                                },
-                                Err(_) => {
-                                    if pool_inv_id != 0 {
+                                        chosen_trace = move t
+                                        chosen_engine = CtEngineKind.NativeWorker
+                                        chosen_deps = hs_native.read_set.deps
+                                    },
+                                    Err(_) => {
                                         let _ = self.v2_pool.complete_execute(0, pool_inv_id, false)
-                                    }
-                                    self.counters.fallback_count += 1
-                                    ct_obs_emit(self.obs_enabled, "ct_jit.fallback_count", kind_id, self.counters.fallback_count)
-                                    chosen_trace = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
-                                    chosen_engine = CtEngineKind.Interpreter
-                                    chosen_deps = hs_interp.read_set.deps
-                                },
+                                        self.counters.fallback_count += 1
+                                        ct_obs_emit(self.obs_enabled, "ct_jit.fallback_count", kind_id, self.counters.fallback_count)
+                                        chosen_trace = ct_ir_interpret(prog, args, hs_interp, snaps, sched)
+                                        chosen_engine = CtEngineKind.Interpreter
+                                        chosen_deps = hs_interp.read_set.deps
+                                    },
+                                }
                             }
                         },
                         None => {

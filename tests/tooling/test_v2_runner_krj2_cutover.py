@@ -28,10 +28,11 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_BUILD_DIR = Path(os.environ.get("KOVA_BUILD_DIR", "/tmp/bld-v2"))
-KOVA_BIN = Path(os.environ.get("KOVA_BIN", str(DEFAULT_BUILD_DIR / "kova")))
+EXE = ".exe" if os.name == "nt" else ""
+DEFAULT_BUILD_DIR = Path(os.environ.get("KOVA_BUILD_DIR", str(ROOT / "build")))
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", str(DEFAULT_BUILD_DIR / f"kova{EXE}")))
 KOVA_BACKEND_RSP = Path(
-    os.environ.get("KOVA_BACKEND_RSP", str(DEFAULT_BUILD_DIR / "keel_backend_libs.rsp"))
+    os.environ.get("KOVA_BACKEND_RSP", str(KOVA_BIN.parent / "keel_backend_libs.rsp"))
 )
 
 
@@ -43,6 +44,8 @@ def _kova_env() -> dict[str, str]:
     env["KEEL_STD_DIR"] = str(ROOT / "std")
     if KOVA_BACKEND_RSP.is_file():
         env["KOVA_BACKEND_RSP"] = str(KOVA_BACKEND_RSP)
+    if os.name == "nt":
+        env["PATH"] = str(KOVA_BIN.parent) + os.pathsep + env.get("PATH", "")
     env["KOVA_DAEMON"] = "0"
     return env
 
@@ -78,6 +81,8 @@ import stage1.comptime.semantic_policy.{CtHostEnvironment}
 import stage1.dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
 import stage1.storage.vec.{DomainVec}
 import stage1.v2.jit.ctj2_protocol.{CTJ2_OP_INVOKE_REQ, ctj2_decode_frame, ctj2_decode_invoke_req}
+import stage1.v2.jit.runner_krj2.{Krj2GraphChunk, krj2_encode_graph_chunk, krj2_decode_graph_chunk}
+import stage1.v2.jit.ctj2_types.{digest256_from_byte}
 
 fn fake_native_exec(
     prog: CtIrProgram,
@@ -143,8 +148,21 @@ fn main() -> i32 {
     assert_eq(sum.digest, 777)
     assert_eq(host_test_host_encode(sum), "KRJ2 OK 5 0 0 1 777")
     assert(host_test_host_decode("KTH1 OK 5 0 0 1 777").is_err())
+    assert(host_test_host_decode("KRJ2 OK -1 0 0 0 777").is_err())
     assert(host_test_host_reply_is_bye("KRJ2 SHUTDOWN"))
     assert(!host_test_host_reply_is_bye("KTH1 BYE"))
+
+    // P1-3: u64 overflow in krj2_decode_graph_chunk MUST be rejected (offset + clen wraparound)
+    let mut ovf_chunk = Vec[u8].new()
+    ovf_chunk.push(0xAA)
+    ovf_chunk.push(0xBB)
+    let ovf_raw = krj2_encode_graph_chunk(Krj2GraphChunk {
+        graph_digest: digest256_from_byte(9),
+        total_bytes: 16,
+        chunk_offset: 18446744073709551615, // u64::MAX
+        chunk_bytes: ovf_chunk,
+    })
+    assert(krj2_decode_graph_chunk(ovf_raw).is_err())
 
     let shut = host_test_krj2_encode_shutdown_frame(9, 1, 1, 50) catch { return 11 }
     assert(host_test_krj2_is_shutdown_frame(shut))
@@ -184,21 +202,37 @@ fn main() -> i32 {
     assert(r2.cache_hit)
     assert_eq(eng.v2_dispatch_tier_id(), 0)
 
-    // Third call (bypass cache, same compiled key): hits v2_pool native_cache!
+    // Third call (bypass cache, same compiled key): hits v2_pool native_cache exactly ONCE (no double-count)!
     let (r3, _) = eng.eval_ir(make_inv(3, 500, true), make_const_prog(), args, snaps, world, Some(fake_native_exec))
     assert_eq(r3.value_digest, 42)
     assert_eq(eng.v2_dispatch_tier_id(), 3)
     assert_eq(eng.v2_pool_completed_calls(), 2)
-    assert(eng.v2_pool_native_cache_hits() >= 1)
+    assert_eq(eng.v2_pool_native_cache_hits(), 1)
 
-    // Encode a canonical V2 CTJ2 invoke frame & decode via stage1.v2.jit.ctj2_protocol
-    let frame = eng.v2_encode_invoke_frame(make_inv(4, 500, true), 99, 1, 1, 1) catch { return 20 }
+    // P1-1: v2_encode_invoke_frame MUST mask granted_caps by kind and reject > u32::MAX arena budget
+    let mut over_cap_inv = make_inv(4, 500, true)
+    over_cap_inv.capabilities_mask = 0xFFFFFFFFFFFFFFFF
+    let frame = eng.v2_encode_invoke_frame(over_cap_inv, 99, 1, 1, 1) catch { return 20 }
     let dec_f = ctj2_decode_frame(frame) catch { return 21 }
     assert_eq(dec_f.header.opcode, CTJ2_OP_INVOKE_REQ)
     let dec_req = ctj2_decode_invoke_req(dec_f.payload) catch { return 22 }
     assert_eq(dec_req.fuel_schedule_version, 2)
     assert_eq(dec_req.fuel_limit, 1000000)
     assert_eq(dec_req.max_depth, 128)
+    assert_eq(dec_req.granted_caps, ct_capabilities_for_kind(CtInvocationKind.ComptimeFn))
+
+    let mut huge_arena_inv = make_inv(5, 500, true)
+    huge_arena_inv.arena_budget_bytes = 5000000000 // > u32::MAX
+    assert(eng.v2_encode_invoke_frame(huge_arena_inv, 99, 1, 2, 1).is_err())
+
+    // P1-2: Auto mode on trivial 2-op scalar program stays on T1_InlineInterpreter (tier 1) without invoking native
+    let mut auto_eng = CtEvalEngine.new(CtJitCliMode.Auto, make_confined_env(), false)
+    defer auto_eng.drop()
+    let (ar1, _) = auto_eng.eval_ir(make_inv(6, 501, true), make_const_prog(), args, snaps, world, Some(fake_native_exec))
+    assert_eq(ct_terminal_status_code(ar1.status), 0)
+    assert_eq(ar1.value_digest, 42)
+    assert_eq(auto_eng.v2_dispatch_tier_id(), 1)
+    assert_eq(auto_eng.v2_pool_completed_calls(), 0)
 
     // Worker respawn advances generation in v2_pool
     let gen_before = eng.v2_pool.slots[0].generation
@@ -278,24 +312,24 @@ class V2RunnerKrj2CutoverTests(unittest.TestCase):
 
     def test_obsd_main_check_green(self) -> None:
         if not KOVA_BIN.is_file():
-            self.skipTest(f"Kova binary not found at {KOVA_BIN}")
+            self.fail(f"Kova binary not found at {KOVA_BIN}")
         proc = subprocess.run(
             [str(KOVA_BIN), "check", str(ROOT / "compiler" / "obsd_main.kova")],
             cwd=str(ROOT),
             env=_kova_env(),
             text=True,
             capture_output=True,
-            timeout=120,
+            timeout=240,
         )
         self.assertEqual(proc.returncode, 0, f"kova check obsd_main.kova failed:\n{proc.stdout}\n{proc.stderr}")
 
     def test_live_krj2_and_ctj2_wiring_executable(self) -> None:
         if not KOVA_BIN.is_file():
-            self.skipTest(f"Kova binary not found at {KOVA_BIN}")
+            self.fail(f"Kova binary not found at {KOVA_BIN}")
         with tempfile.TemporaryDirectory(prefix="kova-v2-cutover-") as td_s:
             td = Path(td_s)
             src = td / "main.kova"
-            exe = td / "v2_wiring_test"
+            exe = td / f"v2_wiring_test{EXE}"
             src.write_text(LIVE_V2_WIRING_TEST_KOVA, encoding="utf-8")
             bld = subprocess.run(
                 [str(KOVA_BIN), "build", str(src), "-o", str(exe)],
@@ -319,7 +353,7 @@ class V2RunnerKrj2CutoverTests(unittest.TestCase):
 
     def test_discover_json_reports_krj2_protocol(self) -> None:
         if not KOVA_BIN.is_file():
-            self.skipTest(f"Kova binary not found at {KOVA_BIN}")
+            self.fail(f"Kova binary not found at {KOVA_BIN}")
         with tempfile.TemporaryDirectory(prefix="kova-v2-disc-") as td_s:
             td = Path(td_s)
             suite_dir = td / "tests" / "sample"
