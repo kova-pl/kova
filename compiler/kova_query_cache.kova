@@ -4,7 +4,7 @@
 //! `QueryDb` on daemon startup with 0 re-parses for unchanged packages.
 package kova_stage1
 
-import build_cas.{BuildCacheFs}
+import build_cas.{BuildCacheFs, keel_fs_os_cache_lock}
 import runtime_abi
 import kova_hir_pool
 import kova_query_model
@@ -13,10 +13,71 @@ import stage1.pir.cbpir_format.{cbpir_validate_blob}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.region.{ScopeArena}
+import stage1.v2.query.keys.{
+    QueryKey,
+    QueryKind,
+    canon_hasher_new,
+    digest_zero,
+    le64_bytes,
+    query_key_for_input,
+    read_le64_from_digest,
+}
+import stage1.v2.query.kqex2.{
+    KQX2_MAGIC_0,
+    KQX2_MAGIC_1,
+    KQX2_MAGIC_2,
+    KQX2_MAGIC_3,
+    KQX2_SCHEMA_VERSION,
+    KQX2_SEMANTIC_EPOCH,
+    KQX_NS_DECL,
+    KQX_SEC_STRINGS,
+    Kqex2View,
+    Kqex2Writer,
+    SourceAuthority,
+    kqex2_writer_new,
+    open_kqex2,
+}
+import stage1.v2.query.query_db.{
+    query_db_with_capacity,
+}
+import rt.atomic.{MemoryOrder, atomic_fetch_add_u64, atomic_store_u64}
+import std.alloc.{Layout, SystemAllocator}
+import std.collections.{Vec}
 import std.fmt.{fmt_i64, fmt_u64}
+import std.task.native.{WorkerScope, native_workers}
+import std.text.{copy_string, starts_with}
+
+extern "C" fn keel_os_pid() -> i64
+extern "C" fn keel_osfs_open_read_info(fs: i64, path: String, path_len: usize, max_bytes: i64, size_out: *mut u64) -> i64
+extern "C" fn keel_osfs_read_fd(fd: i64, offset: i64, data: usize, size: usize) -> i64
+extern "C" fn keel_osfs_close_fd(fd: i64) -> void
+extern "C" fn keel_fs_stream_open(fs: i64, path: String, path_len: i64, mode: i64) -> i64
+extern "C" fn keel_fs_stream_write(file: i64, offset: i64, bytes: i64) -> i64
+extern "C" fn keel_fs_stream_close(file: i64) -> i64
+extern "C" fn keel_fs_stream_readdir(file: i64, limit: i64) -> i64
+extern "C" fn keel_fs_stream_dir_count(snapshot: i64) -> i64
+extern "C" fn keel_fs_stream_dir_name(snapshot: i64, index: i64) -> String
+extern "C" fn keel_fs_stream_dir_kind(snapshot: i64, index: i64) -> i64
+extern "C" fn keel_fs_stream_dir_destroy(snapshot: i64) -> void
+extern "C" fn keel_fs_os_rename(fs: i64, from: String, to: String) -> i64
+extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
+extern "C" fn keel_utf8_validate(data: *const u8, size: usize) -> bool
+
+@repr(.c)
+struct KqcTextSnapshot {
+    words: [3]u64,
+    status: i64,
+}
+
+extern "C" fn keel_str_copy_snapshot(data: *const u8, size: usize, oom: i64) -> KqcTextSnapshot
 
 pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
 const KQID_V2_MAGIC: u32 = 0x3244494b // "KID2" (decl + body hashes + upstream export digests)
+const KQ_INDEX_FILENAME: String = "kq_index.v2"
+const KQ_INDEX_LOCK_FILENAME: String = "kq_index.v2.lock"
+const KQ_INDEX_MAX_BYTES: i64 = 16777216 // 16 MiB cap on workspace hydration index
+const KQ_INDEX_COMPACT_BYTES: i64 = 2097152 // compact log once > 2 MiB
 // Version 7 adds ExportedField.cbpir_flags (preserving @ghost field erasure across packages).
 // Version 8 adds ExportedType ownership metadata (tparam_value_mask, ownership_digest, defining_pkg/sym).
 // Version 9 stores relocatable declaration locations separately from nominal keys.
@@ -25,10 +86,10 @@ const KQID_V2_MAGIC: u32 = 0x3244494b // "KID2" (decl + body hashes + upstream e
 // Version 12 requires explicit evolution bits, including staged public declarations.
 // Version 13 distinguishes literal kinds across package boundaries.
 // Version 14 combines declaration locations with ownership metadata.
-pub const KQEX_VERSION: u16 = 15
-// Epoch 32 combines nominal instance identity with ExportedType ownership metadata.
-// Earlier sidecars could describe CBPIR whose proof dependencies were lost.
-const KQEX_EPOCH: u16 = 33
+// Version 16 aligns sidecar epoch with KQX2 (epoch 34) and workspace hydration index `kq_index.v2`.
+pub const KQEX_VERSION: u16 = 16
+// Epoch 34 matches `KQX2_SEMANTIC_EPOCH` from `stage1.v2.query.kqex2`.
+const KQEX_EPOCH: u16 = 34
 pub const KQ_CACHE_MAX_FILE_BYTES: u64 = 268435456 // 256 MiB per package artifact
 
 // ── Binary Writer / Reader Primitives ─────────────────────────────────────────
@@ -123,9 +184,24 @@ fn kqc_read_str(mut r: KqcReader) -> Result[(String, KqcReader), String] {
     let n = qdb_i64(ulen)
     if n < 0 || r.pos < 0 || r.pos > r.len || n > r.len - r.pos { return Err("cache: string out of bounds") }
     if n == 0 { return Ok(("", r)) }
-    let sl = r.bytes.slice_owned(r.pos, r.pos + n) catch { return Err("cache: oom string slice") }
-    defer sl.drop()
-    let txt = sl.to_str() catch { return Err("cache: invalid utf8 string") }
+    let mut non_ascii = false
+    let mut k: i64 = 0
+    while k < n {
+        let b = unsafe { ptr_load[u8](r.base, r.pos + k) }
+        if b == 0 { return Err("cache: invalid utf8 string") }
+        if b >= 128 { non_ascii = true }
+        k += 1
+    }
+    let data = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](r.base + r.pos)) }
+    let sz = builtin.lossy_to[usize](n)
+    if non_ascii && !unsafe { keel_utf8_validate(data, sz) } {
+        return Err("cache: invalid utf8 string")
+    }
+    let copy = unsafe { keel_str_copy_snapshot(data, sz, 1) }
+    if copy.status != 0 { return Err("cache: oom string slice") }
+    let words = copy.words[0..3]
+    let address = unsafe { builtin.addr(words.as_ptr()) }
+    let txt = unsafe { *ptr.from_addr[*const String](address) }
     r.pos += n
     return Ok((txt, r))
 }
@@ -170,6 +246,7 @@ impl HydratedPkgSidecar {
     pub fn destroy(self) -> void {
         self.exports.destroy()
         self.body_hashes.destroy()
+        self.cgus.drop()
     }
 }
 
@@ -213,7 +290,11 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
     kqc_put_str(out, exports.pkg_name)?
 
     kqc_put_u32(out, qdb_u32(exports.access_keys.len()))?
-    for key in exports.access_keys { kqc_put_str(out, key)? }
+    let mut aki: i64 = 0
+    while aki < exports.access_keys.len() {
+        kqc_put_str(out, exports.access_keys.index_get(aki))?
+        aki += 1
+    }
 
     // CGU handles
     kqc_put_u32(out, qdb_u32(cgus.len()))?
@@ -444,6 +525,7 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
         if !ok {
             exports.destroy()
             body_hashes.destroy()
+            cgus.drop()
         }
     }
 
@@ -466,9 +548,17 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
         return Err("cache: trailing bytes in sidecar")
     }
     // Preserve F6: verify and initialize ownership_digest alongside exports_digest.
-    exports.ownership_digest = exports.compute_ownership_digest()
-    let recomputed = exports.compute_digest()
-    if recomputed != exports_digest || exports.ownership_digest != ownership_digest {
+    // Isolate temporary digest strings inside a per-call scratch pass arena so
+    // parallel hydration workers never contend on or leak into global text storage.
+    let verify_region = ScopeArena.new_pass("kqc.verify")
+    let (recomputed_own, recomputed) = with (mem: verify_region.mgr()) {
+        let own = exports.compute_ownership_digest()
+        exports.ownership_digest = own
+        (own, exports.compute_digest())
+    }
+    verify_region.close()
+    exports.ownership_digest = recomputed_own
+    if recomputed != exports_digest || recomputed_own != ownership_digest {
         return Err("cache: exports_digest mismatch on hydrate")
     }
     exports.exports_digest = exports_digest
@@ -693,7 +783,9 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
     let fields_len = exports.fields.len()
     let variants_len = exports.variants.len()
     let sp_len = exports.str_pool.len()
-    for t in exports.types {
+    i = 0
+    while i < exports.types.len() {
+        let t = exports.types.index_get(i)
         if qdb_i64(t.field_start) + qdb_i64(t.field_len) > fields_len {
             return Err("cache: invalid type field range")
         }
@@ -703,27 +795,39 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         if qdb_i64(t.checked_head_start) + qdb_i64(t.checked_head_len) > sp_len {
             return Err("cache: invalid type checked_head range")
         }
+        i += 1
     }
-    for v in exports.variants {
+    i = 0
+    while i < exports.variants.len() {
+        let v = exports.variants.index_get(i)
         let mult: i64 = if v.is_struct_payload { 2 } else { 1 }
         if qdb_i64(v.payload_start) + qdb_i64(v.payload_len) * mult > sp_len {
             return Err("cache: invalid variant payload range")
         }
+        i += 1
     }
-    for f in exports.funcs {
+    i = 0
+    while i < exports.funcs.len() {
+        let f = exports.funcs.index_get(i)
         if qdb_i64(f.param_start) + qdb_i64(f.param_len) + qdb_i64(f.type_param_count) > sp_len {
             return Err("cache: invalid func param range")
         }
         if qdb_i64(f.bound_start) + qdb_i64(f.bound_len) > sp_len {
             return Err("cache: invalid func bound range")
         }
+        i += 1
     }
-    for tr in exports.traits {
+    i = 0
+    while i < exports.traits.len() {
+        let tr = exports.traits.index_get(i)
         if qdb_i64(tr.method_start) + qdb_i64(tr.method_len) > sp_len {
             return Err("cache: invalid trait method range")
         }
+        i += 1
     }
-    for im in exports.impls {
+    i = 0
+    while i < exports.impls.len() {
+        let im = exports.impls.index_get(i)
         if qdb_i64(im.trait_arg_start) + qdb_i64(im.trait_arg_len) > sp_len {
             return Err("cache: invalid impl trait_arg range")
         }
@@ -733,6 +837,7 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         if qdb_i64(im.bound_start) + qdb_i64(im.bound_len) > sp_len {
             return Err("cache: invalid impl bound range")
         }
+        i += 1
     }
 
     // Shared monomorphizations
@@ -748,10 +853,13 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
     let (gt_u32, r10) = kqc_read_u32(r)?; r = r10
     let gt_len = qdb_i64(gt_u32)
     if gt_len < 0 || r.pos + gt_len > r.len { return Err("cache: generic_templates out of bounds") }
-    for f in exports.funcs {
+    i = 0
+    while i < exports.funcs.len() {
+        let f = exports.funcs.index_get(i)
         if qdb_i64(f.template_off) + qdb_i64(f.template_len) > gt_len {
             return Err("cache: invalid template range")
         }
+        i += 1
     }
     if gt_len > 0 {
         exports.generic_templates.append_range(r.bytes, r.pos, r.pos + gt_len) catch {
@@ -933,8 +1041,7 @@ fn hydrate_pkg_identity_from_cache_fs(fs: BuildCacheFs, db: QueryDb, pkg_id: u32
     if idx < 0 || idx >= db.pkgs.len() { return }
     let pkg = db.pkgs.index_get(idx)
     let path = cache_pkg_identity_stem(pkg.pkg_name, db.config().target.test_package)
-    if !fs.is_file(path) { return }
-    let bytes = match fs.read_bytes(path, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) {
+    let bytes = match cache_read_domain_bytes(fs, path) {
         Ok(value) => value,
         Err(_) => { return },
     }
@@ -957,31 +1064,499 @@ fn hydrate_pkg_identity_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) 
     hydrate_pkg_identity_from_cache_fs(fs, db, pkg_id)
 }
 
+fn cache_durable_fsync_enabled() -> bool {
+    let v = unsafe { keel_env_get("KEEL_CAS_DURABLE_FSYNC") }
+    return str_eq(v, "1")
+}
+
+fn cache_hydrate_timings_enabled() -> bool {
+    let v = unsafe { keel_env_get("KOVA_HYDRATE_TIMINGS") }
+    return str_eq(v, "1")
+}
+
+fn cache_stream_write_all(fd: i64, data: DomainBytes) -> bool {
+    let n = data.len()
+    if n == 0 { return true }
+    let first = unsafe { keel_fs_stream_write(fd, -1, data.runtime_handle()) }
+    if first == n { return true }
+    if first <= 0 || first > n { return false }
+    let mut written: i64 = first
+    while written < n {
+        let rem = data.slice_owned(written, n) catch { return false }
+        let chunk = unsafe { keel_fs_stream_write(fd, -1, rem.runtime_handle()) }
+        rem.drop()
+        if chunk <= 0 || chunk > n - written { return false }
+        written += chunk
+    }
+    return true
+}
+
 fn cache_write_domain_bytes(fs: BuildCacheFs, rel_path: String, data: DomainBytes) -> Result[void, String] {
+    if cache_durable_fsync_enabled() {
+        fs.write_bytes_atomic(rel_path, data) catch { return Err("cache: write_bytes_atomic failed for " + rel_path) }
+        return Ok(void)
+    }
+    // Zig/Bazel trusted local cache write: stage into an exclusive sibling temp file
+    // (mode 0644) and atomically rename into place without per-file fsync storms.
+    let pid = unsafe { keel_os_pid() }
+    let mut seed = builtin.bitcast[u64](unsafe { keel_monotonic_now_ns() })
+    seed = qdb_fnv_mix_u64(seed, builtin.bitcast[u64](pid))
+    seed = qdb_fnv_mix_str(seed, rel_path)
+    seed = qdb_fnv_mix_u64(seed, builtin.bitcast[u64](data.len()))
+    let prefix_n = if data.len() > 64 { 64 } else { data.len() }
+    seed = qdb_fnv_mix_u64(seed, kqc_hash_range(data, 0, prefix_n))
+    let mut attempt: i64 = 0
+    while attempt < 8 {
+        seed = qdb_fnv_mix_u64(seed, builtin.bitcast[u64](attempt + 1))
+        let tmp_name = ".ktmp-" + fmt_i64(pid) + "-" + query_u64_hex(seed)
+        // mode = write (2) | create (4) | exclusive (8) = 14
+        let fd = unsafe { keel_fs_stream_open(fs.handle, tmp_name, str_len(tmp_name), 14) }
+        if fd > 0 {
+            let mut ok = cache_stream_write_all(fd, data)
+            let closed = unsafe { keel_fs_stream_close(fd) }
+            if closed != 0 { ok = false }
+            if ok {
+                let moved = unsafe { keel_fs_os_rename(fs.handle, tmp_name, rel_path) }
+                if moved == 0 { return Ok(void) }
+            }
+            let _ = unsafe { keel_fs_os_remove(fs.handle, tmp_name) }
+            break
+        }
+        attempt += 1
+    }
     fs.write_bytes_atomic(rel_path, data) catch { return Err("cache: write_bytes_atomic failed for " + rel_path) }
     return Ok(void)
 }
 
+fn cache_read_domain_bytes_limit(fs: BuildCacheFs, rel_path: String, max_bytes: i64) -> Result[DomainBytes, String] {
+    let plen = builtin.lossy_to[usize](str_len(rel_path))
+    let size_slot: []mut u64 = [0]
+    let fd = unsafe {
+        keel_osfs_open_read_info(
+            fs.handle,
+            rel_path,
+            plen,
+            max_bytes,
+            ptr.from_addr[*mut u64](builtin.addr(size_slot.as_ptr())),
+        )
+    }
+    if fd < 0 { return Err("cache: read_bytes failed for " + rel_path) }
+    defer { unsafe { keel_osfs_close_fd(fd) } }
+    let fsz_u64 = size_slot[0]
+    if fsz_u64 > builtin.bitcast[u64](max_bytes) {
+        return Err("cache: read_bytes limit exceeded for " + rel_path)
+    }
+    let fsz = builtin.bitcast[i64](fsz_u64)
+    let out = DomainBytes.owned_with_capacity(if fsz > 0 { fsz } else { 1 }) catch {
+        return Err("cache: oom read buffer for " + rel_path)
+    }
+    if fsz == 0 { return Ok(out) }
+    let base = unsafe { builtin.addr(out.as_mut_ptr()) }
+    let mut total: i64 = 0
+    while total < fsz {
+        let want = builtin.lossy_to[usize](fsz - total)
+        let n = unsafe { keel_osfs_read_fd(fd, total, base + builtin.lossy_to[usize](total), want) }
+        if n < 0 {
+            out.drop()
+            return Err("cache: read_fd failed for " + rel_path)
+        }
+        if n == 0 { break }
+        total += n
+    }
+    out.set_len(total)
+    return Ok(out)
+}
+
 fn cache_read_domain_bytes(fs: BuildCacheFs, rel_path: String) -> Result[DomainBytes, String] {
-    let out = fs.read_bytes(rel_path, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) catch {
-        return Err("cache: read_bytes failed for " + rel_path)
+    return cache_read_domain_bytes_limit(fs, rel_path, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES))
+}
+
+fn cache_list_dir_files(fs: BuildCacheFs) -> Option[DomainMap[String, bool]] {
+    let dir_fd = unsafe { keel_fs_stream_open(fs.handle, ".", 1, 1) }
+    if dir_fd <= 0 { return None }
+    let snap = unsafe { keel_fs_stream_readdir(dir_fd, 1048576) }
+    let _ = unsafe { keel_fs_stream_close(dir_fd) }
+    if snap <= 0 { return None }
+    defer { unsafe { keel_fs_stream_dir_destroy(snap) } }
+    let count = unsafe { keel_fs_stream_dir_count(snap) }
+    let files = DomainMap[String, bool].with_capacity(if count > 16 { count + 16 } else { 16 })
+    let mut i: i64 = 0
+    while i < count {
+        if unsafe { keel_fs_stream_dir_kind(snap, i) } == 1 {
+            let name = unsafe { keel_fs_stream_dir_name(snap, i) }
+            if str_len(name) > 0 {
+                let _ = files.insert(copy_string(name), true)
+            }
+        }
+        i += 1
+    }
+    return Some(files)
+}
+
+// ── V2 KQX2 & QueryDb v2 Integration Helpers ──────────────────────────────────
+
+fn kqc_u64_to_digest(tag: String, v: u64) -> [32]u8 {
+    let mut h = canon_hasher_new(tag)
+    h.write_u64(v)
+    return h.finalize()
+}
+
+/// Encode a `PkgExports` summary into a canonical V2 `KQX2` zero-merge lazy export
+/// index (`stage1.v2.query.kqex2.Kqex2Writer`) with sorted `NameLookupIndex` and
+/// BLAKE3-256 header integrity.
+pub fn cache_encode_pkg_kqex2_index(exports: PkgExports, input_digest: u64,
+                                    hir_digest: u64, cbpir_digest: u64) -> Result[DomainBytes, String] {
+    let mut w = kqex2_writer_new(
+        kqc_u64_to_digest("kqex2.compiler", builtin.to[u64](KQEX_VERSION)),
+        kqc_u64_to_digest("kqex2.target", builtin.to[u64](KQEX_EPOCH)),
+        kqc_u64_to_digest("kqex2.hir", hir_digest),
+        kqc_u64_to_digest("kqex2.pkg", exports.exports_digest),
+        kqc_u64_to_digest("kqex2.action", input_digest ^ cbpir_digest),
+    )
+    defer w.destroy()
+    let _pkg_sid = w.add_string(exports.pkg_name)
+    let ns_prefix: [1]u8 = [KQX_NS_DECL]
+    let mut i: i64 = 0
+    while i < exports.types.len() {
+        let t = exports.types.index_get(i)
+        let sid = w.add_string(t.name)
+        w.add_lookup(ns_prefix[..], t.name.as_bytes(), KQX_SEC_STRINGS, sid)
+        i += 1
+    }
+    i = 0
+    while i < exports.funcs.len() {
+        let f = exports.funcs.index_get(i)
+        let key_name = if str_eq(f.owner_type, "") { f.name } else { f.owner_type + "." + f.name }
+        let sid = w.add_string(key_name)
+        w.add_lookup(ns_prefix[..], key_name.as_bytes(), KQX_SEC_STRINGS, sid)
+        i += 1
+    }
+    i = 0
+    while i < exports.consts.len() {
+        let c = exports.consts.index_get(i)
+        let sid = w.add_string(c.name)
+        w.add_lookup(ns_prefix[..], c.name.as_bytes(), KQX_SEC_STRINGS, sid)
+        i += 1
+    }
+    let raw_vec = match w.finish() {
+        Ok(v) => v,
+        Err(_) => { return Err("cache: kqex2 finish failed") },
+    }
+    defer raw_vec.drop()
+    let raw_len = raw_vec.len()
+    let out = DomainBytes.owned_with_capacity(raw_len) catch {
+        return Err("cache: oom kqex2 buffer")
+    }
+    i = 0
+    while i < raw_len {
+        out.push_byte(raw_vec.index_get(i)) catch {
+            out.drop()
+            return Err("cache: oom kqex2 push")
+        }
+        i += 1
     }
     return Ok(out)
+}
+
+/// Open a `KQX2` binary artifact zero-merge via `stage1.v2.query.kqex2.open_kqex2`.
+/// Always binds `SourceAuthority.Untrusted` (wire bytes never establish authority).
+pub fn cache_open_pkg_kqex2_view(bytes: DomainBytes, pkg_id: u32) -> Result[Kqex2View, String] {
+    let n = bytes.len()
+    let mut copy = Vec[u8].with_capacity(n)
+    defer copy.drop()
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
+    let mut i: i64 = 0
+    while i < n {
+        copy.push(unsafe { ptr_load[u8](base, i) })
+        i += 1
+    }
+    let view = match open_kqex2(pkg_id, copy.as_slice()) {
+        Ok(v) => v,
+        Err(_) => { return Err("cache: invalid kqex2 artifact") },
+    }
+    return Ok(view)
+}
+
+/// Record hydrated package export stamps into a `stage1.v2.query.query_db` instance
+/// for V2 red-green verification and return the count of recorded verified stamps.
+pub fn cache_v2_record_hydrated_stamps(db: QueryDb, hydrated_pids: DomainVec[u32]) -> i64 {
+    let mut qv2 = query_db_with_capacity(if hydrated_pids.len() > 8 { hydrated_pids.len() } else { 8 })
+    defer qv2.destroy()
+    let mut i: i64 = 0
+    while i < hydrated_pids.len() {
+        let pid = hydrated_pids.index_get(i)
+        let idx = qdb_i64(pid)
+        if idx >= 0 && idx < db.pkg_exports.len() {
+            let ee = db.pkg_exports.index_get(idx)
+            if ee.has_exports {
+                let d = kqc_u64_to_digest("kqex2.hydrated", ee.meta.value_digest)
+                let key = query_key_for_input(pid, d)
+                let _ = qv2.set_input(key, d, builtin.bitcast[i64](ee.meta.value_digest), true)
+            }
+        }
+        i += 1
+    }
+    return qv2.nodes.len()
+}
+
+// ── KQX2-Framed Workspace Hydration Index (`kq_index.v2`) ─────────────────────
+
+const KQ_IDX_FLAG_HAS_SIV_COH: u32 = 1
+const KQ_IDX_FLAG_HAS_TEMPLATES: u32 = 2
+const KQ_IDX_FLAG_IS_TEST_PKG: u32 = 4
+
+struct HydrateIndexEntry {
+    input_digest: u64,
+    exports_digest: u64,
+    ownership_digest: u64,
+    hir_digest: u64,
+    cbpir_digest: u64,
+    decl_index_digest: u64,
+    flags: u32,
+    pkg_name: String,
+    is_test_pkg: bool,
+    cgus: DomainVec[CguObjectHandle],
+    siv_coh_keys: DomainVec[String],
+}
+
+fn cache_destroy_hydrate_index_entry(e: HydrateIndexEntry) -> void {
+    e.cgus.drop()
+    e.siv_coh_keys.drop()
+}
+
+fn cache_exports_has_templates(exports: PkgExports) -> bool {
+    let mut i: i64 = 0
+    while i < exports.funcs.len() {
+        let f = exports.funcs.index_get(i)
+        if f.type_param_count > 0 || f.effects_of_mask != 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn cache_encode_hydrate_index_record_into(out: DomainBytes, entry: HydrateIndexEntry) -> Result[void, String] {
+    let rec_start = out.len()
+    // 12-byte KQX2-framed record header: magic[4] + schema[2] + epoch[2] + payload_len[4]
+    kqc_put_u8(out, KQX2_MAGIC_0)?
+    kqc_put_u8(out, KQX2_MAGIC_1)?
+    kqc_put_u8(out, KQX2_MAGIC_2)?
+    kqc_put_u8(out, KQX2_MAGIC_3)?
+    kqc_put_u16(out, KQX2_SCHEMA_VERSION)?
+    kqc_put_u16(out, builtin.truncate[u16](KQX2_SEMANTIC_EPOCH))?
+    let len_pos = out.len()
+    kqc_put_u32(out, 0)?
+
+    let payload_start = out.len()
+    let eff_flags = if entry.is_test_pkg { entry.flags | KQ_IDX_FLAG_IS_TEST_PKG } else { entry.flags & (KQ_IDX_FLAG_IS_TEST_PKG ^ 0xffffffff) }
+    kqc_put_u64(out, entry.input_digest)?
+    kqc_put_u64(out, entry.exports_digest)?
+    kqc_put_u64(out, entry.ownership_digest)?
+    kqc_put_u64(out, entry.hir_digest)?
+    kqc_put_u64(out, entry.cbpir_digest)?
+    kqc_put_u64(out, entry.decl_index_digest)?
+    kqc_put_u32(out, eff_flags)?
+    kqc_put_str(out, entry.pkg_name)?
+    // Store per-package effective test marker ("" for non-test packages so build/test share entries!)
+    kqc_put_str(out, if entry.is_test_pkg { entry.pkg_name } else { "" })?
+    kqc_put_u32(out, qdb_u32(entry.cgus.len()))?
+    let mut i: i64 = 0
+    while i < entry.cgus.len() {
+        let c = entry.cgus.index_get(i)
+        kqc_put_u32(out, c.cgu_index)?
+        kqc_put_u64(out, c.cgu_digest)?
+        kqc_put_u32(out, c.fn_count)?
+        kqc_put_str(out, c.object_path)?
+        i += 1
+    }
+    kqc_put_u32(out, qdb_u32(entry.siv_coh_keys.len()))?
+    i = 0
+    while i < entry.siv_coh_keys.len() {
+        kqc_put_str(out, entry.siv_coh_keys.index_get(i))?
+        i += 1
+    }
+
+    let payload_len = out.len() - payload_start
+    if payload_len < 0 || payload_len > 4294967295 {
+        return Err("cache: hydration index record too large")
+    }
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(out.as_mut_ptr())) }
+    let plen_u = builtin.bitcast[u64](payload_len)
+    unsafe {
+        ptr_store[u8](base, len_pos, builtin.truncate[u8](plen_u))
+        ptr_store[u8](base, len_pos + 1, builtin.truncate[u8](plen_u >> 8))
+        ptr_store[u8](base, len_pos + 2, builtin.truncate[u8](plen_u >> 16))
+        ptr_store[u8](base, len_pos + 3, builtin.truncate[u8](plen_u >> 24))
+    }
+    let csum = kqc_hash_range(out, rec_start, out.len() - rec_start)
+    kqc_put_u64(out, csum)?
+    return Ok(void)
+}
+
+fn cache_append_hydration_index(fs: BuildCacheFs, entry: HydrateIndexEntry) -> void {
+    let rec_buf = DomainBytes.owned_with_capacity(192) catch { return }
+    defer rec_buf.drop()
+    cache_encode_hydrate_index_record_into(rec_buf, entry) catch { return }
+    let lock = unsafe { keel_fs_os_cache_lock(fs.handle, KQ_INDEX_LOCK_FILENAME, 1) }
+    if lock == 0 { return }
+    defer { unsafe { keel_rt_host_unlock_file(lock) } }
+    // mode = write (2) | create (4) | append (32) = 38
+    let fd = unsafe { keel_fs_stream_open(fs.handle, KQ_INDEX_FILENAME, str_len(KQ_INDEX_FILENAME), 38) }
+    if fd <= 0 { return }
+    let written = unsafe { keel_fs_stream_write(fd, -2, rec_buf.runtime_handle()) }
+    let _ = unsafe { keel_fs_stream_close(fd) }
+    if written != rec_buf.len() { return }
+}
+
+fn cache_load_hydration_index(fs: BuildCacheFs, map_out: DomainMap[String, HydrateIndexEntry]) -> (i64, bool) {
+    let raw = cache_read_domain_bytes_limit(fs, KQ_INDEX_FILENAME, KQ_INDEX_MAX_BYTES) catch { return (0, false) }
+    defer raw.drop()
+    let total = raw.len()
+    if total == 0 { return (0, false) }
+    if total < 20 { return (total, true) }
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(raw.as_mut_ptr())) }
+    let mut pos: i64 = 0
+    while pos + 20 <= total {
+        if unsafe { ptr_load[u8](base, pos) } != KQX2_MAGIC_0 ||
+           unsafe { ptr_load[u8](base, pos + 1) } != KQX2_MAGIC_1 ||
+           unsafe { ptr_load[u8](base, pos + 2) } != KQX2_MAGIC_2 ||
+           unsafe { ptr_load[u8](base, pos + 3) } != KQX2_MAGIC_3 {
+            break
+        }
+        let mut hr = KqcReader { bytes: raw, base: base, len: total, pos: pos + 4 }
+        let (schema, hr1) = kqc_read_u16(hr) catch { break }; hr = hr1
+        let (epoch, hr2) = kqc_read_u16(hr) catch { break }; hr = hr2
+        let (plen_u32, hr3) = kqc_read_u32(hr) catch { break }; hr = hr3
+        if schema != KQX2_SCHEMA_VERSION || epoch != builtin.truncate[u16](KQX2_SEMANTIC_EPOCH) {
+            break
+        }
+        let plen = qdb_i64(plen_u32)
+        if plen < 52 || plen > total - (pos + 20) { break }
+        let payload_start = pos + 12
+        let payload_end = payload_start + plen
+        let expected_csum = kqc_hash_range(raw, pos, 12 + plen)
+        let mut tr = KqcReader { bytes: raw, base: base, len: total, pos: payload_end }
+        let (stored_csum, _) = kqc_read_u64(tr) catch { break }
+        if stored_csum != expected_csum { break }
+
+        let mut r = KqcReader { bytes: raw, base: base, len: payload_end, pos: payload_start }
+        let (in_dig, r1) = kqc_read_u64(r) catch { break }; r = r1
+        let (exp_dig, r2) = kqc_read_u64(r) catch { break }; r = r2
+        let (own_dig, r3) = kqc_read_u64(r) catch { break }; r = r3
+        let (hir_dig, r4) = kqc_read_u64(r) catch { break }; r = r4
+        let (cb_dig, r5) = kqc_read_u64(r) catch { break }; r = r5
+        let (decl_dig, r6) = kqc_read_u64(r) catch { break }; r = r6
+        let (flags, r7) = kqc_read_u32(r) catch { break }; r = r7
+        let (pname, r8) = kqc_read_str(r) catch { break }; r = r8
+        let (tpkg, r9) = kqc_read_str(r) catch { break }; r = r9
+        let (cgu_n, r10) = kqc_read_u32(r) catch { break }; r = r10
+        let cgu_cnt = qdb_i64(cgu_n)
+        if cgu_cnt < 0 || cgu_cnt > (payload_end - r.pos) / 20 { break }
+        let cgus = DomainVec[CguObjectHandle].with_capacity(cgu_cnt)
+        let mut ok_rec = true
+        let mut ci: i64 = 0
+        while ci < cgu_cnt {
+            let (cidx, ra) = kqc_read_u32(r) catch { ok_rec = false; break }; r = ra
+            let (cdig, rb) = kqc_read_u64(r) catch { ok_rec = false; break }; r = rb
+            let (fcnt, rc) = kqc_read_u32(r) catch { ok_rec = false; break }; r = rc
+            let (opath, rd) = kqc_read_str(r) catch { ok_rec = false; break }; r = rd
+            cgus.push(CguObjectHandle { cgu_index: cidx, cgu_digest: cdig, fn_count: fcnt, object_path: opath })
+            ci += 1
+        }
+        if !ok_rec { cgus.drop(); break }
+        let (coh_n, r11) = kqc_read_u32(r) catch { cgus.drop(); break }; r = r11
+        let coh_cnt = qdb_i64(coh_n)
+        if coh_cnt < 0 || coh_cnt > (payload_end - r.pos) / 4 { cgus.drop(); break }
+        let coh_keys = DomainVec[String].with_capacity(coh_cnt)
+        ci = 0
+        while ci < coh_cnt {
+            let (ck, ra) = kqc_read_str(r) catch { ok_rec = false; break }; r = ra
+            coh_keys.push(ck)
+            ci += 1
+        }
+        if !ok_rec || r.pos != payload_end {
+            cgus.drop()
+            coh_keys.drop()
+            break
+        }
+        let is_test = (flags & KQ_IDX_FLAG_IS_TEST_PKG) != 0 || (pname != "" && str_eq(pname, tpkg))
+        let stem_key = cache_pkg_stem_resolved(pname, in_dig, if is_test { pname } else { "" })
+        if let Some(prev) = map_out.get(stem_key) {
+            cache_destroy_hydrate_index_entry(prev)
+        }
+        let _ = map_out.insert(stem_key, HydrateIndexEntry {
+            input_digest: in_dig,
+            exports_digest: exp_dig,
+            ownership_digest: own_dig,
+            hir_digest: hir_dig,
+            cbpir_digest: cb_dig,
+            decl_index_digest: decl_dig,
+            flags: flags,
+            pkg_name: pname,
+            is_test_pkg: is_test,
+            cgus: cgus,
+            siv_coh_keys: coh_keys,
+        })
+        pos = payload_end + 8
+    }
+    return (total, pos < total)
+}
+
+fn cache_compact_hydration_index(fs: BuildCacheFs, map_in: DomainMap[String, HydrateIndexEntry]) -> void {
+    let lock = unsafe { keel_fs_os_cache_lock(fs.handle, KQ_INDEX_LOCK_FILENAME, 1) }
+    if lock == 0 { return }
+    defer { unsafe { keel_rt_host_unlock_file(lock) } }
+    let out = DomainBytes.owned_with_capacity(65536) catch { return }
+    defer out.drop()
+    let mut i: i64 = 0
+    while i < map_in.iter_len() {
+        let entry = map_in.iter_get(i).value
+        cache_encode_hydrate_index_record_into(out, entry) catch { return }
+        i += 1
+    }
+    let _ = cache_write_domain_bytes(fs, KQ_INDEX_FILENAME, out)
 }
 
 // Generic specializations can embed layouts from indirect imports. Use the
 // same breadth-first export order for lowering, cache lookup and publication.
 // Scheduling still uses only direct edges.
+fn kqc_collect_upstream_epoch(db: QueryDb, pkg_id: u32, mut seen_epoch: DomainVec[u32], epoch: u32) -> DomainVec[u32] {
+    let queue = DomainVec[u32].new()
+    seen_epoch.index_set(qdb_i64(pkg_id), epoch)
+    let mut current = pkg_id
+    let mut head: i64 = 0
+    while true {
+        let rec = db.pkgs.index_get(qdb_i64(current))
+        let mut di: i64 = 0
+        while di < rec.dep_pkg_ids.len() {
+            let dep = rec.dep_pkg_ids.index_get(di)
+            di += 1
+            let idx = qdb_i64(dep)
+            if seen_epoch.index_get(idx) != epoch {
+                seen_epoch.index_set(idx, epoch)
+                queue.push(dep)
+            }
+        }
+        if head == queue.len() { break }
+        current = queue.index_get(head)
+        head += 1
+    }
+    return queue
+}
+
 pub fn query_upstream_packages(db: QueryDb, pkg_id: u32) -> DomainVec[u32] {
     let queue = DomainVec[u32].new()
     let mut seen = DomainVec[bool].with_capacity(db.pkgs.len())
+    defer seen.drop()
     while seen.len() < db.pkgs.len() { seen.push(false) }
     seen.index_set(qdb_i64(pkg_id), true)
     let mut current = pkg_id
     let mut head: i64 = 0
     while true {
         let rec = db.pkgs.index_get(qdb_i64(current))
-        for dep in rec.dep_pkg_ids {
+        let mut di: i64 = 0
+        while di < rec.dep_pkg_ids.len() {
+            let dep = rec.dep_pkg_ids.index_get(di)
+            di += 1
             let idx = qdb_i64(dep)
             if !seen.index_get(idx) {
                 seen.index_set(idx, true)
@@ -995,17 +1570,18 @@ pub fn query_upstream_packages(db: QueryDb, pkg_id: u32) -> DomainVec[u32] {
     return queue
 }
 
-pub fn compute_pkg_cache_input_digest(db: QueryDb, pkg_id: u32) -> Option[u64] {
+fn cache_compute_input_digest_with_upstream(db: QueryDb, pkg_id: u32, upstream: DomainVec[u32], policy_salt: u64) -> Option[u64] {
     let rec = db.pkgs.index_get(qdb_i64(pkg_id))
     let fhashes = DomainVec[u64].with_capacity(rec.file_ids.len())
+    defer fhashes.drop()
     let mut i: i64 = 0
     while i < rec.file_ids.len() {
         let fid = rec.file_ids.index_get(i)
         fhashes.push(db.files.index_get(qdb_i64(fid)).content_hash)
         i += 1
     }
-    let upstream = query_upstream_packages(db, pkg_id)
     let dep_digests = DomainVec[u64].with_capacity(upstream.len())
+    defer dep_digests.drop()
     i = 0
     while i < upstream.len() {
         let dep_id = upstream.index_get(i)
@@ -1015,16 +1591,56 @@ pub fn compute_pkg_cache_input_digest(db: QueryDb, pkg_id: u32) -> Option[u64] {
         i += 1
     }
     return Some(query_compute_pkg_input_digest_salted(rec.pkg_name, fhashes, dep_digests,
-        query_import_salt(query_policy_cache_salt(db.config()), rec.dependency_imports)))
+        query_import_salt(policy_salt, rec.dependency_imports)))
 }
 
-pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result[String, String] {
+pub fn compute_pkg_cache_input_digest(db: QueryDb, pkg_id: u32) -> Option[u64] {
+    let upstream = query_upstream_packages(db, pkg_id)
+    defer upstream.drop()
+    return cache_compute_input_digest_with_upstream(db, pkg_id, upstream, query_policy_cache_salt(db.config()))
+}
+
+fn cache_pkg_stem_resolved(pkg_name: String, input_digest: u64, effective_test_pkg: String) -> String {
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    let n = str_len(pkg_name)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_at(pkg_name, i)
+        if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 45 {
+            buf_push_byte(b, ch)
+        } else {
+            buf_push_byte(b, 95)
+        }
+        i += 1
+    }
+    buf_push_byte(b, 45)
+    if pkg_name != "" && pkg_name == effective_test_pkg { buf_push_str(b, "test-v3-") }
+    buf_push_str(b, query_u64_hex(input_digest))
+    return copy_string(buf_as_str(b))
+}
+
+fn cache_exports_is_header_only_stub(exports: PkgExports, expected_pkg_name: String) -> bool {
+    if !str_eq(exports.pkg_name, expected_pkg_name) { return true }
+    if exports.exports_digest == 0 { return false }
+    let verify_region = ScopeArena.new_pass("kqc.stub_check")
+    let recomputed = with (mem: verify_region.mgr()) { exports.compute_digest() }
+    verify_region.close()
+    return recomputed != exports.exports_digest
+}
+
+fn flush_pkg_to_cache_fs(fs: BuildCacheFs, db: QueryDb, pkg_id: u32,
+                         mut seen_epoch: DomainVec[u32], epoch: u32,
+                         policy_salt: u64, eff_test_pkg: String) -> Result[String, String] {
     let idx = qdb_i64(pkg_id)
     let rec = db.pkgs.index_get(idx)
     let ee = db.pkg_exports.index_get(idx)
     let he = db.pkg_hirs.index_get(idx)
     let ae = db.pkg_artifacts.index_get(idx)
-    for dep in ae.meta.deps {
+    let mut di: i64 = 0
+    while di < ae.meta.deps.len() {
+        let dep = ae.meta.deps.index_get(di)
+        di += 1
         if dep.key.kind == QK_PROOF_FACTS || dep.key.kind == QK_PCO_PLAN {
             return Err("cache: cannot persist proof-dependent artifact")
         }
@@ -1032,10 +1648,18 @@ pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result
     if !ee.has_exports || !ae.has_artifact {
         return Err("cache: package has no exports/artifact to flush: " + rec.pkg_name)
     }
-    let Some(input_digest) = compute_pkg_cache_input_digest(db, pkg_id) else {
+    if ae.cbpir_bytes.len() == 0 {
+        return Err("cache: cannot flush lazy/empty CBPIR bytes for " + rec.pkg_name)
+    }
+    if cache_exports_is_header_only_stub(ee.exports, rec.pkg_name) {
+        return Err("cache: cannot flush header-only exports stub for " + rec.pkg_name)
+    }
+    let upstream = kqc_collect_upstream_epoch(db, pkg_id, seen_epoch, epoch)
+    defer upstream.drop()
+    let Some(input_digest) = cache_compute_input_digest_with_upstream(db, pkg_id, upstream, policy_salt) else {
         return Err("cache: missing upstream exports for " + rec.pkg_name)
     }
-    let stem = cache_pkg_stem_for_test(rec.pkg_name, input_digest, db.config().target.test_package)
+    let stem = cache_pkg_stem_resolved(rec.pkg_name, input_digest, eff_test_pkg)
     let pkg_decl_index = db.pkg_decl_indexes.index_get(idx)
     let pkg_body_hashes = db.pkg_body_hashes.index_get(idx)
     let sidecar_bytes = encode_pkg_exports_sidecar_with_identity(
@@ -1044,11 +1668,9 @@ pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result
     )?
     defer sidecar_bytes.drop()
 
-    let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
-    defer fs.destroy()
     cache_write_domain_bytes(fs, stem + ".bpir", ae.cbpir_bytes)?
     cache_write_domain_bytes(fs, stem + ".exports", sidecar_bytes)?
-    let upstream = query_upstream_packages(db, pkg_id)
+
     let up_names = DomainVec[String].with_capacity(upstream.len())
     defer up_names.drop()
     let up_digests = DomainVec[u64].with_capacity(upstream.len())
@@ -1064,27 +1686,195 @@ pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result
     }
     let identity = cache_encode_pkg_identity_v2(pkg_decl_index.digest, pkg_body_hashes, up_names, up_digests)?
     defer identity.drop()
-    cache_write_domain_bytes(fs, cache_pkg_identity_stem(rec.pkg_name, db.config().target.test_package), identity)?
+    cache_write_domain_bytes(fs, cache_pkg_stem_resolved(rec.pkg_name, 0, eff_test_pkg) + ".identity", identity)?
+
+    // Append compact KQX2-framed hydration index record for O(1) cold-start lookup.
+    let coh_keys = DomainVec[String].new()
+    defer coh_keys.drop()
+    let mut flags: u32 = 0
+    let mut aki: i64 = 0
+    while aki < ee.exports.access_keys.len() {
+        let ak = ee.exports.access_keys.index_get(aki)
+        aki += 1
+        if starts_with(ak, "#siv_coh.") {
+            coh_keys.push(ak)
+            flags = flags | KQ_IDX_FLAG_HAS_SIV_COH
+        }
+    }
+    if cache_exports_has_templates(ee.exports) {
+        flags = flags | KQ_IDX_FLAG_HAS_TEMPLATES
+    }
+    let is_test = rec.pkg_name != "" && str_eq(rec.pkg_name, eff_test_pkg)
+    cache_append_hydration_index(fs, HydrateIndexEntry {
+        input_digest: input_digest,
+        exports_digest: ee.exports.exports_digest,
+        ownership_digest: ee.exports.ownership_digest,
+        hir_digest: he.meta.value_digest,
+        cbpir_digest: ae.cbpir_digest,
+        decl_index_digest: pkg_decl_index.digest,
+        flags: flags,
+        pkg_name: rec.pkg_name,
+        is_test_pkg: is_test,
+        cgus: ae.cgu_handles,
+        siv_coh_keys: coh_keys,
+    })
     return Ok(stem)
 }
 
-pub fn flush_db_to_cache(cache_dir: String, db: QueryDb) -> Result[i64, String] {
-    let mut flushed: i64 = 0
+pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result[String, String] {
+    let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
+    defer fs.destroy()
+    let n = db.pkgs.len()
+    let seen_epoch = DomainVec[u32].with_capacity(n)
+    defer seen_epoch.drop()
     let mut i: i64 = 0
-    while i < db.pkgs.len() {
+    while i < n { seen_epoch.push(0); i += 1 }
+    let cfg = db.config()
+    let eff_test_pkg = if cfg.target.test_package != "" { cfg.target.test_package } else { unsafe { keel_env_get("KOVA_TEST_PACKAGE") } }
+    return flush_pkg_to_cache_fs(fs, db, pkg_id, seen_epoch, 1, query_policy_cache_salt(cfg), eff_test_pkg)
+}
+
+pub fn flush_db_to_cache(cache_dir: String, db: QueryDb) -> Result[i64, String] {
+    let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
+    defer fs.destroy()
+    let n = db.pkgs.len()
+    let seen_epoch = DomainVec[u32].with_capacity(n)
+    defer seen_epoch.drop()
+    let mut i: i64 = 0
+    while i < n { seen_epoch.push(0); i += 1 }
+    let cfg = db.config()
+    let policy_salt = query_policy_cache_salt(cfg)
+    let eff_test_pkg = if cfg.target.test_package != "" { cfg.target.test_package } else { unsafe { keel_env_get("KOVA_TEST_PACKAGE") } }
+    let mut flushed: i64 = 0
+    i = 0
+    while i < n {
         let ee = db.pkg_exports.index_get(i)
         let ae = db.pkg_artifacts.index_get(i)
         let mut proof_dependent = false
-        for dep in ae.meta.deps {
+        let mut di: i64 = 0
+        while di < ae.meta.deps.len() {
+            let dep = ae.meta.deps.index_get(di)
+            di += 1
             if dep.key.kind == QK_PROOF_FACTS || dep.key.kind == QK_PCO_PLAN { proof_dependent = true }
         }
-        if ee.has_exports && ae.has_artifact && !proof_dependent {
-            let _stem = flush_pkg_to_cache(cache_dir, db, qdb_u32(i))?
+        let rec_i = db.pkgs.index_get(i)
+        if ee.has_exports && ae.has_artifact && ae.cbpir_bytes.len() > 0 && !proof_dependent &&
+            !cache_exports_is_header_only_stub(ee.exports, rec_i.pkg_name)
+        {
+            let _stem = flush_pkg_to_cache_fs(fs, db, qdb_u32(i), seen_epoch, qdb_u32(i + 1), policy_salt, eff_test_pkg)?
             flushed += 1
         }
         i += 1
     }
     return Ok(flushed)
+}
+
+/// Ensure all transitive upstream packages of `pids` have full (non-header-only)
+/// `PkgExports` materialized before re-lowering `pids` (e.g. lazy-BPIR recovery).
+/// Any upstream whose disk `.exports` is corrupt/missing has `has_exports` and
+/// `has_artifact` cleared so the DAG recomputes it cleanly.
+pub fn cache_ensure_upstreams_full_exports(cache_dir: String, db: QueryDb, pids: DomainVec[u32]) -> Result[i64, String] {
+    let n = db.pkgs.len()
+    if n == 0 || pids.len() == 0 { return Ok(0) }
+    let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
+    defer fs.destroy()
+
+    let seen_epoch = DomainVec[u32].with_capacity(n)
+    defer seen_epoch.drop()
+    let queued = DomainVec[bool].with_capacity(n)
+    defer queued.drop()
+    let mut i: i64 = 0
+    while i < n {
+        seen_epoch.push(0)
+        queued.push(false)
+        i += 1
+    }
+    let mut queued_mut = queued
+
+    let to_check = DomainVec[u32].new()
+    defer to_check.drop()
+    let mut pi: i64 = 0
+    while pi < pids.len() {
+        let pid = pids.index_get(pi)
+        pi += 1
+        let ups = kqc_collect_upstream_epoch(db, pid, seen_epoch, qdb_u32(pi + 1))
+        let mut ui: i64 = 0
+        while ui < ups.len() {
+            let up_id = ups.index_get(ui)
+            ui += 1
+            let up_idx = qdb_i64(up_id)
+            if up_idx >= 0 && up_idx < n && !queued.index_get(up_idx) {
+                queued_mut.index_set(up_idx, true)
+                to_check.push(up_id)
+            }
+        }
+        ups.drop()
+    }
+
+    let mut reloaded: i64 = 0
+    let mut any_cleared = false
+    let mut ci: i64 = 0
+    while ci < to_check.len() {
+        let up_id = to_check.index_get(ci)
+        ci += 1
+        let up_idx = qdb_i64(up_id)
+        let rec = db.pkgs.index_get(up_idx)
+        let ee = db.pkg_exports.index_get(up_idx)
+        if !ee.has_exports { continue }
+        if !cache_exports_is_header_only_stub(ee.exports, rec.pkg_name) { continue }
+        let ok = hydrate_pkg_from_cache_fs(fs, db, up_id, true) catch { false }
+        if ok {
+            reloaded += 1
+        } else {
+            any_cleared = true
+            let mut pe = db.pkg_exports.index_get(up_idx)
+            pe.has_exports = false
+            let mut pes = db.pkg_exports
+            pes.index_set(up_idx, pe)
+            let mut ae = db.pkg_artifacts.index_get(up_idx)
+            ae.cbpir_bytes.drop()
+            ae.has_artifact = false
+            ae.cbpir_digest = 0
+            ae.cbpir_bytes = DomainBytes.new()
+            let mut aes = db.pkg_artifacts
+            aes.index_set(up_idx, ae)
+        }
+    }
+    while any_cleared {
+        any_cleared = false
+        let mut di: i64 = 0
+        while di < n {
+            if db.pkg_exports.index_get(di).has_exports {
+                let rec = db.pkgs.index_get(di)
+                let mut broken = false
+                let mut k: i64 = 0
+                while k < rec.dep_pkg_ids.len() {
+                    let dep_idx = qdb_i64(rec.dep_pkg_ids.index_get(k))
+                    k += 1
+                    if dep_idx >= 0 && dep_idx < n && !db.pkg_exports.index_get(dep_idx).has_exports {
+                        broken = true
+                        break
+                    }
+                }
+                if broken {
+                    any_cleared = true
+                    let mut pe = db.pkg_exports.index_get(di)
+                    pe.has_exports = false
+                    let mut pes = db.pkg_exports
+                    pes.index_set(di, pe)
+                    let mut ae = db.pkg_artifacts.index_get(di)
+                    ae.cbpir_bytes.drop()
+                    ae.has_artifact = false
+                    ae.cbpir_digest = 0
+                    ae.cbpir_bytes = DomainBytes.new()
+                    let mut aes = db.pkg_artifacts
+                    aes.index_set(di, ae)
+                }
+            }
+            di += 1
+        }
+    }
+    return Ok(reloaded)
 }
 
 pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result[bool, String] {
@@ -1098,7 +1888,9 @@ fn hydrate_pkg_from_cache_fs(fs: BuildCacheFs, db: QueryDb, pkg_id: u32, lazy_bp
     let rec = db.pkgs.index_get(idx)
     // Provider authority is re-established from source, never from metadata.
     if rec.pkg_name == "std.mem" && db.verified_manager_package() != pkg_id { return Ok(false) }
-    let Some(input_digest) = compute_pkg_cache_input_digest(db, pkg_id) else {
+    let upstream = query_upstream_packages(db, pkg_id)
+    defer upstream.drop()
+    let Some(input_digest) = cache_compute_input_digest_with_upstream(db, pkg_id, upstream, query_policy_cache_salt(db.config())) else {
         return Ok(false)
     }
     let stem = cache_pkg_stem_for_test(rec.pkg_name, input_digest, db.config().target.test_package)
@@ -1146,10 +1938,9 @@ fn hydrate_pkg_from_cache_fs(fs: BuildCacheFs, db: QueryDb, pkg_id: u32, lazy_bp
     let cached_decl_index = sidecar.decl_index_digest
     let cached_body_hashes = sidecar.body_hashes
 
-    let upstream = query_upstream_packages(db, pkg_id)
-    // Build exact QueryDep vector (`FileText` + upstream `PkgExports`) so subsequent
-    // incremental runs verify GREEN in O(deps) with 0 parses!
-    let deps = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + upstream.len())
+    // Build exact QueryDep vector (`FileText` + upstream `PkgExports` + `DependencyImports`)
+    // so subsequent incremental runs verify GREEN in O(deps) with 0 parses!
+    let deps = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + upstream.len() + 1)
     let mut i: i64 = 0
     while i < rec.file_ids.len() {
         let fid = rec.file_ids.index_get(i)
@@ -1168,11 +1959,21 @@ fn hydrate_pkg_from_cache_fs(fs: BuildCacheFs, db: QueryDb, pkg_id: u32, lazy_bp
         })
         i += 1
     }
+    let dep_imports_digest = query_dependency_imports_digest(rec.dependency_imports)
+    if dep_imports_digest != 0 {
+        deps.push(QueryDep {
+            key: DepKey { kind: QK_DEPENDENCY_IMPORTS, id: pkg_id },
+            digest: dep_imports_digest,
+        })
+    }
 
     // Rebuild source provenance from the current inputs, never from the sidecar.
     let mut verified_source = rec.file_ids.len() > 0 && sidecar.exports.pkg_name == rec.pkg_name
-    for fid in rec.file_ids {
-        if !db.files.index_get(qdb_i64(fid)).verified_source { verified_source = false; break }
+    i = 0
+    while verified_source && i < rec.file_ids.len() {
+        let fid = rec.file_ids.index_get(i)
+        if !db.files.index_get(qdb_i64(fid)).verified_source { verified_source = false }
+        i += 1
     }
     if verified_source { sidecar.exports.verified_packages.push(rec.pkg_name) }
 
@@ -1192,22 +1993,744 @@ fn hydrate_pkg_from_cache_fs(fs: BuildCacheFs, db: QueryDb, pkg_id: u32, lazy_bp
     return Ok(true)
 }
 
+// ── Parallel Batch Decode Engine for Cold-Start Hydration ─────────────────────
+
+struct HydrateDecodeJob {
+    pkg_id: u32,
+    input_digest: u64,
+    expected_exports_digest: u64,
+    exp_rel: String,
+    bpir_rel: String,
+}
+
+struct HydrateDecodeOut {
+    sidecar: HydratedPkgSidecar,
+    bpir: DomainBytes,
+}
+
+struct HydrateSharedCtx {
+    fs_handle: i64,
+    lazy_bpir: bool,
+    job_count: i64,
+    next_job_addr: i64,
+    jobs_addr: i64,
+    outs_addr: i64,
+    ok_flags_addr: i64,
+}
+
+fn cache_decode_single_pkg_fs(fs: BuildCacheFs, exp_rel: String, bpir_rel: String,
+                              input_digest: u64, expected_exports_digest: u64,
+                              lazy_bpir: bool) -> Option[HydrateDecodeOut] {
+    let max_bytes = builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)
+    let sidecar_raw = cache_read_domain_bytes_limit(fs, exp_rel, max_bytes) catch { return None }
+    let sidecar = match decode_pkg_exports_sidecar(sidecar_raw) {
+        Ok(v) => v,
+        Err(_) => {
+            sidecar_raw.drop()
+            return None
+        },
+    }
+    sidecar_raw.drop()
+    if sidecar.input_digest != input_digest {
+        sidecar.destroy()
+        return None
+    }
+    if expected_exports_digest != 0 && sidecar.exports_digest != expected_exports_digest {
+        sidecar.destroy()
+        return None
+    }
+    let bpir = if lazy_bpir {
+        DomainBytes.owned_with_capacity(0) catch {
+            sidecar.destroy()
+            return None
+        }
+    } else {
+        let loaded = cache_read_domain_bytes_limit(fs, bpir_rel, max_bytes) catch {
+            sidecar.destroy()
+            return None
+        }
+        let _hdr = cbpir_validate_blob(loaded) catch {
+            loaded.drop()
+            sidecar.destroy()
+            return None
+        }
+        if query_hash_bytes_fnv64(loaded) != sidecar.cbpir_digest {
+            loaded.drop()
+            sidecar.destroy()
+            return None
+        }
+        loaded
+    }
+    return Some(HydrateDecodeOut { sidecar: sidecar, bpir: bpir })
+}
+
+fn cache_hydrate_worker_loop(ctx_addr: i64) -> void {
+    let ctx = unsafe { ptr_load[HydrateSharedCtx](ctx_addr, 0) }
+    let fs = BuildCacheFs { handle: ctx.fs_handle }
+    let job_stride = builtin.size_of[HydrateDecodeJob]()
+    let out_stride = builtin.size_of[HydrateDecodeOut]()
+    let next_u = builtin.lossy_to[usize](ctx.next_job_addr)
+    while true {
+        let j = builtin.bitcast[i64](atomic_fetch_add_u64(next_u, 1))
+        if j >= ctx.job_count { break }
+        let job = unsafe { ptr_load[HydrateDecodeJob](ctx.jobs_addr + j * job_stride, 0) }
+        if let Some(decoded) = cache_decode_single_pkg_fs(
+            fs, job.exp_rel, job.bpir_rel, job.input_digest, job.expected_exports_digest, ctx.lazy_bpir
+        ) {
+            unsafe {
+                ptr_store[HydrateDecodeOut](ctx.outs_addr + j * out_stride, 0, decoded)
+                ptr_store[u8](ctx.ok_flags_addr, j, 1)
+            }
+        }
+    }
+}
+
+fn cache_hydrate_native_worker_entry(arg: *mut void) -> void {
+    let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+    cache_hydrate_worker_loop(scope.context)
+}
+
+fn cache_hydrate_worker_count(job_count: i64) -> i64 {
+    if job_count < 4 { return 1 }
+    let cpus = unsafe { keel_rt_host_cpu_count() }
+    let mut w = if cpus <= 1 { 1 } else if cpus > 12 { 12 } else { cpus }
+    if w > job_count { w = job_count }
+    return w
+}
+
+fn cache_build_query_deps(db: QueryDb, rec: PkgRecord, upstream: DomainVec[u32], exp_digests: DomainVec[u64]) -> DomainVec[QueryDep] {
+    let deps = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + upstream.len() + 1)
+    let mut i: i64 = 0
+    while i < rec.file_ids.len() {
+        let fid = rec.file_ids.index_get(i)
+        deps.push(QueryDep {
+            key: DepKey { kind: QK_FILE_TEXT, id: fid },
+            digest: db.files.index_get(qdb_i64(fid)).content_hash,
+        })
+        i += 1
+    }
+    i = 0
+    while i < upstream.len() {
+        let dep_id = upstream.index_get(i)
+        deps.push(QueryDep {
+            key: DepKey { kind: QK_PKG_EXPORTS, id: dep_id },
+            digest: exp_digests.index_get(qdb_i64(dep_id)),
+        })
+        i += 1
+    }
+    let dep_imports_digest = query_dependency_imports_digest(rec.dependency_imports)
+    if dep_imports_digest != 0 {
+        deps.push(QueryDep {
+            key: DepKey { kind: QK_DEPENDENCY_IMPORTS, id: rec.pkg_id },
+            digest: dep_imports_digest,
+        })
+    }
+    return deps
+}
+
+fn cache_pkg_verified_source(db: QueryDb, rec: PkgRecord) -> bool {
+    if rec.file_ids.len() == 0 { return false }
+    let mut i: i64 = 0
+    while i < rec.file_ids.len() {
+        let fid = rec.file_ids.index_get(i)
+        if !db.files.index_get(qdb_i64(fid)).verified_source { return false }
+        i += 1
+    }
+    return true
+}
+
 pub fn hydrate_db_from_cache_ex(cache_dir: String, db: QueryDb, topo_order: DomainVec[u32],
                                 lazy_bpir: bool) -> Result[i64, String] {
+    let t0 = if cache_hydrate_timings_enabled() { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
     defer fs.destroy()
-    let mut hydrated: i64 = 0
-    let mut i: i64 = 0
-    while i < topo_order.len() {
-        let pid = topo_order.index_get(i)
-        // Sidecar `.exports` already carries `decl_index_digest` + `body_hashes`;
-        // only read `.identity` when `.exports` hydration misses (e.g. edited package).
-        if hydrate_pkg_from_cache_fs(fs, db, pid, lazy_bpir)? {
-            hydrated += 1
-        } else {
-            hydrate_pkg_identity_from_cache_fs(fs, db, pid)
+
+    let n = db.pkgs.len()
+    if n == 0 || topo_order.len() == 0 { return Ok(0) }
+
+    // 1. Single directory listing eliminates 1,000+ per-package `stat()` syscalls and
+    //    short-circuits empty cold caches in < 0.1 ms.
+    let dir_files_opt = cache_list_dir_files(fs)
+    defer {
+        if let Some(df) = dir_files_opt { df.drop() }
+    }
+    if let Some(df) = dir_files_opt {
+        if df.is_empty() { return Ok(0) }
+    }
+
+    // 2. Load compact KQX2-framed Workspace Hydration Index (`kq_index.v2`) keyed by `stem`.
+    let index_map = DomainMap[String, HydrateIndexEntry].with_capacity(n + 16)
+    defer {
+        let mut imi: i64 = 0
+        while imi < index_map.iter_len() {
+            cache_destroy_hydrate_index_entry(index_map.iter_get(imi).value)
+            imi += 1
         }
-        i += 1
+        index_map.drop()
+    }
+    let mut has_index_file = true
+    if let Some(df) = dir_files_opt {
+        has_index_file = df.contains(KQ_INDEX_FILENAME)
+    }
+    let (idx_bytes, idx_had_corrupt_tail) = if has_index_file {
+        cache_load_hydration_index(fs, index_map)
+    } else {
+        (0, false)
+    }
+    let t_idx = if t0 != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
+
+    // 3. Single O(V+E) topological pass using reusable epoch-stamped BFS (`seen_epoch`).
+    //    States: 0 = miss/dirty, 1 = indexed hit candidate, 2 = deferred decoded unindexed/upgraded,
+    //    3 = already hydrated in `db`.
+    let seen_epoch = DomainVec[u32].with_capacity(n)
+    defer seen_epoch.drop()
+    let pkg_state = DomainVec[u8].with_capacity(n)
+    defer pkg_state.drop()
+    let pkg_exp_digest = DomainVec[u64].with_capacity(n)
+    defer pkg_exp_digest.drop()
+    let pkg_in_digest = DomainVec[u64].with_capacity(n)
+    defer pkg_in_digest.drop()
+    let pkg_stem = DomainVec[String].with_capacity(n)
+    defer pkg_stem.drop()
+    let pkg_upstreams = DomainVec[DomainVec[u32]].with_capacity(n)
+    defer {
+        let mut ui: i64 = 0
+        while ui < pkg_upstreams.len() {
+            pkg_upstreams.index_get(ui).drop()
+            ui += 1
+        }
+        pkg_upstreams.drop()
+    }
+    // Deferred decoded sidecars (unindexed Step 3 hits OR Step 6 diamond-cascade upgrades).
+    let deferred_outs = DomainVec[HydrateDecodeOut].new()
+    let deferred_alive = DomainVec[bool].new()
+    defer {
+        let mut di_def: i64 = 0
+        while di_def < deferred_outs.len() {
+            if deferred_alive.index_get(di_def) {
+                let d_out = deferred_outs.index_get(di_def)
+                d_out.sidecar.destroy()
+                d_out.bpir.drop()
+            }
+            di_def += 1
+        }
+        deferred_outs.drop()
+        deferred_alive.drop()
+    }
+    let deferred_slot_of_pkg = DomainVec[i64].with_capacity(n)
+    defer deferred_slot_of_pkg.drop()
+    let mut deferred_alive_mut = deferred_alive
+    let mut deferred_slot_mut = deferred_slot_of_pkg
+
+    let mut init_i: i64 = 0
+    while init_i < n {
+        seen_epoch.push(0)
+        let ee0 = db.pkg_exports.index_get(init_i)
+        if ee0.has_exports {
+            pkg_state.push(3)
+            pkg_exp_digest.push(ee0.meta.value_digest)
+        } else {
+            pkg_state.push(0)
+            pkg_exp_digest.push(0)
+        }
+        pkg_in_digest.push(0)
+        pkg_stem.push("")
+        pkg_upstreams.push(DomainVec[u32].new())
+        deferred_slot_of_pkg.push(-1)
+        init_i += 1
+    }
+
+    let cfg = db.config()
+    let policy_salt = query_policy_cache_salt(cfg)
+    let eff_test_pkg = if cfg.target.test_package != "" { cfg.target.test_package } else { unsafe { keel_env_get("KOVA_TEST_PACKAGE") } }
+    let manager_pid = db.verified_manager_package()
+
+    let mut pkg_state_mut = pkg_state
+    let mut pkg_exp_digest_mut = pkg_exp_digest
+    let mut pkg_in_digest_mut = pkg_in_digest
+    let mut pkg_stem_mut = pkg_stem
+    let mut pkg_upstreams_mut = pkg_upstreams
+    let mut hydrated: i64 = 0
+    let mut epoch_seq: u32 = 0
+    let mut ti: i64 = 0
+    while ti < topo_order.len() {
+        let pid = topo_order.index_get(ti)
+        ti += 1
+        let idx = qdb_i64(pid)
+        if idx < 0 || idx >= n { continue }
+        if pkg_state.index_get(idx) == 3 { continue }
+        let rec = db.pkgs.index_get(idx)
+        // Provider authority is re-established from source, never from metadata.
+        if rec.pkg_name == "std.mem" && manager_pid != pid { continue }
+        // Packages with pending file-order mutations or active PCO proof plans must recompute.
+        if rec.file_order_changed || db.query_pco_plan(pid).is_some() { continue }
+
+        // O(d_i) gate: if any direct dep is unhydrated/dirty, this package cannot hit cache.
+        let mut all_deps_ok = true
+        let mut ddi: i64 = 0
+        while ddi < rec.dep_pkg_ids.len() {
+            let dep = rec.dep_pkg_ids.index_get(ddi)
+            ddi += 1
+            if pkg_state.index_get(qdb_i64(dep)) == 0 {
+                all_deps_ok = false
+                break
+            }
+        }
+        if !all_deps_ok { continue }
+
+        epoch_seq += 1
+        let upstream = kqc_collect_upstream_epoch(db, pid, seen_epoch, epoch_seq)
+        let fhashes = DomainVec[u64].with_capacity(rec.file_ids.len())
+        let mut fi: i64 = 0
+        while fi < rec.file_ids.len() {
+            fhashes.push(db.files.index_get(qdb_i64(rec.file_ids.index_get(fi))).content_hash)
+            fi += 1
+        }
+        let dep_digests = DomainVec[u64].with_capacity(upstream.len())
+        let mut up_ok = true
+        let mut ui: i64 = 0
+        while ui < upstream.len() {
+            let d = pkg_exp_digest.index_get(qdb_i64(upstream.index_get(ui)))
+            if d == 0 { up_ok = false; break }
+            dep_digests.push(d)
+            ui += 1
+        }
+        let input_digest: u64 = if up_ok {
+            query_compute_pkg_input_digest_salted(rec.pkg_name, fhashes, dep_digests,
+                query_import_salt(policy_salt, rec.dependency_imports))
+        } else { 0 as u64 }
+        fhashes.drop()
+        dep_digests.drop()
+        if !up_ok {
+            upstream.drop()
+            continue
+        }
+
+        let stem = cache_pkg_stem_resolved(rec.pkg_name, input_digest, eff_test_pkg)
+        let bpir_rel = stem + ".bpir"
+        let exp_rel = stem + ".exports"
+        let files_exist = if let Some(df) = dir_files_opt {
+            df.contains(bpir_rel) && df.contains(exp_rel)
+        } else {
+            fs.is_file(bpir_rel) && fs.is_file(exp_rel)
+        }
+        if !files_exist {
+            upstream.drop()
+            continue
+        }
+
+        let mut indexed_hit = false
+        if let Some(ent) = index_map.get(stem) {
+            if ent.input_digest == input_digest && str_eq(ent.pkg_name, rec.pkg_name) && ent.exports_digest != 0 {
+                indexed_hit = true
+                pkg_state_mut.index_set(idx, 1)
+                pkg_exp_digest_mut.index_set(idx, ent.exports_digest)
+                pkg_in_digest_mut.index_set(idx, input_digest)
+                pkg_stem_mut.index_set(idx, stem)
+                pkg_upstreams.index_get(idx).drop()
+                pkg_upstreams_mut.index_set(idx, upstream)
+            }
+        }
+        if !indexed_hit {
+            // Unindexed disk entry fallback: if ALL direct deps are already finalized in `db`
+            // (cannot fail in Step 5), hydrate via `hydrate_pkg_from_cache_fs`. Otherwise
+            // decode into deferred `pkg_state == 2` so Step 6 cascade invalidation remains
+            // 100% sound before anything is committed to `db`!
+            let mut all_up_in_db = true
+            ddi = 0
+            while ddi < rec.dep_pkg_ids.len() {
+                let dep = rec.dep_pkg_ids.index_get(ddi)
+                ddi += 1
+                if pkg_state.index_get(qdb_i64(dep)) != 3 {
+                    all_up_in_db = false
+                    break
+                }
+            }
+            if all_up_in_db {
+                upstream.drop()
+                if hydrate_pkg_from_cache_fs(fs, db, pid, lazy_bpir)? {
+                    hydrated += 1
+                    pkg_state_mut.index_set(idx, 3)
+                    pkg_exp_digest_mut.index_set(idx, db.pkg_exports.index_get(idx).meta.value_digest)
+                }
+            } else {
+                if let Some(decoded) = cache_decode_single_pkg_fs(fs, exp_rel, bpir_rel, input_digest, 0, lazy_bpir) {
+                    let exp_d = decoded.sidecar.exports_digest
+                    let dslot = deferred_outs.len()
+                    deferred_outs.push(decoded)
+                    deferred_alive.push(true)
+                    deferred_slot_mut.index_set(idx, dslot)
+                    pkg_state_mut.index_set(idx, 2)
+                    pkg_exp_digest_mut.index_set(idx, exp_d)
+                    pkg_in_digest_mut.index_set(idx, input_digest)
+                    pkg_stem_mut.index_set(idx, stem)
+                    pkg_upstreams.index_get(idx).drop()
+                    pkg_upstreams_mut.index_set(idx, upstream)
+                } else {
+                    upstream.drop()
+                }
+            }
+        }
+    }
+    let t_topo = if t0 != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
+
+    // 4. Reverse dirty-upstream closure: clean packages with NO unhydrated/dirty downstream
+    //    (when `lazy_bpir == true`) hydrate purely from the compact KQX2 header index
+    //    with ZERO `.exports` disk reads and ZERO deserialization!
+    let needs_full = DomainVec[bool].with_capacity(n)
+    defer needs_full.drop()
+    let has_dirty_down = DomainVec[bool].with_capacity(n)
+    defer has_dirty_down.drop()
+    init_i = 0
+    while init_i < n {
+        let rec_i = db.pkgs.index_get(init_i)
+        let is_dirty = pkg_state.index_get(init_i) == 0 || rec_i.file_order_changed || db.query_pco_plan(qdb_u32(init_i)).is_some()
+        needs_full.push(!lazy_bpir)
+        has_dirty_down.push(is_dirty)
+        init_i += 1
+    }
+    let mut needs_full_mut = needs_full
+    let mut has_dirty_down_mut = has_dirty_down
+    if lazy_bpir {
+        let mut ri = topo_order.len()
+        while ri > 0 {
+            ri -= 1
+            let pid = topo_order.index_get(ri)
+            let idx = qdb_i64(pid)
+            if idx < 0 || idx >= n { continue }
+            if has_dirty_down.index_get(idx) {
+                let rec = db.pkgs.index_get(idx)
+                let mut ddi: i64 = 0
+                while ddi < rec.dep_pkg_ids.len() {
+                    let dep = rec.dep_pkg_ids.index_get(ddi)
+                    ddi += 1
+                    let di = qdb_i64(dep)
+                    if di >= 0 && di < n {
+                        has_dirty_down_mut.index_set(di, true)
+                        if pkg_state.index_get(di) == 1 {
+                            needs_full_mut.index_set(di, true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Parallel decode across `native_workers()` for all indexed packages needing full `.exports`/`.bpir`.
+    let decode_pids = DomainVec[u32].new()
+    defer decode_pids.drop()
+    let decode_slot_of_pkg = DomainVec[i64].with_capacity(n)
+    defer decode_slot_of_pkg.drop()
+    init_i = 0
+    while init_i < n { decode_slot_of_pkg.push(-1); init_i += 1 }
+    let mut decode_slot_mut = decode_slot_of_pkg
+    ti = 0
+    while ti < topo_order.len() {
+        let pid = topo_order.index_get(ti)
+        ti += 1
+        let idx = qdb_i64(pid)
+        if idx >= 0 && idx < n && pkg_state.index_get(idx) == 1 && needs_full.index_get(idx) {
+            decode_slot_mut.index_set(idx, decode_pids.len())
+            decode_pids.push(pid)
+        }
+    }
+
+    let job_count = decode_pids.len()
+    let mut alloc = SystemAllocator.create()
+    let jobs_lay = Layout { size: (if job_count > 0 { job_count } else { 1 }) * builtin.size_of[HydrateDecodeJob](), align: builtin.align_of[HydrateDecodeJob]() }
+    let outs_lay = Layout { size: (if job_count > 0 { job_count } else { 1 }) * builtin.size_of[HydrateDecodeOut](), align: builtin.align_of[HydrateDecodeOut]() }
+    let ok_lay = Layout { size: if job_count > 0 { job_count } else { 1 }, align: 1 }
+    let next_lay = Layout { size: 8, align: 8 }
+    let ctx_lay = Layout { size: builtin.size_of[HydrateSharedCtx](), align: builtin.align_of[HydrateSharedCtx]() }
+    let jobs_addr = alloc.alloc(jobs_lay) catch { return Err("cache: oom hydrate jobs") }
+    defer alloc.free(jobs_addr, jobs_lay)
+    let outs_addr = alloc.alloc(outs_lay) catch { return Err("cache: oom hydrate outs") }
+    defer alloc.free(outs_addr, outs_lay)
+    let ok_flags_addr = alloc.alloc(ok_lay) catch { return Err("cache: oom hydrate flags") }
+    defer alloc.free(ok_flags_addr, ok_lay)
+    let next_job_addr = alloc.alloc(next_lay) catch { return Err("cache: oom hydrate next") }
+    defer alloc.free(next_job_addr, next_lay)
+    let ctx_addr = alloc.alloc(ctx_lay) catch { return Err("cache: oom hydrate ctx") }
+    defer alloc.free(ctx_addr, ctx_lay)
+
+    let job_stride = builtin.size_of[HydrateDecodeJob]()
+    let out_stride = builtin.size_of[HydrateDecodeOut]()
+    let mut ji: i64 = 0
+    while ji < job_count {
+        let pid = decode_pids.index_get(ji)
+        let idx = qdb_i64(pid)
+        let stem = pkg_stem.index_get(idx)
+        unsafe {
+            ptr_store[u8](ok_flags_addr, ji, 0)
+            ptr_store[HydrateDecodeJob](jobs_addr + ji * job_stride, 0, HydrateDecodeJob {
+                pkg_id: pid,
+                input_digest: pkg_in_digest.index_get(idx),
+                expected_exports_digest: pkg_exp_digest.index_get(idx),
+                exp_rel: stem + ".exports",
+                bpir_rel: stem + ".bpir",
+            })
+        }
+        ji += 1
+    }
+    if job_count > 0 {
+        atomic_store_u64(builtin.lossy_to[usize](next_job_addr), 0, MemoryOrder.Release)
+        unsafe {
+            ptr_store[HydrateSharedCtx](ctx_addr, 0, HydrateSharedCtx {
+                fs_handle: fs.handle,
+                lazy_bpir: lazy_bpir,
+                job_count: job_count,
+                next_job_addr: next_job_addr,
+                jobs_addr: jobs_addr,
+                outs_addr: outs_addr,
+                ok_flags_addr: ok_flags_addr,
+            })
+        }
+        let wcnt = cache_hydrate_worker_count(job_count)
+        if wcnt <= 1 {
+            cache_hydrate_worker_loop(ctx_addr)
+        } else {
+            let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| { cache_hydrate_native_worker_entry(arg) }
+            let run = native_workers()
+            if !(unsafe { run(wcnt, wcnt, ctx_addr, entry) }) {
+                cache_hydrate_worker_loop(ctx_addr)
+            }
+        }
+    }
+    let t_dec = if t0 != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
+
+    // 6. Fail-closed fixed-point cascade invalidation + diamond header-only upgrade:
+    //    If any decoded sidecar was corrupt or mismatched `kq_index.v2`:
+    //    (a) cascade-invalidate all transitive dependents (`pkg_state == 1` or `2` -> `0`),
+    //    (b) run reverse-topo closure to upgrade ANY surviving header-only upstream
+    //        (`pkg_state == 1 && slot < 0`) of a newly-dirtied package to full `.exports`
+    //        so no dirty package can ever lower against a header-only stub!
+    let mut need_cascade = false
+    ji = 0
+    while ji < job_count {
+        if unsafe { ptr_load[u8](ok_flags_addr, ji) } == 0 {
+            let fpid = decode_pids.index_get(ji)
+            pkg_state_mut.index_set(qdb_i64(fpid), 0)
+            need_cascade = true
+        }
+        ji += 1
+    }
+    while need_cascade {
+        need_cascade = false
+        // Forward cascade invalidation across both `pkg_state == 1` and `pkg_state == 2`
+        ti = 0
+        while ti < topo_order.len() {
+            let pid = topo_order.index_get(ti)
+            ti += 1
+            let idx = qdb_i64(pid)
+            if idx < 0 || idx >= n { continue }
+            let st_c = pkg_state.index_get(idx)
+            if st_c != 1 && st_c != 2 { continue }
+            let rec = db.pkgs.index_get(idx)
+            let mut broken = false
+            let mut ddi: i64 = 0
+            while ddi < rec.dep_pkg_ids.len() {
+                let dep = rec.dep_pkg_ids.index_get(ddi)
+                ddi += 1
+                if pkg_state.index_get(qdb_i64(dep)) == 0 { broken = true; break }
+            }
+            if broken {
+                pkg_state_mut.index_set(idx, 0)
+                let slot = decode_slot_of_pkg.index_get(idx)
+                if slot >= 0 && unsafe { ptr_load[u8](ok_flags_addr, slot) } != 0 {
+                    let out = unsafe { ptr_load[HydrateDecodeOut](outs_addr + slot * out_stride, 0) }
+                    out.sidecar.destroy()
+                    out.bpir.drop()
+                    unsafe { ptr_store[u8](ok_flags_addr, slot, 0) }
+                }
+                let dslot = deferred_slot_of_pkg.index_get(idx)
+                if dslot >= 0 && deferred_alive.index_get(dslot) {
+                    let d_out = deferred_outs.index_get(dslot)
+                    d_out.sidecar.destroy()
+                    d_out.bpir.drop()
+                    deferred_alive_mut.index_set(dslot, false)
+                }
+            }
+        }
+        // Reverse closure: any surviving header-only upstream (`pkg_state == 1 && slot < 0`)
+        // of a newly-dirtied package MUST be upgraded to full decoded `.exports`.
+        if lazy_bpir {
+            let mut ci_d: i64 = 0
+            while ci_d < n {
+                let rec_d = db.pkgs.index_get(ci_d)
+                let dirty_now = pkg_state.index_get(ci_d) == 0 || rec_d.file_order_changed || db.query_pco_plan(qdb_u32(ci_d)).is_some()
+                has_dirty_down_mut.index_set(ci_d, dirty_now)
+                ci_d += 1
+            }
+            let mut ri = topo_order.len()
+            while ri > 0 {
+                ri -= 1
+                let pid = topo_order.index_get(ri)
+                let idx = qdb_i64(pid)
+                if idx < 0 || idx >= n { continue }
+                if has_dirty_down.index_get(idx) {
+                    let rec = db.pkgs.index_get(idx)
+                    let mut ddi: i64 = 0
+                    while ddi < rec.dep_pkg_ids.len() {
+                        let dep = rec.dep_pkg_ids.index_get(ddi)
+                        ddi += 1
+                        let di = qdb_i64(dep)
+                        if di >= 0 && di < n {
+                            has_dirty_down_mut.index_set(di, true)
+                        }
+                    }
+                }
+            }
+            ti = 0
+            while ti < topo_order.len() {
+                let pid = topo_order.index_get(ti)
+                ti += 1
+                let idx = qdb_i64(pid)
+                if idx < 0 || idx >= n { continue }
+                if pkg_state.index_get(idx) == 1 && decode_slot_of_pkg.index_get(idx) < 0 && has_dirty_down.index_get(idx) {
+                    let stem = pkg_stem.index_get(idx)
+                    if let Some(decoded) = cache_decode_single_pkg_fs(
+                        fs, stem + ".exports", stem + ".bpir",
+                        pkg_in_digest.index_get(idx), pkg_exp_digest.index_get(idx), lazy_bpir
+                    ) {
+                        let dslot = deferred_outs.len()
+                        deferred_outs.push(decoded)
+                        deferred_alive.push(true)
+                        deferred_slot_mut.index_set(idx, dslot)
+                        pkg_state_mut.index_set(idx, 2)
+                    } else {
+                        pkg_state_mut.index_set(idx, 0)
+                        need_cascade = true
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Deterministic main-thread commit into `QueryDb` in `topo_order`.
+    let mut header_only_cnt: i64 = 0
+    let mut full_dec_cnt: i64 = 0
+    ti = 0
+    while ti < topo_order.len() {
+        let pid = topo_order.index_get(ti)
+        ti += 1
+        let idx = qdb_i64(pid)
+        if idx < 0 || idx >= n { continue }
+        let st = pkg_state.index_get(idx)
+        if st == 3 { continue }
+        if st == 0 {
+            let rec = db.pkgs.index_get(idx)
+            let id_rel = cache_pkg_stem_resolved(rec.pkg_name, 0, eff_test_pkg) + ".identity"
+            let has_id = if let Some(df) = dir_files_opt { df.contains(id_rel) } else { fs.is_file(id_rel) }
+            if has_id {
+                hydrate_pkg_identity_from_cache_fs(fs, db, pid)
+            }
+            continue
+        }
+        let rec = db.pkgs.index_get(idx)
+        if st == 2 {
+            let dslot = deferred_slot_of_pkg.index_get(idx)
+            if dslot >= 0 && deferred_alive.index_get(dslot) {
+                let out = deferred_outs.index_get(dslot)
+                deferred_alive_mut.index_set(dslot, false)
+                let deps = cache_build_query_deps(db, rec, pkg_upstreams.index_get(idx), pkg_exp_digest)
+                if cache_pkg_verified_source(db, rec) && out.sidecar.exports.pkg_name == rec.pkg_name {
+                    out.sidecar.exports.verified_packages.push(rec.pkg_name)
+                }
+                let cdecl = out.sidecar.decl_index_digest
+                let cbodies = out.sidecar.body_hashes
+                db.install_hydrated_pkg(
+                    pid,
+                    out.sidecar.exports,
+                    out.sidecar.hir_digest,
+                    out.bpir,
+                    out.sidecar.cbpir_digest,
+                    out.sidecar.cgus,
+                    deps,
+                )
+                query_set_pkg_identity(db, pid, DeclIndex { digest: cdecl, source_digest: 0 }, cbodies)
+                hydrated += 1
+                full_dec_cnt += 1
+            }
+            continue
+        }
+        let slot = decode_slot_of_pkg.index_get(idx)
+        if slot >= 0 && unsafe { ptr_load[u8](ok_flags_addr, slot) } != 0 {
+            let out = unsafe { ptr_load[HydrateDecodeOut](outs_addr + slot * out_stride, 0) }
+            let deps = cache_build_query_deps(db, rec, pkg_upstreams.index_get(idx), pkg_exp_digest)
+            if cache_pkg_verified_source(db, rec) && out.sidecar.exports.pkg_name == rec.pkg_name {
+                out.sidecar.exports.verified_packages.push(rec.pkg_name)
+            }
+            let cdecl = out.sidecar.decl_index_digest
+            let cbodies = out.sidecar.body_hashes
+            db.install_hydrated_pkg(
+                pid,
+                out.sidecar.exports,
+                out.sidecar.hir_digest,
+                out.bpir,
+                out.sidecar.cbpir_digest,
+                out.sidecar.cgus,
+                deps,
+            )
+            query_set_pkg_identity(db, pid, DeclIndex { digest: cdecl, source_digest: 0 }, cbodies)
+            hydrated += 1
+            full_dec_cnt += 1
+        } else if slot < 0 {
+            // Pure header-only hydration from `kq_index.v2` (0 `.exports` opens/decodes!)
+            let Some(ent) = index_map.get(pkg_stem.index_get(idx)) else { continue }
+            let mut lite = PkgExports.new(rec.pkg_name)
+            lite.exports_digest = ent.exports_digest
+            lite.ownership_digest = ent.ownership_digest
+            let mut ci: i64 = 0
+            while ci < ent.siv_coh_keys.len() {
+                lite.access_keys.push(copy_string(ent.siv_coh_keys.index_get(ci)))
+                ci += 1
+            }
+            if cache_pkg_verified_source(db, rec) {
+                lite.verified_packages.push(rec.pkg_name)
+            }
+            let cgus_copy = DomainVec[CguObjectHandle].with_capacity(ent.cgus.len())
+            ci = 0
+            while ci < ent.cgus.len() {
+                let c = ent.cgus.index_get(ci)
+                cgus_copy.push(CguObjectHandle {
+                    cgu_index: c.cgu_index,
+                    cgu_digest: c.cgu_digest,
+                    fn_count: c.fn_count,
+                    object_path: copy_string(c.object_path),
+                })
+                ci += 1
+            }
+            let bpir = DomainBytes.owned_with_capacity(0) catch {
+                lite.destroy()
+                cgus_copy.drop()
+                continue
+            }
+            let deps = cache_build_query_deps(db, rec, pkg_upstreams.index_get(idx), pkg_exp_digest)
+            db.install_hydrated_pkg(pid, lite, ent.hir_digest, bpir, ent.cbpir_digest, cgus_copy, deps)
+            query_set_pkg_identity(db, pid, DeclIndex { digest: ent.decl_index_digest, source_digest: 0 }, BodyHashMap.empty())
+            hydrated += 1
+            header_only_cnt += 1
+        }
+    }
+
+    if (idx_had_corrupt_tail || idx_bytes > KQ_INDEX_COMPACT_BYTES) && !index_map.is_empty() {
+        cache_compact_hydration_index(fs, index_map)
+    }
+    if t0 != 0 {
+        let t_end = unsafe { keel_monotonic_now_ns() }
+        unsafe {
+            keel_eprintln(
+                "[n3-hydrate] total_us=" + fmt_i64((t_end - t0) / 1000) +
+                " idx_us=" + fmt_i64((t_idx - t0) / 1000) +
+                " topo_us=" + fmt_i64((t_topo - t_idx) / 1000) +
+                " dec_us=" + fmt_i64((t_dec - t_topo) / 1000) +
+                " commit_us=" + fmt_i64((t_end - t_dec) / 1000) +
+                " hydrated=" + fmt_i64(hydrated) +
+                " header_only=" + fmt_i64(header_only_cnt) +
+                " full_dec=" + fmt_i64(full_dec_cnt) +
+                " lazy_bpir=" + (if lazy_bpir { "1" } else { "0" })
+            )
+        }
     }
     return Ok(hydrated)
 }
