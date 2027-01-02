@@ -423,11 +423,19 @@ fn main() -> i64 {
             "pub fn f(x: f64) -> f64 { return priv_helper(x) }\n"
             "fn main() -> i64 { return 0 }\n"
         )
+        src_d = (
+            "pub fn sum_arr(a: [3]i64) -> i64 { return a[0] + a[1] + a[2] }\n"
+            "fn main() -> i64 { let v: [3]i64 = [1, 2, 3]; return sum_arr(v) }\n"
+        )
+        src_e = (
+            "pub fn sum_arr(a: [4]i64) -> i64 { return a[0] + a[1] + a[2] }\n"
+            "fn main() -> i64 { let v: [4]i64 = [1, 2, 3, 4]; return sum_arr(v) }\n"
+        )
         with tempfile.TemporaryDirectory(prefix="v4-cgu-plan-") as td:
             td_p = Path(td)
             env = make_env(self.kova, td_p / "cache")
             cbpir_paths: dict[str, Path] = {}
-            for name, code in (("a", src_a), ("b", src_b), ("c", src_c)):
+            for name, code in (("a", src_a), ("b", src_b), ("c", src_c), ("d", src_d), ("e", src_e)):
                 sp = td_p / f"{name}.kova"
                 sp.write_text(code, encoding="utf-8")
                 cp = td_p / f"{name}.cbpir"
@@ -447,9 +455,13 @@ fn main() -> i64 {
             bytes_a = cbpir_paths["a"].read_bytes()
             bytes_b = cbpir_paths["b"].read_bytes()
             bytes_c = cbpir_paths["c"].read_bytes()
+            bytes_d = cbpir_paths["d"].read_bytes()
+            bytes_e = cbpir_paths["e"].read_bytes()
             arr_a = ", ".join(str(b) for b in bytes_a)
             arr_b = ", ".join(str(b) for b in bytes_b)
             arr_c = ", ".join(str(b) for b in bytes_c)
+            arr_d = ", ".join(str(b) for b in bytes_d)
+            arr_e = ", ".join(str(b) for b in bytes_e)
 
             driver = f'''
 package v4_cgu_plan_driver
@@ -487,9 +499,13 @@ fn main() {{
     let ba: [{len(bytes_a)}]u8 = [{arr_a}]
     let bb: [{len(bytes_b)}]u8 = [{arr_b}]
     let bc: [{len(bytes_c)}]u8 = [{arr_c}]
+    let bd: [{len(bytes_d)}]u8 = [{arr_d}]
+    let be: [{len(bytes_e)}]u8 = [{arr_e}]
     let ea = load_entry(ba.as_slice())
     let eb = load_entry(bb.as_slice())
     let ec = load_entry(bc.as_slice())
+    let ed = load_entry(bd.as_slice())
+    let ee = load_entry(be.as_slice())
 
     // Body constant edit (x + 1 -> x + 2) MUST mutate body_fp while keeping abi_plan_fp identical!
     assert(ea.abi_plan_fp.equals(eb.abi_plan_fp))
@@ -497,6 +513,9 @@ fn main() {{
 
     // Parameter/return type edit (i64 -> f64) MUST mutate abi_plan_fp!
     assert(!ea.abi_plan_fp.equals(ec.abi_plan_fp))
+
+    // Array length edit ([3]i64 -> [4]i64) MUST mutate abi_plan_fp!
+    assert(!ed.abi_plan_fp.equals(ee.abi_plan_fp))
 
     // Verify private helper is not exported while `pub fn f` is exported.
     let mut saw_pub_f = false
