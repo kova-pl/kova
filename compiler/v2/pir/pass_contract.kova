@@ -4,37 +4,38 @@ package stage1.v2.pir.pass_contract
 
 import std.collections.{Vec}
 import stage1.v2.pir.def_pir.{DefPir, Digest256, InstanceKey, FramedHasher}
+import stage1.v2.verify_cores.cursor_bounds.{cursor_new, subslice}
 
 // ---------------------------------------------------------------------------
 // Fact Mask Bits (SDD-05 §1.3.1)
 // ---------------------------------------------------------------------------
 
-pub const FACT_TABLES_VALID: u64 = 1 << 0
-pub const FACT_TYPES_VALID: u64 = 1 << 1
-pub const FACT_CFG_SSA_VALID: u64 = 1 << 2
-pub const FACT_OWNERSHIP_CLEANUP_VALID: u64 = 1 << 3
-pub const FACT_EFFECTS_VALID: u64 = 1 << 4
-pub const FACT_ORIGINS_VALID: u64 = 1 << 5
-pub const FACT_PROOFS_VALID: u64 = 1 << 6
-pub const FACT_RANGE_ANALYSIS_VALID: u64 = 1 << 7
-pub const FACT_DOM_ESCAPE_VALID: u64 = 1 << 8
-pub const FACT_ABI_FINALIZED: u64 = 1 << 9
-pub const FACT_CORO_PLAN_VALID: u64 = 1 << 10
-pub const FACT_CORO_CERT_VALID: u64 = 1 << 11
-pub const FACT_POST_SPLIT_VALID: u64 = 1 << 12
-pub const FACT_IMMUTABLE_OWNERSHIP_VALID: u64 = 1 << 13
-pub const FACT_CONTENT_DIGESTS_VALID: u64 = 1 << 14
-pub const FACT_WIRE_ENCODING_VALID: u64 = 1 << 15
+pub const FACT_TABLES_VALID: u64 = 0x0001
+pub const FACT_TYPES_VALID: u64 = 0x0002
+pub const FACT_CFG_SSA_VALID: u64 = 0x0004
+pub const FACT_OWNERSHIP_CLEANUP_VALID: u64 = 0x0008
+pub const FACT_EFFECTS_VALID: u64 = 0x0010
+pub const FACT_ORIGINS_VALID: u64 = 0x0020
+pub const FACT_PROOFS_VALID: u64 = 0x0040
+pub const FACT_RANGE_ANALYSIS_VALID: u64 = 0x0080
+pub const FACT_DOM_ESCAPE_VALID: u64 = 0x0100
+pub const FACT_ABI_FINALIZED: u64 = 0x0200
+pub const FACT_CORO_PLAN_VALID: u64 = 0x0400
+pub const FACT_CORO_CERT_VALID: u64 = 0x0800
+pub const FACT_POST_SPLIT_VALID: u64 = 0x1000
+pub const FACT_IMMUTABLE_OWNERSHIP_VALID: u64 = 0x2000
+pub const FACT_CONTENT_DIGESTS_VALID: u64 = 0x4000
+pub const FACT_WIRE_ENCODING_VALID: u64 = 0x8000
 
 pub const FACT_ALL: u64 = 0xffff
 
 // Authority mask bits.
-pub const AUTH_STRUCTURAL: u32 = 1 << 0
-pub const AUTH_LOCAL_RANGE: u32 = 1 << 1
-pub const AUTH_VERIFIED_FACT: u32 = 1 << 2
-pub const AUTH_LIVE_MANAGER: u32 = 1 << 3
-pub const AUTH_CORO_CERT: u32 = 1 << 4
-pub const AUTH_SERIALIZATION: u32 = 1 << 5
+pub const AUTH_STRUCTURAL: u32 = 0x01
+pub const AUTH_LOCAL_RANGE: u32 = 0x02
+pub const AUTH_VERIFIED_FACT: u32 = 0x04
+pub const AUTH_LIVE_MANAGER: u32 = 0x08
+pub const AUTH_CORO_CERT: u32 = 0x10
+pub const AUTH_SERIALIZATION: u32 = 0x20
 
 // Stackless coroutine header & embedding limits (SDD-05 §1.5.3–§1.5.4).
 pub const CORO_HEADER_BYTES_64: u32 = 64
@@ -240,20 +241,20 @@ pub fn verify_coro_cert(cert: CoroCert, expected_pir: DefPir) -> Result[void, Pa
     // [R3 #2] Verify expected_pir structural & digest integrity BEFORE trusting any field.
     match expected_pir.verify_integrity() {
         Ok(_) => {},
-        Err(_) => return Err(PassContractError.ExpectedPirInvalid),
+        Err(_) => { return Err(PassContractError.ExpectedPirInvalid) },
     }
     if !cert.verified {
         return Err(PassContractError.CoroCertNotVerified)
     }
-    if cert.original.digest.is_zero()
-        || cert.original_ir.is_zero()
-        || cert.suspend_digest.is_zero()
-        || cert.live_digest.is_zero()
-        || cert.layout_digest.is_zero()
-        || cert.embedding_digest.is_zero()
-        || cert.cleanup_digest.is_zero()
-        || cert.mapping_digest.is_zero()
-        || cert.emitted_cfg_digest.is_zero()
+    if cert.original.digest.is_zero() ||
+        cert.original_ir.is_zero() ||
+        cert.suspend_digest.is_zero() ||
+        cert.live_digest.is_zero() ||
+        cert.layout_digest.is_zero() ||
+        cert.embedding_digest.is_zero() ||
+        cert.cleanup_digest.is_zero() ||
+        cert.mapping_digest.is_zero() ||
+        cert.emitted_cfg_digest.is_zero()
     {
         return Err(PassContractError.CoroCertMissingSubDigest)
     }
@@ -272,11 +273,11 @@ pub fn verify_coro_cert(cert: CoroCert, expected_pir: DefPir) -> Result[void, Pa
     }
     match expected_pir.coroutine {
         Some(summary) => {
-            if cert.state_count != summary.state_count
-                || cert.checked_frame_bytes != summary.frame_bytes
-                || cert.header_bytes != summary.header_bytes
-                || cert.embedded_bytes != summary.embedded_bytes
-                || !cert.digest.equals(summary.cert_digest)
+            if cert.state_count != summary.state_count ||
+                cert.checked_frame_bytes != summary.frame_bytes ||
+                cert.header_bytes != summary.header_bytes ||
+                cert.embedded_bytes != summary.embedded_bytes ||
+                !cert.digest.equals(summary.cert_digest)
             {
                 return Err(PassContractError.CoroCertSummaryMismatch)
             }
@@ -291,8 +292,9 @@ pub fn verify_coro_cert(cert: CoroCert, expected_pir: DefPir) -> Result[void, Pa
     if cert.embedded_bytes > CORO_MAX_EMBEDDED_BYTES {
         return Err(PassContractError.CoroCertEmbeddedOverflow)
     }
-    // Checked physical frame bounds: header_bytes + embedded_bytes <= checked_frame_bytes.
-    if embedded_u64 > cert.checked_frame_bytes - header_u64 {
+    // Checked physical frame bounds via Z3-proved `cursor_bounds.subslice`:
+    // header_bytes + embedded_bytes <= checked_frame_bytes.
+    if !subslice(cursor_new(cert.checked_frame_bytes), header_u64, embedded_u64).ok {
         return Err(PassContractError.CoroCertInvalidFrameSize)
     }
     if cert.cleanup_word_count == 0 {
@@ -391,22 +393,22 @@ pub fn validate_against_canonical(contract: PassContract) -> Result[void, PassCo
             if contract.input != expected.input || contract.output != expected.output {
                 return Err(PassContractError.NonCanonicalPassContract)
             }
-            if contract.required_invariants != expected.required_invariants
-                || contract.provided_invariants != expected.provided_invariants
-                || contract.preserved_invariants != expected.preserved_invariants
-                || contract.invalidated_invariants != expected.invalidated_invariants
+            if contract.required_invariants != expected.required_invariants ||
+                contract.provided_invariants != expected.provided_invariants ||
+                contract.preserved_invariants != expected.preserved_invariants ||
+                contract.invalidated_invariants != expected.invalidated_invariants
             {
                 return Err(PassContractError.NonCanonicalPassContract)
             }
-            if contract.version != expected.version
-                || contract.failure != expected.failure
-                || contract.scratch_limit != expected.scratch_limit
-                || contract.authority_mask != expected.authority_mask
-                || contract.may_change_cfg != expected.may_change_cfg
-                || contract.may_change_abi != expected.may_change_abi
-                || contract.may_create_defs != expected.may_create_defs
-                || contract.may_elide_checks != expected.may_elide_checks
-                || contract.deterministic != expected.deterministic
+            if contract.version != expected.version ||
+                contract.failure != expected.failure ||
+                contract.scratch_limit != expected.scratch_limit ||
+                contract.authority_mask != expected.authority_mask ||
+                contract.may_change_cfg != expected.may_change_cfg ||
+                contract.may_change_abi != expected.may_change_abi ||
+                contract.may_create_defs != expected.may_create_defs ||
+                contract.may_elide_checks != expected.may_elide_checks ||
+                contract.deterministic != expected.deterministic
             {
                 return Err(PassContractError.NonCanonicalPassContract)
             }
@@ -437,8 +439,8 @@ pub fn apply_pass(
     }
 
     // Enforce CoroCert bound to actual emitted DefPir AND active pass digest.
-    if ((contract.required_invariants & FACT_CORO_CERT_VALID) != 0)
-        || ((contract.provided_invariants & FACT_CORO_CERT_VALID) != 0)
+    if ((contract.required_invariants & FACT_CORO_CERT_VALID) != 0) ||
+        ((contract.provided_invariants & FACT_CORO_CERT_VALID) != 0)
     {
         match coro_cert {
             Some(cert) => {
@@ -451,15 +453,15 @@ pub fn apply_pass(
                         }
                         verify_coro_cert(cert, pir)?
                     },
-                    None => return Err(PassContractError.MissingExpectedDefPir),
+                    None => { return Err(PassContractError.MissingExpectedDefPir) },
                 }
             },
-            None => return Err(PassContractError.MissingCoroutineCertificate),
+            None => { return Err(PassContractError.MissingCoroutineCertificate) },
         }
     }
 
-    let next_facts = (state.facts & contract.preserved_invariants & (~contract.invalidated_invariants))
-        | contract.provided_invariants
+    let next_facts = (state.facts & contract.preserved_invariants & (~contract.invalidated_invariants)) |
+        contract.provided_invariants
     let changed = !state.current_digest.equals(after_digest)
 
     state.receipts.push(PassReceipt {
@@ -774,7 +776,14 @@ pub fn standard_pass_contracts() -> Vec[PassContract] {
     })
 
     // 13. EncodeCbpir (optional serialization boundary)
-    v.push(PassContract {
+    v.push(encode_cbpir_contract())
+
+    return move v
+}
+
+/// Canonical zero-allocation `PassId.EncodeCbpir` contract constructor.
+pub fn encode_cbpir_contract() -> PassContract {
+    return PassContract {
         id: PassId.EncodeCbpir,
         version: 1,
         input: PirPhase.Frozen,
@@ -791,7 +800,15 @@ pub fn standard_pass_contracts() -> Vec[PassContract] {
         may_elide_checks: false,
         deterministic: true,
         scratch_limit: 8388608,
-    })
+    }
+}
 
-    return move v
+/// Lightweight zero-allocation verification of the canonical `EncodeCbpir` wire contract.
+pub fn verify_encode_cbpir_contract() -> Result[void, PassContractError] {
+    let c = encode_cbpir_contract()
+    validate_contract(c.clone())?
+    if (c.provided_invariants & FACT_WIRE_ENCODING_VALID) == 0 {
+        return Err(PassContractError.NonCanonicalPassContract)
+    }
+    return Ok(void)
 }

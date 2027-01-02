@@ -15,6 +15,8 @@ package stage1.v2.pir.cgu_plan_summary
 
 import std.collections.{Vec, HashMap}
 import stage1.v2.pir.def_pir.{Digest256, FramedHasher}
+import stage1.v2.verify_cores.alloc_sizing.{Capacity, admit}
+import stage1.v2.verify_cores.cursor_bounds.{cursor_new, subslice}
 
 // ---------------------------------------------------------------------------
 // Summary Schema Types
@@ -178,18 +180,29 @@ impl CguObjectCas {
         self.index.insert(bucket, idx)
     }
 
-    /// O(1) lookup with full 256-bit digest verification.
+    /// O(1) lookup with full 256-bit digest verification and Z3-proved index bounds.
     pub fn lookup(self, key: Digest256) -> Option[i64] {
         let bucket = key.prefix_u64()
         if let Some(view) = self.index.get(bucket) {
             let idx = view[0]
-            if idx >= 0 && idx < self.entries.len() {
+            if idx >= 0 && subslice(cursor_new(builtin.lossy_to[u64](self.entries.len())), builtin.lossy_to[u64](idx), 1).ok {
                 if self.entries[idx].object_cas_key.equals(key) {
                     return Some(idx)
                 }
             }
         }
         return None
+    }
+
+    /// Checked total cached object byte accounting using Z3-proved `alloc_sizing.admit`.
+    pub fn admits_object_budget(self, max_bytes: u64, next_bytes: u64) -> bool {
+        let mut cap = Capacity { capacity: max_bytes, used: 0, free: max_bytes }
+        for i in 0..self.entries.len() {
+            let step = admit(cap, self.entries[i].object_bytes)
+            if !step.accepted { return false }
+            cap = step.next
+        }
+        return admit(cap, next_bytes).accepted
     }
 }
 
@@ -312,7 +325,7 @@ impl CguPlanSummary {
                 let dep_id = self.entries[i].deps[j]
                 let dep_idx = match self.cgu_index.get(dep_id) {
                     Some(view) => view[0],
-                    None => return Err(CguPlanError.UnresolvedDependency(cid, dep_id)),
+                    None => { return Err(CguPlanError.UnresolvedDependency(cid, dep_id)) },
                 }
                 if dep_idx < 0 || dep_idx >= total {
                     return Err(CguPlanError.UnresolvedDependency(cid, dep_id))
@@ -334,7 +347,7 @@ impl CguPlanSummary {
     pub fn update_leaf_body(mut self, cgu_id: u32, new_body_fp: Digest256) -> Result[void, CguPlanError] {
         let idx = match self.cgu_index.get(cgu_id) {
             Some(view) => view[0],
-            None => return Err(CguPlanError.UnknownCguId(cgu_id)),
+            None => { return Err(CguPlanError.UnknownCguId(cgu_id)) },
         }
         self.entries[idx].body_fp = new_body_fp
         self.keys_finalized = false
@@ -346,7 +359,7 @@ impl CguPlanSummary {
     pub fn update_exported_abi(mut self, cgu_id: u32, new_export_mask: u64) -> Result[void, CguPlanError] {
         let idx = match self.cgu_index.get(cgu_id) {
             Some(view) => view[0],
-            None => return Err(CguPlanError.UnknownCguId(cgu_id)),
+            None => { return Err(CguPlanError.UnknownCguId(cgu_id)) },
         }
         let cid = self.entries[idx].cgu_id
         let new_abi_fp = compute_abi_plan_fp(cid, self.entries[idx].symbol_table.as_slice(), new_export_mask)

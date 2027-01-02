@@ -6,11 +6,21 @@
 package stage1.direct_common.direct_obj
 
 import stage1.direct_common.direct_frame.{ObjFrameEvent}
-import stage1.direct_common.direct_types.{DirectError, align_up, i64_to_u32, u32_to_i64}
+import stage1.direct_common.direct_types.{DirectArch, DirectError, DirectTarget, align_up, i64_to_u32, u32_to_i64}
 import stage1.pir.cbpir_format.{CBPIR_NONE}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
+import stage1.v2.backend.atom_graph.{
+    AG2_TARGET_LINUX_ARM64, AG2_TARGET_LINUX_X86_64, AG2_TARGET_MACOS_ARM64,
+    AG2_TARGET_WINDOWS_X86_64, AtomGraph, AtomId, AtomKind, Digest256, RelocKind,
+    SymbolBinding, SymbolVisibility,
+}
+import stage1.v2.backend.reloc_planner.{ExternalSymAddr, PlannerConfig, RelocPlan, plan_layout_and_relocs}
+import stage1.v2.verify_cores.ag2_reloc_bounds.{patch_fits}
+import stage1.v2.verify_cores.alloc_sizing.{round_up_checked}
+import stage1.v2.verify_cores.cursor_bounds.{cursor_new, subslice}
+import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 
 pub enum ObjSection {
@@ -142,6 +152,129 @@ pub fn obj_sym_is_weak(kind: ObjSymKind) -> bool {
         ObjSymKind.WeakData => true,
         _ => false,
     }
+}
+
+/// Map a Direct Native target onto its canonical AG2 target identifier.
+pub fn obj_target_to_ag2_id(target: DirectTarget) -> u32 {
+    return match target {
+        DirectTarget.MacOsArm64 => AG2_TARGET_MACOS_ARM64,
+        DirectTarget.LinuxAarch64 => AG2_TARGET_LINUX_ARM64,
+        DirectTarget.LinuxX86_64 => AG2_TARGET_LINUX_X86_64,
+        DirectTarget.WindowsX86_64 => AG2_TARGET_WINDOWS_X86_64,
+    }
+}
+
+/// Canonical single-source-of-truth mapping from Direct `ObjRelocKind` -> AG2 `RelocKind`.
+pub fn obj_reloc_to_ag2_kind(kind: ObjRelocKind) -> RelocKind {
+    return match kind {
+        ObjRelocKind.Arm64Branch26 => RelocKind.Call26,
+        ObjRelocKind.Arm64Page21 => RelocKind.AdrpPage21,
+        ObjRelocKind.Arm64PageOff12 => RelocKind.AddPageOff12,
+        ObjRelocKind.X64Pc32 => RelocKind.PcRel32,
+        ObjRelocKind.X64Plt32 => RelocKind.X64Plt32,
+        ObjRelocKind.X64Rel32 => RelocKind.Rel32,
+        ObjRelocKind.X64Addr32Nb => RelocKind.Addr32Nb,
+        ObjRelocKind.Abs64 => RelocKind.Abs64,
+        ObjRelocKind.X64GotPcRel => RelocKind.GotPcRel,
+        ObjRelocKind.X64GotPcRelX => RelocKind.X64GotPcRelX,
+        ObjRelocKind.X64RexGotPcRelX => RelocKind.X64RexGotPcRelX,
+        ObjRelocKind.Arm64Jump26 => RelocKind.Jump26,
+        ObjRelocKind.Arm64Prel32 => RelocKind.Arm64Prel32,
+        ObjRelocKind.Arm64AdrGotPage => RelocKind.GotLoad,
+        ObjRelocKind.Arm64Ld64GotLo12Nc => RelocKind.GotLo12,
+    }
+}
+
+pub fn obj_sym_to_ag2_binding(kind: ObjSymKind) -> SymbolBinding {
+    return match kind {
+        ObjSymKind.LocalData => SymbolBinding.Local,
+        ObjSymKind.LocalFunc => SymbolBinding.Local,
+        ObjSymKind.GlobalFunc => SymbolBinding.Global,
+        ObjSymKind.GlobalData => SymbolBinding.Global,
+        ObjSymKind.WeakFunc => SymbolBinding.Weak,
+        ObjSymKind.WeakData => SymbolBinding.Weak,
+        ObjSymKind.ExternUndef => SymbolBinding.External,
+    }
+}
+
+pub fn obj_sym_to_ag2_visibility(vis: ObjSymVisibility) -> SymbolVisibility {
+    return match vis {
+        ObjSymVisibility.Default => SymbolVisibility.Default,
+        ObjSymVisibility.Hidden => SymbolVisibility.Hidden,
+        ObjSymVisibility.Internal => SymbolVisibility.Internal,
+        ObjSymVisibility.Protected => SymbolVisibility.Protected,
+    }
+}
+
+/// Z3-proved slice bounds guard (`cursor_bounds.subslice`) shared across direct object writers.
+pub fn obj_validate_slice(total_len: i64, start: i64, count: i64) -> bool {
+    if total_len < 0 || start < 0 || count < 0 {
+        return false
+    }
+    return subslice(
+        cursor_new(builtin.bitcast[u64](total_len)),
+        builtin.bitcast[u64](start),
+        builtin.bitcast[u64](count),
+    ).ok
+}
+
+/// Z3-proved checked power-of-two alignment (`alloc_sizing.round_up_checked`).
+pub fn obj_align_up_checked(value: i64, align: i64) -> Result[i64, DirectError] {
+    if value < 0 || align <= 0 {
+        return Err(DirectError.Encode("invalid object section alignment"))
+    }
+    if align == 1 { return Ok(value) }
+    let step = round_up_checked(
+        builtin.bitcast[u64](value),
+        builtin.bitcast[u64](align),
+        9223372036854775807,
+    )
+    if !step.ok {
+        return Err(DirectError.Encode("object section alignment overflow"))
+    }
+    return Ok(builtin.bitcast[i64](step.next_offset))
+}
+
+fn validate_section_relocs(
+    target_arch: DirectArch,
+    sec_len: i64,
+    sym_count: i64,
+    relocs: DomainVec[ObjRelocEntry],
+) -> Result[void, DirectError] {
+    let sec_len_u = builtin.bitcast[u64](if sec_len < 0 { 0 } else { sec_len })
+    let want_a64 = target_arch == DirectArch.Aarch64
+    for i in 0..relocs.len() {
+        let r = relocs.index_get(i)
+        if !obj_validate_slice(sym_count, u32_to_i64(r.sym_id), 1) {
+            return Err(DirectError.Encode("relocation sym_id out of bounds"))
+        }
+        let ag2_kind = obj_reloc_to_ag2_kind(r.kind)
+        if ag2_kind != RelocKind.Abs64 {
+            if want_a64 && !ag2_kind.is_aarch64() {
+                return Err(DirectError.Encode("non-aarch64 relocation kind in aarch64 object unit"))
+            }
+            if !want_a64 && !ag2_kind.is_x86_64() {
+                return Err(DirectError.Encode("non-x86_64 relocation kind in x86_64 object unit"))
+            }
+        }
+        let width_u = builtin.to[u64](ag2_kind.width_bytes())
+        if r.offset < 0 || !patch_fits(sec_len_u, builtin.bitcast[u64](r.offset), width_u) {
+            return Err(DirectError.Encode("relocation patch out of section bounds"))
+        }
+        if ag2_kind.is_aarch64() && ag2_kind != RelocKind.Arm64Prel32 && (r.offset % 4) != 0 {
+            return Err(DirectError.Encode("unaligned aarch64 instruction relocation offset"))
+        }
+    }
+    return Ok(void)
+}
+
+fn copy_domain_bytes_to_vec(src: DomainBytes) -> Vec[u8] {
+    let n = src.len()
+    let mut out = Vec[u8].with_capacity(n)
+    for i in 0..n {
+        out.push(src.at(i) ?? 0)
+    }
+    return move out
 }
 
 // Rows use section-relative PCs. Locals belong to a function by its text
@@ -464,5 +597,148 @@ impl ObjUnit {
         rec.frame_events_start = ev_start
         rec.frame_events_len = ev_count
         self.unwind_infos.push(rec)
+    }
+
+    /// Live O(R) relocation & section-bounds validation powered by Z3-proved
+    /// `ag2_reloc_bounds.patch_fits`, `cursor_bounds.subslice`, and canonical
+    /// AG2 `RelocKind` width/ISA rules.
+    pub fn validate_for_target(self, target: DirectTarget) -> Result[void, DirectError] {
+        let arch = target.arch()
+        let nsyms = self.syms.len()
+        validate_section_relocs(arch, self.text.len(), nsyms, self.text_relocs)?
+        validate_section_relocs(arch, self.rodata.len(), nsyms, self.rodata_relocs)?
+        validate_section_relocs(arch, self.data.len(), nsyms, self.data_relocs)?
+        return Ok(void)
+    }
+
+    /// Lower this `ObjUnit` into a canonical Compiler v2 AG2 `AtomGraph`.
+    pub fn to_atom_graph(self, target: DirectTarget) -> Result[AtomGraph, DirectError] {
+        self.validate_for_target(target)?
+        let z = Digest256.zero()
+        let mut g = AtomGraph.new(obj_target_to_ag2_id(target), z, z, z)
+
+        let text_id = AtomId { raw: 1 }
+        let ro_id = AtomId { raw: 2 }
+        let data_id = AtomId { raw: 3 }
+        let mut has_text = false
+        let mut has_ro = false
+        let mut has_data = false
+
+        if self.text.len() > 0 {
+            let tb = copy_domain_bytes_to_vec(self.text)
+            let _ = g.add_atom_bytes(text_id, AtomKind.Code, 16, 0, tb.as_slice()) catch e {
+                return Err(DirectError.Encode(e.message()))
+            }
+            has_text = true
+        }
+        if self.rodata.len() > 0 {
+            let rb = copy_domain_bytes_to_vec(self.rodata)
+            let _ = g.add_atom_bytes(ro_id, AtomKind.Rodata, 8, 0, rb.as_slice()) catch e {
+                return Err(DirectError.Encode(e.message()))
+            }
+            has_ro = true
+        }
+        if self.data.len() > 0 {
+            let db = copy_domain_bytes_to_vec(self.data)
+            let _ = g.add_atom_bytes(data_id, AtomKind.Data, 8, 0, db.as_slice()) catch e {
+                return Err(DirectError.Encode(e.message()))
+            }
+            has_data = true
+        }
+
+        for i in 0..self.syms.len() {
+            let sym = self.syms.index_get(i)
+            let sid = i64_to_u32(i)
+            let binding = obj_sym_to_ag2_binding(sym.kind)
+            let vis = obj_sym_to_ag2_visibility(sym.visibility)
+            let aid = if binding == SymbolBinding.External {
+                AtomId.none()
+            } else {
+                let sec_len = match sym.section {
+                    ObjSection.Text => self.text.len(),
+                    ObjSection.Rodata => self.rodata.len(),
+                    ObjSection.Data => self.data.len(),
+                }
+                if !obj_validate_slice(sec_len, sym.offset, sym.size) {
+                    return Err(DirectError.Encode("symbol range out of section bounds"))
+                }
+                match sym.section {
+                    ObjSection.Text => {
+                        if !has_text {
+                            let empty: [0]u8 = []
+                            let _ = g.add_atom_bytes(text_id, AtomKind.Code, 16, 0, empty.as_slice()) catch e {
+                                return Err(DirectError.Encode(e.message()))
+                            }
+                            has_text = true
+                        }
+                        text_id
+                    },
+                    ObjSection.Rodata => {
+                        if !has_ro {
+                            let empty: [0]u8 = []
+                            let _ = g.add_atom_bytes(ro_id, AtomKind.Rodata, 8, 0, empty.as_slice()) catch e {
+                                return Err(DirectError.Encode(e.message()))
+                            }
+                            has_ro = true
+                        }
+                        ro_id
+                    },
+                    ObjSection.Data => {
+                        if !has_data {
+                            let empty: [0]u8 = []
+                            let _ = g.add_atom_bytes(data_id, AtomKind.Data, 8, 0, empty.as_slice()) catch e {
+                                return Err(DirectError.Encode(e.message()))
+                            }
+                            has_data = true
+                        }
+                        data_id
+                    },
+                }
+            }
+            let soff = if binding == SymbolBinding.External { 0 as u64 } else { builtin.bitcast[u64](sym.offset) }
+            let ssz = if binding == SymbolBinding.External { 0 as u64 } else { builtin.bitcast[u64](sym.size) }
+            let _ = g.add_symbol(sid, sym.name, binding, vis, aid, soff, ssz, z, 0) catch e {
+                return Err(DirectError.Encode(e.message()))
+            }
+            if binding != SymbolBinding.External && sym.name == "main" {
+                g.entry_symbol_id = sid
+            }
+        }
+
+        for i in 0..self.text_relocs.len() {
+            let r = self.text_relocs.index_get(i)
+            g.add_relocation(text_id, builtin.bitcast[u64](r.offset), r.sym_id, obj_reloc_to_ag2_kind(r.kind), r.addend, 0) catch e {
+                return Err(DirectError.Encode(e.message()))
+            }
+        }
+        for i in 0..self.rodata_relocs.len() {
+            let r = self.rodata_relocs.index_get(i)
+            g.add_relocation(ro_id, builtin.bitcast[u64](r.offset), r.sym_id, obj_reloc_to_ag2_kind(r.kind), r.addend, 0) catch e {
+                return Err(DirectError.Encode(e.message()))
+            }
+        }
+        for i in 0..self.data_relocs.len() {
+            let r = self.data_relocs.index_get(i)
+            g.add_relocation(data_id, builtin.bitcast[u64](r.offset), r.sym_id, obj_reloc_to_ag2_kind(r.kind), r.addend, 0) catch e {
+                return Err(DirectError.Encode(e.message()))
+            }
+        }
+
+        return Ok(move g)
+    }
+
+    /// Plan section layout, branch islands, GOT slots, and patched relocations
+    /// directly via `stage1.v2.backend.reloc_planner.plan_layout_and_relocs`.
+    pub fn plan_relocations_ag2(
+        self,
+        target: DirectTarget,
+        externals: []ExternalSymAddr,
+        cfg: PlannerConfig,
+    ) -> Result[RelocPlan, DirectError] {
+        let g = self.to_atom_graph(target)?
+        let plan = plan_layout_and_relocs(g, externals, cfg) catch e {
+            return Err(DirectError.Encode(e.message()))
+        }
+        return Ok(move plan)
     }
 }

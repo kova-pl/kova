@@ -7,6 +7,8 @@
 //! independent ownership that survives builder / scratch reset.
 package stage1.v2.pir.def_pir
 
+import stage1.v2.verify_cores.alloc_sizing.{checked_grow_capacity}
+import stage1.v2.verify_cores.cursor_bounds.{cursor_new, subslice}
 import std.collections.{Vec}
 import std.hash.blake3.{Blake3Hasher}
 import std.mem.{Le16, Le32, Le64}
@@ -137,10 +139,7 @@ impl Range32 {
     pub fn within(self, total: u64) -> bool {
         let s = builtin.to[u64](self.start)
         let l = builtin.to[u64](self.len)
-        if s > total {
-            return false
-        }
-        return l <= total - s
+        return subslice(cursor_new(total), s, l).ok
     }
 }
 
@@ -662,10 +661,19 @@ impl DefPir {
         let i = builtin.to[i64](sym_idx)
         if i < 0 || i >= self.symbols.len() { return None }
         let sym = self.symbols[i].clone()
-        let start = builtin.to[i64](sym.text.start)
-        let end = start + builtin.to[i64](sym.text.len)
-        if start < 0 || end > self.strings.len() { return None }
-        return Some(from_utf8_lossy(self.strings.as_slice()[start..end]))
+        let span = subslice(
+            cursor_new(builtin.lossy_to[u64](self.strings.len())),
+            builtin.to[u64](sym.text.start),
+            builtin.to[u64](sym.text.len),
+        )
+        if !span.ok { return None }
+        return Some(from_utf8_lossy(self.strings.as_slice()[builtin.lossy_to[i64](span.start)..builtin.lossy_to[i64](span.end)]))
+    }
+
+    pub fn checked_table_capacity(current: u64, min_needed: u64, hard_limit: u64) -> Option[u64] {
+        let step = checked_grow_capacity(current, min_needed, hard_limit)
+        if !step.ok { return None }
+        return Some(step.next_offset)
     }
 
     pub fn verify_integrity(self) -> Result[void, DefPirError] {
@@ -735,13 +743,13 @@ impl DefPir {
         )
         let recomputed_fp = compute_def_pir_fp(self.source_digest, recomputed_ir)
 
-        if !recomputed_code.equals(self.code_digest)
-            || !recomputed_abi.equals(self.abi_digest)
-            || !recomputed_proof.equals(self.proof_digest)
-            || !recomputed_debug.equals(self.debug_digest)
-            || !recomputed_pre_cert_ir.equals(self.pre_cert_ir_digest)
-            || !recomputed_ir.equals(self.ir_digest)
-            || !recomputed_fp.equals(self.def_pir_fp)
+        if !recomputed_code.equals(self.code_digest) ||
+            !recomputed_abi.equals(self.abi_digest) ||
+            !recomputed_proof.equals(self.proof_digest) ||
+            !recomputed_debug.equals(self.debug_digest) ||
+            !recomputed_pre_cert_ir.equals(self.pre_cert_ir_digest) ||
+            !recomputed_ir.equals(self.ir_digest) ||
+            !recomputed_fp.equals(self.def_pir_fp)
         {
             return Err(DefPirError.FingerprintMismatch)
         }
@@ -1666,8 +1674,8 @@ fn compute_debug_digest(
 
 fn copy_coro_opt(opt: Option[PirCoroSummary]) -> Option[PirCoroSummary] {
     match opt {
-        Some(c) => return Some(c),
-        None => return None,
+        Some(c) => { return Some(c) },
+        None => { return None },
     }
 }
 

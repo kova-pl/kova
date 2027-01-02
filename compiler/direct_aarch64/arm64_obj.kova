@@ -13,9 +13,11 @@ import stage1.direct_common.direct_frame.{
 }
 import stage1.direct_common.direct_obj.{
     ObjDebugLoc, ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymDef, ObjSymKind, ObjSymVisibility,
-    ObjUnit, ObjUnwindInfo, obj_sym_is_extdef, obj_sym_is_local, obj_sym_is_weak,
+    ObjUnit, ObjUnwindInfo, obj_align_up_checked, obj_sym_is_extdef, obj_sym_is_local,
+    obj_sym_is_weak, obj_validate_slice,
 }
 import stage1.direct_common.direct_types.{DirectError, DirectTarget, align_up, i64_to_u32, u32_to_i64}
+import stage1.v2.verify_cores.ag2_reloc_bounds.{patch_fits}
 import stage1.opt.dwarf5_ehframe_writer.{
     DwarfError, DwarfFunction, DwarfLine, DwarfLocal, build_elf_dwarf5_multifile_sections,
     encode_events_fde_cfi_bytes, encode_legacy_fde_cfi_bytes, resolve_debug_tables,
@@ -31,27 +33,43 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 
 // ---------------------------------------------------------------------------
-// Binary Helper Primitives
+// Binary Helper Primitives (direct memory-buffer emission, zero per-byte FFI)
 // ---------------------------------------------------------------------------
 fn put_zeroes(out: DomainBytes, count: i64) -> Result[void, DirectError] {
-    for _ in 0..count {
-        out.push_byte(0) catch { return Err(DirectError.Encode("oom zeroes")) }
+    if count <= 0 { return Ok(void) }
+    out.reserve(count) catch { return Err(DirectError.Encode("oom zeroes")) }
+    let off = out.len()
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(out.as_mut_ptr())) }
+    for i in 0..count {
+        unsafe { ptr_store[u8](base, off + i, 0) }
     }
+    out.set_len(off + count)
     return Ok(void)
 }
 
 fn patch_le(out: DomainBytes, off: i64, value: u64, width: i64) {
+    if off < 0 || width <= 0 || !patch_fits(builtin.bitcast[u64](out.len()), builtin.bitcast[u64](off), builtin.bitcast[u64](width)) {
+        return
+    }
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(out.as_mut_ptr())) }
     let mut rem = value
     for i in 0..width {
-        out.set(off + i, builtin.truncate[u8](rem)) catch {}
+        unsafe { ptr_store[u8](base, off + i, builtin.truncate[u8](rem)) }
         rem >>= 8
     }
 }
 
 fn put_le(out: DomainBytes, value: u64, width: i64) -> Result[void, DirectError] {
+    if width <= 0 { return Ok(void) }
+    out.reserve(width) catch { return Err(DirectError.Encode("oom put_le")) }
     let off = out.len()
-    put_zeroes(out, width)?
-    patch_le(out, off, value, width)
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(out.as_mut_ptr())) }
+    let mut rem = value
+    for i in 0..width {
+        unsafe { ptr_store[u8](base, off + i, builtin.truncate[u8](rem)) }
+        rem >>= 8
+    }
+    out.set_len(off + width)
     return Ok(void)
 }
 
@@ -187,7 +205,7 @@ pub fn derive_arm64_compact_unwind(unit: ObjUnit, frame: ObjUnwindInfo) -> u32 {
     if frame.frame_events_len > 0 {
         let start = u32_to_i64(frame.frame_events_start)
         let count = u32_to_i64(frame.frame_events_len)
-        if start < 0 || count < 0 || start > unit.frame_events.len() || count > unit.frame_events.len() - start {
+        if !obj_validate_slice(unit.frame_events.len(), start, count) {
             return ARM64_CU_MODE_DWARF
         }
         let reg_offs = DomainVec[i32].new()
@@ -323,7 +341,7 @@ fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: Doma
             if frame.frame_events_len > 0 {
                 let fs = u32_to_i64(frame.frame_events_start)
                 let fc = u32_to_i64(frame.frame_events_len)
-                if fs < 0 || fc < 0 || fs > unit.frame_events.len() || fc > unit.frame_events.len() - fs {
+                if !obj_validate_slice(unit.frame_events.len(), fs, fc) {
                     return Err(DirectError.Encode("Mach-O arm64 frame_events slice out of bounds"))
                 }
                 encode_events_fde_cfi_bytes(
@@ -548,6 +566,7 @@ fn dwarf_lines(unit: ObjUnit, sections: DomainVec[MachSection]) -> Result[void, 
 
 impl Arm64ObjEmitter for MachOArm64Emitter {
     fn emit_object(self, unit: ObjUnit, _source: String) -> Result[DomainBytes, DirectError] {
+        unit.validate_for_target(DirectTarget.MacOsArm64)?
         let dispatch = unit.sym_by_name.contains("__kova_hp_manifest_v2") && unit.sym_by_name.contains("l_hp_symbols")
         let has_rodata = unit.rodata.len() > 0
         let has_data = unit.data.len() > 0
@@ -640,28 +659,28 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         let symtab_cmd_size: i64 = 24
         let dysymtab_cmd_size: i64 = 80
         let sizeofcmds = seg_cmd_size + build_ver_size + symtab_cmd_size + dysymtab_cmd_size
-        let payload_start = align_up(header_size + sizeofcmds, 8)
+        let payload_start = obj_align_up_checked(header_size + sizeofcmds, 8)?
 
         let text_vmaddr: i64 = 0
         let text_fileoff = payload_start
         let text_size = unit.text.len()
-        let mut cur_vm = align_up(text_size, 8)
-        let mut cur_file = align_up(text_fileoff + text_size, 8)
+        let mut cur_vm = obj_align_up_checked(text_size, 8)?
+        let mut cur_file = obj_align_up_checked(text_fileoff + text_size, 8)?
 
         let rodata_vmaddr = cur_vm
         let rodata_fileoff = cur_file
         let rodata_size = unit.rodata.len()
         if has_rodata {
-            cur_vm = align_up(cur_vm + rodata_size, 8)
-            cur_file = align_up(cur_file + rodata_size, 8)
+            cur_vm = obj_align_up_checked(cur_vm + rodata_size, 8)?
+            cur_file = obj_align_up_checked(cur_file + rodata_size, 8)?
         }
 
         let data_vmaddr = cur_vm
         let data_fileoff = cur_file
         let data_size = unit.data.len()
         if has_data {
-            cur_vm = align_up(cur_vm + data_size, 8)
-            cur_file = align_up(cur_file + data_size, 8)
+            cur_vm = obj_align_up_checked(cur_vm + data_size, 8)?
+            cur_file = obj_align_up_checked(cur_file + data_size, 8)?
         }
 
         let extra_start = cur_file
@@ -672,7 +691,7 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
                 eh_frame_sect_num = builtin.bitcast[u64](base_nsects + 1 + i)
                 eh_frame_vmaddr = cur_file - payload_start
             }
-            cur_file = align_up(cur_file + sections.index_get(i).data.len(), 8)
+            cur_file = obj_align_up_checked(cur_file + sections.index_get(i).data.len(), 8)?
         }
         let total_seg_size = cur_file - payload_start
         let est_cap = cur_file + (unit.text_relocs.len() + unit.rodata_relocs.len() + unit.data_relocs.len()) * 16 + nsyms * 48 + 256
@@ -1074,6 +1093,7 @@ fn destroy_elf_dwarf_functions(fns: DomainVec[DwarfFunction]) {
 
 impl Arm64ObjEmitter for Elf64Arm64Emitter {
     fn emit_object(self, unit: ObjUnit, source: String) -> Result[DomainBytes, DirectError] {
+        unit.validate_for_target(DirectTarget.LinuxAarch64)?
         let defs = DomainVec[ElfSymbolEx].new()
         defer defs.drop()
         let externs = DomainVec[ElfExternalEx].new()

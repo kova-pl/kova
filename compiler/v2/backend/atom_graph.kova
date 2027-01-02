@@ -15,6 +15,9 @@
 
 package stage1.v2.backend.atom_graph
 
+import stage1.v2.verify_cores.ag2_reloc_bounds.{patch_fits}
+import stage1.v2.verify_cores.alloc_sizing.{round_up_checked}
+import stage1.v2.verify_cores.cursor_bounds.{Cursor, cursor_new, subslice, take, take_bytes}
 import std.bytes.{from_utf8}
 import std.collections.{Vec}
 import std.crypto.sha256.{sha256_slice}
@@ -558,9 +561,11 @@ pub fn align_up_u64(value: u64, alignment: u64) -> Result[u64, Ag2Error] {
     if alignment == 0 || (alignment & (alignment - 1)) != 0 {
         return Err(Ag2Error.InvalidAlignment)
     }
-    let mask = alignment - 1
-    let bumped = checked_add_u64(value, mask)?
-    return Ok(bumped & (18446744073709551615 - mask))
+    let step = round_up_checked(value, alignment, 18446744073709551615)
+    if !step.ok {
+        return Err(Ag2Error.LengthOverflow)
+    }
+    return Ok(step.next_offset)
 }
 
 pub fn align_to_log2(alignment: u32) -> Result[u8, Ag2Error] {
@@ -956,8 +961,9 @@ pub fn validate_atom_graph(g: AtomGraph) -> Result[void, Ag2Error] {
         if a.kind.is_zerofill() {
             if a.file_size != 0 { return Err(Ag2Error.InvalidAtom) }
         } else {
-            let end_off = checked_add_u64(a.data_offset, a.file_size)?
-            if end_off > payload_len { return Err(Ag2Error.OutOfBounds) }
+            let _ = checked_add_u64(a.data_offset, a.file_size)?
+            let span = subslice(cursor_new(payload_len), a.data_offset, a.file_size)
+            if !span.ok { return Err(Ag2Error.OutOfBounds) }
         }
         for j in (i + 1)..g.atoms.len() {
             if g.atoms[j].id.raw == a.id.raw {
@@ -986,8 +992,9 @@ pub fn validate_atom_graph(g: AtomGraph) -> Result[void, Ag2Error] {
             let aidx = g.find_atom_index(satom)
             if aidx < 0 { return Err(Ag2Error.InvalidSymbol) }
             let a = g.atoms[aidx]
-            let end_off = checked_add_u64(soff, ssz)?
-            if end_off > a.memory_size { return Err(Ag2Error.OutOfBounds) }
+            let _ = checked_add_u64(soff, ssz)?
+            let span = subslice(cursor_new(a.memory_size), soff, ssz)
+            if !span.ok { return Err(Ag2Error.OutOfBounds) }
         }
     }
 
@@ -1010,9 +1017,9 @@ pub fn validate_atom_graph(g: AtomGraph) -> Result[void, Ag2Error] {
         if aidx < 0 { return Err(Ag2Error.InvalidReloc) }
         let a = g.atoms[aidx]
         if a.kind.is_zerofill() { return Err(Ag2Error.InvalidReloc) }
-        let rel_end = checked_add_u64(r.offset, r.width as u64)?
-        if rel_end > a.file_size { return Err(Ag2Error.OutOfBounds) }
-        if r.kind.is_aarch64() && (r.offset % 4) != 0 {
+        let _ = checked_add_u64(r.offset, r.width as u64)?
+        if !patch_fits(a.file_size, r.offset, r.width as u64) { return Err(Ag2Error.OutOfBounds) }
+        if r.kind.is_aarch64() && r.kind != RelocKind.Arm64Prel32 && (r.offset % 4) != 0 {
             return Err(Ag2Error.InvalidAlignment)
         }
         let sidx = g.find_symbol_index(r.target_symbol)
@@ -1177,12 +1184,15 @@ fn push_blob(mut out: Vec[u8], data: []u8) -> Result[void, Ag2Error] {
 }
 
 fn read_blob(buf: []u8, off: i64) -> Result[(i64, i64, i64), Ag2Error] {
-    let n = read_u32_le(buf, off)? as i64
-    let start = off + 4
-    if start > buf.len() || buf.len() - start < n {
+    let n = read_u32_le(buf, off)? as u64
+    let cur = Cursor { pos: off as u64, limit: buf.len() as u64 }
+    let hdr = take_bytes(cur, 4)
+    if !hdr.ok { return Err(Ag2Error.Truncated) }
+    let body = take_bytes(Cursor { pos: hdr.next, limit: cur.limit }, n)
+    if !body.ok {
         return Err(Ag2Error.Truncated)
     }
-    return Ok((start, start + n, start + n))
+    return Ok((hdr.next as i64, body.next as i64, body.next as i64))
 }
 
 /// Encode strictly in SDD-06 §5.4 section sequence (`payload`, `pc_metadata`,
@@ -1350,14 +1360,15 @@ pub fn decode_ag2(buf: []u8) -> Result[AtomGraph, Ag2Error] {
         return Err(Ag2Error.DigestMismatch)
     }
 
-    let atom_bytes = checked_mul_u64(atom_count as u64, AG2_ATOM_RECORD_BYTES as u64)?
-    let sym_bytes = checked_mul_u64(symbol_count as u64, AG2_SYMBOL_RECORD_BYTES as u64)?
-    let rel_bytes = checked_mul_u64(reloc_count as u64, AG2_RELOC_RECORD_BYTES as u64)?
-    let tables_bytes = checked_add_u64(atom_bytes, checked_add_u64(sym_bytes, rel_bytes)?)?
-    let tables_end = checked_add_u64(AG2_HEADER_LEN as u64, tables_bytes)?
-    if tables_end > (buf.len() as u64) {
-        return Err(Ag2Error.Truncated)
-    }
+    let mut tcur = Cursor { pos: AG2_HEADER_LEN as u64, limit: buf.len() as u64 }
+    let s_atoms = take(tcur, atom_count as u64, AG2_ATOM_RECORD_BYTES as u64)
+    if !s_atoms.ok { return Err(Ag2Error.Truncated) }
+    tcur.pos = s_atoms.next
+    let s_syms = take(tcur, symbol_count as u64, AG2_SYMBOL_RECORD_BYTES as u64)
+    if !s_syms.ok { return Err(Ag2Error.Truncated) }
+    tcur.pos = s_syms.next
+    let s_rels = take(tcur, reloc_count as u64, AG2_RELOC_RECORD_BYTES as u64)
+    if !s_rels.ok { return Err(Ag2Error.Truncated) }
 
     let mut out = AtomGraph {
         target_id: target_id,

@@ -42,7 +42,7 @@ fn pow2_pad(pos: u64, alignment: u64) -> u64 {
         return 0
     }
     let rem = pos & (alignment - 1)
-    return if rem == 0 { 0 } else { alignment - rem }
+    return if rem == 0 { 0u64 } else { alignment - rem }
 }
 
 @pure
@@ -114,7 +114,7 @@ pub fn take_pow2(c: Cursor, count: u64, shift: u64) -> CursorStep {
 }
 
 /// Checked table take for arbitrary `u64` element widths (e.g. 80-byte KSYS1 entries).
-/// Uses hardware overflow-checked multiply + add; proves exact bounds safety and
+/// Uses widening `u128` multiply + room check; proves exact bounds safety and
 /// `next == pos + count * width` on acceptance.
 @pure
 @no_alloc
@@ -129,16 +129,13 @@ pub fn take(c: Cursor, count: u64, width: u64) -> CursorStep {
     if width == 0 {
         return CursorStep { ok: false, next: c.pos }
     }
-    let Some(bytes) = builtin.checked_mul(count, width) else {
+    let bytes128 = (count as u128) * (width as u128)
+    let room = c.limit - c.pos
+    if bytes128 > (room as u128) {
         return CursorStep { ok: false, next: c.pos }
     }
-    let Some(next) = builtin.checked_add(c.pos, bytes) else {
-        return CursorStep { ok: false, next: c.pos }
-    }
-    if next > c.limit {
-        return CursorStep { ok: false, next: c.pos }
-    }
-    return CursorStep { ok: true, next: next }
+    let bytes = bytes128 as u64
+    return CursorStep { ok: true, next: c.pos + bytes }
 }
 
 @pure
@@ -167,15 +164,8 @@ pub fn subslice(c: Cursor, offset: u64, len: u64) -> SubsliceRange {
     if offset > room || len > room - offset {
         return SubsliceRange { ok: false, start: c.pos, len: 0, end: c.pos }
     }
-    let Some(start) = builtin.checked_add(c.pos, offset) else {
-        return SubsliceRange { ok: false, start: c.pos, len: 0, end: c.pos }
-    }
-    let Some(end) = builtin.checked_add(start, len) else {
-        return SubsliceRange { ok: false, start: c.pos, len: 0, end: c.pos }
-    }
-    if end > c.limit {
-        return SubsliceRange { ok: false, start: c.pos, len: 0, end: c.pos }
-    }
+    let start = c.pos + offset
+    let end = start + len
     return SubsliceRange { ok: true, start: start, len: len, end: end }
 }
 
@@ -195,14 +185,12 @@ pub fn align_pow2(c: Cursor, alignment: u64) -> CursorStep {
         return CursorStep { ok: false, next: c.pos }
     }
     let rem = c.pos & (alignment - 1)
-    let pad = if rem == 0 { 0 } else { alignment - rem }
-    let Some(next) = builtin.checked_add(c.pos, pad) else {
+    let pad = if rem == 0 { 0u64 } else { alignment - rem }
+    let room = c.limit - c.pos
+    if pad > room {
         return CursorStep { ok: false, next: c.pos }
     }
-    if next > c.limit {
-        return CursorStep { ok: false, next: c.pos }
-    }
-    return CursorStep { ok: true, next: next }
+    return CursorStep { ok: true, next: c.pos + pad }
 }
 
 @pure
@@ -217,12 +205,10 @@ pub fn align_pow2(c: Cursor, alignment: u64) -> CursorStep {
 @ensures(!result.ok || result.next % 8 == 0)
 pub fn align8(c: Cursor) -> CursorStep {
     let rem = c.pos & 7
-    let pad = if rem == 0 { 0 } else { 8 - rem }
-    let Some(next) = builtin.checked_add(c.pos, pad) else {
+    let pad = if rem == 0 { 0u64 } else { 8u64 - rem }
+    let room = c.limit - c.pos
+    if pad > room {
         return CursorStep { ok: false, next: c.pos }
     }
-    if next > c.limit {
-        return CursorStep { ok: false, next: c.pos }
-    }
-    return CursorStep { ok: true, next: next }
+    return CursorStep { ok: true, next: c.pos + pad }
 }
