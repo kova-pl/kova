@@ -42,7 +42,7 @@ fn obsd_pool_fits(limits: ObsdPoolLimits) -> bool {
 
 // Blocking TLS, UDS and file operations need independent native carriers.
 // No worker retains a pointer into the scratch arena of another worker.
-extern "C" fn keel_os_thread_start(thread: *mut usize, entry: extern "C" fn(i64), context: i64) -> bool
+extern "C" fn keel_os_thread_start(thread: *mut usize, entry: extern "C" fn(i64), ctx_arg: i64) -> bool
 extern "C" fn keel_os_thread_join(thread: usize)
 extern "C" fn keel_os_cond_wait(cond: *mut void, gate: *mut void, deadline: u64) -> bool
 extern "C" fn keel_os_cond_signal(cond: *mut void)
@@ -71,7 +71,7 @@ impl ObsdMonitor {
 struct ObsdCursor { head: i64, count: i64, stopping: bool, }
 struct ObsdLane {
     monitor: ObsdMonitor, cursor: i64, capacity: i64, threads: i64, workers: i64,
-    context: i64, run: fn(i64, SessionToken, bool), scratch: u64,
+    lane_ctx: i64, run: fn(i64, SessionToken, bool), scratch: u64,
 }
 fn obsd_lane_worker(address: i64) {
     let lane = unsafe { ptr_load[ObsdLane](address, 0) }
@@ -89,11 +89,11 @@ fn obsd_lane_worker(address: i64) {
         unsafe { ptr_store[ObsdCursor](lane.cursor, 0, state) }
         lane.monitor.unlock()
         let arena = ArenaMgr.create(ByteSize.b(lane.scratch))
-        with (mem: arena) { (lane.run)(lane.context, token, state.stopping) }
+        with (mem: arena) { (lane.run)(lane.lane_ctx, token, state.stopping) }
         arena.destroy()
     }
 }
-fn obsd_lane(workers: i64, capacity: i64, context: i64, scratch: u64, run: fn(i64, SessionToken, bool)) -> i64 {
+fn obsd_lane(workers: i64, capacity: i64, lane_ctx: i64, scratch: u64, run: fn(i64, SessionToken, bool)) -> i64 {
     let address = __alloc_state(builtin.size_of[ObsdLane]())
     let cursor = __alloc_state(builtin.size_of[ObsdCursor]() + capacity * builtin.size_of[SessionToken]())
     let threads = __alloc_state(workers * builtin.size_of[usize]())
@@ -101,7 +101,7 @@ fn obsd_lane(workers: i64, capacity: i64, context: i64, scratch: u64, run: fn(i6
     unsafe {
         ptr_store[ObsdCursor](cursor, 0, ObsdCursor { head: 0, count: 0, stopping: false })
         ptr_store[ObsdLane](address, 0, ObsdLane { monitor: obsd_monitor(), cursor: cursor, capacity: capacity,
-            threads: threads, workers: workers, context: context, run: run, scratch: scratch })
+            threads: threads, workers: workers, lane_ctx: lane_ctx, run: run, scratch: scratch })
     }
     let entry: extern "C" fn(i64) = |arg: i64| { obsd_lane_worker(arg) }
     for i in 0..workers {

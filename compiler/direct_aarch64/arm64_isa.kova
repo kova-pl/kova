@@ -4,15 +4,15 @@
 
 package stage1.direct_aarch64.arm64_isa
 
-import stage1.direct_aarch64.arm64_l1.{l1_sp, l1_xzr}
+import stage1.direct_aarch64.arm64_l1.{l1_cond_from_u32, l1_cond_ne, l1_sp, l1_xzr}
 import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjRelocKind}
 import stage1.direct_common.direct_types.{DirectError, i64_to_u32, u32_to_i64}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
 import x.isa.{
-    Cond as L1Cond, EncError as L1EncError, MovImm64Plan,
-    VReg as L1VReg, WReg as L1WReg, WSP as L1_WSP, WZR as L1_WZR, XReg as L1XReg,
+    Cond as L1Cond, EncError, MovImm64Plan,
+    VReg, WReg, WSP, WZR, XReg,
     a64_enc_adc, a64_enc_adcs, a64_enc_add, a64_enc_add_ext_sp, a64_enc_add_ext_sp_w,
     a64_enc_add_imm, a64_enc_add_imm_shifted, a64_enc_adds, a64_enc_adds_imm,
     a64_enc_adrp_placeholder, a64_enc_and, a64_enc_and_imm1, a64_enc_and_imm_7f,
@@ -146,41 +146,31 @@ pub struct CodeBuf {
 }
 
 // Zero-allocation adapters bridging local Reg/FReg/Cond onto canonical `x.isa` L1 types.
-fn l1_xreg(r: Reg) -> L1XReg { return L1XReg.from_raw(r.raw) catch { return l1_xzr() } }
-fn l1_wreg(r: Reg) -> L1WReg { return L1WReg.from_raw(r.raw) catch { return L1_WZR } }
-fn l1_xreg_sp(r: Reg) -> L1XReg { return if r.raw == 31 { l1_sp() } else { l1_xreg(r) } }
-fn l1_wreg_sp(r: Reg) -> L1WReg { return if r.raw == 31 { L1_WSP } else { l1_wreg(r) } }
-fn l1_vreg(v: FReg) -> L1VReg { return L1VReg { raw: v.raw } }
+fn l1_xreg(r: Reg) -> XReg { return XReg.from_raw(r.raw) catch { return l1_xzr() } }
+fn l1_wreg(r: Reg) -> WReg { return WReg.from_raw(r.raw) catch { return WZR } }
+fn l1_xreg_sp(r: Reg) -> XReg { return if r.raw == 31 { l1_sp() } else { l1_xreg(r) } }
+fn l1_wreg_sp(r: Reg) -> WReg { return if r.raw == 31 { WSP } else { l1_wreg(r) } }
+fn l1_vreg(v: FReg) -> VReg { return VReg { raw: v.raw } }
 
 fn l1_cond(c: Cond) -> L1Cond {
-    return match c {
-        Cond.Eq => L1Cond.Eq, Cond.Ne => L1Cond.Ne, Cond.Cs => L1Cond.Cs, Cond.Cc => L1Cond.Cc,
-        Cond.Mi => L1Cond.Mi, Cond.Pl => L1Cond.Pl, Cond.Vs => L1Cond.Vs, Cond.Vc => L1Cond.Vc,
-        Cond.Hi => L1Cond.Hi, Cond.Ls => L1Cond.Ls, Cond.Ge => L1Cond.Ge, Cond.Lt => L1Cond.Lt,
-        Cond.Gt => L1Cond.Gt, Cond.Le => L1Cond.Le,
-    }
+    return l1_cond_from_u32(c.code())
 }
 
 fn l1_cond_from_code(code: u32) -> L1Cond {
-    return match code & 15 {
-        0 => L1Cond.Eq, 1 => L1Cond.Ne, 2 => L1Cond.Cs, 3 => L1Cond.Cc,
-        4 => L1Cond.Mi, 5 => L1Cond.Pl, 6 => L1Cond.Vs, 7 => L1Cond.Vc,
-        8 => L1Cond.Hi, 9 => L1Cond.Ls, 10 => L1Cond.Ge, 11 => L1Cond.Lt,
-        12 => L1Cond.Gt, _ => L1Cond.Le,
-    }
+    return l1_cond_from_u32(code)
 }
 
-fn l1_must(res: Result[u32, L1EncError]) -> u32 {
+fn l1_must(res: Result[u32, EncError]) -> u32 {
     return match res {
         Ok(word) => word,
         Err(_) => { assert_msg(false, "invalid AArch64 L1 instruction encoding"); return 0 },
     }
 }
 
-fn l1_try(res: Result[u32, L1EncError], ctx: String) -> Result[u32, DirectError] {
+fn l1_try(res: Result[u32, EncError], ctx: String) -> Result[u32, DirectError] {
     return match res {
         Ok(word) => Ok(word),
-        Err(L1EncError.RelocationOverflow) => Err(DirectError.Fallback(ctx)),
+        Err(EncError.RelocationOverflow) => Err(DirectError.Fallback(ctx)),
         Err(_) => Err(DirectError.Encode(ctx)),
     }
 }
@@ -500,7 +490,7 @@ impl CodeBuf {
             self.str_uoff(XZR, SP, 0, 8)
             self.emit_u32(l1_must(a64_enc_subs_imm(l1_xreg(X16), l1_xreg_sp(X16), 1)))
             let b_ne = l1_try(
-                fixup_a64_b19(a64_enc_b_cond_placeholder(L1Cond.Ne), builtin.bitcast[u64](self.pos()), builtin.bitcast[u64](loop_at)),
+                fixup_a64_b19(a64_enc_b_cond_placeholder(l1_cond_ne()), builtin.bitcast[u64](self.pos()), builtin.bitcast[u64](loop_at)),
                 "stack probe loop branch out of range",
             )?
             self.emit_u32(b_ne)

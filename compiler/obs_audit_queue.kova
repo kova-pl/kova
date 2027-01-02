@@ -66,7 +66,7 @@ struct AuditCursor { attempt: i64, published: u64, completed: u64, stopping: boo
 struct AuditQueue {
     monitor: ObsdMonitor, items: i64, acks: i64, cursor: i64, path: String, recovery: i64,
 }
-struct AuditWriter { queue: AuditQueue, thread: usize, context: i64, }
+struct AuditWriter { queue: AuditQueue, thread: usize, writer_ctx: i64, }
 
 fn obs_audit_queue(path: String) -> AuditQueue {
     let recovery = __alloc_state(128 * builtin.size_of[InterruptedLease]())
@@ -81,9 +81,9 @@ fn obs_audit_queue(path: String) -> AuditQueue {
 }
 fn obs_audit_writer(path: String) -> AuditWriter {
     let queue = obs_audit_queue(path)
-    let context = __alloc_state(builtin.size_of[AuditQueue]())
-    assert_msg(context != 0, "obsd writer allocation")
-    unsafe { ptr_store[AuditQueue](context, 0, queue) }
+    let writer_ctx = __alloc_state(builtin.size_of[AuditQueue]())
+    assert_msg(writer_ctx != 0, "obsd writer allocation")
+    unsafe { ptr_store[AuditQueue](writer_ctx, 0, queue) }
     let entry: extern "C" fn(i64) = |address: i64| {
         let work = unsafe { ptr_load[AuditQueue](address, 0) }
         let arena = ArenaMgr.create(ByteSize.b(1048576))
@@ -100,8 +100,8 @@ fn obs_audit_writer(path: String) -> AuditWriter {
         while obs_audit_drain(work) {}
     }
     let mut thread: usize = 0
-    if !unsafe { keel_os_thread_start(builtin.stack_addr(thread), entry, context) } { thread = 0 }
-    return AuditWriter { queue: queue, thread: thread, context: context }
+    if !unsafe { keel_os_thread_start(builtin.stack_addr(thread), entry, writer_ctx) } { thread = 0 }
+    return AuditWriter { queue: queue, thread: thread, writer_ctx: writer_ctx }
 }
 impl AuditWriter {
     fn started(self) -> bool {
@@ -123,7 +123,7 @@ impl AuditWriter {
         unsafe { ptr_store[AuditCursor](queue.cursor, 0, cursor) }
         queue.monitor.wake(); queue.monitor.unlock()
         if self.thread != 0 { unsafe { keel_os_thread_join(self.thread) } }
-        queue.destroy(); __free_state(self.context)
+        queue.destroy(); __free_state(self.writer_ctx)
     }
 }
 fn audit_index(seq: u64) -> i64 { return builtin.lossy_to[i64](seq % 1024) }
@@ -239,7 +239,8 @@ fn obs_audit_drain(queue: AuditQueue) -> bool {
     queue.monitor.lock(); defer queue.monitor.unlock()
     state = unsafe { ptr_load[AuditCursor](queue.cursor, 0) }
     if end == -2 { state.poisoned = true }
-    let mut offset = if end < 0 { 0 } else { builtin.lossy_to[u64](end) }
+    let zero_u64: u64 = 0
+    let mut offset: u64 = if end < 0 { zero_u64 } else { builtin.lossy_to[u64](end) }
     for i in 0..count {
         let seq = first + builtin.lossy_to[u64](count - i - 1)
         let item = unsafe { ptr_load[AuditItem](queue.items, audit_index(seq)) }

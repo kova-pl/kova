@@ -416,9 +416,9 @@ fn admission_try_acquire_n(state_addr: i64, requested: u32) -> Result[LocalPermi
         unsafe { keel_sync_resource_unlock(gate) }
         return Err(AdmitErr.Overloaded)
     }
-    if state.cached_reclaim_backlog > 0
-        && state.policy.max_reclaim_backlog > 0
-        && state.cached_reclaim_backlog >= state.policy.max_reclaim_backlog {
+    if state.cached_reclaim_backlog > 0 &&
+        state.policy.max_reclaim_backlog > 0 &&
+        state.cached_reclaim_backlog >= state.policy.max_reclaim_backlog {
         state.rejected += 1
         admission_store(state_addr, state)
         unsafe { keel_sync_resource_unlock(gate) }
@@ -476,7 +476,8 @@ impl AdmissionMgr {
         assert_msg(policy.soft_queue_depth >= 0, "AdmissionMgr requires non-negative soft_queue_depth")
         assert_msg(policy.hard_queue_depth >= policy.soft_queue_depth, "AdmissionMgr hard_queue_depth must be >= soft_queue_depth")
         assert_msg(policy.max_reclaim_backlog >= 0, "AdmissionMgr requires non-negative max_reclaim_backlog")
-        let capacity = if policy.max_inflight > 4294967295 { 4294967295 } else { builtin.lossy_to[u32](policy.max_inflight) }
+        let cap_max: u32 = 4294967295
+        let capacity: u32 = if policy.max_inflight > 4294967295 { cap_max } else { builtin.lossy_to[u32](policy.max_inflight) }
         let pool = PermitPool.new(policy.max_inflight)
         let allocation = __alloc_state(8 + builtin.size_of[AdmissionState]())
         assert_msg(allocation != 0, "AdmissionMgr state allocation failed")
@@ -575,23 +576,23 @@ impl AdmissionMgr {
     /// compare-and-set consumes one observation, even for a baseline or hold.
     pub fn apply_progress_snapshot(mut self, expected_generation: u64, expected_revision: u64,
         s: ProgressSnapshotV1, now_ns: u64, max_age_ns: u64) -> bool {
-        if !progress_field_usable(s, 31, expected_generation, now_ns, max_age_ns, true)
-            || !progress_debt_usable(s, expected_generation, s.debt_unit, now_ns, max_age_ns, true)
-            || s.completion_unit == 0 || s.completion_unit > UNIT_TOKENS || s.pending_debt == 0 { return false }
+        if !progress_field_usable(s, 31, expected_generation, now_ns, max_age_ns, true) ||
+            !progress_debt_usable(s, expected_generation, s.debt_unit, now_ns, max_age_ns, true) ||
+            s.completion_unit == 0 || s.completion_unit > UNIT_TOKENS || s.pending_debt == 0 { return false }
         // Linearize both key comparisons, evidence consumption and the target
         // store under the same gate used by fallback and reservation accounting.
         let gate = admission_lock(self.state)
         defer unsafe { keel_sync_resource_unlock(gate) }
         let mut state = admission_state(self.state)
-        if state.closed || !state.adaptive_mode || state.in_fallback
-            || state.authority.generation != expected_generation || state.authority.revision != expected_revision
-            || expected_revision == 18446744073709551615 { return false }
+        if state.closed || !state.adaptive_mode || state.in_fallback ||
+            state.authority.generation != expected_generation || state.authority.revision != expected_revision ||
+            expected_revision == 18446744073709551615 { return false }
         let mut advanced = false
         if let Some(prev) = state.previous {
-            if s.revision <= prev.revision || s.timestamp_ns <= prev.timestamp_ns
-                || s.debt_unit != prev.debt_unit || s.completion_unit != prev.completion_unit { return false }
-            advanced = progress_rate_usable(prev, s, expected_generation, s.completion_unit, now_ns, max_age_ns, true)
-                && s.net_completed > prev.net_completed && s.pending_debt <= prev.pending_debt
+            if s.revision <= prev.revision || s.timestamp_ns <= prev.timestamp_ns ||
+                s.debt_unit != prev.debt_unit || s.completion_unit != prev.completion_unit { return false }
+            advanced = progress_rate_usable(prev, s, expected_generation, s.completion_unit, now_ns, max_age_ns, true) &&
+                s.net_completed > prev.net_completed && s.pending_debt <= prev.pending_debt
         }
         if s.constraint_kind != CONSTRAINT_NONE {
             admission_backoff(mut state)

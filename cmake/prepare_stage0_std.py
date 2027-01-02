@@ -405,6 +405,21 @@ def adapt_seed_tasks(directory):
         if extra_path.exists():
             extra_path.unlink()
 
+    # The 0.5.0 seed predates `send once fn()` and requires explicit `move` on
+    # rejected `once fn()` paths in newer std.task modules.
+    for name in ("policy.kova", "shard.kova", "shard_message.kova"):
+        path = directory / name
+        if path.is_file():
+            src = path.read_text(encoding="utf-8")
+            src = src.replace("send once fn()", "once fn()")
+            if name == "shard.kova":
+                src = src.replace(
+                    "if manager == 0 { return Err(SpawnErr.ShuttingDown) }",
+                    "if manager == 0 { let _ = move body; return Err(SpawnErr.ShuttingDown) }",
+                )
+            with path.open("w", encoding="utf-8", newline="\n") as stream:
+                stream.write(src)
+
 
 def apply_seed_key_adapters(destination):
     keys = destination / "std/collections/key.kova"
@@ -453,6 +468,43 @@ def apply_seed_key_adapters(destination):
         locks.write_text(source.replace(field, "    init: fn() -> T,"), encoding="utf-8")
 
     adapt_seed_tasks(destination / "std/task")
+
+    # The 0.5.0 seed predates `builtin.offset_of[T](field)`. ExportLogText is
+    # `@repr(.c) { len: u32, truncated: u32, bytes: [128]u8 }` (offset 8).
+    obs_path = destination / "std/obs/obs.kova"
+    if obs_path.is_file():
+        obs_src = obs_path.read_text(encoding="utf-8")
+        obs_src = obs_src.replace(
+            "builtin.offset_of[ExportLogText](bytes) as usize",
+            "8 as usize",
+        )
+        with obs_path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(obs_src)
+
+    # The 0.5.0 seed rejects calls to non-generic `fn(mut T)` callables with
+    # `[E0202] expects mut T, got T`. Neither `IsolatedObsHub.with_control` nor
+    # `CtNativeIrFn` is invoked with a live callback during Stage-0 bootstrap.
+    exporter_path = destination / "std/obs/exporter.kova"
+    if exporter_path.is_file():
+        exp_src = exporter_path.read_text(encoding="utf-8")
+        exp_src = exp_src.replace(
+            "pub fn with_control[R](self, f: fn(mut ObsControlPlane) -> R) -> R {\n"
+            "        return self.collector.with_lock(|mut c| -> R { return f(mut c.control) })",
+            "pub fn with_control[R](self, f: fn(ObsControlPlane) -> R) -> R {\n"
+            "        return self.collector.with_lock(|mut c| -> R { return f(c.control) })",
+        )
+        with exporter_path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(exp_src)
+
+    ct_engine_path = destination / "compiler/ct_jit/ct_engine.kova"
+    if ct_engine_path.is_file():
+        ct_src = ct_engine_path.read_text(encoding="utf-8")
+        ct_src = ct_src.replace(
+            "fn(CtIrProgram, Vec[i64], mut CtHostState,",
+            "fn(CtIrProgram, Vec[i64], CtHostState,",
+        )
+        with ct_engine_path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(ct_src)
 
     # The seed dispatches the inherited eq method only with an explicit
     # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.

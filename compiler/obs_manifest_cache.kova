@@ -145,20 +145,20 @@ struct ObsdManifest {
     request: u64, deadline: u64, expires: u64, serial: u32, pending: bool, valid: bool, timed_out: bool,
 }
 struct ObsdCache { monitor: ObsdMonitor, entries: i64, directory: ObsdDirectory, }
-struct ObsdDiscovery { enumerator: ObsdMonitor, cache: ObsdCache, lane: i64, context: i64, }
+struct ObsdDiscovery { enumerator: ObsdMonitor, cache: ObsdCache, lane: i64, cache_ctx: i64, }
 fn obsd_discovery(directory: ObsdDirectory, workers: i64) -> ObsdDiscovery {
     let bytes = 128 * builtin.size_of[ObsdManifest]()
     assert_msg(bytes <= 1048576, "manifest cache exceeds 1 MiB")
     let entries = __alloc_state(bytes)
-    let context = __alloc_state(builtin.size_of[ObsdCache]())
-    assert_msg(entries != 0 && context != 0, "manifest cache allocation")
+    let cache_ctx = __alloc_state(builtin.size_of[ObsdCache]())
+    assert_msg(entries != 0 && cache_ctx != 0, "manifest cache allocation")
     for i in 0..bytes { unsafe { ptr_store[u8](entries, i, 0) } }
     let cache = ObsdCache { monitor: obsd_monitor(), entries: entries, directory: directory }
-    unsafe { ptr_store[ObsdCache](context, 0, cache) }
-    return ObsdDiscovery { enumerator: obsd_monitor(), cache: cache, context: context, lane: obsd_lane(workers, 128, context, OBSD_DISCOVERY_BYTES, obsd_lookup_worker) }
+    unsafe { ptr_store[ObsdCache](cache_ctx, 0, cache) }
+    return ObsdDiscovery { enumerator: obsd_monitor(), cache: cache, cache_ctx: cache_ctx, lane: obsd_lane(workers, 128, cache_ctx, OBSD_DISCOVERY_BYTES, obsd_lookup_worker) }
 }
-fn obsd_lookup_worker(context: i64, token: SessionToken, cancel: bool) {
-    let cache = unsafe { ptr_load[ObsdCache](context, 0) }
+fn obsd_lookup_worker(cache_ctx: i64, token: SessionToken, cancel: bool) {
+    let cache = unsafe { ptr_load[ObsdCache](cache_ctx, 0) }
     let index = builtin.to[i64](token.slot)
     cache.monitor.lock()
     let mut item = unsafe { ptr_load[ObsdManifest](cache.entries, index) }
@@ -200,7 +200,7 @@ fn obsd_fetch_manifest(directory: ObsdDirectory, mut item: ObsdManifest) -> bool
 impl ObsdDiscovery {
     fn destroy(self) {
         obsd_lane_join(self.lane, -1)
-        self.enumerator.destroy(); self.cache.monitor.destroy(); __free_state(self.context); __free_state(self.cache.entries)
+        self.enumerator.destroy(); self.cache.monitor.destroy(); __free_state(self.cache_ctx); __free_state(self.cache.entries)
     }
     // Catalog fanout starts work speculatively. Only real tickets pin a
     // completed snapshot, and finish consumes the pin even on timeout.

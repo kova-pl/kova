@@ -264,8 +264,8 @@ fn obsd_overload(mut session: ObsMtlsSession, opcode: i64, id: u64, until: u64) 
     let mut reply = ObsFrame { opcode: opcode, flags: 0, request_id: id, status: OBS_UNAVAILABLE, payload: move payload }
     obs_mtls_send(mut session, mut reply, until) catch { return }
 }
-fn obsd_handshake(context: i64, token: SessionToken, cancel: bool) {
-    let service = unsafe { ptr_load[ObsdService](context, 0) }
+fn obsd_handshake(svc_ctx: i64, token: SessionToken, cancel: bool) {
+    let service = unsafe { ptr_load[ObsdService](svc_ctx, 0) }
     let Some(slot) = service.sessions.lookup(token) else { service.sessions.end_handshake(); return }
     let mut transferred = false
     defer { if !transferred { service.sessions.release(token) } }
@@ -302,8 +302,8 @@ fn obsd_handshake(context: i64, token: SessionToken, cancel: bool) {
     let _ = session.handle.set(0, handle)
     obsd_overload(mut session, request.opcode, request.request_id, budget.deadline_ns)
 }
-fn obsd_request(context: i64, token: SessionToken, cancel: bool) {
-    let service = unsafe { ptr_load[ObsdService](context, 0) }
+fn obsd_request(svc_ctx: i64, token: SessionToken, cancel: bool) {
+    let service = unsafe { ptr_load[ObsdService](svc_ctx, 0) }
     let Some(slot) = service.sessions.lookup(token) else { return }
     defer service.sessions.release(token)
     let index = builtin.to[i64](token.slot)
@@ -328,9 +328,9 @@ extern "C" fn kova_tcp_step_accept(fd: i64) -> i64
 fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: ObsdOptions, watcher: i64) -> i64 {
     let limits = obsd_pool_defaults()
     if !obsd_pool_fits(limits) { return 1 }
-    let context = __alloc_state(builtin.size_of[ObsdService]())
-    if context == 0 { return 1 }
-    defer __free_state(context)
+    let svc_ctx = __alloc_state(builtin.size_of[ObsdService]())
+    if svc_ctx == 0 { return 1 }
+    defer __free_state(svc_ctx)
     let sessions = obsd_sessions(builtin.to[i64](limits.sessions), limits.handshakes); defer sessions.destroy()
     let targets = obsd_targets(); defer targets.destroy()
     let manifests = obsd_discovery(directory, builtin.to[i64](limits.discovery_workers)); defer manifests.destroy()
@@ -339,17 +339,17 @@ fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: Obsd
     if writer.thread == 0 { return 1 }
     if !writer.started() { unsafe { keel_eprintln("kova-obsd: audit recovery lock timed out") }; return 1 }
     let routes = ObsdRoutes {
-        interactive: obsd_lane(builtin.to[i64](limits.interactive_workers), 32, context, OBSD_WORK_BYTES, obsd_request),
-        capture: obsd_lane(builtin.to[i64](limits.capture_workers) - 1, 11, context, OBSD_WORK_BYTES, obsd_request),
-        control: obsd_lane(1, 1, context, OBSD_WORK_BYTES, obsd_request),
-        bulk: obsd_lane(builtin.to[i64](limits.bulk_workers), 6, context, OBSD_WORK_BYTES, obsd_request),
+        interactive: obsd_lane(builtin.to[i64](limits.interactive_workers), 32, svc_ctx, OBSD_WORK_BYTES, obsd_request),
+        capture: obsd_lane(builtin.to[i64](limits.capture_workers) - 1, 11, svc_ctx, OBSD_WORK_BYTES, obsd_request),
+        control: obsd_lane(1, 1, svc_ctx, OBSD_WORK_BYTES, obsd_request),
+        bulk: obsd_lane(builtin.to[i64](limits.bulk_workers), 6, svc_ctx, OBSD_WORK_BYTES, obsd_request),
         requests: __alloc_state(sessions.count * builtin.size_of[ObsdRequest]()), payloads: __alloc_state(sessions.count * 65536),
     }
     defer routes.destroy()
     if routes.interactive == 0 || routes.capture == 0 || routes.control == 0 || routes.bulk == 0 ||
         routes.requests == 0 || routes.payloads == 0 { return 1 }
-    unsafe { ptr_store[ObsdService](context, 0, ObsdService { sessions: sessions, directory: directory, options: options, routes: routes, targets: targets, manifests: manifests, queue: writer.queue }) }
-    let session_lane = obsd_lane(OBSD_SESSION_WORKERS, sessions.count, context, limits.session_bytes, obsd_handshake)
+    unsafe { ptr_store[ObsdService](svc_ctx, 0, ObsdService { sessions: sessions, directory: directory, options: options, routes: routes, targets: targets, manifests: manifests, queue: writer.queue }) }
+    let session_lane = obsd_lane(OBSD_SESSION_WORKERS, sessions.count, svc_ctx, limits.session_bytes, obsd_handshake)
     if session_lane == 0 { return 1 }
     defer obsd_lane_join(session_lane, -1)
     println(f"kova-obsd listening on port {obs_mtls_port(listener)}")
