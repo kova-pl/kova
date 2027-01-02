@@ -17,6 +17,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _exe(base: Path, name: str) -> Path:
+    return base / (f"{name}.exe" if os.name == "nt" else name)
+
+
 def _resolve_kova() -> Path:
     env_bin = os.environ.get("KOVA_BIN")
     if env_bin:
@@ -24,7 +28,8 @@ def _resolve_kova() -> Path:
         if not p.is_file():
             raise FileNotFoundError(f"KOVA_BIN does not exist: {p}")
         return p
-    for cand in (ROOT / "build" / "kova", ROOT / "build" / "local-dev" / "kova"):
+    exe_name = "kova.exe" if os.name == "nt" else "kova"
+    for cand in (ROOT / "build" / exe_name, ROOT / "build" / "local-dev" / exe_name):
         if cand.is_file():
             return cand.resolve()
     raise FileNotFoundError("kova binary not found (set KOVA_BIN)")
@@ -86,7 +91,7 @@ class TrackN1FastlinkAndCasTests(unittest.TestCase):
             td = Path(tmp).resolve()
             cache = td / "cache"
             src = td / "main.kova"
-            exe = td / "app"
+            exe = _exe(td, "app")
             src.write_text("fn main() -> i32 { return 0 }\n", encoding="utf-8")
             env = self._base_env(cache)
 
@@ -119,8 +124,8 @@ class TrackN1FastlinkAndCasTests(unittest.TestCase):
                 "fn main() -> i32 { return if add(20, 22) == 42 { 0 } else { 1 } }\n",
                 encoding="utf-8",
             )
-            out_inproc = td / "app_inproc"
-            out_worker = td / "app_worker"
+            out_inproc = _exe(td, "app_inproc")
+            out_worker = _exe(td, "app_worker")
 
             r1 = subprocess.run(
                 [str(self.kova), "build", str(src), "-o", str(out_inproc), "--timings", "--format=json"],
@@ -147,7 +152,7 @@ class TrackN1FastlinkAndCasTests(unittest.TestCase):
                 encoding="utf-8",
             )
             r_fail = subprocess.run(
-                [str(self.kova), "build", str(bad_src), "-o", str(td / "bad_app")],
+                [str(self.kova), "build", str(bad_src), "-o", str(_exe(td, "bad_app"))],
                 env=self._base_env(cache, {"KOVA_NO_CACHE": "1"}),
                 capture_output=True, text=True, timeout=120,
             )
@@ -159,7 +164,7 @@ class TrackN1FastlinkAndCasTests(unittest.TestCase):
             blocker = td / "not_a_dir"
             blocker.write_text("x", encoding="utf-8")
             r_fatal = subprocess.run(
-                [str(self.kova), "build", "--format=json", str(src), "-o", str(blocker / "app")],
+                [str(self.kova), "build", "--format=json", str(src), "-o", str(_exe(blocker, "app"))],
                 env=self._base_env(cache, {"KOVA_NO_CACHE": "1"}),
                 capture_output=True, text=True, timeout=120,
             )
@@ -171,7 +176,7 @@ class TrackN1FastlinkAndCasTests(unittest.TestCase):
             corrupt_obj = td / "corrupt.o"
             corrupt_obj.write_bytes(b"NOT_A_VALID_OBJECT_FILE_1234567890")
             r_corrupt = subprocess.run(
-                [str(self.kova), "build", str(src), "--link-lib", str(corrupt_obj), "-o", str(td / "corrupt_app")],
+                [str(self.kova), "build", str(src), "--link-lib", str(corrupt_obj), "-o", str(_exe(td, "corrupt_app"))],
                 env=self._base_env(cache, {"KOVA_NO_CACHE": "1"}),
                 capture_output=True, text=True, timeout=120,
             )
@@ -206,29 +211,36 @@ lib = ctypes.CDLL({str(dylib)!r})
 lib.kova_llvm_bridge_link_native.argtypes = [ctypes.POINTER(Opts), ctypes.POINTER(Err)]
 lib.kova_llvm_bridge_link_native.restype = ctypes.c_int32
 args = (ctypes.c_char_p * 1)({str(corrupt)!r}.encode())
-opts = Opts(Target(0, None), 1, {str(missing_out)!r}.encode(), args, 1)
+# KOVA_LLVM_BRIDGE_NATIVE = 1, KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE = 1
+opts = Opts(Target(1, None), 1, {str(missing_out)!r}.encode(), args, 1)
 err = Err()
 st1 = lib.kova_llvm_bridge_link_native(ctypes.byref(opts), ctypes.byref(err))
 msg1 = err.message.decode("utf-8", errors="replace")
-assert st1 != 0 and len(msg1) > 0, (st1, msg1)
-# Second call in same process must either cleanly report link error or lld_poisoned (never crash).
+assert st1 == 7, (st1, msg1)  # KOVA_LLVM_BRIDGE_LINK_FAILED
+assert "expected a native link kind" not in msg1, msg1
+assert len(msg1.strip()) > 0, msg1
+# Second call in same process must cleanly return LINK_FAILED (7) or INTERNAL_ERROR (8, lld_poisoned:).
 err2 = Err()
 st2 = lib.kova_llvm_bridge_link_native(ctypes.byref(opts), ctypes.byref(err2))
 msg2 = err2.message.decode("utf-8", errors="replace")
-assert st2 != 0 and len(msg2) > 0, (st2, msg2)
-print("OK", st1, st2, msg1[:80])
+assert st2 in (7, 8), (st2, msg2)
+if st2 == 8:
+    assert "lld_poisoned:" in msg2, msg2
+else:
+    assert len(msg2.strip()) > 0, msg2
+print("OK", st1, st2, msg1[:120])
 """
             r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
             self.assertEqual(r.stderr.strip(), "", f"LLD leaked raw diagnostics to stderr: {r.stderr!r}")
-            self.assertIn("OK ", r.stdout)
+            self.assertIn("OK 7 ", r.stdout)
 
     def test_trusted_cas_no_temp_leftovers_and_posix_readonly(self) -> None:
         with tempfile.TemporaryDirectory(prefix="n1-cas-") as tmp:
             td = Path(tmp).resolve()
             cache = td / "cache"
             src = td / "cas_test.kova"
-            exe = td / "cas_app"
+            exe = _exe(td, "cas_app")
             src.write_text("fn helper(x: i64) -> i64 { return x * 3 + 1 }\nfn main() -> i32 { return if helper(5) == 16 { 0 } else { 1 } }\n", encoding="utf-8")
             env = self._base_env(cache)
 
