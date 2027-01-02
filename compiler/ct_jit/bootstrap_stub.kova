@@ -23,6 +23,8 @@ import host_abi.{CT_STATUS_SANDBOX_VIOLATION, CT_VAL_AGGREGATE_SPAN}
 import host_services.{CtHostState}
 import protocol.{ct_wire_decode_invoke_resp}
 import ct_ir.{CtHostQuerySnapshot, ct_ir_decode, ct_ir_interpret}
+import stage1.v2.jit.ctj2_types.{ct_tier_id}
+import stage1.v2.jit.ctj2_dispatch.{CtDispatchMode, CtEvalPlan, CtDispatchEnv, select_ct_tier}
 import std.collections.{Vec}
 import std.process.{Cmd}
 import std.time.{Duration}
@@ -190,8 +192,60 @@ fn ct_probe_external_worker(worker_bin: String) -> bool {
     return ct_parse_worker_probe_output(text)
 }
 
+fn ct_v2_bootstrap_dispatch_decision(raw_mode: String, worker_ok: bool) -> Result[(CtDispatchMode, u32, bool, String), String] {
+    let v2_mode = if raw_mode == "" || raw_mode == "auto" {
+        CtDispatchMode.Auto
+    } else if raw_mode == "off" {
+        CtDispatchMode.Off
+    } else if raw_mode == "on" || raw_mode == "require" || raw_mode == "diff" {
+        CtDispatchMode.Require
+    } else {
+        return Err("invalid --ct-jit value (expected auto|on|off|diff)")
+    }
+    let v2_env = CtDispatchEnv {
+        mode: v2_mode,
+        is_authorized: true,
+        semantic_cache_hit: false,
+        confinement_verified: worker_ok,
+        t4_plugin_confinement_verified: false,
+        is_bootstrap: !worker_ok,
+        is_wasm_host: false,
+        sanitize_mem: false,
+    }
+    let v2_plan = CtEvalPlan {
+        is_pure_const_foldable: false,
+        semantic_op_count: 128,
+        estimated_dynamic_ops: 4096,
+        estimated_loop_iterations: 16,
+        max_static_call_depth: 4,
+        aggregate_bytes: 0,
+        image_bytes: 2048,
+        calls_in_last_32_revs: 1,
+        has_recursion: false,
+        has_host_queries: false,
+        emits_tokens: false,
+        is_macro_or_derive: false,
+        native_supported: worker_ok,
+        is_workspace_plugin: false,
+        plugin_trusted: false,
+        installed_in_worker: worker_ok,
+    }
+    let dec = select_ct_tier(v2_env, v2_plan)
+    return Ok((v2_mode, ct_tier_id(dec.tier), dec.ok, dec.reason))
+}
+
+/// Query the live V2 `CTJ2` 5-tier dispatch tier id (`0..=4`) for the given
+/// `--ct-jit` mode and worker binary.
+pub fn ct_jit_v2_route_tier(raw_mode: String, worker_bin: String) -> Result[u32, String] {
+    let worker_ok = if raw_mode == "off" { false } else { ct_probe_external_worker(worker_bin) }
+    let (_, tier_id, ok, reason) = ct_v2_bootstrap_dispatch_decision(raw_mode, worker_ok)?
+    if !ok { return Err(reason) }
+    return Ok(tier_id)
+}
+
 /// Stage-0/Stage-1 safe CLI `--ct-jit=auto|on|off|diff` route check backed by
-/// `comptime.semantic_policy.ct_resolve_engine_policy`.
+/// BOTH `comptime.semantic_policy.ct_resolve_engine_policy` and V2
+/// `stage1.v2.jit.ctj2_dispatch.select_ct_tier`.
 pub fn ct_jit_bootstrap_route_check(raw_mode: String, worker_bin: String) -> Result[String, String] {
     let is_diff = raw_mode == "diff"
     let mode = if raw_mode == "" || raw_mode == "auto" {
@@ -207,6 +261,7 @@ pub fn ct_jit_bootstrap_route_check(raw_mode: String, worker_bin: String) -> Res
         CtJitMode.Off => false,
         _ => ct_probe_external_worker(worker_bin),
     }
+    let (_, _, v2_ok, v2_reason) = ct_v2_bootstrap_dispatch_decision(raw_mode, worker_ok)?
     let host_env = if worker_ok {
         CtHostEnvironment {
             compile_feature_enabled: true,
@@ -238,7 +293,10 @@ pub fn ct_jit_bootstrap_route_check(raw_mode: String, worker_bin: String) -> Res
     return match dec.decision {
         CtEngineDecision.UseInterpreter => Ok(if raw_mode == "off" { "interpreter" } else { "interpreter-fallback" }),
         CtEngineDecision.FailClosed => Err(dec.reason),
-        CtEngineDecision.UseNativeWorker => Ok(if is_diff { "native-diff" } else { "native-worker" }),
+        CtEngineDecision.UseNativeWorker => {
+            if !v2_ok { return Err(v2_reason) }
+            Ok(if is_diff { "native-diff" } else { "native-worker" })
+        },
     }
 }
 

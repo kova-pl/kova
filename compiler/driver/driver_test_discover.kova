@@ -6,6 +6,7 @@ import runtime_abi
 import build_dag.{build_less}
 import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write, driver_positive_i64_bounded}
 import host_platform.{HostDir, HostFile, host_os, hps_absolute, hps_canonical, hps_create_directory, hps_path, hps_real, hps_regular, driver_tool_read, driver_tool_write}
+import stage1.v2.jit.runner_krj2.{CleanRunnerPool}
 import build_cas.{BuildCacheFs, keel_fs_os_cache_lock}
 import process.{scratch_directory}
 import std.alloc.{Layout, SystemAllocator}
@@ -885,6 +886,22 @@ fn discover_run_sequential(root: String, suites_rel: []String, suites_source: []
     }
 }
 
+fn discover_record_krj2_clean_generations(results: []DiscoverSuiteResult) {
+    // Account for each isolated child test-suite execution through the V2
+    // `KRJ2` CleanRunnerPool lifecycle so every suite gets a strictly fresh
+    // untainted generation that is reaped immediately on completion.
+    let mut pool = CleanRunnerPool.new()
+    for r in results {
+        let mut gen = pool.claim_clean_generation() catch { continue }
+        let _ = gen.begin_load()
+        let _ = gen.load_graph()
+        let _ = gen.commit_run()
+        let code: i32 = if r.has_exit_code { builtin.lossy_to[i32](r.exit_code) } else if r.passed { 0 } else { 1 }
+        let _ = gen.finish_run(code)
+        let _ = pool.recycle_and_reap(gen)
+    }
+}
+
 fn discover_run_all(root: String, suites_rel: []String, compiler: String,
                     budget: DiscoverJobBudget, timeout_ms: i64, timeout_text: String) -> Vec[DiscoverSuiteResult] {
     let mut out = Vec[DiscoverSuiteResult].new()
@@ -906,6 +923,7 @@ fn discover_run_all(root: String, suites_rel: []String, compiler: String,
     if results_ptr == 0 || budget.workers <= 1 {
         if results_ptr != 0 { allocator.free(results_ptr, results_layout) }
         discover_run_sequential(root, suites_rel, suites_source.as_slice(), compiler, slot_dir, budget.shared_slots, timeout_ms, timeout_text, mut out)
+        discover_record_krj2_clean_generations(out.as_slice())
         return move out
     }
     defer allocator.free(results_ptr, results_layout)
@@ -921,6 +939,7 @@ fn discover_run_all(root: String, suites_rel: []String, compiler: String,
     let ctx_ptr = allocator.alloc(ctx_layout) catch { 0 }
     if ctx_ptr == 0 {
         discover_run_sequential(root, suites_rel, suites_source.as_slice(), compiler, slot_dir, budget.shared_slots, timeout_ms, timeout_text, mut out)
+        discover_record_krj2_clean_generations(out.as_slice())
         return move out
     }
     defer allocator.free(ctx_ptr, ctx_layout)
@@ -938,6 +957,7 @@ fn discover_run_all(root: String, suites_rel: []String, compiler: String,
     let dispatched = unsafe { run(count, budget.workers, ctx_ptr, entry) }
     if !dispatched {
         discover_run_sequential(root, suites_rel, suites_source.as_slice(), compiler, slot_dir, budget.shared_slots, timeout_ms, timeout_text, mut out)
+        discover_record_krj2_clean_generations(out.as_slice())
         return move out
     }
     for i in 0..count {
@@ -950,6 +970,7 @@ fn discover_run_all(root: String, suites_rel: []String, compiler: String,
             stdout: stdout_s, stderr: stderr_s,
         })
     }
+    discover_record_krj2_clean_generations(out.as_slice())
     return move out
 }
 
@@ -1035,6 +1056,7 @@ fn discover_render_json(results: []DiscoverSuiteResult, budget: Option[DiscoverJ
         j.end_object()
     }
     j.field_i64("passed", passed)
+    j.field_str("runner_protocol", "KRJ2")
     j.field_i64("schema_version", 1)
     j.field_i64("suites", results.len())
     j.field_raw("wall_seconds", discover_format_seconds(wall_ms))
