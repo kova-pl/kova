@@ -27,8 +27,8 @@ import generators  # type: ignore  # noqa: E402
 def find_kova() -> Path:
     env_bin = os.environ.get("KOVA_BIN")
     candidates = [Path(env_bin)] if env_bin else [
-        Path("/tmp/bld-v4/kova"),
         REPO_ROOT / "build" / "kova",
+        Path("/tmp/bld-v4/kova"),
         Path("/tmp/bld-053-int/kova"),
     ]
     for cand in candidates:
@@ -228,6 +228,7 @@ fn main() {
     assert_eq(plan.patches[0].patched_value, 0x94000002)
 
     // 5. Direct hotpatch slab relocation powered by reloc_planner + ag2_reloc_bounds
+    //    (both Darwin 16 KiB and Linux 4 KiB pages)
     let lay = slab_layout(unit, 16384) catch { assert_msg(false, "slab_layout"); return }
     assert(lay.size >= 16384)
     let resolved = DomainMap[String, i64].with_capacity(4)
@@ -239,7 +240,41 @@ fn main() {
     assert_eq(slab.at(0) ?? 0, 0x02)
     assert_eq(slab.at(3) ?? 0, 0x94)
 
-    // 6. Fail-closed rejection of out-of-bounds relocation patch via ag2_reloc_bounds.patch_fits
+    let lay4k = slab_layout(unit, 4096) catch { assert_msg(false, "slab_layout 4k"); return }
+    assert(lay4k.size >= 4096)
+    let slab4k = relocate_slab(unit, 4096, 0x400000, resolved) catch {
+        assert_msg(false, "relocate_slab 4k"); return
+    }
+    defer slab4k.drop()
+    assert_eq(slab4k.at(0) ?? 0, 0x02)
+    assert_eq(slab4k.at(3) ?? 0, 0x94)
+
+    // 5b. 2-byte-aligned Arm64Prel32 relocation in .rodata roundtrips through AG2
+    let prel_unit = ObjUnit.create() catch { assert_msg(false, "prel unit"); return }
+    defer prel_unit.destroy()
+    push_u32_unit(prel_unit, 0xd65f03c0)
+    let tgt_sym = prel_unit.define_func("target_fn", true, 0, 4)
+    for _ in 0..8 {
+        let _ = prel_unit.rodata.push_byte(0)
+    }
+    prel_unit.rodata_relocs.push(ObjRelocEntry {
+        offset: 2,
+        sym_id: tgt_sym,
+        kind: ObjRelocKind.Arm64Prel32,
+        addend: 0,
+    })
+    prel_unit.validate_for_target(DirectTarget.LinuxAarch64) catch {
+        assert_msg(false, "validate Arm64Prel32 2B aligned"); return
+    }
+    let pg = prel_unit.to_atom_graph(DirectTarget.LinuxAarch64) catch {
+        assert_msg(false, "to_ag2 Arm64Prel32"); return
+    }
+    let pwire = encode_ag2(pg) catch { assert_msg(false, "encode_ag2 Arm64Prel32"); return }
+    let pg2 = decode_ag2(pwire.as_slice()) catch { assert_msg(false, "decode_ag2 Arm64Prel32"); return }
+    assert_eq(pg2.relocations.len(), 1)
+    assert_eq(pg2.relocations[0].offset, 2)
+
+    // 6. Fail-closed rejection of out-of-bounds relocation patch & out-of-bounds symbol
     let bad = ObjUnit.create() catch { assert_msg(false, "bad unit"); return }
     defer bad.destroy()
     push_u32_unit(bad, 0xd65f03c0)
@@ -251,6 +286,12 @@ fn main() {
         addend: 0,
     })
     assert(bad.validate_for_target(DirectTarget.MacOsArm64).is_err())
+
+    let bad_sym = ObjUnit.create() catch { assert_msg(false, "bad_sym unit"); return }
+    defer bad_sym.destroy()
+    push_u32_unit(bad_sym, 0xd65f03c0)
+    let _ = bad_sym.define_func("overflow_sym", true, 0, 16) // 16 > 4-byte .text!
+    assert(bad_sym.to_atom_graph(DirectTarget.MacOsArm64).is_err())
 
     // 7. Fail-closed rejection of truncated CBPIR via cursor_bounds
     assert(CbpirCursor.open_raw(0, 64).is_err())
@@ -365,6 +406,130 @@ fn main() -> i64 {
             run2 = subprocess.run([str(exe)], cwd=ws.root, env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(run2.returncode, 0, run2.stderr)
             self.assertEqual(generators.verify_checksum(run2.stdout, expected_edited, "b10-50-leaf"), expected_edited)
+
+    def test_04_cbpir_build_cgu_plan_entry_abi_vs_body_separation(self) -> None:
+        src_a = (
+            "fn priv_helper(x: i64) -> i64 { return x + 1 }\n"
+            "pub fn f(x: i64) -> i64 { return priv_helper(x) }\n"
+            "fn main() -> i64 { return f(10) }\n"
+        )
+        src_b = (
+            "fn priv_helper(x: i64) -> i64 { return x + 2 }\n"
+            "pub fn f(x: i64) -> i64 { return priv_helper(x) }\n"
+            "fn main() -> i64 { return f(10) }\n"
+        )
+        src_c = (
+            "fn priv_helper(x: f64) -> f64 { return x + 1.0 }\n"
+            "pub fn f(x: f64) -> f64 { return priv_helper(x) }\n"
+            "fn main() -> i64 { return 0 }\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="v4-cgu-plan-") as td:
+            td_p = Path(td)
+            env = make_env(self.kova, td_p / "cache")
+            cbpir_paths: dict[str, Path] = {}
+            for name, code in (("a", src_a), ("b", src_b), ("c", src_c)):
+                sp = td_p / f"{name}.kova"
+                sp.write_text(code, encoding="utf-8")
+                cp = td_p / f"{name}.cbpir"
+                op = td_p / f"{name}.o"
+                res = subprocess.run(
+                    [str(self.kova), "build", str(sp), "--emit-obj", f"--emit-cbpir={cp}", "-o", str(op)],
+                    cwd=td_p,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(res.returncode, 0, f"emit-cbpir {name} failed:\n{res.stdout}\n{res.stderr}")
+                self.assertTrue(cp.is_file() and cp.stat().st_size > 0)
+                cbpir_paths[name] = cp
+
+            bytes_a = cbpir_paths["a"].read_bytes()
+            bytes_b = cbpir_paths["b"].read_bytes()
+            bytes_c = cbpir_paths["c"].read_bytes()
+            arr_a = ", ".join(str(b) for b in bytes_a)
+            arr_b = ", ".join(str(b) for b in bytes_b)
+            arr_c = ", ".join(str(b) for b in bytes_c)
+
+            driver = f'''
+package v4_cgu_plan_driver
+
+import stage1.direct_common.direct_cbpir.{{CbpirCursor}}
+import stage1.v2.pir.cgu_plan_summary.{{CguPlanEntry}}
+
+fn load_entry(data: []u8) -> CguPlanEntry {{
+    let addr = unsafe {{ builtin.lossy_to[i64](builtin.addr(data.as_ptr())) }}
+    let cur = CbpirCursor.open_raw(addr, data.len()) catch {{
+        assert_msg(false, "open_raw failed")
+        return CguPlanEntry {{
+            cgu_id: 0, pkg_name: "", symbol_table: std.collections.Vec.new(),
+            export_mask: 0, abi_plan_fp: stage1.v2.pir.def_pir.Digest256.zero(),
+            body_fp: stage1.v2.pir.def_pir.Digest256.zero(),
+            cgu_input_fp: stage1.v2.pir.def_pir.Digest256.zero(),
+            object_cas_key: stage1.v2.pir.def_pir.Digest256.zero(),
+            is_leaf: true, deps: std.collections.Vec.new(),
+        }}
+    }}
+    return cur.build_cgu_plan_entry(1, "v4_pkg", true) catch {{
+        assert_msg(false, "build_cgu_plan_entry failed")
+        return CguPlanEntry {{
+            cgu_id: 0, pkg_name: "", symbol_table: std.collections.Vec.new(),
+            export_mask: 0, abi_plan_fp: stage1.v2.pir.def_pir.Digest256.zero(),
+            body_fp: stage1.v2.pir.def_pir.Digest256.zero(),
+            cgu_input_fp: stage1.v2.pir.def_pir.Digest256.zero(),
+            object_cas_key: stage1.v2.pir.def_pir.Digest256.zero(),
+            is_leaf: true, deps: std.collections.Vec.new(),
+        }}
+    }}
+}}
+
+fn main() {{
+    let ba: [{len(bytes_a)}]u8 = [{arr_a}]
+    let bb: [{len(bytes_b)}]u8 = [{arr_b}]
+    let bc: [{len(bytes_c)}]u8 = [{arr_c}]
+    let ea = load_entry(ba.as_slice())
+    let eb = load_entry(bb.as_slice())
+    let ec = load_entry(bc.as_slice())
+
+    // Body constant edit (x + 1 -> x + 2) MUST mutate body_fp while keeping abi_plan_fp identical!
+    assert(ea.abi_plan_fp.equals(eb.abi_plan_fp))
+    assert(!ea.body_fp.equals(eb.body_fp))
+
+    // Parameter/return type edit (i64 -> f64) MUST mutate abi_plan_fp!
+    assert(!ea.abi_plan_fp.equals(ec.abi_plan_fp))
+
+    // Verify private helper is not exported while `pub fn f` is exported.
+    let mut saw_pub_f = false
+    let mut saw_priv_non_exported = false
+    for i in 0..ea.symbol_table.len() {{
+        let nm = ea.symbol_table[i].symbol_name + ""
+        let ex = ea.symbol_table[i].is_exported
+        if nm == "f" || nm == "kova_fn_f" {{
+            assert(ex)
+            saw_pub_f = true
+        }}
+        if nm == "priv_helper" || nm == "kova_fn_priv_helper" {{
+            assert(!ex)
+            saw_priv_non_exported = true
+        }}
+    }}
+    assert(saw_pub_f)
+    assert(saw_priv_non_exported)
+    println("V4_CGU_PLAN_SEPARATION_OK")
+}}
+'''
+            drv = td_p / "cgu_plan_driver.kova"
+            drv.write_text(driver, encoding="utf-8")
+            run = subprocess.run(
+                [str(self.kova), "run", str(drv)],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(run.returncode, 0, f"cgu_plan_driver failed:\n{run.stdout}\n{run.stderr}")
+            self.assertIn("V4_CGU_PLAN_SEPARATION_OK", run.stdout)
 
 
 if __name__ == "__main__":
