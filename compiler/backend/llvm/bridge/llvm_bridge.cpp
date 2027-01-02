@@ -701,7 +701,20 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
     }
     const auto t_lld_start = profile_link ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto driver = flavor == lld::Wasm ? &lld::wasm::link : native_link();
-    const bool ok = driver(argv, llvm::nulls(), llvm::errs(), /*exitEarly=*/false, /*disableOutput=*/false);
+    bool ok = false;
+    {
+        static std::mutex lld_mutex;
+        static bool lld_can_run_again = true;
+        std::lock_guard<std::mutex> lock(lld_mutex);
+        if (!lld_can_run_again)
+            return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR,
+                        "in-process LLD state cannot be reused after a prior fatal error");
+        const lld::DriverDef drivers[] = {{flavor, driver}};
+        const lld::Result res = lld::lldMain(argv, llvm::nulls(), llvm::errs(), drivers);
+        if (!res.canRunAgain)
+            lld_can_run_again = false;
+        ok = (res.retCode == 0);
+    }
     const auto t_lld_end = profile_link ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto status = ok ? KOVA_LLVM_BRIDGE_OK
                            : fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "LLVM linker failed");

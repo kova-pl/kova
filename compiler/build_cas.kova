@@ -209,6 +209,14 @@ pub fn build_cas_trace_enabled() -> bool {
     return compile_session_config_from_env().cache_trace
 }
 
+pub fn build_cas_verify_enabled() -> bool {
+    return compile_session_config_from_env().verify_cache
+}
+
+pub fn build_cas_durable_fsync() -> bool {
+    return unsafe { keel_env_get("KEEL_CAS_DURABLE_FSYNC") } == "1"
+}
+
 pub fn build_cas_trace(layer: String, root: String, hits: i64, misses: i64, key: String, hint: String) {
     if !build_cas_trace_enabled() { return }
     let mut json = JsonBuilder.create()
@@ -249,8 +257,10 @@ pub fn build_cas_put(cache: BuildCas, bytes: DomainBytes) -> Result[String, Stri
             existing.drop()
         }
         if same {
-            if unsafe { keel_fs_os_cache_sync_parent(cache.fs.handle, path) } != 0 {
-                return Err("cannot sync cache file parent " + path)
+            if build_cas_durable_fsync() {
+                if unsafe { keel_fs_os_cache_sync_parent(cache.fs.handle, path) } != 0 {
+                    return Err("cannot sync cache file parent " + path)
+                }
             }
             return Ok(digest)
         }
@@ -767,6 +777,13 @@ pub extern "C" fn keel_fs_os_cache_touch(fs: i64, path: String, debounce: i64)
 pub extern "C" fn keel_fs_os_cache_available(fs: i64) -> i64
 pub extern "C" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
 pub extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
+pub extern "C" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
+pub extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
+pub extern "C" fn keel_fs_stream_open(fs: i64, path: String, path_len: i64, mode: i64) -> i64
+pub extern "C" fn keel_fs_stream_write(file: i64, offset: i64, bytes: i64) -> i64
+pub extern "C" fn keel_fs_stream_close(file: i64) -> i64
+pub extern "C" fn keel_os_pid() -> i64
+pub extern "C" fn keel_resource_next_incarnation() -> u64
 pub extern "C" fn keel_fs_os_last_err() -> i64
 pub extern "C" fn keel_fs_os_destroy(fs: i64)
 @repr(.c)
@@ -799,12 +816,20 @@ impl BuildCacheFs {
         unsafe { keel_fs_os_cache_touch(self.handle, path, 3600) }
     }
     pub fn publish_cache_file(self, path: String, bytes: DomainBytes) -> Result[void, String] {
-        self.mkdir_all(host_path_dirname(path))?
-        let staging_key = sha256_hex(path)
+        let parent = host_path_dirname(path)
+        if parent != "" && parent != "." && unsafe { keel_fs_os_is_dir(self.handle, parent) } == 0 {
+            self.mkdir_all(parent)?
+        }
+        let staging_key = build_blake3_hex(path)
         if unsafe { keel_fs_os_cache_publish(self.handle, path, staging_key, bytes.runtime_handle()) } != 0 {
             return Err("cannot publish cache file " + path)
         }
         return Ok(void)
+    }
+    // Single-write atomic trusted local cache publish (POSIX 0444 read-only,
+    // zero fsync barriers unless KEEL_CAS_DURABLE_FSYNC=1).
+    pub fn publish_cache_file_fast(self, path: String, bytes: DomainBytes) -> Result[void, String] {
+        return self.publish_cache_file(path, bytes)
     }
     pub fn rename_file(self, from: String, to: String) -> Result[void, String] {
         if unsafe { keel_fs_os_rename(self.handle, from, to) } != 0 {
@@ -813,13 +838,50 @@ impl BuildCacheFs {
         return Ok(void)
     }
     pub fn write_all(self, path: String, text: String) -> Result[void, String] { return self.write_atomic(path, text) }
-    pub fn write_atomic(self, path: String, text: String) -> Result[void, String] {
+    pub fn write_atomic_durable(self, path: String, text: String) -> Result[void, String] {
         if unsafe { keel_fs_os_write_atomic(self.handle, path, text) } != 0 { return Err("cannot write cache record") }
         return Ok(void)
     }
-    pub fn write_bytes_atomic(self, path: String, bytes: DomainBytes) -> Result[void, String] {
+    pub fn write_bytes_atomic_durable(self, path: String, bytes: DomainBytes) -> Result[void, String] {
         if unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, bytes.runtime_handle()) } != 0 { return Err("cannot write CAS blob") }
         return Ok(void)
+    }
+    // Atomic temp-file + rename without per-file fsync barriers for trusted local
+    // dev cache writes; opt into full fsync barriers via KEEL_CAS_DURABLE_FSYNC=1.
+    pub fn write_bytes_handle_atomic(self, path: String, handle: i64, length: i64) -> Result[void, String] {
+        if !build_cas_durable_fsync() && length >= 0 {
+            let dir = host_path_dirname(path)
+            let pid = unsafe { keel_os_pid() }
+            let seq = builtin.lossy_to[i64](unsafe { keel_resource_next_incarnation() })
+            let leaf = ".ktmp-" + build_i64_text(pid) + "-" + build_i64_text(seq) + ".tmp"
+            let tmp = if dir == "" || dir == "." { leaf } else { host_path_join(dir, leaf) }
+            // WRITE (2) | CREATE (4) | EXCLUSIVE (8) = 14
+            let file = unsafe { keel_fs_stream_open(self.handle, tmp, tmp.len(), 14) }
+            if file > 0 {
+                let wrote = if length > 0 { unsafe { keel_fs_stream_write(file, 0, handle) } } else { 0 }
+                let closed = unsafe { keel_fs_stream_close(file) }
+                if wrote == length && closed == 0 {
+                    if unsafe { keel_fs_os_rename(self.handle, tmp, path) } == 0 {
+                        return Ok(void)
+                    }
+                }
+                let _ = unsafe { keel_fs_os_remove(self.handle, tmp) }
+            }
+        }
+        if unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, handle) } != 0 { return Err("cannot write CAS blob") }
+        return Ok(void)
+    }
+    pub fn write_atomic(self, path: String, text: String) -> Result[void, String] {
+        if !build_cas_durable_fsync() {
+            if let Ok(bytes) = DomainBytes.from_str(text) {
+                defer bytes.drop()
+                return self.write_bytes_handle_atomic(path, bytes.runtime_handle(), bytes.len())
+            }
+        }
+        return self.write_atomic_durable(path, text)
+    }
+    pub fn write_bytes_atomic(self, path: String, bytes: DomainBytes) -> Result[void, String] {
+        return self.write_bytes_handle_atomic(path, bytes.runtime_handle(), bytes.len())
     }
     pub fn read_to_string(self, path: String, limit: i64) -> Result[String, String] { let text = unsafe { keel_fs_os_read_string(self.handle, path, limit) }
         if unsafe { keel_fs_os_last_err() } != 0 { return Err("cannot read cache record") }
