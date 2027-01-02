@@ -11,11 +11,12 @@
 package stage1.direct_common.direct_hotpatch_image
 
 import stage1.direct_common.direct_obj.{
-    ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymKind, ObjUnit,
+    ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymKind, ObjUnit, obj_align_up_checked,
 }
 import stage1.direct_common.direct_types.{DirectError, align_up, u32_to_i64}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
+import stage1.v2.verify_cores.ag2_reloc_bounds.{patch_fits}
 import std.text.{byte_at, byte_len}
 import x.isa.{
     EncError, NO_UNWIND_OFFSET, PcTableEntry, RelocationKind, Target, UnwindRecord,
@@ -244,6 +245,10 @@ fn validate_text_code_offset(target: Target, text_len: i64, off: u64) -> Result[
 fn checked_align_up_i64(value: i64, align: i64) -> Result[i64, DirectError] {
     if value < 0 || align <= 0 {
         return Err(DirectError.Encode("invalid negative size or alignment"))
+    }
+    let align_u = builtin.bitcast[u64](align)
+    if (align_u & (align_u - 1)) == 0 {
+        return obj_align_up_checked(value, align)
     }
     let rem = value % align
     if rem == 0 { return Ok(value) }
@@ -790,7 +795,7 @@ pub fn relocate_hotpatch_image(
             HotpatchSection.Rodata => ro_u64,
         }
         let rel_width: u64 = builtin.bitcast[u64](rel.kind.size_bytes())
-        if rel.offset > sec_len || rel_width > sec_len - rel.offset {
+        if !patch_fits(sec_len, rel.offset, rel_width) {
             out.drop(); return Err(DirectError.Encode("hotpatch reloc out of bounds"))
         }
         if rel.kind.is_aarch64() && (rel.offset % 4) != 0 {

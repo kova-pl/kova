@@ -51,6 +51,14 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
+import stage1.v2.pir.cgu_plan_summary.{CguPlanEntry, CguSymbolEntry, compute_abi_plan_fp}
+import stage1.v2.pir.def_pir.{Digest256, FramedHasher}
+import stage1.v2.pir.pass_contract.{
+    FACT_WIRE_ENCODING_VALID, PassId, standard_pass_contracts, validate_contract,
+}
+import stage1.v2.verify_cores.alloc_sizing.{round_up_checked}
+import stage1.v2.verify_cores.cursor_bounds.{Cursor, align8, at_end, cursor_new, subslice, take}
+import std.collections.{Vec}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.text.{byte_at, byte_len, byte_slice}
 
@@ -103,6 +111,18 @@ fn checked_align_up(value: i64, align: i64) -> Result[i64, DirectError] {
         return Err(DirectError.InvalidCbpir("negative layout size or alignment"))
     }
     if align <= 1 { return Ok(value) }
+    let align_u = builtin.bitcast[u64](align)
+    if (align_u & (align_u - 1)) == 0 {
+        let step = round_up_checked(
+            builtin.bitcast[u64](value),
+            align_u,
+            builtin.bitcast[u64](LAYOUT_I64_MAX),
+        )
+        if !step.ok {
+            return Err(DirectError.InvalidCbpir("array stride overflow"))
+        }
+        return Ok(builtin.bitcast[i64](step.next_offset))
+    }
     let rem = value % align
     if rem == 0 { return Ok(value) }
     let pad = align - rem
@@ -110,6 +130,25 @@ fn checked_align_up(value: i64, align: i64) -> Result[i64, DirectError] {
         return Err(DirectError.InvalidCbpir("array stride overflow"))
     }
     return Ok(value + pad)
+}
+
+/// Validate the canonical `PassId.EncodeCbpir` contract from `stage1.v2.pir.pass_contract`
+/// before accepting wire CBPIR blobs into the Direct Native lowering pipeline.
+pub fn verify_cbpir_wire_contract() -> Result[void, DirectError] {
+    let contracts = standard_pass_contracts()
+    for i in 0..contracts.len() {
+        let c = contracts[i].clone()
+        if c.id == PassId.EncodeCbpir {
+            validate_contract(c.clone()) catch {
+                return Err(DirectError.InvalidCbpir("non-canonical EncodeCbpir pass contract"))
+            }
+            if (c.provided_invariants & FACT_WIRE_ENCODING_VALID) == 0 {
+                return Err(DirectError.InvalidCbpir("EncodeCbpir contract missing FACT_WIRE_ENCODING_VALID"))
+            }
+            return Ok(void)
+        }
+    }
+    return Err(DirectError.InvalidCbpir("missing canonical EncodeCbpir pass contract"))
 }
 
 fn aggregate_layout(size: i64, alignment: i64) -> DirectTypeLayout {
@@ -229,7 +268,10 @@ impl CbpirCursor {
 
         let mut offs: [14]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         let mut cnts: [14]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        let mut expected_off: i64 = CBPIR_PAYLOAD_OFFSET
+        let mut vcur = Cursor {
+            pos: builtin.bitcast[u64](CBPIR_PAYLOAD_OFFSET),
+            limit: builtin.bitcast[u64](size),
+        }
         for i in 0..14 {
             let at = CBPIR_HDR_SIZE + i * CBPIR_DIR_SIZE
             let kind = raw_u32(base, at + CBPIR_DIR_OFF_KIND)
@@ -238,22 +280,22 @@ impl CbpirCursor {
             let cnt_u64 = raw_u64(base, at + CBPIR_DIR_OFF_COUNT)
             let want_stride = cbpir_section_stride(i)
             if u32_to_i64(kind) != i + 1 || u32_to_i64(stride) != want_stride ||
-                off_u64 != builtin.bitcast[u64](expected_off) {
+                off_u64 != vcur.pos {
                 return Err(DirectError.InvalidCbpir("bad section dir entry " + fmt_i64(i + 1)))
             }
-            if cnt_u64 > builtin.bitcast[u64]((size - expected_off) / want_stride) {
+            let taken = take(vcur, cnt_u64, builtin.bitcast[u64](want_stride))
+            if !taken.ok {
                 return Err(DirectError.InvalidCbpir("section overflows blob"))
             }
-            let cnt = builtin.bitcast[i64](cnt_u64)
-            offs[i] = expected_off
-            cnts[i] = cnt
-            let end = expected_off + cnt * want_stride
-            expected_off = align_up(end, 8)
-            if expected_off > size {
+            offs[i] = builtin.bitcast[i64](vcur.pos)
+            cnts[i] = builtin.bitcast[i64](cnt_u64)
+            let aligned = align8(Cursor { pos: taken.next, limit: vcur.limit })
+            if !aligned.ok {
                 return Err(DirectError.InvalidCbpir("aligned section overflows blob"))
             }
+            vcur.pos = aligned.next
         }
-        if expected_off != size {
+        if !at_end(vcur) {
             return Err(DirectError.InvalidCbpir("trailing bytes after final section"))
         }
 
@@ -303,7 +345,12 @@ impl CbpirCursor {
     pub fn read_u64(self, off: i64) -> u64 { return raw_u64(self.base, off) }
 
     pub fn slice_str(self, str_off: i64, str_len: i64) -> Result[String, DirectError] {
-        if str_off < 0 || str_len < 0 || str_off > self.strtab_len || str_len > self.strtab_len - str_off {
+        if str_off < 0 || str_len < 0 ||
+            !subslice(
+                cursor_new(builtin.bitcast[u64](self.strtab_len)),
+                builtin.bitcast[u64](str_off),
+                builtin.bitcast[u64](str_len),
+            ).ok {
             return Err(DirectError.InvalidCbpir("string slice out of strtab bounds"))
         }
         if str_len == 0 { return Ok("") }
@@ -332,10 +379,76 @@ impl CbpirCursor {
         let at = self.syms_off + idx * CBPIR_SYM_SIZE
         let off = u32_to_i64(raw_u32(self.base, at + CBPIR_SYM_OFF_STR_OFF))
         let len = u32_to_i64(raw_u32(self.base, at + CBPIR_SYM_OFF_STR_LEN))
-        if off < 0 || len < 0 || off > self.strtab_len || len > self.strtab_len - off {
+        if off < 0 || len < 0 ||
+            !subslice(
+                cursor_new(builtin.bitcast[u64](self.strtab_len)),
+                builtin.bitcast[u64](off),
+                builtin.bitcast[u64](len),
+            ).ok {
             return Err(DirectError.InvalidCbpir("string slice out of strtab bounds"))
         }
         return Ok((self.strtab_off + off, len))
+    }
+
+    /// Project a live `CbpirCursor` into a deterministic `CguPlanEntry` (`stage1.v2.pir.cgu_plan_summary`)
+    /// with separated ABI and body digests via `stage1.v2.pir.def_pir.FramedHasher`.
+    pub fn build_cgu_plan_entry(self, cgu_id: u32, pkg_name: String, is_leaf: bool) -> Result[CguPlanEntry, DirectError] {
+        let mut syms = Vec[CguSymbolEntry].with_capacity(self.func_count)
+        let mut export_mask: u64 = 0
+        let mut body_h = FramedHasher.new("kova.direct.cbpir.body.v2")
+        body_h.push_u32(self.module_flags)
+        body_h.push_u64(builtin.lossy_to[u64](self.func_count))
+        body_h.push_u64(builtin.lossy_to[u64](self.pod_count))
+        body_h.push_u64(builtin.lossy_to[u64](self.block_count))
+        body_h.push_u64(builtin.lossy_to[u64](self.inst_count))
+
+        for fi in 0..self.func_count {
+            let fd = self.func_row(fi)?
+            let is_ext = (fd.flags & CBPIR_FN_EXTERN) != 0
+            let name = self.sym_str(fd.name_sym)?
+            let link = self.sym_str(fd.link_sym)?
+            let eff_name = if link != "" { link } else { name }
+            let mut abi_h = FramedHasher.new("kova.direct.fn.abi.v2")
+            abi_h.push_str(eff_name)
+            abi_h.push_u32(fd.ret_type)
+            abi_h.push_u32(fd.params_len)
+            abi_h.push_u32(fd.flags)
+            abi_h.push_u64(fd.effect_mask)
+            let abi_fp = abi_h.finish()
+
+            let mut def_h = FramedHasher.new("kova.direct.fn.def.v2")
+            def_h.push_digest(abi_fp)
+            def_h.push_u32(fd.pod_index)
+            let def_fp = def_h.finish()
+
+            let exported = !is_ext && (fd.export_sym != CBPIR_NONE || fd.pod_index != CBPIR_NONE)
+            if exported && fi < 64 {
+                export_mask |= (1 as u64) << builtin.lossy_to[u64](fi)
+            }
+            body_h.push_digest(def_fp)
+            syms.push(CguSymbolEntry {
+                symbol_name: eff_name,
+                export_flags: fd.flags,
+                abi_fp: abi_fp,
+                def_fp: def_fp,
+                is_exported: exported,
+            })
+        }
+
+        let abi_plan_fp = compute_abi_plan_fp(cgu_id, syms.as_slice(), export_mask)
+        let body_fp = body_h.finish()
+        return Ok(CguPlanEntry {
+            cgu_id: cgu_id,
+            pkg_name: pkg_name,
+            symbol_table: move syms,
+            export_mask: export_mask,
+            abi_plan_fp: abi_plan_fp,
+            body_fp: body_fp,
+            cgu_input_fp: Digest256.zero(),
+            object_cas_key: Digest256.zero(),
+            is_leaf: is_leaf,
+            deps: Vec[u32].new(),
+        })
     }
 
     pub fn sym_eq_ascii(self, sym_id: u32, needle: String) -> Result[bool, DirectError] {

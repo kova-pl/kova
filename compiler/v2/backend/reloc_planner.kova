@@ -25,6 +25,11 @@ import stage1.v2.backend.atom_graph.{
     checked_add_u64, checked_mul_u64, push_u32_le, push_u64_le, read_u32_le,
     validate_atom_graph, write_u32_le, write_u64_le,
 }
+import stage1.v2.verify_cores.ag2_reloc_bounds.{
+    abs_u32_fits, arm64_adrp21_fits, arm64_b26_fits, arm64_page_off12_fits,
+    patch_fits, x64_rel32_fits,
+}
+import stage1.v2.verify_cores.alloc_sizing.{bump_aligned}
 import std.collections.{Vec}
 import x.isa.{
     EncError, fixup_a64_adrp21, fixup_a64_b26, fixup_a64_page_off12,
@@ -484,17 +489,28 @@ fn find_got_entry(entries: []GotEntry, sym_id: u32) -> i64 {
     return -1
 }
 
-fn patch_bytes_u32(mut sec_bytes: Vec[u8], off: i64, val: u32) -> void {
+fn patch_bytes_u32(mut sec_bytes: Vec[u8], off: i64, val: u32) -> Result[void, RelocPlanError] {
+    if off < 0 || !patch_fits(sec_bytes.len() as u64, off as u64, 4) {
+        return Err(RelocPlanError.Overflow)
+    }
     let s = sec_bytes.as_mut_slice()
     write_u32_le(s, off, val)
+    return Ok(void)
 }
 
-fn patch_bytes_u64(mut sec_bytes: Vec[u8], off: i64, val: u64) -> void {
+fn patch_bytes_u64(mut sec_bytes: Vec[u8], off: i64, val: u64) -> Result[void, RelocPlanError] {
+    if off < 0 || !patch_fits(sec_bytes.len() as u64, off as u64, 8) {
+        return Err(RelocPlanError.Overflow)
+    }
     let s = sec_bytes.as_mut_slice()
     write_u64_le(s, off, val)
+    return Ok(void)
 }
 
 fn read_sec_word(sec_bytes: []u8, off: i64) -> Result[u32, RelocPlanError] {
+    if off < 0 || !patch_fits(sec_bytes.len() as u64, off as u64, 4) {
+        return Err(RelocPlanError.Overflow)
+    }
     let w = read_u32_le(sec_bytes, off) catch { return Err(RelocPlanError.Overflow) }
     return Ok(w)
 }
@@ -528,15 +544,14 @@ fn patch_owning_u32(
     mut got_bytes: Vec[u8],
     mut data_bytes: Vec[u8],
 ) -> Result[void, RelocPlanError] {
-    match sec {
+    return match sec {
         ExecSectionKind.Text => patch_bytes_u32(text_bytes, off, val),
         ExecSectionKind.StubIsland => patch_bytes_u32(stub_bytes, off, val),
         ExecSectionKind.Rodata => patch_bytes_u32(rodata_bytes, off, val),
         ExecSectionKind.Got => patch_bytes_u32(got_bytes, off, val),
         ExecSectionKind.Data => patch_bytes_u32(data_bytes, off, val),
-        _ => { return Err(RelocPlanError.UnsupportedReloc) },
+        _ => Err(RelocPlanError.UnsupportedReloc),
     }
-    return Ok(void)
 }
 
 fn patch_owning_u64(
@@ -549,15 +564,14 @@ fn patch_owning_u64(
     mut got_bytes: Vec[u8],
     mut data_bytes: Vec[u8],
 ) -> Result[void, RelocPlanError] {
-    match sec {
+    return match sec {
         ExecSectionKind.Text => patch_bytes_u64(text_bytes, off, val),
         ExecSectionKind.StubIsland => patch_bytes_u64(stub_bytes, off, val),
         ExecSectionKind.Rodata => patch_bytes_u64(rodata_bytes, off, val),
         ExecSectionKind.Got => patch_bytes_u64(got_bytes, off, val),
         ExecSectionKind.Data => patch_bytes_u64(data_bytes, off, val),
-        _ => { return Err(RelocPlanError.UnsupportedReloc) },
+        _ => Err(RelocPlanError.UnsupportedReloc),
     }
-    return Ok(void)
 }
 
 fn is_x64_control_transfer(sec_bytes: []u8, rel_off: i64) -> bool {
@@ -607,21 +621,24 @@ pub fn check_arm64_b26_range(pc_va: u64, target_va: u64) -> Result[bool, RelocPl
     if (delta % 4) != 0 {
         return Err(RelocPlanError.InvalidAlignment)
     }
-    return Ok(delta >= (ARM64_BRANCH26_MIN as i128) && delta <= (ARM64_BRANCH26_MAX as i128))
+    return Ok(arm64_b26_fits(pc_va, target_va))
 }
 
 pub fn check_arm64_adrp_range(pc_va: u64, target_va: u64) -> bool {
     // ADRP always uses architectural 4 KiB pages regardless of OS page size.
-    let pc_page = (pc_va >> 12) as i128
-    let target_page = (target_va >> 12) as i128
-    let page_delta = target_page - pc_page
-    return page_delta >= (ARM64_ADRP_MIN_PAGES as i128) && page_delta <= (ARM64_ADRP_MAX_PAGES as i128)
+    return arm64_adrp21_fits(pc_va, target_va)
 }
 
 pub fn check_x64_rel32_range(pc_va: u64, target_va: u64) -> bool {
-    let next_pc = (pc_va as i128) + 4
-    let delta = (target_va as i128) - next_pc
-    return delta >= (X64_REL32_MIN as i128) && delta <= (X64_REL32_MAX as i128)
+    return x64_rel32_fits(pc_va, target_va)
+}
+
+fn bump_section_size(used: u64, size: u64, alignment: u64) -> Result[u64, RelocPlanError] {
+    let step = bump_aligned(used, 18446744073709551615, size, alignment)
+    if !step.ok {
+        return Err(RelocPlanError.Overflow)
+    }
+    return Ok(step.next_offset)
 }
 
 /// Precompute deterministic section sizes (including worst-case reserved stub
@@ -651,28 +668,22 @@ pub fn compute_section_sizes(g: AtomGraph, cfg: PlannerConfig) -> Result[Section
         let al = effective_align(a.alignment, min_al)
         match sec {
             ExecSectionKind.Text => {
-                let off = align_up_u64(text_sz, al) catch { return Err(RelocPlanError.Overflow) }
-                text_sz = checked_add_u64(off, a.file_size) catch { return Err(RelocPlanError.Overflow) }
+                text_sz = bump_section_size(text_sz, a.file_size, al)?
             },
             ExecSectionKind.StubIsland => {
-                let off = align_up_u64(stub_sz, al) catch { return Err(RelocPlanError.Overflow) }
-                stub_sz = checked_add_u64(off, a.file_size) catch { return Err(RelocPlanError.Overflow) }
+                stub_sz = bump_section_size(stub_sz, a.file_size, al)?
             },
             ExecSectionKind.Rodata => {
-                let off = align_up_u64(rodata_sz, al) catch { return Err(RelocPlanError.Overflow) }
-                rodata_sz = checked_add_u64(off, a.file_size) catch { return Err(RelocPlanError.Overflow) }
+                rodata_sz = bump_section_size(rodata_sz, a.file_size, al)?
             },
             ExecSectionKind.Got => {
-                let off = align_up_u64(got_sz, al) catch { return Err(RelocPlanError.Overflow) }
-                got_sz = checked_add_u64(off, a.file_size) catch { return Err(RelocPlanError.Overflow) }
+                got_sz = bump_section_size(got_sz, a.file_size, al)?
             },
             ExecSectionKind.Data => {
-                let off = align_up_u64(data_sz, al) catch { return Err(RelocPlanError.Overflow) }
-                data_sz = checked_add_u64(off, a.file_size) catch { return Err(RelocPlanError.Overflow) }
+                data_sz = bump_section_size(data_sz, a.file_size, al)?
             },
             ExecSectionKind.Bss => {
-                let off = align_up_u64(bss_sz, al) catch { return Err(RelocPlanError.Overflow) }
-                bss_sz = checked_add_u64(off, a.memory_size) catch { return Err(RelocPlanError.Overflow) }
+                bss_sz = bump_section_size(bss_sz, a.memory_size, al)?
             },
             ExecSectionKind.FunctionSlot => {},
         }
@@ -1056,7 +1067,7 @@ pub fn plan_layout_and_relocs(
         let slot_off_in_got = synthesized_got_base + ((i as u64) * GOT_SLOT_BYTES)
         let slot_va = checked_add_u64(got_base_va, slot_off_in_got) catch { return Err(RelocPlanError.Overflow) }
         let slot_foff = checked_add_u64(got_file_off, slot_off_in_got) catch { return Err(RelocPlanError.Overflow) }
-        patch_bytes_u64(got_bytes, slot_off_in_got as i64, sym_va)
+        patch_bytes_u64(got_bytes, slot_off_in_got as i64, sym_va)?
         got_entries.push(GotEntry {
             slot_id: i as u32,
             target_symbol: sid,
@@ -1186,6 +1197,9 @@ pub fn plan_layout_and_relocs(
                 let shift = fixup_a64_page_off12_shift(word) catch e {
                     return Err(map_enc_err(e, RelocPlanError.InvalidInstruction))
                 }
+                if !arm64_page_off12_fits(target_va, shift as u64) {
+                    return Err(RelocPlanError.InvalidAlignment)
+                }
                 let patched = fixup_a64_page_off12(word, target_va, shift) catch e {
                     return Err(map_enc_err(e, RelocPlanError.InvalidAlignment))
                 }
@@ -1228,6 +1242,9 @@ pub fn plan_layout_and_relocs(
                 } else {
                     let shift = fixup_a64_page_off12_shift(word) catch e {
                         return Err(map_enc_err(e, RelocPlanError.InvalidInstruction))
+                    }
+                    if !arm64_page_off12_fits(got_va, shift as u64) {
+                        return Err(RelocPlanError.InvalidAlignment)
                     }
                     fixup_a64_page_off12(word, got_va, shift) catch e {
                         return Err(map_enc_err(e, RelocPlanError.InvalidAlignment))
@@ -1322,7 +1339,7 @@ pub fn plan_layout_and_relocs(
                     return Err(RelocPlanError.Addr32NbOverflow)
                 }
                 let rva = target_va - cfg.image_base
-                if rva > 4294967295 {
+                if !abs_u32_fits(rva) {
                     return Err(RelocPlanError.Addr32NbOverflow)
                 }
                 let rva32 = rva as u32

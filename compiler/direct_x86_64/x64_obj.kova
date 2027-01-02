@@ -16,7 +16,7 @@ import stage1.direct_common.direct_obj.{
     ObjUnit, ObjUnwindInfo, ObjUnwindOp,
     UNWIND_OP_ALLOC_LARGE, UNWIND_OP_ALLOC_SMALL, UNWIND_OP_PUSH_NONVOL,
     UNWIND_OP_SAVE_NONVOL, UNWIND_OP_SAVE_XMM128, UNWIND_OP_SET_FPREG,
-    obj_sym_is_local, obj_sym_is_weak,
+    obj_sym_is_local, obj_sym_is_weak, obj_validate_slice,
 }
 import stage1.direct_common.direct_types.{DirectError, DirectTarget, u32_to_i64}
 import stage1.opt.coff_x86_64_writer.{
@@ -192,7 +192,7 @@ pub fn translate_win64_ops_to_frame_events(info: ObjUnwindInfo, ops: DomainVec[O
                                            out_events: DomainVec[ObjFrameEvent]) -> Result[void, DirectError] {
     let op_start = u32_to_i64(info.ops_start)
     let op_len = u32_to_i64(info.ops_len)
-    if op_start < 0 || op_len < 0 || op_start > ops.len() || op_len > ops.len() - op_start {
+    if !obj_validate_slice(ops.len(), op_start, op_len) {
         return Err(DirectError.Encode("x64 legacy unwind_ops slice out of bounds"))
     }
     for i in 0..op_len {
@@ -239,7 +239,7 @@ fn is_valid_win64_frame_reg(wreg: u8) -> bool {
 // are filtered BEFORE checking Win64's u8 prologue code_offset limit.
 pub fn translate_frame_events_to_win64_ops(events: DomainVec[ObjFrameEvent], start: i64, count: i64,
                                            out_ops: DomainVec[ObjUnwindOp]) -> Result[void, DirectError] {
-    if start < 0 || count < 0 || start > events.len() || count > events.len() - start {
+    if !obj_validate_slice(events.len(), start, count) {
         return Err(DirectError.Encode("x64 frame_events slice out of bounds"))
     }
     for i in 0..count {
@@ -361,7 +361,7 @@ fn encode_win64_single_unwind_info(
     } else {
         let op_start = u32_to_i64(info.ops_start)
         let op_len = u32_to_i64(info.ops_len)
-        if op_start < 0 || op_len < 0 || op_start > unit.unwind_ops.len() || op_len > unit.unwind_ops.len() - op_start {
+        if !obj_validate_slice(unit.unwind_ops.len(), op_start, op_len) {
             return Err(DirectError.Encode("x64 unwind_ops slice out of bounds"))
         }
         sort_win64_ops_descending(unit.unwind_ops, op_start, op_len, sorted_ops)
@@ -652,6 +652,7 @@ fn destroy_x64_dwarf_functions(fns: DomainVec[DwarfFunction]) {
 
 impl X64ObjEmitter for Elf64X64Emitter {
     fn emit_object(self, unit: ObjUnit, source: String) -> Result[DomainBytes, DirectError] {
+        unit.validate_for_target(DirectTarget.LinuxX86_64)?
         let defs = DomainVec[ElfSymbolEx].new()
         defer defs.drop()
         let externs = DomainVec[ElfExternalEx].new()
@@ -767,6 +768,7 @@ pub struct CoffX64Emitter {}
 
 impl X64ObjEmitter for CoffX64Emitter {
     fn emit_object(self, unit: ObjUnit, _source: String) -> Result[DomainBytes, DirectError] {
+        unit.validate_for_target(DirectTarget.WindowsX86_64)?
         let defs = DomainVec[CoffSymbolDef].new()
         defer defs.drop()
         let externs = DomainVec[String].new()
@@ -859,20 +861,11 @@ struct ComdatOwnedBuf {
 }
 
 fn slice_bytes(src: DomainBytes, begin: i64, end: i64) -> Result[DomainBytes, DirectError] {
-    if begin < 0 || end < begin || end > src.len() {
+    if begin < 0 || end < begin || !obj_validate_slice(src.len(), begin, end - begin) {
         return Err(DirectError.Encode("win64 COMDAT text slice out of bounds"))
     }
-    let out = DomainBytes.owned_with_capacity(end - begin) catch {
+    let out = src.slice_owned(begin, end) catch {
         return Err(DirectError.Encode("oom win64 COMDAT slice"))
-    }
-    let mut i = begin
-    while i < end {
-        let b = src.at(i) ?? 0
-        out.push_byte(b) catch {
-            out.drop()
-            return Err(DirectError.Encode("oom win64 COMDAT slice append"))
-        }
-        i += 1
     }
     return Ok(out)
 }
@@ -1024,6 +1017,7 @@ pub fn emit_win64_coff_comdat_object(
     unit: ObjUnit,
     weak_externals: DomainVec[CoffWeakExternal],
 ) -> Result[DomainBytes, DirectError] {
+    unit.validate_for_target(DirectTarget.WindowsX86_64)?
     let ranges = DomainVec[ComdatFuncRange].new()
     defer ranges.drop()
 
