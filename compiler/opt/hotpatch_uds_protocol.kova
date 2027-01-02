@@ -7,6 +7,7 @@
 package stage1.opt.hotpatch_uds_protocol
 
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.owned.{OwnedDomainBytes, OwnedDomainVec}
 import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at}
 
@@ -64,7 +65,7 @@ fn hotpatch_write(output: DomainBytes, offset: i64, width: i64, mut value: u64) 
 }
 
 fn hotpatch_reply(size: i64) -> Result[DomainBytes, HotpatchError] {
-    let mut output = DomainBytes.try_with_capacity(size) catch { return Err(HotpatchError.OutOfMemory) }
+    let mut output = DomainBytes.owned_with_capacity(size) catch { return Err(HotpatchError.OutOfMemory) }
     output.set_len(size)
     return Ok(output)
 }
@@ -114,27 +115,34 @@ pub fn hotpatch_publish_image(image: DomainBytes, transfer: fn(DomainBytes, bool
     return HotpatchImageResult.Committed
 }
 
+@unique
 pub struct HotpatchRuntime {
-    slabs: DomainVec[HotpatchSlab],
-    slots: DomainVec[HotpatchBinding],
-    exports: DomainBytes,
+    slabs: OwnedDomainVec[HotpatchSlab],
+    slots: OwnedDomainVec[HotpatchBinding],
+    exports: OwnedDomainBytes,
     epoch_value: u64,
     next_slab: u64,
     pending: u64,
 }
 
+fn hotpatch_write_owned(mut output: OwnedDomainBytes, offset: i64, width: i64, mut value: u64) {
+    let mut i = 0
+    while i < width {
+        let _ = output.set(offset + i, builtin.truncate[u8](value & 0xff))
+        value = value >> 8
+        i += 1
+    }
+}
+
 impl HotpatchRuntime {
     pub fn create() -> Result[HotpatchRuntime, HotpatchError] {
-        let Some(slabs) = DomainVec[HotpatchSlab].try_owned_with_capacity(KLHP_MAX_SLABS) else {
+        let Some(slabs) = OwnedDomainVec[HotpatchSlab].try_with_capacity(KLHP_MAX_SLABS) else {
             return Err(HotpatchError.OutOfMemory)
         }
-        let Some(slots) = DomainVec[HotpatchBinding].try_owned_with_capacity(KLHP_MAX_SLOTS) else {
-            slabs.drop()
+        let Some(mut slots) = OwnedDomainVec[HotpatchBinding].try_with_capacity(KLHP_MAX_SLOTS) else {
             return Err(HotpatchError.OutOfMemory)
         }
-        let mut exports = DomainBytes.try_with_capacity(KLHP_MAX_EXPORTS * KLHP_EXPORT) catch {
-            slots.drop()
-            slabs.drop()
+        let exports = OwnedDomainBytes.try_with_capacity(KLHP_MAX_EXPORTS * KLHP_EXPORT) catch {
             return Err(HotpatchError.OutOfMemory)
         }
         let mut i = 0
@@ -143,20 +151,17 @@ impl HotpatchRuntime {
             i += 1
         }
         return Ok(HotpatchRuntime {
-            slabs: slabs, slots: slots, exports: exports, epoch_value: 0, next_slab: 1, pending: 0,
+            slabs: move slabs, slots: move slots, exports: move exports, epoch_value: 0, next_slab: 1, pending: 0,
         })
     }
 
-    pub fn destroy(self) {
-        let exports = self.exports
-        let slots = self.slots
-        let slabs = self.slabs
-        exports.drop()
-        slots.drop()
-        slabs.drop()
+    pub fn destroy(mut self) {
+        self.exports.clear()
+        self.slots.clear()
+        self.slabs.clear()
     }
 
-    pub fn register_export(self, name: String, addr: u64) -> bool {
+    pub fn register_export(mut self, name: String, addr: u64) -> bool {
         let start = self.exports.len()
         if name.len() == 0 || name.len() >= 64 || addr == 0 || start == KLHP_MAX_EXPORTS * KLHP_EXPORT {
             return false
@@ -169,10 +174,10 @@ impl HotpatchRuntime {
         self.exports.set_len(start + KLHP_EXPORT)
         i = 0
         while i < name.len() {
-            hotpatch_write(self.exports, start + i, 1, builtin.lossy_to[u64](byte_at(name, i)))
+            hotpatch_write_owned(mut self.exports, start + i, 1, builtin.lossy_to[u64](byte_at(name, i)))
             i += 1
         }
-        hotpatch_write(self.exports, start + 64, 8, addr)
+        hotpatch_write_owned(mut self.exports, start + 64, 8, addr)
         return true
     }
 
@@ -195,7 +200,7 @@ impl HotpatchRuntime {
     }
 
     // The caller holds this pin through the last use of the entry and releases it once.
-    pub fn pin(self, slot: i64) -> Option[HotpatchBinding] {
+    pub fn pin(mut self, slot: i64) -> Option[HotpatchBinding] {
         let Some(bind) = self.binding(slot) else { return None }
         let index = self.slab_index(bind.slab_id)
         let mut slab = self.slabs.index_get(index)
@@ -205,7 +210,7 @@ impl HotpatchRuntime {
         return Some(bind)
     }
 
-    pub fn release(self, slab_id: u64) -> bool {
+    pub fn release(mut self, slab_id: u64) -> bool {
         let index = self.slab_index(slab_id)
         let Some(mut slab) = self.slabs.get(index) else { return false }
         if slab.pins == 0 { return false }
@@ -215,7 +220,7 @@ impl HotpatchRuntime {
         return true
     }
 
-    fn reclaim(self, slab_id: u64) -> bool {
+    fn reclaim(mut self, slab_id: u64) -> bool {
         let index = self.slab_index(slab_id)
         let Some(slab) = self.slabs.get(index) else { return false }
         if slab.current || slab.pins != 0 || slab_id == self.pending { return false }
@@ -234,9 +239,12 @@ impl HotpatchRuntime {
         let output = hotpatch_reply(4 + size)?
         output.set_len(4)
         hotpatch_write(output, 0, 4, builtin.lossy_to[u64](size / KLHP_EXPORT))
-        output.append_bytes(self.exports) catch {
-            output.drop()
-            return Err(HotpatchError.OutOfMemory)
+        for i in 0..size {
+            let b = self.exports.at(i) ?? 0
+            output.push_byte(b) catch {
+                output.drop()
+                return Err(HotpatchError.OutOfMemory)
+            }
         }
         return Ok(output)
     }
@@ -366,6 +374,12 @@ impl HotpatchRuntime {
         }
         self.disconnect()
         return Err(HotpatchError.InvalidFrame)
+    }
+}
+
+impl Drop for HotpatchRuntime {
+    fn drop(move self) -> void {
+        let HotpatchRuntime { slabs: move slabs, slots: move slots, exports: move exports, .. } = move self
     }
 }
 

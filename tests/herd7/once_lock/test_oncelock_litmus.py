@@ -171,27 +171,25 @@ class OnceLockLitmusTests(unittest.TestCase):
     def test_manifest_maps_exact_source_symbols(self):
         self.assertEqual(self.manifest["basis"]["commit"], "cb700b519")
         mapped = self.manifest["sourceMap"]
-        for key, symbol, line in [
-            ("publish", "publish", 108),
-            ("is_initialized", "is_initialized", 38),
-            ("readPath", "with_get", 85),
-        ]:
-            self.assertIn(symbol, mapped[key]["symbol"])
-            self.assertEqual(mapped[key]["line"], line)
-        self.assertIn("fn publish", self.source[107])
-        self.assertIn("fn is_initialized", self.source[37])
-        self.assertIn("fn with_get", self.source[84])
-        self.assertIn("self.slot.write", self.source[108])
-        self.assertIn(".Release", self.source[109])
-        self.assertIn(".Acquire", self.source[38])
-        self.assertIn("self.slot.pointer()", self.source[86])
-        self.assertIn("f(*storage)", self.source[87])
+        def check(section, field, text):
+            self.assertIn(text, self.source[mapped[section][field] - 1])
+
+        check("publish", "line", "fn publish")
+        check("publish", "payloadWriteLine", "*storage = move value")
+        check("publish", "stateStoreLine", "atomic_store_i64(unsafe { self.word() }, INIT, .Release)")
+        self.assertLess(mapped["publish"]["payloadWriteLine"], mapped["publish"]["stateStoreLine"])
+        check("is_initialized", "line", "fn is_initialized")
+        check("is_initialized", "loadLine", "atomic_load_i64(self.word(), .Acquire) } == INIT")
+        check("is_initialized", "pubWrapperLine", "pub fn is_initialized")
+        check("readPath", "line", "fn with_get")
+        check("readPath", "initializedGuardLine", "if !self.is_initialized() { return None }")
+        check("readPath", "payloadReadLine", "f(*storage)")
+        check("readPath", "acquiredPathLine", "f(*storage)")
+        self.assertLess(mapped["readPath"]["initializedGuardLine"], mapped["readPath"]["payloadReadLine"])
+        claim = mapped["related"]["claim"]
+        self.assertIn("atomic_load_i64(word, .Acquire)", self.source[claim["stateLoadLine"] - 1])
 
     def test_manifest_specs_version_and_unchecked_scope(self):
-        self.assertEqual(self.manifest["sourceMap"]["publish"]["payloadWriteLine"], 109)
-        self.assertEqual(self.manifest["sourceMap"]["publish"]["stateStoreLine"], 110)
-        self.assertEqual(self.manifest["sourceMap"]["is_initialized"]["loadLine"], 39)
-        self.assertEqual(self.manifest["sourceMap"]["readPath"]["payloadReadLine"], 88)
         self.assertIn("slotReuse", self.manifest["uncovered"])
         self.assertIn("dropDestruction", self.manifest["uncovered"])
         self.assertIn("dataRaces", self.manifest["uncovered"])
@@ -309,7 +307,7 @@ def run_herd7_live(executable):
                 [executable, str(HERE / case["file"])],
                 capture_output=True,
                 text=True,
-                cwd=td,
+                cwd=td, encoding="utf-8",
             )
         if result.returncode != 0:
             raise AssertionError("%s failed: %s" % (case["name"], result.stderr.strip()))

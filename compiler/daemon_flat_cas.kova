@@ -88,12 +88,12 @@ fn flat_cas_find(store: FlatCasStore, key: String) -> i64 {
     return -1
 }
 
-fn flat_cas_oldest(store: FlatCasStore) -> i64 {
-    if store.slots.is_empty() { return -1 }
-    let mut oldest: i64 = 0
-    let mut i: i64 = 1
+fn flat_cas_oldest_except(store: FlatCasStore, skip: i64) -> i64 {
+    let mut oldest: i64 = -1
+    let mut i: i64 = 0
     while i < store.slots.len() {
-        if store.slots.index_get(i).last_used < store.slots.index_get(oldest).last_used {
+        if i != skip &&
+            (oldest < 0 || store.slots.index_get(i).last_used < store.slots.index_get(oldest).last_used) {
             oldest = i
         }
         i += 1
@@ -101,8 +101,8 @@ fn flat_cas_oldest(store: FlatCasStore) -> i64 {
     return oldest
 }
 
-fn flat_cas_evict_one(store: FlatCasStore) -> bool {
-    let index = flat_cas_oldest(store)
+fn flat_cas_evict_one_except(store: FlatCasStore, skip: i64) -> bool {
+    let index = flat_cas_oldest_except(store, skip)
     if index < 0 { return false }
     let mut slots = store.slots
     let Some(move victim) = slots.remove(index) else { return false }
@@ -170,45 +170,44 @@ pub fn flat_cas_store_contains(store: FlatCasStore, key: String) -> bool {
 pub fn flat_cas_store_put(store: FlatCasStore, key: String, blob: DomainBytes) -> bool {
     let mut counts = flat_cas_counters(store)
     counts.puts += 1
-    if counts.bytes_limit <= 0 || blob.len() > counts.bytes_limit / 4 {
+    let incoming_size = blob.len()
+    if counts.bytes_limit <= 0 || incoming_size > counts.bytes_limit / 4 {
         flat_cas_set_counters(store, counts)
         return false
     }
-    let copy = blob.slice_owned(0, blob.len()) catch {
+    let copy = blob.slice_owned(0, incoming_size) catch {
         flat_cas_set_counters(store, counts)
         return false
     }
     let size = copy.len()
-    let existing = flat_cas_find(store, key)
+    let mut existing = flat_cas_find(store, key)
+    let mut reclaimed: i64 = 0
+    if existing >= 0 { reclaimed = store.slots.index_get(existing).blob.len() }
+    while counts.bytes_used - reclaimed + size > counts.bytes_limit {
+        flat_cas_set_counters(store, counts)
+        if !flat_cas_evict_one_except(store, existing) {
+            copy.drop()
+            return false
+        }
+        counts = flat_cas_counters(store)
+        if existing >= 0 { existing = flat_cas_find(store, key) }
+    }
+    let mut slots = store.slots
     if existing >= 0 {
-        let mut slots = store.slots
         let Some(move old) = slots.remove(existing) else {
             copy.drop()
             flat_cas_set_counters(store, counts)
             return false
         }
-        let old_size = old.blob.len()
+        counts.bytes_used -= old.blob.len()
         let old_key = old.key
-        counts.bytes_used -= old_size
         old.blob.drop()
         counts.stamp += 1
-        let updated = FlatCasEntry { key: old_key, blob: copy, last_used: counts.stamp }
-        counts.bytes_used += size
-        slots.push(updated)
-        flat_cas_set_counters(store, counts)
-        return true
+        slots.push(FlatCasEntry { key: old_key, blob: copy, last_used: counts.stamp })
+    } else {
+        counts.stamp += 1
+        slots.push(FlatCasEntry { key: copy_string(key), blob: copy, last_used: counts.stamp })
     }
-    while counts.bytes_used + size > counts.bytes_limit {
-        flat_cas_set_counters(store, counts)
-        if !flat_cas_evict_one(store) {
-            copy.drop()
-            return false
-        }
-        counts = flat_cas_counters(store)
-    }
-    counts.stamp += 1
-    let mut slots = store.slots
-    slots.push(FlatCasEntry { key: copy_string(key), blob: copy, last_used: counts.stamp })
     counts.bytes_used += size
     flat_cas_set_counters(store, counts)
     return true
@@ -232,30 +231,17 @@ pub fn flat_cas_store_clear(store: FlatCasStore) {
     flat_cas_set_counters(store, counts)
 }
 
-// Compatibility wrappers. Daemon query paths use FlatCasStore so ownership is
-// explicit and survives workspace dehydration without a mutable module global.
-pub fn flat_cas_global_get(key: String) -> Option[DomainBytes] {
-    let _ = key
-    return None
-}
-
-pub fn flat_cas_global_put(key: String, blob: DomainBytes) -> bool {
-    let _ = key
-    let _ = blob
-    return false
-}
-
+// Compatibility wrappers (live daemon artifacts use stage1.v2.mem.artifact_store).
+pub fn flat_cas_global_get(_key: String) -> Option[DomainBytes] { return None }
+pub fn flat_cas_global_put(_key: String, _blob: DomainBytes) -> bool { return false }
 pub fn flat_cas_global_stats() -> FlatCasStats {
     return FlatCasStats { entries: 0, bytes_used: 0, bytes_limit: flat_cas_limit(),
         hits: 0, misses: 0, puts: 0, evictions: 0 }
 }
+pub fn flat_cas_global_clear() {}
 
-pub fn flat_cas_global_clear() {
-}
-
-pub fn flat_cas_read_or_load_disk(disk_cache: BuildCas, key: String,
+pub fn flat_cas_read_or_load_disk(disk_cache: BuildCas, _key: String,
                                   disk_digest: String) -> Option[DomainBytes] {
-    let _ = key
     let loaded = build_cas_get(disk_cache, disk_digest) catch { return None }
     let Some(move bytes) = loaded else { return None }
     let result = bytes.slice_owned(0, bytes.len()) catch { bytes.drop(); return None }

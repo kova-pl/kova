@@ -7,7 +7,7 @@ import obs_protocol.{OBS_WIRE_HEADER_SIZE, OBS_WIRE_MAX_PAYLOAD, ObsStubFrameHea
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.rand.{Csprng}
-import std.text.{byte_at, byte_len, byte_slice}
+import std.text.{byte_at, byte_len, byte_slice, contains}
 
 pub const OBS_OK: i64 = 0
 pub const OBS_PARTIAL: i64 = 1
@@ -45,7 +45,7 @@ pub fn obs_uds_exchange(directory: i32, name: String, mut identity: Bytes, mut r
     reply.set_len(builtin.lossy_to[i64](size)); return Some(move reply)
 }
 pub struct ObsFrame { pub opcode: i64, pub flags: u32, pub request_id: u64, pub status: i64, pub payload: Bytes, }
-fn obs_read_le(bytes: []u8, offset: i64, width: i64) -> u64 {
+pub fn obs_read_le(bytes: []u8, offset: i64, width: i64) -> u64 {
     let mut result: u64 = 0; let mut i = width
     while i > 0 {
         i -= 1
@@ -55,7 +55,8 @@ fn obs_read_le(bytes: []u8, offset: i64, width: i64) -> u64 {
     }
     return result
 }
-fn obs_write_le(mut bytes: Bytes, offset: i64, width: i64, mut value: u64) -> bool {
+pub fn obs_write_le(mut bytes: Bytes, offset: i64, width: i64, input: u64) -> bool {
+    let mut value = input
     let mut i = 0
     while i < width {
         bytes.set(offset + i, builtin.truncate[u8](value)) catch { return false }; value = value >> 8; i += 1
@@ -324,18 +325,20 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
     let mut slice = ObsSlice { envelope: obs_envelope(mut e, status, missing, 0, lease), lease: lease, tag: tag, deadline: deadline,
         history_gap: e.dropped != 0 || e.ring_gap, edges: Vec[String].new(), entities: Vec[String].new(), correlated: Vec[String].new(), state: move state }
     for entity in e.entities.as_slice() { slice.entities.push(obs_entity_json(entity, true)) }
-    // Clone before sorting: callers retain their original capture, while the
-    // slice freezes public JSON rows and coverage for every later page.
-    let mut events = e.events.clone()
+    // Sort a private snapshot. Stage-0 cannot dispatch generic Clone for ObsEvent.
+    let mut events = Vec[ObsEvent].with_capacity(e.events.len())
+    for event in e.events.as_slice() { events.push(event) }
     defer events.drop()
     obs_sort_events(mut events); let mut proved = Vec[bool].new()
     defer proved.drop()
     for _ in events.as_slice() { proved.push(false) }
+    let mut edge_limit_hit = false
     for i in 0..events.len() {
         let event = events.index_get(i)
         if !obs_valid_peer(event) { continue }
         if (event.kind == 256 || event.kind == 257) && event.tag == tag &&
             (event.entity != event.peer || event.generation != event.peer_generation) {
+            if slice.edges.len() >= 1024 { edge_limit_hit = true; break }
             let kind = if event.kind == 256 { "task_handoff" } else { "task_scope" }
             slice.edges.push("{\"kind\":" + obs_agent_quote(kind) + ",\"from\":" + obs_event_json(event) +
                 f",\"to\":{{\"entity_id\":{event.peer},\"generation\":{event.peer_generation}}}}}")
@@ -376,6 +379,7 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
             let start = events.index_get(start_index)
             let end = events.index_get(end_index)
             if start.tag == tag && end.tag == tag && start.time <= end.time {
+                if slice.edges.len() >= 1024 { edge_limit_hit = true; break }
                 slice.edges.push(f"{{\"kind\":\"io_token_match\",\"token_id\":{start.peer},\"token_generation\":{start.peer_generation},\"from\":" +
                     obs_event_json(start) + ",\"to\":" + obs_event_json(end) + "}")
                 let _start = proved.set(start_index, true); let _end = proved.set(end_index, true)
@@ -448,14 +452,16 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
                     let first = if wait.start.time > hold.start.time { wait.start.time } else { hold.start.time }
                     let last = if wait.end_time < hold.end_time { wait.end_time } else { hold.end_time }
                     if first >= last { continue }
-                    if slice.edges.len() == 1024 { slice.envelope = obs_envelope(mut e, OBS_PARTIAL, "causal_edge_limit", 0, lease); return slice }
+                    if slice.edges.len() >= 1024 { edge_limit_hit = true; break }
                     slice.edges.push(f"{{\"kind\":\"lock_overlap\",\"lock_id\":{wait.start.peer},\"lock_generation\":{wait.start.peer_generation},\"overlap_start_mono_ns\":{first},\"overlap_end_mono_ns\":{last},\"from\":" +
                         obs_event_json(hold.start) + ",\"to\":" + obs_event_json(wait.start) + "}")
                     let _a = proved.set(wait.start_index, true); let _b = proved.set(wait.end_index, true)
                     let _c = proved.set(hold.start_index, true); let _d = proved.set(hold.end_index, true)
                 }
+                if edge_limit_hit { break }
             }
         }
+        if edge_limit_hit { break }
         wait_group_start = wait_group_end
         hold_group_start = hold_group_end
     }
@@ -489,6 +495,13 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
             }
         }
     }
+    if edge_limit_hit {
+        if slice.envelope.status == OBS_OK { slice.envelope.status = OBS_PARTIAL }
+        if !contains(slice.envelope.missing, "\"causal_edge_limit\"") {
+            slice.envelope.missing = slice.envelope.missing +
+                (if slice.envelope.missing == "" { "" } else { "," }) + "\"causal_edge_limit\""
+        }
+    }
     return slice
 }
 fn obs_slice_json(mut slice: ObsSlice, offset: i64, count: i64) -> String {
@@ -497,9 +510,9 @@ fn obs_slice_json(mut slice: ObsSlice, offset: i64, count: i64) -> String {
     defer entities.drop()
     defer samples.drop()
     for i in offset..offset + count {
-        if i < slice.edges.len() { edges.push(slice.edges.index_get(i)) }
-        else if i < slice.edges.len() + slice.entities.len() { entities.push(slice.entities.index_get(i - slice.edges.len())) }
-        else { samples.push(slice.correlated.index_get(i - slice.edges.len() - slice.entities.len())) }
+        if i < slice.edges.len() { edges.push(slice.edges.as_slice()[i]) }
+        else if i < slice.edges.len() + slice.entities.len() { entities.push(slice.entities.as_slice()[i - slice.edges.len()]) }
+        else { samples.push(slice.correlated.as_slice()[i - slice.edges.len() - slice.entities.len()]) }
     }
     return f"{{\"history_gap\":{slice.history_gap},\"causal_edges\":" + obs_array(edges.as_slice(), 0, edges.len()) +
         (if slice.entities.is_empty() { "" } else { ",\"entities\":" + obs_array(entities.as_slice(), 0, entities.len()) }) +
@@ -508,7 +521,7 @@ fn obs_slice_json(mut slice: ObsSlice, offset: i64, count: i64) -> String {
 
 // Caller supplies monotonic nanoseconds in the lease deadline's clock domain.
 pub fn obs_slice_page(mut slice: ObsSlice, lease: u64, tag: u64, budget: i64, cursor: String, now: u64) -> ObsResponse {
-    let mut state = slice.state.index_get(0)
+    let mut state = slice.state.as_slice()[0]
     if budget <= 0 { return obs_empty_response(OBS_DENIED) }
     if lease == 0 || tag == 0 { return obs_failure(slice.envelope.build_id, OBS_BAD_REQUEST, budget, "lease_or_tag") }
     if lease != slice.lease || tag != slice.tag { return obs_failure(slice.envelope.build_id, OBS_DENIED, budget, "cursor") }
@@ -557,9 +570,9 @@ struct ObsCapture { lease: u64, evidence: ObsEvidence, }
 pub struct ObsClient {
     auth: Bytes,
     build_id: String,
-    exchange: fn([]u8) -> Option[Bytes],
+    exchange: mut fn([]u8) -> Option[Bytes],
     clock: fn() -> u64,
-    audit: fn(String) -> bool,
+    audit: mut fn(String) -> bool,
     sequence: Vec[u64],
     leases: Vec[ObsLease],
     slices: Vec[ObsSlice],
@@ -574,10 +587,10 @@ fn obs_hex(bytes: []u8, count: i64) -> String {
     }
     return out
 }
-pub fn obs_client(mut auth: Bytes, exchange: fn([]u8) -> Option[Bytes], clock: fn() -> u64, audit: fn(String) -> bool) -> Option[ObsClient] {
+pub fn obs_client(mut auth: Bytes, move exchange: mut fn([]u8) -> Option[Bytes], clock: fn() -> u64, move audit: mut fn(String) -> bool) -> Option[ObsClient] {
     if auth.len() != 64 { return None }
     let copy = auth.slice_copy(0, 64) catch { return None }; let mut sequence = Vec[u64].new(); sequence.push(0)
-    return Some(ObsClient { auth: move copy, build_id: obs_hex(auth.as_slice(), 32), exchange: exchange, clock: clock, audit: audit,
+    return Some(ObsClient { auth: move copy, build_id: obs_hex(auth.as_slice(), 32), exchange: move exchange, clock: clock, audit: move audit,
         sequence: move sequence, leases: Vec[ObsLease].new(), slices: Vec[ObsSlice].new(), captures: Vec[ObsCapture].new() })
 }
 fn obs_client_args(mut client: ObsClient, extra: i64) -> Option[Bytes] {

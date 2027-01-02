@@ -129,6 +129,26 @@ pub fn result() -> i64 {
         self.write("src/main.kova", main)
         return upstream, main
 
+    def test_emit_obj_with_unused_sysroot_package(self):
+        # Hydration assigns an ID before the entry, but the DAG skips this package.
+        provider = self.write("unused.kova", "package std.unused\npub fn value() -> i64 { return 42 }\n")
+        bundle = self.work / "std.sysroot"
+        self.run_command(self.compiler, "sysroot", "build", "--strict", "-o", bundle, provider)
+        provider.unlink()
+        env = dict(self.env, KOVA_STD_SYSROOT=str(bundle), KOVA_ZERO_KIR_TRACE="1")
+        # A silently ignored archive would give the same one-package trace.
+        probe = self.write("probe.kova", "package probe\nimport std.unused as u\n"
+                           "fn main() -> i64 { return u.value() }\n")
+        self.run_command(self.compiler, "check", probe, env=dict(env, KOVA_QUERY_CHECK="1"))
+        entry = self.write("src/main.kova", "package app\nfn main() -> i64 { return 0 }\n")
+        obj = self.work / "main.o"
+        for expected in ("recomputed=1 green=0 cas_hits=0 cas_misses=1",
+                         "recomputed=0 green=1 cas_hits=1 cas_misses=0"):
+            obj.unlink(missing_ok=True)
+            result = self.run_command(self.compiler, "build", entry, "--emit-obj", "-o", obj, env=env)
+            self.assertGreater(obj.stat().st_size, 0)
+            self.assertIn(f"[zero-kir] cmd=build pkgs=1 {expected}", result.stderr)
+
     def test_cross_worktree_private_edit_and_sibling_addition(self):
         upstream, main = self.graph()
         self.run_command("git", "init", "-q")

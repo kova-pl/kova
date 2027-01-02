@@ -1,0 +1,592 @@
+//! KOV-2172: Immutable, cycle-checked, deterministic workspace package graph.
+//!
+//! Package IDs are canonical zero-based indices assigned after sorting package
+//! names. Dependency edges are explicit, deduplicated, and sorted by canonical
+//! IDs. Construction performs no mutation of global state.
+package stage1.workspace.graph
+
+import stage1.runtime_abi.{str_len, str_at, buf_new, buf_push_str, buf_as_str, buf_free}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import std.json.{JsonBuilder}
+import std.fmt.{fmt_i64}
+import std.text.{copy_string}
+
+pub const WORKSPACE_GRAPH_SCHEMA: String = "kova.workspace.graph.v1"
+pub const WORKSPACE_GRAPH_MAX_PACKAGES: i64 = 4096
+
+pub struct WorkspacePackageSpec {
+    pub name: String,
+    pub root: String = "",
+    pub version: String = "",
+    pub dependencies: DomainVec[String],
+}
+
+pub fn workspace_package_spec(name: String, root: String, version: String) -> WorkspacePackageSpec {
+    return WorkspacePackageSpec {
+        name: name,
+        root: root,
+        version: version,
+        dependencies: DomainVec[String].new(),
+    }
+}
+
+pub fn workspace_package_depend(mut spec: WorkspacePackageSpec, dependency: String) -> void {
+    spec.dependencies.push(dependency)
+}
+
+pub fn workspace_package_spec_destroy(spec: WorkspacePackageSpec) -> void {
+    spec.dependencies.drop()
+}
+
+pub struct WorkspacePackage {
+    pub id: u32,
+    pub package_id: String,
+    pub name: String,
+    pub root: String,
+    pub version: String,
+    dependencies: DomainVec[u32],
+}
+
+pub struct WorkspaceEdge {
+    pub from: u32,
+    pub to: u32,
+}
+
+pub struct WorkspaceGraph {
+    pub schema: String,
+    packages: DomainVec[WorkspacePackage],
+    edges: DomainVec[WorkspaceEdge],
+    topo_order: DomainVec[u32],
+}
+
+pub struct WorkspaceGraphError {
+    pub code: String,
+    pub message: String,
+    pub cycle_ids: DomainVec[u32],
+    pub cycle_path: DomainVec[String],
+    pub package_name: String = "",
+    pub dependency_name: String = "",
+}
+
+impl WorkspaceGraphError {
+    pub fn destroy(self) -> void {
+        self.cycle_ids.drop()
+        self.cycle_path.drop()
+    }
+}
+
+pub fn workspace_package_unknown() -> u32 {
+    return 4294967295
+}
+
+fn ws_u32(value: i64) -> u32 {
+    return builtin.truncate[u32](value)
+}
+
+fn ws_i64(value: u32) -> i64 {
+    return builtin.to[i64](value)
+}
+
+fn ws_str_less(left: String, right: String) -> bool {
+    let left_len = str_len(left)
+    let right_len = str_len(right)
+    let limit = if left_len < right_len { left_len } else { right_len }
+    let mut index: i64 = 0
+    while index < limit {
+        let a = str_at(left, index)
+        let b = str_at(right, index)
+        if a != b { return a < b }
+        index += 1
+    }
+    return left_len < right_len
+}
+
+fn ws_insert_sorted_u32(mut values: DomainVec[u32], value: u32) -> void {
+    let count = values.len()
+    let mut insert_at = count
+    let mut index: i64 = 0
+    while index < count {
+        let existing = values.index_get(index)
+        if value == existing { return }
+        if value < existing {
+            insert_at = index
+            break
+        }
+        index += 1
+    }
+    values.push(value)
+    let mut cursor = count
+    while cursor > insert_at {
+        values.index_set(cursor, values.index_get(cursor - 1))
+        cursor -= 1
+    }
+    values.index_set(insert_at, value)
+}
+
+pub fn workspace_canonical_package_id(name: String, version: String) -> String {
+    if version == "" { return name }
+    return name + "@" + version
+}
+
+fn ws_graph_error_plain(code: String, message: String) -> WorkspaceGraphError {
+    return WorkspaceGraphError {
+        code: code,
+        message: message,
+        cycle_ids: DomainVec[u32].new(),
+        cycle_path: DomainVec[String].new(),
+        package_name: "",
+        dependency_name: "",
+    }
+}
+
+fn ws_destroy_packages(packages: DomainVec[WorkspacePackage]) -> void {
+    let mut index: i64 = 0
+    while index < packages.len() {
+        packages.index_get(index).dependencies.drop()
+        index += 1
+    }
+    packages.drop()
+}
+
+fn ws_find_cycle(packages: DomainVec[WorkspacePackage]) -> DomainVec[u32] {
+    let count = packages.len()
+    let color = DomainVec[i64].with_capacity(count)
+    let stack_nodes = DomainVec[u32].with_capacity(64)
+    let stack_edge = DomainVec[i64].with_capacity(64)
+    defer {
+        color.drop()
+        stack_nodes.drop()
+        stack_edge.drop()
+    }
+    let mut i: i64 = 0
+    while i < count {
+        color.push(0)
+        i += 1
+    }
+    let mut start: i64 = 0
+    while start < count {
+        if color.index_get(start) != 0 {
+            start += 1
+            continue
+        }
+        stack_nodes.clear()
+        stack_edge.clear()
+        stack_nodes.push(ws_u32(start))
+        stack_edge.push(0)
+        let mut cm = color
+        cm.index_set(start, 1)
+        while stack_nodes.len() > 0 {
+            let top = stack_nodes.len() - 1
+            let node = stack_nodes.index_get(top)
+            let node_index = ws_i64(node)
+            let dependencies = packages.index_get(node_index).dependencies
+            let edge_index = stack_edge.index_get(top)
+            if edge_index < dependencies.len() {
+                let mut sem = stack_edge
+                sem.index_set(top, edge_index + 1)
+                let next = dependencies.index_get(edge_index)
+                let next_index = ws_i64(next)
+                let state = color.index_get(next_index)
+                if state == 1 {
+                    let cycle = DomainVec[u32].with_capacity(top + 2)
+                    let mut from: i64 = 0
+                    while from < stack_nodes.len() && stack_nodes.index_get(from) != next {
+                        from += 1
+                    }
+                    let mut cursor = from
+                    while cursor < stack_nodes.len() {
+                        cycle.push(stack_nodes.index_get(cursor))
+                        cursor += 1
+                    }
+                    cycle.push(next)
+                    return cycle
+                }
+                if state == 0 {
+                    cm.index_set(next_index, 1)
+                    stack_nodes.push(next)
+                    stack_edge.push(0)
+                }
+            } else {
+                cm.index_set(node_index, 2)
+                let _ = stack_nodes.pop()
+                let _ = stack_edge.pop()
+            }
+        }
+        start += 1
+    }
+    return DomainVec[u32].new()
+}
+
+fn ws_cycle_message(names: DomainVec[String]) -> String {
+    let buffer = buf_new()
+    defer buf_free(buffer)
+    buf_push_str(buffer, "workspace package cycle: ")
+    let mut index: i64 = 0
+    while index < names.len() {
+        if index > 0 { buf_push_str(buffer, " -> ") }
+        buf_push_str(buffer, names.index_get(index))
+        index += 1
+    }
+    return copy_string(buf_as_str(buffer))
+}
+
+fn ws_duplicate_package_error(name: String) -> WorkspaceGraphError {
+    return ws_graph_error_plain("workspace.duplicate_package",
+        "duplicate workspace package `" + name + "`")
+}
+
+fn ws_unknown_dependency_error(package_name: String, dependency_name: String) -> WorkspaceGraphError {
+    return WorkspaceGraphError {
+        code: "workspace.unknown_dependency",
+        message: "workspace package `" + package_name + "` depends on unknown package `" +
+            dependency_name + "`",
+        cycle_ids: DomainVec[u32].new(),
+        cycle_path: DomainVec[String].new(),
+        package_name: package_name,
+        dependency_name: dependency_name,
+    }
+}
+
+pub fn build_workspace_graph(specs: DomainVec[WorkspacePackageSpec]) -> Result[WorkspaceGraph, WorkspaceGraphError] {
+    let count = specs.len()
+    if count > WORKSPACE_GRAPH_MAX_PACKAGES {
+        return Err(ws_graph_error_plain("workspace.package_limit",
+            "workspace package graph exceeds " + fmt_i64(WORKSPACE_GRAPH_MAX_PACKAGES) + " packages"))
+    }
+
+    let by_name = DomainMap[String, i64].with_capacity(count + 1)
+    let mut order = DomainVec[i64].with_capacity(count)
+    let sorted = DomainVec[String].with_capacity(count)
+    defer {
+        by_name.drop()
+        order.drop()
+        sorted.drop()
+    }
+
+    let mut index: i64 = 0
+    while index < count {
+        let name = specs.index_get(index).name
+        if name == "" {
+            return Err(ws_graph_error_plain("workspace.empty_package_name",
+                "workspace package name must not be empty"))
+        }
+        if by_name.contains(name) {
+            return Err(ws_duplicate_package_error(name))
+        }
+        let _old = by_name.insert(name, index)
+        order.push(index)
+        index += 1
+    }
+
+    index = 1
+    while index < order.len() {
+        let key_index = order.index_get(index)
+        let key_name = specs.index_get(key_index).name
+        let mut cursor = index - 1
+        while cursor >= 0 && ws_str_less(key_name, specs.index_get(order.index_get(cursor)).name) {
+            order.index_set(cursor + 1, order.index_get(cursor))
+            cursor -= 1
+        }
+        order.index_set(cursor + 1, key_index)
+        index += 1
+    }
+
+    let canonical = DomainMap[String, u32].with_capacity(count + 1)
+    defer canonical.drop()
+    index = 0
+    while index < count {
+        let canonical_index = ws_u32(index)
+        let spec_index = order.index_get(index)
+        let spec = specs.index_get(spec_index)
+        let _old = canonical.insert(spec.name, canonical_index)
+        sorted.push(spec.name)
+        index += 1
+    }
+
+    let packages = DomainVec[WorkspacePackage].with_capacity(count)
+    index = 0
+    while index < count {
+        let spec_index = order.index_get(index)
+        let spec = specs.index_get(spec_index)
+        let mut dependency_ids = DomainVec[u32].with_capacity(spec.dependencies.len())
+        let mut dep_index: i64 = 0
+        while dep_index < spec.dependencies.len() {
+            let dependency_name = spec.dependencies.index_get(dep_index)
+            if let Some(dependency_id) = canonical.get(dependency_name) {
+                ws_insert_sorted_u32(dependency_ids, dependency_id)
+            } else {
+                dependency_ids.drop()
+                ws_destroy_packages(packages)
+                return Err(ws_unknown_dependency_error(spec.name, dependency_name))
+            }
+            dep_index += 1
+        }
+        packages.push(WorkspacePackage {
+            id: ws_u32(index),
+            package_id: workspace_canonical_package_id(spec.name, spec.version),
+            name: spec.name,
+            root: spec.root,
+            version: spec.version,
+            dependencies: dependency_ids,
+        })
+        index += 1
+    }
+
+    let edges = DomainVec[WorkspaceEdge].with_capacity(count * 2)
+    index = 0
+    while index < count {
+        let dependencies = packages.index_get(index).dependencies
+        let mut dep_index: i64 = 0
+        while dep_index < dependencies.len() {
+            edges.push(WorkspaceEdge {
+                from: ws_u32(index),
+                to: dependencies.index_get(dep_index),
+            })
+            dep_index += 1
+        }
+        index += 1
+    }
+
+    let cycle_ids = ws_find_cycle(packages)
+    if cycle_ids.len() > 0 {
+        let cycle_path = DomainVec[String].with_capacity(cycle_ids.len())
+        let mut cycle_index: i64 = 0
+        while cycle_index < cycle_ids.len() {
+            cycle_path.push(packages.index_get(ws_i64(cycle_ids.index_get(cycle_index))).name)
+            cycle_index += 1
+        }
+        let message = ws_cycle_message(cycle_path)
+        ws_destroy_packages(packages)
+        edges.drop()
+        return Err(WorkspaceGraphError {
+            code: "workspace.cycle",
+            message: message,
+            cycle_ids: cycle_ids,
+            cycle_path: cycle_path,
+            package_name: "",
+            dependency_name: "",
+        })
+    }
+    cycle_ids.drop()
+
+    let in_degree = DomainVec[i64].with_capacity(count)
+    let dependents = DomainVec[DomainVec[u32]].with_capacity(count)
+    defer {
+        in_degree.drop()
+        let mut d_index: i64 = 0
+        while d_index < dependents.len() {
+            dependents.index_get(d_index).drop()
+            d_index += 1
+        }
+        dependents.drop()
+    }
+    index = 0
+    while index < count {
+        in_degree.push(packages.index_get(index).dependencies.len())
+        dependents.push(DomainVec[u32].with_capacity(2))
+        index += 1
+    }
+    index = 0
+    while index < count {
+        let dependencies = packages.index_get(index).dependencies
+        let mut dep_index: i64 = 0
+        while dep_index < dependencies.len() {
+            dependents.index_get(ws_i64(dependencies.index_get(dep_index))).push(ws_u32(index))
+            dep_index += 1
+        }
+        index += 1
+    }
+
+    let mut ready = DomainVec[u32].with_capacity(count)
+    defer ready.drop()
+    index = 0
+    while index < count {
+        if in_degree.index_get(index) == 0 { ready.push(ws_u32(index)) }
+        index += 1
+    }
+    let topo_order = DomainVec[u32].with_capacity(count)
+    let mut in_degree_mut = in_degree
+    while ready.len() > 0 {
+        let current = ready.index_get(0)
+        let _removed = ready.remove(0)
+        topo_order.push(current)
+        let children = dependents.index_get(ws_i64(current))
+        let mut child_index: i64 = 0
+        while child_index < children.len() {
+            let child = children.index_get(child_index)
+            let child_index_i64 = ws_i64(child)
+            let remaining = in_degree.index_get(child_index_i64) - 1
+            in_degree_mut.index_set(child_index_i64, remaining)
+            if remaining == 0 { ws_insert_sorted_u32(ready, child) }
+            child_index += 1
+        }
+    }
+    if topo_order.len() != count {
+        topo_order.drop()
+        ws_destroy_packages(packages)
+        edges.drop()
+        return Err(ws_graph_error_plain("workspace.cycle",
+            "workspace package graph contains a cycle"))
+    }
+
+    return Ok(WorkspaceGraph {
+        schema: WORKSPACE_GRAPH_SCHEMA,
+        packages: packages,
+        edges: edges,
+        topo_order: topo_order,
+    })
+}
+
+impl WorkspacePackage {
+    pub fn dependency_count(self) -> i64 {
+        return self.dependencies.len()
+    }
+
+    pub fn dependency_at(self, index: i64) -> Option[u32] {
+        if index < 0 || index >= self.dependencies.len() { return None }
+        return Some(self.dependencies.index_get(index))
+    }
+}
+
+impl WorkspaceGraph {
+    pub fn package_count(self) -> i64 {
+        return self.packages.len()
+    }
+
+    pub fn edge_count(self) -> i64 {
+        return self.edges.len()
+    }
+
+    pub fn topo_len(self) -> i64 {
+        return self.topo_order.len()
+    }
+
+    pub fn topo_at(self, index: i64) -> Option[u32] {
+        if index < 0 || index >= self.topo_order.len() { return None }
+        return Some(self.topo_order.index_get(index))
+    }
+
+    pub fn edge_at(self, index: i64) -> Option[WorkspaceEdge] {
+        if index < 0 || index >= self.edges.len() { return None }
+        return Some(self.edges.index_get(index))
+    }
+
+    pub fn package_dependency_count(self, id: u32) -> i64 {
+        let index = ws_i64(id)
+        if index < 0 || index >= self.packages.len() { return 0 }
+        return self.packages.index_get(index).dependencies.len()
+    }
+
+    pub fn package_dependency_at(self, id: u32, dep_index: i64) -> Option[u32] {
+        let index = ws_i64(id)
+        if index < 0 || index >= self.packages.len() { return None }
+        let deps = self.packages.index_get(index).dependencies
+        if dep_index < 0 || dep_index >= deps.len() { return None }
+        return Some(deps.index_get(dep_index))
+    }
+
+    pub fn package_root(self, id: u32) -> String {
+        let index = ws_i64(id)
+        if index < 0 || index >= self.packages.len() { return "" }
+        return self.packages.index_get(index).root
+    }
+
+    pub fn package_version(self, id: u32) -> String {
+        let index = ws_i64(id)
+        if index < 0 || index >= self.packages.len() { return "" }
+        return self.packages.index_get(index).version
+    }
+
+    pub fn package_by_name(self, name: String) -> Option[u32] {
+        let mut low: i64 = 0
+        let mut high: i64 = self.packages.len()
+        while low < high {
+            let middle = low + (high - low) / 2
+            let package = self.packages.index_get(middle)
+            if package.name == name { return Some(package.id) }
+            if ws_str_less(package.name, name) { low = middle + 1 } else { high = middle }
+        }
+        return None
+    }
+
+    pub fn package_name(self, id: u32) -> String {
+        let index = ws_i64(id)
+        if index < 0 || index >= self.packages.len() { return "" }
+        return self.packages.index_get(index).name
+    }
+
+    pub fn package_id(self, id: u32) -> String {
+        let index = ws_i64(id)
+        if index < 0 || index >= self.packages.len() { return "" }
+        return self.packages.index_get(index).package_id
+    }
+
+    pub fn has_package(self, id: u32) -> bool {
+        return ws_i64(id) < self.packages.len()
+    }
+
+    pub fn has_edge(self, from: u32, to: u32) -> bool {
+        let mut index: i64 = 0
+        while index < self.edges.len() {
+            let edge = self.edges.index_get(index)
+            if edge.from == from && edge.to == to { return true }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn to_json(self) -> String {
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        json.begin_object()
+        json.field_str("schema", self.schema)
+        json.begin_field_array("packages")
+        let mut index: i64 = 0
+        while index < self.packages.len() {
+            let package = self.packages.index_get(index)
+            json.begin_object()
+            json.field_i64("id", ws_i64(package.id))
+            json.field_str("package_id", package.package_id)
+            json.field_str("name", package.name)
+            json.field_str("root", package.root)
+            json.field_str("version", package.version)
+            json.begin_field_array("dependencies")
+            let mut dep_index: i64 = 0
+            while dep_index < package.dependencies.len() {
+                json.elem_i64(ws_i64(package.dependencies.index_get(dep_index)))
+                dep_index += 1
+            }
+            json.end_array()
+            json.end_object()
+            index += 1
+        }
+        json.end_array()
+        json.begin_field_array("edges")
+        index = 0
+        while index < self.edges.len() {
+            let edge = self.edges.index_get(index)
+            json.begin_object()
+            json.field_i64("from", ws_i64(edge.from))
+            json.field_i64("to", ws_i64(edge.to))
+            json.end_object()
+            index += 1
+        }
+        json.end_array()
+        json.begin_field_array("topo_order")
+        index = 0
+        while index < self.topo_order.len() {
+            json.elem_i64(ws_i64(self.topo_order.index_get(index)))
+            index += 1
+        }
+        json.end_array()
+        json.end_object()
+        return json.finish()
+    }
+
+    pub fn destroy(self) -> void {
+        ws_destroy_packages(self.packages)
+        self.edges.drop()
+        self.topo_order.drop()
+    }
+}

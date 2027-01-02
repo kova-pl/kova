@@ -1,0 +1,62 @@
+//! Partition physical capacity at registration. Each local ledger owns
+//! exactly H_i bytes/items including retired debt. Reserve use is explicit
+//! so exhaustion of R never changes admission against any local guarantee.
+package std.task
+
+import std.task.shard.{ShardGroup}
+import std.collections.{Vec}
+import std.task.debt_ticket.{DebtLedger, UnitV1}
+
+@unique
+pub struct ShardBudget {
+    capacity: u64,
+    unassigned: u64,
+    pool: DebtLedger,
+    locals: Vec[DebtLedger],
+}
+
+impl ShardBudget {
+    pub fn new(capacity: u64, reserve: u64, pool_id: u64, unit: UnitV1) -> ShardBudget {
+        assert(reserve <= capacity)
+        return ShardBudget { capacity: capacity, unassigned: capacity - reserve,
+            pool: DebtLedger.new(pool_id, unit, reserve, reserve, 0, reserve),
+            locals: Vec[DebtLedger].new() }
+    }
+
+    /// Subtract from the free partition instead of summing untrusted caps.
+    pub fn add_shard(mut self, id: u64, hard: u64, target: u64) -> bool {
+        if hard > self.unassigned || target > hard || id == self.pool.resource_id() { return false }
+        for i in 0..self.locals.len() {
+            if self.locals[i].resource_id() == id { return false }
+        }
+        self.locals.push(DebtLedger.new(id, self.pool.unit(), hard, hard, 0, target))
+        self.unassigned -= hard
+        return true
+    }
+
+    pub fn capacity(self) -> u64 { return self.capacity }
+    pub fn unassigned(self) -> u64 { return self.unassigned }
+
+    /// Copyable handles for worker tasks. The group owns destruction and
+    /// must outlive all workers, combined reservations and tickets.
+    pub fn shard(self, index: i64) -> Option[DebtLedger] {
+        if index < 0 || index >= self.locals.len() { return None }
+        return Some(self.locals[index])
+    }
+
+    pub fn current_shard(self) -> Option[DebtLedger] {
+        return self.shard(ShardGroup.current_id())
+    }
+
+    pub fn reserve_pool(self) -> DebtLedger { return self.pool }
+}
+
+impl Drop for ShardBudget {
+    fn drop(move self) -> void {
+        for i in 0..self.locals.len() {
+            let ledger = self.locals[i]
+            ledger.destroy()
+        }
+        self.pool.destroy()
+    }
+}

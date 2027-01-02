@@ -1,0 +1,274 @@
+//! CTJIT-5: Capability-checked implementations of all 11 `CtHostVtable` slots.
+//! Every capability check uses worker-private `authoritative_caps` (never the
+//! guest-writable `CtContext.capabilities` mirror!). Every host read records
+//! positive or negative dependencies directly into `CtReadSetRecorder`.
+package ct_jit
+
+import host_abi.{
+    CtStatus,
+    CtSpan,
+    CtHandle,
+    CtDiagSink,
+    CtTokenBuffer,
+    CT_STATUS_SUCCESS,
+    CT_STATUS_SEMANTIC_TRAP,
+    CT_STATUS_FUEL_EXHAUSTED,
+    CT_STATUS_DEPTH_EXCEEDED,
+    CT_STATUS_RESOURCE_LIMIT,
+    CT_STATUS_CANCELLED,
+    CT_STATUS_UNSUPPORTED,
+    CT_STATUS_SANDBOX_VIOLATION,
+}
+import arena.{CtArena, CtHandleTable}
+import stage1.comptime.capabilities.{
+    CT_CAP_ARENA_ALLOC,
+    CT_CAP_POLL,
+    CT_CAP_READ_TYPE_INFO,
+    CT_CAP_READ_AST_NODE,
+    CT_CAP_READ_TOKENS,
+    CT_CAP_READ_ATTR,
+    CT_CAP_READ_TARGET_LAYOUT,
+    CT_CAP_READ_QUERY,
+    CT_CAP_EMIT_DIAGNOSTIC,
+    CT_CAP_EMIT_TOKENS,
+    CT_CAP_REPORT_TRAP,
+    ct_cap_allowed,
+    ct_query_kind_allowed,
+}
+import stage1.comptime.read_set.{
+    CtReadSetRecorder,
+    CT_DEP_KIND_TYPE_INFO,
+    CT_DEP_KIND_AST_NODE,
+    CT_DEP_KIND_TOKENS,
+    CT_DEP_KIND_ATTR,
+    CT_DEP_KIND_TARGET_ABI,
+    CT_DEP_KIND_QUERY,
+}
+import stage1.storage.vec.{DomainVec}
+
+/// Worker-private authoritative state backing all 11 `CtHostVtable` slots.
+/// Kept strictly outside guest-writable memory.
+pub struct CtHostState {
+    pub invocation_id: u64,
+    pub authoritative_caps: u64,
+    pub fuel_remaining: u64,
+    pub depth_remaining: u32,
+    pub cancelled: bool,
+    pub trapped: bool,
+    pub trap_code: u32,
+    pub trap_span: CtSpan,
+    pub arena: CtArena,
+    pub handles: CtHandleTable,
+    pub diag_sink: CtDiagSink,
+    pub emitted_diag_spans: DomainVec[CtSpan],
+    pub token_buf: CtTokenBuffer,
+    pub emitted_token_bufs: DomainVec[CtTokenBuffer],
+    pub read_set: CtReadSetRecorder,
+    pub emitted_tokens: u32,
+    pub target_layout_digest: i64,
+}
+
+impl CtHostState {
+    pub fn new(
+        invocation_id: u64,
+        authoritative_caps: u64,
+        fuel_budget: u64,
+        depth_budget: u32,
+        arena_capacity_bytes: i64,
+        max_diagnostics: u32,
+        target_layout_digest: i64,
+    ) -> CtHostState {
+        return CtHostState {
+            invocation_id: invocation_id,
+            authoritative_caps: authoritative_caps,
+            fuel_remaining: fuel_budget,
+            depth_remaining: depth_budget,
+            cancelled: false,
+            trapped: false,
+            trap_code: 0,
+            trap_span: CtSpan.empty(),
+            arena: CtArena.new(arena_capacity_bytes),
+            handles: CtHandleTable.new(),
+            diag_sink: CtDiagSink.empty(max_diagnostics),
+            emitted_diag_spans: DomainVec[CtSpan].new(),
+            token_buf: CtTokenBuffer.empty(),
+            emitted_token_bufs: DomainVec[CtTokenBuffer].new(),
+            read_set: CtReadSetRecorder.new(),
+            emitted_tokens: 0,
+            target_layout_digest: target_layout_digest,
+        }
+    }
+
+    fn require_cap(self, cap: u64) -> Result[void, CtStatus] {
+        if !ct_cap_allowed(self.authoritative_caps, cap) {
+            return Err(CtStatus.from_code(CT_STATUS_SANDBOX_VIOLATION))
+        }
+        return Ok(())
+    }
+
+    // Slot 0: arena_alloc
+    pub fn svc_arena_alloc(mut self, size: i64, align: i64) -> Result[CtSpan, CtStatus] {
+        self.require_cap(CT_CAP_ARENA_ALLOC)?
+        return self.arena.try_alloc_span(size, align)
+    }
+
+    // Slot 1: poll(fuel_cost, span)
+    pub fn svc_poll(mut self, fuel_cost: u64, span: CtSpan) -> CtStatus {
+        if !ct_cap_allowed(self.authoritative_caps, CT_CAP_POLL) {
+            return CtStatus.from_code(CT_STATUS_SANDBOX_VIOLATION)
+        }
+        if self.cancelled {
+            return CtStatus.from_code(CT_STATUS_CANCELLED)
+        }
+        if self.depth_remaining == 0 {
+            self.trap_span = span
+            return CtStatus.from_code(CT_STATUS_DEPTH_EXCEEDED)
+        }
+        if fuel_cost > self.fuel_remaining {
+            self.fuel_remaining = 0
+            self.trap_span = span
+            return CtStatus.from_code(CT_STATUS_FUEL_EXHAUSTED)
+        }
+        self.fuel_remaining -= fuel_cost
+        return CtStatus.from_code(CT_STATUS_SUCCESS)
+    }
+
+    // Slot 2: read_type_info
+    pub fn svc_read_type_info(mut self, type_id: i64, found: bool, observed_digest: i64) -> Result[CtHandle, CtStatus] {
+        self.require_cap(CT_CAP_READ_TYPE_INFO)?
+        if !found {
+            self.read_set.record_absent(CT_DEP_KIND_TYPE_INFO, type_id)
+            return Ok(CtHandle.null())
+        }
+        self.read_set.record(CT_DEP_KIND_TYPE_INFO, type_id, observed_digest)
+        return Ok(self.handles.insert(builtin.bitcast[u64](observed_digest)))
+    }
+
+    // Slot 3: read_ast_node
+    pub fn svc_read_ast_node(mut self, node_id: i64, found: bool, observed_digest: i64) -> Result[CtHandle, CtStatus] {
+        self.require_cap(CT_CAP_READ_AST_NODE)?
+        if !found {
+            self.read_set.record_absent(CT_DEP_KIND_AST_NODE, node_id)
+            return Ok(CtHandle.null())
+        }
+        self.read_set.record(CT_DEP_KIND_AST_NODE, node_id, observed_digest)
+        return Ok(self.handles.insert(builtin.bitcast[u64](observed_digest)))
+    }
+
+    // Slot 4: read_tokens
+    pub fn svc_read_tokens(mut self, span_id: i64, found: bool, observed_digest: i64) -> Result[CtHandle, CtStatus] {
+        self.require_cap(CT_CAP_READ_TOKENS)?
+        if !found {
+            self.read_set.record_absent(CT_DEP_KIND_TOKENS, span_id)
+            return Ok(CtHandle.null())
+        }
+        self.read_set.record(CT_DEP_KIND_TOKENS, span_id, observed_digest)
+        return Ok(self.handles.insert(builtin.bitcast[u64](observed_digest)))
+    }
+
+    // Slot 5: read_attr (records explicit negative dependency if `present == false`)
+    pub fn svc_read_attr(mut self, attr_id: i64, present: bool, value_digest: i64) -> Result[bool, CtStatus] {
+        self.require_cap(CT_CAP_READ_ATTR)?
+        if present {
+            self.read_set.record(CT_DEP_KIND_ATTR, attr_id, value_digest)
+        } else {
+            self.read_set.record_absent(CT_DEP_KIND_ATTR, attr_id)
+        }
+        return Ok(present)
+    }
+
+    // Slot 6: read_target_layout
+    pub fn svc_read_target_layout(mut self, target_id: i64) -> Result[i64, CtStatus] {
+        self.require_cap(CT_CAP_READ_TARGET_LAYOUT)?
+        self.read_set.record(CT_DEP_KIND_TARGET_ABI, target_id, self.target_layout_digest)
+        return Ok(self.target_layout_digest)
+    }
+
+    // Slot 7: read_query (closed enum allowlist + separate sub_kind/target_id + explicit absence)
+    pub fn svc_read_query(mut self, query_kind: u32, target_id: i64, found: bool, result_digest: i64) -> Result[Option[i64], CtStatus] {
+        self.require_cap(CT_CAP_READ_QUERY)?
+        if !ct_query_kind_allowed(query_kind) {
+            return Err(CtStatus.from_code(CT_STATUS_UNSUPPORTED))
+        }
+        let sub_kind = builtin.to[i64](query_kind)
+        if found {
+            self.read_set.record_with_sub(CT_DEP_KIND_QUERY, sub_kind, target_id, result_digest)
+            return Ok(Some(result_digest))
+        }
+        self.read_set.record_absent_with_sub(CT_DEP_KIND_QUERY, sub_kind, target_id)
+        return Ok(None)
+    }
+
+    // Slot 8: emit_diagnostic (preserves every emitted span)
+    pub fn svc_emit_diagnostic(mut self, msg_span: CtSpan) -> CtStatus {
+        if !ct_cap_allowed(self.authoritative_caps, CT_CAP_EMIT_DIAGNOSTIC) {
+            return CtStatus.from_code(CT_STATUS_SANDBOX_VIOLATION)
+        }
+        self.arena.validate_span(msg_span) catch |s| { return s }
+        if self.diag_sink.emitted_count >= self.diag_sink.max_count {
+            return CtStatus.from_code(CT_STATUS_RESOURCE_LIMIT)
+        }
+        self.emitted_diag_spans.push(msg_span)
+        self.diag_sink.emitted_count += 1
+        self.diag_sink.buf_span = msg_span
+        return CtStatus.from_code(CT_STATUS_SUCCESS)
+    }
+
+    // Slot 9: emit_tokens (appends every emitted token buffer without overwriting prior output)
+    pub fn svc_emit_tokens(mut self, tok_span: CtSpan, token_count: u32, hygiene_scope: u64) -> CtStatus {
+        if !ct_cap_allowed(self.authoritative_caps, CT_CAP_EMIT_TOKENS) {
+            return CtStatus.from_code(CT_STATUS_SANDBOX_VIOLATION)
+        }
+        self.arena.validate_span(tok_span) catch |s| { return s }
+        let buf = CtTokenBuffer {
+            data_span: tok_span,
+            count: token_count,
+            capacity: token_count,
+            hygiene_scope: hygiene_scope,
+        }
+        self.emitted_token_bufs.push(buf)
+        self.token_buf = buf
+        self.emitted_tokens += token_count
+        return CtStatus.from_code(CT_STATUS_SUCCESS)
+    }
+
+    // Slot 10: report_trap
+    pub fn svc_report_trap(mut self, trap_code: u32, primary_span: CtSpan) -> CtStatus {
+        if !ct_cap_allowed(self.authoritative_caps, CT_CAP_REPORT_TRAP) {
+            return CtStatus.from_code(CT_STATUS_SANDBOX_VIOLATION)
+        }
+        self.trapped = true
+        self.trap_code = trap_code
+        self.trap_span = primary_span
+        return CtStatus.from_code(CT_STATUS_SEMANTIC_TRAP)
+    }
+
+    /// Reset per-invocation arena, handle table, diagnostics, and read-set cleanly.
+    pub fn reset_for_next_invocation(mut self, next_invocation_id: u64, caps: u64, fuel: u64, depth: u32) -> void {
+        self.invocation_id = next_invocation_id
+        self.authoritative_caps = caps
+        self.fuel_remaining = fuel
+        self.depth_remaining = depth
+        self.cancelled = false
+        self.trapped = false
+        self.trap_code = 0
+        self.trap_span = CtSpan.empty()
+        self.arena.reset_scrubbed()
+        self.handles.clear()
+        self.diag_sink.emitted_count = 0
+        self.diag_sink.buf_span = CtSpan.empty()
+        self.emitted_diag_spans.clear()
+        self.token_buf = CtTokenBuffer.empty()
+        self.emitted_token_bufs.clear()
+        self.read_set.clear()
+        self.emitted_tokens = 0
+    }
+
+    pub fn drop(mut self) -> void {
+        self.arena.drop()
+        self.handles.drop()
+        self.emitted_diag_spans.drop()
+        self.emitted_token_bufs.drop()
+        self.read_set.drop()
+    }
+}

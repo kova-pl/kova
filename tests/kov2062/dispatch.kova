@@ -1,0 +1,128 @@
+package main
+
+import std.cmp.{PartialEq, Eq, PartialOrd, Ord, Ordering}
+import std.ffi.{out_i64}
+
+// Append digits in execution order. A skipped call changes the trace even
+// when its result would have had no effect on the final boolean.
+@no_suspend
+fn record(log: *mut i64, digit: i64) {
+    unsafe { *log = *log * 10 + digit }
+}
+
+struct Key { log: *mut i64, id: i64, label: i64 }
+
+impl PartialEq for Key {
+    @no_suspend
+    pub fn eq(self, other: Key) -> bool {
+        record(self.log, 1)
+        return self.id == other.id
+    }
+}
+impl Eq for Key {}
+impl PartialOrd for Key {
+    @no_suspend
+    pub fn partial_cmp(self, other: Key) -> Option[Ordering] {
+        record(self.log, 2)
+        return Some(self.cmp(other))
+    }
+}
+impl Ord for Key {
+    @no_suspend
+    pub fn cmp(self, other: Key) -> Ordering {
+        record(self.log, 3)
+        if self.id == other.id { return Ordering.Equal }
+        if self.id > other.id { return Ordering.Less }
+        return Ordering.Greater
+    }
+}
+
+enum Slot { Empty, Full(Key) }
+impl PartialEq for Slot {
+    @no_suspend
+    pub fn eq(self, other: Slot) -> bool {
+        if let Slot.Full(a) = self {
+            record(a.log, 4)
+            if let Slot.Full(b) = other { return a == b }
+            return false
+        }
+        if let Slot.Full(b) = other { return false }
+        return true
+    }
+}
+
+struct Pair { log: *mut i64, first: Slot, last: Slot }
+impl PartialEq for Pair {
+    @no_suspend
+    pub fn eq(self, other: Pair) -> bool {
+        record(self.log, 5)
+        return self.first == other.first && self.last == other.last
+    }
+}
+
+fn same_slot(a: Option[f64], b: Option[f64]) -> bool { return a == b }
+
+@export("dispatch")
+pub fn dispatch(index: i32) -> i64 {
+    let mut trace = out_i64()
+    let log = trace.as_mut_ptr()
+    let a = Key { log: log, id: 2, label: 7 }
+    let b = Key { log: log, id: 2, label: 9 }
+    let c = Key { log: log, id: 1, label: 7 }
+    let left = Pair { log: log, first: Slot.Full(a), last: Slot.Full(b) }
+    if index == 0 {
+        let right = Pair { log: log, first: Slot.Full(b), last: Slot.Full(b) }
+        if left == right { return trace.get() }
+    }
+    if index == 1 {
+        let right = Pair { log: log, first: Slot.Full(c), last: Slot.Full(b) }
+        if left != right { return trace.get() }
+    }
+    if index == 2 {
+        let right = Pair { log: log, first: Slot.Empty, last: Slot.Full(b) }
+        if left != right { return trace.get() }
+    }
+    if index == 3 && a < c && a <= b && c > a && b >= a { return trace.get() }
+    if index == 4 && a.cmp(c) == Ordering.Less { return trace.get() }
+    if index == 5 && (a == b || a < c) { return trace.get() }
+    if index == 6 {
+        let nan: f64 = 0.0 / 0.0
+        let mut inactive: Option[f64] = Some(nan)
+        inactive = None
+        if same_slot(inactive, None) && !same_slot(Some(nan), inactive) &&
+           !same_slot(Some(nan), Some(nan)) && same_slot(Some(0.0), Some(-0.0)) { return trace.get() }
+    }
+    return -1
+}
+
+const fn wide_signed() -> bool { return 1i128 == 1i128 && 1i128 != 2i128 }
+const fn wide_unsigned() -> bool { return 1u128 == 1u128 && 1u128 != 2u128 }
+const WIDE_SIGNED: bool = wide_signed()
+const WIDE_UNSIGNED: bool = wide_unsigned()
+
+const fn aggregate() -> bool {
+    let a: Option[f64] = None
+    let b: Option[f64] = None
+    let n: f64 = 0.0 / 0.0
+    let x: Option[f64] = Some(n)
+    return a == b && a != x && x != x && (0.0, 1i64) == (-0.0, 1i64)
+}
+const AGGREGATE: bool = aggregate()
+
+// A const method cannot mutate the runtime trace. Make a stray invocation
+// observable by poisoning the skipped operand instead.
+struct Token { id: i64, label: i64 }
+impl PartialEq for Token {
+    @no_suspend
+    pub const fn eq(self, other: Token) -> bool {
+        assert(other.id != -1)
+        return self.id == other.id
+    }
+}
+const fn aliases() -> bool {
+    let a = Token { id: 2, label: 7 }
+    let b = Token { id: 2, label: 9 }
+    let poison = Token { id: -1, label: 0 }
+    return (a == b || a == poison) && !(a != b && a == poison)
+}
+const ALIASES: bool = aliases()

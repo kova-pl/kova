@@ -1,0 +1,52 @@
+//! @verify via kova verify std/mem/handle_core.kova
+package std.mem.handle_core
+
+// Exact fast path. Additional borrow flags require the shell's separate loads.
+@inline(always)
+@pure
+@no_alloc
+@no_suspend
+@requires(generation > 0 && generation <= 4294967295)
+@ensures(result == ((word & 4294967295) == generation && (word >> 32) == 1))
+pub fn occupied(word: u64, generation: u64) -> bool {
+    return word == (4294967296 | generation)
+}
+
+// Zero retires the slot and keeps it off the free list.
+@inline(always)
+@pure
+@no_alloc
+@no_suspend
+@requires(current > 0)
+@manager_exit_lemma(kind: "release", owner: "current")
+@ensures((current == 4294967295 && result == 0) || (current < 4294967295 && result == current + 1))
+pub fn recycle(current: u32) -> u32 {
+    if current == 4294967295 { return 0 }
+    return current + 1
+}
+
+// Low bits are occupancy and writer. Zero is a failed admission, including
+// the saturated 30-bit reader count. No store is made on failure.
+@inline(always) @pure @no_alloc @no_suspend
+@manager_exit_lemma(kind: "borrow_read", owner: "flags")
+@ensures((result == 0) == ((flags & 3) != 1 || flags > 4294967291))
+@ensures(result == 0 || (result > flags && result - flags == 4 && (result & 3) == 1))
+pub fn add_reader(flags: u32) -> u32 {
+    if (flags & 3) != 1 || flags > 4294967291 { return 0 }
+    return flags + 4
+}
+
+@inline(always) @pure @no_alloc @no_suspend
+@manager_exit_lemma(kind: "borrow_write", owner: "flags")
+@ensures((flags == 1 && result == 3) || (flags != 1 && result == 0))
+pub fn add_writer(flags: u32) -> u32 {
+    if flags == 1 { return 3 }
+    return 0
+}
+
+@inline(always) @pure @no_alloc @no_suspend
+@manager_exit_lemma(kind: "release", owner: "owner")
+@ensures(result == (owner != 0 && owner == issuer))
+pub fn owns_lease(owner: u64, issuer: u64) -> bool {
+    return owner != 0 && issuer == owner
+}

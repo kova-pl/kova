@@ -1,0 +1,617 @@
+//! Regression unit tests for W27 PIR Purefix batch:
+//! - FINDING-2: `pco_hir_fn_is_mode_a_pure` taint traversal for multi-payload &
+//!   zero-payload `HIR_EXPR_ENUM_CTOR`, `HIR_EXPR_INDEX` subslice upper bound,
+//!   `HIR_EXPR_FIELD_COMPOSE` (data1/data2, not FieldProj data0), and
+//!   `HIR_EXPR_FIELD_OP` (data0/data1 and `HIR_FOP_READ` callback data2).
+//! - FINDING-3: `cbpir_verify` inline-value vs block-index validation for
+//!   `CBPIR_OP_IF_EXPR` (`CBPIR_IF_AUX_A` / `CBPIR_IF_SCOPED`),
+//!   `CBPIR_OP_MATCH_ARM` (`CBPIR_IF_AUX_A`), and `CBPIR_OP_BRANCH` (`CBPIR_IF_AUX_A`).
+//! - FINDING-4: `cleanup_obligations` R27 drop-target check for external-symbol
+//!   `CBPIR_OP_CALL | CBPIR_IF_AUX_A` and operand recursion without skipping.
+package pir_w27_purefix_tests
+
+import stage1.kova_hir_model.{
+    HIR_EFLAG_BUILTIN, HIR_EFLAG_NONE, HIR_EFLAG_SUBSLICE,
+    HIR_EXPR_CALL, HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD_COMPOSE,
+    HIR_EXPR_FIELD_OP, HIR_EXPR_INDEX, HIR_EXPR_INT,
+    HIR_FOP_GET, HIR_FOP_READ, HIR_SOURCE_USER,
+    HirBlock, HirBody, HirContract, HirFunc, TypedHir,
+}
+import stage1.kova_hir_pool.{HIR_NONE, HIR_TID_I64, HIR_TID_VOID, hir_u32}
+import stage1.kova_syntax_arena.{AstSpan}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_DEFERRED, CBPIR_BLKF_ENTRY, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_IF_AUX_A, CBPIR_IF_SCOPED, CBPIR_NONE,
+    CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_DEFER, CBPIR_OP_IF_EXPR,
+    CBPIR_OP_MATCH_ARM, CBPIR_OP_NOP, CBPIR_OP_RETURN, CBPIR_OP_SUSPEND_YIELD,
+    CBPIR_OP_VAR,
+    CBPIR_TY_BOOL, CBPIR_TY_I64, CBPIR_TY_VOID,
+    CbpirBlock, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
+}
+import stage1.pir.cbpir_verify.{cbpir_verify_detailed}
+import stage1.pir.cleanup_obligations.{
+    CLEANUP_ERR_IMPLICIT_SUSPEND, cleanup_code_name, cleanup_verify,
+}
+import stage1.pir.pco_verified_facts.{pco_hir_fn_is_mode_a_pure}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+fn u32_of(v: i64) -> u32 {
+    return builtin.truncate[u32](builtin.bitcast[u64](v))
+}
+
+fn empty_span() -> AstSpan {
+    return AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
+}
+
+fn attach_single_expr_fn(hir: TypedHir, name: String, root_expr: u32) -> u32 {
+    let fn_id = hir_u32(hir.funcs.len())
+    let body_id = hir_u32(hir.bodies.len())
+    let blk_id = hir_u32(hir.blocks.len())
+    let sym = hir.pool.intern_sym(name)
+    hir.blocks.push(HirBlock {
+        block_id: blk_id,
+        stmt_start: 0,
+        stmt_len: 0,
+        tail_expr: root_expr,
+        scope_depth: 0,
+        span: empty_span(),
+    })
+    hir.bodies.push(HirBody {
+        sdk_origin: HIR_SOURCE_USER,
+        body_id: body_id,
+        fn_id: fn_id,
+        root_block: blk_id,
+        local_start: 0,
+        local_len: 0,
+        drop_start: 0,
+        drop_len: 0,
+        cfg_block_count: 1,
+        has_defer: false,
+        has_errdefer: false,
+        may_suspend: false,
+        is_poly_witness: false,
+        allow_arena_growth: false,
+        allow_unbounded_arena: false,
+    })
+    hir.funcs.push(HirFunc {
+        def_id: fn_id,
+        name_sym: sym,
+        link_sym: sym,
+        export_sym: HIR_NONE,
+        owner_type_id: HIR_NONE,
+        impl_id: HIR_NONE,
+        is_pub: true,
+        is_imported: false,
+        is_method: false,
+        is_extern: false,
+        is_const_fn: false,
+        is_comptime: false,
+        is_generic: false,
+        is_poly_witness: false,
+        type_param_start: 0,
+        type_param_len: 0,
+        param_start: 0,
+        param_len: 0,
+        ret_type: HIR_TID_I64,
+        cbpir_flags: 0,
+        effect_flags: 0,
+        effects_of_param_mask: 0,
+        body_id: body_id,
+        span: empty_span(),
+    })
+    return fn_id
+}
+
+fn alloc_assume_expr(hir: TypedHir) -> u32 {
+    let assume_sym = hir.pool.intern_sym("assume")
+    return hir.alloc_expr(
+        HIR_EXPR_CALL,
+        HIR_EFLAG_BUILTIN,
+        HIR_TID_VOID,
+        empty_span(),
+        0,
+        0,
+        0,
+        assume_sym,
+    )
+}
+
+fn alloc_clean_int(hir: TypedHir) -> u32 {
+    return hir.alloc_expr(
+        HIR_EXPR_INT,
+        HIR_EFLAG_NONE,
+        HIR_TID_I64,
+        empty_span(),
+        42,
+        0,
+        0,
+        0,
+    )
+}
+
+// ── FINDING-2: pco_verified_facts.kova ──────────────────────────────────────
+
+@test("FINDING-2.1: multi-payload enum ctor with builtin.assume is rejected as tainted")
+fn t_pco_multi_payload_enum_tainted() {
+    let hir = TypedHir.new("demo")
+    defer hir.destroy()
+    let contracts = DomainVec[HirContract].with_capacity(0)
+    defer contracts.drop()
+
+    let clean_e = alloc_clean_int(hir)
+    let assume_e = alloc_assume_expr(hir)
+    let start = hir_u32(hir.extra_u32.len())
+    hir.extra_u32.push(clean_e)
+    hir.extra_u32.push(assume_e)
+    let tag_sym = hir.pool.intern_sym("Pair")
+    let enum_e = hir.alloc_expr(
+        HIR_EXPR_ENUM_CTOR,
+        HIR_EFLAG_NONE,
+        HIR_TID_I64,
+        empty_span(),
+        tag_sym,
+        start,
+        2,
+        0,
+    )
+    let fn_id = attach_single_expr_fn(hir, "multi_tainted", enum_e)
+    assert_msg(!pco_hir_fn_is_mode_a_pure(hir, contracts, fn_id),
+        "multi-payload enum ctor containing builtin.assume must fail Mode-A purity")
+}
+
+@test("FINDING-2.2: clean multi-payload enum ctor with extra_u32 offset >= exprs.len() is pure")
+fn t_pco_multi_payload_enum_clean_high_offset() {
+    let hir = TypedHir.new("demo")
+    defer hir.destroy()
+    let contracts = DomainVec[HirContract].with_capacity(0)
+    defer contracts.drop()
+
+    let c0 = alloc_clean_int(hir)
+    let c1 = alloc_clean_int(hir)
+    // Pad extra_u32 so data1 >= hir.exprs.len() (would falsely fail-closed if read as ExprId).
+    let mut pad: i64 = 0
+    while pad < 16 {
+        hir.extra_u32.push(0)
+        pad += 1
+    }
+    let start = hir_u32(hir.extra_u32.len())
+    hir.extra_u32.push(c0)
+    hir.extra_u32.push(c1)
+    let tag_sym = hir.pool.intern_sym("Pair")
+    let enum_e = hir.alloc_expr(
+        HIR_EXPR_ENUM_CTOR,
+        HIR_EFLAG_NONE,
+        HIR_TID_I64,
+        empty_span(),
+        tag_sym,
+        start,
+        2,
+        0,
+    )
+    let fn_id = attach_single_expr_fn(hir, "multi_clean_high_off", enum_e)
+    assert_msg(pco_hir_fn_is_mode_a_pure(hir, contracts, fn_id),
+        "clean multi-payload enum ctor with data1 >= exprs.len() must remain Mode-A pure")
+}
+
+@test("FINDING-2.3: zero-payload enum ctor ignores tainted exprs[0]")
+fn t_pco_zero_payload_enum_ignores_expr0() {
+    let hir = TypedHir.new("demo")
+    defer hir.destroy()
+    let contracts = DomainVec[HirContract].with_capacity(0)
+    defer contracts.drop()
+
+    // Put builtin.assume at exprs[0].
+    let e0 = alloc_assume_expr(hir)
+    assert_eq(builtin.to[i64](e0), 0)
+    let tag_sym = hir.pool.intern_sym("Empty")
+    let enum_e = hir.alloc_expr(
+        HIR_EXPR_ENUM_CTOR,
+        HIR_EFLAG_NONE,
+        HIR_TID_I64,
+        empty_span(),
+        tag_sym,
+        0,
+        0,
+        0,
+    )
+    let fn_id = attach_single_expr_fn(hir, "zero_payload_clean", enum_e)
+    assert_msg(pco_hir_fn_is_mode_a_pure(hir, contracts, fn_id),
+        "zero-payload enum ctor (data2 == 0) must not read exprs[0]")
+}
+
+@test("FINDING-2.4: subslice upper bound with builtin.assume is rejected as tainted")
+fn t_pco_subslice_upper_bound_tainted() {
+    let hir = TypedHir.new("demo")
+    defer hir.destroy()
+    let contracts = DomainVec[HirContract].with_capacity(0)
+    defer contracts.drop()
+
+    let base_e = alloc_clean_int(hir)
+    let lo_e = alloc_clean_int(hir)
+    let hi_e = alloc_assume_expr(hir)
+    let sub_e = hir.alloc_expr(
+        HIR_EXPR_INDEX,
+        HIR_EFLAG_SUBSLICE,
+        HIR_TID_I64,
+        empty_span(),
+        base_e,
+        lo_e,
+        hi_e,
+        0,
+    )
+    let fn_id = attach_single_expr_fn(hir, "subslice_tainted", sub_e)
+    assert_msg(!pco_hir_fn_is_mode_a_pure(hir, contracts, fn_id),
+        "subslice upper bound containing builtin.assume must fail Mode-A purity")
+}
+
+@test("FINDING-2.5: FIELD_COMPOSE checks data1/data2 and ignores FieldProj data0 == 0")
+fn t_pco_field_compose_semantics() {
+    let hir = TypedHir.new("demo")
+    defer hir.destroy()
+    let contracts = DomainVec[HirContract].with_capacity(0)
+    defer contracts.drop()
+
+    // Put builtin.assume at exprs[0] so checking data0==0 as ExprId would falsely taint.
+    let tainted_e0 = alloc_assume_expr(hir)
+    assert_eq(builtin.to[i64](tainted_e0), 0)
+    let clean_a = alloc_clean_int(hir)
+    let clean_b = alloc_clean_int(hir)
+
+    let comp_clean = hir.alloc_expr(
+        HIR_EXPR_FIELD_COMPOSE,
+        HIR_EFLAG_NONE,
+        HIR_TID_I64,
+        empty_span(),
+        0,
+        clean_a,
+        clean_b,
+        0,
+    )
+    let fn_clean = attach_single_expr_fn(hir, "compose_clean", comp_clean)
+    assert_msg(pco_hir_fn_is_mode_a_pure(hir, contracts, fn_clean),
+        "clean FIELD_COMPOSE with new_pid == 0 must not inspect exprs[0]")
+
+    let comp_taint1 = hir.alloc_expr(
+        HIR_EXPR_FIELD_COMPOSE,
+        HIR_EFLAG_NONE,
+        HIR_TID_I64,
+        empty_span(),
+        0,
+        tainted_e0,
+        clean_b,
+        0,
+    )
+    let fn_t1 = attach_single_expr_fn(hir, "compose_taint_d1", comp_taint1)
+    assert_msg(!pco_hir_fn_is_mode_a_pure(hir, contracts, fn_t1),
+        "FIELD_COMPOSE with tainted data1 must fail Mode-A purity")
+
+    let comp_taint2 = hir.alloc_expr(
+        HIR_EXPR_FIELD_COMPOSE,
+        HIR_EFLAG_NONE,
+        HIR_TID_I64,
+        empty_span(),
+        0,
+        clean_a,
+        tainted_e0,
+        0,
+    )
+    let fn_t2 = attach_single_expr_fn(hir, "compose_taint_d2", comp_taint2)
+    assert_msg(!pco_hir_fn_is_mode_a_pure(hir, contracts, fn_t2),
+        "FIELD_COMPOSE with tainted data2 must fail Mode-A purity")
+}
+
+@test("FINDING-2.6: FIELD_OP checks data0 and HIR_FOP_READ callback data2")
+fn t_pco_field_op_read_and_recv() {
+    let hir = TypedHir.new("demo")
+    defer hir.destroy()
+    let contracts = DomainVec[HirContract].with_capacity(0)
+    defer contracts.drop()
+
+    let clean_a = alloc_clean_int(hir)
+    let clean_b = alloc_clean_int(hir)
+    let tainted_e = alloc_assume_expr(hir)
+
+    let read_tainted = hir.alloc_expr(
+        HIR_EXPR_FIELD_OP,
+        HIR_EFLAG_NONE,
+        HIR_TID_I64,
+        empty_span(),
+        clean_a,
+        clean_b,
+        tainted_e,
+        HIR_FOP_READ,
+    )
+    let fn_read = attach_single_expr_fn(hir, "fop_read_tainted", read_tainted)
+    assert_msg(!pco_hir_fn_is_mode_a_pure(hir, contracts, fn_read),
+        "HIR_FOP_READ callback containing builtin.assume must fail Mode-A purity")
+
+    let recv_tainted = hir.alloc_expr(
+        HIR_EXPR_FIELD_OP,
+        HIR_EFLAG_NONE,
+        HIR_TID_I64,
+        empty_span(),
+        tainted_e,
+        clean_b,
+        HIR_NONE,
+        HIR_FOP_GET,
+    )
+    let fn_recv = attach_single_expr_fn(hir, "fop_recv_tainted", recv_tainted)
+    assert_msg(!pco_hir_fn_is_mode_a_pure(hir, contracts, fn_recv),
+        "HIR_EXPR_FIELD_OP with tainted receiver data0 must fail Mode-A purity")
+
+    let get_clean = hir.alloc_expr(
+        HIR_EXPR_FIELD_OP,
+        HIR_EFLAG_NONE,
+        HIR_TID_I64,
+        empty_span(),
+        clean_a,
+        clean_b,
+        HIR_NONE,
+        HIR_FOP_GET,
+    )
+    let fn_clean = attach_single_expr_fn(hir, "fop_get_clean", get_clean)
+    assert_msg(pco_hir_fn_is_mode_a_pure(hir, contracts, fn_clean),
+        "clean HIR_FOP_GET with data2 == HIR_NONE must be Mode-A pure")
+}
+
+// ── FINDING-3: cbpir_verify.kova ────────────────────────────────────────────
+
+fn make_ty(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn build_verify_blob(test_op: u16, test_flags: u16, op0: u32, op1: u32, op2: u32) -> DomainBytes {
+    let pool = CbpirInternPool.create() catch { return DomainBytes.new() }
+    let tv = pool.intern_type("void", make_ty(CBPIR_TY_VOID)) catch { return DomainBytes.new() }
+    let sp = pool.intern_sym("demo.verify") catch { return DomainBytes.new() }
+    let fn_sym = pool.intern_sym("verify_target") catch { return DomainBytes.new() }
+
+    // 3 value-producing NOP instructions (result_id 0, 1, 2) in a 1-block pod.
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_NOP, flags: 0, result_id: 0, type_id: tv, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_NOP, flags: 0, result_id: 1, type_id: tv, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_NOP, flags: 0, result_id: 2, type_id: tv, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: test_op, flags: test_flags, result_id: 3, type_id: tv, op0: op0, op1: op1, op2: op2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    pool.blocks.push(CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.pods.push(CbpirPod {
+        fn_id: 0,
+        blocks_start: 0,
+        blocks_len: 1,
+        insts_start: 0,
+        insts_len: u32_of(pool.insts.len()),
+        spans_start: 0,
+        spans_len: 0,
+        scopes_start: 0,
+        scopes_len: 0,
+        decl_span_id: CBPIR_NONE,
+        entry_block: 0,
+        reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: fn_sym,
+        link_sym: fn_sym,
+        export_sym: CBPIR_NONE,
+        ret_type: tv,
+        params_start: 0,
+        params_len: 0,
+        decl_span: CBPIR_NONE,
+        tls_dtor_fn: CBPIR_NONE,
+        flags: 0,
+        pod_index: 0,
+        effect_mask: 0,
+    })
+    return pool.serialize(0, sp, CBPIR_NONE, false) catch { DomainBytes.new() }
+}
+
+@test("FINDING-3.1: IF_EXPR inline values >= p_blocks_len pass cbpir_verify")
+fn t_verify_if_expr_inline_valid() {
+    let blob = build_verify_blob(CBPIR_OP_IF_EXPR, CBPIR_IF_AUX_A | CBPIR_IF_SCOPED, 0, 1, 2)
+    defer blob.drop()
+    let rep = cbpir_verify_detailed(blob)
+    defer rep.destroy()
+    assert_msg(rep.ok && rep.errors.len() == 0,
+        "valid inline IF_EXPR must pass with 0 errors, got " + fmt_i64(rep.errors.len()))
+}
+
+@test("FINDING-3.2: MATCH_ARM inline value >= p_blocks_len passes cbpir_verify")
+fn t_verify_match_arm_inline_valid() {
+    let blob = build_verify_blob(CBPIR_OP_MATCH_ARM, CBPIR_IF_AUX_A, 2, 0, 0)
+    defer blob.drop()
+    let rep = cbpir_verify_detailed(blob)
+    defer rep.destroy()
+    assert_msg(rep.ok && rep.errors.len() == 0,
+        "valid inline MATCH_ARM must pass with 0 errors, got " + fmt_i64(rep.errors.len()))
+}
+
+@test("FINDING-3.3: IF_EXPR dangling inline value ID is rejected")
+fn t_verify_if_expr_inline_dangling() {
+    let blob_then = build_verify_blob(CBPIR_OP_IF_EXPR, CBPIR_IF_AUX_A | CBPIR_IF_SCOPED, 0, 99, 2)
+    defer blob_then.drop()
+    let rep_then = cbpir_verify_detailed(blob_then)
+    defer rep_then.destroy()
+    assert_msg(!rep_then.ok && rep_then.errors.len() == 1,
+        "dangling IF_EXPR then-value must fail with 1 error")
+
+    let blob_else = build_verify_blob(CBPIR_OP_IF_EXPR, CBPIR_IF_AUX_A | CBPIR_IF_SCOPED, 0, 1, 99)
+    defer blob_else.drop()
+    let rep_else = cbpir_verify_detailed(blob_else)
+    defer rep_else.destroy()
+    assert_msg(!rep_else.ok && rep_else.errors.len() == 1,
+        "dangling IF_EXPR else-value must fail with 1 error")
+}
+
+@test("FINDING-3.4: MATCH_ARM dangling or CBPIR_NONE inline value ID is rejected")
+fn t_verify_match_arm_inline_invalid() {
+    let blob_bad = build_verify_blob(CBPIR_OP_MATCH_ARM, CBPIR_IF_AUX_A, 99, 0, 0)
+    defer blob_bad.drop()
+    let rep_bad = cbpir_verify_detailed(blob_bad)
+    defer rep_bad.destroy()
+    assert_msg(!rep_bad.ok && rep_bad.errors.len() == 1,
+        "dangling MATCH_ARM inline value must fail with 1 error")
+
+    let blob_none = build_verify_blob(CBPIR_OP_MATCH_ARM, CBPIR_IF_AUX_A, CBPIR_NONE, 0, 0)
+    defer blob_none.drop()
+    let rep_none = cbpir_verify_detailed(blob_none)
+    defer rep_none.destroy()
+    assert_msg(!rep_none.ok && rep_none.errors.len() == 1,
+        "CBPIR_NONE MATCH_ARM inline value must fail with 1 error")
+}
+
+@test("FINDING-3.5: BRANCH with CBPIR_IF_AUX_A still checks block bounds")
+fn t_verify_branch_aux_a_checks_blocks() {
+    // op1 == 1 is a valid value ID in this pod, but out of bounds for p_blocks_len == 1.
+    let blob = build_verify_blob(CBPIR_OP_BRANCH, CBPIR_IF_AUX_A, 0, 1, CBPIR_NONE)
+    defer blob.drop()
+    let rep = cbpir_verify_detailed(blob)
+    defer rep.destroy()
+    let mut found_blk_err = false
+    let mut ei: i64 = 0
+    while ei < rep.errors.len() {
+        if rep.errors.index_get(ei) == "cbpir_verify: BRANCH/IF_EXPR then-block out of pod bounds" {
+            found_blk_err = true
+        }
+        ei += 1
+    }
+    assert_msg(!rep.ok && found_blk_err,
+        "CBPIR_OP_BRANCH | CBPIR_IF_AUX_A must still reject out-of-bounds block index")
+}
+
+// ── FINDING-4: cleanup_obligations.kova ─────────────────────────────────────
+
+// Mode 0: external non-suspending symbol with sym_id == 1 while FuncTab[1] is MAY_SUSPEND.
+// Mode 1: external symbol call matching FuncTab[1].link_sym (MAY_SUSPEND).
+// Mode 2: external symbol call (sym_id >= fn_count) whose arg operand is CBPIR_OP_SUSPEND_YIELD.
+fn build_cleanup_ext_call_blob(mode: i64) -> DomainBytes {
+    let pool = CbpirInternPool.create() catch { return DomainBytes.new() }
+    let tv = pool.intern_type("void", make_ty(CBPIR_TY_VOID)) catch { return DomainBytes.new() }
+    let tb = pool.intern_type("bool", make_ty(CBPIR_TY_BOOL)) catch { return DomainBytes.new() }
+    let sp = pool.intern_sym("demo.cleanup_ext") catch { return DomainBytes.new() }
+    // Ensure ext_safe_sym has sym_id == 1 (colliding with FuncTab[1] if misindexed as FuncId).
+    let ext_safe_sym = pool.intern_sym("ext_non_suspend_drop") catch { return DomainBytes.new() }
+    assert_eq(builtin.to[i64](ext_safe_sym), 1)
+    let fn0_sym = pool.intern_sym("owner_fn") catch { return DomainBytes.new() }
+    let fn1_name_sym = pool.intern_sym("async_helper") catch { return DomainBytes.new() }
+    let fn1_link_sym = pool.intern_sym("demo__async_helper") catch { return DomainBytes.new() }
+    let ext_high_sym = pool.intern_sym("ext_high_sym_drop") catch { return DomainBytes.new() }
+    let df_sym = pool.intern_sym("$df_1") catch { return DomainBytes.new() }
+
+    let i_var = u32_of(pool.insts.len())
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: i_var, type_id: tb, op0: df_sym, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let i_br = u32_of(pool.insts.len())
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_BRANCH, flags: CBPIR_IF_AUX_A, result_id: CBPIR_NONE, type_id: tv, op0: i_var, op1: 1, op2: CBPIR_NONE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let i_def = u32_of(pool.insts.len())
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_DEFER, flags: 0, result_id: CBPIR_NONE, type_id: tv, op0: 2, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let i_ret = u32_of(pool.insts.len())
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: tv, op0: CBPIR_NONE, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let mut arg_start: u32 = 0
+    let mut arg_len: u32 = 0
+    if mode == 2 {
+        let i_susp = u32_of(pool.insts.len())
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: i_susp, type_id: tv, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        arg_start = pool.push_extra(i_susp) catch { return DomainBytes.new() }
+        arg_len = 1
+    }
+    let target_sym = if mode == 0 { ext_safe_sym } else if mode == 1 { fn1_link_sym } else { ext_high_sym }
+    let i_call = u32_of(pool.insts.len())
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_CALL,
+        flags: CBPIR_IF_AUX_A,
+        result_id: CBPIR_NONE,
+        type_id: tv,
+        op0: arg_start,
+        op1: arg_len,
+        op2: target_sym,
+        span_id: CBPIR_NONE,
+        scope_id: CBPIR_NONE,
+    })
+
+    let e0 = pool.push_extra(i_var) catch { return DomainBytes.new() }
+    let _ = pool.push_extra(i_def) catch { return DomainBytes.new() }
+    let _ = pool.push_extra(i_ret) catch { return DomainBytes.new() }
+    let e1 = pool.push_extra(i_call) catch { return DomainBytes.new() }
+    let e2 = pool.push_extra(i_br) catch { return DomainBytes.new() }
+
+    pool.blocks.push(CbpirBlock { insts_start: e0, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.blocks.push(CbpirBlock { insts_start: e1, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    pool.blocks.push(CbpirBlock { insts_start: e2, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_DEFERRED })
+    pool.pods.push(CbpirPod {
+        fn_id: 0,
+        blocks_start: 0,
+        blocks_len: 3,
+        insts_start: 0,
+        insts_len: u32_of(pool.insts.len()),
+        spans_start: 0,
+        spans_len: 0,
+        scopes_start: 0,
+        scopes_len: 0,
+        decl_span_id: CBPIR_NONE,
+        entry_block: 0,
+        reserved: 0,
+    })
+    // FuncTab[0]: owner_fn
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: fn0_sym,
+        link_sym: fn0_sym,
+        export_sym: CBPIR_NONE,
+        ret_type: tv,
+        params_start: 0,
+        params_len: 0,
+        decl_span: CBPIR_NONE,
+        tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_HAS_DEFER,
+        pod_index: 0,
+        effect_mask: 0,
+    })
+    // FuncTab[1]: unrelated MAY_SUSPEND function (index 1 collides with ext_safe_sym == 1).
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: fn1_name_sym,
+        link_sym: fn1_link_sym,
+        export_sym: CBPIR_NONE,
+        ret_type: tv,
+        params_start: 0,
+        params_len: 0,
+        decl_span: CBPIR_NONE,
+        tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND,
+        pod_index: CBPIR_NONE,
+        effect_mask: 0,
+    })
+    return pool.serialize(0, sp, CBPIR_NONE, false) catch { DomainBytes.new() }
+}
+
+@test("FINDING-4.1: external non-suspending CALL|AUX_A with sym_id==1 is not confused with FuncTab[1]")
+fn t_cleanup_ext_sym_safe() {
+    let blob = build_cleanup_ext_call_blob(0)
+    defer blob.drop()
+    let rep = cleanup_verify(blob)
+    defer rep.destroy()
+    assert_msg(rep.ok && rep.problems.len() == 0 && rep.moving_destructors == 0,
+        "external non-suspending CALL|AUX_A must verify clean, got " + cleanup_code_name(rep.error_code))
+}
+
+@test("FINDING-4.2: external CALL|AUX_A matching MAY_SUSPEND link_sym reports IMPLICIT_SUSPEND")
+fn t_cleanup_ext_sym_may_suspend() {
+    let blob = build_cleanup_ext_call_blob(1)
+    defer blob.drop()
+    let rep = cleanup_verify(blob)
+    defer rep.destroy()
+    assert_msg(!rep.ok && rep.error_code == CLEANUP_ERR_IMPLICIT_SUSPEND && rep.moving_destructors == 1,
+        "CALL|AUX_A matching MAY_SUSPEND symbol must report IMPLICIT_SUSPEND with moving_destructors == 1")
+}
+
+@test("FINDING-4.3: external CALL|AUX_A (sym_id >= fn_count) still audits suspend operands")
+fn t_cleanup_ext_sym_suspend_arg() {
+    let blob = build_cleanup_ext_call_blob(2)
+    defer blob.drop()
+    let rep = cleanup_verify(blob)
+    defer rep.destroy()
+    assert_msg(!rep.ok && rep.error_code == CLEANUP_ERR_IMPLICIT_SUSPEND,
+        "CALL|AUX_A with suspend argument must report IMPLICIT_SUSPEND via co_operands")
+}

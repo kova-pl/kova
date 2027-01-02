@@ -1,0 +1,151 @@
+package protocol_test
+
+import rt.coro.stackless.{replay_wake_commit, wake_decision, ready_decision, park_decision, owner_decision, reclaim_decision}
+import rt.sched.deque.{pop_decision}
+import rt.sched.park.{sleep_decision}
+import rt.sync.wait_core.{
+    identity_decision, settle_decision, completion_decision, reuse_decision, WaitIdentity, WaitSlotCore, WaitSlotData,
+    wait_slot_init, wait_slot_park, wait_slot_settle, wait_slot_complete_io, wait_slot_state,
+}
+import rt.coro.wait_op.{claim_decision}
+
+// The verifier checks imported contracts at their definitions. Compose their
+// postconditions here, then replay with the production calls below. Assume
+// paired SC fences, OS compare-and-wait, no epoch wrap and eventual delivery.
+@requires(sleep == (current == epoch))
+@ensures(r => r)
+pub fn registered_publication(current: u32, epoch: u32, sleep: bool) -> bool {
+    return !sleep || current == epoch
+}
+
+// Owner and thief compare the same top. Exactly one CAS succeeds.
+@requires(owner == (remaining > 0 || (remaining == 0 && claimed)))
+@requires(remaining == 0)
+@ensures(r => r)
+pub fn last_entry_has_one_owner(remaining: i64, claimed: bool, owner: bool) -> bool {
+    let thief = !claimed
+    return owner != thief
+}
+
+@test
+fn publication_prevents_sleep() {
+    assert(!sleep_decision(2, 1))
+    assert(sleep_decision(1, 1))
+    assert(registered_publication(2, 1, sleep_decision(2, 1)))
+}
+
+@test
+fn owner_thief_race() {
+    assert(last_entry_has_one_owner(0, true, pop_decision(0, true)))
+    assert(last_entry_has_one_owner(0, false, pop_decision(0, false)))
+    assert(!pop_decision(-1, false))
+    assert(pop_decision(1, false))
+}
+
+// Induction step for any subsequent delivery after a winner. A backend
+// acknowledgment may still release its reference but cannot deliver again.
+@requires(state >= 3 && state <= 5)
+@requires(!won || (state == 1 || state == 2))
+@requires(!deliver || (state == 1 || state == 2))
+@ensures(r => r)
+pub fn terminal_is_absorbing(state: i32, won: bool, deliver: bool) -> bool {
+    return !won && !deliver
+}
+
+@test
+fn both_orders_of_completion_timeout_and_cancel() {
+    let success = claim_decision(1)
+    assert(success == 3 && claim_decision(0) == 0)
+    assert(claim_decision(2) == 5 && claim_decision(3) == 4)
+    for outcome in 2..4 {
+        let other = claim_decision(builtin.lossy_to[i32](outcome))
+        for state in 1..3 {
+            let pending = builtin.lossy_to[i32](state)
+            assert(settle_decision(true, pending, success, false))
+            assert(!settle_decision(true, success, other, false))
+            assert(settle_decision(true, pending, other, false))
+            assert(!settle_decision(true, other, success, false))
+            assert(!settle_decision(true, pending, success, true))
+            assert(completion_decision(true, pending, true) == 1)
+            assert(settle_decision(true, pending, other, true))
+            assert(!reuse_decision(other, true, false))
+            assert(completion_decision(true, other, true) == 2)
+            assert(completion_decision(true, other, false) == 0)
+            assert(reuse_decision(other, false, false))
+            assert(!reuse_decision(other, false, true))
+        }
+    }
+}
+
+@test
+fn late_delivery_after_rearm() {
+    assert(identity_decision(8, 7, 6, 8, 7, 6))
+    assert(!identity_decision(8, 7, 6, 9, 7, 6))
+    assert(!identity_decision(8, 7, 6, 8, 9, 6))
+    assert(!identity_decision(8, 7, 6, 8, 7, 9))
+    assert(!settle_decision(false, 2, 4, true))
+    assert(completion_decision(false, 2, true) == 0)
+    assert(!reuse_decision(2, false, false))
+    assert(!settle_decision(true, 1, 0, false))
+}
+
+@test
+fn racing_wakes() {
+    for i in 0..6 {
+        let kind = builtin.lossy_to[u32](i)
+        for flags in 0..4 {
+            let wait = flags % 2 == 1
+            let timer = flags >= 2
+            let notified = wake_decision(2)
+            assert(notified == 3 && wake_decision(notified) == notified)
+            assert(park_decision(notified, kind, wait, timer) == 1)
+            let action = park_decision(2, kind, wait, timer)
+            if kind == 0 { assert(action == (if wait { 6 } else if timer { 7 } else { 0 })) }
+            else { assert(action == (if kind < 3 { kind } else { 3 })) }
+        }
+    }
+    assert(ready_decision(0) && ready_decision(2) && ready_decision(3))
+    assert(!ready_decision(4) && !ready_decision(5))
+    assert(wake_decision(4) == 4 && wake_decision(5) == 5)
+    assert(owner_decision(0, 2) && owner_decision(2, 2))
+    assert(!owner_decision(2, 3))
+}
+
+@test
+fn parent_storage_survives_cancellation() {
+    assert(!reclaim_decision(true, 0, false))
+    assert(!reclaim_decision(false, 2, false))
+    assert(!reclaim_decision(false, 0, true))
+    assert(reclaim_decision(false, 0, false))
+}
+
+// Two wakes before, after or straddling the poll owner's park commit.
+@test
+fn one_publication_across_commit() {
+    for position in 0..3 { assert(replay_wake_commit(position)) }
+}
+
+// Replay against the gated production slot as well as the pure transitions.
+@test
+fn backend_ledger_replay() {
+    let empty = WaitIdentity { resource_gen: 0, wait_token: 0, in_flight_op_id: 0 }
+    let mut storage = WaitSlotCore { gate: 0, padding: 0,
+        data: WaitSlotData { identity: empty, state: 0, backend_pending: 0 } }
+    let slot = builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(storage)))
+    let first = WaitIdentity { resource_gen: 7, wait_token: 11, in_flight_op_id: 37 }
+    let second = WaitIdentity { resource_gen: 8, wait_token: 12, in_flight_op_id: 38 }
+    assert(wait_slot_init(slot, first))
+    assert(wait_slot_park(slot, first) == 2)
+    assert(wait_slot_settle(slot, first, claim_decision(2)) == 1)
+    assert(wait_slot_settle(slot, first, claim_decision(3)) == 0)
+    assert(!wait_slot_init(slot, second))
+    assert(wait_slot_complete_io(slot, first) == 2)
+    assert(wait_slot_state(slot, first) == 5)
+    assert(wait_slot_init(slot, second))
+    assert(wait_slot_settle(slot, first, 4) == 0)
+    assert(wait_slot_complete_io(slot, first) == 0)
+    assert(wait_slot_complete_io(slot, second) == 1)
+    assert(wait_slot_complete_io(slot, second) == 0)
+    assert(wait_slot_settle(slot, second, 4) == 0)
+    assert(wait_slot_state(slot, second) == 3)
+}

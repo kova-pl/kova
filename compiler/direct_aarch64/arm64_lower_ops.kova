@@ -2,12 +2,15 @@
 
 package stage1.direct_aarch64.arm64_lower_ops
 
+import stage1.direct_common.direct_pgo.{ColdRange}
+import stage1.direct_common.direct_tv.{direct_registers, direct_needs_check, direct_note_interval}
 import stage1.direct_aarch64.arm64_abi.{
-    AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, indirect_c_struct, is_large_kova_agg,
+    AbiLeaf, abi_parallel_moves, abi_stack, abi_transfer, abi_value, adjust_sp, indirect_c_struct, is_large_kova_agg, kova_copy,
+    unwrap_transparent_c_struct,
 }
 import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg}
 import stage1.direct_common.direct_obj.{ObjUnit}
-import stage1.direct_common.direct_types.{DirectError, align_up, str_starts_with_ascii}
+import stage1.direct_common.direct_types.{NativePlan, DirectError, align_up, str_starts_with_ascii}
 import stage1.direct_aarch64.arm64_ir.{Arm64TypeLayout, a64_i64_u32, a64_u32_i64}
 import stage1.direct_aarch64.arm64_isa.{
     CodeBuf, Cond, FReg, Reg, SP, V0, V1, X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X16, X17, XZR,
@@ -19,7 +22,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_INTOP_CHECKED_ADD, CBPIR_INTOP_CHECKED_SUB, CBPIR_INTOP_CHECKED_MUL,
     CBPIR_INTOP_SATURATING_ADD, CBPIR_INTOP_SATURATING_SUB, CBPIR_INTOP_SATURATING_MUL,
     CBPIR_INTOP_OVERFLOWING_ADD, CBPIR_INTOP_OVERFLOWING_MUL, CBPIR_INTOP_OVERFLOWING_SUB,
-    CBPIR_INTOP_ROTL, CBPIR_INTOP_ROTR, CBPIR_INTOP_WRAPPING_ADD, CBPIR_INTOP_WRAPPING_MUL,
+    CBPIR_INTOP_CTZ, CBPIR_INTOP_ROTL, CBPIR_INTOP_ROTR, CBPIR_INTOP_WRAPPING_ADD, CBPIR_INTOP_WRAPPING_MUL,
     CBPIR_INTOP_WRAPPING_SUB, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT,
     CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_GE, CBPIR_OP_GT,
     CBPIR_OP_LE, CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NOT, CBPIR_OP_REM,
@@ -51,8 +54,11 @@ pub struct PlaceAddr {
     pub is_float: bool, pub is_signed: bool,
 }
 pub struct FnLowerCtx {
+    pub pgo_plan: Option[NativePlan] = None,
+    pub cold: Option[DomainVec[ColdRange]] = None,
     pub fn_id: i64, pub pod: CbpirPod, pub ret_type: u32, pub is_raw_ssa: bool,
     pub is_macos: bool, pub code: CodeBuf, pub ra: RegAlloc, pub epilogue_lbl: u32,
+    pub scalar_epilogue_lbl: u32 = 0,
     pub cleanups: DomainVec[CleanupEntry], pub shield_cleanup: bool, pub cleanup_cancelled: Option[i32],
     pub ret_slot: Option[i32], pub locals: DomainVec[LocalSlot], pub loops: DomainVec[LoopLabels],
     pub param_slots: DomainVec[i32], pub param_types: DomainVec[u32],
@@ -66,6 +72,7 @@ pub struct FnLowerCtx {
 
 impl FnLowerCtx {
     pub fn destroy(self) {
+        if let Some(ranges) = self.cold { ranges.drop() }
         self.code.destroy(); self.ra.destroy(); self.locals.drop(); self.loops.drop(); self.cleanups.drop()
         self.param_slots.drop(); self.param_types.drop(); self.ssa_ops.drop(); self.live_reg_ssa.drop()
         self.result_to_inst.drop(); self.cfg_labels.drop(); self.phi_edges.drop()
@@ -206,6 +213,7 @@ const TRAP_DIV_ZERO: i64 = 2
 const TRAP_REM_ZERO: i64 = 3
 const TRAP_DIV_OVERFLOW: i64 = 4
 const TRAP_SHIFT: i64 = 5
+const TRAP_CHAR: i64 = 6
 
 fn emit_trap(code: CodeBuf, mut unit: ObjUnit, kind: i64, msg: String) -> Result[void, DirectError] {
     code.mov_imm64(X0, kind)
@@ -241,6 +249,7 @@ fn trap_if(fctx: FnLowerCtx, unit: ObjUnit, fault: Cond, reason: i64) -> Result[
     else if reason == TRAP_REM_ZERO { emit_trap(code, unit, 4, "modulo by zero")? }
     else if reason == TRAP_DIV_OVERFLOW { emit_trap(code, unit, 3, "signed division overflow")? }
     else if reason == TRAP_SHIFT { emit_trap(code, unit, 0, "shift count out of bounds")? }
+    else if reason == TRAP_CHAR { emit_trap(code, unit, 0, "invalid unicode scalar value in char cast")? }
     else { emit_trap(code, unit, 3, "arithmetic overflow")? }
     code.bind_label(ok)
     return Ok(void)
@@ -248,9 +257,9 @@ fn trap_if(fctx: FnLowerCtx, unit: ObjUnit, fault: Cond, reason: i64) -> Result[
 
 // Defensive sign-gated overflow exemption: unsigned ops check NUW, signed ops check NSW,
 // and CBPIR_FLAG_NO_OVERFLOW always exempts.
-fn check_arithmetic(fctx: FnLowerCtx, ins: CbpirInst, is_uns: bool) -> bool {
+fn check_arithmetic(_fctx: FnLowerCtx, ins: CbpirInst, is_uns: bool) -> bool {
     let sign_flag = if is_uns { CBPIR_IF_NUW } else { CBPIR_IF_NSW }
-    return !fctx.is_raw_ssa && (ins.flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
+    return direct_needs_check(ins.flags, sign_flag)
 }
 
 fn extend_constant(value: i64, bits: i64, uns: bool) -> i64 {
@@ -325,11 +334,13 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
 
     // String concat via runtime `keel_str_value_concat(&out, &lhs, &rhs)`
     if op == CBPIR_OP_STR_CONCAT {
+        let mut ls_tmp = false
         let ls = match lhs.op { Operand.Slot(o, _, _, _) => o, _ => {
-            let s = fctx.ra.alloc_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, lhs.op, s, 24, false); s
+            let s = fctx.ra.alloc_temp_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, lhs.op, s, 24, false); ls_tmp = true; s
         }}
+        let mut rs_tmp = false
         let rs = match rhs.op { Operand.Slot(o, _, _, _) => o, _ => {
-            let s = fctx.ra.alloc_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, rhs.op, s, 24, false); s
+            let s = fctx.ra.alloc_temp_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, rhs.op, s, 24, false); rs_tmp = true; s
         }}
         let out_s = fctx.ra.alloc_slot(24, 8)
         fctx.spill_ssa_temps()
@@ -337,22 +348,28 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         fctx.code.compute_addr(X1, SP, builtin.to[i64](ls))
         fctx.code.compute_addr(X2, SP, builtin.to[i64](rs))
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_concat"))
+        if ls_tmp { fctx.ra.free_temp_slot(ls, 24, 8) }
+        if rs_tmp { fctx.ra.free_temp_slot(rs, 24, 8) }
         fctx.ra.invalidate_cache()
         return Ok(EvalVal { op: Operand.Slot(out_s, 24, false, false), type_id: res_tid })
     }
 
     // String equality via runtime `keel_str_value_eq(&lhs, &rhs)`
     if (op == CBPIR_OP_EQ || op == CBPIR_OP_NE) && lhs_l.is_text {
+        let mut ls_tmp = false
         let ls = match lhs.op { Operand.Slot(o, _, _, _) => o, _ => {
-            let s = fctx.ra.alloc_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, lhs.op, s, 24, false); s
+            let s = fctx.ra.alloc_temp_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, lhs.op, s, 24, false); ls_tmp = true; s
         }}
+        let mut rs_tmp = false
         let rs = match rhs.op { Operand.Slot(o, _, _, _) => o, _ => {
-            let s = fctx.ra.alloc_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, rhs.op, s, 24, false); s
+            let s = fctx.ra.alloc_temp_slot(24, 8); fctx.ra.store_op_to_slot(fctx.code, rhs.op, s, 24, false); rs_tmp = true; s
         }}
         fctx.spill_ssa_temps()
         fctx.code.compute_addr(X0, SP, builtin.to[i64](ls))
         fctx.code.compute_addr(X1, SP, builtin.to[i64](rs))
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_eq"))
+        if ls_tmp { fctx.ra.free_temp_slot(ls, 24, 8) }
+        if rs_tmp { fctx.ra.free_temp_slot(rs, 24, 8) }
         fctx.code.and_imm1(X0, X0)
         if op == CBPIR_OP_NE { fctx.code.eor_imm1(X0, X0) }
         let res_op = fctx.ra.finish_gp_result(fctx.code, X0, 1, false)
@@ -362,6 +379,44 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     let is_fp = ((ins.flags & CBPIR_IF_FP) != 0) || lhs_l.is_float
     if is_fp {
         let is64 = lhs_l.size == 8
+        if op == CBPIR_OP_REM {
+            if lhs_l.size != 4 && lhs_l.size != 8 {
+                return Err(DirectError.Fallback("unsupported fp remainder width"))
+            }
+            let mut ls_tmp = false
+            let ls = match lhs.op {
+                Operand.Slot(o, _, _, _) => o,
+                _ => {
+                    let s = fctx.ra.alloc_temp_slot(lhs_l.size, lhs_l.size)
+                    fctx.ra.store_op_to_slot(fctx.code, lhs.op, s, lhs_l.size, true)
+                    ls_tmp = true
+                    s
+                },
+            }
+            let mut rs_tmp = false
+            let rs = match rhs.op {
+                Operand.Slot(o, _, _, _) => o,
+                _ => {
+                    let s = fctx.ra.alloc_temp_slot(lhs_l.size, lhs_l.size)
+                    fctx.ra.store_op_to_slot(fctx.code, rhs.op, s, lhs_l.size, true)
+                    rs_tmp = true
+                    s
+                },
+            }
+            fctx.ra.release_op(lhs.op)
+            fctx.ra.release_op(rhs.op)
+            fctx.spill_ssa_temps()
+            fctx.code.ldr_fp_uoff(V0, SP, builtin.to[i64](ls), is64)
+            fctx.code.ldr_fp_uoff(V1, SP, builtin.to[i64](rs), is64)
+            if ls_tmp { fctx.ra.free_temp_slot(ls, lhs_l.size, lhs_l.size) }
+            if rs_tmp { fctx.ra.free_temp_slot(rs, lhs_l.size, lhs_l.size) }
+            // `arm64_obj` prepends `_` once for Mach-O extern symbols; Linux ELF64 keeps `fmod`/`fmodf`.
+            let sym = if is64 { "fmod" } else { "fmodf" }
+            fctx.code.bl_sym(unit.intern_sym(sym))
+            fctx.ra.invalidate_cache()
+            let res_op = fctx.ra.finish_fp_result(fctx.code, V0, is64)
+            return Ok(EvalVal { op: res_op, type_id: res_tid })
+        }
         let fl = fctx.ra.materialize_fp(fctx.code, lhs.op, V0, is64)
         let fr = fctx.ra.materialize_fp(fctx.code, rhs.op, V1, is64)
         if op == CBPIR_OP_EQ || op == CBPIR_OP_NE || op == CBPIR_OP_LT ||
@@ -380,9 +435,6 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
             fctx.code.cset(dst, cond, false)
             let res_op = fctx.ra.finish_gp_result(fctx.code, dst, 1, false)
             return Ok(EvalVal { op: res_op, type_id: res_tid })
-        }
-        if op == CBPIR_OP_REM {
-            return Err(DirectError.Fallback("floating-point remainder (frem)"))
         }
         let dst = fctx.ra.alloc_fp() ?? V0
         if op == CBPIR_OP_ADD { fctx.code.fadd(dst, fl, fr, is64) }
@@ -434,15 +486,21 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         }
     }
 
-    let rn = fctx.ra.materialize_gp(fctx.code, lhs.op, X16)
-    if lhs_l.size < 4 { normalize_int_width(fctx.code, rn, lhs_l.size, !is_uns) }
+    let mut rn = fctx.ra.materialize_gp(fctx.code, lhs.op, X16)
+    if lhs_l.size < 4 {
+        fctx.ra.clobber_gp(X16)
+        normalize_int_width_into(fctx.code, X16, rn, lhs_l.size, !is_uns)
+        rn = X16
+    }
 
     // Comparisons (with imm12 folding!)
     if op == CBPIR_OP_EQ || op == CBPIR_OP_NE || op == CBPIR_OP_LT ||
         op == CBPIR_OP_LE || op == CBPIR_OP_GT || op == CBPIR_OP_GE {
         if lhs_l.size < 4 {
-            let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
-            normalize_int_width(fctx.code, rm, lhs_l.size, !is_uns)
+            let mut rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
+            fctx.ra.clobber_gp(X17)
+            normalize_int_width_into(fctx.code, X17, rm, lhs_l.size, !is_uns)
+            rm = X17
             fctx.code.cmp_reg(rn, rm, false)
         } else {
             fctx.ra.emit_cmp_fold(fctx.code, rn, rhs.op, is64)
@@ -473,7 +531,14 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     let dst = fctx.ra.alloc_gp() ?? X16
     fctx.ra.clobber_gp(dst)
 
-    if checked {
+    let record = (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0 && (op == CBPIR_OP_ADD || op == CBPIR_OP_SUB)
+    if record && lhs_l.size >= 4 {
+        let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
+        let start = fctx.code.buf.len()
+        if op == CBPIR_OP_ADD { fctx.code.add_reg(dst, rn, rm, is64) }
+        else { fctx.code.sub_reg(dst, rn, rm, is64) }
+        direct_note_interval(unit, start, fctx.code.buf.len(), op, lhs_l.size * 8, !is_uns, ins.result_id, direct_registers(dst.raw, rn.raw, rm.raw))
+    } else if checked {
         let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
         checked_binary(fctx, unit, op, dst, rn, rm, lhs_l.size, is_uns)?
     } else if op == CBPIR_OP_ADD {
@@ -484,17 +549,19 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         fctx.ra.emit_mul_fold(fctx.code, dst, rn, rhs.op, is64)
     } else if op == CBPIR_OP_DIV || op == CBPIR_OP_REM {
         let rem = op == CBPIR_OP_REM
-        let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
-        if lhs_l.size < 4 { normalize_int_width(fctx.code, rm, lhs_l.size, !is_uns) }
-        if !fctx.is_raw_ssa {
-            fctx.code.cmp_imm(rm, 0, is64)
-            trap_if(fctx, unit, Cond.Eq, if rem { TRAP_REM_ZERO } else { TRAP_DIV_ZERO })?
-            if !is_uns && !rem {
-                fctx.code.mov_imm64(X8, (-1) << (lhs_l.size * 8 - 1))
-                fctx.code.cmn_imm(rm, 1, is64)
-                fctx.code.ccmp_reg(rn, X8, 0, Cond.Eq, is64)
-                trap_if(fctx, unit, Cond.Eq, TRAP_DIV_OVERFLOW)?
-            }
+        let mut rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
+        if lhs_l.size < 4 {
+            fctx.ra.clobber_gp(X17)
+            normalize_int_width_into(fctx.code, X17, rm, lhs_l.size, !is_uns)
+            rm = X17
+        }
+        fctx.code.cmp_imm(rm, 0, is64)
+        trap_if(fctx, unit, Cond.Eq, if rem { TRAP_REM_ZERO } else { TRAP_DIV_ZERO })?
+        if !is_uns && !rem {
+            fctx.code.mov_imm64(X8, (-1) << (lhs_l.size * 8 - 1))
+            fctx.code.cmn_imm(rm, 1, is64)
+            fctx.code.ccmp_reg(rn, X8, 0, Cond.Eq, is64)
+            trap_if(fctx, unit, Cond.Eq, TRAP_DIV_OVERFLOW)?
         }
         // AArch64 defines SDIV(MIN, -1) as MIN, so MSUB gives zero even
         // in this case. Keep the dividend live until the subtraction.
@@ -515,21 +582,29 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         let bits = lhs_l.size * 8
         match rhs.op {
             Operand.Imm(sh, _, _) => {
-                if !fctx.is_raw_ssa && (sh < 0 || sh >= bits) {
+                if sh < 0 || sh >= bits {
                     emit_trap(fctx.code, unit, 0, "shift count out of bounds")?
                 } else {
-                    let count = a64_i64_u32(if fctx.is_raw_ssa { sh & (bits - 1) } else { sh })
+                    let count = a64_i64_u32(sh)
                     if op == CBPIR_OP_SHL { fctx.code.lsl_imm(dst, rn, count, is64) }
                     else if is_uns { fctx.code.lsr_imm(dst, rn, count, is64) }
                     else { fctx.code.asr_imm(dst, rn, count, is64) }
                 }
             },
             _ => {
-                let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
-                if !fctx.is_raw_ssa {
-                    fctx.code.cmp_imm(rm, a64_i64_u32(bits), is64)
-                    trap_if(fctx, unit, Cond.Cs, TRAP_SHIFT)?
+                let rhs_l = cur.type_layout(rhs.type_id)?
+                if rhs_l.size == 16 {
+                    fctx.ra.free_gp(dst)
+                    return Err(DirectError.Fallback("128-bit shift count"))
                 }
+                let mut rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
+                if rhs_l.size < 4 {
+                    normalize_int_width_into(fctx.code, X17, rm, rhs_l.size, rhs_l.is_signed)
+                    rm = X17
+                }
+                let rhs_cmp64 = rhs_l.size > 4
+                fctx.code.cmp_imm(rm, a64_i64_u32(bits), rhs_cmp64)
+                trap_if(fctx, unit, Cond.Cs, TRAP_SHIFT)?
                 if op == CBPIR_OP_SHL { fctx.code.lslv_reg(dst, rn, rm, is64) }
                 else if is_uns { fctx.code.lsrv_reg(dst, rn, rm, is64) }
                 else { fctx.code.asrv_reg(dst, rn, rm, is64) }
@@ -615,6 +690,42 @@ pub fn emit_intop_expr(cur: CbpirCursor, mut fctx: FnLowerCtx,
     if al.is_scalar && !al.is_float && al.size == 16 {
         return emit_intop_i128(cur, fctx, ins, a, b, al, res_tid)
     }
+    if kind == CBPIR_INTOP_CTZ {
+        if !al.is_scalar || al.is_float {
+            return Err(DirectError.Fallback("ctz on non-integer type"))
+        }
+        if al.size != 1 && al.size != 2 && al.size != 4 && al.size != 8 {
+            return Err(DirectError.Fallback("unsupported ctz width"))
+        }
+        let res_l = cur.type_layout(res_tid)?
+        let rn = fctx.ra.materialize_gp(fctx.code, a.op, X16)
+        let dst = fctx.ra.alloc_gp() ?? X16
+        fctx.ra.clobber_gp(dst)
+        if al.size == 1 {
+            // Set sentinel bit 8 so upper junk bits are ignored and ctz(0) == 8.
+            fctx.code.movz(X17, 0x100, 0, false)
+            fctx.code.orr_reg(X16, rn, X17, false)
+            fctx.code.rbit_32(dst, X16)
+            fctx.code.clz_32(dst, dst)
+        } else if al.size == 2 {
+            // Set sentinel bit 16 so upper junk bits are ignored and ctz(0) == 16.
+            fctx.code.movz(X17, 0x1, 1, false)
+            fctx.code.orr_reg(X16, rn, X17, false)
+            fctx.code.rbit_32(dst, X16)
+            fctx.code.clz_32(dst, dst)
+        } else if al.size == 4 {
+            fctx.code.rbit_32(dst, rn)
+            fctx.code.clz_32(dst, dst)
+        } else {
+            fctx.code.rbit_64(dst, rn)
+            fctx.code.clz_64(dst, dst)
+        }
+        if res_l.size < 4 { normalize_int_width(fctx.code, dst, res_l.size, res_l.is_signed) }
+        // Do NOT release b.op: CBPIR_INTOP_CTZ is unary and `hir_to_cbpir_builtin` sets op1=0.
+        fctx.ra.release_op(a.op)
+        let res_op = fctx.ra.finish_gp_result(fctx.code, dst, a64_i64_u32(res_l.size), res_l.is_signed)
+        return Ok(EvalVal { op: res_op, type_id: res_tid })
+    }
     if (kind >= CBPIR_INTOP_CHECKED_ADD && kind <= CBPIR_INTOP_CHECKED_MUL) ||
         (kind >= CBPIR_INTOP_SATURATING_ADD && kind <= CBPIR_INTOP_SATURATING_MUL) {
         return checked_intop(cur, fctx, ins, a, b, al)
@@ -678,6 +789,19 @@ pub fn emit_intop_expr(cur: CbpirCursor, mut fctx: FnLowerCtx,
     return Ok(EvalVal { op: res_op, type_id: res_tid })
 }
 
+fn emit_check_unicode_scalar(fctx: FnLowerCtx, unit: ObjUnit, val_reg: Reg) -> Result[void, DirectError] {
+    let code = fctx.code
+    // Reject val > 0x10FFFF (unsigned; sign-extended negative integers have high bits set).
+    code.mov_imm64(X17, 0x10FFFF)
+    code.cmp_reg(val_reg, X17, true)
+    trap_if(fctx, unit, Cond.Hi, TRAP_CHAR)?
+    // Reject UTF-16 surrogates [0xD800..0xDFFF]: unsigned (val - 0xD800) <= 0x7FF.
+    code.mov_imm64(X17, 0xD800)
+    code.sub_reg(X17, val_reg, X17, true)
+    code.cmp_imm(X17, 0x7FF, true)
+    return trap_if(fctx, unit, Cond.Ls, TRAP_CHAR)
+}
+
 pub fn emit_cast_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                       src: EvalVal, dst_tid: u32, is_bitcast: bool) -> Result[EvalVal, DirectError] {
     if dst_tid == CBPIR_NONE || cur.is_void(dst_tid) {
@@ -688,14 +812,15 @@ pub fn emit_cast_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     let sl = cur.type_layout(src.type_id)?
     let dl = cur.type_layout(dst_tid)?
     let dst_row = cur.type_row(dst_tid)?
-    if dst_row.kind == CBPIR_TY_CHAR && !is_bitcast {
-        return Err(DirectError.Fallback("checked char unicode scalar cast"))
-    }
     if !sl.is_scalar || !dl.is_scalar {
         return Err(DirectError.Fallback("non-scalar cast"))
     }
+    let dst_is_char = dst_row.kind == CBPIR_TY_CHAR && !is_bitcast
+    if dst_is_char && sl.is_float {
+        return Err(DirectError.Fallback("float to char cast"))
+    }
     if sl.size == 16 || dl.size == 16 {
-        return emit_cast_i128(cur, fctx, unit, src, sl, dst_tid, dl, dst_row.kind == CBPIR_TY_BOOL, is_bitcast)
+        return emit_cast_i128(cur, fctx, unit, src, sl, dst_tid, dl, dst_row.kind == CBPIR_TY_BOOL, dst_is_char, is_bitcast)
     }
     if is_bitcast {
         if !sl.is_float && dl.is_float {
@@ -720,7 +845,14 @@ pub fn emit_cast_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         let rd = fctx.ra.alloc_gp() ?? X16
         fctx.ra.clobber_gp(rd)
         if !rd.eq(rn) { fctx.code.mov_reg(rd, rn, true) }
-        if dst_row.kind == CBPIR_TY_BOOL {
+        if dst_is_char {
+            let src_row = cur.type_row(src.type_id)?
+            if src_row.kind != CBPIR_TY_CHAR {
+                if sl.size < 8 { normalize_int_width(fctx.code, rd, sl.size, sl.is_signed) }
+                emit_check_unicode_scalar(fctx, unit, rd)?
+            }
+            normalize_int_width(fctx.code, rd, dl.size, false)
+        } else if dst_row.kind == CBPIR_TY_BOOL {
             fctx.code.and_imm1(rd, rd)
         } else if dl.size > sl.size {
             normalize_int_width(fctx.code, rd, sl.size, sl.is_signed)
@@ -765,17 +897,100 @@ pub fn emit_cast_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     return Ok(EvalVal { op: fctx.ra.finish_fp_result(fctx.code, fd, dl.size == 8), type_id: dst_tid })
 }
 
+// NOTE: Propagating explicit `is_variadic` metadata through `CbpirFuncDecl` is tracked
+// separately for full fail-closed coverage of arbitrary user-declared variadic C externs.
+fn variadic_fixed_arity(name: String) -> i64 {
+    if name == "printf" || name == "scanf" || name == "warn" || name == "warnx" ||
+        name == "syscall" { return 1 }
+    if name == "fprintf" || name == "sprintf" || name == "sscanf" || name == "fscanf" ||
+        name == "dprintf" || name == "asprintf" || name == "open" || name == "fcntl" ||
+        name == "ioctl" || name == "syslog" || name == "sem_open" || name == "err" ||
+        name == "errx" || name == "execl" || name == "execle" || name == "execlp" { return 2 }
+    if name == "snprintf" || name == "keel_format_snprintf" || name == "openat" { return 3 }
+    return -1
+}
+
+fn guard_variadic_c_call(unit: ObjUnit, is_extern_c: bool, is_macos: bool,
+                         callee_sym: Option[u32], argc: i64) -> Result[void, DirectError] {
+    if !is_extern_c || !is_macos { return Ok(void) }
+    let Some(sym_id) = callee_sym else { return Ok(void) }
+    let idx = a64_u32_i64(sym_id)
+    if idx < 0 || idx >= unit.syms.len() { return Ok(void) }
+    let name = unit.syms.index_get(idx).name
+    let fixed = variadic_fixed_arity(name)
+    if fixed >= 0 && argc > fixed {
+        // Darwin arm64 passes all variadic C arguments on the stack instead of x0..x7/v0..v7.
+        return Err(DirectError.Fallback("arm64: variadic Darwin C call " + name))
+    }
+    return Ok(void)
+}
+
+// Arguments are pure scalar leaves, evaluated before any ABI registers change.
+// Consume register sources first so a constant or slot load cannot hide one.
+pub fn emit_scalar_call(cur: CbpirCursor, mut fctx: FnLowerCtx, args: DomainVec[EvalVal],
+                        sym: u32, ret_tid: u32) -> Result[EvalVal, DirectError] {
+    let mut gp: [8]u8 = [255; 8]
+    let mut fp: [8]u8 = [255; 8]
+    let mut ng: i64 = 0
+    let mut nf: i64 = 0
+    for i in 0..args.len() {
+        let v = args.index_get(i)
+        if (cur.type_layout(v.type_id)?).is_float {
+            if let Operand.FReg(r, _) = v.op { fp[nf] = r.raw }
+            nf += 1
+        } else {
+            if let Operand.Reg(r, _, _) = v.op { gp[ng] = r.raw }
+            ng += 1
+        }
+    }
+    fctx.spill_ssa_temps()
+    abi_parallel_moves(fctx.code, false, gp)
+    abi_parallel_moves(fctx.code, true, fp)
+    ng = 0
+    nf = 0
+    for i in 0..args.len() {
+        let v = args.index_get(i)
+        let l = cur.type_layout(v.type_id)?
+        if l.is_float {
+            let dst = FReg { raw: builtin.truncate[u8](nf) }
+            nf += 1
+            if let Operand.FReg(_, _) = v.op { continue }
+            fctx.ra.load_into_fp(fctx.code, v.op, dst, l.size == 8)
+        } else {
+            let dst = Reg { raw: builtin.truncate[u8](ng) }
+            ng += 1
+            if let Operand.Reg(_, _, _) = v.op {
+                normalize_int_width(fctx.code, dst, l.size, l.is_signed)
+            } else {
+                fctx.ra.load_into_gp(fctx.code, v.op, dst)
+                if let Operand.Imm(_, _, _) = v.op {
+                    normalize_int_width(fctx.code, dst, l.size, l.is_signed)
+                }
+            }
+        }
+    }
+    fctx.code.bl_sym(sym)
+    fctx.ra.invalidate_cache()
+    let rl = cur.type_layout(ret_tid)?
+    if rl.is_float { return Ok(EvalVal { op: Operand.FReg(V0, rl.size == 8), type_id: ret_tid }) }
+    normalize_int_width(fctx.code, X0, rl.size, rl.is_signed)
+    return Ok(EvalVal { op: Operand.Reg(X0, a64_i64_u32(rl.size), rl.is_signed), type_id: ret_tid })
+}
+
 // Marshal evaluated arguments into AAPCS64 registers (`x0..x7` / `v0..v7`), invoke callee
 // via `bl_sym` or `blr_reg`, and capture the result from registers or the X8 destination.
 pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                              args: DomainVec[EvalVal], is_extern_c: bool, large_abi: bool,
                              callee_sym: Option[u32], indirect_op: Option[Operand],
                              ret_tid: u32) -> Result[EvalVal, DirectError] {
+    guard_variadic_c_call(unit, is_extern_c, fctx.is_macos, callee_sym, args.len())?
     let params = DomainVec[AbiLeaf].new()
     defer params.drop()
     let results = DomainVec[AbiLeaf].new()
     defer results.drop()
     let rl = cur.type_layout(ret_tid)?
+    let ret_eff_tid = if is_extern_c { unwrap_transparent_c_struct(cur, ret_tid)? } else { ret_tid }
+    let ret_eff_is_text = is_extern_c && ret_eff_tid != CBPIR_NONE && cur.is_text(ret_eff_tid)
     let rs = if rl.is_void { builtin.truncate[i32](0) } else { fctx.ra.alloc_slot(align_up(rl.size, 8), rl.align) }
     let c_sret = is_extern_c && (indirect_c_struct(cur, ret_tid)?)
     let k_sret = !is_extern_c && large_abi && (is_large_kova_agg(cur, ret_tid)?)
@@ -789,7 +1004,9 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
     for i in 0..args.len() {
         let av = args.index_get(i)
         let l = cur.type_layout(av.type_id)?
-        let slot = if is_extern_c && l.is_text {
+        let eff_arg_tid = if is_extern_c { unwrap_transparent_c_struct(cur, av.type_id)? } else { av.type_id }
+        let eff_arg_is_text = is_extern_c && eff_arg_tid != CBPIR_NONE && cur.is_text(eff_arg_tid)
+        let slot = if eff_arg_is_text {
             emit_text_as_cstr_slot(fctx, unit, av.op)
         } else if av.type_id == CBPIR_NONE {
             let s = fctx.ra.alloc_slot(8, 8)
@@ -810,7 +1027,7 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
             }
         }
         let c_ind = is_extern_c && (indirect_c_struct(cur, av.type_id)?)
-        let k_ind = !is_extern_c && large_abi && (is_large_kova_agg(cur, av.type_id)?)
+        let k_ind = !is_extern_c && large_abi && (kova_copy(cur, av.type_id, false)?)
         if c_ind || k_ind {
             let mut src_slot = slot
             if k_ind {
@@ -837,7 +1054,7 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
     adjust_sp(fctx.code, bias, false)
     fctx.ra.invalidate_cache()
     if rl.is_void { return Ok(EvalVal { op: Operand.Void, type_id: ret_tid }) }
-    if is_extern_c && rl.is_text {
+    if ret_eff_is_text {
         fctx.code.mov_reg(X1, X0, true)
         fctx.code.compute_addr(X0, SP, builtin.to[i64](rs))
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_borrow_cstr"))
@@ -890,7 +1107,7 @@ pub fn store_to_place(mut fctx: FnLowerCtx, pl: PlaceAddr, val: EvalVal) {
 pub fn trim_trailing_eq(s: String) -> String {
     let sb = s.as_bytes()
     if sb.len() > 0 && sb[sb.len() - 1] == 61 {
-        let buf = DomainBytes.try_with_capacity(sb.len() - 1) catch { return s }
+        let buf = DomainBytes.owned_with_capacity(sb.len() - 1) catch { return s }
         defer buf.drop()
         for i in 0..(sb.len() - 1) { buf.push_byte(sb[i]) catch { return s } }
         return buf.to_str() catch { s }
@@ -1290,17 +1507,16 @@ fn checked_intop(cur: CbpirCursor, mut fctx: FnLowerCtx, ins: CbpirInst, a: Eval
         fctx.code.mul_reg(X2, X0, X1, true)
         if l.size == 8 {
             if signed {
-                fctx.code.emit_u32(0x9b417c03) // smulh x3, x0, x1
+                fctx.code.smulh_reg(X3, X0, X1)
                 fctx.code.asr_imm(X4, X2, 63, true)
                 fctx.code.cmp_reg(X3, X4, true)
             } else {
-                fctx.code.emit_u32(0x9bc17c03) // umulh x3, x0, x1
+                fctx.code.umulh_reg(X3, X0, X1)
                 fctx.code.cmp_imm(X3, 0, true)
             }
         }
     } else {
-        // adds/subs x2, x0, x1
-        fctx.code.emit_u32(if sub { 0xeb010002 } else { 0xab010002 })
+        if sub { fctx.code.subs_reg(X2, X0, X1, true) } else { fctx.code.adds_reg(X2, X0, X1, true) }
         valid = if signed { Cond.Vc } else if sub { Cond.Cs } else { Cond.Cc }
     }
     if l.size < 8 {
@@ -1444,8 +1660,10 @@ fn correct_product_sign(code: CodeBuf, sign: Reg, lo: Reg, hi: Reg) {
     code.sbc_reg(X6, X6, X7, true)
 }
 
-fn checked_mul_i128(fctx: FnLowerCtx, unit: ObjUnit, uns: bool) -> Result[void, DirectError] {
-    let code = fctx.code
+fn compute_mul_i128_overflow(code: CodeBuf, uns: bool) {
+    // Inputs: lhs in (X0, X1), rhs in (X2, X3).
+    // Outputs: low 128-bit product in (X0, X1); Z=1 (Cond.Eq) iff product fits in 128 bits.
+    // Preserves X16 (used by signed saturating mul to hold the product sign mask).
     code.umulh_reg(X4, X0, X2)
     code.mul_reg(X5, X1, X3, true)
     code.umulh_reg(X6, X1, X3)
@@ -1463,6 +1681,10 @@ fn checked_mul_i128(fctx: FnLowerCtx, unit: ObjUnit, uns: bool) -> Result[void, 
     code.mov_reg(X1, X4, true)
     code.orr_reg(X5, X5, X6, true)
     code.cmp_imm(X5, 0, true)
+}
+
+fn checked_mul_i128(fctx: FnLowerCtx, unit: ObjUnit, uns: bool) -> Result[void, DirectError] {
+    compute_mul_i128_overflow(fctx.code, uns)
     return trap_if(fctx, unit, Cond.Ne, TRAP_ARITH)
 }
 
@@ -1515,26 +1737,24 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         fctx.code.ldr_uoff(X1, SP, builtin.to[i64](ls) + 8, 8, false)
         fctx.code.ldr_uoff(X2, SP, builtin.to[i64](rs), 8, false)
         fctx.code.ldr_uoff(X3, SP, builtin.to[i64](rs) + 8, 8, false)
-        if !fctx.is_raw_ssa {
-            let code = fctx.code
-            let rem = op == CBPIR_OP_REM
-            code.orr_reg(X8, X2, X3, true)
-            code.cmp_imm(X8, 0, true)
-            trap_if(fctx, unit, Cond.Eq, if rem { TRAP_REM_ZERO } else { TRAP_DIV_ZERO })?
-            if !is_uns {
-                code.and_reg(X8, X2, X3, true)
-                code.cmn_imm(X8, 1, true)
-                if rem {
-                    // All dividends have zero remainder modulo either +1 or -1.
-                    code.mov_imm64(X8, 1)
-                    code.csel(X2, X8, X2, Cond.Eq, true)
-                    code.csel(X3, XZR, X3, Cond.Eq, true)
-                } else {
-                    code.mov_imm64(X8, (-1) << 63)
-                    code.ccmp_reg(X0, XZR, 0, Cond.Eq, true)
-                    code.ccmp_reg(X1, X8, 0, Cond.Eq, true)
-                    trap_if(fctx, unit, Cond.Eq, TRAP_DIV_OVERFLOW)?
-                }
+        let code = fctx.code
+        let rem = op == CBPIR_OP_REM
+        code.orr_reg(X8, X2, X3, true)
+        code.cmp_imm(X8, 0, true)
+        trap_if(fctx, unit, Cond.Eq, if rem { TRAP_REM_ZERO } else { TRAP_DIV_ZERO })?
+        if !is_uns {
+            code.and_reg(X8, X2, X3, true)
+            code.cmn_imm(X8, 1, true)
+            if rem {
+                // All dividends have zero remainder modulo either +1 or -1.
+                code.mov_imm64(X8, 1)
+                code.csel(X2, X8, X2, Cond.Eq, true)
+                code.csel(X3, XZR, X3, Cond.Eq, true)
+            } else {
+                code.mov_imm64(X8, (-1) << 63)
+                code.ccmp_reg(X0, XZR, 0, Cond.Eq, true)
+                code.ccmp_reg(X1, X8, 0, Cond.Eq, true)
+                trap_if(fctx, unit, Cond.Eq, TRAP_DIV_OVERFLOW)?
             }
         }
         let sym = if op == CBPIR_OP_DIV {
@@ -1552,10 +1772,10 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         fctx.ra.materialize_i128(fctx.code, lhs.op, X0, X1)
         match rhs.op {
             Operand.Imm(sh, _, _) => {
-                if !fctx.is_raw_ssa && (sh < 0 || sh >= 128) {
+                if sh < 0 || sh >= 128 {
                     emit_trap(fctx.code, unit, 0, "shift count out of bounds")?
                 } else {
-                    emit_i128_shift_const(fctx.code, is_shl, is_uns, if fctx.is_raw_ssa { sh & 127 } else { sh })
+                    emit_i128_shift_const(fctx.code, is_shl, is_uns, sh)
                 }
             },
             _ => {
@@ -1564,16 +1784,17 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                     fctx.ra.materialize_i128(fctx.code, rhs.op, X2, X3)
                 } else {
                     fctx.ra.load_into_gp(fctx.code, rhs.op, X2)
+                    if rhs_l.size < 8 {
+                        normalize_int_width(fctx.code, X2, rhs_l.size, rhs_l.is_signed)
+                    }
                 }
-                if !fctx.is_raw_ssa {
-                    if rhs_l.size == 16 {
-                        // A nonzero high limb forces C=1 (unsigned out of range).
-                        fctx.code.mov_imm64(X8, 128)
-                        fctx.code.cmp_imm(X3, 0, true)
-                        fctx.code.ccmp_reg(X2, X8, 2, Cond.Eq, true)
-                    } else { fctx.code.cmp_imm(X2, 128, true) }
-                    trap_if(fctx, unit, Cond.Cs, TRAP_SHIFT)?
-                } else { fctx.code.and_imm_7f(X2, X2) }
+                if rhs_l.size == 16 {
+                    // A nonzero high limb forces C=1 (unsigned out of range).
+                    fctx.code.mov_imm64(X8, 128)
+                    fctx.code.cmp_imm(X3, 0, true)
+                    fctx.code.ccmp_reg(X2, X8, 2, Cond.Eq, true)
+                } else { fctx.code.cmp_imm(X2, 128, true) }
+                trap_if(fctx, unit, Cond.Cs, TRAP_SHIFT)?
                 emit_i128_shift_var(fctx.code, is_shl, is_uns)
             },
         }
@@ -1675,6 +1896,70 @@ fn emit_intop_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, ins: CbpirInst,
         fctx.ra.release_op(a.op); fctx.ra.release_op(b.op)
         return Ok(EvalVal { op: fctx.ra.finish_i128_result(fctx.code, X0, X1, al.is_signed), type_id: res_tid })
     }
+    if kind == CBPIR_INTOP_CTZ {
+        let res_l = cur.type_layout(res_tid)?
+        fctx.ra.materialize_i128(fctx.code, a.op, X0, X1)
+        // Do NOT release b.op: CBPIR_INTOP_CTZ is unary and `hir_to_cbpir_builtin` sets op1=0.
+        fctx.ra.release_op(a.op)
+        fctx.code.rbit_64(X2, X0)
+        fctx.code.clz_64(X2, X2)
+        fctx.code.rbit_64(X3, X1)
+        fctx.code.clz_64(X3, X3)
+        fctx.code.add_imm(X3, X3, 64, false, true)
+        fctx.code.cmp_imm(X0, 0, true)
+        fctx.code.csel(X2, X2, X3, Cond.Ne, true)
+        if res_l.size == 16 {
+            fctx.code.movz(X3, 0, 0, true)
+            return Ok(EvalVal { op: fctx.ra.finish_i128_result(fctx.code, X2, X3, res_l.is_signed), type_id: res_tid })
+        }
+        if res_l.size < 4 { normalize_int_width(fctx.code, X2, res_l.size, res_l.is_signed) }
+        return Ok(EvalVal { op: fctx.ra.finish_gp_result(fctx.code, X2, a64_i64_u32(res_l.size), res_l.is_signed), type_id: res_tid })
+    }
+    if kind == CBPIR_INTOP_CHECKED_MUL {
+        fctx.ra.materialize_i128(fctx.code, a.op, X0, X1)
+        fctx.ra.materialize_i128(fctx.code, b.op, X2, X3)
+        fctx.ra.release_op(a.op); fctx.ra.release_op(b.op)
+        fctx.ra.invalidate_cache()
+        compute_mul_i128_overflow(fctx.code, !signed)
+        let opt = cur.type_layout(ins.type_id)?
+        let s = fctx.ra.alloc_slot(opt.size, opt.align)
+        let off = builtin.to[i64](s)
+        let pay = off + (cur.sum_offset(ins.type_id, false)?)
+        fctx.code.cset(X6, Cond.Eq, false)
+        fctx.code.csel(X0, X0, XZR, Cond.Eq, true)
+        fctx.code.csel(X1, X1, XZR, Cond.Eq, true)
+        fctx.code.str_uoff(X6, SP, off, 1)
+        fctx.code.str_uoff(X0, SP, pay, 8)
+        fctx.code.str_uoff(X1, SP, pay + 8, 8)
+        fctx.ra.invalidate_cache()
+        return Ok(EvalVal { op: Operand.Slot(s, a64_i64_u32(opt.size), false, false), type_id: ins.type_id })
+    }
+    if kind == CBPIR_INTOP_SATURATING_MUL {
+        fctx.ra.materialize_i128(fctx.code, a.op, X0, X1)
+        fctx.ra.materialize_i128(fctx.code, b.op, X2, X3)
+        fctx.ra.release_op(a.op); fctx.ra.release_op(b.op)
+        fctx.ra.invalidate_cache()
+        if signed {
+            // Save product sign mask (0 => I128_MAX, -1 => I128_MIN) in scratch X16
+            // before compute_mul_i128_overflow overwrites X1.
+            fctx.code.eor_reg(X16, X1, X3, true)
+            fctx.code.asr_imm(X16, X16, 63, true)
+        }
+        compute_mul_i128_overflow(fctx.code, !signed)
+        let done = fctx.code.new_label()
+        fctx.code.b_cond_label(Cond.Eq, done)
+        if signed {
+            fctx.code.mov_imm64(X0, -1)
+            fctx.code.eor_reg(X0, X0, X16, true)
+            fctx.code.mov_imm64(X1, 9223372036854775807)
+            fctx.code.eor_reg(X1, X1, X16, true)
+        } else {
+            fctx.code.mov_imm64(X0, -1)
+            fctx.code.mov_imm64(X1, -1)
+        }
+        fctx.code.bind_label(done)
+        return Ok(EvalVal { op: fctx.ra.finish_i128_result(fctx.code, X0, X1, signed), type_id: res_tid })
+    }
     if kind == CBPIR_INTOP_CHECKED_ADD || kind == CBPIR_INTOP_CHECKED_SUB ||
         kind == CBPIR_INTOP_SATURATING_ADD || kind == CBPIR_INTOP_SATURATING_SUB {
         let sub = kind == CBPIR_INTOP_CHECKED_SUB || kind == CBPIR_INTOP_SATURATING_SUB
@@ -1726,7 +2011,7 @@ fn emit_intop_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, ins: CbpirInst,
 
 fn emit_cast_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                   src: EvalVal, sl: Arm64TypeLayout, dst_tid: u32,
-                  dl: Arm64TypeLayout, dst_is_bool: bool,
+                  dl: Arm64TypeLayout, dst_is_bool: bool, dst_is_char: bool,
                   is_bitcast: bool) -> Result[EvalVal, DirectError] {
     let _ = is_bitcast
     // i128 <-> u128
@@ -1749,11 +2034,19 @@ fn emit_cast_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         else { fctx.code.movz(X1, 0, 0, true) }
         return Ok(EvalVal { op: fctx.ra.finish_i128_result(fctx.code, X0, X1, dl.is_signed), type_id: dst_tid })
     }
-    // i128 / u128 -> Narrow Int/Ptr/Bool
+    // i128 / u128 -> Narrow Int/Ptr/Bool/Char
     if !sl.is_float && !dl.is_float && sl.size == 16 {
         fctx.ra.materialize_i128(fctx.code, src.op, X0, X1)
         fctx.ra.release_op(src.op)
-        if dst_is_bool {
+        if dst_is_char {
+            let src_row = cur.type_row(src.type_id)?
+            if src_row.kind != CBPIR_TY_CHAR {
+                fctx.code.cmp_imm(X1, 0, true)
+                trap_if(fctx, unit, Cond.Ne, TRAP_CHAR)?
+                emit_check_unicode_scalar(fctx, unit, X0)?
+            }
+            normalize_int_width(fctx.code, X0, dl.size, false)
+        } else if dst_is_bool {
             fctx.code.and_imm1(X0, X0)
         } else if dl.size < 8 {
             normalize_int_width(fctx.code, X0, dl.size, dl.is_signed)

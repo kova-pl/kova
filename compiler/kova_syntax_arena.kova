@@ -148,6 +148,9 @@ pub const AST_EXPR_GHOST: u16 = 158
 
 pub const AST_FLAG_NONE: u16 = 0
 pub const AST_FLAG_PUB: u16 = 1
+// Variant declarations use this bit to distinguish an explicit discriminant
+// expression from an empty payload, including when the expression node is 0.
+pub const AST_FLAG_VARIANT_DISCRIMINANT: u16 = 1
 pub const AST_FLAG_MUT: u16 = 2
 pub const AST_FLAG_MOVE: u16 = 4
 pub const AST_FLAG_EXTERN: u16 = 8
@@ -158,6 +161,8 @@ pub const AST_FLAG_CONST: u16 = 128
 pub const AST_FLAG_OPTIONAL: u16 = 256
 pub const AST_FLAG_INCLUSIVE: u16 = 512
 pub const AST_FLAG_ERRDEFER: u16 = 1024
+// AST_EXPR_CALL only. Set by with lowering, never by the parser.
+pub const AST_FLAG_WITH_SLOT: u16 = 32768
 pub const AST_FLAG_BENCH: u16 = 2048
 // Scoped exclusively to `AST_STMT_LET` (never collides with `AST_FN_DECL` bench flag).
 pub const AST_FLAG_GHOST: u16 = 2048
@@ -206,12 +211,32 @@ pub struct AstNode {
     pub data3: u32,
 }
 
+fn syn_name_hash(text: String) -> i64 {
+    let n = str_len(text)
+    if n == 0 || n > 64 || !syn_is_alpha(syn_scan_at(text, n, 0)) { return -1 }
+    let mut hash: i64 = 2166136261
+    for i in 0..n {
+        let c = syn_scan_at(text, n, i)
+        if !syn_is_alnum(c) { return -1 }
+        hash = ((hash ^ c) * 16777619) & 4294967295
+    }
+    return hash
+}
+
 pub struct AstArena {
+    pub published_summary: String = "",
+    pub source_name: String = "",
+    pub resolved_package: String = "",
+    pub resolved_imports: String = "",
+    pub verified_source: bool,
+    pub source_path: String = "",
     pub reflection_tokens: Option[SyntaxTokenStream],
     pub nodes: DomainVec[AstNode],
     pub extra: DomainVec[u32],
     pub diagnostics: DomainVec[AstDiagnostic],
     pub strings: DomainVec[String],
+    // Slot zero counts indexed names. Remaining slots hold string IDs only.
+    name_slots: DomainVec[u32],
     pub root: u32,
     pub file_id: u16,
 }
@@ -219,22 +244,23 @@ pub struct AstArena {
 impl AstArena {
     pub fn new(file_id: u16) -> AstArena {
         return AstArena {
+            resolved_imports: "", resolved_package: "", source_name: "",
+            verified_source: false,
+            source_path: "",
             reflection_tokens: None,
             nodes: DomainVec[AstNode].with_capacity(64),
             extra: DomainVec[u32].with_capacity(64),
             diagnostics: DomainVec[AstDiagnostic].new(),
             strings: DomainVec[String].with_capacity(32),
+            name_slots: DomainVec[u32].new(),
             root: AST_NONE,
             file_id: file_id,
+            published_summary: "",
         }
     }
 
     pub fn destroy(self) -> void {
         if let Some(tokens) = self.reflection_tokens { tokens.destroy() }
-        self.nodes.destroy()
-        self.extra.destroy()
-        self.diagnostics.destroy()
-        self.strings.destroy()
     }
 
     pub fn node_count(self) -> i64 {
@@ -258,8 +284,73 @@ impl AstArena {
         return self.extra.index_get(syn_to_i64(idx))
     }
 
+    fn name_slot(self, text: String, hash: i64) -> i64 {
+        let mask = self.name_slots.len() - 2
+        let mut pos = hash & mask
+        while true {
+            let id = self.name_slots.index_get(pos + 1)
+            if id == AST_NONE || self.str_at(id) == text { return pos + 1 }
+            pos = (pos + 1) & mask
+        }
+        return 0
+    }
+
+    fn grow_names(self) {
+        let slots = self.name_slots
+        if slots.is_empty() {
+            slots.reserve(33)
+            slots.push(0)
+            for i in 0..32 { slots.push(AST_NONE) }
+            return
+        }
+        let old = slots.clone()
+        defer old.drop()
+        let size = old.len() - 1
+        slots.reserve(2 * size + 1)
+        for i in 1..old.len() {
+            let _ = slots.set(i, AST_NONE)
+            slots.push(AST_NONE)
+        }
+        for i in 1..old.len() {
+            let id = old.index_get(i)
+            if id == AST_NONE { continue }
+            let text = self.str_at(id)
+            let _ = slots.set(self.name_slot(text, syn_name_hash(text)), id)
+        }
+    }
+
+    pub fn interned_name_count(self) -> i64 {
+        if self.name_slots.is_empty() { return 0 }
+        return syn_to_i64(self.name_slots.index_get(0))
+    }
+
+    // Raw arena storage for literals, templates, operators, and other text
+    // that must never enter the identifier interning table.
     pub fn intern_str(self, text: String) -> u32 {
         let id = syn_to_u32(self.strings.len())
+        self.strings.push(text)
+        return id
+    }
+
+    // Occurrences have their own node and span. Deduplicate only
+    // identifier-shaped names; dotted paths and long names bypass `name_slots`.
+    pub fn intern_ident(self, text: String) -> u32 {
+        let hash = syn_name_hash(text)
+        let id = syn_to_u32(self.strings.len())
+        if hash >= 0 {
+            let slots = self.name_slots
+            if slots.is_empty() { self.grow_names() }
+            let mut pos = self.name_slot(text, hash)
+            let found = slots.index_get(pos)
+            if found != AST_NONE { return found }
+            let count = slots.index_get(0)
+            if syn_to_i64(count) * 4 >= (slots.len() - 1) * 3 {
+                self.grow_names()
+                pos = self.name_slot(text, hash)
+            }
+            let _ = slots.set(pos, id)
+            let _ = slots.set(0, count + 1)
+        }
         self.strings.push(text)
         return id
     }
@@ -273,7 +364,7 @@ impl AstArena {
             data0: d0,
             data1: d1,
             data2: d2,
-            data3: d3,
+            data3: d3
         })
         return id
     }
@@ -308,6 +399,7 @@ impl AstArena {
             span: span,
             msg: msg,
             byte_offset: -1,
+            byte_length: 0,
         })
     }
 
@@ -318,7 +410,7 @@ impl AstArena {
             span: span,
             msg: msg,
             byte_offset: byte_offset,
-            byte_length: byte_length,
+            byte_length: byte_length
         })
     }
 
@@ -347,18 +439,54 @@ pub fn ast_span(tok_start: i64, tok_end: i64, file_id: u16) -> AstSpan {
         tok_start: syn_to_u32(s),
         tok_end: syn_to_u32(e),
         file_id: file_id,
+        col: 0, line: 0,
     }
 }
 
 // ── Standalone Token Stream & Lexer ───────────────────────────────────────────
 
+// Keep the common prefix compact. Once a coordinate exceeds i32, only
+// that column continues in wide storage. Both handles alias across parser
+// copies, including copies made before the first wide value.
+pub struct SyntaxTokenColumn {
+    narrow: DomainVec[i32],
+    wide: DomainVec[i64],
+}
+
+impl SyntaxTokenColumn {
+    fn new() -> SyntaxTokenColumn {
+        return SyntaxTokenColumn {
+            narrow: DomainVec[i32].with_capacity(64),
+            wide: DomainVec[i64].new(),
+        }
+    }
+
+    fn push(self, value: i64) {
+        if self.wide.is_empty() && value >= -2147483648 && value <= 2147483647 {
+            self.narrow.push(builtin.lossy_to[i32](value))
+        } else {
+            self.wide.push(value)
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.narrow.len() + self.wide.len()
+    }
+
+    pub fn index_get(self, index: i64) -> i64 {
+        let split = self.narrow.len()
+        if index < split { return builtin.to[i64](self.narrow.index_get(index)) }
+        return self.wide.index_get(index - split)
+    }
+}
+
 pub struct SyntaxTokenStream {
-    pub kinds: DomainVec[i64],
+    pub kinds: SyntaxTokenColumn,
     pub texts: DomainVec[String],
-    pub lines: DomainVec[i64],
-    pub cols: DomainVec[i64],
-    pub offsets: DomainVec[i64],
-    pub lengths: DomainVec[i64],
+    pub lines: SyntaxTokenColumn,
+    pub cols: SyntaxTokenColumn,
+    pub offsets: SyntaxTokenColumn,
+    pub lengths: SyntaxTokenColumn,
     pub lex_diagnostics: DomainVec[AstDiagnostic],
     pub file: String,
 }
@@ -366,25 +494,18 @@ pub struct SyntaxTokenStream {
 impl SyntaxTokenStream {
     pub fn new(file: String) -> SyntaxTokenStream {
         return SyntaxTokenStream {
-            kinds: DomainVec[i64].with_capacity(64),
+            kinds: SyntaxTokenColumn.new(),
             texts: DomainVec[String].with_capacity(64),
-            lines: DomainVec[i64].with_capacity(64),
-            cols: DomainVec[i64].with_capacity(64),
-            offsets: DomainVec[i64].with_capacity(64),
-            lengths: DomainVec[i64].with_capacity(64),
+            lines: SyntaxTokenColumn.new(),
+            cols: SyntaxTokenColumn.new(),
+            offsets: SyntaxTokenColumn.new(),
+            lengths: SyntaxTokenColumn.new(),
             lex_diagnostics: DomainVec[AstDiagnostic].new(),
-            file: file,
+            file: file
         }
     }
 
     pub fn destroy(self) -> void {
-        self.kinds.destroy()
-        self.texts.destroy()
-        self.lines.destroy()
-        self.cols.destroy()
-        self.offsets.destroy()
-        self.lengths.destroy()
-        self.lex_diagnostics.destroy()
     }
 
     pub fn len(self) -> i64 {
@@ -420,11 +541,11 @@ impl SyntaxTokenStream {
                 tok_end: pos,
                 file_id: file_id,
                 col: diag_col,
-                line: diag_line,
+                line: diag_line
             },
             msg: msg,
             byte_offset: byte_offset,
-            byte_length: byte_length,
+            byte_length: byte_length
         })
     }
 }
@@ -585,6 +706,10 @@ pub fn syn_valid_string_escape(src: String, end: i64, offset: i64, escape: i64) 
     return syn_char_escape(escape) >= 0 || (escape == 120 && offset + 3 < end && syn_escape_hex(syn_scan_at(src, end, offset + 2)) && syn_escape_hex(syn_scan_at(src, end, offset + 3)))
 }
 
+fn syn_report_invalid_escape(stream: SyntaxTokenStream, file_id: u16, line: i64, col: i64, offset: i64) {
+    stream.add_error_at(file_id, "E0002", "invalid string escape at " + i64_text(line) + ":" + i64_text(col), line, col, offset, 2)
+}
+
 pub fn syn_check_string_escapes(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, end: i64, line: i64, col: i64) {
     let mut offset = start + 1
     while offset < end {
@@ -592,7 +717,7 @@ pub fn syn_check_string_escapes(stream: SyntaxTokenStream, file_id: u16, src: St
             let escape = syn_scan_at(src, end, offset + 1)
             if !syn_valid_string_escape(src, end, offset, escape) {
                 let pos = syn_pos_after(src, len, start, offset, line, col)
-                stream.add_error_at(file_id, "E0002", "invalid string escape at " + i64_text(pos.line) + ":" + i64_text(pos.col), pos.line, pos.col, offset, 2)
+                syn_report_invalid_escape(stream, file_id, pos.line, pos.col, offset)
                 return
             }
             offset += 1
@@ -776,7 +901,6 @@ fn syn_lex_template_hole_step(
     template_depth: i64,
 ) -> SynLexStep {
     let delimiters = DomainVec[i64].with_capacity(8)
-    defer delimiters.destroy()
     let mut depth: i64 = 0
     let first = stream.len()
     let errors_before = stream.lex_diagnostics.len()
@@ -809,7 +933,7 @@ fn syn_lex_template_hole_step(
                     end: i + 1,
                     line: cur_line,
                     col: end_col + 1,
-                    scan_work: scan_work,
+                    scan_work: scan_work
                 }
             }
             cur_col += i - boundary
@@ -831,7 +955,7 @@ fn syn_lex_template_hole_step(
                     end: i + 1,
                     line: cur_line,
                     col: cur_col + 1,
-                    scan_work: scan_work,
+                    scan_work: scan_work
                 }
             }
             depth -= 1
@@ -851,7 +975,7 @@ fn syn_lex_template_hole_step(
         end: i,
         line: cur_line,
         col: cur_col,
-        scan_work: scan_work,
+        scan_work: scan_work
     }
 }
 
@@ -881,7 +1005,7 @@ fn syn_lex_template_step(
             end: skip,
             line: line,
             col: col + skipped,
-            scan_work: skipped,
+            scan_work: skipped
         }
     }
     let tpl_start = quote - str_len(tag)
@@ -904,11 +1028,11 @@ fn syn_lex_template_step(
                 end: i + 1,
                 line: cur_line,
                 col: cur_col + 1,
-                scan_work: scan_work,
+                scan_work: scan_work
             }
         } else if byte == BYTE_BACKSLASH && next >= 0 && !syn_is_newline(next) {
             if !syn_valid_string_escape(src, len, i, next) {
-                stream.add_error_at(file_id, "E0002", "invalid string escape at " + i64_text(cur_line) + ":" + i64_text(cur_col), cur_line, cur_col, i, 2)
+                syn_report_invalid_escape(stream, file_id, cur_line, cur_col, i)
             }
             buf_push_byte(part, byte)
             buf_push_byte(part, next)
@@ -946,7 +1070,7 @@ fn syn_lex_template_step(
                     end: i,
                     line: cur_line,
                     col: cur_col + skipped,
-                    scan_work: scan_work + skipped,
+                    scan_work: scan_work + skipped
                 }
             }
             part = buf_new()
@@ -968,7 +1092,7 @@ fn syn_lex_template_step(
         end: i,
         line: cur_line,
         col: cur_col,
-        scan_work: scan_work,
+        scan_work: scan_work
     }
 }
 
@@ -1128,14 +1252,22 @@ pub const PSTATE_TYPE_DEPTH: i64 = 2
 pub const PSTATE_STMT_DEPTH: i64 = 3
 pub const PSTATE_PAT_DEPTH: i64 = 4
 
+struct SyntaxParserBacking {
+    stream: Option[SyntaxTokenStream],
+    raw_kinds: i64,
+    raw_texts: i64,
+    raw_lines: i64,
+    raw_cols: i64,
+    raw_offsets: i64,
+}
+
 pub struct SyntaxParser {
     pub arena: AstArena,
-    pub stream: Option[SyntaxTokenStream],
-    pub raw_kinds: i64,
-    pub raw_texts: i64,
-    pub raw_lines: i64,
-    pub raw_cols: i64,
-    pub raw_offsets: i64,
+    backing: DomainVec[SyntaxParserBacking],
+    kinds_narrow: DomainVec[i32],
+    texts_vec: DomainVec[String],
+    narrow_len: i64,
+    has_fast_stream: bool,
     pub tok_len: i64,
     pub file_id: u16,
     pub state: DomainVec[i64],
@@ -1162,19 +1294,27 @@ impl SyntaxParser {
         state.push(0)
         state.push(0)
         state.push(0)
-        return SyntaxParser {
-            arena: arena,
+        let backing = DomainVec[SyntaxParserBacking].with_capacity(1)
+        backing.push(SyntaxParserBacking {
             stream: Some(stream),
             raw_kinds: 0,
             raw_texts: 0,
             raw_lines: 0,
             raw_cols: 0,
             raw_offsets: 0,
+        })
+        return SyntaxParser {
+            arena: arena,
+            backing: backing,
+            kinds_narrow: stream.kinds.narrow,
+            texts_vec: stream.texts,
+            narrow_len: stream.kinds.narrow.len(),
+            has_fast_stream: true,
             tok_len: stream.len(),
             file_id: file_id,
             state: state,
             block_hook: None,
-            expr_hook: None,
+            expr_hook: None
         }
     }
 
@@ -1185,24 +1325,31 @@ impl SyntaxParser {
         state.push(0)
         state.push(0)
         state.push(0)
-        return SyntaxParser {
-            arena: AstArena.new(file_id),
+        let backing = DomainVec[SyntaxParserBacking].with_capacity(1)
+        backing.push(SyntaxParserBacking {
             stream: None,
             raw_kinds: tok_kinds,
             raw_texts: tok_texts,
             raw_lines: tok_lines,
             raw_cols: tok_cols,
             raw_offsets: tok_offsets,
+        })
+        return SyntaxParser {
+            arena: AstArena.new(file_id),
+            backing: backing,
+            kinds_narrow: DomainVec[i32].new(),
+            texts_vec: DomainVec[String].new(),
+            narrow_len: 0,
+            has_fast_stream: false,
             tok_len: ivec_len(tok_kinds),
             file_id: file_id,
             state: state,
             block_hook: None,
-            expr_hook: None,
+            expr_hook: None
         }
     }
 
     pub fn destroy_state(self) -> void {
-        self.state.destroy()
     }
 
     pub fn pos(self) -> i64 {
@@ -1215,42 +1362,64 @@ impl SyntaxParser {
 
     pub fn token_kind_at(self, idx: i64) -> i64 {
         if idx < 0 || idx >= self.tok_len { return TOK_EOF }
-        if let Some(s) = self.stream {
+        if idx < self.narrow_len {
+            return builtin.to[i64](self.kinds_narrow.index_get(idx))
+        }
+        let b = self.backing.index_get(0)
+        if let Some(s) = b.stream {
             return s.kinds.index_get(idx)
         }
-        return ivec_get(self.raw_kinds, idx)
+        return ivec_get(b.raw_kinds, idx)
     }
 
     pub fn token_text_at(self, idx: i64) -> String {
         if idx < 0 || idx >= self.tok_len { return "" }
-        if let Some(s) = self.stream {
-            return s.texts.index_get(idx)
+        if self.has_fast_stream {
+            return self.texts_vec.index_get(idx)
         }
-        return svec_get(self.raw_texts, idx)
+        let b = self.backing.index_get(0)
+        return svec_get(b.raw_texts, idx)
     }
 
     pub fn token_line_at(self, idx: i64) -> i64 {
         if idx < 0 || idx >= self.tok_len { return 0 }
-        if let Some(s) = self.stream {
+        let b = self.backing.index_get(0)
+        if let Some(s) = b.stream {
             return s.lines.index_get(idx)
         }
-        return ivec_get(self.raw_lines, idx)
+        return ivec_get(b.raw_lines, idx)
     }
 
     pub fn peek_kind(self) -> i64 {
-        return self.token_kind_at(self.pos())
+        let cur = self.state.index_get(PSTATE_POS)
+        if cur >= 0 && cur < self.narrow_len {
+            return builtin.to[i64](self.kinds_narrow.index_get(cur))
+        }
+        return self.token_kind_at(cur)
     }
 
     pub fn peek_kind_at(self, offset: i64) -> i64 {
-        return self.token_kind_at(self.pos() + offset)
+        let idx = self.state.index_get(PSTATE_POS) + offset
+        if idx >= 0 && idx < self.narrow_len {
+            return builtin.to[i64](self.kinds_narrow.index_get(idx))
+        }
+        return self.token_kind_at(idx)
     }
 
     pub fn peek_text(self) -> String {
-        return self.token_text_at(self.pos())
+        let cur = self.state.index_get(PSTATE_POS)
+        if self.has_fast_stream && cur >= 0 && cur < self.tok_len {
+            return self.texts_vec.index_get(cur)
+        }
+        return self.token_text_at(cur)
     }
 
     pub fn peek_text_at(self, offset: i64) -> String {
-        return self.token_text_at(self.pos() + offset)
+        let idx = self.state.index_get(PSTATE_POS) + offset
+        if self.has_fast_stream && idx >= 0 && idx < self.tok_len {
+            return self.texts_vec.index_get(idx)
+        }
+        return self.token_text_at(idx)
     }
 
     pub fn at_eof(self) -> bool {
@@ -1258,37 +1427,90 @@ impl SyntaxParser {
     }
 
     pub fn advance(self) -> void {
-        let cur = self.pos()
-        if cur < self.tok_len && self.token_kind_at(cur) != TOK_EOF {
-            self.set_pos(cur + 1)
+        let cur = self.state.index_get(PSTATE_POS)
+        if cur < self.tok_len {
+            let k = if cur >= 0 && cur < self.narrow_len {
+                builtin.to[i64](self.kinds_narrow.index_get(cur))
+            } else {
+                self.token_kind_at(cur)
+            }
+            if k != TOK_EOF {
+                let _ok = self.state.set(PSTATE_POS, cur + 1)
+            }
         }
     }
 
     pub fn same_line_as_prev(self) -> bool {
-        let cur = self.pos()
+        let cur = self.state.index_get(PSTATE_POS)
         if cur <= 0 { return true }
         return self.token_line_at(cur) == self.token_line_at(cur - 1)
     }
 
     pub fn at_kw(self, kw: String) -> bool {
-        return self.peek_kind() == TOK_IDENT && str_eq(self.peek_text(), kw)
+        let cur = self.state.index_get(PSTATE_POS)
+        let k = if cur >= 0 && cur < self.narrow_len {
+            builtin.to[i64](self.kinds_narrow.index_get(cur))
+        } else {
+            self.token_kind_at(cur)
+        }
+        if k != TOK_IDENT { return false }
+        let t = if self.has_fast_stream && cur >= 0 && cur < self.tok_len {
+            self.texts_vec.index_get(cur)
+        } else {
+            self.token_text_at(cur)
+        }
+        return str_eq(t, kw)
     }
 
     pub fn at_kw_at(self, offset: i64, kw: String) -> bool {
-        return self.peek_kind_at(offset) == TOK_IDENT && str_eq(self.peek_text_at(offset), kw)
+        let idx = self.state.index_get(PSTATE_POS) + offset
+        let k = if idx >= 0 && idx < self.narrow_len {
+            builtin.to[i64](self.kinds_narrow.index_get(idx))
+        } else {
+            self.token_kind_at(idx)
+        }
+        if k != TOK_IDENT { return false }
+        let t = if self.has_fast_stream && idx >= 0 && idx < self.tok_len {
+            self.texts_vec.index_get(idx)
+        } else {
+            self.token_text_at(idx)
+        }
+        return str_eq(t, kw)
     }
 
     pub fn consume_kind(self, kind: i64) -> bool {
-        if self.peek_kind() == kind {
-            self.advance()
+        let cur = self.state.index_get(PSTATE_POS)
+        let k = if cur >= 0 && cur < self.narrow_len {
+            builtin.to[i64](self.kinds_narrow.index_get(cur))
+        } else {
+            self.token_kind_at(cur)
+        }
+        if k == kind {
+            if cur < self.tok_len && k != TOK_EOF {
+                let _ok = self.state.set(PSTATE_POS, cur + 1)
+            }
             return true
         }
         return false
     }
 
     pub fn consume_kw(self, kw: String) -> bool {
-        if self.at_kw(kw) {
-            self.advance()
+        let cur = self.state.index_get(PSTATE_POS)
+        let k = if cur >= 0 && cur < self.narrow_len {
+            builtin.to[i64](self.kinds_narrow.index_get(cur))
+        } else {
+            self.token_kind_at(cur)
+        }
+        if k != TOK_IDENT { return false }
+        let t = if self.has_fast_stream && cur >= 0 && cur < self.tok_len {
+            self.texts_vec.index_get(cur)
+        } else {
+            self.token_text_at(cur)
+        }
+        if str_eq(t, kw) {
+            if cur < self.tok_len {
+                let _ok = self.state.set(PSTATE_POS, cur + 1)
+            }
             return true
         }
         return false
@@ -1297,11 +1519,18 @@ impl SyntaxParser {
     pub fn source_span(self, start: i64, end: i64, site: i64) -> AstSpan {
         let mut span = ast_span(start, end, self.file_id)
         if site >= 0 && site < self.tok_len {
-            span.line = syn_to_u32(self.token_line_at(site))
-            let mut col = 0
-            if let Some(s) = self.stream { col = s.cols.index_get(site) }
-            else if self.raw_cols != 0 { col = ivec_get(self.raw_cols, site) }
-            if col > 0 && col <= 65535 { span.col = builtin.lossy_to[u16](col) }
+            let b = self.backing.index_get(0)
+            if let Some(s) = b.stream {
+                span.line = syn_to_u32(s.lines.index_get(site))
+                let col = s.cols.index_get(site)
+                if col > 0 && col <= 65535 { span.col = builtin.lossy_to[u16](col) }
+            } else {
+                span.line = syn_to_u32(ivec_get(b.raw_lines, site))
+                if b.raw_cols != 0 {
+                    let col = ivec_get(b.raw_cols, site)
+                    if col > 0 && col <= 65535 { span.col = builtin.lossy_to[u16](col) }
+                }
+            }
         }
         return span
     }
@@ -1335,7 +1564,7 @@ impl SyntaxParser {
         if self.peek_kind() == TOK_IDENT {
             let text = self.peek_text()
             self.advance()
-            return self.arena.intern_str(text)
+            return self.arena.intern_ident(text)
         }
         self.error_at(self.pos(), "E0101", "expected " + expected)
         return AST_NONE

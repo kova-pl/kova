@@ -110,7 +110,7 @@ impl CaptureSessionLimits {
             max_attempt_units: 65536,
             max_payload_bytes: 16384,
             max_ttl_ns: 60000000000,
-            max_pending_invocations: 64,
+            max_pending_invocations: 64
         }
     }
 }
@@ -347,7 +347,7 @@ fn make_rejected_session(
         worker_pids: move pids,
         shard_metas: move metas,
         dropped_ranges: move drops,
-        records: move recs,
+        records: move recs
     }
 }
 
@@ -448,7 +448,7 @@ fn admit_fresh_session(
         worker_pids: move pids,
         shard_metas: move metas,
         dropped_ranges: move drops,
-        records: move recs,
+        records: move recs
     }
 }
 
@@ -514,7 +514,7 @@ pub fn register_worker_process(
             sampled_at_ns: sampled_at_ns,
             stale: false,
             in_systemstack: false,
-            missed_slots: false,
+            missed_slots: false
         })
         return confirm_worker_armed(move s, worker_id)
     }
@@ -538,7 +538,7 @@ pub fn record_worker_dropped_range(
         start_seq: start_seq,
         end_seq: end_seq,
         dropped_count: dropped_count,
-        reason: reason,
+        reason: reason
     })
     return s
 }
@@ -666,7 +666,7 @@ pub fn on_candidate_event(
         scalar0: scalar0,
         scalar1: scalar1,
         payload_bytes: payload_bytes,
-        writer_completed: !keep_writer_in_flight,
+        writer_completed: !keep_writer_in_flight
     })
     s.claimed_payload_bytes += payload_bytes
     if keep_writer_in_flight {
@@ -797,15 +797,31 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
     if s.retirement_pending {
         missing.push("retirement_pending_writer_not_quiescent")
     }
+    let term_name = terminal_reason_name(s.terminal_reason)
+    let is_breaker_open = term_name == "breaker_open"
+    let is_failed = term_name == "failed" || s.pred_rejected_count > 0
+    if term_name == "failed" {
+        missing.push("session_failed")
+    }
+    if s.pred_rejected_count > 0 {
+        missing.push("predicate_plan_rejected")
+    }
+    if is_breaker_open {
+        missing.push("breaker_open")
+    }
 
     let has_dropped = s.dropped_ranges.len() > 0
-    let has_shortfall = terminal_reason_name(s.terminal_reason) == "budget_exhausted" ||
+    let has_shortfall = term_name == "budget_exhausted" ||
         armed_cnt < s.worker_count ||
         has_dropped ||
         !s.collector_connected
 
     let empty_reason = if s.records.len() > 0 {
         "has_captures"
+    } else if is_breaker_open {
+        "zero_captures_due_to_breaker_open"
+    } else if is_failed {
+        "zero_captures_due_to_session_failure"
     } else if has_shortfall {
         "zero_captures_due_to_budget_or_partial_coverage"
     } else {
@@ -814,6 +830,10 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
 
     let coverage_verdict = if s.records.len() > 0 {
         "has_captures"
+    } else if is_breaker_open {
+        "breaker_open"
+    } else if is_failed {
+        "session_failed"
     } else if has_shortfall {
         "budget_or_coverage_shortfall"
     } else {
@@ -822,10 +842,12 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
 
     let status = if session_state_name(s.state) == "Rejected" {
         ResultStatus.Denied
-    } else if !s.collector_connected {
+    } else if !s.collector_connected || is_breaker_open {
         ResultStatus.Unavailable
+    } else if is_failed {
+        ResultStatus.Error
     } else if armed_cnt < s.worker_count ||
-    terminal_reason_name(s.terminal_reason) == "budget_exhausted" ||
+    term_name == "budget_exhausted" ||
     s.retirement_pending ||
     has_dropped {
         ResultStatus.Partial
@@ -837,7 +859,7 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
     let mut clean_missing = Vec[String].new()
     let mut mi = 0
     while mi < missing.len() {
-        let item = missing.index_get(mi)
+        let item = missing.as_slice()[mi]
         if item != "wire_remaining_attempts_unexported" || armed_cnt < s.worker_count {
             clean_missing.push(item)
         }
@@ -854,7 +876,7 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
     let mut dropped = Vec[DroppedRange].new()
     let mut di = 0
     while di < s.dropped_ranges.len() {
-        dropped.push(s.dropped_ranges.index_get(di))
+        dropped.push(s.dropped_ranges.as_slice()[di])
         di += 1
     }
     let mut registered_procs: i64 = 0
@@ -889,7 +911,7 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
         process_incarnation: s.process_incarnation,
         kind: EntityKind.CaptureSession,
         local_id: if s.session_id > 0 { s.session_id } else { 1 },
-        generation: if s.session_generation > 0 { s.session_generation } else { 1 },
+        generation: if s.session_generation > 0 { s.session_generation } else { 1 }
     }
     let total_work = s.prep_units_charged +
     s.attempts_charged +
@@ -922,7 +944,7 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
                 "work_budget"
             } else {
                 "none"
-            },
+            }
         },
         data_summary_json: summary_json,
         next_cursor: "",
@@ -930,8 +952,8 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
         cost: ResultCost {
             work_units: total_work,
             copied_bytes: s.exported_bytes_charged,
-            charged_attempts: s.attempts_charged,
-        },
+            charged_attempts: s.attempts_charged
+        }
     }
     let json_str = encode_result_envelope_json(move env)
     return PollSessionResult {
@@ -939,7 +961,7 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
         status: status,
         empty_disambiguation: empty_reason,
         coverage_verdict: coverage_verdict,
-        envelope_json: json_str,
+        envelope_json: json_str
     }
 }
 
@@ -953,25 +975,25 @@ pub const HINDSIGHT_MAX_TRIGGERS_PER_WINDOW: i64 = 3
 pub const HINDSIGHT_DROPPED_RANGE_BYTES: i64 = 48
 const HINDSIGHT_MAX_DROPPED_RANGES: i64 = 64
 
-fn hindsight_push_dropped_range(mut ranges: Vec[DroppedRange], next: DroppedRange) -> void {
+fn hindsight_push_dropped_range(mut ranges: Vec[DroppedRange], move next: DroppedRange) -> void {
     let n = ranges.len()
     if n > 0 {
         let last_idx = n - 1
-        let last = ranges.index_get(last_idx)
+        let last = ranges.as_slice()[last_idx]
         if last.shard_id == next.shard_id && last.reason == next.reason && last.end_seq + 1 == next.start_seq {
             let _set = ranges.set(last_idx, DroppedRange {
                 shard_id: last.shard_id,
                 start_seq: last.start_seq,
                 end_seq: next.end_seq,
                 dropped_count: last.dropped_count + next.dropped_count,
-                reason: last.reason,
+                reason: last.reason
             })
             return
         }
     }
     if n >= HINDSIGHT_MAX_DROPPED_RANGES {
-        let r0 = ranges.index_get(0)
-        let r1 = ranges.index_get(1)
+        let r0 = ranges.as_slice()[0]
+        let r1 = ranges.as_slice()[1]
         let merged_start = if r0.start_seq < r1.start_seq { r0.start_seq } else { r1.start_seq }
         let merged_end = if r0.end_seq > r1.end_seq { r0.end_seq } else { r1.end_seq }
         let _set = ranges.set(0, DroppedRange {
@@ -979,11 +1001,11 @@ fn hindsight_push_dropped_range(mut ranges: Vec[DroppedRange], next: DroppedRang
             start_seq: merged_start,
             end_seq: merged_end,
             dropped_count: r0.dropped_count + r1.dropped_count,
-            reason: r0.reason,
+            reason: r0.reason
         })
         let _removed = ranges.remove(1)
     }
-    ranges.push(next)
+    ranges.push(move next)
 }
 
 fn hindsight_accounted_bytes(
@@ -1057,7 +1079,7 @@ impl HindsightFlightRecorder {
             evicted_total: 0,
             records: Vec[HindsightRecord].new(),
             dropped_ranges: Vec[DroppedRange].new(),
-            trigger_timestamps_ns: Vec[i64].new(),
+            trigger_timestamps_ns: Vec[i64].new()
         }
     }
 
@@ -1101,7 +1123,7 @@ impl HindsightFlightRecorder {
                 start_seq: seq,
                 end_seq: seq,
                 dropped_count: 1,
-                reason: "hindsight_record_exceeds_16kb_cap",
+                reason: "hindsight_record_exceeds_16kb_cap"
             })
             return
         }
@@ -1131,7 +1153,7 @@ impl HindsightFlightRecorder {
                 start_seq: drop_start,
                 end_seq: drop_end,
                 dropped_count: drop_count,
-                reason: "hindsight_ring_16kb_eviction",
+                reason: "hindsight_ring_16kb_eviction"
             })
         }
 
@@ -1147,7 +1169,7 @@ impl HindsightFlightRecorder {
             payload_bytes: if payload_bytes > 0 { payload_bytes } else { 64 },
             accounted_bytes: entry_bytes,
             scalar0: scalar0,
-            scalar1: scalar1,
+            scalar1: scalar1
         })
         self.used_bytes += entry_bytes
     }
@@ -1195,7 +1217,7 @@ impl HindsightFlightRecorder {
                 used_bytes: self.used_bytes,
                 dropped_range_count: self.dropped_ranges.len(),
                 triggers_in_window: recent,
-                snapshot_json: err_json,
+                snapshot_json: err_json
             }
         }
 
@@ -1222,7 +1244,7 @@ impl HindsightFlightRecorder {
         sb.begin_field_array("records")
         let mut ri = 0
         while ri < self.records.len() {
-            let rec = self.records.index_get(ri)
+            let rec = self.records.as_slice()[ri]
             sb.begin_object()
             sb.field_i64("seq", rec.seq)
             sb.field_i64("mono_ns", rec.mono_ns)
@@ -1242,7 +1264,7 @@ impl HindsightFlightRecorder {
         sb.begin_field_array("dropped_ranges")
         let mut di = 0
         while di < self.dropped_ranges.len() {
-            let dr = self.dropped_ranges.index_get(di)
+            let dr = self.dropped_ranges.as_slice()[di]
             sb.begin_object()
             sb.field_i64("shard_id", dr.shard_id)
             sb.field_i64("start_seq", dr.start_seq)
@@ -1262,7 +1284,7 @@ impl HindsightFlightRecorder {
             used_bytes: self.used_bytes,
             dropped_range_count: self.dropped_ranges.len(),
             triggers_in_window: active_triggers,
-            snapshot_json: json_str,
+            snapshot_json: json_str
         }
     }
 }

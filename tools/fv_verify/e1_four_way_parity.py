@@ -2172,12 +2172,24 @@ def _verdict_agrees(expected_kind: str, oracle: ConsumerVerdict, v: ConsumerVerd
     return False
 
 
+def select_e1_cases(cases: list[E1Case], case_ids: tuple[str, ...] | None = None) -> list[E1Case]:
+    if case_ids is None:
+        return cases
+    known = {c.case_id for c in cases}
+    unknown = sorted(set(case_ids) - known)
+    if unknown:
+        raise ValueError("unknown E1 case ids: " + ", ".join(unknown))
+    selected = set(case_ids)
+    return [c for c in cases if c.case_id in selected]
+
+
 def run_e1_parity_suite(
     repo_root: Path | None = None,
     kova_bin_override: str | None = None,
     z3_bin_override: str | None = None,
     tlc_jar_override: str | None = None,
     max_workers: int = 6,
+    case_ids: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     root = repo_root or Path(__file__).resolve().parents[2]
     kova_bin = _resolve_kova_bin(root, kova_bin_override)
@@ -2186,7 +2198,7 @@ def run_e1_parity_suite(
         raise RuntimeError("Z3 binary not found. Install z3 or set Z3_BIN.")
     java_bin, tlc_jar, tlc_skip_reason = detect_tlc_env(tlc_jar_override)
 
-    cases = build_e1_corpus()
+    cases = select_e1_cases(build_e1_corpus(), case_ids)
     valid_cases = [c for c in cases if c.expected_kind == "ok"]
     trap_cases = [c for c in cases if c.expected_kind == "trap"]
     neg_cases = [c for c in cases if c.expected_kind == "unsupported"]

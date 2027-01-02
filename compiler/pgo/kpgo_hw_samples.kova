@@ -1,0 +1,126 @@
+//! Normalized hardware events. Period describes the sampler, never a count multiplier.
+package stage1.pgo.kpgo_hw_samples
+
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonCursor}
+import std.text.{split, parse_i64}
+
+pub struct Sample {
+    pub kind: String = "",
+    pub build: String = "",
+    pub from: i64 = -1,
+    pub to: i64 = -1,
+    pub weight: u64 = 0,
+    pub period: u64 = 0,
+}
+
+fn validate(s: Sample, build: String) -> Result[void, String] {
+    let flow = s.kind == "branch" || s.kind == "call" || s.kind == "indirect_call"
+    if s.build != build || build == "" { return Err("kpgo: hardware build mismatch") }
+    if (!flow && s.kind != "pc" && s.kind != "allocation") || s.weight == 0 || s.period == 0 ||
+       s.from < 0 || s.from > 4294967295 || (flow && (s.to < 0 || s.to > 4294967295)) || (!flow && s.to != -1) {
+        return Err("kpgo: invalid sample")
+    }
+    return Ok(void)
+}
+
+const INVALID: String = "kpgo: malformed hardware sample JSON"
+
+fn sample(c: JsonCursor) -> Result[Sample, String] {
+    c.expect_object_start() catch { return Err(INVALID) }
+    let mut s = Sample { from: -1, to: -1 }
+    let mut seen = 0
+    while true {
+        let field = c.next_object_field() catch { return Err(INVALID) }
+        let Some(key) = field else { break }
+        let mask = if key == "kind" { 1 } else if key == "build_id" { 2 }
+            else if key == "from_rva" || key == "rva" || key == "pc_rva" { 4 }
+            else if key == "to_rva" { 8 } else if key == "weight" { 16 }
+            else if key == "sampling_period" { 32 } else { 0 }
+        if mask == 0 || (seen & mask) != 0 { return Err(INVALID) }
+        seen = seen | mask
+        if mask == 1 { s.kind = c.read_string() catch { return Err(INVALID) } }
+        if mask == 2 {
+            s.build = c.read_string() catch { return Err(INVALID) }
+            if s.build == "" { return Err(INVALID) }
+        }
+        if mask == 4 { s.from = c.read_i64() catch { return Err(INVALID) } }
+        if mask == 8 {
+            s.to = c.read_i64() catch { return Err(INVALID) }
+            if s.to < 0 { return Err(INVALID) }
+        }
+        if mask == 16 { s.weight = c.read_u64() catch { return Err(INVALID) } }
+        if mask == 32 { s.period = c.read_u64() catch { return Err(INVALID) } }
+    }
+    return Ok(s)
+}
+
+pub fn hardware_json(data: String, source: String, build: String, rows: DomainVec[Sample]) -> Result[void, String] {
+    let c = JsonCursor.new(data)
+    c.expect_object_start() catch { return Err(INVALID) }
+    let mut schema = ""
+    let mut origin = ""
+    let mut image = ""
+    let mut array = false
+    let first = rows.len()
+    while true {
+        let field = c.next_object_field() catch { return Err(INVALID) }
+        let Some(key) = field else { break }
+        if key == "schema" && schema == "" {
+            schema = c.read_string() catch { return Err(INVALID) }
+            if schema != "kova.hardware-sample.v1" { return Err(INVALID) }
+        } else if key == "source" && origin == "" {
+            origin = c.read_string() catch { return Err(INVALID) }
+            if origin != source { return Err(INVALID) }
+        } else if key == "build_id" && image == "" {
+            image = c.read_string() catch { return Err(INVALID) }
+            if image != build { return Err("kpgo: hardware build mismatch") }
+        } else if key == "samples" && !array {
+            array = true
+            c.expect_array_start() catch { return Err(INVALID) }
+            while true {
+                let more = c.next_array_elem() catch { return Err(INVALID) }
+                if !more { break }
+                if rows.len() >= 1000000 { return Err("kpgo: sample limit") }
+                rows.push(sample(c)?)
+            }
+        } else { return Err(INVALID) }
+    }
+    c.expect_eof() catch { return Err(INVALID) }
+    if schema == "" || origin == "" || first == rows.len() { return Err(INVALID) }
+    for i in first..rows.len() {
+        let mut s = rows.index_get(i)
+        if s.build == "" { s.build = image }
+        validate(s, build)?
+    }
+    return Ok(void)
+}
+
+pub fn perf_script(data: String, build: String, rows: DomainVec[Sample]) -> Result[void, String] {
+    let first = rows.len()
+    let mut lines = split(data, "\n")
+    while let Some(line) = lines.next() {
+        lines = line.rest
+        if line.value == "" { continue }
+        let mut fields = split(line.value, " ")
+        let mut values: [6]String = [""; 6]
+        let mut n = 0
+        while let Some(part) = fields.next() {
+            if n >= 6 { return Err("kpgo: extra perf field") }
+            values[n] = part.value
+            n += 1
+            fields = part.rest
+        }
+        if n != 6 || rows.len() >= 1000000 { return Err("kpgo: expected BUILD KIND FROM TO|- WEIGHT PERIOD") }
+        let weight = parse_i64(values[4]) ?? { 0 }
+        let period = parse_i64(values[5]) ?? { 0 }
+        if weight <= 0 || period <= 0 { return Err("kpgo: invalid perf weight or period") }
+        let s = Sample { kind: values[1], build: values[0], from: parse_i64(values[2]) ?? { -1 },
+            to: if values[3] == "-" { -1 } else { parse_i64(values[3]) ?? { -2 } },
+            weight: builtin.bitcast[u64](weight), period: builtin.bitcast[u64](period) }
+        validate(s, build)?
+        rows.push(s)
+    }
+    if rows.len() == first { return Err("kpgo: empty perf script") }
+    return Ok(void)
+}

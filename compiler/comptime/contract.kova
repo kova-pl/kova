@@ -1,0 +1,236 @@
+//! CTJIT-1: Unified compile-time execution contract, 10-variant terminal status
+//! taxonomy, and versioned semantic fuel schedule shared by `const`/`comptime fn`,
+//! `@comptime_check`, `@macro`, and `@derive`.
+package comptime
+
+pub const CT_FUEL_SCHEDULE_VERSION_V1: u32 = 1
+pub const CT_DEFAULT_ARENA_BUDGET_BYTES: i64 = 65536
+
+/// Kind of compile-time invocation routed through `CtExecutionService`.
+pub enum CtInvocationKind {
+    ConstEval,
+    ComptimeFn,
+    Check,
+    Macro,
+    Derive,
+}
+
+pub fn ct_invocation_kind_id(kind: CtInvocationKind) -> u32 {
+    return match kind {
+        CtInvocationKind.ConstEval => 1,
+        CtInvocationKind.ComptimeFn => 2,
+        CtInvocationKind.Check => 3,
+        CtInvocationKind.Macro => 4,
+        CtInvocationKind.Derive => 5,
+    }
+}
+
+pub fn ct_invocation_kind_name(kind: CtInvocationKind) -> String {
+    return match kind {
+        CtInvocationKind.ConstEval => "const_eval",
+        CtInvocationKind.ComptimeFn => "comptime_fn",
+        CtInvocationKind.Check => "comptime_check",
+        CtInvocationKind.Macro => "macro",
+        CtInvocationKind.Derive => "derive",
+    }
+}
+
+/// Complete 10-variant terminal status taxonomy shared by interpreter and CT-JIT.
+pub enum CtTerminalStatus {
+    Success,
+    SemanticTrap,
+    FuelExhausted,
+    DepthExceeded,
+    ResourceLimit,
+    Cancelled,
+    Unsupported,
+    RuntimeUnavailable,
+    EngineFault,
+    SandboxViolation,
+}
+
+pub fn ct_terminal_status_code(status: CtTerminalStatus) -> u32 {
+    return match status {
+        CtTerminalStatus.Success => 0,
+        CtTerminalStatus.SemanticTrap => 1,
+        CtTerminalStatus.FuelExhausted => 2,
+        CtTerminalStatus.DepthExceeded => 3,
+        CtTerminalStatus.ResourceLimit => 4,
+        CtTerminalStatus.Cancelled => 5,
+        CtTerminalStatus.Unsupported => 6,
+        CtTerminalStatus.RuntimeUnavailable => 7,
+        CtTerminalStatus.EngineFault => 8,
+        CtTerminalStatus.SandboxViolation => 9,
+    }
+}
+
+pub fn ct_terminal_status_from_code(code: u32) -> CtTerminalStatus {
+    if code == 0 { return CtTerminalStatus.Success }
+    if code == 1 { return CtTerminalStatus.SemanticTrap }
+    if code == 2 { return CtTerminalStatus.FuelExhausted }
+    if code == 3 { return CtTerminalStatus.DepthExceeded }
+    if code == 4 { return CtTerminalStatus.ResourceLimit }
+    if code == 5 { return CtTerminalStatus.Cancelled }
+    if code == 6 { return CtTerminalStatus.Unsupported }
+    if code == 7 { return CtTerminalStatus.RuntimeUnavailable }
+    if code == 8 { return CtTerminalStatus.EngineFault }
+    return CtTerminalStatus.SandboxViolation
+}
+
+pub fn ct_terminal_status_name(status: CtTerminalStatus) -> String {
+    return match status {
+        CtTerminalStatus.Success => "success",
+        CtTerminalStatus.SemanticTrap => "semantic_trap",
+        CtTerminalStatus.FuelExhausted => "fuel_exhausted",
+        CtTerminalStatus.DepthExceeded => "depth_exceeded",
+        CtTerminalStatus.ResourceLimit => "resource_limit",
+        CtTerminalStatus.Cancelled => "cancelled",
+        CtTerminalStatus.Unsupported => "unsupported",
+        CtTerminalStatus.RuntimeUnavailable => "runtime_unavailable",
+        CtTerminalStatus.EngineFault => "engine_fault",
+        CtTerminalStatus.SandboxViolation => "sandbox_violation",
+    }
+}
+
+pub fn ct_terminal_status_is_ok(status: CtTerminalStatus) -> bool {
+    return ct_terminal_status_code(status) == 0
+}
+
+/// Which execution backend produced a `CtExecutionResult`.
+pub enum CtEngineKind {
+    Cache,
+    Interpreter,
+    NativeWorker,
+    None,
+}
+
+pub fn ct_engine_kind_name(engine: CtEngineKind) -> String {
+    return match engine {
+        CtEngineKind.Cache => "cache",
+        CtEngineKind.Interpreter => "interpreter",
+        CtEngineKind.NativeWorker => "native_worker",
+        CtEngineKind.None => "none",
+    }
+}
+
+/// Versioned semantic fuel cost table. Both interpreter and CT-JIT charge fuel
+/// strictly at semantic boundaries using this schedule (never instruction count
+/// or wall-clock time) so exhaustion points and spans remain 100% identical.
+pub struct CtFuelSchedule {
+    pub version: u32,
+    pub cost_arith: u64,
+    pub cost_branch: u64,
+    pub cost_call: u64,
+    pub cost_loop_backedge: u64,
+    pub cost_mem_read: u64,
+    pub cost_mem_write: u64,
+    pub cost_host_query: u64,
+    pub cost_emit_token: u64,
+    pub default_max_fuel: u64,
+    pub default_max_depth: u32,
+}
+
+impl CtFuelSchedule {
+    pub fn v1() -> CtFuelSchedule {
+        return CtFuelSchedule {
+            version: CT_FUEL_SCHEDULE_VERSION_V1,
+            cost_arith: 1,
+            cost_branch: 1,
+            cost_call: 4,
+            cost_loop_backedge: 1,
+            cost_mem_read: 1,
+            cost_mem_write: 2,
+            cost_host_query: 8,
+            cost_emit_token: 2,
+            default_max_fuel: 1000000,
+            default_max_depth: 128,
+        }
+    }
+}
+
+/// Explicit target-machine semantics preserved when executing on the host ISA.
+pub struct CtTargetSemantics {
+    pub ptr_bits: u32,
+    pub is_little_endian: bool,
+    pub target_digest: i64,
+    pub target_triple: String,
+}
+
+impl CtTargetSemantics {
+    pub fn host_64_le(target_triple: String, target_digest: i64) -> CtTargetSemantics {
+        return CtTargetSemantics {
+            ptr_bits: 64,
+            is_little_endian: true,
+            target_digest: target_digest,
+            target_triple: target_triple,
+        }
+    }
+}
+
+/// Canonical compile-time invocation descriptor.
+pub struct CtInvocation {
+    pub invocation_id: u64,
+    pub revision_id: u64,
+    pub kind: CtInvocationKind,
+    pub fn_logic_digest: i64,
+    pub canonical_args_digest: i64,
+    pub target: CtTargetSemantics,
+    pub fuel_budget: u64,
+    pub depth_budget: u32,
+    pub arena_budget_bytes: i64,
+    pub capabilities_mask: u64,
+    pub bypass_cache: bool,
+    pub allow_native: bool,
+}
+
+/// Unified execution result returned by cache, interpreter, or native worker.
+pub struct CtExecutionResult {
+    pub invocation_id: u64,
+    pub revision_id: u64,
+    pub status: CtTerminalStatus,
+    pub engine: CtEngineKind,
+    pub value_digest: i64,
+    pub value_tag: u32,
+    pub value_hi: u64 = 0,
+    pub fuel_used: u64,
+    pub depth_peak: u32,
+    pub arena_peak_bytes: i64 = 0,
+    pub primary_span_start: u32,
+    pub primary_span_len: u32,
+    pub diag_count: u32 = 0,
+    pub diag_message: String,
+    pub diag_records: String = "",
+    pub emitted_token_count: u32,
+    pub emitted_token_payload: String = "",
+    pub emitted_hygiene_scopes: String = "",
+    pub read_set_digest: i64,
+    pub cache_hit: bool,
+    pub revision_stale: bool,
+}
+
+pub fn ct_failure_result(
+    invocation: CtInvocation,
+    engine: CtEngineKind,
+    status: CtTerminalStatus,
+    message: String,
+    fuel_used: u64,
+    depth_peak: u32,
+) -> CtExecutionResult {
+    return CtExecutionResult {
+        invocation_id: invocation.invocation_id,
+        revision_id: invocation.revision_id,
+        status: status,
+        engine: engine,
+        value_digest: 0,
+        value_tag: 0,
+        fuel_used: fuel_used,
+        depth_peak: depth_peak,
+        primary_span_start: 0,
+        primary_span_len: 0,
+        diag_message: message,
+        emitted_token_count: 0,
+        read_set_digest: 0,
+        cache_hit: false,
+        revision_stale: false,
+    }
+}

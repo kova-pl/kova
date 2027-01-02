@@ -2,10 +2,12 @@ package kova_stage1
 
 import doc_tags.{doc_tags_analyze_file, doc_tags_collect_pkg_symbols}
 import driver_cli
+import driver_query_calls
+import kova_query_graph.{QueryDb}
 import driver_check
 import driver_tool_inputs
 import host_platform
-import kova_query_scan.{scan_list_dir_names}
+import kova_query_scan.{scan_list_dir_names, scan_normalize_path}
 import runtime_abi
 import session_config.{compile_session_config_from_env}
 import lint.model
@@ -16,6 +18,7 @@ import lint.selection
 import std.sys.workspace.{parse_manifest, build_manifest_destroy}
 import stage1.storage.bytes.{DomainBytes}
 import std.collections.{PriorityQueue}
+import stage1.storage.region.{ScopeArena}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
 import std.json.{JsonCursor, JsonDecodeErr}
@@ -573,6 +576,32 @@ fn driver_lint_relative(path: String, root: String) -> String {
     if root != "" && starts_with(path, root + "/") { return str_slice(path, str_len(root) + 1, str_len(path)) }
     let cwd = hps_real(".")
     if starts_with(path, cwd + "/") { return str_slice(path, str_len(cwd) + 1, str_len(path)) }; return path
+}
+
+fn driver_lint_calls(items: DriverFindingIndex, path: String, source: String, tokens: DomainVec[DriverLintToken]) {
+    let db = QueryDb.new()
+    defer db.destroy()
+    let slots = DomainVec[CallSlot].new()
+    let target = scan_normalize_path(hps_real(path))
+    let _fid = load_call_slots(db, path, unsafe { keel_rt_host_executable() }, |file: String| {
+        if file == target { return Ok(source) }
+        return driver_tool_read(file)
+    }, slots) catch { return }
+    for i in 0..slots.len() {
+        let risk = call_risk(slots, i, source)
+        if risk == "" { continue }
+        let s = slots.index_get(i)
+        let mut lo = 0
+        let mut hi = tokens.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if tokens.index_get(mid).offset < s.start { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < tokens.len() && tokens.index_get(lo).offset == s.start {
+            driver_lint_emit(items, path, source, "W1109", s.callee + " #" + i64_text(s.slot) +
+                " " + s.name + call_advice(risk), tokens.index_get(lo))
+        }
+    }
 }
 
 fn driver_lint_emit(items: DriverFindingIndex, file: String, source: String, code: String, message: String, token: DriverLintToken) {
@@ -1664,6 +1693,7 @@ struct DriverLintOrderedFinding {
 const LINT_BATCH_ARENA_BUDGET_BYTES: u64 = 268435456
 const LINT_ORIGIN_SCRATCH_BUDGET_BYTES: u64 = 67108864
 
+@allow(W1109, reason: "internal lint batch forwards distinct String fields to private helpers")
 fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested: DriverLintOptions,
     ordered: DomainVec[DriverLintOrderedFinding], trace: bool) {
     if batch.work.is_empty() { return }
@@ -1690,7 +1720,11 @@ fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested:
             while end < batch.work.len() && batch.work.index_get(end).origin == origin {
                 end += 1
             }
-            let origin_scratch = ArenaMgr.create(ByteSize.b(LINT_ORIGIN_SCRATCH_BUDGET_BYTES))
+            // W1109 resolves the whole import graph, including SDK bodies.
+            let scratch_budget: u64 = if driver_lint_rule_active("W1109", policy) {
+                1073741824
+            } else { LINT_ORIGIN_SCRATCH_BUDGET_BYTES }
+            let origin_scratch = ArenaMgr.create(ByteSize.b(scratch_budget))
             defer origin_scratch.destroy()
             with (mem: origin_scratch) {
                 let items = DomainVec[DriverToolDiagnostic].new(); defer items.drop()
@@ -1706,6 +1740,9 @@ fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested:
                         DriverLintFileTask.Check(check) => {
                             stage_mem_mark(trace, "lint_file_check")
                             driver_lint_progressive(check, path, loaded, tokens, symbols, findings)
+                            if driver_lint_rule_active("W1109", policy) {
+                                driver_lint_calls(findings, path, loaded, tokens)
+                            }
                         },
                     }
                     for i in first..items.len() { orders.push((work.order, i - first)) }
@@ -1718,9 +1755,9 @@ fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested:
                     let key = driver_finding_key(item)
                     if seen.contains(key) { continue }
                     let _added = with (mem: batch_arena) { seen.insert(origin_scratch.evacuate(key)) }
-                    let name = driver_lint_symbol_at(symbols, ranges, item.offset)
+                    let symbol = driver_lint_symbol_at(symbols, ranges, item.offset)
                     let snippet = driver_lint_line(loaded, lines, item.line)
-                    let mut finding = driver_lint_metadata(item, relative, name, snippet, tokens, ordinals)
+                    let mut finding = driver_lint_metadata(item, relative, symbol, snippet, tokens, ordinals)
                     finding.denied = level == 2
                     let (order, index) = orders.index_get(i)
                     let entry = DriverLintOrderedFinding { origin: origin, order: order, index: index,
@@ -1879,8 +1916,8 @@ fn driver_lint_gather(report: DriverLintRun, root: String, requested: DriverLint
     let seen_collected = DomainSet[String].new(); defer seen_collected.drop()
     let seen_source_rules = DomainMap[String, i64].new(); defer seen_source_rules.drop()
     let seen_hints = DomainMap[String, i64].new(); defer seen_hints.drop()
-    let source_arena = ArenaMgr.unbounded()
-    defer source_arena.destroy()
+    let source_region = ScopeArena.new_package("lint.engine.sources")
+    let source_arena = source_region.mgr()
     let source_checks = DomainMap[String, DomainVec[DriverToolDiagnostic]].new()
     defer {
         for file in source_checks { file.value.drop() }
@@ -1892,8 +1929,8 @@ fn driver_lint_gather(report: DriverLintRun, root: String, requested: DriverLint
         let path = report.files.index_get(origin)
         let covered = visited_packages.contains(path)
         if covered && !requested.fix { continue }
-        let scratch = ArenaMgr.unbounded()
-        defer scratch.destroy()
+        let scratch_region = source_region.new_child_pass("lint.engine.file")
+        let scratch = scratch_region.mgr()
         let local_errors = DomainVec[DriverToolDiagnostic].new()
         defer local_errors.drop()
         let local_visited = DomainVec[String].new()

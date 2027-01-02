@@ -15,20 +15,23 @@ import driver_lsp_semantic
 import driver_stdio
 import fmt_layout
 import host_obs_cli
+import host_pgo_cli
 import host_frontend_cache
 import build_cas
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
 import stage1.pkg.solver
 import stage1.storage.supply_chain_caps
-import std.mem.{ArenaMgr}
+import stage1.storage.region.{ScopeArena}
 import stage1.pir.kova_layout
+import stage1.progress.inspect.{inspect_progress}
+import llvm_worker.{llvm_worker_dispatch_entry}
 // Native runtime wait calls are needed even before the runtime archive exists.
 import rt.sync.wait_core_exports
 
 extern "C" fn kova_llvm_bridge_worker_entry(arg: String) -> i32
 
-fn stage1_version() -> String { return "0.5.0" }
+fn stage1_version() -> String { return stage1_version_shared() }
 
 @no_suspend
 extern "C" fn keel_mem_arena_bloat_suppress_current_process() -> void
@@ -40,7 +43,7 @@ fn main() -> i64 {
     if argc == 3 {
         let command = unsafe { keel_argv(1) }
         if command == "__internal_llvm_worker" {
-            return builtin.to[i64](unsafe { kova_llvm_bridge_worker_entry(keel_argv(2)) })
+            return llvm_worker_dispatch_entry(unsafe { keel_argv(2) })
         }
     }
     stage1_init_streams()
@@ -52,9 +55,16 @@ fn main() -> i64 {
         index += 1
     }
     let compiler = if argv.is_empty() { "kova" } else { argv.index_get(0) }
-    let arena = ArenaMgr.unbounded()
-    defer arena.destroy()
+    let region = ScopeArena.new_package("kova.s1.main")
+    let arena = region.mgr()
     return with (mem: arena) {
+        if argc == 4 && argv.index_get(1) == "inspect" && argv.index_get(2) == "--progress" {
+            let blob = hfc_read_bytes(hfc_canonical(argv.index_get(3)), 4294967295) catch err { stage1_cli_error(err); return 1 }
+            defer blob.drop()
+            let output = inspect_progress(blob) catch err { stage1_cli_error(err); return 1 }
+            if !stage1_stdout(output + "\n") { return 1 }
+            return 0
+        }
         if argc >= 2 && argv.index_get(1) == "query" {
             return driver_query_cli(argv, stage1_version(), stage1_stdout, stage1_stderr)
         }
@@ -62,6 +72,7 @@ fn main() -> i64 {
             host_cache_gc_opportunistic(argv.index_get(2))
             return 0
         }
+        if let Some(status) = host_pgo_cli(argv) { return status }
         if let Some(status) = host_obs_cli(argv) { return status }
         let gc_roots = DomainVec[String].new()
         defer gc_roots.drop()
@@ -85,7 +96,11 @@ fn main() -> i64 {
             query: lsp_semantic_query,
         }
         driver_main_with_compiler(argv, services, Some(DriverExecutable {
-            compile: |plan: DriverCommandPlan| { return stage1_dispatch_compiler(Some(frontend), plan) },
+            compile: |plan: DriverCommandPlan| {
+                return pgo_build(plan, |request: DriverCommandPlan| {
+                    return stage1_dispatch_compiler(Some(frontend), request)
+                }) catch err { stage1_cli_error(err); return 1 }
+            },
             analyze_overlay: stage1_lint_analysis_with_perf,
             fetch: stage1_fetch,
             lsp: driver_lsp_run_stdio,

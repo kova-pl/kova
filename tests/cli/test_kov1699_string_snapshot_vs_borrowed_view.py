@@ -94,7 +94,7 @@ fn main() {
     assert_eq(step_flow(), "step-1:step-2")
     assert_eq(direct_as_str(), "direct-return-snapshot-longer-than-22-bytes-0123456789")
     assert_eq(rvalue_as_str(), "")
-    let arena = ScopeArena.new("cli1699", ByteSize.kb(64) catch { assert(false); return }) catch {
+    let arena = ScopeArena.new("cli1699", ByteSize.b(64 * 1024)) catch {
         assert(false)
         return
     }
@@ -116,6 +116,25 @@ fn main() {
         res = self._run_kova("run", "--sanitize=mem", str(src))
         self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
         self.assertIn("KOV1699_POS_OK", res.stdout)
+
+    def test_shared_cursor_results_keep_backing_storage_live(self):
+        source = """
+import std.json.{JsonSliceCursor}
+
+fn probe() -> u8 {
+    let raw: []mut u8 = [34, 97, 34]
+    let [..input] = raw[0..3]
+    let scratch: []mut u8 = [0, 0, 0]
+    let mut cursor = JsonSliceCursor { input: input }
+    let decoded = cursor.read_slice_into_scratch(scratch)
+    ACTION
+    return match decoded { Ok(bytes) => bytes[0], Err(_) => 0 }
+}
+"""
+        self._assert_check_ok("state.kova", source.replace("ACTION", "let _ = cursor.expect_eof()"))
+        for owner in ("input", "raw", "scratch"):
+            with self.subTest(owner=owner):
+                self._assert_e0712(f"{owner}.kova", source.replace("ACTION", f"{owner}[0] = 9"))
 
     def test_positive_non_escaping_and_param_views_still_allowed(self):
         cases = (
@@ -221,15 +240,16 @@ impl Reader for SpyReader {
 fn ok_bufreader_spy() -> i64 {
     let stats: []mut i64 = [0]
     let inner = SpyReader { stats: stats, done: false }
-    let mut reader = BufReader[SpyReader].new(inner, 16)
-    defer reader.drop()
-    let _ = reader.read_byte()
+    {
+        let mut reader = BufReader[SpyReader].new(inner, 16)
+        defer reader.drop()
+        let _ = reader.read_byte()
+    }
     return stats[0]
 }
 
 fn ok_dual_json_cursor() -> bool {
-    let raw: []mut u8 = [34, 97, 34]
-    let [..input] = raw[0..3]
+    let input: []u8 = [34, 97, 34]
     let mut unesc = JsonSliceCursor { input: input }
     let unesc_res = unesc.read_slice_unescaped()
     let mut sk = JsonSliceCursor { input: input }

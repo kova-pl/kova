@@ -1,0 +1,175 @@
+package goosedb.view
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize, PoolMgr}
+import std.text.{copy_string}
+import std.os.{args}
+import std.time.{now_mono_ns}
+
+extern "C" fn keel_mem_peak_resident_bytes() -> i64
+
+// Four columns of 4-bit dictionary ids, even rows in the low nibble.
+const LANES: i64 = 4
+const ROWS: i64 = 4096
+const STRIDE: i64 = 2048
+const SIZE: i64 = 8192
+const PASSES: i64 = 128
+
+struct PackedLanes { data: Vec[u8] }
+
+fn id(lane: i64, row: i64) -> i64 {
+    return (row * 7 + row / 17 + lane * 11 + row * lane) % 16
+}
+
+fn fill(mut data: Vec[u8]) {
+    for lane in 0..LANES {
+        for i in 0..STRIDE {
+            data.push(builtin.lossy_to[u8](id(lane, i * 2) + 16 * id(lane, i * 2 + 1)))
+        }
+    }
+}
+
+@no_alloc
+fn decode(bytes: []u8, row: i64) -> i64 {
+    let pair = builtin.to[i64](bytes[row / 2])
+    return if row % 2 == 0 { pair % 16 } else { pair / 16 }
+}
+
+// End of shared PackedLanes fixture.
+
+extern "C" fn keel_bench_native_start() -> void
+extern "C" fn keel_bench_thread_native_calls() -> i64
+
+enum Fault { Truncated, Offset }
+
+fn read(page: PackedLanes, lane: i64, row: i64) -> Result[i64, Fault] {
+    if page.data.len() < SIZE { return Err(Fault.Truncated) }
+    if lane < 0 || lane >= LANES || row < 0 || row >= ROWS { return Err(Fault.Offset) }
+    let start = lane * STRIDE
+    return Ok(decode(page.data.as_slice()[start..start + STRIDE], row))
+}
+
+fn boundaries(mut page: PackedLanes) {
+    assert(match read(page, 3, 4095) { Ok(n) => n == id(3, 4095), _ => false })
+    assert(match read(page, -1, 0) { Err(Fault.Offset) => true, _ => false })
+    assert(match read(page, 4, 0) { Err(Fault.Offset) => true, _ => false })
+    assert(match read(page, 0, -1) { Err(Fault.Offset) => true, _ => false })
+    assert(match read(page, 0, 4096) { Err(Fault.Offset) => true, _ => false })
+    let _last = page.data.pop()
+    assert(match read(page, 3, 4095) { Err(Fault.Truncated) => true, _ => false })
+}
+
+@no_alloc
+fn scan(bytes: []u8, lane: i64, verify: bool) -> i64 {
+    let mut sum: i64 = 0
+    for row in 0..ROWS {
+        let value = decode(bytes, row)
+        if verify { assert_eq(value, id(lane, row)) }
+        sum += value * (lane * ROWS + row + 1)
+    }
+    return sum
+}
+
+struct Stats { checksum: i64, copied: i64, buffers: i64 }
+
+@no_alloc
+fn borrowed(page: PackedLanes, verify: bool) -> Stats {
+    let mut sum: i64 = 0
+    for lane in 0..LANES {
+        let start = lane * STRIDE
+        let column = page.data.as_slice()[start..start + STRIDE]
+        sum += scan(column, lane, verify)
+    }
+    return Stats { checksum: sum, copied: 0, buffers: 0 }
+}
+
+fn materialize(bytes: []u8, lane: i64, verify: bool, arena: Option[ArenaMgr]) -> Stats {
+    if let Some(mgr) = arena {
+        let mut scratch = Bytes.with_capacity_in(STRIDE, mgr)
+        assert(scratch.is_arena_backed())
+        scratch.append_slice(bytes) catch { assert(false) }
+        return Stats { checksum: scan(scratch.as_slice(), lane, verify), copied: scratch.len(), buffers: 1 }
+    }
+    let mut owned = Vec[u8].with_capacity(STRIDE)
+    owned.extend_from_slice(bytes)
+    return Stats { checksum: scan(owned.as_slice(), lane, verify), copied: owned.len(), buffers: 1 }
+}
+
+fn materialized(page: PackedLanes, verify: bool, arena: Option[ArenaMgr]) -> Stats {
+    let mut sum: i64 = 0
+    let mut copied: i64 = 0
+    let mut buffers: i64 = 0
+    for lane in 0..LANES {
+        let start = lane * STRIDE
+        let column = page.data.as_slice()[start..start + STRIDE]
+        let result = materialize(column, lane, verify, arena)
+        sum += result.checksum
+        copied += result.copied
+        buffers += result.buffers
+    }
+    return Stats { checksum: sum, copied: copied, buffers: buffers }
+}
+
+fn pass(page: PackedLanes, mode: i64, verify: bool) -> Stats {
+    if mode == 0 { return materialized(page, verify, None) }
+    if mode == 2 {
+        let arena = ArenaMgr.new(ByteSize.b(32768))
+        defer arena.destroy()
+        return materialized(page, verify, Some(arena))
+    }
+    return borrowed(page, verify)
+}
+
+fn run(page: PackedLanes, mode: i64) {
+    assert_eq(page.data.len(), SIZE)
+    let mut sum: i64 = 0
+    let mut copied: i64 = 0
+    unsafe { keel_bench_native_start() }
+    let before = unsafe { keel_bench_thread_native_calls() }
+    let start = now_mono_ns()
+    let mut buffers: i64 = 0
+    for i in 0..PASSES {
+        let result = pass(page, mode, false)
+        buffers += result.buffers
+        sum += result.checksum
+        copied += result.copied
+    }
+    let elapsed = now_mono_ns() - start
+    let allocations = unsafe { keel_bench_thread_native_calls() } - before
+    if mode == 1 { assert_eq(allocations, 0) }
+    let peak = unsafe { keel_mem_peak_resident_bytes() }
+    let checked = pass(page, mode, true)
+    print_i64(buffers)
+    assert_eq(sum, checked.checksum * PASSES)
+    print_i64(sum)
+    print_i64(copied)
+    print_i64(allocations)
+    print_i64(elapsed)
+    print_i64(peak)
+}
+
+fn main() {
+    let argv = args()
+    defer argv.drop()
+    assert_eq(argv.len(), 2)
+    let mode = match argv.as_slice()[1] {
+        "copy" => 0, "borrow" => 1, "arena" => 2, "pool" => 3, "bounds" => 4, _ => 5,
+    }
+    assert(mode < 5)
+    if mode == 3 {
+        let pool = PoolMgr.new(16384, 2)
+        defer { unsafe { pool.destroy() } }
+        {
+            let mut page = PackedLanes { data: Vec[u8].with_capacity_in(SIZE, pool) }
+            fill(mut page.data)
+            assert(pool.live_slots() > 0)
+            run(page, mode)
+        }
+        assert_eq(pool.live_slots(), 0)
+    } else {
+        let mut page = PackedLanes { data: Vec[u8].with_capacity(SIZE) }
+        fill(mut page.data)
+        if mode == 4 { boundaries(mut page) } else { run(page, mode) }
+    }
+}

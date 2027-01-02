@@ -1,0 +1,32 @@
+package receipt_test
+
+import stage1.build_cas.{BuildCacheFs}
+import stage1.runtime_abi.{host_env_get}
+import stage1.direct_common.direct_tv.{DirectSite, direct_record_operation, direct_validate_operation}
+import stage1.pir.cbpir_format.{CBPIR_OP_SUB}
+import stage1.verify.proof_api.{TvCoverage}
+import std.text.{parse_i64}
+
+@test("the native receipt reader rejects an operand change in a published object")
+fn tampered_object() -> Result[void, String] {
+    let root = host_env_get("KOVA_RECEIPT_ROOT")
+    if root == "" { return Err("run this integration fixture through s6/run.py") }
+    let fs = BuildCacheFs.open(root)?
+    defer fs.destroy()
+    let obj = fs.read_bytes("sample.o", 16777216)?
+    defer obj.drop()
+    let changed = fs.read_bytes("tampered.o", 16777216)?
+    defer changed.drop()
+    let site = DirectSite { architecture: host_env_get("KOVA_RECEIPT_ARCH"),
+        operation_id: host_env_get("KOVA_RECEIPT_ID"), symbol: host_env_get("KOVA_RECEIPT_SYMBOL"),
+        section: host_env_get("KOVA_RECEIPT_SECTION"), opcode: CBPIR_OP_SUB, width: 64, signed: true, checked: false,
+        function_offset: parse_i64(host_env_get("KOVA_RECEIPT_FUNCTION")) ?? -1,
+        registers: parse_i64(host_env_get("KOVA_RECEIPT_REGISTERS")) ?? -1,
+        offset: parse_i64(host_env_get("KOVA_RECEIPT_START")) ?? -1,
+        end: parse_i64(host_env_get("KOVA_RECEIPT_END")) ?? -1 }
+    let receipt = direct_record_operation(obj, site)
+    assert(direct_validate_operation(obj, site, receipt))
+    assert(!direct_validate_operation(changed, site, receipt))
+    if let TvCoverage.Uncovered = direct_record_operation(changed, site).validation {} else { assert(false) }
+    return Ok(void)
+}

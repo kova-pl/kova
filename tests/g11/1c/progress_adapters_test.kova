@@ -1,0 +1,49 @@
+package tests.g11.progress_adapters
+
+import std.obs.progress_adapters.{bounded_progress, http_queue_progress, http_byte_debt_progress, mvcc_compaction_progress}
+import std.task.progress_cell.{ProgressPublisher}
+import std.task.progress_types.{CONSTRAINT_QUEUE, CONSTRAINT_STORAGE, CONSTRAINT_NONE, UNIT_REQUESTS, UNIT_BYTES, PROGRESS_OLDEST_ACTIVE_AGE}
+
+@test("opt-in HTTP and MVCC snapshots retain distinct units through publication")
+fn snapshots() {
+    let mut publisher = ProgressPublisher.new()
+    let reader = publisher.reader()
+    assert(reader.read(1).is_none())
+    assert(publisher.publish(http_queue_progress(1, 1, 100, 3, 7, 20, true)))
+    let Some(http) = reader.read(2) else { assert(false); return }
+    assert_eq(http.debt_unit, UNIT_REQUESTS)
+    assert_eq(http.pending_debt, 3)
+    assert_eq(http.oldest_active_age_ns, 20)
+    assert_eq(http.unknown_flags, 0)
+    assert(publisher.publish(mvcc_compaction_progress(2, 1, 101, 4096, 128, 9, false)))
+    let Some(mvcc) = reader.read(2) else { assert(false); return }
+    assert_eq(mvcc.debt_unit, UNIT_BYTES)
+    assert_eq(mvcc.pending_debt, 4096)
+    assert_eq(mvcc.unknown_flags, PROGRESS_OLDEST_ACTIVE_AGE)
+    assert_eq(mvcc.oldest_active_age_ns, 0)
+}
+
+@test("HTTP byte debt is published separately from request counts")
+fn http_byte_debt() {
+    let mut publisher = ProgressPublisher.new()
+    let reader = publisher.reader()
+    assert(publisher.publish(http_byte_debt_progress(8, 1, 100, 512, 1024, 5, true)))
+    let Some(s) = reader.read(2) else { assert(false); return }
+    assert_eq(s.debt_unit, UNIT_BYTES)
+    assert_eq(s.completion_unit, UNIT_BYTES)
+    assert_eq(s.pending_debt, 512)
+    assert_eq(s.net_completed, 1024)
+    assert_eq(s.oldest_active_age_ns, 5)
+}
+
+@test("bounded sources report saturation independently of completion counters")
+fn saturation() {
+    let queue = http_queue_progress(1, 1, 100, 2, 5, 20, true)
+    assert_eq(bounded_progress(queue, 2).constraint_kind, CONSTRAINT_QUEUE)
+    let bytes = mvcc_compaction_progress(1, 2, 101, 4, 0, 21, true)
+    assert_eq(bounded_progress(bytes, 3).constraint_kind, CONSTRAINT_STORAGE)
+    let spare = bounded_progress(bytes, 8)
+    assert_eq(spare.constraint_kind, CONSTRAINT_NONE)
+    assert_eq(spare.net_completed, 0)
+    assert_eq(spare.pending_debt, 4)
+}

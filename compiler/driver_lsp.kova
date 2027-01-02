@@ -1,12 +1,19 @@
 package kova_stage1
 
+import std.sync.{Channel, Mutex}
+import std.task.{TaskMgr}
+import std.time.{Deadline, Duration}
+import std.process.{env_get, exit}
 import driver_cli
 import stage1.diagnostics.repair
 import driver_lsp_query
 import driver_lsp_query_nav
 import driver_lsp_semantic
 import driver_stdio
+import kova_query_scan.{scan_normalize_path}
+import runtime_abi.{keel_rt_host_os, stage1_version_shared}
 
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.json.{JsonCursor, JsonBuilder, json_get_path, json_get_raw, json_get_string, json_get_i64}
 import std.text.{copy_string, byte_at, byte_len, byte_slice, find_byte_offset, trim_ascii, to_lower, byte_address, starts_with, replace_all}
@@ -17,18 +24,12 @@ pub const LSP_MAX_BODY: i64 = 67108864
 pub const LSP_MAX_HEADER: i64 = 8192
 pub struct LspFrame { pub body: String, pub consumed: i64, }
 
-// None means incomplete input. An error is terminal: there is no reliable
-// resynchronization point after a malformed Content-Length header.
-pub fn lsp_decode_frame(input: String) -> Result[Option[LspFrame], String] {
-    let Some(end) = find_byte_offset(input, "\r\n\r\n", 0) else {
-        if byte_len(input) > LSP_MAX_HEADER { return Err("LSP header too large") }
-        return Ok(None)
-    }
-    if end + 4 > LSP_MAX_HEADER { return Err("LSP header too large") }
+fn lsp_parse_header_length(header: String) -> Result[i64, String] {
     let mut at = 0; let mut length = -1
+    let end = byte_len(header) - 4
     while at <= end {
-        let Some(next) = find_byte_offset(input, "\r\n", at) else { return Err("invalid LSP header") }
-        let line = byte_slice(input, at, next)
+        let Some(next) = find_byte_offset(header, "\r\n", at) else { return Err("invalid LSP header") }
+        let line = byte_slice(header, at, next)
         let Some(colon) = find_byte_offset(line, ":", 0) else { return Err("invalid LSP header") }
         if colon == 0 { return Err("empty LSP header name") }
         for i in 0..colon {
@@ -58,9 +59,55 @@ pub fn lsp_decode_frame(input: String) -> Result[Option[LspFrame], String] {
         at = next + 2
     }
     if length < 0 { return Err("missing Content-Length") }
+    return Ok(length)
+}
+
+// None means incomplete input. An error is terminal: there is no reliable
+// resynchronization point after a malformed Content-Length header.
+pub fn lsp_decode_frame(input: String) -> Result[Option[LspFrame], String] {
+    let Some(end) = find_byte_offset(input, "\r\n\r\n", 0) else {
+        if byte_len(input) > LSP_MAX_HEADER { return Err("LSP header too large") }
+        return Ok(None)
+    }
+    if end + 4 > LSP_MAX_HEADER { return Err("LSP header too large") }
+    let length = lsp_parse_header_length(byte_slice(input, 0, end + 4))?
     let consumed = end + 4 + length
     if byte_len(input) < consumed { return Ok(None) }
     return Ok(Some(LspFrame { body: byte_slice(input, end + 4, consumed), consumed: consumed }))
+}
+
+fn lsp_find_header_end(buf: DomainBytes) -> i64 {
+    let n = buf.len()
+    let mut i: i64 = 0
+    while i + 3 < n {
+        if (buf.at(i) ?? { 0 }) == 13 &&
+           (buf.at(i + 1) ?? { 0 }) == 10 &&
+           (buf.at(i + 2) ?? { 0 }) == 13 &&
+           (buf.at(i + 3) ?? { 0 }) == 10 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn lsp_decode_frame_bytes(buf: DomainBytes) -> Result[Option[LspFrame], String] {
+    let end = lsp_find_header_end(buf)
+    if end < 0 {
+        if buf.len() > LSP_MAX_HEADER { return Err("LSP header too large") }
+        return Ok(None)
+    }
+    if end + 4 > LSP_MAX_HEADER { return Err("LSP header too large") }
+    let hdr_bytes = buf.slice_owned(0, end + 4) catch { return Err("cannot allocate LSP header buffer") }
+    defer hdr_bytes.drop()
+    let header = hdr_bytes.to_str() catch { return Err("invalid LSP header") }
+    let length = lsp_parse_header_length(header)?
+    let consumed = end + 4 + length
+    if buf.len() < consumed { return Ok(None) }
+    let body_bytes = buf.slice_owned(end + 4, consumed) catch { return Err("cannot allocate LSP body buffer") }
+    defer body_bytes.drop()
+    let body = body_bytes.to_str() catch { return Err("invalid UTF-8 in LSP frame") }
+    return Ok(Some(LspFrame { body: body, consumed: consumed }))
 }
 
 pub fn lsp_encode_frame(body: String) -> Result[String, String] {
@@ -143,7 +190,6 @@ pub fn lsp_line_index_build(text: String) -> LspLineIndex {
 }
 
 pub fn lsp_line_index_destroy(index: LspLineIndex) -> void {
-    index.line_starts.destroy()
 }
 
 pub fn lsp_line_index_position(index: LspLineIndex, text: String, offset: i64) -> LspPosition {
@@ -224,11 +270,24 @@ fn lsp_drive_absolute(path: String) -> bool {
         byte_at(path, 1) == 58 && (byte_at(path, 2) == 47 || byte_at(path, 2) == 92)
 }
 
+fn lsp_unc_absolute(path: String) -> bool {
+    return byte_len(path) >= 3 && (starts_with(path, "//") || starts_with(path, "\\\\")) &&
+        byte_at(path, 2) != 47 && byte_at(path, 2) != 92
+}
+
 fn lsp_normalized(input: String) -> String {
-    // Only drive paths treat backslashes as separators; POSIX names may contain them.
-    let path = if lsp_drive_absolute(input) { replace_all(input, "\\", "/") } else { input }
+    // Only drive or UNC paths treat backslashes as separators; POSIX names may contain them.
+    let is_win = unsafe { keel_rt_host_os() } == "windows"
+    let is_unc_in = lsp_unc_absolute(input)
+    // On POSIX, calling realpath on //server/share/... collapses leading // into /.
+    // Preserve UNC authority independently of host filesystem canonicalization.
+    if is_unc_in && !is_win {
+        return scan_normalize_path(input)
+    }
+    let path = if is_win || lsp_drive_absolute(input) || is_unc_in { replace_all(input, "\\", "/") } else { input }
+    let is_unc = lsp_unc_absolute(path)
     if !starts_with(path, "/") && !lsp_drive_absolute(path) { return "" }
-    let root = if lsp_drive_absolute(path) { 3 } else { 1 }
+    let root = if lsp_drive_absolute(path) { 3 } else if is_unc { 2 } else { 1 }
     let mut end = byte_len(path); let mut prefix = ""
     while end >= root {
         prefix = lsp_realpath(byte_slice(path, 0, end))
@@ -240,27 +299,28 @@ fn lsp_normalized(input: String) -> String {
     if prefix == "" { prefix = byte_slice(path, 0, root); end = root }
     let resolved = prefix + byte_slice(path, end, byte_len(path))
     // Windows _fullpath returns native separators even for slash-separated input.
-    let joined = if lsp_drive_absolute(resolved) { replace_all(resolved, "\\", "/") } else { resolved }
-    let drive = lsp_drive_absolute(joined)
-    let parts = DomainVec[String].new(); defer parts.drop()
-    let mut begin = if drive { 3 } else { 0 }
-    for i in begin..byte_len(joined) + 1 {
-        if i == byte_len(joined) || byte_at(joined, i) == 47 {
-            let part = byte_slice(joined, begin, i); begin = i + 1
-            if part == ".." { let _parent = parts.pop() }
-            else if part != "" && part != "." { parts.push(part) }
-        }
-    }
-    let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
-    if parts.is_empty() { return if drive { byte_slice(joined, 0, 3) } else { "/" } }
-    if drive { unsafe { keel_buf_push_str(buffer, byte_slice(joined, 0, 2)) } }
-    for part in parts { unsafe { keel_buf_push_byte(buffer, 47); keel_buf_push_str(buffer, part) } }
-    return copy_string(unsafe { keel_buf_as_str(buffer) })
+    let joined = if is_win || lsp_drive_absolute(resolved) || lsp_unc_absolute(resolved) { replace_all(resolved, "\\", "/") } else { resolved }
+    return scan_normalize_path(joined)
 }
 
 fn lsp_decode_file_uri(uri: String) -> String {
-    let mut at = if starts_with(uri, "file://localhost/") { 16 } else if starts_with(uri, "file:///") { 7 } else { return "" }
+    let mut at: i64 = 0
+    let mut is_unc = false
+    if starts_with(uri, "file://localhost/") {
+        at = 16
+    } else if starts_with(uri, "file:///") {
+        at = 7
+    } else if starts_with(uri, "file://") {
+        // Windows UNC file URI: file://server/share/path -> //server/share/path
+        let slash = find_byte_offset(uri, "/", 7) ?? { return "" }
+        if slash <= 7 { return "" }
+        at = 7
+        is_unc = true
+    } else {
+        return ""
+    }
     let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
+    if is_unc { unsafe { keel_buf_push_str(buffer, "//") } }
     while at < byte_len(uri) {
         let mut ch = byte_at(uri, at)
         if ch == 37 {
@@ -299,8 +359,9 @@ pub fn lsp_path_uri(path: String) -> String {
     if canonical == "" { return "" }
     let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
     unsafe { keel_buf_push_str(buffer, "file://") }
-    if !starts_with(canonical, "/") { unsafe { keel_buf_push_byte(buffer, 47) } }
-    for i in 0..byte_len(canonical) {
+    let start_i = if lsp_unc_absolute(canonical) { 2 } else { 0 }
+    if start_i == 0 && !starts_with(canonical, "/") { unsafe { keel_buf_push_byte(buffer, 47) } }
+    for i in start_i..byte_len(canonical) {
         let ch = byte_at(canonical, i)
         let safe = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) ||
             find_byte_offset("-._~/!$&'()*+,;=:@", byte_slice(canonical, i, i + 1), 0).is_some()
@@ -320,21 +381,27 @@ const LSP_ARENA_BUDGET_BYTES: u64 = 1073741824
 
 pub struct LspServer {
     initialized: bool, shutdown: bool, exited: bool,
-    workspace: String, revision: i64,
+    workspace: String,
+    // Monotonic across accepted opens, changes, saves and closes.
+    overlay_revision: i64,
+    // Monotonic revision advanced on every accepted textDocument/didChange for CT-JIT lease retirement.
+    ct_jit_revision: u64,
     pub documents: DomainVec[LspDocument],
     doc_paths: DomainVec[String],
     // Open spellings live in documents. The parallel vectors below hold
     // recent closed aliases only, not a log of every past didOpen.
     paths: DomainVec[String], uris: DomainVec[String],
+    cancel: Option[Mutex[bool]],
     pub use_semantic_cache: bool,
     pub query_arena: Option[ArenaMgr],
     pub query_engine: Option[LspQueryEngine],
 }
 pub fn lsp_server_new() -> LspServer {
-    return LspServer { initialized: false, shutdown: false, exited: false, workspace: "", revision: 0,
+    return LspServer { initialized: false, shutdown: false, exited: false, workspace: "", overlay_revision: 0,
+        ct_jit_revision: 0,
         documents: DomainVec[LspDocument].new(), doc_paths: DomainVec[String].new(),
         paths: DomainVec[String].new(), uris: DomainVec[String].new(),
-        use_semantic_cache: false, query_arena: None, query_engine: None }
+        cancel: None, use_semantic_cache: false, query_arena: None, query_engine: None }
 }
 pub fn lsp_server_ensure_query_arena(mut server: LspServer) -> ArenaMgr {
     if let Some(arena) = server.query_arena {
@@ -384,6 +451,7 @@ pub fn lsp_server_destroy(server: LspServer) {
 }
 pub fn lsp_exited(server: LspServer) -> bool { return server.exited }
 pub fn lsp_exit_status(server: LspServer) -> i64 { return if server.shutdown { 0 } else { 1 } }
+pub fn lsp_server_workspace(server: LspServer) -> String { return server.workspace }
 
 fn lsp_quote(text: String) -> String {
     let mut builder = JsonBuilder.create(); builder.begin_array(); builder.elem_str(text)
@@ -535,7 +603,7 @@ fn lsp_capabilities() -> String {
         "\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}," +
         "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"interface\",\"function\",\"method\",\"parameter\",\"variable\",\"property\",\"keyword\",\"string\",\"number\",\"comment\",\"operator\",\"decorator\"]," +
         "\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"deprecated\"]},\"full\":true}," +
-        "\"inlayHintProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"kova\",\"version\":\"0.5.0\"}}"
+        "\"inlayHintProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"kova\",\"version\":\"" + stage1_version_shared() + "\"}}"
 }
 
 // The semantic/formatter adapter receives validated JSON params and all live
@@ -625,7 +693,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
             }
         }
         lsp_server_maybe_rotate_query_arena(mut server)
-        server.revision += 1
+        server.overlay_revision += 1
         return lsp_publish(removed, "[]")
     }
     if method == "textDocument/didSave" {
@@ -667,7 +735,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
         }
         lsp_server_maybe_rotate_query_arena(mut server)
         if index < 0 { return "" }
-        server.revision += 1
+        server.overlay_revision += 1
         if !diagnose { return "" }
         return lsp_diagnose(mut server, server.documents.index_get(index), method, params, query)
     }
@@ -700,10 +768,16 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
                 engine.did_open(path, uri, version, text)
             }
         }
-        if server.workspace == "" {
+        if server.workspace == "" && byte_len(path) > 0 {
             let mut end = byte_len(path) - 1
             while end > 0 && byte_at(path, end) != 47 { end -= 1 }
-            server.workspace = if end == 0 { "/" } else { byte_slice(path, 0, end) }
+            server.workspace = if end == 0 {
+                "/"
+            } else if end == 2 && lsp_drive_absolute(path) {
+                byte_slice(path, 0, 3)
+            } else {
+                byte_slice(path, 0, end)
+            }
         }
     } else {
         if index < 0 { return "" }
@@ -753,7 +827,10 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
         }
     }
     lsp_server_maybe_rotate_query_arena(mut server)
-    server.revision += 1
+    server.overlay_revision += 1
+    if method == "textDocument/didChange" {
+        server.ct_jit_revision = lsp_ct_jit_advance_revision(server.ct_jit_revision)
+    }
     if !diagnose { return "" }
     return lsp_diagnose(mut server, server.documents.index_get(lsp_document_index_for(server, uri, path)), method, params, query)
 }
@@ -787,12 +864,18 @@ fn lsp_vec_contains_path(paths: DomainVec[String], target: String) -> bool {
 // API for existing embedders. Each returned element is an independent message.
 pub fn lsp_dispatch_messages(mut server: LspServer, body: String,
     query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> DomainVec[String] {
-    let messages = DomainVec[String].new(); let revision = server.revision
+    let messages = DomainVec[String].new(); let overlay_revision = server.overlay_revision
     let first = lsp_dispatch_one(mut server, body, query, false)
     if first != "" { messages.push(first) }
-    if server.revision == revision { return messages }
-    let Some(method) = lsp_string(body, "method") else { return messages }
-    let Some(uri) = lsp_string(body, "params.textDocument.uri") else { return messages }
+    if server.overlay_revision == overlay_revision { return messages }
+    lsp_append_diagnostics(mut server, body, query, messages)
+    return messages
+}
+
+fn lsp_append_diagnostics(mut server: LspServer, body: String,
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String], messages: DomainVec[String]) {
+    let Some(method) = lsp_string(body, "method") else { return }
+    let Some(uri) = lsp_string(body, "params.textDocument.uri") else { return }
     let changed_path = lsp_path_for(uri)
     let entries = DomainVec[LspSortedDoc].with_capacity(server.documents.len()); defer entries.drop()
     for i in 0..server.documents.len() {
@@ -831,7 +914,6 @@ pub fn lsp_dispatch_messages(mut server: LspServer, body: String,
             }
         }
     }
-    return messages
 }
 
 // Transport adapters read a nonempty chunk or EOF and write a complete frame.
@@ -897,7 +979,7 @@ fn lsp_copy_server(server: LspServer) -> LspServer {
     copy.shutdown = server.shutdown
     copy.exited = server.exited
     copy.workspace = copy_string(server.workspace)
-    copy.revision = server.revision
+    copy.overlay_revision = server.overlay_revision
     copy.use_semantic_cache = server.use_semantic_cache
     for i in 0..server.documents.len() {
         let document = server.documents.index_get(i)
@@ -911,13 +993,380 @@ fn lsp_copy_server(server: LspServer) -> LspServer {
     return copy
 }
 
-fn lsp_stdio_read(mut server: LspServer, pending: String) -> Result[Option[String], String] {
-    let Some(chunk) = (stage1_read_stdin()?) else {
-        if pending != "" { return Err("truncated LSP frame") }
-        return Ok(None)
+pub fn lsp_protocol_rotate_threshold(live_used: i64) -> i64 {
+    if live_used <= 0 { return LSP_PROTOCOL_ARENA_ROTATE_BYTES }
+    let budget = builtin.lossy_to[i64](LSP_ARENA_BUDGET_BYTES)
+    let soft_cap = budget - LSP_PROTOCOL_ARENA_ROTATE_BYTES
+    let doubled = if live_used > 4611686018427387903 { budget } else { live_used * 2 }
+    let candidate = if doubled > LSP_PROTOCOL_ARENA_ROTATE_BYTES { doubled } else { LSP_PROTOCOL_ARENA_ROTATE_BYTES }
+    if live_used < soft_cap && candidate > soft_cap { return soft_cap }
+    if candidate >= budget { return budget - 1 }
+    return candidate
+}
+
+fn lsp_take_frame(pending: DomainBytes) -> Result[Option[LspFrame], String] {
+    let Some(frame) = (lsp_decode_frame_bytes(pending)?) else { return Ok(None) }
+    if frame.consumed >= pending.len() {
+        pending.clear()
+    } else {
+        let tail = pending.slice_owned(frame.consumed, pending.len()) catch {
+            return Err("cannot compact LSP buffer")
+        }
+        pending.clear()
+        let appended = pending.append_bytes(tail)
+        tail.drop()
+        appended catch { return Err("cannot compact LSP buffer") }
     }
-    let rest = lsp_consume_frames(mut server, pending, chunk, stage1_stdout, lsp_semantic_query)?
-    return Ok(Some(rest))
+    return Ok(Some(frame))
+}
+
+pub fn lsp_consume_frame_bytes(mut server: LspServer, pending: DomainBytes, write: fn(String) -> bool,
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> Result[void, String] {
+    while true {
+        let Some(frame) = (lsp_take_frame(pending)?) else { break }
+        let replies = lsp_dispatch_messages(mut server, frame.body, query); defer replies.drop()
+        for reply in replies { if !write(lsp_encode_frame(reply)?) { return Err("LSP write failed") } }
+        if lsp_exited(server) { break }
+    }
+    return Ok(void)
+}
+
+// Only detached bytes cross the reader boundary. A frame can straddle
+// arbitrary reads, including a split UTF-8 code point or an arena reset.
+struct LspEvent {
+    lane: i64,
+    payload: Option[DomainBytes],
+    failed: bool,
+}
+
+fn lsp_read_frames(pending: DomainBytes, events: Channel[LspEvent]) -> Result[bool, String] {
+    if stage1_read_stdin_raw(pending)? == 0 {
+        if !pending.is_empty() { return Err("truncated LSP frame") }
+        return Ok(false)
+    }
+    while true {
+        let Some(frame) = (lsp_take_frame(pending)?) else { break }
+        let body = frame.body
+        let exit = lsp_string(body, "method") == Some("exit") && lsp_raw(body, "id") == "" &&
+            lsp_string(body, "jsonrpc") == Some("2.0")
+        let bytes = DomainBytes.owned_from_str(body) catch { return Err("cannot retain LSP input") }
+        events.send(LspEvent { lane: -1, payload: Some(bytes), failed: false }) catch {
+            bytes.drop()
+            return Ok(false)
+        }
+        if exit { return Ok(false) }
+    }
+    return Ok(true)
+}
+
+fn lsp_reader(events: Channel[LspEvent]) {
+    let pending = DomainBytes.owned_with_capacity(4096) catch {
+        let _sent = events.send(LspEvent { lane: -1, payload: None, failed: true })
+        return
+    }
+    defer pending.drop()
+    let mut scratch = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
+    let mut failed = false
+    while true {
+        let result = with (mem: scratch) { lsp_read_frames(pending, events) }
+        let more = result catch error {
+            unsafe { keel_eprintln(error) }
+            failed = true
+            break
+        }
+        if !more { break }
+        if scratch.used() > LSP_PROTOCOL_ARENA_ROTATE_BYTES {
+            scratch.destroy()
+            scratch = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
+        }
+    }
+    scratch.destroy()
+    let _sent = events.send(LspEvent { lane: -1, payload: None, failed: failed })
+}
+
+fn lsp_write_message(body: String) -> bool {
+    if body == "" { return true }
+    let frame = lsp_encode_frame(body) catch { return false }
+    return stage1_stdout(frame)
+}
+
+// Only requests wait in the queue. A diagnostic sweep is represented by
+// indices into the current overlays and materialized one document at a time.
+const LSP_MAX_QUEUED_REQUESTS: i64 = 32
+const LSP_MAX_QUEUED_BYTES: i64 = 134217728
+
+// The coordinator owns this arena from admission through cancellation or
+// completion. Workers borrow it until their detached result is sent.
+struct LspJob {
+    arena: ArenaMgr,
+    group: i64, overlay_revision: i64, id: String, body: String,
+    documents: DomainVec[LspDocument],
+    diagnostic: i64,
+}
+
+struct LspLane {
+    inbox: Channel[LspJob],
+    running: Option[LspJob],
+    cancel: Mutex[bool],
+}
+
+struct LspSchedule {
+    queue: DomainVec[LspJob],
+    foreground: LspLane,
+    analysis: LspLane,
+    active_streak: i64,
+    active_index: i64,
+    active_pending: bool,
+    next_background: i64,
+    background_left: i64,
+    prefer_workspace: bool,
+    replay: bool,
+    stopping: bool,
+    shutdown_reply: String,
+}
+
+fn lsp_lane_new() -> LspLane {
+    return LspLane { inbox: Channel[LspJob].new(1), running: None, cancel: Mutex[bool].new(false) }
+}
+
+fn lsp_snapshot(server: LspServer, group: i64, id: String, body: String, diagnostic: i64) -> LspJob {
+    let arena = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
+    return with (mem: arena) {
+        let docs = DomainVec[LspDocument].with_capacity(server.documents.len())
+        for doc in server.documents {
+            docs.push(LspDocument { uri: copy_string(doc.uri), version: doc.version, text: copy_string(doc.text) })
+        }
+        LspJob { arena: arena, group: group, overlay_revision: server.overlay_revision,
+            id: copy_string(id), body: copy_string(body), documents: docs, diagnostic: diagnostic }
+    }
+}
+
+fn lsp_cancelled(server: LspServer) -> bool {
+    if let Some(token) = server.cancel { return token.get() }
+    return false
+}
+
+// Each worker owns a QueryDb. Never lend a mutable engine or its arena to
+// the other worker, even when they are serving the same revision.
+fn lsp_execute(mut server: LspServer, job: LspJob) -> Result[String, String] {
+    if lsp_cancelled(server) { return Ok("") }
+    if job.id != "" {
+        return lsp_encode_frame(lsp_dispatch_one(mut server, job.body, lsp_semantic_query, false))
+    }
+    let doc = job.documents.index_get(job.diagnostic)
+    let params = "{\"textDocument\":{\"uri\":" + lsp_quote(doc.uri) + "}}"
+    let reply = lsp_diagnose(mut server, doc, "textDocument/didChange", params, lsp_semantic_query)
+    return lsp_encode_frame(reply)
+}
+
+fn lsp_worker(inbox: Channel[LspJob], events: Channel[LspEvent], token: Mutex[bool], lane: i64) {
+    let mut server = lsp_server_new()
+    defer lsp_server_destroy(server)
+    server.initialized = true
+    server.use_semantic_cache = true
+    server.cancel = Some(token)
+    let empty = server.documents
+    while true {
+        let job = inbox.recv() catch { break }
+        server.documents = job.documents
+        server.overlay_revision = job.overlay_revision
+        let scratch = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
+        let encoded = with (mem: scratch) {
+            let result = lsp_execute(mut server, job)
+            match result {
+                Ok(frame) => match DomainBytes.owned_from_str(frame) { Ok(bytes) => Some(bytes), Err(_) => None, },
+                Err(_) => None,
+            }
+        }
+        server.documents = empty
+        scratch.destroy()
+        events.send(LspEvent { payload: encoded, failed: encoded.is_none(), lane: lane }) catch {
+            if let Some(bytes) = encoded { bytes.drop() }
+            break
+        }
+    }
+}
+
+fn lsp_id_key(raw: String) -> String {
+    if byte_at(raw, 0) == 34 {
+        if let Some(value) = lsp_string(raw, "$") { return lsp_quote(value) }
+    }
+    return raw
+}
+
+fn lsp_cancel_lane(lane: LspLane, id: String) -> bool {
+    let Some(job) = lane.running else { return false }
+    if job.id == "" || lsp_id_key(job.id) != id || lane.cancel.get() { return false }
+    lane.cancel.set(true)
+    return true
+}
+
+fn lsp_cancel_request(schedule: LspSchedule, raw: String) -> bool {
+    if raw == "" { return true }
+    let id = lsp_id_key(raw)
+    if lsp_cancel_lane(schedule.foreground, id) || lsp_cancel_lane(schedule.analysis, id) {
+        return lsp_write_message(lsp_error(raw, -32800, "Request cancelled"))
+    }
+    for i in 0..schedule.queue.len() {
+        let job = schedule.queue.index_get(i)
+        if job.id != "" && lsp_id_key(job.id) == id {
+            let _removed = schedule.queue.remove(i)
+            job.arena.destroy()
+            return lsp_write_message(lsp_error(raw, -32800, "Request cancelled"))
+        }
+    }
+    return true
+}
+
+fn lsp_diagnostic_current(job: LspJob, server: LspServer) -> bool {
+    // An unchanged importer may depend on any changed or closed overlay.
+    return job.diagnostic < 0 || job.overlay_revision == server.overlay_revision
+}
+
+fn lsp_queue_diagnostics(mut schedule: LspSchedule, server: LspServer, body: String) {
+    // Supersede the entire sweep, including the running importer. Requests
+    // retain the snapshot captured when the coordinator accepted them.
+    let uri = lsp_string(body, "params.textDocument.uri") ?? { "" }
+    let active = lsp_document_index(server, uri)
+    if let Some(job) = schedule.analysis.running {
+        if !lsp_diagnostic_current(job, server) { schedule.analysis.cancel.set(true) }
+    }
+    schedule.active_index = active
+    schedule.active_pending = active >= 0
+    schedule.background_left = server.documents.len()
+    if schedule.active_pending { schedule.background_left -= 1 }
+}
+
+fn lsp_accept(mut schedule: LspSchedule, mut server: LspServer, bytes: DomainBytes) -> bool {
+    defer bytes.drop()
+    let body = bytes.to_str() catch { return false }
+    // Only explicit transcript replay processes each revision synchronously.
+    // Live clients may omit capabilities and still need cancellation.
+    if schedule.replay {
+        let replies = lsp_dispatch_messages(mut server, body, lsp_semantic_query)
+        defer replies.drop()
+        for reply in replies { if !lsp_write_message(reply) { return false } }
+        return true
+    }
+    let method = lsp_string(body, "method") ?? { "" }
+    let id = lsp_raw(body, "id")
+    if method == "$/cancelRequest" && id == "" && lsp_string(body, "jsonrpc") == Some("2.0") {
+        return lsp_cancel_request(schedule, lsp_raw(body, "params.id"))
+    }
+    if server.initialized && !server.shutdown && id != "" && lsp_query_method(method) {
+        let group = if method == "workspace/symbol" { LSP_BACKGROUND } else { LSP_INTERACTIVE }
+        if schedule.queue.len() >= LSP_MAX_QUEUED_REQUESTS {
+            return lsp_write_message(lsp_error(id, -32802, "LSP request queue full"))
+        }
+        let job = lsp_snapshot(server, group, id, body, -1)
+        let mut retained = job.arena.used()
+        for queued in schedule.queue { retained += queued.arena.used() }
+        if retained > LSP_MAX_QUEUED_BYTES && !schedule.queue.is_empty() {
+            job.arena.destroy()
+            return lsp_write_message(lsp_error(id, -32802, "LSP snapshot budget exhausted"))
+        }
+        schedule.queue.push(job)
+        return true
+    }
+    let overlay_revision = server.overlay_revision
+    let shutdown = server.shutdown
+    let reply = lsp_dispatch_one(mut server, body, lsp_semantic_query, false)
+    if !shutdown && server.shutdown {
+        schedule.shutdown_reply = reply
+    } else if !lsp_write_message(reply) { return false }
+    if server.overlay_revision != overlay_revision { lsp_queue_diagnostics(mut schedule, server, body) }
+    return true
+}
+
+fn lsp_idle(schedule: LspSchedule) -> bool {
+    return schedule.foreground.running.is_none() && schedule.analysis.running.is_none() &&
+        schedule.queue.is_empty() && !schedule.active_pending && schedule.background_left == 0
+}
+
+fn lsp_request_index(schedule: LspSchedule, group: i64) -> i64 {
+    for i in 0..schedule.queue.len() {
+        if schedule.queue.index_get(i).group == group { return i }
+    }
+    return -1
+}
+
+fn lsp_start(mut lane: LspLane, job: LspJob) -> bool {
+    lane.cancel.set(false)
+    lane.running = Some(job)
+    return lane.inbox.send(job).is_ok()
+}
+
+fn lsp_dispatch_ready(mut schedule: LspSchedule, server: LspServer) -> bool {
+    if schedule.foreground.running.is_none() {
+        let interactive = lsp_request_index(schedule, LSP_INTERACTIVE)
+        if interactive >= 0 {
+            let Some(job) = schedule.queue.remove(interactive) else { return false }
+            if !lsp_start(mut schedule.foreground, job) { return false }
+        }
+    }
+    if schedule.analysis.running.is_some() { return true }
+    let workspace = lsp_request_index(schedule, LSP_BACKGROUND)
+    let background = workspace >= 0 || schedule.background_left > 0
+    // Foreground dispatches never spend analysis credits.
+    if schedule.active_pending && (!background || schedule.active_streak < 3) {
+        schedule.active_pending = false
+        if schedule.active_streak < 3 { schedule.active_streak += 1 }
+        let job = lsp_snapshot(server, LSP_ACTIVE_DIAGNOSTICS, "", "", schedule.active_index)
+        return lsp_start(mut schedule.analysis, job)
+    }
+    if !background { return true }
+    if workspace >= 0 && (schedule.prefer_workspace || schedule.background_left == 0) {
+        schedule.active_streak = 0
+        schedule.prefer_workspace = false
+        let Some(job) = schedule.queue.remove(workspace) else { return false }
+        return lsp_start(mut schedule.analysis, job)
+    }
+    schedule.prefer_workspace = true
+    let count = server.documents.len()
+    let mut index = schedule.next_background % count
+    if index == schedule.active_index { index = (index + 1) % count }
+    schedule.background_left -= 1
+    let job = lsp_snapshot(server, LSP_BACKGROUND, "", "", index)
+    return lsp_start(mut schedule.analysis, job)
+}
+
+// Only this coordinator touches stdout. Check cancellation and the snapshot
+// revision again here, even if the worker had already serialized a result.
+fn lsp_complete(mut lane: LspLane, server: LspServer, bytes: DomainBytes) -> bool {
+    defer bytes.drop()
+    let Some(job) = lane.running else { return false }
+    lane.running = None
+    defer job.arena.destroy()
+    if lane.cancel.get() || !lsp_diagnostic_current(job, server) { return true }
+    let frames = bytes.to_str() catch { return false }
+    return frames == "" || stage1_stdout(frames)
+}
+
+fn lsp_step(mut schedule: LspSchedule, mut server: LspServer, event: LspEvent) -> bool {
+    if event.failed { return false }
+    if let Some(bytes) = event.payload {
+        if event.lane == LSP_INTERACTIVE {
+            if !lsp_complete(mut schedule.foreground, server, bytes) { return false }
+        } else if event.lane == LSP_BACKGROUND {
+            // A superseded sweep delivered no background work. Keep its
+            // credit and position when retrying with the new overlays.
+            if let Some(job) = schedule.analysis.running {
+                if job.group == LSP_BACKGROUND && job.diagnostic >= 0 && lsp_diagnostic_current(job, server) {
+                    schedule.active_streak = 0
+                    schedule.next_background = job.diagnostic + 1
+                }
+            }
+            if !lsp_complete(mut schedule.analysis, server, bytes) { return false }
+        } else if !lsp_accept(mut schedule, mut server, bytes) { return false }
+    } else {
+        schedule.stopping = true
+    }
+    if !lsp_dispatch_ready(mut schedule, server) { return false }
+    if lsp_idle(schedule) && schedule.shutdown_reply != "" {
+        if !lsp_write_message(schedule.shutdown_reply) { return false }
+        schedule.shutdown_reply = ""
+    }
+    return true
 }
 
 pub fn lsp_rotate_protocol_arena(mut server: LspServer, pending: String, arena: ArenaMgr) -> (LspServer, String, ArenaMgr) {
@@ -937,33 +1386,88 @@ pub fn lsp_rotate_protocol_arena(mut server: LspServer, pending: String, arena: 
     return (copy, tail, fresh)
 }
 
+fn lsp_launch(manager: TaskMgr, events: Channel[LspEvent], lane: LspLane, group: i64) -> bool {
+    let input = lane.inbox
+    let output = events
+    let token = lane.cancel
+    let index = group
+    return manager.spawn(move || { lsp_worker(input, output, token, index) }).is_ok()
+}
+
 pub fn driver_lsp_run_stdio() -> i64 {
     stage1_init_streams()
+    let events = Channel[LspEvent].new(128)
+    defer events.destroy()
+    let foreground = lsp_lane_new()
+    let analysis = lsp_lane_new()
+    defer {
+        foreground.inbox.destroy()
+        foreground.cancel.destroy()
+        analysis.inbox.destroy()
+        analysis.cancel.destroy()
+    }
+    // Isolate blocking host reads and CPU work on separate carriers.
+    let reader = TaskMgr.isolated(1, 1)
+    let queries = TaskMgr.isolated(1, 1)
+    let diagnostics = TaskMgr.isolated(1, 1)
+    defer {
+        reader.destroy()
+        queries.destroy()
+        diagnostics.destroy()
+    }
     let mut arena = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
     let mut server = with (mem: arena) { lsp_server_new() }
-    server.use_semantic_cache = true
-    let mut pending = ""
+    server.use_semantic_cache = env_get("KOVA_LSP_REPLAY") == Some("1")
+    // The bounded queue header and slots outlive rotating protocol storage.
+    let queue = DomainVec[LspJob].with_capacity(LSP_MAX_QUEUED_REQUESTS)
+    defer queue.drop()
+    let mut schedule = LspSchedule {
+        queue: queue, foreground: foreground, analysis: analysis,
+        active_streak: 0, active_index: -1, active_pending: false,
+        next_background: 0, background_left: 0, prefer_workspace: true,
+        replay: server.use_semantic_cache, stopping: false, shutdown_reply: "",
+    }
+    let mut rotate_at = LSP_PROTOCOL_ARENA_ROTATE_BYTES
     let mut status = 1
-    while true {
-        let result = with (mem: arena) { lsp_stdio_read(mut server, pending) }
-        let next = result catch error {
-            unsafe { keel_eprintln(error) }
-            break
+    let out = events
+    if lsp_launch(queries, events, foreground, LSP_INTERACTIVE) &&
+        lsp_launch(diagnostics, events, analysis, LSP_BACKGROUND) &&
+        reader.spawn(move || { lsp_reader(out) }).is_ok() {
+        while true {
+            let event = events.recv() catch { break }
+            let ok = with (mem: arena) { lsp_step(mut schedule, mut server, event) }
+            if !ok { break }
+            if schedule.stopping && lsp_idle(schedule) { status = lsp_exit_status(server); break }
+            if arena.used() > rotate_at {
+                let (next_server, reply, next_arena) = lsp_rotate_protocol_arena(mut server, schedule.shutdown_reply, arena)
+                server = next_server
+                arena = next_arena
+                schedule.shutdown_reply = reply
+                rotate_at = lsp_protocol_rotate_threshold(arena.used())
+            }
         }
-        let Some(rest) = next else { status = lsp_exit_status(server); break }
-        if lsp_exited(server) { status = lsp_exit_status(server); break }
-        pending = rest
-        // Retain live overlays, incomplete frame, and persistent QueryDb
-        // (which owns its own query_arena) while reclaiming protocol scratch.
-        if arena.used() > LSP_PROTOCOL_ARENA_ROTATE_BYTES {
-            let (next_server, next_pending, next_arena) = lsp_rotate_protocol_arena(mut server, pending, arena)
-            server = next_server
-            pending = next_pending
-            arena = next_arena
-        }
+    }
+    events.close()
+    foreground.cancel.set(true)
+    analysis.cancel.set(true)
+    foreground.inbox.close()
+    analysis.inbox.close()
+    // Closing events wakes a sender but cannot wake a blocking host read.
+    // This stdio process owns the transport. On timeout, exit before any
+    // deferred destroy can rejoin the reader or free its live channel.
+    if !reader.join(Deadline.after(Duration.from_millis(500))) { exit(1) }
+    let query_ok = queries.join(Deadline.none())
+    let diag_ok = diagnostics.join(Deadline.none())
+    // On transport failure completion events may never have been delivered.
+    if let Some(job) = schedule.foreground.running { job.arena.destroy() }
+    if let Some(job) = schedule.analysis.running { job.arena.destroy() }
+    for job in schedule.queue { job.arena.destroy() }
+    while let Some(event) = events.try_recv() {
+        if let Some(bytes) = event.payload { bytes.drop() }
     }
     lsp_server_destroy(server)
     arena.destroy()
+    if !query_ok || !diag_ok { return 1 }
     return status
 }
 
@@ -973,3 +1477,18 @@ pub fn lsp_dev_shm_seqlock_valid(gen_before: i64, gen_after: i64) -> bool {
     if gen_before <= 0 || (gen_before & 1) != 0 { return false }
     return gen_before == gen_after
 }
+
+/// Monotonic CT-JIT revision retirement helper for D4-LSP document edits.
+/// Pure integer helper so Stage-1 keeps zero `exec_mem` / sandbox dependencies.
+pub fn lsp_ct_jit_advance_revision(current_revision: u64) -> u64 {
+    return current_revision + 1
+}
+
+/// Read the current CT-JIT document revision tracked by `LspServer`.
+pub fn lsp_server_ct_jit_revision(server: LspServer) -> u64 {
+    return server.ct_jit_revision
+}
+
+const LSP_INTERACTIVE: i64 = 0
+const LSP_ACTIVE_DIAGNOSTICS: i64 = 1
+const LSP_BACKGROUND: i64 = 2

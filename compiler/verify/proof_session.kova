@@ -1,0 +1,941 @@
+//! Proof service shared by native verification and incremental consumers.
+package stage1.verify.proof_session
+
+import stage1.verify.manager_certificate_io.{encode_manager_record, restore_manager_record}
+import stage1.verify.manager_tcb.{PremiseReceipt}
+import stage1.verify.proof_encap.{ProofCertificate, ResolvedPackageGraph}
+import stage1.build_cas.{BuildCacheFs, keel_fs_os_cache_lock}
+import stage1.runtime_abi.{keel_rt_host_unlock_file, host_path_join, host_root_path, host_weak_path, str_starts_with}
+import stage1.storage.artifact.{ArtifactRoot}
+import std.process.{env_get}
+import stage1.verify.proof_store.{cache_enabled, valid_digest}
+import stage1.verify_cache.{read_proved, publish_proved}
+import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_LOOP_INVARIANT}
+import stage1.kova_hir_pool.{hir_i64, hir_u32, HIR_NONE}
+import stage1.pir.cbpir_emit.{pco_indexed_site}
+import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
+import stage1.verify.termination.{HIR_CONTRACT_DECREASES, HIR_CONTRACT_LOOP_DECREASES}
+import stage1.verify.semantic_hir.{proof_expression}
+import stage1.verify.hir_to_smt.{FnVerifyBundle, VerifyVcGoal, FnParamSpec, UsedAxiomRecord,
+    DebugGuardRecord, TrustedPremiseRecord, BuiltinAssumeRecord, hir_build_fn_vcs_with_target,
+    hir_fn_fingerprint}
+import stage1.verify.smt_emit.{SmtParamInfo, smt_type_from_hir_bits, smt_target_ptr_bits}
+import stage1.verify.semantic_closure.{semantic_field}
+import stage1.verify.z3_pool.{Z3Pool, z3_pool_config, z3_pool_open, z3_pool_matches,
+    run_solver_batch, z3_pool_close, z3_smt2_classify}
+import stage1.verify.z3_scheduler.{SolverJob, SolverTelemetry, scheduler_config}
+import stage1.verify.repro.{collection_queries}
+import stage1.verify.z3_runner.{z3_run_smt2, CounterexampleBinding, Z3RunResult, VcDeadline, z3_run_with_deadline,
+    VERIFY_STATUS_PROVED, VERIFY_STATUS_FAILED, VERIFY_STATUS_TIMEOUT, VERIFY_STATUS_UNKNOWN,
+    VERIFY_STATUS_SOLVER_ERROR}
+import stage1.verify.proof_api
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_i64}
+import std.crypto.{blake3_hex, hmac_sha256_hex, constant_time_eq, random_hex}
+import std.text.{byte_slice, find_byte_offset, parse_i64}
+
+// Bump whenever SMT encoding semantics change so stale cached proofs are invalidated.
+pub const PROOF_ENCODING_VERSION: String = "smt.v4-fv053"
+
+fn fn_cache_key(key: FunctionKey) -> String {
+    return "fn:" + PROOF_ENCODING_VERSION + ":" + key.format()
+}
+
+fn session_ptr_bits(hir: TypedHir, session: ProofSession) -> i64 {
+    if hir.module.target_ptr_size == 4 { return 32 }
+    if hir.module.target_ptr_size == 8 { return 64 }
+    return smt_target_ptr_bits(session.target)
+}
+
+pub fn check_published(table: VerifiedFactTable, outcome: ProofOutcomeV1, site: SiteKey,
+                       target: String, fresh: bool, consistent: bool) -> EligibilityDecision {
+    if let Some(view) = table.lookup(site) {
+        return check_evidence(view[0], outcome, site, target, fresh, consistent)
+    }
+    return EligibilityDecision { eligible: false, reject_reason: "missing_fact" }
+}
+
+pub struct ProofSession {
+    // Immutable reference to the driver-owned Manager graph for this target.
+    pub manager_dependency: String = "",
+    pub accepted_manager_key: String = "",
+    pub root: String,
+    pub solver: String,
+    pub policy: String,
+    pub target: String,
+    pub timeout_ms: i64,
+    pub unroll: i64,
+    pub rlimit: i64,
+    pub execution: Option[ProofExecution] = None,
+}
+
+// One invocation owns these live solver decisions. Only execution of the
+// actual SMT script can populate the table; a template hit cannot do so.
+pub struct ProofExecution {
+    selected: DomainSet[i64],
+    decisions: DomainMap[String, bool],
+}
+
+impl ProofExecution {
+    pub fn new() -> ProofExecution {
+        return ProofExecution { selected: DomainSet[i64].create(), decisions: DomainMap[String, bool].new() }
+    }
+
+    pub fn select(self, fid: u32) -> void { let _ = self.selected.insert(hir_i64(fid)) }
+    pub fn contains(self, fid: u32) -> bool { return self.selected.contains(hir_i64(fid)) }
+
+    pub fn drop(self) -> void {
+        self.selected.drop()
+        self.decisions.drop()
+    }
+}
+
+// Leading display comments carry paths and line numbers. Compare the actual
+// commands, preserving every byte from the first non-comment line onward.
+fn solver_commands(script: String) -> String {
+    let bytes = script.as_bytes()
+    let mut pos: i64 = 0
+    while pos < script.len() && bytes[pos] == 59 {
+        let newline = find_byte_offset(script, "\n", pos) ?? { return "" }
+        pos = newline + 1
+    }
+    return byte_slice(script, pos, script.len())
+}
+
+fn execution_key(session: ProofSession, f: HirFunc, goal: VerifyVcGoal) -> String {
+    return blake3_hex(semantic_field(session.solver) + semantic_field(session.target) +
+        f"{session.timeout_ms}/{session.rlimit}/{f.def_id}/" + body_descriptor(goal) + semantic_field(solver_commands(goal.smt2)))
+}
+
+// The VC projection omits the local body. Keep changes in inferred ownership,
+// parameter passing and loan relationships visible even for identical SMT.
+pub fn proof_frame(hir: TypedHir, f: HirFunc) -> String {
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(f"{f.effect_flags}/{f.effects_of_param_mask}/{f.cbpir_flags}/")
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        out.append(f"{p.is_mut}/{p.is_move}/{p.is_self}/{p.is_callback}/")
+    }
+    if hir_i64(f.body_id) < hir.bodies.len() {
+        let body = hir.bodies.index_get(hir_i64(f.body_id))
+        let start = hir_i64(body.local_start)
+        for i in 0..hir_i64(body.local_len) {
+            let local = hir.locals.index_get(start + i)
+            let owner = if local.loan_owner_local == HIR_NONE { -1 } else { hir_i64(local.loan_owner_local) - start }
+            out.append(semantic_field(hir.pool.canonical_type_key(local.type_id)))
+            out.append(f"{local.is_mut}/{local.is_param}/{local.is_unique}/{local.is_tls_ref}/{owner}/")
+        }
+    }
+    return blake3_hex(out.finish())
+}
+
+pub fn proof_annotations(f: HirFunc, contracts: DomainVec[HirContract],
+                         loop_owners: DomainMap[i64, u32]) -> (String, String) {
+    let mut contract = ""
+    let mut measure = ""
+    for c in contracts {
+        if c.kind == HIR_CONTRACT_DECREASES || c.kind == HIR_CONTRACT_LOOP_DECREASES {
+            // Typed measures are owned by the function, in lexicographic order.
+            if c.owner_id == f.def_id {
+                measure = measure + f"{c.kind}:" + semantic_field(proof_expression(c.source_text))
+            }
+            continue
+        }
+        let owner = if c.kind == HIR_CONTRACT_LOOP_INVARIANT {
+            loop_owners.get(hir_i64(c.owner_id)) ?? HIR_NONE
+        } else { c.owner_id }
+        if owner == f.def_id || c.kind == HIR_CONTRACT_INVARIANT {
+            contract = contract + f"{c.kind}:" + semantic_field(proof_expression(c.source_text))
+        }
+    }
+    return (blake3_hex(contract), blake3_hex(measure))
+}
+
+// The closure includes typed signatures, concrete instantiations, contracts,
+// measures, effect flags, bodies and their transitive inputs. Keep the local
+// body out of the solver key only when replaced by the entire canonical VC.
+pub fn proof_key(session: ProofSession, package_id: String, symbol: String, name: String,
+                 local: String, contract: String, measure: String, deps: String, frame: String) -> FunctionKey {
+    let input = ProofInputV1 { package_identity: package_id, function_id: symbol, function_name: name,
+        concrete_type_args: Vec[String].new(), body_digest: local, contract_digest: contract,
+        measure_digest: measure, dependency_digest: if session.manager_dependency == "" { deps } else { blake3_hex(deps + session.manager_dependency) }, frame_digest: frame,
+        target_id: session.target, target_config: session.policy }
+    return FunctionKey.new(input)
+}
+
+// The function record is a proved report template. Never persist borrowed HIR,
+// mutable state, model data or solver diagnostics. Token ranges are relative
+// so moving a declaration refreshes diagnostics without symbolic execution.
+fn encode_span(base: AstSpan, span: AstSpan) -> String {
+    if span.file_id != base.file_id || span.tok_start < base.tok_start ||
+        span.tok_end > base.tok_end || span.tok_start >= span.tok_end { return "" }
+    return semantic_field(fmt_i64(hir_i64(span.tok_start - base.tok_start))) +
+        semantic_field(fmt_i64(hir_i64(span.tok_end - base.tok_start)))
+}
+
+fn encode_axioms(mut out: Buf, items: DomainVec[UsedAxiomRecord]) {
+    out.append(semantic_field(fmt_i64(items.len())))
+    for item in items {
+        out.append(semantic_field(item.axiom_id) + semantic_field(item.symbol) +
+            semantic_field(item.family) + semantic_field(item.source_loc) + semantic_field(item.kernel_version))
+    }
+}
+
+// Unsigned Manager records can restore the certified projection, never
+// solver outcomes. Even a valid record requires fresh registry attestations.
+pub fn manager_record(session: ProofSession, proof: FunctionProof, client: ProofCertificate,
+                      graph: ResolvedPackageGraph, premises: DomainVec[PremiseReceipt]) -> (String, bool) {
+    if session.manager_dependency == "" || !proof.solved() { return ("", false) }
+    let key = "manager:v1:" + proof.key.format()
+    let cached = read_proved(session.root, key)
+    if restore_manager_record(cached, client, graph, premises) { return (cached, true) }
+    let raw = encode_manager_record(client, graph, premises)
+    if !restore_manager_record(raw, client, graph, premises) { return ("", false) }
+    let _ = publish_proved(session.root, key, raw)
+    return (raw, false)
+}
+
+pub fn save_function(session: ProofSession, proof: FunctionProof, f: HirFunc) {
+    if session.manager_dependency != "" || proof.restored || !proof.complete() { return }
+    let key = proof.key
+    let bundle = proof.bundle
+    if session.root == "" || bundle.unsupported_reason != "" || bundle.goals.len() == 0 ||
+        bundle.uses_builtin_assume || bundle.trusted_premises.len() != 0 ||
+        (bundle.proof_mode != "exact" && bundle.proof_mode != "inductive") { return }
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(semantic_field(bundle.proof_mode))
+    encode_axioms(mut out, bundle.used_axioms)
+    out.append(semantic_field(fmt_i64(bundle.debug_guards.len())))
+    for guard in bundle.debug_guards {
+        let loc = encode_span(bundle.span, guard.span)
+        if loc == "" || !guard.enforced_in_debug || guard.enforced_in_release ||
+            guard.fn_name != bundle.fn_name { return }
+        out.append(loc + semantic_field(guard.kind) + semantic_field(guard.expr))
+    }
+    out.append(semantic_field(fmt_i64(bundle.goals.len())))
+    for g in bundle.goals {
+        let loc = encode_span(bundle.span, g.span)
+        if loc == "" { return }
+        out.append(loc + semantic_field(g.goal_name) + semantic_field(g.kind) +
+            semantic_field(g.detail) + semantic_field(g.pco_fact_kind) + semantic_field(g.semantic_smt))
+        encode_axioms(mut out, g.used_axioms)
+    }
+    let raw = out.finish()
+    let cache_key = fn_cache_key(key)
+    if !publish_proved(session.root, cache_key, raw) { return }
+    if let Some(execution) = session.execution {
+        for goal in bundle.goals {
+            if !(execution.decisions.get(execution_key(session, f, goal)) ?? false) { return }
+        }
+        let authority = ProofAuthority.open(session.root, true)
+        if authority.available() {
+            let tag = hmac_sha256_hex(authority.secret, report_execution_message(cache_key, raw, bundle))
+            let _ = publish_proved(session.root, "report-execution:" + cache_key, tag)
+        }
+    }
+}
+
+struct Reader { raw: String, pos: i64 }
+
+impl Reader {
+    fn field(mut self) -> Option[String] {
+        let stop = find_byte_offset(self.raw, ":", self.pos) ?? { return None }
+        if stop - self.pos > 8 { return None }
+        let n = parse_i64(byte_slice(self.raw, self.pos, stop)) ?? { return None }
+        if n < 0 || n > self.raw.len() - stop - 1 { return None }
+        self.pos = stop + 1 + n
+        return Some(byte_slice(self.raw, stop + 1, self.pos))
+    }
+
+    fn count(mut self) -> Option[i64] {
+        let value = self.field() ?? { return None }
+        let n = parse_i64(value) ?? { return None }
+        if n < 0 || n > 16777216 { return None }
+        return Some(n)
+    }
+
+    fn span(mut self, base: AstSpan, stream: SyntaxTokenStream) -> Option[AstSpan] {
+        let start = hir_i64(base.tok_start) + (self.count() ?? { return None })
+        let end = hir_i64(base.tok_start) + (self.count() ?? { return None })
+        if start >= end || end > hir_i64(base.tok_end) || end > stream.len() { return None }
+        if start == hir_i64(base.tok_start) && end == hir_i64(base.tok_end) { return Some(base) }
+        return Some(AstSpan { file_id: base.file_id, tok_start: hir_u32(start), tok_end: hir_u32(end),
+            line: hir_u32(stream.lines.index_get(start)), col: builtin.lossy_to[u16](stream.cols.index_get(start)) })
+    }
+
+    fn axioms(mut self, items: DomainVec[UsedAxiomRecord]) -> bool {
+        let count = self.count() ?? { return false }
+        for _ in 0..count {
+            let id = self.field() ?? { return false }
+            let sym = self.field() ?? { return false }
+            let family = self.field() ?? { return false }
+            let loc = self.field() ?? { return false }
+            let version = self.field() ?? { return false }
+            items.push(UsedAxiomRecord { axiom_id: id, symbol: sym, family: family, source_loc: loc, kernel_version: version })
+        }
+        return true
+    }
+
+    fn restore(mut self, bundle: FnVerifyBundle, stream: SyntaxTokenStream) -> bool {
+        if !self.axioms(bundle.used_axioms) { return false }
+        let guards = self.count() ?? { return false }
+        for _ in 0..guards {
+            let span = self.span(bundle.span, stream) ?? { return false }
+            let kind = self.field() ?? { return false }
+            let expr = self.field() ?? { return false }
+            bundle.debug_guards.push(DebugGuardRecord { fn_name: bundle.fn_name, kind: kind, expr: expr,
+                span: span, enforced_in_debug: true, enforced_in_release: false })
+        }
+        let count = self.count() ?? { return false }
+        for _ in 0..count {
+            let span = self.span(bundle.span, stream) ?? { return false }
+            let name = self.field() ?? { return false }
+            let kind = self.field() ?? { return false }
+            let detail = self.field() ?? { return false }
+            let fact = self.field() ?? { return false }
+            let smt = self.field() ?? { return false }
+            if smt == "" || kind == "unsupported" { return false }
+            let axioms = DomainVec[UsedAxiomRecord].new()
+            if !self.axioms(axioms) { return false }
+            bundle.goals.push(VerifyVcGoal { origin: None, fn_name: bundle.fn_name, goal_name: name, kind: kind,
+                proof_mode: bundle.proof_mode, detail: detail, pco_fact_kind: fact, span: span,
+                expr_fingerprint: legacy_fingerprint(bundle.fn_hir_fingerprint, name, detail, span),
+                semantic_smt: smt, smt2: "", params: DomainVec[SmtParamInfo].new(), used_axioms: axioms,
+                assumption_ids: None })
+        }
+        return count > 0 && self.pos == self.raw.len()
+    }
+}
+
+// Compatibility only with hir_to_smt.hir_vc_expr_fingerprint. Never used
+// as a cache key or as the operation identity of a VerifiedFactV1.
+fn legacy_fingerprint(fp: String, name: String, detail: String, span: AstSpan) -> String {
+    let mut h: u64 = 0xcbf29ce484222325
+    for value in [fp, name, detail] {
+        h = (h ^ builtin.lossy_to[u64](value.len())).wrapping_mul(0x100000001b3)
+        for b in value.as_bytes() { h = (h ^ builtin.to[u64](b)).wrapping_mul(0x100000001b3) }
+    }
+    for n in [span.line, builtin.to[u32](span.col), span.tok_start] {
+        h = (h ^ builtin.to[u64](n)).wrapping_mul(0x100000001b3)
+    }
+    let mut out = ""
+    for _ in 0..16 {
+        let i = builtin.lossy_to[i64](h & 15)
+        out = byte_slice("0123456789abcdef", i, i + 1) + out
+        h = h >> 4
+    }
+    return out
+}
+
+fn report_execution_message(key: String, raw: String, bundle: FnVerifyBundle) -> String {
+    let mut payload = Buf.new()
+    defer payload.drop()
+    payload.append("kova.verify.execution.v1/" + semantic_field(key) + blake3_hex(raw))
+    for goal in bundle.goals {
+        payload.append(blake3_hex(body_descriptor(goal) + semantic_field(solver_commands(goal.smt2))))
+    }
+    return payload.finish()
+}
+
+fn restore_report_execution(session: ProofSession, execution: ProofExecution, key: FunctionKey,
+                            f: HirFunc, bundle: FnVerifyBundle) -> bool {
+    if bundle.goals.len() == 0 || bundle.unsupported_reason != "" ||
+       bundle.trusted_premises.len() > 0 || bundle.uses_builtin_assume { return false }
+    let cache_key = fn_cache_key(key)
+    let tag = read_proved(session.root, "report-execution:" + cache_key)
+    if !valid_digest(tag) { return false }
+    let raw = read_proved(session.root, cache_key)
+    if raw == "" { return false }
+    let authority = ProofAuthority.open(session.root, false)
+    if !authority.available() { return false }
+    let expected = hmac_sha256_hex(authority.secret, report_execution_message(cache_key, raw, bundle))
+    if !constant_time_eq(tag.as_bytes(), expected.as_bytes()) { return false }
+    for goal in bundle.goals {
+        let _ = execution.decisions.insert(execution_key(session, f, goal), true)
+    }
+    return true
+}
+
+pub fn verify_function(session: ProofSession, key: FunctionKey, hir: TypedHir, f: HirFunc,
+                       contracts: DomainVec[HirContract], file: String,
+                       streams: DomainVec[SyntaxTokenStream], allow_hit: bool) -> FunctionProof {
+    let ptr_bits = session_ptr_bits(hir, session)
+    let file_id = builtin.to[i64](f.span.file_id)
+    if allow_hit && session.manager_dependency == "" && session.execution.is_none() && file_id < streams.len() {
+        let mut reader = Reader { raw: read_proved(session.root, fn_cache_key(key)), pos: 0 }
+        let mode = reader.field() ?? ""
+        if mode == "exact" || mode == "inductive" {
+            let inputs = DomainVec[FnParamSpec].new()
+            for i in 0..hir_i64(f.param_len) {
+                let p = hir.params.index_get(hir_i64(f.param_start) + i)
+                let mut span = f.span
+                if hir_i64(p.local_id) < hir.locals.len() {
+                    let local = hir.locals.index_get(hir_i64(p.local_id))
+                    if local.span.line > 0 { span = local.span }
+                }
+                inputs.push(FnParamSpec { name: hir.pool.sym_text(p.name_sym), file: file,
+                    kova_type: smt_type_from_hir_bits(hir, p.type_id, ptr_bits).type_name,
+                    line: hir_i64(span.line), col: builtin.to[i64](span.col) })
+            }
+            let bundle = FnVerifyBundle { coverage: None, fn_name: hir.pool.sym_text(f.name_sym), span: f.span,
+                ret_type_name: smt_type_from_hir_bits(hir, f.ret_type, ptr_bits).type_name, proof_mode: mode,
+                fn_hir_fingerprint: hir_fn_fingerprint(hir, contracts, f.def_id), unsupported_reason: "",
+                uses_builtin_assume: false, inputs: inputs, goals: DomainVec[VerifyVcGoal].new(),
+                used_axioms: DomainVec[UsedAxiomRecord].new(), debug_guards: DomainVec[DebugGuardRecord].new(),
+                builtin_assumes: DomainVec[BuiltinAssumeRecord].new(), trusted_premises: DomainVec[TrustedPremiseRecord].new(),
+                owner_fn_id: HIR_NONE,
+                incomplete: None, optional_goals: None, trivial_true: None }
+            if reader.restore(bundle, streams.index_get(file_id)) { return FunctionProof.new(key, bundle, true) }
+            bundle.destroy()
+        }
+    }
+    let bundle = hir_build_fn_vcs_with_target(hir, contracts, f.def_id, file, session.unroll, session.rlimit, ptr_bits)
+    if allow_hit {
+        if let Some(execution) = session.execution {
+            if restore_report_execution(session, execution, key, f, bundle) {
+                return FunctionProof.new(key, bundle, true)
+            }
+        }
+    }
+    return FunctionProof.new(key, bundle, false)
+}
+
+/// Open one invocation-scoped solver pool bound to this `ProofSession`.
+pub fn open_session_pool(session: ProofSession, solver_version: String,
+                         configured_jobs: i64) -> Z3Pool {
+    let cfg = z3_pool_config(session.solver, solver_version, session.policy,
+        configured_jobs, session.timeout_ms)
+    return z3_pool_open(cfg)
+}
+
+pub fn close_session_pool(pool: Z3Pool) -> void {
+    z3_pool_close(pool)
+}
+
+fn logical_vc_key(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal) -> String {
+    let logical = SiteKey { function_key: vc_context, operation_id: blake3_hex(goal.semantic_smt),
+        operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
+        bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
+    let empty = Vec[String].new()
+    return "vc:" + VcKey.new(logical, goal.kind, goal.semantic_smt, empty, empty,
+        PROOF_ENCODING_VERSION, session.policy).format()
+}
+
+fn cached_result(premise: bool) -> Z3RunResult {
+    let expected = if premise { "sat" } else { "unsat" }
+    return Z3RunResult { witness: None, status: if premise { VERIFY_STATUS_FAILED } else { VERIFY_STATUS_PROVED },
+        raw_verdict: expected, raw_output: expected, error_msg: "", elapsed_ms: 0,
+        counterexample: DomainVec[CounterexampleBinding].new() }
+}
+
+fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
+            definitions: String, shrink: bool, restored: bool, reusable: bool) -> (Z3RunResult, bool) {
+    let premise = goal.kind == "premise_consistency"
+    let expected = if premise { "sat" } else { "unsat" }
+    let key = logical_vc_key(session, vc_context, goal)
+    if restored || (reusable && !premise && read_proved(session.root, key) == expected) {
+        return (cached_result(premise), !restored)
+    }
+    let deadline = VcDeadline.new(session.timeout_ms)
+    let (mode, reason) = z3_smt2_classify(goal.smt2)
+    if mode == "reject" {
+        return (Z3RunResult {
+            witness: None,
+            status: VERIFY_STATUS_SOLVER_ERROR,
+            raw_verdict: "rejected",
+            raw_output: "",
+            error_msg: "rejected unsafe SMT script: " + reason,
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: DomainVec[CounterexampleBinding].new(),
+        }, false)
+    }
+    let result = z3_run_with_deadline(session.solver, goal.smt2, !premise, goal.params, deadline, definitions, shrink)
+    if reusable && !premise && result.raw_verdict == "unsat" && result.error_msg == "" &&
+        result.status == VERIFY_STATUS_PROVED {
+        let _ = publish_proved(session.root, key, expected)
+    }
+    return (result, false)
+}
+
+// The solver and the lowering view use the same typed site. Source spans
+// remain diagnostic, and dependent or inlined goals cannot authorize this body.
+pub fn pco_operation_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal) -> Option[SiteKey] {
+    let origin = goal.origin ?? { return None }
+    if origin.owner_fn_id != f.def_id || origin.instance_id == "" || origin.operation_id == "" ||
+       origin.path_digest == "" || origin.site_ordinal != 0 { return None }
+    let stmt = origin.stmt_id != HIR_NONE
+    let id = if stmt { origin.stmt_id } else { origin.expr_id }
+    let site = pco_indexed_site(hir, key, f.def_id, id, stmt, origin.operation_id, origin.path_digest) ?? { return None }
+    if site.operation_kind != origin.operation_kind { return None }
+    return Some(site)
+}
+
+pub struct FunctionProof {
+    key: FunctionKey,
+    pub bundle: FnVerifyBundle,
+    restored: bool,
+    fresh: bool,
+    eligible: bool,
+    outcomes: DomainVec[ProofOutcomeV1],
+}
+
+impl FunctionProof {
+    fn new(key: FunctionKey, bundle: FnVerifyBundle, restored: bool) -> FunctionProof {
+        return FunctionProof { key: key, bundle: bundle, restored: restored, fresh: !restored, eligible: true,
+            outcomes: DomainVec[ProofOutcomeV1].new() }
+    }
+
+    pub fn matches(self, theorem: String) -> bool { return self.key.format() == theorem }
+
+    // Translation determines the proof class, bounds and premise receipts.
+    // Only a fresh bundle with no solver results can take the final key.
+    pub fn bind_manager_key(mut self, key: FunctionKey) -> bool {
+        if self.restored || !self.outcomes.is_empty() { return false }
+        self.key = key
+        return true
+    }
+
+    // A restored report or an imported VC hit has no solver provenance.
+    pub fn live_vc(self, i: i64, solver: String) -> Option[String] {
+        if !self.fresh || !self.complete() { return None }
+        let outcome = self.outcomes.get(i) ?? { return None }
+        if outcome.solver_id != solver || outcome.verdict != Verdict.Proved ||
+           outcome.trust_mode != TrustMode.ModeA || outcome.coverage != Coverage.Complete ||
+           outcome.proof_kind == ProofKind.Bounded { return None }
+        return Some(outcome.vc_key.format())
+    }
+
+    pub fn is_restored(self) -> bool { return self.restored }
+
+    // Bounded and reviewed results may support a conditional theorem but
+    // never pass complete(), which is the stricter PCO publication gate.
+    pub fn solved(self) -> bool {
+        if self.restored || self.bundle.unsupported_reason != "" || self.outcomes.len() == 0 ||
+           self.outcomes.len() != self.bundle.goals.len() { return false }
+        for outcome in self.outcomes {
+            if outcome.verdict != Verdict.Proved || outcome.coverage != Coverage.Complete { return false }
+        }
+        return true
+    }
+
+    pub fn complete(self) -> bool {
+        return self.eligible && self.bundle.unsupported_reason == "" && self.outcomes.len() > 0 &&
+            self.outcomes.len() == self.bundle.goals.len()
+    }
+
+    pub fn destroy(self) {
+        self.bundle.destroy()
+    }
+}
+
+fn evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal) -> SiteKey {
+    if let Some(site) = pco_operation_site(hir, f, key, goal) { return site }
+    return SiteKey { function_key: key, operation_id: blake3_hex(goal.semantic_smt),
+        operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
+        bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
+}
+
+// A formula receipt is independent of source coordinates. Only solver
+// success for the appropriate polarity can mint one during a live run.
+pub struct FormulaReceipt {
+    digest: String,
+}
+
+impl FormulaReceipt {
+    pub fn matches(self, descriptor: String) -> bool { return self.digest == blake3_hex(descriptor) }
+}
+
+fn paths_overlap(a: String, b: String) -> bool {
+    return a == "" || b == "" || a == b ||
+        str_starts_with(a, host_path_join(b, "")) || str_starts_with(b, host_path_join(a, ""))
+}
+
+// The user-selected CAS is never a source of trust. The compiler keeps
+// its local authentication key under the user's private home capability.
+// An unavailable key disables cross-workspace reuse, not verification.
+fn authority_key(root: String, create: bool) -> String {
+    let home = env_get("HOME") ?? (env_get("USERPROFILE") ?? "")
+    if home == "" { return "" }
+    let dir = ".kova/fv053"
+    let path = dir + "/discharge.key"
+    let store = host_root_path(root)
+    if paths_overlap(store, host_weak_path(host_path_join(home, dir))) ||
+       paths_overlap(store, host_weak_path(host_path_join(home, path))) { return "" }
+    let fs = ArtifactRoot.open(home) catch { return "" }
+    defer fs.destroy()
+    if let Ok(secret) = fs.read_to_string(path, 64) {
+        return if valid_digest(secret) { secret } else { "" }
+    }
+    if !create || !fs.mkdir_all(dir) { return "" }
+    let locks = BuildCacheFs.open(home) catch { return "" }
+    defer locks.destroy()
+    let lock = unsafe { keel_fs_os_cache_lock(locks.handle, dir + "/discharge.lock", 1) }
+    if lock == 0 { return "" }
+    defer { unsafe { keel_rt_host_unlock_file(lock) } }
+    if let Ok(existing) = fs.read_to_string(path, 64) {
+        return if valid_digest(existing) { existing } else { "" }
+    }
+    let secret = random_hex(32) catch { return "" }
+    if !valid_digest(secret) || !fs.write_atomic(path, secret) { return "" }
+    return secret
+}
+
+pub struct ProofAuthority {
+    secret: String,
+}
+
+fn receipt_message(lookup: String, object_id: String, descriptors: DomainVec[String]) -> String {
+    let mut message = Buf.new()
+    defer message.drop()
+    message.append("kova.fv053.discharge.v1/" + semantic_field(lookup) + semantic_field(object_id))
+    for descriptor in descriptors { message.append(blake3_hex(descriptor)) }
+    return message.finish()
+}
+
+impl ProofAuthority {
+    pub fn open(root: String, create: bool) -> ProofAuthority {
+        return ProofAuthority { secret: if cache_enabled(root) { authority_key(root, create) } else { "" } }
+    }
+
+    pub fn available(self) -> bool { return self.secret != "" }
+
+    // Never sign a descriptor supplied solely by a serialized claim.
+    pub fn attest(self, lookup: String, id: String, descriptors: DomainVec[String],
+                  formulas: DomainVec[FormulaReceipt], proofs: DomainVec[FunctionProof]) -> Option[String] {
+        if !self.available() || descriptors.len() == 0 { return None }
+        if formulas.len() > 0 {
+            if formulas.len() != descriptors.len() { return None }
+            for i in 0..formulas.len() {
+                if !formulas.index_get(i).matches(descriptors.index_get(i)) { return None }
+            }
+        } else {
+            let mut pos: i64 = 0
+            for proof in proofs {
+                if !proof.fresh || !proof.complete() { return None }
+                for goal in proof.bundle.goals {
+                    let desc = descriptors.get(pos) ?? { return None }
+                    if desc != body_descriptor(goal) { return None }
+                    pos += 1
+                }
+            }
+            if pos != descriptors.len() { return None }
+        }
+        return Some(hmac_sha256_hex(self.secret, receipt_message(lookup, id, descriptors)))
+    }
+
+    pub fn authenticate(self, lookup: String, id: String, tag: String,
+                        descriptors: DomainVec[String]) -> Option[DomainVec[FormulaReceipt]] {
+        if !self.available() || tag.len() != 64 || descriptors.len() == 0 { return None }
+        let expected = hmac_sha256_hex(self.secret, receipt_message(lookup, id, descriptors))
+        if !constant_time_eq(tag.as_bytes(), expected.as_bytes()) { return None }
+        let receipts = DomainVec[FormulaReceipt].new()
+        for descriptor in descriptors { receipts.push(FormulaReceipt { digest: blake3_hex(descriptor) }) }
+        return Some(receipts)
+    }
+}
+
+pub fn body_descriptor(goal: VerifyVcGoal) -> String {
+    return semantic_field("body") + semantic_field(goal.kind) + semantic_field(goal.goal_name) +
+        semantic_field(goal.proof_mode) + semantic_field(goal.pco_fact_kind) + semantic_field(goal.semantic_smt)
+}
+
+fn record_verified(session: ProofSession, mut proof: FunctionProof, hir: TypedHir, f: HirFunc, goal: VerifyVcGoal) {
+    let site = evidence_site(hir, f, proof.key, goal)
+    let empty = Vec[String].new()
+    proof.outcomes.push(ProofOutcomeV1 {
+        vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy),
+        verdict: Verdict.Proved, proof_kind: if goal.proof_mode == "exact" { ProofKind.Exact } else { ProofKind.Inductive },
+        coverage: Coverage.Complete, trust_mode: TrustMode.ModeA, solver_id: session.solver,
+        elapsed_ms: 0, witness_summary: "", dep_digest: proof.key.dependency_digest() })
+}
+
+pub fn replay_vc(session: ProofSession, mut proof: FunctionProof, hir: TypedHir, f: HirFunc,
+                 receipt: FormulaReceipt) -> Result[void, String] {
+    let goal = proof.bundle.goals.index_get(proof.outcomes.len())
+    if receipt.digest != blake3_hex(body_descriptor(goal)) ||
+       (goal.proof_mode != "exact" && goal.proof_mode != "inductive") ||
+       proof.bundle.uses_builtin_assume || proof.bundle.trusted_premises.len() != 0 {
+        return Err("body obligation mismatch")
+    }
+    record_verified(session, mut proof, hir, f, goal)
+    return Ok(void)
+}
+
+// Rebind a live report outcome to the certificate's canonical context.
+// An absent or rejected selected goal must never start a second solver pass.
+pub fn consume_execution(session: ProofSession, mut proof: FunctionProof, hir: TypedHir, f: HirFunc) -> Result[bool, String] {
+    let execution = session.execution ?? { return Ok(false) }
+    if !execution.contains(f.def_id) { return Ok(false) }
+    let goal = proof.bundle.goals.index_get(proof.outcomes.len())
+    if !(execution.decisions.get(execution_key(session, f, goal)) ?? false) {
+        return Err("selected obligation was not discharged in this verification run")
+    }
+    let receipt = FormulaReceipt { digest: blake3_hex(body_descriptor(goal)) }
+    replay_vc(session, mut proof, hir, f, receipt)?
+    return Ok(true)
+}
+
+pub fn solve_formula(session: ProofSession, script: String, premise: bool) -> Result[FormulaReceipt, String] {
+    let result = z3_run_smt2(session.solver, script, false, DomainVec[SmtParamInfo].new(), session.timeout_ms)
+    defer result.destroy()
+    let expected = if premise { VERIFY_STATUS_FAILED } else { VERIFY_STATUS_PROVED }
+    let mode = if premise { "sat" } else { "unsat" }
+    if result.status != expected || result.raw_verdict != mode || result.error_msg != "" {
+        return Err("call obligation not discharged")
+    }
+    return Ok(FormulaReceipt { digest: blake3_hex(semantic_field(mode) + semantic_field(script)) })
+}
+
+pub struct CallObligation {
+    pub script: String,
+    pub premise: bool,
+    pub operation: u32 = HIR_NONE,
+    pub name: String = "",
+}
+
+// Reconstruct candidate sites from this revision's HIR. Contract arithmetic
+// is a well-definedness obligation, never a body rewrite candidate.
+pub fn summary_member(session: ProofSession, key: FunctionKey, hir: TypedHir, f: HirFunc,
+        goals: DomainVec[CallObligation], receipts: DomainVec[FormulaReceipt]) -> Result[FunctionProof, String] {
+    let name = hir.pool.sym_text(f.name_sym)
+    let bundle = FnVerifyBundle { coverage: None, incomplete: None, optional_goals: None, trivial_true: None, owner_fn_id: HIR_NONE, fn_name: name, span: f.span, ret_type_name: hir.pool.canonical_type_key(f.ret_type),
+        proof_mode: "exact", fn_hir_fingerprint: key.format(), unsupported_reason: "", uses_builtin_assume: false,
+        inputs: DomainVec[FnParamSpec].new(), goals: DomainVec[VerifyVcGoal].new(),
+        used_axioms: DomainVec[UsedAxiomRecord].new(), debug_guards: DomainVec[DebugGuardRecord].new(),
+        builtin_assumes: DomainVec[BuiltinAssumeRecord].new(), trusted_premises: DomainVec[TrustedPremiseRecord].new() }
+    let mut proof = FunctionProof.new(key, bundle, false)
+    if receipts.len() != goals.len() { return Err("incomplete summary") }
+    for i in 0..goals.len() {
+        let item = goals.index_get(i)
+        let mode = if item.premise { "sat" } else { "unsat" }
+        let digest = blake3_hex(semantic_field(mode) + semantic_field(item.script))
+        if receipts.index_get(i).digest != digest { return Err("unverified formula") }
+        let candidate = item.operation != HIR_NONE
+        let kind = if candidate { "safety" } else if item.premise { "premise_consistency" } else { "call" }
+        let goal = VerifyVcGoal { origin: None, fn_name: name, goal_name: if candidate { item.name } else { kind },
+            kind: kind, proof_mode: "exact", detail: "", expr_fingerprint: digest,
+            pco_fact_kind: if candidate { "proved_no_overflow" } else { "" },
+            span: if candidate { hir.exprs.index_get(hir_i64(item.operation)).span } else { f.span },
+            smt2: item.script, semantic_smt: item.script, params: DomainVec[SmtParamInfo].new(),
+            used_axioms: DomainVec[UsedAxiomRecord].new(), assumption_ids: None }
+        bundle.goals.push(goal)
+        record_verified(session, mut proof, hir, f, goal)
+    }
+    return Ok(proof)
+}
+
+struct VcSlot {
+    cache_key: String,
+    result: Option[Z3RunResult] = None,
+    hit: bool = false,
+}
+
+// Only the driver owns the proof, HIR and cache. A slot is consumed once,
+// in bundle order, even when the dense miss ordinals finish out of order.
+pub struct VcBatch {
+    slots: DomainVec[VcSlot],
+}
+
+impl VcBatch {
+    pub fn new() -> VcBatch { return VcBatch { slots: DomainVec[VcSlot].new() } }
+
+    pub fn drop(self) {
+        for slot in self.slots {
+            if let Some(result) = slot.result { result.destroy() }
+        }
+        self.slots.drop()
+    }
+}
+
+fn solver_failure(message: String) -> Z3RunResult {
+    return Z3RunResult { witness: None, status: VERIFY_STATUS_SOLVER_ERROR, raw_verdict: "solver_error",
+        raw_output: "", error_msg: message, elapsed_ms: 0, counterexample: DomainVec[CounterexampleBinding].new() }
+}
+
+fn goal_kind(goal: VerifyVcGoal) -> ProofKind {
+    return if goal.proof_mode == "exact" { ProofKind.Exact }
+        else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded }
+}
+
+pub fn solve_vc_batch(batch: VcBatch, pool: Z3Pool, session: ProofSession, vc_context: FunctionKey,
+                      proof: FunctionProof, hir: TypedHir, f: HirFunc, replay: bool, mut stats: SolverTelemetry) {
+    let matched = z3_pool_matches(pool, session.solver, session.policy)
+    let reusable = session.manager_dependency == "" && session.execution.is_none() &&
+        !proof.bundle.uses_builtin_assume && proof.bundle.trusted_premises.len() == 0 &&
+        proof.bundle.unsupported_reason == ""
+    let misses = DomainVec[i64].new()
+    defer misses.drop()
+    // Freeze cache eligibility before dispatch. A sibling result must never
+    // become a cache hit just because a different worker happened to finish.
+    for goal in proof.bundle.goals {
+        let premise = goal.kind == "premise_consistency"
+        let mut slot = VcSlot { result: None, cache_key: "" }
+        if !matched {
+            slot.result = Some(solver_failure("solver pool partition mismatch with proof session"))
+        } else if proof.restored {
+            slot.result = Some(cached_result(premise))
+        } else {
+            if reusable && !premise && goal_kind(goal) != ProofKind.Bounded {
+                slot.cache_key = logical_vc_key(session, vc_context, goal)
+                if read_proved(session.root, slot.cache_key) == "unsat" {
+                    slot.result = Some(cached_result(false))
+                    slot.hit = true
+                }
+            }
+            if !slot.hit {
+                let (mode, reason) = z3_smt2_classify(goal.smt2)
+                if mode == "reject" {
+                    slot.cache_key = ""
+                    stats.rejected += 1
+                    slot.result = Some(Z3RunResult {
+                        witness: None,
+                        status: VERIFY_STATUS_SOLVER_ERROR,
+                        raw_verdict: "rejected",
+                        raw_output: "",
+                        error_msg: "rejected unsafe SMT script: " + reason,
+                        elapsed_ms: 0,
+                        counterexample: DomainVec[CounterexampleBinding].new(),
+                    })
+                } else {
+                    misses.push(batch.slots.len())
+                }
+            }
+        }
+        batch.slots.push(slot)
+    }
+
+    let jobs = DomainVec[SolverJob].new()
+    defer jobs.drop()
+    let config = scheduler_config(pool.max_workers)
+    let mut first: i64 = 0
+    while first < misses.len() {
+        jobs.clear()
+        while jobs.len() < pool.max_pending && first + jobs.len() < misses.len() {
+            let goal = proof.bundle.goals.index_get(misses.index_get(first + jobs.len()))
+            let model = goal.kind != "premise_consistency"
+            let definitions = if replay && model { collection_queries(hir, f, goal) } else { "" }
+            jobs.push(SolverJob { ordinal: jobs.len(), smt2: goal.smt2, needs_model: model,
+                params: goal.params, definitions: definitions, shrink: replay && model })
+        }
+        match run_solver_batch(pool, config, jobs, mut stats) {
+            Ok(results) => {
+                for j in 0..results.len() {
+                    let index = misses.index_get(first + j)
+                    let mut slot = batch.slots.index_get(index)
+                    slot.result = Some(results.index_get(j))
+                    let _ = batch.slots.set(index, slot)
+                }
+                results.drop()
+            },
+            Err(reason) => {
+                for j in 0..jobs.len() {
+                    let index = misses.index_get(first + j)
+                    let _ = batch.slots.set(index, VcSlot { cache_key: "", result: Some(solver_failure(reason)) })
+                }
+            },
+        }
+        first += jobs.len()
+    }
+}
+
+pub fn commit_vc(batch: VcBatch, session: ProofSession, mut proof: FunctionProof,
+                 hir: TypedHir, f: HirFunc) -> (Z3RunResult, ProofOutcomeV1, bool) {
+    let index = proof.outcomes.len()
+    let goal = proof.bundle.goals.index_get(index)
+    let slot = batch.slots.index_get(index)
+    let _ = batch.slots.set(index, VcSlot { result: None, cache_key: "" })
+    let result = slot.result ?? solver_failure("missing solver result")
+    let hit = slot.hit
+    // Only independent UNSAT proofs have a standalone key. SAT can witness
+    // entry consistency only inside a complete function record.
+    if !hit && slot.cache_key != "" && result.raw_verdict == "unsat" &&
+        result.error_msg == "" && result.status == VERIFY_STATUS_PROVED {
+        let _ = publish_proved(session.root, slot.cache_key, "unsat")
+    }
+    let mode_a = !proof.bundle.uses_builtin_assume && proof.bundle.trusted_premises.len() == 0
+    let kind = goal_kind(goal)
+    let premise = goal.kind == "premise_consistency"
+    let verdict = if result.status == VERIFY_STATUS_PROVED {
+            if premise { Verdict.Counterexample } else { Verdict.Proved }
+        } else if result.status == VERIFY_STATUS_FAILED {
+            if premise { Verdict.Proved } else { Verdict.Counterexample }
+        } else if result.status == VERIFY_STATUS_TIMEOUT { Verdict.Timeout }
+        else if result.status == VERIFY_STATUS_UNKNOWN { Verdict.Unknown } else { Verdict.Error }
+    let site = evidence_site(hir, f, proof.key, goal)
+    let empty = Vec[String].new()
+    let outcome = ProofOutcomeV1 {
+        vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy),
+        verdict: verdict, proof_kind: kind, coverage: Coverage.Complete,
+        trust_mode: if mode_a { TrustMode.ModeA } else { TrustMode.TrustedPremise },
+        solver_id: session.solver, elapsed_ms: result.elapsed_ms, witness_summary: result.error_msg,
+        dep_digest: proof.key.dependency_digest() }
+    proof.eligible = proof.eligible && mode_a && kind != ProofKind.Bounded && verdict == Verdict.Proved
+    proof.fresh = proof.fresh && !hit && result.error_msg == ""
+    proof.outcomes.push(outcome)
+    if let Some(execution) = session.execution {
+        if execution.contains(f.def_id) && !proof.restored && !hit {
+            let mode = if premise { "sat" } else { "unsat" }
+            let discharged = mode_a && kind != ProofKind.Bounded && verdict == Verdict.Proved &&
+                result.raw_verdict == mode && result.error_msg == ""
+            let key = execution_key(session, f, goal)
+            let previous = execution.decisions.get(key) ?? true
+            let _ = execution.decisions.insert(key, previous && discharged)
+        }
+    }
+    return (result, outcome, hit)
+}
+
+// Consume the next obligation exactly once, in bundle order. The cache can
+// share a logical UNSAT result, but evidence always binds to this typed site.
+pub fn verify_vc(session: ProofSession, vc_context: FunctionKey, mut proof: FunctionProof,
+                 hir: TypedHir, f: HirFunc, definitions: String, shrink: bool) -> (Z3RunResult, ProofOutcomeV1, bool) {
+    let goal = proof.bundle.goals.index_get(proof.outcomes.len())
+    let mode_a = !proof.bundle.uses_builtin_assume && proof.bundle.trusted_premises.len() == 0
+    let kind = if goal.proof_mode == "exact" { ProofKind.Exact }
+        else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded }
+    let (result, hit) = solve_vc(session, vc_context, goal, definitions, shrink, proof.restored,
+        session.manager_dependency == "" && mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
+    let premise = goal.kind == "premise_consistency"
+    let verdict = if result.status == VERIFY_STATUS_PROVED {
+            if premise { Verdict.Counterexample } else { Verdict.Proved }
+        } else if result.status == VERIFY_STATUS_FAILED {
+            if premise { Verdict.Proved } else { Verdict.Counterexample }
+        } else if result.status == VERIFY_STATUS_TIMEOUT { Verdict.Timeout }
+        else if result.status == VERIFY_STATUS_UNKNOWN { Verdict.Unknown } else { Verdict.Error }
+    let site = evidence_site(hir, f, proof.key, goal)
+    let empty = Vec[String].new()
+    let outcome = ProofOutcomeV1 {
+        vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy),
+        verdict: verdict, proof_kind: kind, coverage: Coverage.Complete,
+        trust_mode: if mode_a { TrustMode.ModeA } else { TrustMode.TrustedPremise },
+        solver_id: session.solver, elapsed_ms: result.elapsed_ms, witness_summary: result.error_msg,
+        dep_digest: proof.key.dependency_digest() }
+    proof.eligible = proof.eligible && mode_a && kind != ProofKind.Bounded && verdict == Verdict.Proved
+    proof.fresh = proof.fresh && !hit && result.error_msg == ""
+    proof.outcomes.push(outcome)
+    return (result, outcome, hit)
+}
+
+// Completeness includes every entry consistency check in the bundle.
+// Independently reconstruct the site and VC before admitting solver evidence.
+pub fn publish_facts(mut table: VerifiedFactTable, proof: FunctionProof, session: ProofSession,
+                     hir: TypedHir, f: HirFunc, index: i64, revoked: bool) -> Option[VerifiedFactV1] {
+    if !proof.fresh || !proof.complete() { return None }
+    if session.manager_dependency != "" && session.accepted_manager_key != proof.key.format() { return None }
+    let goal = proof.bundle.goals.index_get(index)
+    let outcome = proof.outcomes.index_get(index)
+    let site = pco_operation_site(hir, f, proof.key, goal) ?? { return None }
+    let descriptor = VcDescriptorV1.new(goal.goal_name, site, goal.kind, goal.semantic_smt,
+        Vec[String].new(), Vec[String].new(), PROOF_ENCODING_VERSION, session.policy, session.timeout_ms)
+    let fact = VerifiedFactV1.from_vc(descriptor, true) ?? { return None }
+    if !check_evidence(fact, outcome, site, session.target, true, true).eligible { return None }
+    if !table.insert(fact) { return None }
+    if revoked { let _ = table.revoke(site) }
+    if !check_published(table, outcome, site, session.target, true, true).eligible { return None }
+    if let Some(view) = table.lookup(site) { return Some(view[0]) }
+    return None
+}

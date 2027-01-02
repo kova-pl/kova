@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import unittest
 
@@ -88,7 +89,9 @@ class LintBatchArenaReclaimTests(CliTest):
         )
         stdout = proc.stdout.decode("utf-8").replace("\r\n", "\n")
         stderr = proc.stderr.decode("utf-8").replace("\r\n", "\n")
-        tail = "\n".join((stdout + "\n" + stderr).splitlines()[-80:])
+        lines = (stdout + "\n" + stderr).splitlines()
+        errors = [line for line in lines if re.search(r"\[E\d+\]|^(?:kova: )?error:", line)]
+        tail = "\n".join((errors or lines)[-80:])
         self.assertEqual(proc.returncode, status, tail)
         return stdout, stderr
 
@@ -217,7 +220,11 @@ class LintBatchArenaReclaimTests(CliTest):
                 encoding="utf-8",
             )
 
-        harness = self.work / "lint_batch_arena_reclaim_harness.kova"
+        # This harness joins kova_stage1 and exercises its internal descriptor
+        # reads. All source files in that package must be under compiler/.
+        source_dir = tempfile.TemporaryDirectory(dir=ROOT / "compiler", prefix="lint-harness-")
+        self.addCleanup(source_dir.cleanup)
+        harness = Path(source_dir.name) / "lint_batch_arena_reclaim_harness.kova"
         harness.write_text(
             textwrap.dedent(f"""\
                 package kova_stage1

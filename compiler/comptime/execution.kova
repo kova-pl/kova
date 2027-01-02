@@ -1,0 +1,203 @@
+//! CTJIT-1/2/4: Unified `CtExecutionService` routing compile-time invocations
+//! through two-stage Read-Set cache -> policy matrix -> interpreter or plugged-in
+//! Wave 9B native broker, with LSP revision staleness checks and zero-overhead
+//! `std.obs` hooks.
+package comptime
+
+import contract.{
+    CtInvocation,
+    CtExecutionResult,
+    CtFuelSchedule,
+    CtTerminalStatus,
+    CtEngineKind,
+    ct_terminal_status_is_ok,
+    ct_terminal_status_from_code,
+    ct_invocation_kind_id,
+    ct_failure_result,
+}
+import semantic_policy.{CtJitMode, CtHostEnvironment, CtEngineDecision, ct_resolve_engine_policy}
+import read_set.{CtReadSetRecorder, ct_read_set_is_valid, ct_read_set_has_conflict}
+import result_cache.{CtResultCache}
+import interpreter.{ct_run_interpreter_invocation}
+import dev_cache.shm_zero_copy_comptime.{ComptimeWorldEntry}
+import stage1.storage.vec.{DomainVec}
+import std.obs.{ObsEvent, LogLevel, LogFields, emit_bounded}
+
+pub type CtNativeBrokerFn = fn(CtInvocation, CtFuelSchedule, CtReadSetRecorder) -> CtExecutionResult
+
+const CT_OBS_EVENT_CAPACITY: u32 = 128
+
+/// Emit lightweight observability record only when caller enables obs reporting.
+fn ct_obs_record_completion(obs_enabled: bool, invocation: CtInvocation, res: CtExecutionResult) -> void {
+    if !obs_enabled { return }
+    let kind_id = ct_invocation_kind_id(invocation.kind)
+    let _ = emit_bounded(ObsEvent {
+        name: "ct_exec_done",
+        level: LogLevel.Debug,
+        site_id: kind_id,
+        fields: LogFields.empty(),
+        trace_id_hi: 0,
+        trace_id_lo: invocation.invocation_id,
+        span_id: res.fuel_used,
+    }, CT_OBS_EVENT_CAPACITY)
+}
+
+/// Session-scoped coordinator shared by `const`/`comptime fn`, `@comptime_check`,
+/// `@macro`, and `@derive`.
+pub struct CtExecutionService {
+    pub mode: CtJitMode,
+    pub host_env: CtHostEnvironment,
+    pub fuel_schedule: CtFuelSchedule,
+    pub current_revision_id: u64,
+    pub obs_enabled: bool,
+    pub cache: CtResultCache,
+}
+
+impl CtExecutionService {
+    pub fn new(
+        mode: CtJitMode,
+        host_env: CtHostEnvironment,
+        fuel_schedule: CtFuelSchedule,
+    ) -> CtExecutionService {
+        return CtExecutionService {
+            mode: mode,
+            host_env: host_env,
+            fuel_schedule: fuel_schedule,
+            current_revision_id: 1,
+            obs_enabled: false,
+            cache: CtResultCache.new(),
+        }
+    }
+
+    pub fn advance_revision(mut self) -> u64 {
+        self.current_revision_id += 1
+        return self.current_revision_id
+    }
+
+    /// Execute one compile-time invocation end-to-end.
+    /// Rejects stale LSP revision results before committing into the cache.
+    pub fn execute(
+        mut self,
+        invocation: CtInvocation,
+        world: DomainVec[ComptimeWorldEntry],
+        interp_fn: fn(CtInvocation, CtFuelSchedule, CtReadSetRecorder) -> CtExecutionResult,
+        native_fn: Option[CtNativeBrokerFn],
+    ) -> CtExecutionResult {
+        // Reject already-stale revision before spending compute.
+        if invocation.revision_id < self.current_revision_id {
+            let mut stale = ct_failure_result(
+                invocation,
+                CtEngineKind.None,
+                CtTerminalStatus.Cancelled,
+                "invocation revision superseded",
+                0,
+                0,
+            )
+            stale.revision_stale = true
+            return stale
+        }
+
+        let max_fuel = if invocation.fuel_budget > 0 { invocation.fuel_budget } else { self.fuel_schedule.default_max_fuel }
+        let max_depth = if invocation.depth_budget > 0 { invocation.depth_budget } else { self.fuel_schedule.default_max_depth }
+
+        // Stage 1: Engine-independent two-stage Read-Set semantic memo lookup.
+        if let Some(hit) = self.cache.try_lookup(invocation, self.fuel_schedule, world, max_fuel, max_depth) {
+            let res = CtExecutionResult {
+                invocation_id: invocation.invocation_id,
+                revision_id: invocation.revision_id,
+                status: ct_terminal_status_from_code(hit.status_code),
+                engine: CtEngineKind.Cache,
+                value_digest: hit.value_digest,
+                value_tag: hit.value_tag,
+                value_hi: hit.value_hi,
+                fuel_used: hit.fuel_used,
+                depth_peak: hit.depth_peak,
+                arena_peak_bytes: hit.arena_peak_bytes,
+                primary_span_start: hit.primary_span_start,
+                primary_span_len: hit.primary_span_len,
+                diag_count: hit.diag_count,
+                diag_message: hit.diag_message,
+                diag_records: hit.diag_records,
+                emitted_token_count: hit.emitted_token_count,
+                emitted_token_payload: hit.emitted_token_payload,
+                emitted_hygiene_scopes: hit.emitted_hygiene_scopes,
+                read_set_digest: hit.read_set_digest,
+                cache_hit: true,
+                revision_stale: false,
+            }
+            ct_obs_record_completion(self.obs_enabled, invocation, res)
+            return res
+        }
+
+        // Resolve execution policy (off | auto | require).
+        let policy = ct_resolve_engine_policy(self.mode, self.host_env, invocation)
+        let mut recorder = CtReadSetRecorder.new()
+        defer recorder.drop()
+
+        let mut res = match policy.decision {
+            CtEngineDecision.FailClosed => {
+                ct_failure_result(
+                    invocation,
+                    CtEngineKind.None,
+                    policy.failure_status,
+                    policy.reason,
+                    0,
+                    0,
+                )
+            },
+            CtEngineDecision.UseNativeWorker => {
+                match native_fn {
+                    Some(broker) => broker(invocation, self.fuel_schedule, recorder),
+                    None => {
+                        match self.mode {
+                            CtJitMode.Require => ct_failure_result(
+                                invocation,
+                                CtEngineKind.None,
+                                CtTerminalStatus.RuntimeUnavailable,
+                                "native worker broker callback missing",
+                                0,
+                                0,
+                            ),
+                            _ => ct_run_interpreter_invocation(invocation, self.fuel_schedule, recorder, interp_fn),
+                        }
+                    },
+                }
+            },
+            CtEngineDecision.UseInterpreter => {
+                ct_run_interpreter_invocation(invocation, self.fuel_schedule, recorder, interp_fn)
+            },
+        }
+
+        // Re-check revision staleness before committing results.
+        if invocation.revision_id < self.current_revision_id {
+            res.revision_stale = true
+            res.status = CtTerminalStatus.Cancelled
+            return res
+        }
+
+        // Stage 2: Commit non-conflicted results whose read-set still matches `world`.
+        let has_conflict = recorder.conflicted || ct_read_set_has_conflict(recorder.deps)
+        if ct_terminal_status_is_ok(res.status) && !invocation.bypass_cache && !has_conflict {
+            let r_digest = recorder.digest()
+            res.read_set_digest = r_digest
+            if ct_read_set_is_valid(recorder.deps, world) {
+                let _ = self.cache.commit(
+                    invocation,
+                    self.fuel_schedule,
+                    world,
+                    recorder.deps,
+                    res,
+                    max_fuel,
+                    max_depth,
+                )
+            }
+        }
+
+        ct_obs_record_completion(self.obs_enabled, invocation, res)
+        return res
+    }
+
+    pub fn drop(mut self) -> void {
+        self.cache.drop()
+    }
+}

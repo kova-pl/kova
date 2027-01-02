@@ -50,11 +50,11 @@ fn sql_err_ambiguous[E](col: String) -> E {
     return sql_err_invalid[E]()
 }
 
-fn sql_scan_leaf[U, V, E](sv: V) -> Result[U, E] {
+fn sql_scan_leaf[U, V, E](move sv: V) -> Result[U, E] {
     comptime if meta.has_method[U]("scan_value") {
-        return U.scan_value(sv)
+        return U.scan_value(move sv)
     } else comptime if meta.is_int[U]() {
-        let v64 = i64.scan_value(sv)?
+        let v64 = i64.scan_value(move sv)?
         comptime if meta.is_unsigned_int[U]() {
             if v64 < 0 { return Err(sql_err_invalid[E]()) }
         }
@@ -62,10 +62,10 @@ fn sql_scan_leaf[U, V, E](sv: V) -> Result[U, E] {
         if builtin.to[i64](n) != v64 { return Err(sql_err_invalid[E]()) }
         return Ok(n)
     } else comptime if meta.is_float[U]() {
-        let vf = f64.scan_value(sv)?
+        let vf = f64.scan_value(move sv)?
         return Ok(builtin.lossy_to[U](vf))
     } else {
-        return U.scan_value(sv)
+        return U.scan_value(move sv)
     }
 }
 
@@ -129,7 +129,8 @@ fn sql_collect_col_names[T](mut names: Vec[String]) -> void {
 }
 
 @io
-fn sql_decode_at[T, V, E](columns: []i64, read: fn(i64) -> Result[V, E], mut cursor: i64) -> Result[(T, i64), E] {
+fn sql_decode_at[T, V, E](columns: []i64, read: fn(i64) -> Result[V, E], start: i64) -> Result[(T, i64), E] {
+    let mut cursor = start
     let mut out = meta.builder[T]()
     comptime for f in meta.fields[T]() {
         comptime if f.attr_bool("sql", "flatten") {
@@ -163,18 +164,18 @@ fn sql_decode_at[T, V, E](columns: []i64, read: fn(i64) -> Result[V, E], mut cur
                 if sql_is_null[V](raw_val) {
                     out.set(f, None)
                 } else {
-                    out.set(f, Some(sql_scan_leaf[f.Element, V, E](raw_val)?))
+                    out.set(f, Some(sql_scan_leaf[f.Element, V, E](move raw_val)?))
                 }
             } else comptime if f.type_name == "Null" {
                 if sql_is_null[V](raw_val) {
                     let empty: Option[f.Element] = None
                     out.set(f, meta.construct_struct[f.Type](|_nf| empty))
                 } else {
-                    let filled: Option[f.Element] = Some(sql_scan_leaf[f.Element, V, E](raw_val)?)
+                    let filled: Option[f.Element] = Some(sql_scan_leaf[f.Element, V, E](move raw_val)?)
                     out.set(f, meta.construct_struct[f.Type](|_nf| filled))
                 }
             } else {
-                out.set(f, sql_scan_leaf[f.Type, V, E](raw_val)?)
+                out.set(f, sql_scan_leaf[f.Type, V, E](move raw_val)?)
             }
         }
     }
@@ -189,7 +190,8 @@ pub fn derive_sql_decode[T, V, E](columns: []i64, read: fn(i64) -> Result[V, E])
 }
 
 @io
-fn sql_decode_row_at[T, R, V, E](row: R, cols: []i64, mut cursor: i64) -> Result[(T, i64), E] {
+fn sql_decode_row_at[T, R, V, E](row: R, cols: []i64, start: i64) -> Result[(T, i64), E] {
+    let mut cursor = start
     let mut out = meta.builder[T]()
     comptime for f in meta.fields[T]() {
         comptime if f.attr_bool("sql", "flatten") {
@@ -223,18 +225,18 @@ fn sql_decode_row_at[T, R, V, E](row: R, cols: []i64, mut cursor: i64) -> Result
                 if sql_is_null[V](raw_val) {
                     out.set(f, None)
                 } else {
-                    out.set(f, Some(sql_scan_leaf[f.Element, V, E](raw_val)?))
+                    out.set(f, Some(sql_scan_leaf[f.Element, V, E](move raw_val)?))
                 }
             } else comptime if f.type_name == "Null" {
                 if sql_is_null[V](raw_val) {
                     let empty: Option[f.Element] = None
                     out.set(f, meta.construct_struct[f.Type](|_nf| empty))
                 } else {
-                    let filled: Option[f.Element] = Some(sql_scan_leaf[f.Element, V, E](raw_val)?)
+                    let filled: Option[f.Element] = Some(sql_scan_leaf[f.Element, V, E](move raw_val)?)
                     out.set(f, meta.construct_struct[f.Type](|_nf| filled))
                 }
             } else {
-                out.set(f, sql_scan_leaf[f.Type, V, E](raw_val)?)
+                out.set(f, sql_scan_leaf[f.Type, V, E](move raw_val)?)
             }
         }
     }
@@ -255,17 +257,18 @@ pub fn derive_sql_from_row[T, R, V, E](row: R) -> Result[T, E] {
     let width = row.column_count()
     let mut ni: i64 = 0
     while ni < names.len() {
-        let want = names.index_get(ni)
         let mut found: i64 = -1
         let mut ci: i64 = 0
         while ci < width {
-            if row.column_name(ci) == Some(want) {
-                if found >= 0 { return Err(sql_err_ambiguous[E](want)) }
-                found = ci
+            if let Some(column) = row.column_name(ci) {
+                if column == names.as_slice()[ni] {
+                    if found >= 0 { return Err(sql_err_ambiguous[E](column)) }
+                    found = ci
+                }
             }
             ci += 1
         }
-        if found < 0 { return Err(sql_err_missing[E](want)) }
+        if found < 0 { return Err(sql_err_missing[E](names.as_slice()[ni])) }
         cols.push(found)
         ni += 1
     }

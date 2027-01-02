@@ -18,6 +18,8 @@ extern bool kova_macho_stack(const char *path, const char *const *args, size_t c
 
 #ifndef _WIN32
 #include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 #if defined(__linux__)
 #include <sys/statvfs.h>
@@ -30,6 +32,53 @@ extern bool kova_macho_stack(const char *path, const char *const *args, size_t c
 
 static const char plain_ir[] = "define i32 @main() { ret i32 0 }\n";
 static kova_llvm_bridge_error error;
+
+static kova_llvm_bridge_status test_link_call(int is_wasm, const kova_llvm_bridge_link_options *opts,
+                                              kova_llvm_bridge_error *err)
+{
+#ifdef _WIN32
+    return is_wasm ? kova_llvm_bridge_link_wasm(opts, err) : kova_llvm_bridge_link_native(opts, err);
+#else
+    /* LLD has non-reentrant global state; isolate each test link in the single-threaded harness. */
+    int pfd[2];
+    if (pipe(pfd) != 0) return KOVA_LLVM_BRIDGE_IO_ERROR;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return KOVA_LLVM_BRIDGE_INTERNAL_ERROR; }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        kova_llvm_bridge_error ce;
+        memset(&ce, 0, sizeof(ce));
+        kova_llvm_bridge_status st = is_wasm ? kova_llvm_bridge_link_wasm(opts, &ce)
+                                             : kova_llvm_bridge_link_native(opts, &ce);
+        if (st != KOVA_LLVM_BRIDGE_OK && ce.message[0]) fprintf(stderr, "%s\n", ce.message);
+        fflush(stderr);
+        _exit(st == KOVA_LLVM_BRIDGE_OK ? 0 : (64 + st));
+    }
+    close(pfd[1]);
+    char diag[512];
+    size_t got = 0;
+    ssize_t n;
+    while (got + 1 < sizeof(diag) && (n = read(pfd[0], diag + got, sizeof(diag) - 1 - got)) > 0) got += (size_t)n;
+    diag[got] = '\0';
+    close(pfd[0]);
+    int ws = 0;
+    while (waitpid(pid, &ws, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(ws) && WEXITSTATUS(ws) == 0) {
+        if (err) err->message[0] = '\0';
+        return KOVA_LLVM_BRIDGE_OK;
+    }
+    if (err) {
+        strncpy(err->message, diag, sizeof(err->message) - 1);
+        err->message[sizeof(err->message) - 1] = '\0';
+    }
+    return (WIFEXITED(ws) && WEXITSTATUS(ws) > 64 && WEXITSTATUS(ws) < 80)
+        ? (WEXITSTATUS(ws) - 64) : KOVA_LLVM_BRIDGE_LINK_FAILED;
+#endif
+}
+#define kova_llvm_bridge_link_native(opts, err) test_link_call(0, (opts), (err))
+#define kova_llvm_bridge_link_wasm(opts, err) test_link_call(1, (opts), (err))
 
 static void phase(const char *name)
 {
@@ -180,14 +229,37 @@ static void test_fatal_emission(const char *directory)
     kova_llvm_bridge_cgu_options options = {
         {KOVA_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 0, NULL
     };
-    kova_llvm_bridge_cgu *cgu = create(&options);
     char object[4096];
     make_path(object, sizeof(object), directory, "failed emission.o");
-    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, ir, sizeof(ir) - 1, &error), KOVA_LLVM_BRIDGE_OK);
-    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_EMIT_FAILED);
-    CHECK(strstr(error.message, "llvm.x86.sse2.pause") != NULL);
-    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_INVALID_STATE);
-    kova_llvm_bridge_cgu_destroy(cgu);
+#ifndef _WIN32
+    /* libkova_llvm_bridge is pure in-process; isolate fatal LLVM abort in the test harness. */
+    int pfd[2];
+    CHECK(pipe(pfd) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        kova_llvm_bridge_cgu *cgu = create(&options);
+        STATUS(kova_llvm_bridge_cgu_load_ir(cgu, ir, sizeof(ir) - 1, &error), KOVA_LLVM_BRIDGE_OK);
+        kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error);
+        if (error.message[0]) fprintf(stderr, "%s\n", error.message);
+        fflush(stderr);
+        _exit(0);
+    }
+    close(pfd[1]);
+    char diag[4096];
+    size_t got = 0;
+    ssize_t n;
+    while (got + 1 < sizeof(diag) && (n = read(pfd[0], diag + got, sizeof(diag) - 1 - got)) > 0) got += (size_t)n;
+    diag[got] = '\0';
+    close(pfd[0]);
+    int ws = 0;
+    CHECK(waitpid(pid, &ws, 0) == pid);
+    CHECK(WIFSIGNALED(ws) || (WIFEXITED(ws) && WEXITSTATUS(ws) != 0));
+    CHECK(strstr(diag, "llvm.x86.sse2.pause") != NULL);
+#endif
     (void)remove(object);
 }
 
@@ -664,8 +736,33 @@ static void test_fatal_link(const char *directory, const char *wasm64_bitcode)
         KOVA_LLVM_BRIDGE_WASM_STANDALONE, output, args, 2
     };
     make_path(output, sizeof(output), directory, "failed link.wasm");
-    STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_LINK_FAILED);
-    CHECK(strstr(error.message, "wasm64") != NULL);
+#ifndef _WIN32
+    /* libkova_llvm_bridge is pure in-process; isolate fatal LLD exit in the test harness. */
+    int pfd[2];
+    CHECK(pipe(pfd) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        kova_llvm_bridge_status st = kova_llvm_bridge_link_wasm(&link, &error);
+        if (error.message[0]) fprintf(stderr, "%s\n", error.message);
+        fflush(stderr);
+        _exit(st == KOVA_LLVM_BRIDGE_LINK_FAILED ? 42 : 0);
+    }
+    close(pfd[1]);
+    char diag[4096];
+    size_t got = 0;
+    ssize_t n;
+    while (got + 1 < sizeof(diag) && (n = read(pfd[0], diag + got, sizeof(diag) - 1 - got)) > 0) got += (size_t)n;
+    diag[got] = '\0';
+    close(pfd[0]);
+    int ws = 0;
+    CHECK(waitpid(pid, &ws, 0) == pid);
+    CHECK(WIFSIGNALED(ws) || (WIFEXITED(ws) && WEXITSTATUS(ws) != 0));
+    CHECK(strstr(diag, "wasm64") != NULL);
+#endif
     (void)remove(output);
 }
 
@@ -843,14 +940,7 @@ static void test_worker_self_exec(const char *directory)
 
     make_path(object, sizeof(object), directory, "worker self-exec.o");
     make_path(output, sizeof(output), directory, "worker self-exec.wasm");
-    CHECK(setenv("KOVA_LLVM_BRIDGE_WORKER_EXE", "/dev/null", 1) == 0);
-    cgu = create(&options);
-    load_plain(cgu);
-    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error),
-           KOVA_LLVM_BRIDGE_INTERNAL_ERROR);
-    CHECK(strstr(error.message, "cannot start LLVM bridge worker") != NULL);
-    kova_llvm_bridge_cgu_destroy(cgu);
-    CHECK(unsetenv("KOVA_LLVM_BRIDGE_WORKER_EXE") == 0);
+    /* A01c + G01: emit_object executes directly in-process (zero module.bc spawn). */
 
 #if defined(__linux__)
     struct statvfs mount;
@@ -1198,9 +1288,266 @@ static uint32_t cb_func(cbpir_builder *b, const char *name, const char *link, ui
     return id;
 }
 
+typedef struct {
+    uint64_t size;
+    uint32_t align, layout_flags, p0, p1;
+} tb_ty_layout;
+
+typedef struct {
+    uint32_t decl_index, byte_offset, size, flags;
+} tb_fld_layout;
+
+static uint64_t tb_align_up(uint64_t v, uint64_t a) {
+    return a <= 1 ? v : ((v + a - 1) / a) * a;
+}
+
+static int tb_pow2(uint32_t a) {
+    return a >= 1 && a <= 4096 && (a & (a - 1)) == 0;
+}
+
+static const char *tb_sym(const cbpir_builder *b, uint32_t sid) {
+    if (sid >= b->sym_count) return "";
+    return b->strtab + b->syms[sid].str_off;
+}
+
+static int tb_is_sret(const cbpir_builder *b, uint32_t tid, int depth);
+static int tb_compute_layout(const cbpir_builder *b, uint64_t ptr_b, uint32_t tid, int depth,
+                             uint8_t *done, tb_ty_layout *out,
+                             tb_fld_layout **fls, uint32_t *fl_n, uint32_t *fl_cap) {
+    if (depth > 96) return 0;
+    if (tid == TB_NONE) return 1;
+    if (tid >= b->type_count) return 0;
+    if (done[tid] == 2) return 1;
+    if (done[tid] == 1) return 0;
+    done[tid] = 1;
+    const test_cbpir_type *t = &b->types[tid];
+    tb_ty_layout tl = {0, 1, 0, 0, 0};
+    switch (t->kind) {
+    case 1: tl.size = 0; tl.align = 1; break;
+    case 2: case 3: case 8: tl.size = 1; tl.align = 1; break;
+    case 4: case 9: tl.size = 2; tl.align = 2; break;
+    case 5: case 10: case 15: case 17: tl.size = 4; tl.align = 4; break;
+    case 6: case 11: case 16: tl.size = 8; tl.align = 8; break;
+    case 7: case 12: tl.size = 16; tl.align = 16; break;
+    case 13: case 14: case 20: case 21: case 22: case 31: case 32: case 33: case 34: case 37:
+        tl.size = ptr_b; tl.align = (uint32_t)ptr_b; break;
+    case 18: case 19: tl.size = 24; tl.align = 8; break;
+    case 29: case 30: case 35: case 36:
+        tl.size = ptr_b * 2; tl.align = (uint32_t)ptr_b; break;
+    case 28: { /* ARRAY */
+        uint64_t esz = 1; uint32_t eal = 1;
+        if (t->first != TB_NONE && (t->first >= b->type_count || b->types[t->first].kind != 1)) {
+            if (!tb_compute_layout(b, ptr_b, t->first, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+            esz = out[t->first].size; eal = out[t->first].align;
+        }
+        uint64_t cnt = 0;
+        if (t->second != TB_NONE) {
+            if (t->second >= b->const_count) return 0;
+            cnt = b->consts[t->second].bits_or_off;
+        }
+        tl.size = esz * cnt; tl.align = eal;
+        break;
+    }
+    case 25: { /* OPT */
+        int niche = (t->tag_bits >= 1 && t->tag_bits <= 5);
+        int nullable = (t->first < b->type_count && (b->types[t->first].kind == 33 || b->types[t->first].kind == 36));
+        if (niche || nullable) {
+            if (t->first >= b->type_count) return 0;
+            const test_cbpir_type *it = &b->types[t->first];
+            if (niche && it->kind == 2) {
+                tl.size = 1; tl.align = 1;
+            } else if (niche && it->kind == 24) {
+                uint64_t tsz = it->tag_bits == 8 ? 1 : it->tag_bits == 16 ? 2 : it->tag_bits == 64 ? 8 : 4;
+                tl.size = tsz; tl.align = (uint32_t)tsz;
+            } else {
+                if (!tb_compute_layout(b, ptr_b, t->first, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+                tl.size = out[t->first].size; tl.align = out[t->first].align;
+            }
+            tl.layout_flags |= niche ? (1u << 4) : (1u << 5);
+        } else {
+            uint64_t psz = 1; uint32_t pal = 1;
+            if (t->first != TB_NONE && (t->first >= b->type_count || b->types[t->first].kind != 1)) {
+                if (!tb_compute_layout(b, ptr_b, t->first, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+                psz = out[t->first].size; pal = out[t->first].align;
+            }
+            uint64_t poff = tb_align_up(1, pal);
+            tl.align = pal > 1 ? pal : 1;
+            tl.size = tb_align_up(poff + psz, tl.align);
+            tl.p0 = (uint32_t)poff;
+        }
+        break;
+    }
+    case 26: { /* RES */
+        uint64_t ok_sz = 1, er_sz = 1; uint32_t ok_al = 1, er_al = 1;
+        if (t->first != TB_NONE && (t->first >= b->type_count || b->types[t->first].kind != 1)) {
+            if (!tb_compute_layout(b, ptr_b, t->first, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+            ok_sz = out[t->first].size; ok_al = out[t->first].align;
+        }
+        if (t->second != TB_NONE && (t->second >= b->type_count || b->types[t->second].kind != 1)) {
+            if (!tb_compute_layout(b, ptr_b, t->second, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+            er_sz = out[t->second].size; er_al = out[t->second].align;
+        }
+        uint64_t ok_off = tb_align_up(1, ok_al);
+        uint64_t er_off = tb_align_up(ok_off + ok_sz, er_al);
+        tl.align = ok_al > er_al ? ok_al : er_al;
+        tl.size = tb_align_up(er_off + er_sz, tl.align);
+        tl.p0 = (uint32_t)ok_off; tl.p1 = (uint32_t)er_off;
+        break;
+    }
+    case 27: { /* ERRUNION */
+        uint64_t cap = 40;
+        if ((size_t)t->extra_start + t->extra_len > b->extra_count) return 0;
+        for (uint32_t i = 0; i < t->extra_len; ++i) {
+            uint32_t mt = b->extra_u32[t->extra_start + i];
+            if (!tb_compute_layout(b, ptr_b, mt, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+            if (out[mt].size > cap) cap = out[mt].size;
+        }
+        tl.align = 4; tl.size = tb_align_up(4 + cap, 4); tl.p0 = (uint32_t)cap;
+        break;
+    }
+    case 24: { /* ENUM */
+        if ((size_t)t->extra_start + t->extra_len > b->variant_count) return 0;
+        if (t->align > 1 && !tb_pow2(t->align)) return 0;
+        uint64_t cap = (t->tag_bits == 0) ? 32 : 0;
+        for (uint32_t vi = 0; vi < t->extra_len; ++vi) {
+            const test_cbpir_variant *v = &b->variants[t->extra_start + vi];
+            if ((size_t)v->params_start + v->params_len > b->field_count) return 0;
+            uint64_t vsz = 0;
+            for (uint32_t pi = 0; pi < v->params_len; ++pi) {
+                uint32_t pt = b->fields[v->params_start + pi].type_id;
+                if (!tb_compute_layout(b, ptr_b, pt, depth + 1, done, out, fls, fl_n, fl_cap)) return 0;
+                uint64_t item = out[pt].size > 8 ? out[pt].size : 8;
+                vsz += tb_align_up(item, 8);
+            }
+            if (vsz > cap) cap = vsz;
+        }
+        uint64_t tsz = t->tag_bits == 8 ? 1 : t->tag_bits == 16 ? 2 : t->tag_bits == 64 ? 8 : 4;
+        tl.align = t->align > tsz ? t->align : (uint32_t)tsz;
+        tl.size = tb_align_up(tsz + cap, tl.align); tl.p0 = (uint32_t)cap;
+        break;
+    }
+    case 23: { /* STRUCT */
+        if ((size_t)t->extra_start + t->extra_len > b->field_count) return 0;
+        int transparent = (t->flags & 4u) != 0u;
+        int packed = !transparent && (t->flags & 1u) != 0u;
+        if (!transparent && t->align > 0 && !tb_pow2(t->align)) return 0;
+        if (transparent) tl.layout_flags |= (1u << 3);
+        if (packed) tl.layout_flags |= (1u << 2);
+        uint32_t type_al = (!transparent && t->align > 0) ? t->align : 1u;
+        const char *tname = tb_sym(b, t->name_sym);
+        int is_trap = strcmp(tname, "$isolate.native_trap") == 0;
+        int reorder = !(t->flags & (1u | 2u | 4u | 64u)) && t->extra_len > 1 && strncmp(tname, "$tuple_", 7) != 0;
+        typedef struct { uint32_t di, req, eff; uint64_t sz; int zst, msg; } ord_t;
+        ord_t *ord = t->extra_len ? calloc(t->extra_len, sizeof(ord_t)) : NULL;
+        int custom = (packed && type_al > 1);
+        for (uint32_t fi = 0; fi < t->extra_len; ++fi) {
+            const test_cbpir_field *f = &b->fields[t->extra_start + fi];
+            if (!transparent && f->align && !tb_pow2(f->align)) { free(ord); return 0; }
+            int is_msg = is_trap && strcmp(tb_sym(b, f->name_sym), "message") == 0 &&
+                         f->type_id < b->type_count && (b->types[f->type_id].kind == 18 || b->types[f->type_id].kind == 19);
+            uint64_t fsz; uint32_t fal;
+            if (is_msg) { fsz = ptr_b; fal = (uint32_t)ptr_b; }
+            else if (f->type_id == TB_NONE || (f->type_id < b->type_count && b->types[f->type_id].kind == 1)) {
+                fsz = transparent ? 0 : 1; fal = 1;
+            } else {
+                if (!tb_compute_layout(b, ptr_b, f->type_id, depth + 1, done, out, fls, fl_n, fl_cap)) { free(ord); return 0; }
+                fsz = out[f->type_id].size; fal = out[f->type_id].align;
+            }
+            uint32_t req = (!transparent && f->align) ? f->align : 1u;
+            if (req > 1) custom = 1;
+            uint32_t nat = (transparent && fsz == 0) ? 1u : (packed ? 1u : fal);
+            uint32_t eff = req > nat ? req : nat;
+            ord_t e = {fi, req, eff, fsz, transparent && fsz == 0, is_msg};
+            uint32_t j = fi;
+            while (reorder && j > 0 && ord[j - 1].eff < eff) { ord[j] = ord[j - 1]; --j; }
+            ord[j] = e;
+        }
+        if (custom) tl.layout_flags |= 1u;
+        uint32_t start = *fl_n;
+        uint64_t cur = 0; uint32_t max_al = type_al; int reord = 0;
+        for (uint32_t oi = 0; oi < t->extra_len; ++oi) {
+            ord_t e = ord[oi];
+            if (e.di != oi) reord = 1;
+            uint32_t flf = (e.eff << 16) | (e.req > 1 ? 4u : 0u) | (e.msg ? 2u : 0u);
+            uint64_t foff = 0;
+            if (e.zst) flf |= 1u;
+            else {
+                foff = tb_align_up(cur, e.eff);
+                cur = foff + e.sz;
+                if (e.eff > max_al) max_al = e.eff;
+            }
+            if (*fl_n >= *fl_cap) { *fl_cap = *fl_cap ? *fl_cap * 2 : 16; *fls = realloc(*fls, *fl_cap * sizeof(tb_fld_layout)); }
+            (*fls)[(*fl_n)++] = (tb_fld_layout){e.di, (uint32_t)foff, (uint32_t)e.sz, flf};
+        }
+        free(ord);
+        if (reord) tl.layout_flags |= 2u;
+        tl.align = max_al; tl.size = tb_align_up(cur, max_al); tl.p0 = start; tl.p1 = t->extra_len;
+        break;
+    }
+    default: return 0;
+    }
+    if (tb_is_sret(b, tid, depth)) tl.layout_flags |= (1u << 6);
+    out[tid] = tl;
+    done[tid] = 2;
+    return 1;
+}
+
+static int tb_is_sret(const cbpir_builder *b, uint32_t tid, int depth) {
+    if (depth > 64 || tid >= b->type_count) return 0;
+    const test_cbpir_type *t = &b->types[tid];
+    if (t->kind == 23 && (t->flags & 4u)) {
+        for (uint32_t i = 0; i < t->extra_len && t->extra_start + i < b->field_count; ++i) {
+            uint32_t ft = b->fields[t->extra_start + i].type_id;
+            if (ft < b->type_count && b->types[ft].kind != 1 &&
+                !(b->types[ft].kind == 23 && b->types[ft].extra_len == 0))
+                return tb_is_sret(b, ft, depth + 1);
+        }
+        return 0;
+    }
+    if (t->kind == 23 || t->kind == 24 || t->kind == 26 || t->kind == 28) return 1;
+    if (t->kind == 25) {
+        if (t->first < b->type_count && (b->types[t->first].kind == 33 || b->types[t->first].kind == 36)) return 0;
+        if (t->tag_bits >= 1 && t->tag_bits <= 5)
+            return t->first < b->type_count && b->types[t->first].kind == 23;
+        return 1;
+    }
+    return 0;
+}
+
+static uint32_t *tb_build_layout_trailer(const cbpir_builder *b, uint32_t *out_words) {
+    *out_words = 0;
+    uint32_t tc = b->type_count;
+    if (tc == 0) return NULL;
+    uint8_t *done64 = calloc(tc, 1), *done32 = calloc(tc, 1);
+    tb_ty_layout *l64 = calloc(tc, sizeof(tb_ty_layout)), *l32 = calloc(tc, sizeof(tb_ty_layout));
+    tb_fld_layout *f64 = NULL, *f32 = NULL;
+    uint32_t nf64 = 0, cf64 = 0, nf32 = 0, cf32 = 0;
+    int ok = 1;
+    for (uint32_t i = 0; i < tc && ok; ++i) ok = tb_compute_layout(b, 8, i, 0, done64, l64, &f64, &nf64, &cf64);
+    for (uint32_t i = 0; i < tc && ok; ++i) ok = tb_compute_layout(b, 4, i, 0, done32, l32, &f32, &nf32, &cf32);
+    free(done64); free(done32);
+    if (!ok) { free(l64); free(l32); free(f64); free(f32); return NULL; }
+    uint32_t w64 = tc * 6 + nf64 * 4, w32 = tc * 6 + nf32 * 4, total = w64 + w32 + 8;
+    uint32_t *tw = calloc(total, sizeof(uint32_t));
+    uint32_t s64 = b->extra_count, s32 = b->extra_count + w64, pos = 0;
+    for (uint32_t i = 0; i < tc; ++i) { memcpy(tw + pos, &l64[i], 24); pos += 6; }
+    for (uint32_t i = 0; i < nf64; ++i) { memcpy(tw + pos, &f64[i], 16); pos += 4; }
+    for (uint32_t i = 0; i < tc; ++i) { memcpy(tw + pos, &l32[i], 24); pos += 6; }
+    for (uint32_t i = 0; i < nf32; ++i) { memcpy(tw + pos, &f32[i], 16); pos += 4; }
+    tw[pos++] = 0x54594c43u; tw[pos++] = 1u; tw[pos++] = tc;
+    tw[pos++] = nf64; tw[pos++] = nf32; tw[pos++] = s64; tw[pos++] = s32; tw[pos++] = 0x54594c43u;
+    free(l64); free(l32); free(f64); free(f32);
+    *out_words = total;
+    return tw;
+}
+
 static uint8_t *cb_serialize(const cbpir_builder *b, uint32_t mod_flags, uint32_t pkg_sym,
                              uint32_t entry_fn_id, size_t *out_size)
 {
+    uint32_t trailer_words = 0;
+    uint32_t *trailer = tb_build_layout_trailer(b, &trailer_words);
+    mod_flags &= ~(1u << 5);
+    if (trailer_words > 0) mod_flags |= (1u << 5);
     const void *ptrs[14] = {
         b->strtab, b->syms, b->types, b->fields, b->variants, b->globals,
         b->funcs, b->pods, b->blocks, b->insts, b->extra_u32, b->consts,
@@ -1210,7 +1557,7 @@ static uint8_t *cb_serialize(const cbpir_builder *b, uint32_t mod_flags, uint32_
     const uint64_t counts[14] = {
         b->strtab_len, b->sym_count, b->type_count, b->field_count, b->variant_count,
         b->global_count, b->func_count, b->pod_count, b->block_count, b->inst_count,
-        b->extra_count, b->const_count, b->span_count, b->file_count
+        b->extra_count + trailer_words, b->const_count, b->span_count, b->file_count
     };
     uint64_t off = 64 + 14 * 24;
     test_cbpir_dir dirs[14];
@@ -1237,12 +1584,128 @@ static uint8_t *cb_serialize(const cbpir_builder *b, uint32_t mod_flags, uint32_
     memcpy(buf, &hdr, sizeof(hdr));
     memcpy(buf + 64, dirs, sizeof(dirs));
     for (uint32_t i = 0; i < 14; ++i) {
-        if (counts[i] > 0) {
+        if (i == 10) {
+            if (b->extra_count > 0) memcpy(buf + dirs[10].offset, b->extra_u32, (size_t)b->extra_count * 4);
+            if (trailer_words > 0) memcpy(buf + dirs[10].offset + (size_t)b->extra_count * 4, trailer, (size_t)trailer_words * 4);
+        } else if (counts[i] > 0) {
             memcpy(buf + dirs[i].offset, ptrs[i], (size_t)(counts[i] * strides[i]));
         }
     }
+    free(trailer);
     *out_size = (size_t)off;
     return buf;
+}
+
+typedef struct test_cgu_an_owner {
+    CguAnalysisV1 an;
+    uint32_t *flags, *symbol_fn, *sl_parent, *edge_offsets, *edge_targets;
+    uint8_t *edge_kinds;
+    CAbiPlanV1 cabi;
+    CAbiSigV1 *sigs;
+    CAbiArgV1 *args;
+    CAbiPieceV1 *pieces;
+} test_cgu_an_owner;
+
+static void test_an_free(test_cgu_an_owner *o)
+{
+    free(o->flags); free(o->symbol_fn); free(o->sl_parent);
+    free(o->edge_offsets); free(o->edge_targets); free(o->edge_kinds);
+    free(o->sigs); free(o->args); free(o->pieces);
+    memset(o, 0, sizeof(*o));
+}
+
+static test_cgu_an_owner test_an_build(const uint8_t *blob, size_t sz)
+{
+    test_cgu_an_owner o;
+    memset(&o, 0, sizeof(o));
+    if (!blob || sz < 64 + 14 * 24) return o;
+    test_cbpir_dir dirs[14];
+    memcpy(dirs, blob + 64, sizeof(dirs));
+    uint32_t sc = (uint32_t)dirs[1].count;
+    uint32_t fc = (uint32_t)dirs[6].count;
+    o.flags = calloc(fc ? fc : 1, sizeof(uint32_t));
+    o.symbol_fn = calloc(sc ? sc : 1, sizeof(uint32_t));
+    o.sl_parent = calloc(fc ? fc : 1, sizeof(uint32_t));
+    o.edge_offsets = calloc((size_t)fc + 1, sizeof(uint32_t));
+    for (uint32_t i = 0; i < sc; ++i) o.symbol_fn[i] = TB_NONE;
+    for (uint32_t i = 0; i < fc; ++i) o.sl_parent[i] = TB_NONE;
+    const test_cbpir_type *types = (const test_cbpir_type *)(blob + dirs[2].offset);
+    const test_cbpir_field *fields = (const test_cbpir_field *)(blob + dirs[3].offset);
+    const test_cbpir_func *funcs = (const test_cbpir_func *)(blob + dirs[6].offset);
+    const test_cbpir_pod *pods = (const test_cbpir_pod *)(blob + dirs[7].offset);
+    const test_cbpir_inst *insts = (const test_cbpir_inst *)(blob + dirs[9].offset);
+    uint32_t pc = (uint32_t)dirs[7].count, ic = (uint32_t)dirs[9].count;
+    uint32_t cap_e = 16, ne = 0;
+    o.edge_targets = calloc(cap_e, sizeof(uint32_t));
+    o.edge_kinds = calloc(cap_e, sizeof(uint8_t));
+    for (uint32_t fi = 0; fi < fc; ++fi) {
+        o.edge_offsets[fi] = ne;
+        const test_cbpir_func *fd = &funcs[fi];
+        if (fd->pod_index == TB_NONE || fd->pod_index >= pc) continue;
+        const test_cbpir_pod *pod = &pods[fd->pod_index];
+        for (uint32_t k = 0; k < pod->insts_len && pod->insts_start + k < ic; ++k) {
+            const test_cbpir_inst *ins = &insts[pod->insts_start + k];
+            if (ins->opcode == 1u || ins->opcode == 2u || ins->opcode == 18u || ins->opcode == 22u)
+                o.flags[fi] |= (1u << 4);
+            if ((ins->opcode == 37u || ins->opcode == 38u || ins->opcode == 39u) && ins->op2 < fc && !(ins->flags & 1u)) {
+                while (ne >= cap_e) {
+                    cap_e *= 2;
+                    o.edge_targets = realloc(o.edge_targets, cap_e * sizeof(uint32_t));
+                    o.edge_kinds = realloc(o.edge_kinds, cap_e * sizeof(uint8_t));
+                }
+                o.edge_targets[ne] = ins->op2; o.edge_kinds[ne] = 0; ++ne;
+            }
+        }
+    }
+    o.edge_offsets[fc] = ne;
+    uint32_t cap_s = fc ? fc : 1, cap_a = 16, cap_p = 16;
+    o.sigs = calloc(cap_s, sizeof(CAbiSigV1));
+    o.args = calloc(cap_a, sizeof(CAbiArgV1));
+    o.pieces = calloc(cap_p, sizeof(CAbiPieceV1));
+    uint32_t ns = 0, na = 0, np = 0;
+    for (uint32_t fi = 0; fi < fc; ++fi) {
+        const test_cbpir_func *fd = &funcs[fi];
+        int is_c = ((fd->flags & ((1u << 0) | (1u << 21))) == (1u << 0));
+        int is_exp = (fd->export_sym != TB_NONE);
+        if (!is_c && !is_exp) continue;
+        while (na + 1 + fd->params_len > cap_a) { cap_a *= 2; o.args = realloc(o.args, cap_a * sizeof(CAbiArgV1)); }
+        while (np + 1 + fd->params_len > cap_p) { cap_p *= 2; o.pieces = realloc(o.pieces, cap_p * sizeof(CAbiPieceV1)); }
+        uint32_t astart = na;
+        for (uint32_t pi = 0; pi <= fd->params_len; ++pi) {
+            uint32_t tid = (pi == 0) ? fd->ret_type : fields[fd->params_start + pi - 1].type_id;
+            CAbiArgV1 arg; memset(&arg, 0, sizeof(arg));
+            arg.orig_type_id = tid; arg.layout_align = 1; arg.piece_start = np;
+            if (tid != TB_NONE && tid < dirs[2].count && types[tid].kind != 1) {
+                CAbiPieceV1 pc; memset(&pc, 0, sizeof(pc));
+                pc.kind = 8; pc.count = 1; pc.width = (uint16_t)(types[tid].align ? types[tid].align : 8); pc.type_id = tid;
+                o.pieces[np++] = pc;
+                arg.layout_size = pc.width; arg.layout_align = pc.width; arg.piece_count = 1;
+            }
+            o.args[na++] = arg;
+        }
+        CAbiSigV1 sig; memset(&sig, 0, sizeof(sig));
+        sig.key_id = fi; sig.arg_start = astart; sig.param_count = fd->params_len;
+        o.sigs[ns++] = sig;
+    }
+    o.cabi.version = 1; o.cabi.family = 1; o.cabi.sig_count = ns; o.cabi.arg_count = na; o.cabi.piece_count = np;
+    o.cabi.sigs = o.sigs; o.cabi.args = o.args; o.cabi.pieces = o.pieces;
+    o.an.version = 1; o.an.fn_count = fc; o.an.edge_count = ne; o.an.sym_count = sc;
+    o.an.blob_addr = (size_t)blob; o.an.blob_len = sz;
+    o.an.flags = o.flags; o.an.symbol_fn = o.symbol_fn; o.an.sl_parent = o.sl_parent;
+    o.an.edge_offsets = o.edge_offsets; o.an.edge_targets = o.edge_targets; o.an.edge_kinds = o.edge_kinds;
+    return o;
+}
+
+static kova_llvm_bridge_status test_lower_pir(kova_llvm_bridge_cgu *cgu, const uint8_t *blob, size_t sz,
+                                              const kova_llvm_bridge_pir_options *opts,
+                                              kova_llvm_bridge_error *err)
+{
+    test_cgu_an_owner o = test_an_build(blob, sz);
+    kova_llvm_bridge_status st = kova_llvm_bridge_cgu_set_c_abi_plan(cgu, &o.cabi, err);
+    if (st == KOVA_LLVM_BRIDGE_OK)
+        st = kova_llvm_bridge_cgu_lower_pir_analyzed(cgu, blob, sz, opts, &o.an, err);
+    test_an_free(&o);
+    return st;
 }
 
 static void pir_compile_and_verify(const char *directory, const char *tag,
@@ -1260,7 +1723,7 @@ static void pir_compile_and_verify(const char *directory, const char *tag,
     make_path(ir_path, sizeof(ir_path), directory, ir_name);
     make_path(obj_path, sizeof(obj_path), directory, obj_name);
 
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, pir_opts, &error),
+    STATUS(test_lower_pir(cgu, blob, blob_size, pir_opts, &error),
            KOVA_LLVM_BRIDGE_OK);
     if (must_contain_ir) {
         STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
@@ -1333,7 +1796,7 @@ static void test_pir_unit_aggregate_void_call(const char *directory)
     kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
     char path[4096];
     make_path(path, sizeof(path), directory, "pir_unit_call.ll");
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &opts, &error), KOVA_LLVM_BRIDGE_OK);
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, path, &error), KOVA_LLVM_BRIDGE_OK);
     FILE *ir = fopen(path, "r");
     CHECK(ir != NULL);
@@ -1734,7 +2197,7 @@ static void *pir_shard_worker(void *raw)
     kova_llvm_bridge_pir_options pir_opts = {
         2, arg->flags, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 1, &arg->fn_id, "shard.pir"
     };
-    if (kova_llvm_bridge_cgu_lower_pir(cgu, arg->blob, arg->size, &pir_opts, &local_err) != KOVA_LLVM_BRIDGE_OK) {
+    if (test_lower_pir(cgu, arg->blob, arg->size, &pir_opts, &local_err) != KOVA_LLVM_BRIDGE_OK) {
         kova_llvm_bridge_cgu_destroy(cgu);
         return NULL;
     }
@@ -1797,7 +2260,7 @@ static void test_pir_sharding_and_threads(const char *directory)
     kova_llvm_bridge_pir_options pir_opts = {
         0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 1, shard1, "shard1.pir"
     };
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
     char ir_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_shard1.ll");
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
@@ -1908,7 +2371,7 @@ static void test_pir_dwarf_and_stackless(const char *directory)
     char ir_path[4096], obj_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_dwarf_asan.ll");
     make_path(obj_path, sizeof(obj_path), directory, "pir_dwarf_asan.o");
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &opts, &error), KOVA_LLVM_BRIDGE_OK);
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "DICompileUnit", strlen("DICompileUnit")));
     CHECK(file_contains(ir_path, "LineTablesOnly", strlen("LineTablesOnly")));
@@ -1977,7 +2440,7 @@ static void test_pir_coff_comdat_linkage(const char *directory)
         };
         char ir_path[4096];
         snprintf(ir_path, sizeof(ir_path), "%s/pir_coff_comdat_%zu.ll", directory, mode);
-        STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, &pir_opts, &error),
+        STATUS(test_lower_pir(cgu, blob, blob_size, &pir_opts, &error),
                KOVA_LLVM_BRIDGE_OK);
         STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
         CHECK(file_contains(ir_path, "$kova_fn_coff_helper = comdat any",
@@ -2006,6 +2469,17 @@ static void test_pir_malformed_rejection(void)
 
     /* NULL blob / zero size / NULL options -> INVALID_ARGUMENT */
     kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    /* Invalid plan descriptors must leave the CGU available for a retry. */
+    const kova_llvm_bridge_pgo_plan_v2 bad_plans[] = {
+        {1, 0, NULL, 0}, {2, 4, small_buf, sizeof(small_buf)},
+        {2, 1, NULL, 1}, {2, 2, small_buf, 0}
+    };
+    STATUS(kova_llvm_bridge_cgu_lower_pir_profiled(cgu, small_buf, sizeof(small_buf),
+           &pir_opts, NULL, NULL, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    for (size_t i = 0; i < sizeof(bad_plans) / sizeof(bad_plans[0]); ++i) {
+        STATUS(kova_llvm_bridge_cgu_lower_pir_profiled(cgu, small_buf, sizeof(small_buf),
+               &pir_opts, NULL, &bad_plans[i], &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    }
     STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, NULL, 400, &pir_opts, &error),
            KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     /* State transitioned to Finished after failed lower_pir -> INVALID_STATE */
@@ -2045,7 +2519,7 @@ static void test_pir_malformed_rejection(void)
         size_t len = 0;
         uint8_t *blob = cb_serialize(&a, 0, pkg_id, TB_NONE, &len);
         cgu = create(&cgu_opts);
-        STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, len, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        STATUS(test_lower_pir(cgu, blob, len, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
         CHECK(strstr(error.message, "ARRAY_LIT element type mismatch") != NULL);
         kova_llvm_bridge_cgu_destroy(cgu);
         free(blob);
@@ -2093,9 +2567,80 @@ static void test_pir_malformed_rejection(void)
         0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 1, &oob_id, "oob.pir"
     };
     cgu = create(&cgu_opts);
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, valid, sz, &bad_shard, &error),
+    STATUS(test_lower_pir(cgu, valid, sz, &bad_shard, &error),
            KOVA_LLVM_BRIDGE_INVALID_IR);
     kova_llvm_bridge_cgu_destroy(cgu);
+
+    /* A01a: null analysis must be rejected cleanly with INVALID_ARGUMENT */
+    cgu = create(&cgu_opts);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, valid, sz, &pir_opts, &error),
+           KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    CHECK(strstr(error.message, "missing required Kova CguAnalysisV1") != NULL);
+    kova_llvm_bridge_cgu_destroy(cgu);
+
+    /* P0 #3 + P1 #6: malformed CAbiPlanV1 (arity mismatch & piece overflow) rejected cleanly */
+    {
+        cbpir_builder cb;
+        cb_init(&cb);
+        uint32_t cpkg = cb_sym(&cb, "bad_cabi");
+        uint32_t ti64 = cb_type(&cb, 6 /*I64*/, 0, 0, 8, cb_sym(&cb, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t p0 = cb_field(&cb, cb_sym(&cb, "x"), ti64, 8, 0);
+        cb_func(&cb, "ext_fn", "ext_fn", ti64, p0, 1, 1u /*EXTERN*/, TB_NONE);
+        size_t csz = 0;
+        uint8_t *cblob = cb_serialize(&cb, 0, cpkg, TB_NONE, &csz);
+        test_cgu_an_owner co = test_an_build(cblob, csz);
+        /* P0 #3: param_count=0 for a 1-param extern function */
+        co.sigs[0].param_count = 0;
+        cgu = create(&cgu_opts);
+        STATUS(kova_llvm_bridge_cgu_set_c_abi_plan(cgu, &co.cabi, &error), KOVA_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_lower_pir_analyzed(cgu, cblob, csz, &pir_opts, &co.an, &error),
+               KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+        CHECK(strstr(error.message, "function signature mismatch") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        test_an_free(&co);
+
+        /* P1 #6: F64 piece (width=8) with layout_size=1 */
+        co = test_an_build(cblob, csz);
+        co.pieces[0].kind = KOVA_CABI_PIECE_F64;
+        co.pieces[0].width = 8;
+        co.args[0].layout_size = 1;
+        cgu = create(&cgu_opts);
+        STATUS(kova_llvm_bridge_cgu_set_c_abi_plan(cgu, &co.cabi, &error),
+               KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+        CHECK(strstr(error.message, "piece exceeds arg layout_size") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        test_an_free(&co);
+
+        /* R2 #5a: ORIG_TY piece with oversized LLVM type (i64=8B) inside layout_size=1 */
+        co = test_an_build(cblob, csz);
+        co.pieces[0].kind = KOVA_CABI_PIECE_ORIG_TY;
+        co.pieces[0].count = 1;
+        co.pieces[0].width = 1;
+        co.pieces[0].offset = 0;
+        co.pieces[0].type_id = ti64;
+        co.args[0].layout_size = 1;
+        cgu = create(&cgu_opts);
+        STATUS(kova_llvm_bridge_cgu_set_c_abi_plan(cgu, &co.cabi, &error), KOVA_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_lower_pir_analyzed(cgu, cblob, csz, &pir_opts, &co.an, &error),
+               KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "ORIG_TY piece alloc size exceeds arg layout_size") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        test_an_free(&co);
+
+        /* R2 #5b: non-HFA piece with count=2 */
+        co = test_an_build(cblob, csz);
+        co.pieces[0].kind = KOVA_CABI_PIECE_INT;
+        co.pieces[0].count = 2;
+        co.pieces[0].width = 8;
+        co.args[0].layout_size = 8;
+        cgu = create(&cgu_opts);
+        STATUS(kova_llvm_bridge_cgu_set_c_abi_plan(cgu, &co.cabi, &error),
+               KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+        CHECK(strstr(error.message, "invalid piece width/count/type") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        test_an_free(&co);
+        free(cblob);
+    }
 
     free(unaligned);
     free(bad);
@@ -2191,7 +2736,7 @@ static void pir_check_const_case(const pir_const_fixture *f, uint32_t tid,
         0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "const_bounds.pir"
     };
     kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error),
+    STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error),
            expected_status);
     if (expected_status == KOVA_LLVM_BRIDGE_OK && must_contain_ir != NULL) {
         char ir_path[4096], ir_name[128];
@@ -2362,7 +2907,7 @@ static void test_pir_opt_attributes(const char *directory)
     kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
     char ir_path[4096], obj_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_opt_attrs.ll");
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "declare noalias ptr @keel_alloc_slab(i64 noundef)",
                         strlen("declare noalias ptr @keel_alloc_slab(i64 noundef)")));
@@ -2387,7 +2932,7 @@ static void test_pir_opt_attributes(const char *directory)
     };
     for (int s = 0; s < 3; ++s) {
         cgu = create(&cgu_opts);
-        STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
         STATUS(kova_llvm_bridge_cgu_optimize_sanitized(cgu, 2, sans[s], &error), KOVA_LLVM_BRIDGE_OK);
         snprintf(obj_path, sizeof(obj_path), "%s/pir_opt_attrs_s%d.o", directory, s);
         STATUS(kova_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KOVA_LLVM_BRIDGE_OK);
@@ -2443,7 +2988,7 @@ static void test_pir_fmt_unit_enum(const char *directory)
     kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
     char ir_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_fmt_unit_enum.ll");
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "NotFound", strlen("NotFound")));
     CHECK(file_contains(ir_path, "Denied", strlen("Denied")));
@@ -2507,7 +3052,7 @@ static void run_pir_simd_case(const char *directory, const char *name, uint16_t 
     char ir_path[4096], fname[128];
     snprintf(fname, sizeof(fname), "pir_%s.ll", name);
     make_path(ir_path, sizeof(ir_path), directory, fname);
-    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     /* Whole-value alloca bitcast replaces 16x per-lane extractvalue/insertelement scalarization */
     CHECK(file_contains(ir_path, "simd.v2a", strlen("simd.v2a")));
@@ -2527,6 +3072,275 @@ static void test_pir_simd_alloca_cast_and_inbounds(const char *directory)
 {
     run_pir_simd_case(directory, "simd_checked", 0);
     run_pir_simd_case(directory, "simd_inbounds", (uint16_t)(1u << 10));
+}
+
+static void test_pir_layout_trust_boundary(int has_wasm)
+{
+    const kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    const kova_llvm_bridge_pir_options pir_opts = {
+        0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "u2_trust.pir"
+    };
+    kova_llvm_bridge_cgu *cgu = NULL;
+
+    /* Helper macro to locate ptr64 table and footer in serialized blob */
+#define TB_FIND_LAYOUT(BLOB, DIRS, EXT, BODY_END, FOOT, START64, T64, F64) \
+    const test_cbpir_dir *(DIRS) = (const test_cbpir_dir *)((BLOB) + 64); \
+    uint32_t *(EXT) = (uint32_t *)((BLOB) + (DIRS)[10].offset); \
+    const uint64_t (BODY_END) = (DIRS)[10].count - 8u; \
+    uint32_t *(FOOT) = (EXT) + (BODY_END); \
+    const uint32_t (START64) = (FOOT)[5]; \
+    tb_ty_layout *(T64) = (tb_ty_layout *)((EXT) + (START64)); \
+    tb_fld_layout *(F64) = (tb_fld_layout *)((EXT) + (START64) + (DIRS)[2].count * 6u);
+
+    /* 1. P0 #1: Forged primitive size (i64 declared as size=1, align=1) -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "forged_prim");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)f64; (void)s64; (void)body_end;
+        t64[ti64].size = 1u;
+        t64[ti64].align = 1u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "DataLayout mismatch") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 2. P0 #2: Forged enum payload capacity (0 for i64 payload) -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "forged_enum");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t p0 = cb_field(&b, cb_sym(&b, "v"), ti64, 8, 0);
+        uint32_t v0 = cb_variant(&b, cb_sym(&b, "Big"), p0, 1, 0);
+        uint32_t tenum = cb_type(&b, 24 /*ENUM*/, 0, 32, 4, cb_sym(&b, "E"), TB_NONE, TB_NONE, v0, 1);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)f64; (void)s64; (void)body_end;
+        t64[tenum].p0 = 0u;
+        t64[tenum].size = 4u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "enum layout payload capacity") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 3. P0 #2: Forged error-union payload capacity (0 for i64 member) -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "forged_eu");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t m0 = cb_extra(&b, ti64);
+        uint32_t teu = cb_type(&b, 27 /*ERRUNION*/, 0, 0, 4, cb_sym(&b, "ErrU"), TB_NONE, TB_NONE, m0, 1);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)f64; (void)s64; (void)body_end;
+        t64[teu].p0 = 0u;
+        t64[teu].size = 4u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "errunion layout payload capacity") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 4. P0 #3: Forged CBPIR_FLF_TRAP_MESSAGE on ordinary String field -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "forged_trap_msg");
+        uint32_t tstr = cb_type(&b, 18 /*STRING*/, 0, 0, 8, cb_sym(&b, "String"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t f0 = cb_field(&b, cb_sym(&b, "msg"), tstr, 8, 0);
+        uint32_t ts = cb_type(&b, 23 /*STRUCT*/, 0, 0, 8, cb_sym(&b, "Ordinary"), TB_NONE, TB_NONE, f0, 1);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)s64; (void)body_end;
+        f64[t64[ts].p0].flags |= (1u << 1) /*CBPIR_FLF_TRAP_MESSAGE*/;
+        f64[t64[ts].p0].size = 8u;
+        t64[ts].size = 8u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "TRAP_MESSAGE") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 5. P0 #3: Forged CBPIR_FLF_OMITTED_ZST on non-ZST field -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "forged_zst");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t f0 = cb_field(&b, cb_sym(&b, "x"), ti64, 8, 0);
+        uint32_t ts = cb_type(&b, 23 /*STRUCT*/, 4u /*TRANSPARENT*/, 0, 8, cb_sym(&b, "Wrap"), TB_NONE, TB_NONE, f0, 1);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)s64; (void)body_end;
+        f64[t64[ts].p0].flags |= 1u /*CBPIR_FLF_OMITTED_ZST*/;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "OMITTED_ZST") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 6. P1 #4: Swapped field order on @repr(.c) struct with two equal-sized i32 fields -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "swapped_c");
+        uint32_t ti32 = cb_type(&b, 5 /*I32*/, 0, 0, 4, cb_sym(&b, "i32"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t f0 = cb_field(&b, cb_sym(&b, "a"), ti32, 4, 0);
+        cb_field(&b, cb_sym(&b, "b"), ti32, 4, 0);
+        uint32_t ts = cb_type(&b, 23 /*STRUCT*/, 2u /*STRUCT_C*/, 0, 4, cb_sym(&b, "PairC"), TB_NONE, TB_NONE, f0, 2);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)s64; (void)body_end;
+        /* Swap decl_index while keeping aggregate size/align identical (8/4) */
+        f64[t64[ts].p0 + 0].decl_index = 1u;
+        f64[t64[ts].p0 + 1].decl_index = 0u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "fixed-order struct field order violation") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 7. P1 #5: Non-contiguous gap between ptr64 and ptr32 tables -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "gap_trailer");
+        cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        /* Build a new blob with 1 extra padding word inserted between table64 and table32 */
+        const test_cbpir_dir *dirs = (const test_cbpir_dir *)(blob + 64);
+        const uint32_t *orig_ext = (const uint32_t *)(blob + dirs[10].offset);
+        const uint64_t orig_cnt = dirs[10].count;
+        const uint32_t *orig_foot = orig_ext + (orig_cnt - 8u);
+        const uint32_t s32 = orig_foot[6];
+        const uint64_t new_cnt = orig_cnt + 1u;
+        const uint64_t new_sec_bytes = (new_cnt * 4u + 7u) & ~(uint64_t)7u;
+        const uint64_t old_sec_bytes = (orig_cnt * 4u + 7u) & ~(uint64_t)7u;
+        const int64_t delta = (int64_t)new_sec_bytes - (int64_t)old_sec_bytes;
+        const size_t new_sz = (size_t)((int64_t)sz + delta);
+        uint8_t *gapped = calloc(1, new_sz);
+        CHECK(gapped != NULL);
+        memcpy(gapped, blob, (size_t)dirs[10].offset);
+        test_cbpir_header *nhdr = (test_cbpir_header *)gapped;
+        nhdr->total_size = new_sz;
+        test_cbpir_dir *ndirs = (test_cbpir_dir *)(gapped + 64);
+        ndirs[10].count = new_cnt;
+        for (int s = 11; s < 14; ++s) ndirs[s].offset = (uint64_t)((int64_t)ndirs[s].offset + delta);
+        uint32_t *next = (uint32_t *)(gapped + ndirs[10].offset);
+        memcpy(next, orig_ext, (size_t)s32 * 4u);
+        next[s32] = 0u; /* gap word */
+        memcpy(next + s32 + 1u, orig_ext + s32, (size_t)(orig_cnt - s32) * 4u);
+        next[new_cnt - 2u] = s32 + 1u; /* advance start32 past the gap */
+        for (int s = 11; s < 14; ++s) {
+            if (dirs[s].count > 0) {
+                memcpy(gapped + ndirs[s].offset, blob + dirs[s].offset, (size_t)(dirs[s].count * dirs[s].stride));
+            }
+        }
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, gapped, new_sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "non-contiguous type layout tables") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(gapped);
+        free(blob);
+    }
+
+    /* 8. P1 #6: Block operand list referencing into [start64..phys_len) trailer words -> rejected */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "trailer_operand");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t blk = cb_block(&b, 0, 1, 0);
+        uint32_t fn = cb_func(&b, "f", "f", ti64, 0, 0, 0, TB_NONE);
+        b.pods[b.pod_count++] = (test_cbpir_pod){fn, blk, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        b.funcs[fn].pod_index = 0;
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        TB_FIND_LAYOUT(blob, dirs, ext, body_end, foot, s64, t64, f64);
+        (void)ext; (void)body_end; (void)foot; (void)t64; (void)f64;
+        test_cbpir_block *blks = (test_cbpir_block *)(blob + dirs[8].offset);
+        blks[0].insts_start = s64;
+        blks[0].insts_len = 1u;
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "block inst list out of bounds") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 9. P1 #9: Unnamed recursive array cycle -> rejected cleanly without stack overflow */
+    {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "arr_cycle");
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t c2 = cb_const_int(&b, 2, ti64);
+        uint32_t tarr = cb_type(&b, 28 /*ARRAY*/, 0, 0, 8, TB_NONE, ti64, c2, 0, 0);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        const test_cbpir_dir *dirs = (const test_cbpir_dir *)(blob + 64);
+        test_cbpir_type *tys = (test_cbpir_type *)(blob + dirs[2].offset);
+        tys[tarr].first = tarr; /* self-referential unnamed array cycle */
+        cgu = create(&cgu_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+        CHECK(strstr(error.message, "cyclic by-value type detected") != NULL);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+    /* 10. wasm32 / ptr32 layout verification across ptr, isize, String, Slice, ErrUnion, Struct */
+    if (has_wasm) {
+        cbpir_builder b;
+        cb_init(&b);
+        uint32_t pkg = cb_sym(&b, "wasm32_layout");
+        uint32_t tvoid = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t ti64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t tisize = cb_type(&b, 13 /*ISIZE*/, 0, 0, 8, cb_sym(&b, "isize"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t tptr = cb_type(&b, 31 /*PTR*/, 0, 0, 8, cb_sym(&b, "ptr"), ti64, TB_NONE, 0, 0);
+        uint32_t tstr = cb_type(&b, 18 /*STRING*/, 0, 0, 8, cb_sym(&b, "String"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t tsl = cb_type(&b, 29 /*SLICE*/, 0, 0, 8, cb_sym(&b, "slice"), ti64, TB_NONE, 0, 0);
+        uint32_t m0 = cb_extra(&b, ti64);
+        uint32_t teu = cb_type(&b, 27 /*ERRUNION*/, 0, 0, 4, cb_sym(&b, "ErrU"), TB_NONE, TB_NONE, m0, 1);
+        uint32_t f0 = cb_field(&b, cb_sym(&b, "p"), tptr, 0, 0);
+        cb_field(&b, cb_sym(&b, "n"), tisize, 0, 0);
+        cb_field(&b, cb_sym(&b, "v"), ti64, 0, 0);
+        cb_field(&b, cb_sym(&b, "s"), tstr, 0, 0);
+        cb_field(&b, cb_sym(&b, "sl"), tsl, 0, 0);
+        cb_field(&b, cb_sym(&b, "e"), teu, 0, 0);
+        cb_type(&b, 23 /*STRUCT*/, 2u /*STRUCT_C*/, 0, 0, cb_sym(&b, "WasmAgg"), TB_NONE, TB_NONE, f0, 6);
+        cb_func(&b, "noop", "noop", tvoid, 0, 0, 0, TB_NONE);
+        size_t sz = 0;
+        uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+        const kova_llvm_bridge_cgu_options w32_opts = {
+            {KOVA_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 1, NULL
+        };
+        cgu = create(&w32_opts);
+        STATUS(test_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+        kova_llvm_bridge_cgu_destroy(cgu);
+        free(blob);
+    }
+
+#undef TB_FIND_LAYOUT
 }
 
 int main(int argc, char **argv)
@@ -2654,5 +3468,7 @@ int main(int argc, char **argv)
     test_pir_fmt_unit_enum(directory);
     phase("test_pir_simd_alloca_cast_and_inbounds");
     test_pir_simd_alloca_cast_and_inbounds(directory);
+    phase("test_pir_layout_trust_boundary");
+    test_pir_layout_trust_boundary(has_wasm);
     return 0;
 }

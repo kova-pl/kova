@@ -1,0 +1,177 @@
+//! CTJIT-5: Pointer-free versioned wire serialization between `CtBroker` and
+//! `CtWorker`. Zero host pointers and zero struct padding bytes ever cross IPC.
+package ct_jit
+
+import host_abi.{CtStatus, CtValue, CtSpan}
+import std.collections.{Vec}
+
+pub const CT_WIRE_MAGIC: u32 = 0x43544A32 // exact ASCII bytes "CTJ2"
+pub const CT_WIRE_VERSION_V2: u32 = 2
+pub const CT_WIRE_HEADER_BYTES: i64 = 16
+pub const CT_WIRE_MAX_PAYLOAD_BYTES: i64 = 4194304
+
+pub const CT_MSG_INVOKE_REQ: u32 = 1
+pub const CT_MSG_INVOKE_RESP: u32 = 2
+pub const CT_MSG_CANCEL: u32 = 3
+pub const CT_MSG_PING: u32 = 4
+pub const CT_MSG_PONG: u32 = 5
+
+pub enum CtProtocolErr {
+    Truncated,
+    BadMagic,
+    VersionMismatch,
+    PayloadTooLarge,
+    UnexpectedKind,
+}
+
+/// Pointer-free invocation request transmitted from broker to worker.
+pub struct CtWireInvokeRequest {
+    pub invocation_id: u64,
+    pub revision_id: u64,
+    pub invocation_kind: u32,
+    pub depth_budget: u32,
+    pub capabilities_mask: u64,
+    pub fuel_budget: u64,
+    pub arena_budget_bytes: u64,
+    pub fn_logic_digest: u64,
+    pub args_digest: u64,
+}
+
+/// Pointer-free invocation response transmitted from worker to broker.
+pub struct CtWireInvokeResponse {
+    pub invocation_id: u64,
+    pub status: CtStatus,
+    pub emitted_tokens: u32,
+    pub value: CtValue,
+    pub primary_span: CtSpan,
+    pub fuel_used: u64,
+    pub read_set_digest: u64,
+}
+
+fn wire_push_u32(mut out: Vec[u8], v: u32) -> void {
+    out.push(builtin.lossy_to[u8](v & 0xFF))
+    out.push(builtin.lossy_to[u8]((v >> 8) & 0xFF))
+    out.push(builtin.lossy_to[u8]((v >> 16) & 0xFF))
+    out.push(builtin.lossy_to[u8]((v >> 24) & 0xFF))
+}
+
+fn wire_push_u64(mut out: Vec[u8], v: u64) -> void {
+    wire_push_u32(out, builtin.lossy_to[u32](v & 0xFFFFFFFF))
+    wire_push_u32(out, builtin.lossy_to[u32](v >> 32))
+}
+
+fn wire_read_u32(buf: Vec[u8], off: i64) -> u32 {
+    let b0 = builtin.to[u32](buf[off])
+    let b1 = builtin.to[u32](buf[off + 1])
+    let b2 = builtin.to[u32](buf[off + 2])
+    let b3 = builtin.to[u32](buf[off + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn wire_read_u64(buf: Vec[u8], off: i64) -> u64 {
+    let lo = builtin.to[u64](wire_read_u32(buf, off))
+    let hi = builtin.to[u64](wire_read_u32(buf, off + 4))
+    return lo | (hi << 32)
+}
+
+fn wire_push_header(mut out: Vec[u8], msg_kind: u32, payload_len: u32) -> void {
+    // Exact ASCII bytes "CTJ2" = [0x43, 0x54, 0x4A, 0x32]
+    out.push(0x43)
+    out.push(0x54)
+    out.push(0x4A)
+    out.push(0x32)
+    wire_push_u32(out, CT_WIRE_VERSION_V2)
+    wire_push_u32(out, msg_kind)
+    wire_push_u32(out, payload_len)
+}
+
+fn wire_check_header(buf: Vec[u8], expected_kind: u32, expected_payload_len: i64) -> Result[void, CtProtocolErr] {
+    if buf.len() < CT_WIRE_HEADER_BYTES { return Err(CtProtocolErr.Truncated) }
+    if buf[0] != 0x43 || buf[1] != 0x54 || buf[2] != 0x4A || buf[3] != 0x32 {
+        return Err(CtProtocolErr.BadMagic)
+    }
+    if wire_read_u32(buf, 4) != CT_WIRE_VERSION_V2 { return Err(CtProtocolErr.VersionMismatch) }
+    if wire_read_u32(buf, 8) != expected_kind { return Err(CtProtocolErr.UnexpectedKind) }
+    let plen = builtin.to[i64](wire_read_u32(buf, 12))
+    if plen > CT_WIRE_MAX_PAYLOAD_BYTES { return Err(CtProtocolErr.PayloadTooLarge) }
+    if plen != expected_payload_len || buf.len() < CT_WIRE_HEADER_BYTES + plen {
+        return Err(CtProtocolErr.Truncated)
+    }
+    return Ok(())
+}
+
+// Payload size = 8 + 8 + 4 + 4 + 8 + 8 + 8 + 8 + 8 = 64 bytes
+const WIRE_INVOKE_REQ_BYTES: i64 = 64
+
+pub fn ct_wire_encode_invoke_req(req: CtWireInvokeRequest) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(CT_WIRE_HEADER_BYTES + WIRE_INVOKE_REQ_BYTES)
+    wire_push_header(out, CT_MSG_INVOKE_REQ, builtin.lossy_to[u32](WIRE_INVOKE_REQ_BYTES))
+    wire_push_u64(out, req.invocation_id)
+    wire_push_u64(out, req.revision_id)
+    wire_push_u32(out, req.invocation_kind)
+    wire_push_u32(out, req.depth_budget)
+    wire_push_u64(out, req.capabilities_mask)
+    wire_push_u64(out, req.fuel_budget)
+    wire_push_u64(out, req.arena_budget_bytes)
+    wire_push_u64(out, req.fn_logic_digest)
+    wire_push_u64(out, req.args_digest)
+    return out
+}
+
+pub fn ct_wire_decode_invoke_req(buf: Vec[u8]) -> Result[CtWireInvokeRequest, CtProtocolErr] {
+    wire_check_header(buf, CT_MSG_INVOKE_REQ, WIRE_INVOKE_REQ_BYTES)?
+    let b = CT_WIRE_HEADER_BYTES
+    return Ok(CtWireInvokeRequest {
+        invocation_id: wire_read_u64(buf, b),
+        revision_id: wire_read_u64(buf, b + 8),
+        invocation_kind: wire_read_u32(buf, b + 16),
+        depth_budget: wire_read_u32(buf, b + 20),
+        capabilities_mask: wire_read_u64(buf, b + 24),
+        fuel_budget: wire_read_u64(buf, b + 32),
+        arena_budget_bytes: wire_read_u64(buf, b + 40),
+        fn_logic_digest: wire_read_u64(buf, b + 48),
+        args_digest: wire_read_u64(buf, b + 56),
+    })
+}
+
+// Payload size = 8 + 4 + 4 + 24 + 8 + 8 + 8 = 64 bytes
+const WIRE_INVOKE_RESP_BYTES: i64 = 64
+
+pub fn ct_wire_encode_invoke_resp(resp: CtWireInvokeResponse) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(CT_WIRE_HEADER_BYTES + WIRE_INVOKE_RESP_BYTES)
+    wire_push_header(out, CT_MSG_INVOKE_RESP, builtin.lossy_to[u32](WIRE_INVOKE_RESP_BYTES))
+    wire_push_u64(out, resp.invocation_id)
+    wire_push_u32(out, resp.status.code)
+    wire_push_u32(out, resp.emitted_tokens)
+    wire_push_u32(out, resp.value.tag)
+    wire_push_u32(out, resp.value.flags)
+    wire_push_u64(out, resp.value.payload_lo)
+    wire_push_u64(out, resp.value.payload_hi)
+    wire_push_u32(out, resp.primary_span.offset)
+    wire_push_u32(out, resp.primary_span.len)
+    wire_push_u64(out, resp.fuel_used)
+    wire_push_u64(out, resp.read_set_digest)
+    return out
+}
+
+pub fn ct_wire_decode_invoke_resp(buf: Vec[u8]) -> Result[CtWireInvokeResponse, CtProtocolErr] {
+    wire_check_header(buf, CT_MSG_INVOKE_RESP, WIRE_INVOKE_RESP_BYTES)?
+    let b = CT_WIRE_HEADER_BYTES
+    return Ok(CtWireInvokeResponse {
+        invocation_id: wire_read_u64(buf, b),
+        status: CtStatus.from_code(wire_read_u32(buf, b + 8)),
+        emitted_tokens: wire_read_u32(buf, b + 12),
+        value: CtValue {
+            tag: wire_read_u32(buf, b + 16),
+            flags: wire_read_u32(buf, b + 20),
+            payload_lo: wire_read_u64(buf, b + 24),
+            payload_hi: wire_read_u64(buf, b + 32),
+        },
+        primary_span: CtSpan {
+            offset: wire_read_u32(buf, b + 40),
+            len: wire_read_u32(buf, b + 44),
+        },
+        fuel_used: wire_read_u64(buf, b + 48),
+        read_set_digest: wire_read_u64(buf, b + 56),
+    })
+}

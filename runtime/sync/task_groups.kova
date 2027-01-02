@@ -1,11 +1,10 @@
 // Structured and detached groups share admission and drain accounting.
 package rt.sync.task_groups
 
-import rt.sync.obs.{kova_obs_enabled, kova_obs_owner, kova_obs_generation, kova_obs_cancel, kova_obs_drain}
+import rt.sync.obs.{obs_episode, obs_operation, kova_obs_enabled, kova_obs_owner, kova_obs_generation, kova_obs_cancel, kova_obs_drain}
 import rt.sync.blocking.{WAITER_OBSERVER, WaitApply, WaitRegister, NotifyCancel, empty_waiter, initialize_waiter,
                          register_waiter, wait_blocking, wait_resource, wait_arm_stackless,
-                         wait_limits, keel_task_is_canceled,
-                         keel_carrier_may_freeze, keel_coro_pin_freeze, keel_coro_unpin_freeze}
+                         wait_limits, keel_task_is_canceled}
 import rt.sync.cancel_layout.{kova_cancel_deadline}
 import rt.sync.cancel_owner.{kova_cancel_create_owned, kova_cancel_owner_release}
 import rt.sync.cancel_registry.{kova_cancel_attach, kova_cancel_detach, kova_cancel_is_canceled, kova_cancel_trigger}
@@ -62,7 +61,6 @@ const CHILD_SUBSCRIPTION: usize = 24
 const CANCEL_OWNER: usize = 152
 const SCOPE_GUARD_SCOPE: usize = 32
 const SCOPE_GUARD_STATUS: usize = 40
-const SCOPE_GUARD_PINNED: usize = 44
 const FRAME_DOMAIN: usize = 8
 const FRAME_MEMORY: usize = 16
 const FRAME_CANCEL: usize = 24
@@ -156,6 +154,7 @@ fn group_release_failures(group: usize) {
 
 fn group_destroy(group: usize) {
     if read[u64](group + KOVA_OBS_PARENT) != 0 { kova_cancel_detach(group + KOVA_OBS_SUB) }
+    unsafe { obs_episode(0x1113, read[u64](group + KOVA_OBS_GEN), read[u64](group + KOVA_OBS_PARENT), 0, 0, 1) }
     group_release_failures(group)
     unsafe { keel_os_mutex_delete(read[*mut void](group)) }
     kova_cancel_owner_release(read[usize](read[usize](group + GROUP_CANCEL) + CANCEL_OWNER))
@@ -174,10 +173,20 @@ fn capture_group_ledger(group: usize) -> usize {
     return if read[bool](group + GROUP_DETACHED) { 0 } else { unsafe { keel_mem_ledger_retain_current() } }
 }
 
+fn child_join(group: usize, task: u64) {
+    let gen = read[u64](group + KOVA_OBS_GEN)
+    if gen == 0 || task == 0 { return }
+    unsafe {
+        obs_episode(0x1113, gen, task, 0, 0, 2)
+        obs_operation(0x111a, gen, task, task, gen, 0, 0, 0, 0)
+    }
+}
+
 fn child_exited(child: usize, stage: i32) {
     if stage != SWITCH_AFTER_RETURN { unsafe { abort() } }
     let state = read[GroupChild](child)
     if state.ledger != 0 { unsafe { keel_mem_ledger_release(state.ledger) } }
+    child_join(state.group, state.arg as u64)
     unsafe { free(child) }
     group_release(state.group)
 }
@@ -246,6 +255,8 @@ fn run_group_child(child: usize) {
     write[u64](frame + FRAME_DEADLINE, 0)
     write[usize](frame + FRAME_LEDGER, prev_ledger)
 
+    // The child argument is consumed. Carry only the task lease across the switch.
+    write[usize](child + 16, builtin.lossy_to[usize](kova_obs_owner()))
     // The observer drops the last ownership on the scheduler's stack.
     let observer: GroupObserver = |arg: usize, stage: i32| { child_exited(arg, stage) }
     unsafe { keel_carrier_set_switch_observer(observer, child) }
@@ -351,6 +362,7 @@ fn group_drained(waiter: usize) -> i32 {
     return if read[usize](group + GROUP_ACTIVE) == 0 { WAIT_READY } else { WAIT_PENDING }
 }
 
+@export("kova_vscope_close")
 fn group_close(group: usize) -> bool {
     source_lock(group)
     write[bool](group + GROUP_CLOSING, true)
@@ -517,16 +529,12 @@ fn guard_cleanup(guard: usize, reason: i32) {
     write[i32](guard + SCOPE_GUARD_STATUS, joined)
     group_destroy(scope)
     write[usize](guard + SCOPE_GUARD_SCOPE, 0)
-    if read[bool](guard + SCOPE_GUARD_PINNED) { unsafe { keel_coro_unpin_freeze() } }
 }
 
 fn guard_enter(guard: usize, scope: usize) -> bool {
     write[TaskScopeGuard](guard, TaskScopeGuard { cleanup: [0; 4], scope: scope, result: 0, pinned: false })
     if scope == 0 { return false }
     // An admitted child can borrow an address from the owner's stack.
-    let pin = unsafe { keel_carrier_may_freeze() }
-    write[bool](guard + SCOPE_GUARD_PINNED, pin)
-    if pin { unsafe { keel_coro_pin_freeze() } }
     let cleanup: GroupObserver = |arg: usize, reason: i32| { guard_cleanup(arg, reason) }
     unsafe { keel_cleanup_push(guard, CLEANUP_TASK_SCOPE, cleanup, guard) }
     return true
@@ -642,6 +650,7 @@ fn vscope_finish_sl_child(group: usize, status: i32) {
         source_unlock(group)
         if fail_fast { kova_cancel_trigger(cancel, 0) }
     }
+    child_join(group, kova_obs_owner())
     group_release(group)
 }
 

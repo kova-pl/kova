@@ -1,0 +1,138 @@
+package stage1.obs_operation_dictionary
+
+import stage1.build_dag_json
+import stage1.storage.bytes.{DomainBytes, domain_sha256}
+import stage1.storage.vec.{DomainVec}
+
+pub struct OperationDescriptor {
+    pub operation_id: u32,
+    pub function_name: String,
+    pub dependencies: String,
+    pub package_name: String,
+    pub function_key: String,
+    pub site_key: String,
+    pub vc_key: String,
+    pub fact_id: String,
+    pub operation_kind: String,
+    pub fact_kind: String,
+    pub operand_identity: String,
+    pub type_identity: String,
+    pub bit_width: u32,
+    pub signedness: bool,
+    pub source_digest: String,
+    pub dependency_digest: String,
+    pub proof_receipt: String,
+    pub build_id: String,
+    pub code_epoch: u64,
+}
+
+
+// SiteKey.format includes the expression/statement namespace and concrete
+// function. Keep the link name separately for conservative remapping on edits.
+pub fn operation_less(a: OperationDescriptor, b: OperationDescriptor) -> bool {
+    if a.site_key == b.site_key { return build_less(a.vc_key, b.vc_key) }
+    return build_less(a.site_key, b.site_key)
+}
+
+pub fn operation_json(d: OperationDescriptor) -> String {
+    return "{" +
+        "\"bit_width\":" + f"{d.bit_width}" +
+        ",\"build_id\":" + build_quote(d.build_id) +
+        ",\"code_epoch\":" + f"{d.code_epoch}" +
+        ",\"dependencies\":" + d.dependencies +
+        ",\"dependency_digest\":" + build_quote(d.dependency_digest) +
+        ",\"fact_id\":" + build_quote(d.fact_id) +
+        ",\"fact_kind\":" + build_quote(d.fact_kind) +
+        ",\"function_key\":" + build_quote(d.function_key) +
+        ",\"function_name\":" + build_quote(d.function_name) +
+        ",\"operand_identity\":" + build_quote(d.operand_identity) +
+        ",\"operation_id\":" + f"{d.operation_id}" +
+        ",\"operation_kind\":" + build_quote(d.operation_kind) +
+        ",\"package_name\":" + build_quote(d.package_name) +
+        ",\"proof_receipt\":" + build_quote(d.proof_receipt) +
+        ",\"signedness\":" + f"{d.signedness}" +
+        ",\"site_key\":" + build_quote(d.site_key) +
+        ",\"source_digest\":" + build_quote(d.source_digest) +
+        ",\"type_identity\":" + build_quote(d.type_identity) +
+        ",\"vc_key\":" + build_quote(d.vc_key) +
+        "}"
+}
+
+// Assign once over the entire build, before partitioning by package.
+// Preserves caller-assigned stable non-zero `operation_id`s so subtractive
+// quarantine never renumbers surviving operations.
+pub fn operation_rows(items: DomainVec[OperationDescriptor]) -> Result[DomainVec[String], String] {
+    if items.len() > 1000000 { return Err("too many proof operations") }
+    items.sort_by(operation_less)
+    let rows = DomainVec[String].new()
+    let mut prior = ""
+    let mut any_assigned = false
+    let mut any_unassigned = false
+    for item in items {
+        if item.operation_id > 0 { any_assigned = true } else { any_unassigned = true }
+    }
+    if any_assigned && any_unassigned {
+        rows.drop()
+        return Err("mixed assigned and unassigned operation IDs")
+    }
+    for i in 0..items.len() {
+        let mut d = items.index_get(i)
+        if d.site_key == prior || d.vc_key == "" || d.build_id == "" || d.proof_receipt == "" {
+            rows.drop()
+            return Err("ambiguous or incomplete proof identity")
+        }
+        prior = d.site_key
+        if !any_assigned {
+            d.operation_id = builtin.lossy_to[u32](i + 1)
+            let _ = items.set(i, d)
+        } else {
+            // Reject duplicate pre-assigned operation IDs.
+            let mut j: i64 = 0
+            while j < i {
+                if items.index_get(j).operation_id == d.operation_id {
+                    rows.drop()
+                    return Err("duplicate operation_id in operation dictionary")
+                }
+                j += 1
+            }
+        }
+        rows.push(operation_json(d))
+    }
+    return Ok(rows)
+}
+
+fn kop_word(out: DomainBytes, value: i64) -> Result[void, String] {
+    let mut n = value
+    for _ in 0..4 {
+        out.push_byte(builtin.lossy_to[u8](n & 255)) catch { return Err("KOP3 word") }
+        n = n >> 8
+    }
+    return Ok(void)
+}
+
+// Compare an embedded section byte-for-byte with this encoding of the
+// verifier-owned sidecar. Never deserialize proof authority from a capture.
+pub fn kop3_encode(rows: DomainVec[String], limit: i64) -> Result[DomainBytes, String] {
+    if limit < 48 || limit > 536870912 || rows.len() > 1000000 { return Err("KOP3 budget") }
+    let payload = DomainBytes.new()
+    defer payload.drop()
+    for row in rows {
+        if row.len() > 16384 || payload.len() + row.len() + 52 > limit ||
+            build_canonical_json(row)? != row { return Err("invalid KOP3 row") }
+        kop_word(payload, row.len())?
+        payload.append_str(row) catch { return Err("KOP3 payload") }
+    }
+    let digest = domain_sha256(payload) ?? { return Err("KOP3 digest") }
+    defer digest.drop()
+    let out = DomainBytes.new()
+    let mut done = false
+    defer { if !done { out.drop() } }
+    out.append_str("KOP3") catch { return Err("KOP3 header") }
+    kop_word(out, 0x00300001)?
+    kop_word(out, rows.len())?
+    kop_word(out, payload.len())?
+    out.append_bytes(digest) catch { return Err("KOP3 digest") }
+    out.append_bytes(payload) catch { return Err("KOP3 payload") }
+    done = true
+    return Ok(out)
+}

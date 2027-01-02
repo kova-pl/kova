@@ -1,0 +1,149 @@
+// The resolver provides identities. Certificates provide conditional claims.
+// Only the compiler's proof service may attest a successful solver run.
+package stage1.verify.proof_registry
+
+import stage1.verify.proof_encap
+import stage1.verify.proof_store.{valid_digest}
+import stage1.verify.semantic_closure.{semantic_field}
+import stage1.verify.semantic_hir.{ComponentPlan, assumption_digest}
+import stage1.storage.vec.{DomainVec}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex}
+
+pub enum CertificateUse { ReportOnly, SolveReuse, Optimization }
+
+pub struct CertificateBinding {
+    pub concrete_fn_id: String,
+    pub function_key: String,
+    pub theorem_digest: String,
+    pub contract_digest: String,
+    pub implementation_digest: String,
+    pub assumption_digest: String,
+    pub outcome_set_digest: String,
+    pub coverage_digest: String,
+    pub context_digest: String,
+    pub provider_key: String,
+}
+
+pub struct CertificateEvaluation {
+    pub decision: CertDecision,
+    pub cache_reusable: bool,
+    pub optimization_authority: bool,
+    pub reason: String,
+}
+
+// Local lookup partition. The sealed evidence codecs also bind the full environment.
+pub fn context_key(ctx: ContextDigest) -> String {
+    return blake3_hex(semantic_field(ctx.toolchain_version) + semantic_field(ctx.proof_format) +
+        semantic_field(ctx.target_triple) + semantic_field(ctx.semantics_version) + semantic_field(ctx.solver_id))
+}
+
+// Acceptance has the certificate and resolver graph, but no component plan.
+// Bind the identity used for authority as well as the solved obligations.
+pub fn theorem_digest(b: CertificateBinding) -> String {
+    return blake3_hex(semantic_field("kova.fv053.theorem.v2") + semantic_field(b.concrete_fn_id) +
+        semantic_field(b.provider_key) + semantic_field(b.implementation_digest) + semantic_field(b.function_key) +
+        semantic_field(b.contract_digest) + semantic_field(b.assumption_digest) + semantic_field(b.outcome_set_digest) +
+        semantic_field(b.coverage_digest) + semantic_field(b.context_digest))
+}
+
+pub fn certificate_binding(plan: ComponentPlan, ctx: ContextDigest, key: String,
+                           outcomes: String, coverage: String) -> CertificateBinding {
+    let mut b = CertificateBinding { concrete_fn_id: plan.subject, function_key: key, theorem_digest: "",
+        contract_digest: plan.identity.contract_digest, implementation_digest: plan.implementation,
+        assumption_digest: plan.assumptions, outcome_set_digest: outcomes, coverage_digest: coverage,
+        context_digest: context_key(ctx), provider_key: plan.identity.key() }
+    b.theorem_digest = theorem_digest(b)
+    return b
+}
+
+fn dependency_digest(deps: Vec[LogicalDependency]) -> String {
+    let items = deps.as_slice()
+    for i in 0..items.len() {
+        let dep = items[i]
+        if !valid_digest(dep.contract_digest) || dep.package_id == "" || dep.module_id == "" { return "" }
+    }
+    return assumption_digest(items)
+}
+
+fn valid_binding(b: CertificateBinding) -> bool {
+    return valid_digest(b.function_key) && valid_digest(b.contract_digest) && valid_digest(b.implementation_digest) &&
+        valid_digest(b.assumption_digest) && valid_digest(b.coverage_digest) && valid_digest(b.outcome_set_digest) &&
+        valid_digest(b.concrete_fn_id) && b.provider_key != "" &&
+        b.theorem_digest == theorem_digest(b)
+}
+
+pub fn evaluate_certificate(cert: ProofCertificate, binding: CertificateBinding,
+                            graph: ResolvedPackageGraph, use_kind: CertificateUse) -> CertificateEvaluation {
+    let mut decision = accept_proof_certificate(cert, graph)
+    if !valid_binding(binding) || binding.theorem_digest != cert.theorem_digest ||
+       binding.assumption_digest != dependency_digest(cert.assumptions) {
+        decision = CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+    } else if binding.context_digest != context_key(cert.verification_context) || graph.context.solver_id == "" {
+        decision = CertDecision.Invalidated(InvalidationReason.ContextMismatch)
+    }
+    let mut authority = false
+    if let CertificateUse.Optimization = use_kind {
+        if let Some(resolved) = graph.resolved_impls.get(binding.provider_key) {
+            authority = is_accepted(decision) && cert.bounds.unbounded &&
+                resolved[0] == binding.implementation_digest
+        }
+    }
+    return CertificateEvaluation { decision: decision, cache_reusable: is_cached_proof_reusable(decision),
+        optimization_authority: authority, reason: decision_to_string(decision) }
+}
+
+pub fn resolve_components(mut graph: ResolvedPackageGraph, plans: DomainVec[ComponentPlan]) -> Result[void, String] {
+    for plan in plans {
+        if !plan.complete || plan.imported_contract { continue }
+        let dep = plan.identity
+        if !valid_digest(plan.implementation) || !valid_digest(dep.contract_digest) ||
+           dep.package_id == "" || dep.module_id == "" { return Err("unresolved implementation") }
+        if graph.resolved_impls.contains(dep.key()) { return Err("duplicate provider identity") }
+        graph.resolve_package_impl(dep.package_id, dep.module_id, plan.implementation)
+    }
+    return Ok(void)
+}
+
+fn dependencies(plan: ComponentPlan) -> Vec[LogicalDependency] {
+    let mut deps = Vec[LogicalDependency].with_capacity(plan.dependencies.len())
+    for dep in plan.dependencies { deps.push(dep) }
+    return move deps
+}
+
+fn matches_plan(plan: ComponentPlan, binding: CertificateBinding, environment: ContextDigest) -> bool {
+    let ctx = context_key(environment)
+    let name = provider_key(plan.identity.package_id, plan.identity.module_id)
+    if !valid_binding(binding) || binding.concrete_fn_id != plan.subject { return false }
+    if environment.solver_id == "" || ctx != binding.context_digest { return false }
+    if name != binding.provider_key || binding.contract_digest != plan.identity.contract_digest { return false }
+    return plan.complete && binding.assumption_digest == plan.assumptions &&
+        binding.implementation_digest == plan.implementation
+}
+
+// Issuance does not insert or attest anything. Even a correctly encoded
+// certificate must be matched against independently recorded solver evidence.
+pub fn issue_provider_certificate(plan: ComponentPlan, binding: CertificateBinding,
+        environment: ContextDigest, bounds: VerificationBounds) -> Result[ProviderCertificate, String] {
+    let deps = dependencies(plan)
+    if !matches_plan(plan, binding, environment) { return Err("binding mismatch") }
+    if !bounds.is_valid() { return Err("bounds invalid") }
+    if dependency_digest(deps) != binding.assumption_digest { return Err("invalid provider binding") }
+    let evidence = compute_provider_evidence_digest(binding.contract_digest, binding.implementation_digest,
+        deps, environment, bounds, SolverStatus.Proved)
+    return Ok(ProviderCertificate { package_id: plan.identity.package_id, module_id: plan.identity.module_id,
+        contract_digest: binding.contract_digest, implementation_digest: binding.implementation_digest,
+        refinement_evidence_digest: evidence, verification_context: environment, bounds: bounds,
+        solver_status: SolverStatus.Proved, discharged: true, dependencies: move deps })
+}
+
+pub fn issue_client_certificate(plan: ComponentPlan, binding: CertificateBinding,
+        environment: ContextDigest, bounds: VerificationBounds) -> Result[ProofCertificate, String] {
+    let deps = dependencies(plan)
+    if !matches_plan(plan, binding, environment) { return Err("binding mismatch") }
+    if !bounds.is_valid() { return Err("bounds invalid") }
+    if dependency_digest(deps) != binding.assumption_digest { return Err("invalid client binding") }
+    let evidence = compute_client_evidence_digest(binding.theorem_digest, deps, environment, bounds, SolverStatus.Proved)
+    return Ok(ProofCertificate { theorem_digest: binding.theorem_digest, assumptions: move deps,
+        verification_context: environment, bounds: bounds, solver_status: SolverStatus.Proved, evidence_digest: evidence })
+}

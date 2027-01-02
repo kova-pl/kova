@@ -12,7 +12,8 @@ import std.encoding.{hex_decode}
 const DEFLATE_FAST_BITS: i64 = 9
 const DEFLATE_FAST_SIZE: i64 = 512
 const DEFLATE_FAST_MASK: u64 = 511
-const DEFLATE_FAST_OFFSET: i64 = 16 + 320
+const DEFLATE_MAX_FAST_SYMBOLS: i64 = 320
+const DEFLATE_FAST_OFFSET: i64 = 16 + DEFLATE_MAX_FAST_SYMBOLS
 
 // LSB-first bitstream reader shared by sibling codecs in std.compress.
 struct DeflateBitReader {
@@ -139,8 +140,10 @@ impl DeflateFastBitReader {
     }
 }
 
-// Canonical Huffman decoding table: counts[1..15], sorted symbols[16..336),
-// and a 9-bit flat primary lookup table at [336..848) packing (sym << 4) | len.
+// Canonical Huffman decoding table: counts[1..15], sorted symbols[16..16+active),
+// and (for `build` with count <= DEFLATE_MAX_FAST_SYMBOLS) a 9-bit flat primary
+// lookup table at [DEFLATE_FAST_OFFSET..DEFLATE_FAST_OFFSET+DEFLATE_FAST_SIZE)
+// packing (sym << 4) | len.
 @unique
 struct DeflateHuffmanTree {
     table: Vec[i64],
@@ -151,15 +154,13 @@ impl DeflateHuffmanTree {
         return Ok(DeflateHuffmanTree { table: vec_i64_zeros(DEFLATE_FAST_OFFSET + DEFLATE_FAST_SIZE)? })
     }
 
-    fn build(mut self, mut lengths: Vec[i64], start: i64, count: i64, strict_full: bool) -> Result[void, CompressErr] {
+    fn build_canonical(mut self, mut lengths: Vec[i64], start: i64, count: i64, strict_full: bool) -> Result[void, CompressErr] {
+        if count < 0 || start < 0 || start + count > lengths.len() || 16 + count > self.table.len() {
+            return Err(CompressErr.Malformed)
+        }
         let mut i = 0
         while i < 16 {
             self.table[i] = 0
-            i += 1
-        }
-        i = 0
-        while i < DEFLATE_FAST_SIZE {
-            self.table[DEFLATE_FAST_OFFSET + i] = 0
             i += 1
         }
         i = 0
@@ -206,9 +207,22 @@ impl DeflateHuffmanTree {
                 return Err(CompressErr.Malformed)
             }
         }
+        return Ok(void)
+    }
+
+    fn build(mut self, mut lengths: Vec[i64], start: i64, count: i64, strict_full: bool) -> Result[void, CompressErr] {
+        if count > DEFLATE_MAX_FAST_SYMBOLS || self.table.len() < DEFLATE_FAST_OFFSET + DEFLATE_FAST_SIZE {
+            return Err(CompressErr.Malformed)
+        }
+        self.build_canonical(mut lengths, start, count, strict_full)?
+        let mut i = 0
+        while i < DEFLATE_FAST_SIZE {
+            self.table[DEFLATE_FAST_OFFSET + i] = 0
+            i += 1
+        }
         let mut code = 0
         let mut idx = 16
-        bits = 1
+        let mut bits = 1
         while bits <= DEFLATE_FAST_BITS {
             let cnt = self.table[bits]
             let mut k = 0
@@ -259,7 +273,7 @@ impl DeflateHuffmanTree {
         return Err(CompressErr.Malformed)
     }
 
-    fn decode_symbol_fast(self, mut reader: DeflateFastBitReader) -> Result[(DeflateFastBitReader, i64), CompressErr] {
+    fn decode_symbol_fast(self, mut reader: DeflateFastBitReader) -> Result[i64, CompressErr] {
         if reader.bits_avail < 15 {
             reader.refill()
         }
@@ -271,7 +285,7 @@ impl DeflateHuffmanTree {
                 if bit_len <= reader.bits_avail {
                     reader.bitbuf = reader.bitbuf >> builtin.lossy_to[u64](bit_len)
                     reader.bits_avail -= bit_len
-                    return Ok((reader, entry >> 4))
+                    return Ok(entry >> 4)
                 }
             }
         }
@@ -285,7 +299,7 @@ impl DeflateHuffmanTree {
             let count = self.table[bits]
             if code < first + count {
                 let sym = self.table[index + code - first]
-                return Ok((reader, sym))
+                return Ok(sym)
             }
             first = (first + count) * 2
             index += count
@@ -376,7 +390,7 @@ fn deflate_build_dynamic(
     mut lit: DeflateHuffmanTree,
     mut dist: DeflateHuffmanTree,
     mut lengths: Vec[i64],
-) -> Result[DeflateFastBitReader, CompressErr] {
+) -> Result[void, CompressErr] {
     let hlit = (reader.take(5)?) + 257
     let hdist = (reader.take(5)?) + 1
     let hclen = (reader.take(4)?) + 4
@@ -400,8 +414,7 @@ fn deflate_build_dynamic(
     lengths.clear()
     let total = hlit + hdist
     while lengths.len() < total {
-        let (r2, sym) = lit.decode_symbol_fast(reader)?
-        reader = r2
+        let sym = lit.decode_symbol_fast(mut reader)?
         if sym < 16 {
             push_i64(mut lengths, sym)?
         } else {
@@ -435,7 +448,7 @@ fn deflate_build_dynamic(
     }
     lit.build(mut lengths, 0, hlit, false)?
     dist.build(mut lengths, hlit, hdist, false)?
-    return Ok(reader)
+    return Ok(())
 }
 
 // Inflates a single RFC 1951 stream starting at `start_byte` up to `end_byte`,
@@ -485,11 +498,10 @@ pub fn deflate_decompress_stream_at(
             if btype == 1 {
                 deflate_build_fixed(mut lit, mut dist, mut lengths)?
             } else {
-                reader = deflate_build_dynamic(reader, mut lit, mut dist, mut lengths)?
+                deflate_build_dynamic(mut reader, mut lit, mut dist, mut lengths)?
             }
             while true {
-                let (r2, code) = lit.decode_symbol_fast(reader)?
-                reader = r2
+                let code = lit.decode_symbol_fast(mut reader)?
                 if code == 256 {
                     break
                 }
@@ -503,8 +515,7 @@ pub fn deflate_decompress_stream_at(
                     }
                     let lidx = code - 257
                     let length = deflate_length_base(lidx) + (reader.take(deflate_length_extra(lidx))?)
-                    let (r3, dcode) = dist.decode_symbol_fast(reader)?
-                    reader = r3
+                    let dcode = dist.decode_symbol_fast(mut reader)?
                     if dcode > 29 {
                         return Err(CompressErr.Malformed)
                     }
@@ -1360,5 +1371,66 @@ impl Drop for DeflateCodec {
         if builtin.addr(self.handle) != 0 {
             unsafe { kova_deflate_codec_free(self.handle) }
         }
+    }
+}
+
+@test("DeflateHuffmanTree.build rejects alphabets exceeding 9-bit fast-table limit while build_canonical preserves high ranks")
+fn test_deflate_huffman_fast_limit_and_canonical_large_alphabet() -> void {
+    let mut tree = DeflateHuffmanTree.new() catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer tree.drop()
+
+    // 513 active symbols: 511 of length 9 + 2 of length 10 (Kraft sum == 1).
+    let mut lengths = vec_i64_zeros(513) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer lengths.drop()
+    let mut i = 0
+    while i < 511 {
+        set_i64(lengths.as_mut_slice(), i, 9)
+        i += 1
+    }
+    set_i64(lengths.as_mut_slice(), 511, 10)
+    set_i64(lengths.as_mut_slice(), 512, 10)
+
+    // Fast-table build() must reject count > DEFLATE_MAX_FAST_SYMBOLS (320).
+    let fast_res = tree.build(mut lengths, 0, 513, true)
+    match fast_res {
+        Ok(_) => assert_eq(0, 1),
+        Err(CompressErr.Malformed) => {},
+        Err(_) => assert_eq(0, 1),
+    }
+
+    // Boundary check at count = 321 (DEFLATE_MAX_FAST_SYMBOLS + 1).
+    let boundary_res = tree.build(mut lengths, 0, 321, false)
+    match boundary_res {
+        Ok(_) => assert_eq(0, 1),
+        Err(CompressErr.Malformed) => {},
+        Err(_) => assert_eq(0, 1),
+    }
+
+    // build_canonical() accepts large alphabets and keeps rank >= 320 slots intact.
+    let canon_res = tree.build_canonical(mut lengths, 0, 513, true)
+    match canon_res {
+        Ok(_) => {},
+        Err(_) => assert_eq(0, 1),
+    }
+    assert_eq(tree.table[16 + 320], 320)
+    assert_eq(tree.table[16 + 511], 511)
+    assert_eq(tree.table[16 + 512], 512)
+
+    // build_canonical() rejects invalid slice bounds.
+    let bad_neg = tree.build_canonical(mut lengths, -1, 1, true)
+    match bad_neg {
+        Err(CompressErr.Malformed) => {},
+        _ => assert_eq(0, 1),
+    }
+    let bad_oob = tree.build_canonical(mut lengths, 500, 20, true)
+    match bad_oob {
+        Err(CompressErr.Malformed) => {},
+        _ => assert_eq(0, 1),
     }
 }

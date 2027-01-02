@@ -1,147 +1,118 @@
-package compiler_opt
+//! KRJ2 Clean Runner isolation tests (replaces retired legacy KTH1 / persistent host suite).
+package compiler_opt_krj2_runner
 
-import std.bytes.bytesize.{ByteSize}
-import stage1.opt.persistent_test_host.{PersistentTestHost, TestHostReply, encode_test_host_reply}
-import stage1.storage.bytes.{DomainBytes}
-import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback, tcp_recv_frame, tcp_send_frame}
-
-fn test_program(values: []i64) -> Result[DomainBytes, String] {
-    let code = DomainBytes.try_with_capacity(0) catch { return Err("cannot allocate test program") }
-    for i in 0..values.len() {
-        code.push_byte(builtin.truncate[u8](values[i])) catch {
-            code.drop()
-            return Err("cannot write test program")
-        }
-    }
-    return Ok(code)
+import std.collections.{Vec}
+import stage1.host_test_runner.{
+    TestRunSummary,
+    host_test_batch_probe,
+    host_test_decision_source,
+    host_test_host_decode,
+    host_test_host_encode,
+    host_test_host_reply_is_bye,
+    host_test_krj2_encode_shutdown_frame,
+    host_test_krj2_is_shutdown_frame,
+    host_test_runner_pool_create,
+}
+import stage1.v2.jit.ctj2_types.{digest256_from_byte}
+import stage1.v2.jit.runner_krj2.{
+    KRJ2_VERSION_MAJOR,
+    KRJ2_OP_EXEC_COMMIT,
+    KRJ2_FLAG_FINAL,
+    Krj2Header,
+    Krj2ExecCommit,
+    krj2_encode_frame,
+    krj2_decode_frame,
+    krj2_encode_exec_commit,
+    krj2_decode_exec_commit,
+    runner_state_id,
 }
 
-@test("persistent_host_patches_owned_slots_and_runs_transitive_dependents_in_package_order")
-fn persistent_host_patches_owned_slots_and_runs_transitive_dependents_in_package_order() -> Result[void, String] {
-    let mut host = PersistentTestHost.create(4, 2) catch { return Err("cannot create host") }
-    defer host.destroy()
-    // Insert edges in an order different from the execution order and include
-    // a cycle and a duplicate. The traversal must visit each package once.
-    host.add_dependency(1, 0) catch { return Err("cannot add edge") }
-    host.add_dependency(2, 1) catch { return Err("cannot add edge") }
-    host.add_dependency(0, 2) catch { return Err("cannot add edge") }
-    host.add_dependency(2, 0) catch { return Err("cannot add edge") }
-    host.add_dependency(2, 0) catch { return Err("cannot add duplicate edge") }
-    let code = test_program([0])?
-    for i in 0..4 {
-        host.patch(i, code) catch { code.drop(); return Err("cannot patch slot") }
-    }
-    code.drop()
+@test("krj2_clean_runner_claims_fresh_generations_with_zero_reuse_and_irreversible_taint")
+fn krj2_clean_runner_claims_fresh_generations_with_zero_reuse_and_irreversible_taint() -> Result[void, String] {
+    let mut pool = host_test_runner_pool_create()
+    let mut g1 = pool.claim_clean_generation() catch { return Err("cannot claim clean gen 1") }
+    assert_eq(g1.generation_id, 1)
+    assert(!g1.tainted)
+    assert_eq(runner_state_id(g1.state), 1) // Ready
+    g1.begin_load() catch { return Err("begin_load failed") }
+    g1.load_graph() catch { return Err("load_graph failed") }
+    g1.commit_run() catch { return Err("commit_run failed") }
+    assert(g1.tainted)
+    // Mutating globals/TLS in g1 cannot leak into g2.
+    g1.global_slot = 0xDEAD
+    g1.tls_slot = 0xBEEF
+    // Irreversible taint: cannot re-enter load or commit on an executed generation.
+    assert(g1.begin_load().is_err())
+    assert(g1.commit_run().is_err())
+    g1.finish_run(0) catch { return Err("finish_run failed") }
+    pool.recycle_and_reap(g1) catch { return Err("recycle_and_reap failed") }
 
-    let all = host.run_all()
-    assert_eq(all.passed, 8)
-    assert_eq(all.failed, 0)
-    assert_eq(all.digest, 0x16deb3e9e259ccf5)
-    let impacted = host.run_impacted(2) catch { return Err("cannot run impacted tests") }
-    assert_eq(impacted.passed, 6)
-    assert_eq(impacted.skipped_unaffected, 2)
-    assert_eq(impacted.digest, 0x001e99bf22665246)
-    let repeated = host.run_impacted(0) catch { return Err("cannot run impacted tests again") }
-    assert_eq(repeated.digest, impacted.digest)
+    let mut g2 = pool.claim_clean_generation() catch { return Err("cannot claim clean gen 2") }
+    assert_eq(g2.generation_id, 2)
+    assert(!g2.tainted)
+    assert_eq(g2.global_slot, 0)
+    assert_eq(g2.tls_slot, 0)
+    assert_eq(pool.reaped_count, 1)
+    assert_eq(pool.reused_executed_processes, 0)
+    pool.recycle_and_reap(g2) catch { return Err("recycle g2 failed") }
+    assert_eq(pool.reaped_count, 2)
     return Ok(void)
 }
 
-@test("persistent_host_contains_scratch_faults_and_zeroes_the_next_tests_arena")
-fn persistent_host_contains_scratch_faults_and_zeroes_the_next_tests_arena() -> Result[void, String] {
-    let mut host = PersistentTestHost.create(5, 3) catch { return Err("cannot create host") }
-    defer host.destroy()
-    // Test 11 writes byte 0 and then traps. Tests 12 and 13 trap if they see
-    // its write, otherwise they return 1 and 2. Package 1 writes out of bounds.
-    let zero_check = "0701000600000501000000000000000807000006010003f5ffffffffffffff0800"
-    let loaded = host.handle_request("KTH1 LOAD_ALL_AND_RUN " + zero_check + " 07000100 01 00 00")
-    let TestHostReply.Batch(batch) = loaded else { return Err("cannot load fault fixture") }
-    assert_eq(batch.passed, 8)
-    assert_eq(batch.failed, 3)
-    assert_eq(batch.trapped, 4)
-    assert_eq(batch.skipped_unaffected, 0)
+@test("krj2_batch_probe_and_wire_codec_reject_legacy_kth1_and_corrupted_crc")
+fn krj2_batch_probe_and_wire_codec_reject_legacy_kth1_and_corrupted_crc() -> Result[void, String] {
+    let decision = host_test_batch_probe(8)
+    assert(decision.use_batch)
+    assert_eq(decision.passed, 8)
+    assert_eq(decision.failed, 0)
+    assert_eq(decision.trapped, 0)
+    assert_eq(host_test_decision_source(decision), "KRJ2 OK 8 0 0 0 0")
 
-    let isolated = host.run_impacted(0) catch { return Err("cannot rerun trap slot") }
-    assert_eq(isolated.passed, 2)
-    assert_eq(isolated.trapped, 1)
-    assert_eq(isolated.skipped_unaffected, 12)
-    let plain = host.run_impacted(3) catch { return Err("cannot run later package") }
-    assert_eq(plain.passed, 3)
-    assert_eq(plain.trapped, 0)
-    return Ok(void)
-}
+    let sum = TestRunSummary { passed: 4, failed: 1, trapped: 0, skipped_unaffected: 2, digest: 99 }
+    let enc = host_test_host_encode(sum)
+    assert_eq(enc, "KRJ2 OK 4 1 0 2 99")
+    let dec = host_test_host_decode(enc) catch { return Err("failed to decode KRJ2 summary") }
+    assert_eq(dec.passed, 4)
+    assert_eq(dec.failed, 1)
+    assert_eq(dec.skipped_unaffected, 2)
+    assert_eq(dec.digest, 99)
 
-@test("persistent_host_rejects_bad_frames_and_keeps_previous_programs_on_failed_loads")
-fn persistent_host_rejects_bad_frames_and_keeps_previous_programs_on_failed_loads() -> Result[void, String] {
-    let mut host = PersistentTestHost.create(2, 1) catch { return Err("cannot create host") }
-    defer host.destroy()
-    let missing = host.run_all()
-    assert_eq(missing.failed, 2)
-    let initial = encode_test_host_reply(host.handle_request("KTH1 LOAD_ALL_AND_RUN 00 01"))
-    assert_eq(initial, "KTH1 OK 1 1 0 0 12638163011299821354")
-    for request in [
-        "KTH1 LOAD_ALL_AND_RUN 02 zz",
-        "KTH1 LOAD_ALL_AND_RUN 02 0301",
-        "KTH1 LOAD_ALL_AND_RUN 02 0001",
-        "KTH1 PATCH_AND_RUN 0 ff",
-        "KTH1 PATCH_AND_RUN 0 080",
-    ] {
-        assert_eq(encode_test_host_reply(host.handle_request(request)), "KTH1 ERR program")
-        assert_eq(encode_test_host_reply(host.handle_request("KTH1 RUN_ALL")), initial)
-    }
-    for request in ["KTH1 LOAD_ALL_AND_RUN 02", "KTH1 LOAD_ALL_AND_RUN 02 00 00", "KTH0 RUN_ALL", "KTH1 QUIT x"] {
-        assert_eq(encode_test_host_reply(host.handle_request(request)), "KTH1 ERR request")
-        assert_eq(encode_test_host_reply(host.handle_request("KTH1 RUN_ALL")), initial)
-    }
-    assert_eq(encode_test_host_reply(host.handle_request("KTH1 PATCH_AND_RUN -1 00")), "KTH1 ERR package")
-    assert_eq(encode_test_host_reply(host.handle_request("KTH1 RUN_IMPACTED 2")), "KTH1 ERR package")
+    // Retired legacy protocol MUST be rejected.
+    assert(host_test_host_decode("KTH1 OK 4 1 0 2 99").is_err())
+    assert(!host_test_host_reply_is_bye("KTH1 BYE"))
+    assert(host_test_host_reply_is_bye("KRJ2 SHUTDOWN"))
 
-    let patched = encode_test_host_reply(host.handle_request("KTH1 PATCH_AND_RUN 0 02"))
-    assert_eq(patched, "KTH1 OK 0 0 1 1 14695981039346656037")
-    assert_eq(encode_test_host_reply(host.handle_request("KTH1 RUN_ALL")), "KTH1 OK 0 1 1 0 14695981039346656037")
-    return Ok(void)
-}
+    // Binary KRJ2 EXEC_COMMIT + CRC32 tamper detection.
+    let payload = krj2_encode_exec_commit(Krj2ExecCommit {
+        request_id: 7,
+        mode: 1,
+        entry_symbol: digest256_from_byte(5),
+        seed: 42,
+        timeout_ms: 1000,
+        cwd: "/tmp/kova-krj2",
+        args_bytes: Vec[u8].new(),
+    }) catch { return Err("encode exec_commit failed") }
+    let mut frame = krj2_encode_frame(Krj2Header {
+        major: KRJ2_VERSION_MAJOR,
+        opcode: KRJ2_OP_EXEC_COMMIT,
+        flags: KRJ2_FLAG_FINAL,
+        payload_len: builtin.lossy_to[u32](payload.len()),
+        sequence: 1,
+        session_id: 11,
+        generation: 1,
+        request_id: 7,
+    }, payload) catch { return Err("encode KRJ2 frame failed") }
+    let decoded = krj2_decode_frame(frame) catch { return Err("decode KRJ2 frame failed") }
+    let ec = krj2_decode_exec_commit(decoded.payload) catch { return Err("decode exec_commit failed") }
+    assert_eq(ec.cwd, "/tmp/kova-krj2")
+    assert_eq(ec.seed, 42)
 
-fn send_request(port: u16, request: String) -> Result[TcpStream, String] {
-    let mut client = tcp_connect_loopback(port) catch { return Err("could not connect to test host") }
-    tcp_send_frame(client, request, ByteSize.b(4096)) catch {
-        client.close()
-        return Err("could not send request")
-    }
-    return Ok(client)
-}
+    // Corrupt a payload byte -> CRC32 mismatch MUST fail closed.
+    let mut corrupted = frame
+    corrupted.set(42, corrupted[42] ^ 0xFF)
+    assert(krj2_decode_frame(corrupted).is_err())
 
-fn expect_reply(client: TcpStream, reply: String) -> Result[void, String] {
-    let actual = tcp_recv_frame(client, ByteSize.b(4096)) catch { return Err("could not read response") }
-    assert_eq(actual, reply)
-    return Ok(void)
-}
-
-@test("persistent_host_serves_multiple_local_ipc_connections_through_patch_trap_and_quit")
-fn persistent_host_serves_multiple_local_ipc_connections_through_patch_trap_and_quit() -> Result[void, String] {
-    let mut listener = tcp_listen_loopback() catch { return Err("cannot bind local IPC listener") }
-    defer { listener.close() }
-    let mut host = PersistentTestHost.create(1, 1) catch { return Err("cannot create host") }
-    defer host.destroy()
-
-    // Queue small frames before serving so the test needs no second thread.
-    let mut abandoned = tcp_connect_loopback(listener.port) catch { return Err("cannot open abandoned connection") }
-    abandoned.close()
-    let mut load = send_request(listener.port, "KTH1 LOAD_ALL_AND_RUN 00")?
-    defer { load.close() }
-    let mut trap = send_request(listener.port, "KTH1 PATCH_AND_RUN 0 02")?
-    defer { trap.close() }
-    let mut patch = send_request(listener.port, "KTH1 PATCH_AND_RUN 0 03020000000000000000")?
-    defer { patch.close() }
-    let mut rerun = send_request(listener.port, "KTH1 RUN_ALL")?
-    defer { rerun.close() }
-    let mut quit = send_request(listener.port, "KTH1 QUIT")?
-    defer { quit.close() }
-    host.serve(listener) catch { return Err("cannot serve local IPC") }
-
-    expect_reply(load, "KTH1 OK 1 0 0 0 12638163011299821354")?
-    expect_reply(trap, "KTH1 OK 0 0 1 0 14695981039346656037")?
-    expect_reply(patch, "KTH1 OK 1 0 0 0 12638156414230052088")?
-    expect_reply(rerun, "KTH1 OK 1 0 0 0 12638156414230052088")?
-    expect_reply(quit, "KTH1 BYE")?
+    let shut = host_test_krj2_encode_shutdown_frame(11, 1, 2, 100) catch { return Err("encode shutdown failed") }
+    assert(host_test_krj2_is_shutdown_frame(shut))
     return Ok(void)
 }

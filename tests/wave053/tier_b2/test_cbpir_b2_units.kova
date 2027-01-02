@@ -1,0 +1,326 @@
+package tier_b2_cbpir_unify_tests
+
+import stage1.llvm_cgu_analysis.{build_cgu_analysis}
+import stage1.kova_hir_model.{
+    HirExpr, HirFunc, TypedHir,
+    HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_LOCAL, HIR_EXPR_UNARY,
+}
+import stage1.kova_hir_pool.{HIR_NONE, HIR_TID_I32, HIR_TID_I64, HIR_TID_U64, hir_u32}
+import stage1.kova_syntax_arena.{AstSpan}
+import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
+import stage1.pir.cbpir_emit.{pco_site}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_EXTERN, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_FN_NO_SUSPEND, CBPIR_FN_RUNTIME, CBPIR_FN_SL_ENTRY,
+    CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
+    CBPIR_OP_CONST, CBPIR_OP_RETURN, CBPIR_OP_SUSPEND_YIELD,
+    CBPIR_SL_ROLE_DESTROY, CBPIR_SL_ROLE_INIT, CBPIR_SL_ROLE_INIT_IN_PLACE,
+    CBPIR_SL_ROLE_NONE, CBPIR_SL_ROLE_RAW_INIT, CBPIR_SL_ROLE_RESUME,
+    CBPIR_SL_ROLE_SYNC_THUNK, CBPIR_SL_ROLE_VINIT,
+    CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_PTR_MUT, CBPIR_TY_VOID,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
+    cbpir_fn_is_noreturn, cbpir_fn_sl_role, cbpir_is_canonical_trap_name,
+    cbpir_read_func, cbpir_read_section_dir, cbpir_read_sym_str,
+    cbpir_sl_role_from_name, cbpir_strip_sl_parent_name, cbpir_with_noreturn, cbpir_with_sl_role,
+}
+import stage1.pir.cbpir_verify.{cbpir_verify_detailed}
+import stage1.pir.hir_to_cbpir_agg.{H2C_TOK_MINUS, H2C_TOK_PLUS, H2C_TOK_STAR}
+import stage1.pir.pco_plan.{PcoContext, pco_build_site_key}
+import stage1.pir.pir_coro_split.{pir_coro_split_blob}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.verify.proof_api.{FactKind}
+
+fn prim_ty(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn ptr_mut_ty(inner: u32) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_PTR_MUT, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: inner, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn blob_base(b: DomainBytes) -> i64 {
+    return builtin.lossy_to[i64](builtin.addr(b.as_mut_ptr()))
+}
+
+@test("CBPIR_SL_ROLE_* covers all 7 roles including $sl_init_in_place and round-trips through CguAnalysisV1")
+fn test_explicit_coro_role_metadata_and_cgu_analysis() -> Result[void, String] {
+    assert_eq(cbpir_sl_role_from_name("pkg.fn$sl_init"), CBPIR_SL_ROLE_INIT)
+    assert_eq(cbpir_sl_role_from_name("pkg.fn$sl_init_in_place"), CBPIR_SL_ROLE_INIT_IN_PLACE)
+    assert_eq(cbpir_sl_role_from_name("pkg.fn$sl_raw_init"), CBPIR_SL_ROLE_RAW_INIT)
+    assert_eq(cbpir_sl_role_from_name("pkg.fn$sl_vinit"), CBPIR_SL_ROLE_VINIT)
+    assert_eq(cbpir_sl_role_from_name("pkg.fn$sl_sync_thunk"), CBPIR_SL_ROLE_SYNC_THUNK)
+    assert_eq(cbpir_sl_role_from_name("pkg.fn$sl_resume"), CBPIR_SL_ROLE_RESUME)
+    assert_eq(cbpir_sl_role_from_name("pkg.fn$sl_destroy"), CBPIR_SL_ROLE_DESTROY)
+    assert_eq(cbpir_sl_role_from_name("pkg.fn"), CBPIR_SL_ROLE_NONE)
+
+    let init_ip_eff = cbpir_with_sl_role(0, CBPIR_SL_ROLE_INIT_IN_PLACE)
+    assert_eq(cbpir_fn_sl_role(init_ip_eff), CBPIR_SL_ROLE_INIT_IN_PLACE)
+    assert_eq(cbpir_strip_sl_parent_name("pkg.fn$sl_init_in_place", init_ip_eff), "pkg.fn")
+    // Legacy untagged blob fallback still resolves $sl_init_in_place.
+    assert_eq(cbpir_strip_sl_parent_name("pkg.fn$sl_init_in_place", 0), "pkg.fn")
+    // Explicit role bit wins over name suffix (17 chars stripped even for custom suffix).
+    assert_eq(cbpir_strip_sl_parent_name("pkg.fn$custom_in_place!", init_ip_eff), "pkg.fn")
+
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i32 = pool.intern_type("i32", prim_ty(CBPIR_TY_I32))?
+    let t_ptr = pool.intern_type("*mut void", ptr_mut_ty(t_void))?
+    let s_parent = pool.intern_sym("parent_fn")?
+    let s_ip = pool.intern_sym("parent_fn$sl_init_in_place")?
+    let s_res = pool.intern_sym("parent_fn$sl_resume")?
+    let s_dst = pool.intern_sym("parent_fn$sl_destroy")?
+    let s_trap = pool.intern_sym("keel_rt_fatal_trap")?
+
+    let p3 = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_parent, type_id: t_ptr, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_parent, type_id: t_ptr, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_parent, type_id: t_ptr, align: 8, flags: 0 })
+
+    // 0: parent_fn
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_parent, link_sym: s_parent, export_sym: CBPIR_NONE,
+        ret_type: t_void, params_start: 0, params_len: 0,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_NO_SUSPEND, pod_index: CBPIR_NONE, effect_mask: 0,
+    })
+    // 1: parent_fn$sl_init_in_place with explicit role tag
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_ip, link_sym: s_ip, export_sym: CBPIR_NONE,
+        ret_type: t_ptr, params_start: p3, params_len: 3,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_SL_ENTRY | CBPIR_FN_NO_SUSPEND, pod_index: CBPIR_NONE,
+        effect_mask: cbpir_with_sl_role(0, CBPIR_SL_ROLE_INIT_IN_PLACE),
+    })
+    // 2: parent_fn$sl_resume
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_res, link_sym: s_res, export_sym: CBPIR_NONE,
+        ret_type: t_i32, params_start: p3, params_len: 2,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_SL_ENTRY | CBPIR_FN_NO_SUSPEND, pod_index: CBPIR_NONE,
+        effect_mask: cbpir_with_sl_role(0, CBPIR_SL_ROLE_RESUME),
+    })
+    // 3: parent_fn$sl_destroy
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_dst, link_sym: s_dst, export_sym: CBPIR_NONE,
+        ret_type: t_i32, params_start: p3, params_len: 2,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_SL_ENTRY | CBPIR_FN_NO_SUSPEND, pod_index: CBPIR_NONE,
+        effect_mask: cbpir_with_sl_role(0, CBPIR_SL_ROLE_DESTROY),
+    })
+    // 4: keel_rt_fatal_trap with explicit noreturn metadata
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_trap, link_sym: s_trap, export_sym: CBPIR_NONE,
+        ret_type: t_void, params_start: 0, params_len: 0,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_EXTERN | CBPIR_FN_RUNTIME | CBPIR_FN_NO_SUSPEND, pod_index: CBPIR_NONE,
+        effect_mask: cbpir_with_noreturn(0),
+    })
+
+    let blob = pool.serialize(CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+
+    let rep = cbpir_verify_detailed(blob)
+    assert_msg(rep.ok, "valid tagged CBPIR blob must verify")
+
+    // Verify wire round-trip of role & noreturn bits.
+    let f1 = cbpir_read_func(blob, 1)?
+    assert_eq(cbpir_fn_sl_role(f1.effect_mask), CBPIR_SL_ROLE_INIT_IN_PLACE)
+    let f4 = cbpir_read_func(blob, 4)?
+    assert_msg(cbpir_fn_is_noreturn(f4.effect_mask), "keel_rt_fatal_trap must retain CBPIR_WIRE_NORETURN")
+    assert_msg(cbpir_is_canonical_trap_name("keel_trap"), "keel_trap must be canonical trap")
+    assert_msg(cbpir_is_canonical_trap_name("keel_trap_with_kind"), "keel_trap_with_kind must be canonical trap")
+    assert_msg(cbpir_is_canonical_trap_name("keel_rt_fatal_trap"), "keel_rt_fatal_trap must be canonical trap")
+    assert_msg(!cbpir_is_canonical_trap_name("keel_trap_custom"), "keel_trap_custom must NOT be canonical trap")
+
+    // Verify CguAnalysisV1 links $sl_init_in_place, $sl_resume, $sl_destroy to parent_fn (0).
+    let an = build_cgu_analysis(blob_base(blob), blob.len())?
+    defer an.drop()
+    let hdr_addr = an.ptr_addr()
+    // CguAnalysisV1: version(0) fn_count(4) edge_count(8) sym_count(12) blob_addr(16) blob_len(24) flags(32) symbol_fn(40) sl_parent(48)
+    let sl_parent_ptr = unsafe { ptr_load[i64](hdr_addr + 48, 0) }
+    assert_eq(unsafe { ptr_load[u32](sl_parent_ptr, 0) }, CBPIR_NONE)
+    assert_eq(unsafe { ptr_load[u32](sl_parent_ptr, 1) }, 0)
+    assert_eq(unsafe { ptr_load[u32](sl_parent_ptr, 2) }, 0)
+    assert_eq(unsafe { ptr_load[u32](sl_parent_ptr, 3) }, 0)
+    return Ok(void)
+}
+
+@test("cbpir_verify rejects invalid CBPIR_SL_ROLE metadata")
+fn test_verify_rejects_bad_sl_role() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_ptr = pool.intern_type("*mut void", ptr_mut_ty(t_void))?
+    let s_bad = pool.intern_sym("bad$sl_init_in_place")?
+
+    // Role set without CBPIR_FN_SL_ENTRY must be rejected.
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_bad, link_sym: s_bad, export_sym: CBPIR_NONE,
+        ret_type: t_ptr, params_start: 0, params_len: 0,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_NO_SUSPEND, pod_index: CBPIR_NONE,
+        effect_mask: cbpir_with_sl_role(0, CBPIR_SL_ROLE_INIT_IN_PLACE),
+    })
+    let blob = pool.serialize(CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let rep = cbpir_verify_detailed(blob)
+    assert_msg(!rep.ok, "CBPIR_SL_ROLE without CBPIR_FN_SL_ENTRY must fail verification")
+    return Ok(void)
+}
+
+@test("pir_coro_split tags emitted $sl_* entries and fatal trap with explicit metadata")
+fn test_coro_split_emits_explicit_roles() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let s_fn = pool.intern_sym("tiny_yield")?
+    let c0 = pool.intern_const_scalar(42, CBPIR_CONST_INT, t_i64)?
+
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE,
+        ret_type: t_i64, params_start: 0, params_len: 0,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: 0, effect_mask: 0,
+    })
+    let i0 = pool.insts.len()
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: 0, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 1, type_id: t_i64, op0: c0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let e0 = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(0); pool.extra_u32.push(1); pool.extra_u32.push(2)
+    pool.blocks.push(CbpirBlock { insts_start: e0, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: builtin.truncate[u32](i0), insts_len: 3, spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0 })
+
+    let pre = pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, false)?
+    defer pre.drop()
+    let post = pir_coro_split_blob(pre)?
+    defer post.drop()
+
+    let fdir = cbpir_read_section_dir(post, 6)?
+    let n = builtin.bitcast[i64](fdir.count)
+    let mut saw_init = false
+    let mut saw_resume = false
+    let mut saw_destroy = false
+    let mut saw_fatal = false
+    for i in 0..n {
+        let fd = cbpir_read_func(post, builtin.truncate[u32](builtin.bitcast[u64](i)))?
+        let nm = cbpir_read_sym_str(post, fd.name_sym)?
+        if nm == "tiny_yield$sl_init" {
+            assert_eq(cbpir_fn_sl_role(fd.effect_mask), CBPIR_SL_ROLE_INIT)
+            saw_init = true
+        } else if nm == "tiny_yield$sl_resume" {
+            assert_eq(cbpir_fn_sl_role(fd.effect_mask), CBPIR_SL_ROLE_RESUME)
+            saw_resume = true
+        } else if nm == "tiny_yield$sl_destroy" {
+            assert_eq(cbpir_fn_sl_role(fd.effect_mask), CBPIR_SL_ROLE_DESTROY)
+            saw_destroy = true
+        } else if nm == "keel_rt_fatal_trap" {
+            assert_msg(cbpir_fn_is_noreturn(fd.effect_mask), "keel_rt_fatal_trap must carry CBPIR_WIRE_NORETURN")
+            saw_fatal = true
+        }
+    }
+    assert_msg(saw_init && saw_resume && saw_destroy && saw_fatal, "expected tagged $sl_init, $sl_resume, $sl_destroy, keel_rt_fatal_trap")
+    return Ok(void)
+}
+
+@test("cbpir_emit.pco_site delegates to canonical pco_plan.pco_build_site_key")
+fn test_canonical_pco_site_key_builder() {
+    let mut hir = TypedHir.new("b2.pkg")
+    hir.module.target_ptr_size = 8
+    let name_sym = hir.pool.intern_sym("calc")
+    let link_sym = hir.pool.intern_sym("kova_fn_b2_pkg__calc")
+    let f = HirFunc {
+        is_header: false, def_id: 0, name_sym: name_sym, link_sym: link_sym,
+        export_sym: HIR_NONE, owner_type_id: HIR_NONE, impl_id: HIR_NONE,
+        is_pub: true, is_imported: false, is_method: false, is_extern: false,
+        is_const_fn: false, is_comptime: false, is_generic: false, is_poly_witness: false,
+        type_param_start: 0, type_param_len: 0, param_start: 0, param_len: 0,
+        ret_type: HIR_TID_I64, cbpir_flags: 0, effect_flags: 0, effects_of_param_mask: 0,
+        body_id: 7, span: AstSpan { file_id: 0, tok_start: 0, tok_end: 50, line: 1, col: 1 },
+    }
+    hir.funcs.push(f)
+    let sp = AstSpan { file_id: 0, tok_start: 1, tok_end: 2, line: 1, col: 1 }
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_LOCAL, flags: 0, type_id: HIR_TID_I32, span: sp, data0: 0, data1: 0, data2: 0, data3: 0 })
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_LOCAL, flags: 0, type_id: HIR_TID_I32, span: sp, data0: 1, data1: 0, data2: 0, data3: 0 })
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: HIR_TID_I32, span: sp, data0: hir_u32(H2C_TOK_PLUS), data1: 0, data2: 1, data3: 0 })
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: HIR_TID_I32, span: sp, data0: hir_u32(H2C_TOK_MINUS), data1: 0, data2: 1, data3: 0 })
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: HIR_TID_I32, span: sp, data0: hir_u32(H2C_TOK_STAR), data1: 0, data2: 1, data3: 0 })
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_UNARY, flags: 0, type_id: HIR_TID_I32, span: sp, data0: hir_u32(H2C_TOK_MINUS), data1: 0, data2: 0, data3: 0 })
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_LOCAL, flags: 0, type_id: HIR_TID_U64, span: sp, data0: 2, data1: 0, data2: 0, data3: 0 })
+    hir.exprs.push(HirExpr { kind: HIR_EXPR_INDEX, flags: 0, type_id: HIR_TID_I64, span: sp, data0: 6, data1: 6, data2: 0, data3: 0 })
+
+    let ctx = PcoContext {
+        source_digest: "src-b2", dependency_digest: "dep-b2",
+        target: "host", config: "release", pointer_bytes: 8,
+    }
+    let got_add = pco_site(hir, ctx, 0, 2, false) ?? { assert_msg(false, "pco_site add"); return }
+    let want_add = pco_build_site_key(ctx, "b2.pkg", "kova_fn_b2_pkg__calc", 0, 7, "expr:2", "add", FactKind.NoOverflow, "0/1", "i32/i32", 32, true, None) ?? { assert_msg(false, "want_add"); return }
+    assert_eq(got_add.format(), want_add.format())
+    assert_eq(got_add.type_identity, "i32/i32")
+
+    let got_idx = pco_site(hir, ctx, 0, 7, false) ?? { assert_msg(false, "pco_site index"); return }
+    let want_idx = pco_build_site_key(ctx, "b2.pkg", "kova_fn_b2_pkg__calc", 0, 7, "expr:7", "index", FactKind.InBounds, "6/6", "u64/u64", 64, false, None) ?? { assert_msg(false, "want_idx"); return }
+    assert_eq(got_idx.format(), want_idx.format())
+    assert_eq(got_idx.type_identity, "u64/u64")
+}
+
+fn make_in_place_blob(out_is_i64: bool) -> Result[DomainBytes, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i32 = pool.intern_type("i32", prim_ty(CBPIR_TY_I32))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let t_ptr = pool.intern_type("*mut void", ptr_mut_ty(t_void))?
+    let t_out = if out_is_i64 {
+        pool.intern_type("*mut i64", ptr_mut_ty(t_i64))?
+    } else {
+        pool.intern_type("*mut i32", ptr_mut_ty(t_i32))?
+    }
+    let s_ctx = pool.intern_sym("$ctx")?
+    let s_out = pool.intern_sym("$out")?
+    let s_storage = pool.intern_sym("$storage")?
+    let s_ip = pool.intern_sym("pkg_fn$sl_init_in_place")?
+
+    let p0 = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_ctx, type_id: t_ptr, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_out, type_id: t_out, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_storage, type_id: t_ptr, align: 8, flags: 0 })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_ip, link_sym: s_ip, export_sym: CBPIR_NONE,
+        ret_type: t_ptr, params_start: p0, params_len: 3,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_SL_ENTRY | CBPIR_FN_NO_SUSPEND | CBPIR_FN_EXTERN, pod_index: CBPIR_NONE,
+        effect_mask: cbpir_with_sl_role(0, CBPIR_SL_ROLE_INIT_IN_PLACE),
+    })
+    return pool.serialize(CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_NONE, CBPIR_NONE, false)
+}
+
+@test("abi_consistency_gate rejects differing $sl_init_in_place output pointee types")
+fn test_abi_gate_rejects_in_place_out_mismatch() -> Result[void, String] {
+    let b_i32 = make_in_place_blob(false)?
+    defer b_i32.drop()
+    let b_i64 = make_in_place_blob(true)?
+    defer b_i64.drop()
+
+    let table = DomainMap[String, String].new()
+    defer table.drop()
+    let opts = AbiOptions {
+        target: "aarch64-apple-darwin", optimized: false, sharded: false,
+        shared: false, package_object: false, export_only: false,
+    }
+    abi_consistency_gate(table, blob_base(b_i32), b_i32.len(), opts)?
+    let bad = abi_consistency_gate(table, blob_base(b_i64), b_i64.len(), opts)
+    assert_msg(bad.is_err(), "expected abi_consistency_gate to reject *mut i32 vs *mut i64 $out mismatch on $sl_init_in_place")
+    return Ok(void)
+}

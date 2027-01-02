@@ -1,0 +1,798 @@
+//! CTJIT-6..12: Persistent sandboxed `CtWorker` runtime built on:
+//!   - `packages/kova_isa/x/isa/linker.kova` (`ExecImage`, `RelocLinker`, `SymbolAllowlist`, `PublishedCodeLease`)
+//!   - `packages/kova_isa/x/isa/exec_mem.kova` (`ExecArena`, `ExecSlab` W^X MAP_JIT / mprotect)
+//!   - `packages/kova_sandbox/` (`SandboxPolicy`, `SandboxChannel`, `SandboxWatchdog`,
+//!     `sandbox_probe_host`, `apply_self_confinement`, `terminate_process_pid`)
+//!
+//! Strictly OUTSIDE Stage-1 bootstrap (only linked into the out-of-process worker
+//! entrypoint and CT-JIT E2E harnesses). `compiler/comptime/*` and
+//! `compiler/ct_jit/bootstrap_stub.kova` have ZERO dependency on this module.
+package ct_jit_worker
+
+import ct_jit.host_abi.{
+    CT_ABI_VERSION_V1,
+    CT_HOST_VTABLE_SLOT_COUNT,
+    CtContext,
+    CtHostVtable,
+    CtOutput,
+    CtSpan,
+    CtStatus,
+    CtValue,
+    CT_STATUS_SUCCESS,
+    CT_STATUS_SEMANTIC_TRAP,
+    CT_STATUS_RESOURCE_LIMIT,
+    CT_STATUS_ENGINE_FAULT,
+    CT_STATUS_SANDBOX_VIOLATION,
+    CT_VAL_UNIT,
+}
+import ct_jit.host_services.{CtHostState}
+import ct_jit.protocol.{
+    CtWireInvokeRequest,
+    CtWireInvokeResponse,
+    ct_wire_encode_invoke_req,
+    ct_wire_decode_invoke_req,
+    ct_wire_encode_invoke_resp,
+    ct_wire_decode_invoke_resp,
+}
+import ct_jit.ct_ir.{
+    CtIrProgram,
+    CtHostQuerySnapshot,
+    CtEvalTrace,
+    ct_ir_encode,
+    ct_ir_decode,
+    ct_materialize_host_outputs,
+}
+import comptime.contract.{CtFuelSchedule}
+import x.isa.{
+    ExecArena,
+    ExecImage,
+    ExecSlab,
+    ImageRelocTarget,
+    ImageSection,
+    ImportKind,
+    LinkPolicy,
+    PublishedCodeLease,
+    RelocLinker,
+    RelocationKind,
+    SymbolAllowlist,
+    Target,
+    host_target,
+}
+import kova_sandbox.{
+    SandboxChannel,
+    SandboxPolicy,
+    SandboxWatchdog,
+    sandbox_probe_host,
+    terminate_process_pid,
+}
+import std.collections.{Vec}
+import std.internal.rt.{keel_buf_new, keel_buf_push_byte, keel_buf_as_str}
+
+// Extended persistent worker IPC message tags layered on `kova_sandbox.SandboxChannel` ("KSBX").
+pub const CT_IPC_HELLO: u32 = 10
+pub const CT_IPC_HELLO_ACK: u32 = 11
+pub const CT_IPC_EVAL_REQUEST: u32 = 12
+pub const CT_IPC_HOST_QUERY: u32 = 13
+pub const CT_IPC_HOST_QUERY_RESP: u32 = 14
+pub const CT_IPC_EVAL_RESULT: u32 = 15
+pub const CT_IPC_RETIRE_REVISION: u32 = 16
+pub const CT_IPC_RETIRE_ACK: u32 = 17
+pub const CT_IPC_SHUTDOWN: u32 = 18
+pub const CT_IPC_SHUTDOWN_ACK: u32 = 19
+
+/// Worker-owned runtime context passed to native `CtEntry`.
+/// First 64 bytes are EXACTLY ABI v1 `CtContext` (verified by `ct_abi_verify_sizes()`).
+/// Trailing `arena_used: u64` stays strictly in worker memory so native code checks
+/// bounds against exact allocated prefix matching the interpreter.
+@repr(.c)
+pub struct CtRuntimeCtx {
+    pub ctx: CtContext,
+    pub arena_used: u64,
+}
+
+// Worker-private active invocation state (NEVER placed inside guest-writable CtContext or arena!).
+@thread_local
+let mut g_active_host_state_ptr: i64 = 0
+@thread_local
+let mut g_active_snaps_ptr: i64 = 0
+
+fn active_host_state() -> *mut CtHostState {
+    return unsafe { ptr.from_addr[*mut CtHostState](builtin.lossy_to[usize](g_active_host_state_ptr)) }
+}
+
+fn active_snaps() -> *const Vec[CtHostQuerySnapshot] {
+    return unsafe { ptr.from_addr[*const Vec[CtHostQuerySnapshot]](builtin.lossy_to[usize](g_active_snaps_ptr)) }
+}
+
+// ---------- 11-Slot `CtHostVtable` v1 C ABI Trampolines ----------
+// Uniform signature: extern "C" fn(ctx: *mut CtRuntimeCtx, arg0: u64, arg1: u64, out_val: *mut u64) -> u32
+
+fn tramp_slot0_arena_alloc(rctx: *mut CtRuntimeCtx, size: u64, align: u64, out_val: *mut u64) -> u32 {
+    if g_active_host_state_ptr == 0 { return CT_STATUS_ENGINE_FAULT }
+    let hs = active_host_state()
+    let sz_i = builtin.bitcast[i64](size)
+    let al_i = builtin.bitcast[i64](align)
+    let sp = unsafe { (*hs).svc_arena_alloc(sz_i, al_i) } catch |s| { return s.code }
+    unsafe {
+        (*rctx).arena_used = builtin.lossy_to[u64]((*hs).arena.used_bytes())
+        *out_val = builtin.to[u64](sp.offset)
+    }
+    return CT_STATUS_SUCCESS
+}
+
+fn tramp_slot1_poll(_rctx: *mut CtRuntimeCtx, _cost: u64, _unused: u64, _out_val: *mut u64) -> u32 {
+    if g_active_host_state_ptr == 0 { return CT_STATUS_ENGINE_FAULT }
+    let hs = active_host_state()
+    if unsafe { (*hs).cancelled } { return 5 } // Cancelled
+    return CT_STATUS_SUCCESS
+}
+
+fn tramp_slot2_read_type_info(_rctx: *mut CtRuntimeCtx, type_id: u64, _unused: u64, out_val: *mut u64) -> u32 {
+    if g_active_host_state_ptr == 0 || g_active_snaps_ptr == 0 { return CT_STATUS_ENGINE_FAULT }
+    let hs = active_host_state()
+    let snaps = active_snaps()
+    let tid = builtin.bitcast[i64](type_id)
+    let (found, dg) = CtHostQuerySnapshot.lookup(unsafe { *snaps }, 1, 0, tid)
+    let _h = unsafe { (*hs).svc_read_type_info(tid, found, dg) } catch |s| { return s.code }
+    unsafe { *out_val = if found { builtin.bitcast[u64](dg) } else { 0 } }
+    return CT_STATUS_SUCCESS
+}
+
+fn tramp_slot3_read_ast_node(_rctx: *mut CtRuntimeCtx, node_id: u64, _unused: u64, out_val: *mut u64) -> u32 {
+    if g_active_host_state_ptr == 0 || g_active_snaps_ptr == 0 { return CT_STATUS_ENGINE_FAULT }
+    let hs = active_host_state()
+    let snaps = active_snaps()
+    let nid = builtin.bitcast[i64](node_id)
+    let (found, dg) = CtHostQuerySnapshot.lookup(unsafe { *snaps }, 2, 0, nid)
+    let _h = unsafe { (*hs).svc_read_ast_node(nid, found, dg) } catch |s| { return s.code }
+    unsafe { *out_val = if found { builtin.bitcast[u64](dg) } else { 0 } }
+    return CT_STATUS_SUCCESS
+}
+
+fn tramp_slot4_read_tokens(_rctx: *mut CtRuntimeCtx, span_id: u64, _unused: u64, out_val: *mut u64) -> u32 {
+    if g_active_host_state_ptr == 0 || g_active_snaps_ptr == 0 { return CT_STATUS_ENGINE_FAULT }
+    let hs = active_host_state()
+    let snaps = active_snaps()
+    let sid = builtin.bitcast[i64](span_id)
+    let (found, dg) = CtHostQuerySnapshot.lookup(unsafe { *snaps }, 5, 0, sid)
+    let _h = unsafe { (*hs).svc_read_tokens(sid, found, dg) } catch |s| { return s.code }
+    unsafe { *out_val = if found { builtin.bitcast[u64](dg) } else { 0 } }
+    return CT_STATUS_SUCCESS
+}
+
+fn tramp_slot5_read_attr(_rctx: *mut CtRuntimeCtx, attr_id: u64, _unused: u64, out_val: *mut u64) -> u32 {
+    if g_active_host_state_ptr == 0 || g_active_snaps_ptr == 0 { return CT_STATUS_ENGINE_FAULT }
+    let hs = active_host_state()
+    let snaps = active_snaps()
+    let aid = builtin.bitcast[i64](attr_id)
+    let (found, dg) = CtHostQuerySnapshot.lookup(unsafe { *snaps }, 3, 0, aid)
+    let present = unsafe { (*hs).svc_read_attr(aid, found, dg) } catch |s| { return s.code }
+    unsafe { *out_val = if present { builtin.bitcast[u64](dg) } else { 0 } }
+    return CT_STATUS_SUCCESS
+}
+
+fn tramp_slot6_read_target_layout(_rctx: *mut CtRuntimeCtx, target_id: u64, _unused: u64, out_val: *mut u64) -> u32 {
+    if g_active_host_state_ptr == 0 { return CT_STATUS_ENGINE_FAULT }
+    let hs = active_host_state()
+    let dg = unsafe { (*hs).svc_read_target_layout(builtin.bitcast[i64](target_id)) } catch |s| { return s.code }
+    unsafe { *out_val = builtin.bitcast[u64](dg) }
+    return CT_STATUS_SUCCESS
+}
+
+fn tramp_slot7_read_query(_rctx: *mut CtRuntimeCtx, query_kind: u64, target_id: u64, out_val: *mut u64) -> u32 {
+    if g_active_host_state_ptr == 0 || g_active_snaps_ptr == 0 { return CT_STATUS_ENGINE_FAULT }
+    let hs = active_host_state()
+    let snaps = active_snaps()
+    let qk = builtin.lossy_to[u32](query_kind)
+    let tid = builtin.bitcast[i64](target_id)
+    let (found, dg) = CtHostQuerySnapshot.lookup(unsafe { *snaps }, 4, qk, tid)
+    let opt = unsafe { (*hs).svc_read_query(qk, tid, found, dg) } catch |s| { return s.code }
+    unsafe { *out_val = match opt { Some(v) => builtin.bitcast[u64](v), None => 0 } }
+    return CT_STATUS_SUCCESS
+}
+
+fn tramp_slot8_emit_diagnostic(_rctx: *mut CtRuntimeCtx, msg_off: u64, msg_len: u64, _out_val: *mut u64) -> u32 {
+    if g_active_host_state_ptr == 0 { return CT_STATUS_ENGINE_FAULT }
+    if msg_off > 4294967295 || msg_len > 4294967295 { return CT_STATUS_SEMANTIC_TRAP }
+    let hs = active_host_state()
+    let st = unsafe { (*hs).svc_emit_diagnostic(CtSpan.new(builtin.lossy_to[u32](msg_off), builtin.lossy_to[u32](msg_len))) }
+    return st.code
+}
+
+fn tramp_slot9_emit_tokens(_rctx: *mut CtRuntimeCtx, packed_off_cnt: u64, hygiene_scope: u64, _out_val: *mut u64) -> u32 {
+    if g_active_host_state_ptr == 0 { return CT_STATUS_ENGINE_FAULT }
+    let off = builtin.lossy_to[u32](packed_off_cnt >> 32)
+    let cnt = builtin.lossy_to[u32](packed_off_cnt & 0xFFFFFFFF)
+    let hs = active_host_state()
+    let st = unsafe { (*hs).svc_emit_tokens(CtSpan.new(off, cnt * 4), cnt, hygiene_scope) }
+    return st.code
+}
+
+fn tramp_slot10_report_trap(_rctx: *mut CtRuntimeCtx, trap_code: u64, span_packed: u64, _out_val: *mut u64) -> u32 {
+    if g_active_host_state_ptr == 0 { return CT_STATUS_ENGINE_FAULT }
+    let hs = active_host_state()
+    let off = builtin.lossy_to[u32](span_packed >> 32)
+    let ln = builtin.lossy_to[u32](span_packed & 0xFFFFFFFF)
+    let st = unsafe { (*hs).svc_report_trap(builtin.lossy_to[u32](trap_code), CtSpan.new(off, ln)) }
+    return st.code
+}
+
+fn fn_addr_of(f: extern "C" fn(*mut CtRuntimeCtx, u64, u64, *mut u64) -> u32) -> u64 {
+    let raw = unsafe { builtin.bitcast[*const u8](f) }
+    return builtin.lossy_to[u64](builtin.addr(raw))
+}
+
+/// Populate the 96-byte `@repr(.c)` `CtHostVtable` v1 with all 11 live trampolines.
+pub fn ct_build_live_host_vtable() -> CtHostVtable {
+    return CtHostVtable {
+        abi_version: CT_ABI_VERSION_V1,
+        slot_count: CT_HOST_VTABLE_SLOT_COUNT,
+        slot_arena_alloc: fn_addr_of(tramp_slot0_arena_alloc),
+        slot_poll: fn_addr_of(tramp_slot1_poll),
+        slot_read_type_info: fn_addr_of(tramp_slot2_read_type_info),
+        slot_read_ast_node: fn_addr_of(tramp_slot3_read_ast_node),
+        slot_read_tokens: fn_addr_of(tramp_slot4_read_tokens),
+        slot_read_attr: fn_addr_of(tramp_slot5_read_attr),
+        slot_read_target_layout: fn_addr_of(tramp_slot6_read_target_layout),
+        slot_read_query: fn_addr_of(tramp_slot7_read_query),
+        slot_emit_diagnostic: fn_addr_of(tramp_slot8_emit_diagnostic),
+        slot_emit_tokens: fn_addr_of(tramp_slot9_emit_tokens),
+        slot_report_trap: fn_addr_of(tramp_slot10_report_trap),
+    }
+}
+
+/// Build the fail-closed `SymbolAllowlist` for `RelocLinker` matching `CtRestricted` policy.
+pub fn ct_build_restricted_allowlist(vt: CtHostVtable) -> Result[SymbolAllowlist, String] {
+    let mut al = SymbolAllowlist.new()
+    al.allow("ct.arena_alloc", ImportKind.HostService, 0x43540001, vt.slot_arena_alloc) catch { return Err("allow 0") }
+    al.allow("ct.poll", ImportKind.HostService, 0x43540002, vt.slot_poll) catch { return Err("allow 1") }
+    al.allow("ct.read_type_info", ImportKind.HostService, 0x43540003, vt.slot_read_type_info) catch { return Err("allow 2") }
+    al.allow("ct.read_ast_node", ImportKind.HostService, 0x43540004, vt.slot_read_ast_node) catch { return Err("allow 3") }
+    al.allow("ct.read_tokens", ImportKind.HostService, 0x43540005, vt.slot_read_tokens) catch { return Err("allow 4") }
+    al.allow("ct.read_attr", ImportKind.HostService, 0x43540006, vt.slot_read_attr) catch { return Err("allow 5") }
+    al.allow("ct.read_target_layout", ImportKind.HostService, 0x43540007, vt.slot_read_target_layout) catch { return Err("allow 6") }
+    al.allow("ct.read_query", ImportKind.HostService, 0x43540008, vt.slot_read_query) catch { return Err("allow 7") }
+    al.allow("ct.emit_diagnostic", ImportKind.HostService, 0x43540009, vt.slot_emit_diagnostic) catch { return Err("allow 8") }
+    al.allow("ct.emit_tokens", ImportKind.HostService, 0x4354000A, vt.slot_emit_tokens) catch { return Err("allow 9") }
+    al.allow("ct.report_trap", ImportKind.HostService, 0x4354000B, vt.slot_report_trap) catch { return Err("allow 10") }
+    return Ok(al)
+}
+
+fn bytes_to_string_lossy(buf: []u8) -> String {
+    let b = keel_buf_new()
+    let mut i: i64 = 0
+    while i < buf.len() {
+        keel_buf_push_byte(b, builtin.to[i64](buf[i]))
+        i += 1
+    }
+    return keel_buf_as_str(b)
+}
+
+/// Persistent worker-side W^X execution engine built on `x.isa.ExecArena` /
+/// `ExecSlab` and `RelocLinker`. Supports multi-request execution and revision
+/// retirement with zero W^X memory leaks.
+fn ct_u32_to_dec(v: u32) -> String {
+    if v == 0 { return "0" }
+    let mut n = builtin.to[i64](v)
+    let mut digits = Vec[u8].new()
+    while n > 0 {
+        digits.push(builtin.lossy_to[u8](48 + (n % 10)))
+        n = n / 10
+    }
+    let mut s = ""
+    let mut i = digits.len()
+    while i > 0 {
+        i -= 1
+        let d = digits[i] - 48
+        if d == 0 { s = s + "0" }
+        else if d == 1 { s = s + "1" }
+        else if d == 2 { s = s + "2" }
+        else if d == 3 { s = s + "3" }
+        else if d == 4 { s = s + "4" }
+        else if d == 5 { s = s + "5" }
+        else if d == 6 { s = s + "6" }
+        else if d == 7 { s = s + "7" }
+        else if d == 8 { s = s + "8" }
+        else { s = s + "9" }
+    }
+    return s
+}
+
+pub struct CtWorkerRuntime {
+    pub arena: ExecArena,
+    pub slab: ExecSlab,
+    pub vtable: CtHostVtable,
+    pub allowlist: SymbolAllowlist,
+    pub policy: SandboxPolicy,
+    pub confinement_installed: bool,
+    pub eval_count: u64,
+    pub compiled_count: u64,
+    pub retired_count: u64,
+}
+
+impl CtWorkerRuntime {
+    pub fn new(slab_bytes: i64) -> Result[CtWorkerRuntime, String] {
+        let cap = if slab_bytes > 0 { slab_bytes } else { 1048576 }
+        let exec_arena = ExecArena.new(cap) catch { return Err("ExecArena.new failed") }
+        let exec_slab = exec_arena.alloc_slab(cap) catch { return Err("ExecSlab alloc failed") }
+        let vt = ct_build_live_host_vtable()
+        let al = ct_build_restricted_allowlist(vt)?
+        return Ok(CtWorkerRuntime {
+            arena: exec_arena,
+            slab: exec_slab,
+            vtable: vt,
+            allowlist: al,
+            policy: SandboxPolicy.ct_jit_worker(),
+            confinement_installed: false,
+            eval_count: 0,
+            compiled_count: 0,
+            retired_count: 0,
+        })
+    }
+
+    /// Test-only constructor for intentionally unconfined in-process unit tests.
+    pub fn new_unconfined_for_test(slab_bytes: i64) -> Result[CtWorkerRuntime, String] {
+        let mut rt = CtWorkerRuntime.new(slab_bytes)?
+        rt.policy.require_os_confinement = false
+        rt.confinement_installed = false
+        return Ok(rt)
+    }
+
+    /// Mark OS confinement as installed ONLY after `apply_self_confinement` succeeded.
+    pub fn mark_confinement_installed(mut self) -> void {
+        self.confinement_installed = true
+    }
+
+    /// Compile a `CtIrProgram` into a sealed, validated `ExecImage` for ANY
+    /// supported target architecture (AArch64 Darwin/Linux OR x86-64 Linux/Windows).
+    /// Host-arch gating lives strictly at native W^X jump/execution time!
+    pub fn compile_image_for_target(
+        prog: CtIrProgram,
+        sched: CtFuelSchedule,
+        target: Target,
+        fingerprint: u64,
+    ) -> Result[ExecImage, String] {
+        let is_a64 = match target {
+            Target.AArch64Darwin => true,
+            Target.AArch64Linux => true,
+            _ => false,
+        }
+        if is_a64 {
+            let compiled = ct_lower_aarch64(prog, sched)?
+            let mut image = ExecImage.new(target, compiled.entry_offset, fingerprint)
+            image.set_text(compiled.code.as_slice()) catch { return Err("image.set_text failed") }
+            let mut si: i64 = 0
+            while si < compiled.symbols.len() {
+                let sym = compiled.symbols[si]
+                image.add_symbol(sym.id, "ct_fn_" + ct_u32_to_dec(sym.id), ImageSection.Text, sym.offset) catch {
+                    return Err("image.add_symbol failed")
+                }
+                si += 1
+            }
+            let mut ri: i64 = 0
+            while ri < compiled.call_relocs.len() {
+                let rel = compiled.call_relocs[ri]
+                image.add_reloc(
+                    ImageSection.Text, rel.text_offset, RelocationKind.B26,
+                    ImageRelocTarget.InternalSymbol(rel.callee_fn_id), 0,
+                ) catch { return Err("image.add_reloc failed") }
+                ri += 1
+            }
+            let mut ui: i64 = 0
+            while ui < compiled.unwind_records.len() {
+                image.add_unwind_record(compiled.unwind_records[ui]) catch {
+                    return Err("image.add_unwind_record failed")
+                }
+                ui += 1
+            }
+            image.add_export("ct_entry", compiled.entry_offset, 0x43540000) catch {
+                return Err("image.add_export failed")
+            }
+            let _ = image.seal_digest()
+            return Ok(image)
+        }
+        let compiled = ct_lower_x86_64(prog, sched)?
+        let mut image = ExecImage.new(target, compiled.entry_offset, fingerprint)
+        image.set_text(compiled.code.as_slice()) catch { return Err("image.set_text failed") }
+        let mut si: i64 = 0
+        while si < compiled.symbols.len() {
+            let sym = compiled.symbols[si]
+            image.add_symbol(sym.id, "ct_fn_" + ct_u32_to_dec(sym.id), ImageSection.Text, sym.offset) catch {
+                return Err("image.add_symbol failed")
+            }
+            si += 1
+        }
+        let mut ri: i64 = 0
+        while ri < compiled.call_relocs.len() {
+            let rel = compiled.call_relocs[ri]
+            image.add_reloc(
+                ImageSection.Text, rel.text_offset, RelocationKind.Rel32,
+                ImageRelocTarget.InternalSymbol(rel.callee_fn_id), 0,
+            ) catch { return Err("image.add_reloc failed") }
+            ri += 1
+        }
+        let mut ui: i64 = 0
+        while ui < compiled.unwind_records.len() {
+            image.add_unwind_record(compiled.unwind_records[ui]) catch {
+                return Err("image.add_unwind_record failed")
+            }
+            ui += 1
+        }
+        image.add_export("ct_entry", compiled.entry_offset, 0x43540000) catch {
+            return Err("image.add_export failed")
+        }
+        let _ = image.seal_digest()
+        return Ok(image)
+    }
+
+    /// Compile a `CtIrProgram` for `host_target()` (AArch64 or x86-64), link and
+    /// publish it into W^X RX memory via `RelocLinker`, and return the pinned lease.
+    pub fn compile_and_publish(
+        mut self,
+        prog: CtIrProgram,
+        sched: CtFuelSchedule,
+        fingerprint: u64,
+    ) -> Result[PublishedCodeLease, String] {
+        if self.policy.require_os_confinement && !self.confinement_installed {
+            return Err("CT-JIT worker refused publication: OS confinement not installed")
+        }
+        let image = CtWorkerRuntime.compile_image_for_target(prog, sched, host_target(), fingerprint)?
+        let linker = RelocLinker.new(LinkPolicy.fail_closed_default())
+        let lease = linker.link_and_publish(self.slab, image, self.allowlist) catch {
+            return Err("RelocLinker.link_and_publish failed")
+        }
+        self.compiled_count += 1
+        return Ok(lease)
+    }
+
+    /// Execute a published native CT-JIT image via checked-return ABI with
+    /// worker-private `CtHostState` and exact `CtFuelSchedule` accounting.
+    pub fn execute_lease(
+        mut self,
+        lease: PublishedCodeLease,
+        args: Vec[i64],
+        mut hs: CtHostState,
+        snaps: Vec[CtHostQuerySnapshot],
+        invocation_kind: u32,
+    ) -> CtEvalTrace {
+        let initial_fuel = hs.fuel_remaining
+        let mut args_arr: [i64; 4] = [0, 0, 0, 0]
+        let mut ai: i64 = 0
+        while ai < args.len() && ai < 4 {
+            args_arr[ai] = args[ai]
+            ai += 1
+        }
+        let mut rctx = CtRuntimeCtx {
+            ctx: CtContext {
+                abi_version: CT_ABI_VERSION_V1,
+                struct_size: 64,
+                invocation_id: hs.invocation_id,
+                host_vtable_ptr: builtin.lossy_to[u64](builtin.addr(&self.vtable)),
+                arena_base: hs.arena.base_addr(),
+                arena_capacity: builtin.lossy_to[u32](hs.arena.capacity_bytes()),
+                invocation_kind: invocation_kind,
+                capabilities: hs.authoritative_caps,
+                fuel_remaining: hs.fuel_remaining,
+                depth_remaining: hs.depth_remaining,
+                flags: 0,
+            },
+            arena_used: builtin.lossy_to[u64](hs.arena.used_bytes()),
+        }
+        let mut out = CtOutput.empty()
+
+        let prev_hs = g_active_host_state_ptr
+        let prev_sn = g_active_snaps_ptr
+        g_active_host_state_ptr = builtin.lossy_to[i64](builtin.addr(&hs))
+        g_active_snaps_ptr = builtin.lossy_to[i64](builtin.addr(&snaps))
+
+        let raw_fn = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](lease.entry_address())) }
+        let entry = unsafe { builtin.bitcast[extern "C" fn(*mut CtRuntimeCtx, *const i64, *mut CtOutput) -> u32](raw_fn) }
+        let rctx_ptr = unsafe { ptr.from_addr[*mut CtRuntimeCtx](builtin.addr(&rctx)) }
+        let args_ptr = unsafe { ptr.from_addr[*const i64](builtin.addr(&args_arr[0])) }
+        let out_ptr = unsafe { ptr.from_addr[*mut CtOutput](builtin.addr(&out)) }
+        let ret_code = unsafe { entry(rctx_ptr, args_ptr, out_ptr) }
+
+        g_active_host_state_ptr = prev_hs
+        g_active_snaps_ptr = prev_sn
+
+        hs.fuel_remaining = rctx.ctx.fuel_remaining
+        let used = initial_fuel - hs.fuel_remaining
+        let peak_depth = rctx.ctx.flags >> 16
+        self.eval_count += 1
+
+        let final_status = if out.status.code != CT_STATUS_SUCCESS { out.status.code } else { ret_code }
+        let (diag_recs, tok_payload, tok_hygiene) = ct_materialize_host_outputs(hs)
+        return CtEvalTrace {
+            status: final_status,
+            trap_detail: out.result_kind,
+            value_tag: out.value.tag,
+            value_bits: out.value.payload_lo,
+            fuel_used: used,
+            depth_peak: peak_depth,
+            arena_peak_bytes: hs.arena.peak_bytes(),
+            diag_count: hs.diag_sink.emitted_count,
+            diag_records: diag_recs,
+            emitted_tokens: hs.emitted_tokens,
+            emitted_token_payload: tok_payload,
+            emitted_hygiene_scopes: tok_hygiene,
+            read_set_digest: hs.read_set.digest(),
+        }
+    }
+
+    /// Compile, publish, execute, retire, and drain a single CT-IR invocation
+    /// cleanly (helper used by single-shot differential certification).
+    pub fn compile_and_execute(
+        mut self,
+        prog: CtIrProgram,
+        args: Vec[i64],
+        mut hs: CtHostState,
+        snaps: Vec[CtHostQuerySnapshot],
+        sched: CtFuelSchedule,
+        invocation_kind: u32,
+        fingerprint: u64,
+    ) -> Result[CtEvalTrace, String] {
+        let mut lease = self.compile_and_publish(prog, sched, fingerprint)?
+        let trace = self.execute_lease(lease, args, hs, snaps, invocation_kind)
+        let _ = lease.retire(self.slab)
+        lease.drain()
+        self.retired_count += 1
+        return Ok(trace)
+    }
+
+    /// Encode a persistent worker IPC request frame (`KSBX` wrapping `CTJ2` + `CTIR`).
+    pub fn encode_eval_frame(
+        mut ch: SandboxChannel,
+        req: CtWireInvokeRequest,
+        prog: CtIrProgram,
+        args: Vec[i64],
+    ) -> Result[void, String] {
+        let req_b = ct_wire_encode_invoke_req(req)
+        let ir_b = ct_ir_encode(prog)
+        let mut payload = Vec[u8].new()
+        let mut i: i64 = 0
+        while i < req_b.len() { payload.push(req_b[i]); i += 1 }
+        // Arg count + 4 args (little-endian u64)
+        let argc = builtin.lossy_to[u32](args.len())
+        payload.push(builtin.lossy_to[u8](argc & 0xFF))
+        payload.push(builtin.lossy_to[u8]((argc >> 8) & 0xFF))
+        payload.push(builtin.lossy_to[u8]((argc >> 16) & 0xFF))
+        payload.push(builtin.lossy_to[u8]((argc >> 24) & 0xFF))
+        let mut ai: i64 = 0
+        while ai < args.len() {
+            let v = builtin.bitcast[u64](args[ai])
+            let mut bi: u64 = 0
+            while bi < 8 {
+                payload.push(builtin.lossy_to[u8]((v >> (bi * 8)) & 0xFF))
+                bi += 1
+            }
+            ai += 1
+        }
+        i = 0
+        while i < ir_b.len() { payload.push(ir_b[i]); i += 1 }
+        ch.send_frame(CT_IPC_EVAL_REQUEST, payload) catch { return Err("channel send_frame failed") }
+        return Ok(())
+    }
+
+    /// Decode a `CT_IPC_EVAL_REQUEST` frame payload into `(req, args, prog)`.
+    pub fn decode_eval_payload(payload: Vec[u8]) -> Result[(CtWireInvokeRequest, Vec[i64], CtIrProgram), String] {
+        // 16B header + 64B payload = 80B CTJ2 invoke request
+        if payload.len() < 84 { return Err("eval payload truncated") }
+        let mut req_b = Vec[u8].with_capacity(80)
+        let mut i: i64 = 0
+        while i < 80 { req_b.push(payload[i]); i += 1 }
+        let req = ct_wire_decode_invoke_req(req_b) catch { return Err("bad CTJ2 invoke req") }
+        let pos0: i64 = 80
+        let b0 = builtin.to[u32](payload[pos0])
+        let b1 = builtin.to[u32](payload[pos0 + 1])
+        let b2 = builtin.to[u32](payload[pos0 + 2])
+        let b3 = builtin.to[u32](payload[pos0 + 3])
+        let argc = builtin.to[i64](b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+        let mut pos: i64 = 84
+        if argc < 0 || argc > 16 || pos + argc * 8 > payload.len() {
+            return Err("bad eval argc")
+        }
+        let mut args = Vec[i64].with_capacity(argc)
+        let mut ai: i64 = 0
+        while ai < argc {
+            let mut v: u64 = 0
+            let mut bi: u64 = 0
+            while bi < 8 {
+                v = v | (builtin.to[u64](payload[pos]) << (bi * 8))
+                pos += 1
+                bi += 1
+            }
+            args.push(builtin.bitcast[i64](v))
+            ai += 1
+        }
+        let mut ir_b = Vec[u8].with_capacity(payload.len() - pos)
+        while pos < payload.len() {
+            ir_b.push(payload[pos])
+            pos += 1
+        }
+        let prog = ct_ir_decode(ir_b)?
+        return Ok((req, args, prog))
+    }
+
+    /// Encode a `CT_IPC_EVAL_RESULT` frame containing `CtWireInvokeResponse` +
+    /// trap detail + depth peak + diag count.
+    pub fn encode_result_frame(
+        mut ch: SandboxChannel,
+        invocation_id: u64,
+        trace: CtEvalTrace,
+    ) -> Result[void, String] {
+        let resp = CtWireInvokeResponse {
+            invocation_id: invocation_id,
+            status: CtStatus.from_code(trace.status),
+            emitted_tokens: trace.emitted_tokens,
+            value: CtValue {
+                tag: trace.value_tag,
+                flags: 0,
+                payload_lo: trace.value_bits,
+                payload_hi: 0,
+            },
+            primary_span: CtSpan.new(trace.trap_detail, trace.depth_peak),
+            fuel_used: trace.fuel_used,
+            read_set_digest: builtin.bitcast[u64](trace.read_set_digest),
+        }
+        let rb = ct_wire_encode_invoke_resp(resp)
+        let mut payload = Vec[u8].with_capacity(rb.len() + 24 + trace.diag_records.len() + trace.emitted_token_payload.len() + trace.emitted_hygiene_scopes.len())
+        let mut i: i64 = 0
+        while i < rb.len() { payload.push(rb[i]); i += 1 }
+        let dc = trace.diag_count
+        payload.push(builtin.lossy_to[u8](dc & 0xFF))
+        payload.push(builtin.lossy_to[u8]((dc >> 8) & 0xFF))
+        payload.push(builtin.lossy_to[u8]((dc >> 16) & 0xFF))
+        payload.push(builtin.lossy_to[u8]((dc >> 24) & 0xFF))
+        // arena_peak_bytes (u64 LE)
+        let ap = builtin.bitcast[u64](trace.arena_peak_bytes)
+        let mut bi: u64 = 0
+        while bi < 8 { payload.push(builtin.lossy_to[u8]((ap >> (bi * 8)) & 0xFF)); bi += 1 }
+        // Length-prefixed materialized diag_records, emitted_token_payload, emitted_hygiene_scopes
+        let dr_b = trace.diag_records.as_bytes()
+        let tp_b = trace.emitted_token_payload.as_bytes()
+        let th_b = trace.emitted_hygiene_scopes.as_bytes()
+        let lens: [u32; 3] = [builtin.lossy_to[u32](dr_b.len()), builtin.lossy_to[u32](tp_b.len()), builtin.lossy_to[u32](th_b.len())]
+        let mut li: i64 = 0
+        while li < 3 {
+            let lv = lens[li]
+            payload.push(builtin.lossy_to[u8](lv & 0xFF))
+            payload.push(builtin.lossy_to[u8]((lv >> 8) & 0xFF))
+            payload.push(builtin.lossy_to[u8]((lv >> 16) & 0xFF))
+            payload.push(builtin.lossy_to[u8]((lv >> 24) & 0xFF))
+            li += 1
+        }
+        i = 0; while i < dr_b.len() { payload.push(dr_b[i]); i += 1 }
+        i = 0; while i < tp_b.len() { payload.push(tp_b[i]); i += 1 }
+        i = 0; while i < th_b.len() { payload.push(th_b[i]); i += 1 }
+        ch.send_frame(CT_IPC_EVAL_RESULT, payload) catch { return Err("channel send result failed") }
+        return Ok(())
+    }
+
+    /// Decode a `CT_IPC_EVAL_RESULT` frame payload back into `CtEvalTrace`.
+    pub fn decode_result_payload(payload: Vec[u8]) -> Result[(u64, CtEvalTrace), String] {
+        if payload.len() < 84 { return Err("eval result truncated") }
+        let mut rb = Vec[u8].with_capacity(80)
+        let mut i: i64 = 0
+        while i < 80 { rb.push(payload[i]); i += 1 }
+        let resp = ct_wire_decode_invoke_resp(rb) catch { return Err("bad CTJ2 invoke resp") }
+        let dc = builtin.to[u32](payload[80])
+            | (builtin.to[u32](payload[81]) << 8)
+            | (builtin.to[u32](payload[82]) << 16)
+            | (builtin.to[u32](payload[83]) << 24)
+        let mut arena_peak: i64 = 0
+        let mut diag_recs = ""
+        let mut tok_payload = ""
+        let mut tok_hygiene = ""
+        if payload.len() >= 104 {
+            let mut ap: u64 = 0
+            let mut bi: u64 = 0
+            while bi < 8 {
+                ap = ap | (builtin.to[u64](payload[84 + builtin.lossy_to[i64](bi)]) << (bi * 8))
+                bi += 1
+            }
+            arena_peak = builtin.bitcast[i64](ap)
+            let dr_len = builtin.to[i64](
+                builtin.to[u32](payload[92]) | (builtin.to[u32](payload[93]) << 8)
+                | (builtin.to[u32](payload[94]) << 16) | (builtin.to[u32](payload[95]) << 24)
+            )
+            let tp_len = builtin.to[i64](
+                builtin.to[u32](payload[96]) | (builtin.to[u32](payload[97]) << 8)
+                | (builtin.to[u32](payload[98]) << 16) | (builtin.to[u32](payload[99]) << 24)
+            )
+            let th_len = builtin.to[i64](
+                builtin.to[u32](payload[100]) | (builtin.to[u32](payload[101]) << 8)
+                | (builtin.to[u32](payload[102]) << 16) | (builtin.to[u32](payload[103]) << 24)
+            )
+            let mut pos: i64 = 104
+            if pos + dr_len + tp_len + th_len <= payload.len() {
+                let mut dr_b = Vec[u8].with_capacity(dr_len)
+                let mut k: i64 = 0
+                while k < dr_len { dr_b.push(payload[pos]); pos += 1; k += 1 }
+                diag_recs = bytes_to_string_lossy(dr_b.as_slice())
+                let mut tp_b = Vec[u8].with_capacity(tp_len)
+                k = 0
+                while k < tp_len { tp_b.push(payload[pos]); pos += 1; k += 1 }
+                tok_payload = bytes_to_string_lossy(tp_b.as_slice())
+                let mut th_b = Vec[u8].with_capacity(th_len)
+                k = 0
+                while k < th_len { th_b.push(payload[pos]); pos += 1; k += 1 }
+                tok_hygiene = bytes_to_string_lossy(th_b.as_slice())
+            }
+        }
+        let trace = CtEvalTrace {
+            status: resp.status.code,
+            trap_detail: resp.primary_span.offset,
+            value_tag: resp.value.tag,
+            value_bits: resp.value.payload_lo,
+            fuel_used: resp.fuel_used,
+            depth_peak: resp.primary_span.len,
+            arena_peak_bytes: arena_peak,
+            diag_count: dc,
+            diag_records: diag_recs,
+            emitted_tokens: resp.emitted_tokens,
+            emitted_token_payload: tok_payload,
+            emitted_hygiene_scopes: tok_hygiene,
+            read_set_digest: builtin.bitcast[i64](resp.read_set_digest),
+        }
+        return Ok((resp.invocation_id, trace))
+    }
+
+    /// Report host sandbox capabilities used by this worker.
+    pub fn host_sandbox_detail(self) -> String {
+        return sandbox_probe_host().detail
+    }
+
+    /// Watchdog helper used by the parent broker when managing an out-of-process worker.
+    pub fn kill_hung_worker(pid: i64, grace_ms: i64) -> bool {
+        return terminate_process_pid(pid, grace_ms)
+    }
+}
+
+/// Parent-side broker tracking worker lifecycle, watchdog timeouts, and auto-respawn
+/// statistics across crashes/kills/OOMs.
+pub struct CtWorkerSupervisor {
+    pub worker_pid: i64,
+    pub worker_alive: bool,
+    pub respawn_count: u64,
+    pub crash_count: u64,
+    pub timeout_count: u64,
+    pub total_requests: u64,
+    pub watchdog_timeout_ms: i64,
+}
+
+impl CtWorkerSupervisor {
+    pub fn new(watchdog_timeout_ms: i64) -> CtWorkerSupervisor {
+        return CtWorkerSupervisor {
+            worker_pid: 0,
+            worker_alive: false,
+            respawn_count: 0,
+            crash_count: 0,
+            timeout_count: 0,
+            total_requests: 0,
+            watchdog_timeout_ms: watchdog_timeout_ms,
+        }
+    }
+
+    pub fn mark_spawned(mut self, pid: i64) -> void {
+        self.worker_pid = pid
+        self.worker_alive = true
+    }
+
+    pub fn start_request_watchdog(self) -> SandboxWatchdog {
+        return SandboxWatchdog.start(self.watchdog_timeout_ms, 0)
+    }
+
+    /// Handle a detected worker crash or watchdog kill deterministically:
+    /// mark dead, record telemetry, return `EngineFault`, and prepare respawn.
+    pub fn record_crash_and_respawn(mut self, timed_out: bool, next_pid: i64) -> CtStatus {
+        self.crash_count += 1
+        if timed_out {
+            self.timeout_count += 1
+        }
+        self.worker_alive = false
+        self.worker_pid = next_pid
+        self.worker_alive = true
+        self.respawn_count += 1
+        return CtStatus.from_code(CT_STATUS_ENGINE_FAULT)
+    }
+}

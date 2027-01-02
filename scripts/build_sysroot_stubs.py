@@ -43,6 +43,9 @@ MACOS_RUNTIME_SYMBOLS = (
     "_posix_spawn_file_actions_addinherit_np", "_posix_spawnattr_setpgroup",
     "_strcspn", "_task_info", "_tcgetattr", "_tcsetattr",
     "___ulock_wait", "___ulock_wake",
+    "___strcpy_chk", "___udivti3", "_clock_getres", "_fdopen",
+    "_getsegmentdata", "_os_unfair_lock_trylock", "_pthread_mach_thread_np",
+    "_rewind", "_setvbuf", "_thread_policy_set", "_waitid",
 )
 
 WIN32_DEFS = {

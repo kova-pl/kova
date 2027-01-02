@@ -2,16 +2,20 @@
 package kova_stage1
 
 import runtime_abi
+import llvm_worker.{llvm_worker_run_link}
+import stage1.opt.compiler_pgo_layout.{native_linker, native_order_args}
+import stage1.storage.map.{DomainMap}
 import session_config.{CompileSessionConfig, compile_session_config_from_env, compile_session_config_resolve}
 import kova_obs_sidecar
 import llvm_obs_index.{kova_obs_record_symbols, kova_obs_index_path}
+import stage1.pir.cbpir_probe_cost.{PROBE_PREFIX}
 import build_cas
 import build_dag
 import std.process.{Cmd}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.text.{domain_split}
-import std.text.{replace_all, contains, ends_with, parse_i64}
+import std.text.{replace_all, contains, ends_with, parse_i64, trim, byte_at}
 import opt.scratch_arena.{ScratchArena}
 
 // Build-time paths are injected by the stage1 integration. The executable
@@ -22,6 +26,7 @@ pub struct LilRoots {
     pub runtime: String = "",
     pub crypto: String = "",
     pub compact: String = "",
+    pub alloc: String = "",
     pub sdk: String = "",
     pub backend_rsp: String = "",
 }
@@ -31,22 +36,22 @@ pub struct LilNativeRuntimeLibs {
     pub kova_core: String,
     pub crypto: String,
     pub compact: String,
+    pub alloc: String = "",
+    pub allocator: String = "system",
 }
 
 extern "C" fn keel_rt_host_executable_access(path: String) -> i32
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
+extern "C" fn keel_rt_host_daemon_in_server() -> i32
 extern "C" fn kova_llvm_bridge_default_host_triple(out: *mut u8, capacity: usize) -> i32
 extern "C" fn kova_llvm_bridge_is_host_target(triple: String) -> i32
 extern "C" fn kova_llvm_bridge_gzip_size(data: *const u8, length: i64) -> i64
-extern "C" fn keel_fs_os_open(root: String) -> i64
-extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
-extern "C" fn keel_fs_os_destroy(fs: i64)
 
 fn lil_list_names(path: String, names: DomainVec[String]) -> Result[void, String] {
     let directory = unsafe { keel_rt_host_dir_open(path) }
     if directory == 0 { return Err("cannot enumerate " + path) }
     defer { unsafe { keel_rt_host_dir_close(directory) } }
-    let mut result = DomainBytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    let mut result = DomainBytes.owned_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
     defer result.drop()
     let kind = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
     while true {
@@ -145,17 +150,36 @@ fn lil_dir_exists(path: String) -> bool {
     return true
 }
 
-fn lil_file_exists(path: String) -> bool {
+pub fn lil_file_exists(path: String) -> bool {
     if path == "" { return false }
     if unsafe { keel_rt_host_file_size(path) } > 0 { return true }
     // Resolve links before checking zero-length files through the confined
     // filesystem API. The size helper reports zero for missing paths too.
     let real = lil_normal_path(unsafe { keel_rt_host_realpath(path) })
     if real == "" { return false }
-    let fs = unsafe { keel_fs_os_open(host_path_dirname(real)) }
-    if fs == 0 { return false }
-    defer { unsafe { keel_fs_os_destroy(fs) } }
-    return unsafe { keel_fs_os_is_file(fs, host_path_basename(real)) } != 0
+    let fs = BuildCacheFs.open(host_path_dirname(real)) catch { return false }
+    defer fs.destroy()
+    return fs.is_file(host_path_basename(real))
+}
+
+pub fn lil_file_blake3(path: String) -> Result[String, String] {
+    let real = unsafe { keel_rt_host_realpath(path) }
+    let target = if real != "" { real } else { path }
+    let parent = host_path_dirname(target)
+    let base = host_path_basename(target)
+    if base == "" { return Err("cannot read link archive: " + path) }
+    let fs = BuildCacheFs.open(if parent == "" { "." } else { parent }) catch {
+        return Err("cannot read link archive: " + path)
+    }
+    defer fs.destroy()
+    let bytes = fs.read_bytes(base, 268435456) catch err {
+        if err == "CAS blob exceeds read limit" {
+            return Ok("")
+        }
+        return Err("cannot read link archive: " + path)
+    }
+    defer bytes.drop()
+    return Ok(build_blake3_bytes(bytes))
 }
 
 pub fn lil_backend_installed_root(roots: LilRoots) -> String {
@@ -189,11 +213,11 @@ fn lil_native_archive(executable: String, override: String, built: String, insta
     let paths = DomainVec[String].new()
     defer paths.drop()
     let basename = host_path_basename(built)
-    lil_add_dir(paths, executable, installed, basename)
     if override != "" {
         if main { lil_add_path(paths, override) }
         lil_add_dir(paths, host_path_dirname(override), installed, basename)
     }
+    lil_add_dir(paths, executable, installed, basename)
     if executable != "" { lil_add_dir(paths, host_path_join(host_path_dirname(executable), "lib"), installed, basename) }
     lil_add_path(paths, built)
     for path in paths { if lil_file_exists(path) { return Ok(path) } }
@@ -366,7 +390,21 @@ fn lil_find_link_debug_dylib_arg(args: DomainVec[String]) -> String {
     return ""
 }
 
+fn lil_use_inprocess_link(from_daemon: bool) -> bool {
+    if from_daemon || unsafe { keel_rt_host_daemon_in_server() } != 0 { return false }
+    let v = env_get("KOVA_LLVM_INPROCESS") ?? ""
+    if v == "0" || v == "false" { return false }
+    if v == "1" || v == "true" { return true }
+    if (env_get("KOVA_LLVM_BRIDGE_WORKER_EXE") ?? "") != "" { return false }
+    return true
+}
+
 fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: DomainVec[String], storage: DomainVec[DomainBytes]) -> Result[void, String] {
+    return lil_bridge_link_for(cgu, kind, output, args, storage, false)
+}
+
+fn lil_bridge_link_for(cgu: LilCgu, kind: u32, output: String, args: DomainVec[String], storage: DomainVec[DomainBytes],
+                       from_daemon: bool) -> Result[void, String] {
     let out = lil_cstring(output, storage, false)?
     let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate linker argument storage") }
     defer scratch.destroy()
@@ -400,6 +438,9 @@ fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: DomainVec[Strin
             }
         }
     }
+    if !lil_use_inprocess_link(from_daemon) {
+        return llvm_worker_run_link(kind, cgu.target.kind, cgu.target.triple, output, use_args)
+    }
     let table = lil_arguments(use_args, storage, scratch)?
     let target = LilBridgeTarget { kind: cgu.target.kind, triple: lil_cstring(cgu.target.triple, storage, false)? }
     let options = LilBridgeLinkOptions { target: target, kind: kind, output: out,
@@ -412,6 +453,12 @@ fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: DomainVec[Strin
         let pointer = ptr.from_addr[*mut LilBridgeLinkOptions](builtin.addr(payload.as_mut_ptr()))
         if kind <= 2 { kova_llvm_bridge_link_native(pointer, cgu.error.as_mut_ptr()) }
         else { kova_llvm_bridge_link_wasm(pointer, cgu.error.as_mut_ptr()) }
+    }
+    if status != 0 {
+        let diag = lil_read_cstr(builtin.addr(cgu.error.as_mut_ptr()), 512)
+        if contains(diag, "lld_poisoned:") {
+            return llvm_worker_run_link(kind, cgu.target.kind, cgu.target.triple, output, use_args)
+        }
     }
     return lil_bridge_check(status, cgu.error, "link LLVM objects")
 }
@@ -432,9 +479,9 @@ fn lil_archive(cgu: LilCgu, output: String, args: DomainVec[String], storage: Do
 pub fn host_prelink_elf(target: String, output: String, args: DomainVec[String]) -> Result[void, String] {
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
-    let cgu = lil_cgu_open(LilBackendOptions { target: target, session: CompileSessionConfig {} }, true, storage)?
+    let cgu = lil_cgu_open(LilBackendOptions { target: target, order_symbols: None, session: CompileSessionConfig {} }, true, storage)?
     defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
-    return lil_bridge_link(cgu, 1, output, args, storage)
+    return lil_bridge_link_for(cgu, 1, output, args, storage, false)
 }
 
 pub fn lil_append_inputs(args: DomainVec[String], libraries: String, format: String) -> Result[void, String] {
@@ -452,6 +499,9 @@ pub fn lil_append_inputs(args: DomainVec[String], libraries: String, format: Str
             } else {
                 args.push("--rpath=" + rpath)
             }
+        } else if lil_extract_stack_size_value(arg) != "" {
+            args.push("-z")
+            args.push("stack-size=" + lil_extract_stack_size_value(arg))
         } else { args.push(arg) }
     }
     return Ok(void)
@@ -558,6 +608,14 @@ fn lil_linux_gcc_dir(target: LilTarget, shared: bool) -> String {
         ["/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"])
 }
 
+pub fn lil_linux_system_lib_dir(triple: String, roots: LilRoots) -> String {
+    return lil_linux_library(LilTarget { kind: 0, triple: triple, data_layout: "" }, roots, "")
+}
+
+pub fn lil_linux_gcc_lib_dir(triple: String, shared: bool) -> String {
+    return lil_linux_gcc_dir(LilTarget { kind: 0, triple: triple, data_layout: "" }, shared)
+}
+
 fn lil_append_linux_libraries(args: DomainVec[String], target: LilTarget, roots: LilRoots, gcc: String,
     crtend: String) {
     let dir = lil_linux_library(target, roots, "")
@@ -583,10 +641,14 @@ fn lil_append_linux_libraries(args: DomainVec[String], target: LilTarget, roots:
     if crtn != "" { args.push(crtn) }
 }
 
-fn lil_append_windows_libraries(args: DomainVec[String]) {
+pub fn lil_append_windows_libraries_for(args: DomainVec[String], crt_mode: String) {
     let crt = unsafe { keel_rt_host_win_crt() }
-    let static_crt = crt == "MultiThreaded" || crt == "MultiThreadedDebug"
-    let suffix = if crt == "MultiThreadedDebug" || crt == "MultiThreadedDebugDLL" { "d.lib" } else { ".lib" }
+    let static_crt = if crt_mode == "system-ucrt" { false }
+        else if crt_mode == "static" { true }
+        else { crt == "MultiThreaded" || crt == "MultiThreadedDebug" }
+    let suffix = if crt_mode == "system-ucrt" { ".lib" }
+        else if crt == "MultiThreadedDebug" || crt == "MultiThreadedDebugDLL" { "d.lib" }
+        else { ".lib" }
     let prefix = if static_crt { "lib" } else { "" }
     let startup = if static_crt { "libcmt" } else { "msvcrt" }
     args.push(startup + suffix)
@@ -602,14 +664,177 @@ fn lil_append_windows_libraries(args: DomainVec[String]) {
     args.push("user32.lib")
 }
 
-fn lil_append_windows_link_flags(args: DomainVec[String], sess: CompileSessionConfig) {
+fn lil_append_windows_libraries(args: DomainVec[String]) {
+    lil_append_windows_libraries_for(args, "")
+}
+
+pub fn lil_append_windows_crt_link_flags(args: DomainVec[String], crt_mode: String) {
+    if crt_mode == "system-ucrt" {
+        args.push("/NODEFAULTLIB:libcmt.lib")
+        args.push("/NODEFAULTLIB:libvcruntime.lib")
+        args.push("/NODEFAULTLIB:libucrt.lib")
+    }
+}
+
+pub fn lil_compact_rt_compatible(options: LilBackendOptions, shared: bool, sess: CompileSessionConfig) -> bool {
+    return !shared && !options.release_symbols && options.sanitizer == 0 &&
+           !sess.crash_out_set && !sess.bench_build
+}
+
+pub fn lil_allocator_mode_valid(mode: String) -> bool {
+    return mode == "" || mode == "auto" || mode == "system" || mode == "mimalloc"
+}
+
+pub fn lil_find_alloc_mimalloc_archive(roots: LilRoots, full_rt: String, sess: CompileSessionConfig) -> String {
+    let windows = unsafe { keel_rt_host_os() } == "windows"
+    let installed = "libkova_rt_alloc_mimalloc.a"
+    let built = if windows { "kova_rt_alloc_mimalloc.lib" } else { installed }
+    let exe = lil_executable_dir(roots)
+    let configured = lil_normal_path(sess.rt_lib)
+    let resolved = if configured == "" { "" } else { unsafe { keel_rt_host_realpath(configured) } }
+    let override = if resolved != "" { lil_normal_path(resolved) } else { configured }
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    if full_rt != "" { lil_add_dir(paths, host_path_dirname(full_rt), installed, built) }
+    lil_add_dir(paths, exe, installed, built)
+    if override != "" { lil_add_dir(paths, host_path_dirname(override), installed, built) }
+    if exe != "" { lil_add_dir(paths, host_path_join(host_path_dirname(exe), "lib"), installed, built) }
+    lil_add_path(paths, roots.alloc)
+    for path in paths { if lil_file_exists(path) { return path } }
+    return ""
+}
+
+fn lil_resolve_linux_static_sysroot_for_opts(options: LilBackendOptions, roots: LilRoots,
+                                              shared: bool, sess: CompileSessionConfig) -> String {
+    let format = unsafe { keel_rt_host_os() }
+    if format != "linux" || shared || options.sanitizer != 0 { return "" }
+    let arch = if options.target != "" {
+        if str_starts_with(options.target, "aarch64") { "aarch64" } else { "x86_64" }
+    } else {
+        unsafe { keel_rt_host_arch() }
+    }
+    return lil_resolve_linux_static_sysroot(arch, roots, shared, options.libraries, false, options.libc_mode, sess)
+}
+
+pub fn lil_resolve_allocator(mode: String, is_static_musl: bool, options: LilBackendOptions,
+                             roots: LilRoots, full_rt: String, sess: CompileSessionConfig) -> Result[(String, String), String] {
+    if !lil_allocator_mode_valid(mode) {
+        return Err("invalid --allocator value `" + mode + "` (expected auto, system, or mimalloc)")
+    }
+    if mode == "mimalloc" {
+        if contains(options.target, "-linux-android") {
+            return Err("--allocator=mimalloc is not yet supported on Android targets")
+        }
+        if options.sanitizer != 0 || options.sanitize_mem {
+            return Err("--allocator=mimalloc cannot be combined with --sanitize")
+        }
+        let archive = lil_find_alloc_mimalloc_archive(roots, full_rt, sess)
+        if archive == "" {
+            return Err("allocator archive `libkova_rt_alloc_mimalloc.a` not found for --allocator=mimalloc")
+        }
+        return Ok(("mimalloc", archive))
+    }
+    if mode == "system" { return Ok(("system", "")) }
+    if is_static_musl && !options.size_opt && !options.compact_rt &&
+       options.sanitizer == 0 && !options.sanitize_mem {
+        let archive = lil_find_alloc_mimalloc_archive(roots, full_rt, sess)
+        if archive != "" { return Ok(("mimalloc", archive)) }
+    }
+    return Ok(("system", ""))
+}
+
+pub fn lil_resolve_native_runtime_libs(roots: LilRoots, options: LilBackendOptions,
+                                       shared: bool, sess: CompileSessionConfig) -> Result[LilNativeRuntimeLibs, String] {
+    if !lil_allocator_mode_valid(options.allocator_mode) {
+        return Err("invalid --allocator value `" + options.allocator_mode + "` (expected auto, system, or mimalloc)")
+    }
+    let compat_compact = lil_compact_rt_compatible(options, shared, sess)
+    if options.compact_rt && !compat_compact {
+        if sess.crash_out_set {
+            return Err("--compact-rt cannot be combined with KOVA_CRASH_OUT")
+        }
+        if sess.bench_build {
+            return Err("--compact-rt cannot be combined with KOVA_BENCH_BUILD")
+        }
+        return Err("--compact-rt cannot be combined with --shared, --release-symbols=line-tables, or --sanitize")
+    }
+    let prefer_compact = !options.compact_rt && compat_compact && (options.opt_level > 0 || options.size_opt)
+    let mut libs = if options.compact_rt {
+        lil_find_native_runtime_libs_for(roots, true, sess)?
+    } else if prefer_compact && options.size_opt {
+        lil_find_native_runtime_libs_for(roots, true, sess) catch {
+            lil_find_native_runtime_libs_for(roots, false, sess)?
+        }
+    } else {
+        lil_find_native_runtime_libs_for(roots, prefer_compact, sess)?
+    }
+    let is_static_musl = lil_resolve_linux_static_sysroot_for_opts(options, roots, shared, sess) != ""
+    let (alloc_name, alloc_archive) = lil_resolve_allocator(
+        options.allocator_mode, is_static_musl, options, roots, libs.full, sess,
+    )?
+    if options.pgo_core != "" { libs.kova_core = options.pgo_core }
+    libs.allocator = alloc_name
+    libs.alloc = alloc_archive
+    return Ok(libs)
+}
+
+fn lil_is_same_dir(dir: String, norm_other: String, canon_other: String) -> bool {
+    if norm_other == "" { return false }
+    let norm_dir = lil_normal_path(dir)
+    if norm_dir == norm_other { return true }
+    let canon_dir = lil_canonical_path(dir)
+    return canon_other != "" && canon_dir == canon_other
+}
+
+fn lil_has_windows_static_crt_in_lib_env(bundled_win: String) -> bool {
+    let norm_bundled = if bundled_win == "" { "" } else { lil_normal_path(bundled_win) }
+    let canon_bundled = if bundled_win == "" { "" } else { lil_canonical_path(bundled_win) }
+    let search = domain_split(unsafe { keel_env_get("LIB") }, ";")
+    defer search.drop()
+    let mut found_cmt = false
+    let mut found_vcrt = false
+    let mut found_ucrt = false
+    for dir in search {
+        if dir == "" { continue }
+        if lil_is_same_dir(dir, norm_bundled, canon_bundled) { continue }
+        if lil_file_exists(host_path_join(dir, "libcmt.lib")) { found_cmt = true }
+        if lil_file_exists(host_path_join(dir, "libvcruntime.lib")) { found_vcrt = true }
+        if lil_file_exists(host_path_join(dir, "libucrt.lib")) { found_ucrt = true }
+    }
+    return found_cmt && found_vcrt && found_ucrt
+}
+
+pub fn lil_check_windows_crt_mode(crt_mode: String, bundled_win: String, sess: CompileSessionConfig) -> Result[void, String] {
+    if crt_mode != "static" { return Ok(void) }
+    if sess.force_bundled_sysroot {
+        return Err("--crt=static requires genuine MSVC/Windows SDK static CRT archives (libcmt.lib, libvcruntime.lib, libucrt.lib); bundled Windows sysroot contains import-library stubs for ucrtbase.dll. Use --crt=system-ucrt or unset KOVA_FORCE_BUNDLED_SYSROOT with LIB pointing to the MSVC/Windows SDK")
+    }
+    if bundled_win != "" && !lil_has_windows_static_crt_in_lib_env(bundled_win) {
+        return Err("--crt=static requires genuine MSVC/Windows SDK static CRT archives (libcmt.lib, libvcruntime.lib, libucrt.lib) in LIB; refusing to fall back to bundled Windows import-library stubs for ucrtbase.dll. Use --crt=system-ucrt or set LIB to the MSVC/Windows SDK")
+    }
+    return Ok(void)
+}
+
+pub fn lil_append_windows_link_flags_for(args: DomainVec[String], sess: CompileSessionConfig,
+                                         crt_mode: String, bundled_win: String) {
     args.push("/OPT:REF")
     args.push("/Brepro")
     if !sess.force_bundled_sysroot {
+        let exclude_bundled = crt_mode == "static" && bundled_win != ""
+        let norm_bundled = if exclude_bundled { lil_normal_path(bundled_win) } else { "" }
+        let canon_bundled = if exclude_bundled { lil_canonical_path(bundled_win) } else { "" }
         let search = domain_split(unsafe { keel_env_get("LIB") }, ";")
         defer search.drop()
-        for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
+        for dir in search {
+            if dir == "" { continue }
+            if exclude_bundled && lil_is_same_dir(dir, norm_bundled, canon_bundled) { continue }
+            args.push("/libpath:" + dir)
+        }
     }
+}
+
+fn lil_append_windows_link_flags(args: DomainVec[String], sess: CompileSessionConfig) {
+    lil_append_windows_link_flags_for(args, sess, "", "")
 }
 
 fn lil_canonical_path(path: String) -> String {
@@ -648,6 +873,60 @@ fn lil_has_static_link_flag(libraries: String) -> bool {
         if arg == "-static" || arg == "-Bstatic" || arg == "-Wl,-static" || arg == "-Wl,-Bstatic" {
             return true
         }
+    }
+    return false
+}
+
+fn lil_is_valid_stack_size_num(value: String) -> bool {
+    let n = str_len(value)
+    if n == 0 { return false }
+    let mut i: i64 = 0
+    if n > 2 && str_at(value, 0) == 48 && (str_at(value, 1) == 120 || str_at(value, 1) == 88) {
+        i = 2
+        if i >= n { return false }
+        while i < n {
+            let c = str_at(value, i)
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+            if !ok { return false }
+            i += 1
+        }
+        return true
+    }
+    while i < n {
+        let c = str_at(value, i)
+        if c < 48 || c > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn lil_extract_stack_size_value(arg: String) -> String {
+    let mut val = ""
+    if str_starts_with(arg, "-Wl,-z,stack-size=") { val = lil_tail(arg, 18) }
+    else if str_starts_with(arg, "-Wl,-zstack-size=") { val = lil_tail(arg, 17) }
+    else if str_starts_with(arg, "-zstack-size=") { val = lil_tail(arg, 13) }
+    else if str_starts_with(arg, "-z,stack-size=") { val = lil_tail(arg, 14) }
+    else { return "" }
+    return if lil_is_valid_stack_size_num(val) { val } else { "" }
+}
+
+fn lil_has_stack_size_flag(libraries: String) -> bool {
+    let lines = domain_split(libraries, "\n")
+    defer lines.drop()
+    let n = lines.len()
+    let mut i: i64 = 0
+    while i < n {
+        let line = lines.index_get(i)
+        let arg = if str_len(line) > 0 && str_at(line, str_len(line) - 1) == 13 { lil_slice(line, 0, str_len(line) - 1) } else { line }
+        if lil_extract_stack_size_value(arg) != "" { return true }
+        if arg == "-z" && i + 1 < n {
+            let next_line = lines.index_get(i + 1)
+            let next_arg = if str_len(next_line) > 0 && str_at(next_line, str_len(next_line) - 1) == 13 { lil_slice(next_line, 0, str_len(next_line) - 1) } else { next_line }
+            if str_starts_with(next_arg, "stack-size=") && lil_is_valid_stack_size_num(lil_tail(next_arg, 11)) {
+                return true
+            }
+        }
+        i += 1
     }
     return false
 }
@@ -886,13 +1165,20 @@ fn lil_append_runtime_archive(args: DomainVec[String], library: String, format: 
 
 pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], options: LilBackendOptions, target: LilTarget,
                      roots: LilRoots, shared: bool, output: String) -> Result[void, String] {
+    if shared && contains(target.triple, "-linux-android") {
+        return Err("Android shared library links must be dispatched through the NDK Clang link driver (android_shared_link_plan)")
+    }
     let sess = compile_session_config_resolve(options.session)
+    native_order_args(args, native_linker(target.triple, false), options.order_file, false)
     let format = unsafe { keel_rt_host_os() }
-    let compact = !shared && options.opt_level > 0 && !options.release_symbols &&
-                  options.sanitizer == 0 &&
-                  !sess.crash_out_set &&
-                  !sess.bench_build
-    let libs = lil_find_native_runtime_libs_for(roots, compact, sess)?
+    if options.crt_mode != "" && options.crt_mode != "static" && options.crt_mode != "system-ucrt" {
+        return Err("invalid --crt value `" + options.crt_mode + "` (expected static or system-ucrt)")
+    }
+    if options.crt_mode == "system-ucrt" && format != "windows" {
+        return Err("--crt=system-ucrt is only supported on Windows targets")
+    }
+    let libs = lil_resolve_native_runtime_libs(roots, options, shared, sess)?
+    let compact = libs.compact != ""
     if format == "linux" && options.sanitizer != 0 && !shared {
         if options.libc_mode == "musl" || contains(target.triple, "musl") ||
            lil_has_static_link_flag(options.libraries) {
@@ -903,13 +1189,14 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         lil_resolve_linux_static_sysroot(lil_linux_arch(target), roots, shared, options.libraries, false, options.libc_mode, sess)
     } else { "" }
     let is_macos = format == "macos" || format == "darwin"
-    let enable_icf = options.opt_level > 0 && !sess.no_icf && options.sanitizer == 0
+    let enable_icf = (options.opt_level > 0 || options.size_opt) && !sess.no_icf && options.sanitizer == 0
     let debug_fast_link = !options.test_heap_budget && options.opt_level == 0 && !shared && !options.self_link &&
                           options.freestanding_archive == "" && options.sanitizer == 0 &&
+                          libs.alloc == "" &&
                           static_sysroot == "" &&
                           !sess.static_toolchain &&
                           !sess.debug_static_rt
-    let debug_dylib = if is_macos && debug_fast_link { lil_find_debug_runtime_dylib_for(libs, sess) } else { "" }
+    let debug_dylib = if is_macos && debug_fast_link && options.pgo_core == "" { lil_find_debug_runtime_dylib_for(libs, sess) } else { "" }
     let gcc = if format == "linux" && static_sysroot == "" { lil_linux_gcc_dir(target, shared) } else { "" }
     let mut crtend = ""
     if format == "linux" && !shared && options.libc_mode == "musl" && static_sysroot == "" {
@@ -918,9 +1205,15 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     if is_macos {
         let sdk = lil_sdk_root_for(roots, sess)
         if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
-        if !debug_fast_link && options.sanitizer == 0 { args.push("-dead_strip") }
+        if !debug_fast_link || options.size_opt {
+            if options.sanitizer == 0 { args.push("-dead_strip") }
+        }
         if options.macho_hotpatch || options.sanitizer != 0 { args.push("-no_deduplicate") }
         else if enable_icf { args.push("--icf=safe") }
+        if options.strip_diagnostics && !options.release_symbols && options.sanitizer == 0 {
+            args.push("-S")
+            args.push("-x")
+        }
         if options.self_link && !shared { args.push("-stack_size"); args.push("0x2000000") }
         if shared { args.push("-install_name"); args.push("@rpath/" + host_path_basename(output)) }
         if debug_dylib != "" {
@@ -951,12 +1244,18 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
             // Match the runtime worker stack and leave extra room for self-hosting.
             args.push(if options.self_link { "/STACK:33554432" } else { "/STACK:8388608" })
         }
-        lil_append_windows_link_flags(args, sess)
-        if enable_icf { args.push("/OPT:ICF") }
         let bundled_win = lil_bundled_sysroot_for(roots, "windows-x86_64", sess)
-        if bundled_win != "" { args.push("/libpath:" + bundled_win) }
+        lil_check_windows_crt_mode(options.crt_mode, bundled_win, sess)?
+        lil_append_windows_link_flags_for(args, sess, options.crt_mode, bundled_win)
+        if options.obs_mode == "train" { args.push("/OPT:NOICF") }
+        else if enable_icf { args.push("/OPT:ICF") }
+        lil_append_windows_crt_link_flags(args, options.crt_mode)
+        if bundled_win != "" && options.crt_mode != "static" { args.push("/libpath:" + bundled_win) }
     } else if format == "linux" {
         if enable_icf { args.push("--icf=safe") }
+        if options.strip_diagnostics && !options.release_symbols && options.sanitizer == 0 {
+            args.push(if options.obs_mode == "off" { "--strip-all" } else { "--strip-debug" })
+        }
         if options.release_symbols || (!shared && options.obs_mode != "off") { args.push("--build-id=sha1") }
         if static_sysroot != "" {
             let rcrt = host_path_join(static_sysroot, "rcrt1.o")
@@ -970,8 +1269,10 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
             args.push("--no-dynamic-linker")
             args.push("--eh-frame-hdr")
             args.push("--gc-sections")
-            args.push("-z")
-            args.push(if options.self_link { "stack-size=33554432" } else { "stack-size=8388608" })
+            if !lil_has_stack_size_flag(options.libraries) {
+                args.push("-z")
+                args.push(if options.self_link { "stack-size=33554432" } else { "stack-size=8388608" })
+            }
             let start_crt = if static_pie { rcrt } else { host_path_join(static_sysroot, "crt1.o") }
             args.push(start_crt)
             args.push(host_path_join(static_sysroot, "crti.o"))
@@ -1028,6 +1329,12 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     // standalone archive member (including its TLS) is never extracted.
     if options.obs_mode != "off" {
         for symbol in ["kova_obs_ring_init", "kova_obs_ring_shutdown", "kova_obs_ring_acquire_worker",
+                       "kova_obs_init_v3", "kova_obs_bind_v3", "kova_obs_unbind_v3", "kova_obs_emit_at",
+                       "kova_obs_request_capture", "kova_obs_rotate_if_requested", "kova_obs_capture_status",
+                       "kova_obs_wait_persisted", "kova_obs_crash_publish", "kova_obs_crash_flush_best_effort",
+                       "kova_obs_reader_acquire", "kova_obs_reader_release", "kova_obs_reader_count",
+                       "kova_obs_reader_frame", "kova_obs_reader_record", "kova_obs_bundle_read_worker",
+                       "kova_obs_clock_convert", "kova_obs_set_budget_hook",
                        "kova_obs_emit_slot", "kova_obs_ring_freeze", "kova_obs_ring_decode_file",
                        "kova_obs_slot_expand_v1", "kova_obs_ring_worker_path", "kova_obs_ring_mapped_bytes"] {
             if format == "windows" { args.push("/include:" + symbol) }
@@ -1044,24 +1351,37 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     }
     if debug_dylib != "" {
         args.push(debug_dylib)
+        lil_append_runtime_archive(args, libs.crypto, format, shared, is_macos)
         if options.obs_mode != "off" { args.push(libs.full) }
     } else if format == "windows" {
+        if libs.alloc != "" {
+            args.push("/include:keel_mem_sys_pal_alloc")
+            args.push(libs.alloc)
+        }
         args.push(libs.full)
         if libs.kova_core != "" { args.push(libs.kova_core) }
         args.push(libs.crypto)
     } else {
         // The static runtime serves this image's exports without adding its own
         // entry points to the shared library's public ABI.
+        // Force-extract mimalloc's PAL TU before scanning libkova_rt.a so even a
+        // merged single-pass SDK archive never shadows mimalloc with system PAL.
+        if libs.alloc != "" {
+            args.push("-u")
+            args.push(if is_macos { "_keel_mem_sys_pal_alloc" } else { "keel_mem_sys_pal_alloc" })
+            lil_append_runtime_archive(args, libs.alloc, format, shared, is_macos)
+        }
         lil_append_runtime_archive(args, libs.full, format, shared, is_macos)
         lil_append_runtime_archive(args, libs.kova_core, format, shared, is_macos)
         if format == "linux" && libs.kova_core != "" {
+            if libs.alloc != "" { lil_append_runtime_archive(args, libs.alloc, format, shared, is_macos) }
             lil_append_runtime_archive(args, libs.full, format, shared, is_macos)
         }
         lil_append_runtime_archive(args, libs.crypto, format, shared, is_macos)
     }
     if is_macos { args.push("-lSystem") }
     else if format == "windows" {
-        lil_append_windows_libraries(args)
+        lil_append_windows_libraries_for(args, options.crt_mode)
     } else {
         if static_sysroot != "" {
             args.push("-L" + static_sysroot)
@@ -1083,7 +1403,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
 fn lil_wasm_inputs(args: DomainVec[String], objects: DomainVec[String], options: LilBackendOptions, target: LilTarget,
                    roots: LilRoots, layered: bool) -> Result[void, String] {
     args.push("--gc-sections")
-    if !options.wasm_debug && (layered || options.opt_level > 0) { args.push("--strip-all") }
+    if !options.wasm_debug && (layered || options.opt_level > 0 || options.size_opt || options.strip_diagnostics) { args.push("--strip-all") }
     if layered { args.push("--allow-undefined") }
     else {
         args.push("--export-if-defined=kova_fn_main")
@@ -1146,30 +1466,224 @@ pub fn lil_object_scratch(prefix: String, options: LilBackendOptions) -> String 
     return lil_normal_path(unsafe { keel_make_temp_dir(prefix) })
 }
 
+pub fn kova_obs_clear_index(output: String) {
+    kova_obs_record_symbols(output, KovaObsSymHeader { build_id: [0; 32] }, "")
+}
+
+fn lil_obs_real_dir(path: String) -> String {
+    let dir = host_path_dirname(path)
+    let raw = if dir == "" { "." } else { dir }
+    let real = unsafe { keel_rt_host_realpath(raw) }
+    return if real != "" { real } else { raw }
+}
+
+fn lil_obs_warn(path: String, reason: String) {
+    unsafe { keel_eprintln("kova: warning: failed to emit symbol sidecar " + path + ": " + reason) }
+}
+
+struct LilObsFastSym {
+    start: i64,
+    end: i64,
+    name: String,
+    ordinal: i64,
+}
+
+fn lil_obs_fast_sym_less(a: LilObsFastSym, b: LilObsFastSym) -> bool {
+    return a.start < b.start || (a.start == b.start && a.ordinal < b.ordinal)
+}
+
+fn lil_obs_raw_word(base: i64, length: i64, at: i64, width: i64) -> i64 {
+    if at < 0 || at > length - width { return 0 }
+    let mut value: i64 = 0
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | builtin.to[i64](unsafe { ptr_load[u8](base, at + i) })
+    }
+    return value
+}
+
+fn lil_obs_raw_cstr(base: i64, at: i64, limit: i64) -> String {
+    if at < 0 || at >= limit { return "" }
+    let max_len = limit - at
+    let cap = if max_len > 65535 { 65535 } else { max_len }
+    return lil_read_cstr(builtin.lossy_to[usize](base + at), cap)
+}
+
+// On large macOS builds (>16 N_OSO objects) in --obs=lite mode, extract LC_UUID
+// and __TEXT/__text symbol ranges directly from the linked Mach-O image without
+// opening hundreds of .o files to interpret DWARF line programs synchronously.
+fn lil_obs_try_fast_macho_doc(output: String, workspace_root: String) -> Option[KovaObsSymDoc] {
+    let os = unsafe { keel_rt_host_os() }
+    if os != "macos" && os != "darwin" { return None }
+    if (env_get("KOVA_OBS_FULL_OSO") ?? "") == "1" { return None }
+    let size = unsafe { keel_rt_host_file_size(output) }
+    if size < 32 || size >= 2147483648 { return None }
+    let fs = BuildCacheFs.open(lil_obs_real_dir(output)) catch { return None }
+    defer fs.destroy()
+    let image = fs.read_bytes(host_path_basename(output), size) catch { return None }
+    defer image.drop()
+    let len = image.len()
+    if len < 32 { return None }
+    let raw = lil_bytes_addr(image)
+    if lil_obs_raw_word(raw, len, 0, 4) != 0xfeedfacf { return None }
+    let cpu = lil_obs_raw_word(raw, len, 4, 4)
+    let machine: u16 = if cpu == 0x0100000c { 1 } else if cpu == 0x01000007 { 2 } else { 0 }
+    let mut hdr = KovaObsSymHeader { machine: machine, build_id: [0; 32] }
+    let ncmds = lil_obs_raw_word(raw, len, 16, 4)
+    let limit = 32 + lil_obs_raw_word(raw, len, 20, 4)
+    if limit > len { return None }
+    let mut at: i64 = 32
+    let mut base: i64 = 0
+    let mut text: i64 = 0
+    let mut text_end: i64 = 0
+    let mut table: i64 = 0
+    let mut count: i64 = 0
+    let mut strings: i64 = 0
+    let mut stop: i64 = 0
+    for _ in 0..ncmds {
+        let cmd = lil_obs_raw_word(raw, len, at, 4)
+        let n = lil_obs_raw_word(raw, len, at + 4, 4)
+        if n < 8 || at + n > limit { return None }
+        if cmd == 0x1b && n == 24 {
+            hdr.build_id_kind = 2
+            hdr.build_id_len = 16
+            for b in 0..16 { hdr.build_id[b] = unsafe { ptr_load[u8](raw, at + 8 + b) } }
+        } else if cmd == 0x19 && n >= 72 {
+            let is_text_seg = lil_obs_raw_cstr(raw, at + 8, at + 24) == "__TEXT"
+            if is_text_seg {
+                base = lil_obs_raw_word(raw, len, at + 24, 8)
+                let sections = lil_obs_raw_word(raw, len, at + 64, 4)
+                if sections * 80 > n - 72 { return None }
+                for j in 0..sections {
+                    let s = at + 72 + j * 80
+                    if lil_obs_raw_cstr(raw, s, s + 16) == "__text" &&
+                       lil_obs_raw_cstr(raw, s + 16, s + 32) == "__TEXT" {
+                        text = lil_obs_raw_word(raw, len, s + 32, 8)
+                        let sec_size = lil_obs_raw_word(raw, len, s + 40, 8)
+                        if base < 0 || text < base || sec_size < 0 || sec_size > len ||
+                           text > 9223372036854775807 - sec_size { return None }
+                        text_end = text + sec_size
+                    }
+                }
+            }
+        } else if cmd == 2 && n == 24 {
+            table = lil_obs_raw_word(raw, len, at + 8, 4)
+            count = lil_obs_raw_word(raw, len, at + 12, 4)
+            strings = lil_obs_raw_word(raw, len, at + 16, 4)
+            stop = strings + lil_obs_raw_word(raw, len, at + 20, 4)
+        }
+        at += n
+    }
+    if table + 16 * count > len || stop > len { return None }
+    let mut n_oso: i64 = 0
+    let rows = DomainVec[LilObsFastSym].new()
+    defer rows.drop()
+    for i in 0..count {
+        let s = table + 16 * i
+        let n_type = unsafe { ptr_load[u8](raw, s + 4) }
+        if n_type == 0x66 {
+            let strx = lil_obs_raw_word(raw, len, s, 4)
+            let obj_path = lil_obs_raw_cstr(raw, strings + strx, stop)
+            if ends_with(obj_path, ".o") { n_oso += 1 }
+            continue
+        }
+        if (n_type & 0xee) != 14 { continue }
+        let address = lil_obs_raw_word(raw, len, s + 8, 8)
+        if address < text || address >= text_end { continue }
+        let strx = lil_obs_raw_word(raw, len, s, 4)
+        let mut name = lil_obs_raw_cstr(raw, strings + strx, stop)
+        if starts_with(name, "_") { name = str_slice(name, 1, str_len(name)) }
+        if name == "" { continue }
+        if starts_with(name, PROBE_PREFIX) { return None }
+        rows.push(LilObsFastSym { start: address - base, end: text_end - base, name: name, ordinal: i })
+    }
+    // Small builds (<=16 .o files) keep full N_OSO DWARF file:line resolution.
+    if n_oso <= 16 { return None }
+    rows.sort_by_no_suspend(lil_obs_fast_sym_less)
+    let mut doc = kova_obs_sym_doc()
+    doc.hdr = hdr
+    doc.files.push("")
+    let mut i: i64 = 0
+    while i < rows.len() {
+        let r = rows.index_get(i)
+        i += 1
+        let mut ambiguous = false
+        while i < rows.len() && rows.index_get(i).start == r.start {
+            if rows.index_get(i).name != r.name { ambiguous = true }
+            i += 1
+        }
+        let end = if i < rows.len() && rows.index_get(i).start < r.end { rows.index_get(i).start } else { r.end }
+        if r.start < 0 || end <= r.start || end > 4294967295 { continue }
+        doc.rvas.push(KovaObsSymRva {
+            rva_start: builtin.lossy_to[u32](r.start),
+            rva_end: builtin.lossy_to[u32](end),
+            fn_idx: builtin.lossy_to[u32](doc.functions.len()),
+            file_idx: 0,
+            line: 0,
+        })
+        doc.functions.push(if ambiguous { "" } else { kova_obs_sidecar_sanitize_path(r.name, workspace_root) })
+    }
+    if lil_file_exists(output + ".kprb") { let _ = unsafe { keel_remove_file(output + ".kprb") } }
+    return Some(move doc)
+}
+
 // Materialize after cache restoration as well as fresh links. Optional
 // diagnostics must never turn a successful executable link into a failure.
 pub fn kova_obs_emit_symbols(output: String, mode: String) {
+    kova_obs_emit_symbols_for(output, mode, false)
+}
+
+pub fn kova_obs_emit_symbols_for(output: String, mode: String, release_symbols: bool) {
     let path = output + ".kova_sym"
+    let is_staged = str_starts_with(host_path_basename(host_path_dirname(output)), ".kova-stage-")
     if mode == "off" {
-        let _ = unsafe { keel_remove_file(path) }
-        kova_obs_record_symbols(output, KovaObsSymHeader { build_id: [0; 32] }, "")
+        if lil_file_exists(path) { let _ = unsafe { keel_remove_file(path) } }
+        if lil_file_exists(output + ".kprb") { let _probe = unsafe { keel_remove_file(output + ".kprb") } }
+        if !is_staged && lil_file_exists(kova_obs_index_path()) { kova_obs_clear_index(output) }
         return
     }
-    let mut doc = kova_obs_extract_exe_sym_doc(output, unsafe { keel_rt_host_realpath(".") }) catch { return }
+    let cwd = unsafe { keel_rt_host_realpath(".") }
+    let mut doc = if mode == "lite" && !release_symbols {
+        if let Some(fast_doc) = lil_obs_try_fast_macho_doc(output, cwd) {
+            move fast_doc
+        } else {
+            kova_obs_extract_exe_sym_doc(output, cwd) catch err {
+                lil_obs_warn(path, err)
+                return
+            }
+        }
+    } else {
+        kova_obs_extract_exe_sym_doc(output, cwd) catch err {
+            lil_obs_warn(path, err)
+            return
+        }
+    }
     defer kova_obs_sym_drop(move doc)
-    let mut data = kova_obs_sidecar_encode(mut doc) catch { return }
+    let mut data = kova_obs_sidecar_encode(mut doc) catch err {
+        lil_obs_warn(path, err)
+        return
+    }
     defer data.drop()
-    let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return }
+    let dir = lil_obs_real_dir(path)
+    let fs = BuildCacheFs.open(dir) catch err {
+        lil_obs_warn(path, err)
+        return
+    }
     defer fs.destroy()
-    if unsafe { keel_fs_os_write_bytes_atomic(fs.handle, host_path_basename(path), data.runtime_handle()) } == 0 {
+    fs.write_bytes_handle_atomic(host_path_basename(path), data.runtime_handle(), data.len()) catch err {
+        lil_obs_warn(path, err)
+        return
+    }
+    if !is_staged {
         kova_obs_record_symbols(output, doc.hdr, if doc.hdr.build_id_kind == 3 { ".pdb" } else { "" })
     }
 }
 
 // Reuse the original header after stripping, when the executable no
 // longer has the symbols needed to regenerate a complete table.
-fn kova_obs_index_header(output: String, debug_suffix: String) {
-    let fs = BuildCacheFs.open(host_path_dirname(output)) catch { return }
+pub fn kova_obs_index_header(output: String, debug_suffix: String) {
+    let fs = BuildCacheFs.open(lil_obs_real_dir(output)) catch { return }
     defer fs.destroy()
     let bytes = fs.read_range(host_path_basename(output) + ".kova_sym", 0, 80) catch { return }
     defer bytes.drop()
@@ -1180,15 +1694,71 @@ fn kova_obs_index_header(output: String, debug_suffix: String) {
 }
 
 pub fn kova_obs_cached_symbols(output: String, mode: String, release_symbols: bool) {
-    if mode == "off" { return }
+    if mode == "off" {
+        kova_obs_emit_symbols_for(output, mode, release_symbols)
+        return
+    }
     if !lil_file_exists(output + ".kova_sym") {
-        kova_obs_emit_symbols(output, mode)
+        kova_obs_emit_symbols_for(output, mode, release_symbols)
         if !release_symbols { return }
-    } else if lil_file_exists(kova_obs_index_path()) { return }
+    } else {
+        kova_obs_restore_probes(output) catch { kova_obs_emit_symbols_for(output, mode, release_symbols) }
+        if lil_file_exists(kova_obs_index_path()) { return }
+    }
     let os = unsafe { keel_rt_host_os() }
     let suffix = if os == "windows" { ".pdb" } else if !release_symbols { "" }
         else if os == "macos" { ".dSYM" } else { ".debug" }
     kova_obs_index_header(output, suffix)
+}
+
+fn lil_nm_address(hex: String) -> Option[u64] {
+    if hex.len() == 0 || hex.len() > 16 { return None }
+    let mut address: u64 = 0
+    for i in 0..hex.len() {
+        let c = byte_at(hex, i)
+        let digit = if c >= 48 && c <= 57 { c - 48 }
+            else if c >= 65 && c <= 70 { c - 55 }
+            else if c >= 97 && c <= 102 { c - 87 }
+            else { return None }
+        address = (address << 4) | builtin.lossy_to[u64](digit)
+    }
+    return Some(address)
+}
+
+// Compare only surviving text definitions. Dead stripping and inlining
+// can legitimately remove requested atoms. nm -n sorts by final address.
+fn lil_verify_order(output: String, options: LilBackendOptions) -> Result[void, String] {
+    let Some(names) = options.order_symbols else { return Ok(void) }
+    if names.len() < 2 { return Ok(void) }
+    let cmd = Cmd.new("nm") catch { return Ok(void) }
+    let result = cmd.arg("-n").arg("--").arg(lil_symbol_tool_path(output)).output() catch { return Ok(void) }
+    defer result.drop()
+    if result.signaled || result.exit_code != 0 { return Ok(void) }
+    let text = result.stdout_str() catch { return Ok(void) }
+    let lines = domain_split(text, "\n")
+    defer lines.drop()
+    let ranks = DomainMap[String, i64].new()
+    defer ranks.drop()
+    for i in 0..names.len() { let _ = ranks.insert(names.index_get(i), i) }
+    // ICF aliases may appear in any order within a single address group.
+    let mut address: u64 = 0
+    let mut previous_max: i64 = -1
+    let mut group_max: i64 = -1
+    for line in lines {
+        if !contains(line, " T ") && !contains(line, " t ") { continue }
+        let fields = domain_split(trim(line), " ")
+        defer fields.drop()
+        let symbol = fields.index_get(fields.len() - 1)
+        let rank = ranks.get(symbol) ?? { continue }
+        let pc = lil_nm_address(fields.index_get(0)) ?? { continue }
+        if pc > address {
+            previous_max = group_max
+            address = pc
+        }
+        if rank < previous_max { return Err("kpgo: linker order mismatch at " + symbol) }
+        if rank > group_max { group_max = rank }
+    }
+    return Ok(void)
 }
 
 pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
@@ -1234,20 +1804,25 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
                     discard_object_paths: !options.retain_debug_object && objects.len() == 1 &&
                         str_starts_with(host_path_basename(host_path_dirname(objects.index_get(0))), "keel-lil-"),
                 }
+                let from_daemon = compile_session_config_resolve(options.session).from_daemon
                 link(request, |arguments: DomainVec[String]| {
-                    return lil_bridge_link(cgu, kind, output, arguments, storage)
+                    return lil_bridge_link_for(cgu, kind, output, arguments, storage, from_daemon)
                 })?
-                kova_obs_emit_symbols(output, options.obs_mode)
+                lil_verify_order(output, options)?
+                if options.obs_mode != "off" { kova_obs_emit_symbols_for(output, options.obs_mode, options.release_symbols) }
+                else { kova_obs_emit_symbols_for(output, "off", options.release_symbols) }
                 return Ok(void)
             }
         }
     }
-    lil_bridge_link(cgu, kind, output, args, storage) catch message {
+    let from_daemon = compile_session_config_resolve(options.session).from_daemon
+    lil_bridge_link_for(cgu, kind, output, args, storage, from_daemon) catch message {
         if archive_debug_map { unsafe { keel_remove_file(options.keep_object) } }
         return Err(message)
     }
     if kind == 1 {
-        kova_obs_emit_symbols(output, options.obs_mode)
+        lil_verify_order(output, options)?
+        kova_obs_emit_symbols_for(output, options.obs_mode, options.release_symbols)
         if options.sanitizer != 0 && !options.release_symbols {
             lil_write_sanitizer_dsym(output)
         }
@@ -1270,6 +1845,7 @@ pub fn host_llvm_default_roots_for(sess: CompileSessionConfig) -> LilRoots {
         runtime: host_path_join(directory, if windows { "kova_rt.lib" } else { "libkova_rt.a" }),
         crypto: host_path_join(directory, if windows { "kova_crypto_rt.lib" } else { "libkova_crypto_rt.a" }),
         compact: host_path_join(directory, if windows { "kova_rt_compact.lib" } else { "libkova_rt_compact.a" }),
+        alloc: host_path_join(directory, if windows { "kova_rt_alloc_mimalloc.lib" } else { "libkova_rt_alloc_mimalloc.a" }),
     }
 }
 
@@ -1277,45 +1853,117 @@ pub fn host_llvm_default_roots() -> LilRoots {
     return host_llvm_default_roots_for(compile_session_config_from_env())
 }
 
+pub struct LilExternalLinkOptions {
+    pub order_file: String = "",
+    pub size_opt: bool = false,
+    pub strip_diagnostics: bool = false,
+    pub compact_rt: bool = false,
+    pub crt_mode: String = "",
+    pub allocator_mode: String = "",
+    pub libraries: String = "",
+}
+
 pub fn lil_external_link_args(args: DomainVec[String], requested: String, object_runtime: bool) -> Result[String, String] {
+    return lil_external_link_args_with_options(args, requested, object_runtime, LilExternalLinkOptions {})
+}
+
+pub fn lil_external_link_args_with_options(args: DomainVec[String], requested: String,
+                                           object_runtime: bool, opts: LilExternalLinkOptions) -> Result[String, String] {
+    if opts.crt_mode != "" && opts.crt_mode != "static" && opts.crt_mode != "system-ucrt" {
+        return Err("invalid --crt value `" + opts.crt_mode + "` (expected static or system-ucrt)")
+    }
+    if !lil_allocator_mode_valid(opts.allocator_mode) {
+        return Err("invalid --allocator value `" + opts.allocator_mode + "` (expected auto, system, or mimalloc)")
+    }
     let roots = host_llvm_default_roots()
     let wasm32 = requested == "wasm32-unknown-unknown" || requested == "wasm32-unknown-wasip2" || requested == "wasm32-wasip2"
     if wasm32 || requested == "wasm64-unknown-unknown" {
         if object_runtime { return Err("--emit-obj-runtime requires a native target") }
+        if opts.crt_mode == "system-ucrt" { return Err("--crt=system-ucrt is only supported on Windows targets") }
         let objects = DomainVec[String].new()
         defer objects.drop()
         args.push("-m")
         args.push(if wasm32 { "wasm32" } else { "wasm64" })
         args.push("--no-entry")
         let target = LilTarget { kind: if wasm32 { 2 } else { 3 }, triple: requested, data_layout: "" }
-        lil_wasm_inputs(args, objects, LilBackendOptions { session: CompileSessionConfig {} }, target, roots, false)?
+        lil_wasm_inputs(args, objects, LilBackendOptions {
+            opt_level: if opts.size_opt { 4 } else { 0 },
+            size_opt: opts.size_opt,
+            strip_diagnostics: opts.strip_diagnostics,
+            order_symbols: None,
+            session: CompileSessionConfig {},
+        }, target, roots, false)?
         return Ok(requested)
     }
     if requested != "" && unsafe { kova_llvm_bridge_is_host_target(requested) } == 0 {
         return Err("no SDK runtime for target " + requested + "; select a host-compatible native or supported Wasm target")
+    }
+    let os = unsafe { keel_rt_host_os() }
+    if opts.crt_mode == "system-ucrt" && os != "windows" {
+        return Err("--crt=system-ucrt is only supported on Windows targets")
     }
     let buffer = lil_bytes(256)?
     defer buffer.drop()
     if unsafe { kova_llvm_bridge_default_host_triple(buffer.as_mut_ptr(), 256) } != 0 {
         return Err("cannot determine native SDK target")
     }
-    let libs = lil_find_native_runtime_libs(roots, false)?
+    let sess = compile_session_config_from_env()
+    let rt_opts = LilBackendOptions {
+        target: requested,
+        opt_level: if opts.size_opt { 4 } else { 0 },
+        size_opt: opts.size_opt,
+        strip_diagnostics: opts.strip_diagnostics,
+        compact_rt: opts.compact_rt,
+        crt_mode: opts.crt_mode,
+        allocator_mode: opts.allocator_mode,
+        libraries: opts.libraries,
+        order_symbols: None,
+        session: sess,
+    }
+    native_order_args(args, native_linker(if requested == "" { os } else { requested }, true), opts.order_file, true)
+    let libs = lil_resolve_native_runtime_libs(roots, rt_opts, false, sess)?
+    if os == "macos" || os == "darwin" {
+        if opts.size_opt { args.push("-Wl,-dead_strip") }
+        if opts.strip_diagnostics { args.push("-Wl,-S") }
+    } else if os == "windows" {
+        let bundled_win = lil_bundled_sysroot_for(roots, "windows-x86_64", sess)
+        lil_check_windows_crt_mode(opts.crt_mode, bundled_win, sess)?
+        if opts.size_opt {
+            args.push("/OPT:REF")
+            args.push("/OPT:ICF")
+        }
+        lil_append_windows_crt_link_flags(args, opts.crt_mode)
+    } else if os == "linux" {
+        if opts.size_opt { args.push("-Wl,--gc-sections") }
+        if opts.strip_diagnostics { args.push("-Wl,--strip-debug") }
+        if lil_resolve_linux_static_sysroot_for_opts(rt_opts, roots, false, sess) != "" &&
+           !lil_has_stack_size_flag(rt_opts.libraries) {
+            args.push("-Wl,-z,stack-size=8388608")
+        }
+    } else { return Err("unsupported native linker host " + os) }
+    if libs.compact != "" { args.push(libs.compact) }
+    if libs.alloc != "" {
+        if os == "windows" { args.push("/INCLUDE:keel_mem_sys_pal_alloc") }
+        else if os == "macos" || os == "darwin" { args.push("-Wl,-u,_keel_mem_sys_pal_alloc") }
+        else { args.push("-Wl,-u,keel_mem_sys_pal_alloc") }
+        args.push(libs.alloc)
+    }
     args.push(libs.full)
     if libs.kova_core != "" {
         // Build trees and older SDKs still have two archives. The release SDK
         // uses one indexed archive and needs no ELF rescan.
         args.push(libs.kova_core)
+        if os == "linux" && libs.alloc != "" { args.push(libs.alloc) }
         args.push(libs.full)
     }
     args.push(libs.crypto)
-    let os = unsafe { keel_rt_host_os() }
     if os == "macos" || os == "darwin" { args.push("-lSystem") }
-    else if os == "windows" { lil_append_windows_libraries(args) }
+    else if os == "windows" { lil_append_windows_libraries_for(args, opts.crt_mode) }
     else if os == "linux" {
         args.push("-pthread")
         args.push("-ldl")
         args.push("-lm")
-    } else { return Err("unsupported native linker host " + os) }
+    }
     return Ok(if requested == "" { lil_read_cstr(builtin.addr(buffer.as_mut_ptr()), 256) } else { requested })
 }
 
@@ -1342,10 +1990,37 @@ pub fn lil_symbol_tool_path(path: String) -> String {
     return path
 }
 
-pub fn lil_release_sidecar_commands(os: String, executable: String, first_args: DomainVec[String],
-                                    second_args: DomainVec[String]) -> Result[String, String] {
-    if executable == "" { return Err("release symbol sidecar requires a non-empty executable path") }
-    let safe_exec = lil_symbol_tool_path(executable)
+fn lil_sidecar_basename(path: String) -> String {
+    let n = str_len(path)
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        let ch = str_at(path, i)
+        if ch == 47 || ch == 92 { return str_slice(path, i + 1, n) }
+    }
+    return path
+}
+
+fn lil_sidecar_dirname(path: String) -> String {
+    let n = str_len(path)
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        let ch = str_at(path, i)
+        if ch == 47 || ch == 92 {
+            if i == 0 { return "/" }
+            return str_slice(path, 0, i)
+        }
+    }
+    return ""
+}
+
+pub fn lil_release_sidecar_commands_for(os: String, staged_executable: String, final_output: String,
+                                        first_args: DomainVec[String], second_args: DomainVec[String]) -> Result[String, String] {
+    if staged_executable == "" || final_output == "" {
+        return Err("release symbol sidecar requires a non-empty executable path")
+    }
+    let safe_exec = lil_symbol_tool_path(staged_executable)
     if os == "macos" || os == "darwin" {
         let sidecar = safe_exec + ".dSYM"
         first_args.push("-o")
@@ -1357,7 +2032,15 @@ pub fn lil_release_sidecar_commands(os: String, executable: String, first_args: 
         return Ok(".dSYM")
     }
     if os == "linux" {
-        let sidecar = safe_exec + ".debug"
+        let staged_dir = lil_sidecar_dirname(safe_exec)
+        let final_base = lil_sidecar_basename(final_output)
+        let sidecar = if staged_dir == "" {
+            final_base + ".debug"
+        } else if staged_dir == "/" {
+            "/" + final_base + ".debug"
+        } else {
+            staged_dir + "/" + final_base + ".debug"
+        }
         first_args.push("--only-keep-debug")
         first_args.push("--")
         first_args.push(safe_exec)
@@ -1371,26 +2054,35 @@ pub fn lil_release_sidecar_commands(os: String, executable: String, first_args: 
     return Err("release line-table sidecars require a Mach-O or ELF executable")
 }
 
-pub fn lil_write_release_sidecar(executable: String) -> Result[void, String] {
+pub fn lil_release_sidecar_commands(os: String, executable: String, first_args: DomainVec[String],
+                                    second_args: DomainVec[String]) -> Result[String, String] {
+    return lil_release_sidecar_commands_for(os, executable, executable, first_args, second_args)
+}
+
+pub fn lil_write_release_sidecar_for(staged_executable: String, final_output: String) -> Result[void, String] {
     let os = unsafe { keel_rt_host_os() }
     let first_args = DomainVec[String].new()
     defer first_args.drop()
     let second_args = DomainVec[String].new()
     defer second_args.drop()
-    let suffix = lil_release_sidecar_commands(os, executable, first_args, second_args)?
+    let suffix = lil_release_sidecar_commands_for(os, staged_executable, final_output, first_args, second_args)?
     if os == "macos" || os == "darwin" {
         let dsymutil = lil_symbol_tool("dsymutil", "")
         let strip = lil_symbol_tool("llvm-strip", "strip")
         lil_symbol_command(dsymutil, first_args)?
         lil_symbol_command(strip, second_args)?
-        kova_obs_index_header(executable, suffix)
+        if staged_executable == final_output { kova_obs_index_header(staged_executable, suffix) }
         return Ok(void)
     }
     let objcopy = lil_symbol_tool("llvm-objcopy", "objcopy")
     lil_symbol_command(objcopy, first_args)?
     lil_symbol_command(objcopy, second_args)?
-    kova_obs_index_header(executable, suffix)
+    if staged_executable == final_output { kova_obs_index_header(staged_executable, suffix) }
     return Ok(void)
+}
+
+pub fn lil_write_release_sidecar(executable: String) -> Result[void, String] {
+    return lil_write_release_sidecar_for(executable, executable)
 }
 
 fn lil_symbol_command(tool: String, args: DomainVec[String]) -> Result[void, String] {
@@ -1444,9 +2136,10 @@ pub fn lil_link_single_object(object: String, output: String, options: LilBacken
     let objects = DomainVec[String].new()
     defer objects.drop()
     objects.push(object)
-    lil_native_inputs(args, objects, options, cgu.target, host_llvm_default_roots_for(compile_session_config_resolve(options.session)), false, output)?
-    lil_bridge_link(cgu, 1, output, args, storage)?
-    kova_obs_emit_symbols(output, options.obs_mode)
+    let sess = compile_session_config_resolve(options.session)
+    lil_native_inputs(args, objects, options, cgu.target, host_llvm_default_roots_for(sess), false, output)?
+    lil_bridge_link_for(cgu, 1, output, args, storage, sess.from_daemon)?
+    kova_obs_emit_symbols_for(output, options.obs_mode, options.release_symbols)
     if options.release_symbols { lil_write_release_sidecar(output)? }
     else if options.sanitizer != 0 { lil_write_sanitizer_dsym(output) }
     return Ok(void)

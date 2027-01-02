@@ -15,6 +15,7 @@ import stage1.pir.cbpir_format.{
 }
 import llvm_lower_link
 import llvm_lower_cgu
+import stage1.pir.abi_table.{abi_target, abi_windows}
 import direct_backend.{direct_resolve_mode}
 import stage1.direct_common.direct_types.{DirectMode}
 import stage1.storage.bytes.{DomainBytes}
@@ -38,6 +39,7 @@ pub struct LilLowerOptions {
     pub coro_mode: String = "",
     pub optimized: bool,
     pub size_level: i64 = 0,
+    pub strip_diagnostics: bool = false,
     pub split_dwarf_name: String,
     pub coff_executable: bool = false,
     pub export_only: bool = false,
@@ -75,8 +77,14 @@ pub struct LilHooks {
 pub struct LilBackendOptions {
     pub libc_mode: String = "",
     pub target: String = "",
+    pub android_ndk: String = "",
     pub cpu: String = "generic",
     pub opt_level: i64 = 0,
+    pub size_opt: bool = false,
+    pub strip_diagnostics: bool = false,
+    pub compact_rt: bool = false,
+    pub crt_mode: String = "",
+    pub allocator_mode: String = "",
     pub keep_object: String = "",
     pub sanitizer: u32 = 0,
     pub sanitize_mem: bool = false,
@@ -94,6 +102,10 @@ pub struct LilBackendOptions {
     pub wasm_debug: bool = false,
     pub wasm_bridge: bool = false,
     pub libraries: String = "",
+    pub pgo_core: String = "",
+    pub order_file: String = "",
+    pub order_digest: String = "",
+    pub order_symbols: Option[DomainVec[String]] = None,
     pub global_cache_dir: String = "",
     pub require_materialization: bool = false,
     pub test_heap_budget: bool = false,
@@ -218,6 +230,7 @@ pub fn lil_lower_pir_blob_to_ll(blob: DomainBytes, options: LilLowerOptions) -> 
         package_object: options.package_object,
         freestanding_archive: options.freestanding_archive,
         wasm_debug: options.target.kind != 1 && options.line_tables,
+        order_symbols: None,
         session: compile_session_config_resolve(compile_session_config_default()),
     }
     let cgu = lil_cgu_open(backend_opts, options.wasm_layered || options.freestanding_archive == "layered", storage) catch message {
@@ -296,17 +309,22 @@ pub fn lil_backend_build_cbpir(mut backend: LilBackend, input: LilBlobInput, out
         else { if let Ok(opened) = build_cas_open_with_gc(cache.root, cache.gc_queue) { Some(opened) } else { None } }
     defer { if let Some(opened) = pinned { build_cas_close(opened) } }
     if pinned.is_none() { cache.root = ""; cache.fingerprint = "" }
+    if cache.fingerprint != "" { cache.fingerprint = cache.fingerprint + "\nabi=package-fca64-v1" }
     if cache.fingerprint != "" && options.self_link { cache.fingerprint = cache.fingerprint + "\nself-link" }
     if cache.fingerprint != "" && lil_bench_profile(options) {
         cache.fingerprint = cache.fingerprint + "\nbench-profile"
     }
+    if cache.fingerprint != "" && options.size_opt { cache.fingerprint = cache.fingerprint + "\nsize=1" }
+    if cache.fingerprint != "" && options.strip_diagnostics { cache.fingerprint = cache.fingerprint + "\nstrip-diag=1" }
+    if cache.fingerprint != "" && options.compact_rt { cache.fingerprint = cache.fingerprint + "\ncompact-rt=1" }
+    if cache.fingerprint != "" && options.crt_mode != "" { cache.fingerprint = cache.fingerprint + "\ncrt=" + options.crt_mode }
     if cache.fingerprint != "" && mode != "" { cache.fingerprint = cache.fingerprint + "\ncgu-mode=" + mode }
     let direct_mode = direct_resolve_mode(options.direct_backend, options.session.debug_backend)
     if cache.fingerprint != "" && direct_mode != DirectMode.Off {
         let tag = if direct_mode == DirectMode.DirectStrict { "strict" } else { "fallback" }
         cache.fingerprint = cache.fingerprint + "\ndirect-backend=" + tag
     }
-    let dwarf = !release && cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux" &&
+    let dwarf = !options.strip_diagnostics && !release && cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux" &&
         lazy_dwarf_cgu_mode(options.session.compiler_dev) == "split-dwarf"
 
     backend.timings.index_set(7, 1)
@@ -315,7 +333,7 @@ pub fn lil_backend_build_cbpir(mut backend: LilBackend, input: LilBlobInput, out
     let count = if requested < 0 || mode == "per-module" { requested }
         else if mode == "consistent-hash" && requested == 0 { 8 }
         else if requested == 0 && target_kind == 1 { cbpir_auto_cgus_view(view, release) } else { requested }
-    let coff_executable = (kind == 1 || kind == 2) && contains(cgu.target.triple, "-windows-")
+    let coff_executable = (kind == 1 || kind == 2) && abi_windows(abi_target(cgu.target.triple))
     let legacy_spawn = cbpir_coro_mode_enables_stackless(coro, options.opt_level, false)
     let needs_coroutines = cbpir_view_has_coro(view)
 

@@ -5,7 +5,7 @@ import build_cas
 import daemon_protocol
 import llvm_obs_index.{kova_obs_symbol_index}
 import kova_obs_core
-import kova_query_build.{kova_obs_compiler_start, kova_obs_compiler_finish, kova_obs_phase_begin, kova_obs_phase_end}
+import kova_query_build_cas.{kova_obs_compiler_start, kova_obs_compiler_finish, kova_obs_phase_begin, kova_obs_phase_end}
 import obs_client
 import obs_protocol.{ObsStubFrameHeader}
 import std.bytes.{Bytes}
@@ -15,6 +15,7 @@ import daemon_session
 import daemon_scheduler
 import daemon_flat_cas
 import driver_cli
+import kova_comptime_check.{cc_has_project_rules}
 import driver_daemon_query
 import driver_stdio
 import host_frontend_cache
@@ -23,7 +24,11 @@ import host_platform
 import host_uds
 import runtime_abi
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.region.{ScopeArena}
 import stage1.storage.vec.{DomainVec}
+import stage1.v2.host.compiler_host.{CompilerHost}
+import stage1.v2.mem.daemon_artifact_store.{DaemonArtifactStore, daemon_portable_temp_dir, daemon_store_config_from_mirror}
+import stage1.v2.mem.ledger.{MemManager, MemoryTier, daemon_budget_config}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder, JsonCursor}
 import std.mem.{ArenaMgr}
@@ -79,6 +84,10 @@ fn daemon_compiler_digest(compiler_exe: String) -> String {
     if digest != "" { return digest }
     let stamp = host_file_stamp(compiler_exe)
     return sha256_hex(compiler_exe + "|" + i64_text(stamp))
+}
+
+fn daemon_allow_replace() -> bool {
+    return (daemon_env_get("KOVA_DAEMON_ALLOW_REPLACE") ?? { "" }) != "0"
 }
 
 fn daemon_default_idle_secs() -> i64 {
@@ -161,11 +170,20 @@ fn daemon_status_add_query_memory(base: String, workspaces: DomainVec[WorkspaceD
     return str_slice(base, 0, str_len(base) - 1) + "," + str_slice(memory, 1, str_len(memory))
 }
 
-fn daemon_trim_query_memory(workspaces: DomainVec[WorkspaceDb], now_ns: i64) {
-    if !workspaces.is_empty() {
-        flat_cas_store_clear(workspaces.index_get(0).flat_cas)
-    }
+fn daemon_status_add_v2_mem(base: String, mem_mgr: MemManager, artifact_store: DaemonArtifactStore) -> String {
+    let ast = artifact_store.stats()
+    let extra = mem_mgr.daemon_mem_status_json(ast.puts, ast.gets, ast.mirror_hits,
+        ast.mirror_evictions, ast.mirror_used_bytes, ast.mirror_entries)
+    if str_len(base) < 2 || str_len(extra) < 2 { return base }
+    return str_slice(base, 0, str_len(base) - 1) + "," + str_slice(extra, 1, str_len(extra))
+}
+
+fn daemon_trim_query_memory(workspaces: DomainVec[WorkspaceDb], mut mem_mgr: MemManager,
+                            mut artifact_store: DaemonArtifactStore, now_ns: i64) {
+    if !workspaces.is_empty() { flat_cas_store_clear(workspaces.index_get(0).flat_cas) }
+    if mem_mgr.is_hard(MemoryTier.T2_QuerySnapshot) { artifact_store.clear_mirror() } else { artifact_store.trim_mirror_to_soft() }
     let _ = workspace_dehydrate_idle(workspaces, now_ns)
+    let _ = mem_mgr.checkpoint_pressure()
 }
 
 fn daemon_rpc(sock_path: String, request_json: String, connect_ms: i64, io_ms: i64) -> Result[String, String] {
@@ -173,15 +191,12 @@ fn daemon_rpc(sock_path: String, request_json: String, connect_ms: i64, io_ms: i
     if fd < 0 { return Err("cannot connect to kova daemon at " + sock_path) }
     defer host_uds_close(fd)
     let io_deadline = daemon_deadline_ms(io_ms)
-    if !daemon_send(fd, KD_REQUEST, request_json, io_deadline) {
-        return Err("failed to send daemon request")
-    }
+    if !daemon_send(fd, KD_REQUEST, request_json, io_deadline) { return Err("failed to send daemon request") }
     return daemon_recv_frame(fd, io_deadline)
 }
 
 fn daemon_ping(sock_path: String, timeout_ms: i64) -> Result[DaemonPingResponse, String] {
-    let req = daemon_encode_simple_request("ping")
-    let raw = daemon_rpc(sock_path, req, timeout_ms, timeout_ms)?
+    let raw = daemon_rpc(sock_path, daemon_encode_simple_request("ping"), timeout_ms, timeout_ms)?
     return daemon_decode_ping_response(raw)
 }
 
@@ -192,10 +207,12 @@ struct DaemonConnOutcome {
     last_activity_ms: i64,
 }
 
-fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
+fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr, flight_arena: ArenaMgr,
                             pid: i64, sock_path: String, compiler_exe: String, compiler_digest: String,
                             start_ms: i64, idle_ttl_ms: i64,
-                            pool: Scheduler, watches: WatchSet,
+                            pool: Scheduler, mut host: CompilerHost,
+                            mut mem_mgr: MemManager, mut artifact_store: DaemonArtifactStore,
+                            watches: WatchSet,
                             sessions: DomainVec[DaemonDevSession],
                             query_state: DaemonQueryState, workspaces: DomainVec[WorkspaceDb],
                             mut requests_served: i64, mut next_session_num: i64, mut last_activity_ms: i64) -> DaemonConnOutcome {
@@ -240,11 +257,12 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
     }
     if req.op == "status" {
         let uptime = daemon_now_ms() - start_ms
-        let qstatus = daemon_query_status(if workspaces.is_empty() { query_state } else { workspaces.index_get(workspaces.len() - 1).state })
+        let qstatus = daemon_query_status_for_workspaces(workspaces, query_state)
         let base = daemon_status_add_query_memory(
             daemon_encode_status_response_with_query(pid, sock_path, compiler_digest, uptime, requests_served, idle_ttl_ms, sessions, qstatus),
             workspaces)
-        let resp = scheduler_status(pool, session_status(watches, base))
+        let with_host = scheduler_status(pool, host, session_status(watches, base))
+        let resp = daemon_status_add_v2_mem(with_host, mem_mgr, artifact_store)
         let _ = daemon_send_frame(client_fd, resp, daemon_deadline_ms(5000))
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
     }
@@ -289,7 +307,22 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
         }
         requests_served += 1
         last_activity_ms = daemon_now_ms()
-        let encoded = workspace_query(workspaces, compiler_exe, req)
+        // HIR reads the process environment. Never mutate it across requests.
+        let strict = (daemon_env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? { "" }) == "1"
+        let q_req_id = host.daemon_begin_query(unsafe { keel_monotonic_now_ns() })
+        let q_t3 = if q_req_id.is_valid() && mem_mgr.try_charge(MemoryTier.T3_RequestEphemeral, 65536).is_ok() { 65536 } else { 0 }
+        let mode_ok = strict == req.strict_openness
+        let encoded = if mode_ok { workspace_query(workspaces, compiler_exe, req) }
+                      else { daemon_encode_error_response("openness mode mismatch") }
+        if mode_ok && encoded.len() > 0 {
+            let summary = req.entry_path + "|" + req.target + "|" + req.mode
+            if summary.len() > 0 && summary.len() <= 16384 {
+                let _mirror_dig = artifact_store.put_mirror_summary(summary.as_bytes())
+            }
+        }
+        if q_t3 > 0 { mem_mgr.release_charge(MemoryTier.T3_RequestEphemeral, q_t3) }
+        host.daemon_end_query(q_req_id, mode_ok, unsafe { keel_monotonic_now_ns() })
+        let _pressure = mem_mgr.checkpoint_pressure()
         last_activity_ms = daemon_now_ms()
         let _ = daemon_send_frame(client_fd, encoded, daemon_deadline_ms(300000))
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
@@ -297,7 +330,7 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
     if req.op == "exec" || req.op == "dev_build" {
         requests_served += 1
         last_activity_ms = daemon_now_ms()
-        retained = scheduler_enqueue(pool, server_arena, req, raw, client_fd)
+        retained = scheduler_enqueue(pool, mut host, server_arena, flight_arena, req, raw, client_fd)
         if !retained {
             let _ = daemon_send_frame(client_fd, daemon_encode_error_response("invalid or overloaded worker request"), daemon_deadline_ms(500))
         }
@@ -312,8 +345,8 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
                        compiler: String, err: fn(String) -> bool) -> i64 {
     let recording = kova_obs_compiler_start()
     defer kova_obs_compiler_finish(recording)
-    let server_arena = ArenaMgr.unbounded()
-    defer server_arena.destroy()
+    let server_region = ScopeArena.new_package("daemon.server")
+    let server_arena = server_region.mgr()
     return with (mem: server_arena) {
         let compiler_exe = copy_string(daemon_compiler_executable(compiler))
         let compiler_digest = copy_string(daemon_compiler_digest(compiler_exe))
@@ -336,77 +369,94 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
         }
         defer { unsafe { keel_rt_host_daemon_set_in_server(0) } }
 
+        let pid = unsafe { keel_rt_host_get_pid() }
+        let cores = unsafe { kd_cores() }
+        let rss_mb = hps_unsigned(daemon_env_get("KOVA_DAEMON_MAX_RSS_MB") ?? { "" }) ?? { 1536 }
+        let rss_cap = if rss_mb == 0 || rss_mb > 1048576 { 1536 } else { builtin.lossy_to[i64](rss_mb) }
+        let init_workers = if cores > 1 { cores } else { 2 }
+        let mem_cfg = daemon_budget_config(rss_cap * 1048576, builtin.lossy_to[u32](init_workers))
+        let mut mem_mgr = MemManager.create(mem_cfg) catch {
+            return driver_write("kova daemon: failed to initialize V2 MemManager\n", err, DRIVER_FAILURE)
+        }
+        let store_cfg = daemon_store_config_from_mirror(mem_cfg.mirror_soft_bytes, mem_cfg.mirror_hard_bytes)
+        let art_dir = host_path_join(host_path_dirname(sock_path), "v2-artifacts-" + i64_text(pid))
+        let _ = hps_create_directory(art_dir)
+    let mut artifact_store = DaemonArtifactStore.open(art_dir, store_cfg, mem_mgr.mirror_ledger()) catch {
+            let fallback_dir = host_path_join(daemon_portable_temp_dir(), "kova-v2-art-" + i64_text(pid))
+            let _ = hps_create_directory(fallback_dir)
+            DaemonArtifactStore.open(fallback_dir, store_cfg, mem_mgr.mirror_ledger()) catch {
+                return driver_write("kova daemon: failed to open V2 ArtifactStore\n", err, DRIVER_FAILURE)
+            }
+        }
         let pool = scheduler_new()
-        defer scheduler_drop(pool)
-
-        // Hold persistent QueryDb pre-hydrated with std.sysroot (if available) and bounded LRU.
+        let mut host = scheduler_create_host(pool, pid, compiler_exe, compiler_digest)
+        let mut flight_arena = ScopeArena.new_request("daemon.flights").into_raw()
+        defer flight_arena.destroy()
         let query_state = daemon_query_state_new(compiler_exe)
         defer daemon_query_state_destroy(query_state)
         let workspaces = DomainVec[WorkspaceDb].new()
-        defer {
-            for ws in workspaces { workspace_drop(ws) }
-            workspaces.drop()
-            flat_cas_global_clear()
-        }
-
-        let pid = unsafe { keel_rt_host_get_pid() }
+        defer { for ws in workspaces { workspace_drop(ws) }; workspaces.drop(); flat_cas_global_clear() }
         let start_ms = daemon_now_ms()
         let mut last_activity_ms = start_ms
-        let idle_ttl_ms = if idle_secs > 0 { idle_secs * 1000 } else { 0 }
+        let max_idle_secs: i64 = 9223372036854775
+        let idle_ttl_ms = if idle_secs > 0 { if idle_secs > max_idle_secs { max_idle_secs * 1000 } else { idle_secs * 1000 } } else { 0 }
         let mut requests_served: i64 = 0
         let mut next_session_num: i64 = 0
         let watches = session_watches()
         let sessions = DomainVec[DaemonDevSession].new()
         defer session_close(watches, sessions)
-
-        if ready_fd >= 0 && unsafe { kd_ready_fd(ready_fd) } == 0 { return DRIVER_FAILURE }
+        let mut exit_code: i64 = 0
         let mut running = true
+        if ready_fd >= 0 && unsafe { kd_ready_fd(ready_fd) } == 0 { exit_code = DRIVER_FAILURE; running = false }
         while running {
             if unsafe { keel_rt_host_daemon_stop_requested() } != 0 { break }
             let now_ms = daemon_now_ms()
             if !pool.jobs.is_empty() { last_activity_ms = now_ms }
-            if idle_ttl_ms > 0 && sessions.is_empty() && now_ms - last_activity_ms >= idle_ttl_ms {
-                break
-            }
+            if idle_ttl_ms > 0 && sessions.is_empty() && now_ms - last_activity_ms >= idle_ttl_ms { break }
             let now_ns = unsafe { keel_monotonic_now_ns() }
             let _ = workspace_dehydrate_idle(workspaces, now_ns)
-            if host_daemon_rss_exceeded() {
-                daemon_trim_query_memory(workspaces, now_ns)
-                if pool.jobs.is_empty() && sessions.len() == 0 {
-                    break
-                }
+            if host_daemon_rss_exceeded() || mem_mgr.is_soft_or_above(MemoryTier.T2_QuerySnapshot) {
+                daemon_trim_query_memory(workspaces, mut mem_mgr, mut artifact_store, now_ns)
+                if host_daemon_rss_exceeded() && pool.jobs.is_empty() && sessions.len() == 0 { break }
             }
-            let tick = ArenaMgr.unbounded()
-            let incoming = with (mem: tick) {
-                scheduler_dispatch(pool, compiler_exe)
+            let tick_region = ScopeArena.new_request("daemon.tick")
+            let incoming = with (mem: tick_region.mgr()) {
+                scheduler_dispatch(pool, mut host, mut mem_mgr, compiler_exe)
                 let listener = unsafe { kd_add(listen_fd) }
                 scheduler_interest(pool)
                 session_interest(watches, sessions)
                 let count = unsafe { kd_poll(200) }
                 if count > 0 {
-                    scheduler_service(pool)
+                    scheduler_service(pool, mut host, mut mem_mgr)
                     session_service(watches, sessions)
                 }
                 count > 0 && unsafe { kd_ready(listener) } != 0
             }
-            tick.destroy()
+            tick_region.close()
+            if scheduler_reclaim_idle_flights(pool, mut host) && flight_arena.used() > 0 {
+                flight_arena.destroy()
+                flight_arena = ScopeArena.new_request("daemon.flights").into_raw()
+            }
             if !incoming { continue }
             let client_fd = host_uds_accept(listen_fd, 0)
             if client_fd == -2 { continue }
             if client_fd < 0 { break }
-            let conn_arena = ArenaMgr.unbounded()
-            let outcome = with (mem: conn_arena) {
-                daemon_handle_connection(client_fd, server_arena, pid, sock_path, compiler_exe, compiler_digest,
-                    start_ms, idle_ttl_ms, pool, watches, sessions, query_state, workspaces,
+            let conn_region = ScopeArena.new_request("daemon.connection")
+            let outcome = with (mem: conn_region.mgr()) {
+                daemon_handle_connection(client_fd, server_arena, flight_arena, pid, sock_path, compiler_exe, compiler_digest,
+                    start_ms, idle_ttl_ms, pool, mut host, mut mem_mgr, mut artifact_store,
+                    watches, sessions, query_state, workspaces,
                     requests_served, next_session_num, last_activity_ms)
             }
-            conn_arena.destroy()
+            conn_region.close()
             requests_served = outcome.requests_served
             next_session_num = outcome.next_session_num
             last_activity_ms = outcome.last_activity_ms
             if outcome.stop_after { running = false }
         }
-        0
+        scheduler_drop(pool, mut host, mut mem_mgr)
+        artifact_store.close_and_cleanup()
+        exit_code
     }
 }
 
@@ -497,10 +547,10 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
             }
             if name == "--socket" { sock_override = value }
             else if name == "--idle-secs" {
-                let Some(parsed) = driver_unsigned(value) else {
+                let Some(parsed) = driver_i64_range(value, 0, 9223372036854775) else {
                     return driver_write("kova daemon: invalid --idle-secs value `" + value + "`\n", err, DRIVER_USAGE)
                 }
-                idle_secs = builtin.lossy_to[i64](parsed)
+                idle_secs = parsed
             } else if name == "--session" { session_id = value }
             else if name == "--workspace" { workspace_root = value }
             else if name == "--target" { target = value }
@@ -605,6 +655,13 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
             return driver_write("kova daemon query-check requires <entry.kova>\n", err, DRIVER_USAGE)
         }
         if daemon_ping(sock_path, 200).is_err() {
+            if !daemon_allow_replace() {
+                return driver_write(
+                    "kova daemon: unavailable or incompatible at " + sock_path + " (KOVA_DAEMON_ALLOW_REPLACE=0)\n",
+                    err,
+                    DRIVER_FAILURE,
+                )
+            }
             let child = daemon_spawn_detached(compiler_exe, sock_path, idle_secs)
             if child < 0 {
                 return driver_write("kova daemon: failed to spawn background server\n", err, DRIVER_FAILURE)
@@ -612,7 +669,8 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
         }
         let cwd = unsafe { keel_os_cwd() }
         let sysroot = if sysroot_override != "" { sysroot_override } else { daemon_env_get("KOVA_STD_SYSROOT") ?? { "" } }
-        let req = daemon_encode_query_check_request(compiler_digest, cwd, entry_path, sysroot, target, daemon_env_get("KOVA_CORO_MODE") ?? { "auto" })
+        let req = daemon_encode_query_check_request(compiler_digest, cwd, entry_path, sysroot, target, daemon_env_get("KOVA_CORO_MODE") ?? { "auto" },
+            (daemon_env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? { "" }) == "1")
         let raw = daemon_rpc(sock_path, req, 500, 300000) catch error {
             return driver_write("kova daemon: " + error + "\n", err, DRIVER_FAILURE)
         }
@@ -620,6 +678,9 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
             return driver_write("kova daemon: " + error + "\n", err, DRIVER_FAILURE)
         }
         defer daemon_query_check_response_destroy(qresp)
+        if qresp.error == "openness mode mismatch" {
+            return daemon_query_check_standalone(compiler_exe, cwd, entry_path, sysroot, target, json_mode, out, err)
+        }
         if json_mode {
             return driver_write(raw + "\n", out, qresp.exit_code)
         }
@@ -690,6 +751,13 @@ pub fn driver_daemon_try_exec(argv: DomainVec[String], compiler: String,
     let sock_path = daemon_resolve_socket("", compiler_digest)
 
     let mut fd = daemon_connect(sock_path, compiler_digest, 1000)
+    if fd < 0 && !daemon_allow_replace() {
+        return Some(driver_write(
+            "kova: daemon unavailable or incompatible at " + sock_path + " (KOVA_DAEMON_ALLOW_REPLACE=0)\n",
+            err,
+            DRIVER_FAILURE,
+        ))
+    }
     if fd < 0 && daemon_spawn_detached(compiler_exe, sock_path, daemon_default_idle_secs()) >= 0 {
         fd = daemon_connect(sock_path, compiler_digest, 2000)
     }
@@ -725,11 +793,11 @@ pub fn driver_daemon_try_exec(argv: DomainVec[String], compiler: String,
 }
 
 fn daemon_exec_stream(fd: i32, capture: bool) -> Result[DaemonExecResponse, String] {
-    let stdout = DomainBytes.try_with_capacity(0) catch { return Err("out of memory") }
+    let stdout = DomainBytes.owned_with_capacity(0) catch { return Err("out of memory") }
     defer stdout.drop()
-    let stderr = DomainBytes.try_with_capacity(0) catch { return Err("out of memory") }
+    let stderr = DomainBytes.owned_with_capacity(0) catch { return Err("out of memory") }
     defer stderr.drop()
-    let mut chunk = DomainBytes.try_with_capacity(32768) catch { return Err("out of memory") }
+    let mut chunk = DomainBytes.owned_with_capacity(32768) catch { return Err("out of memory") }
     defer chunk.drop()
     while true {
         if unsafe { keel_rt_host_daemon_stop_requested() } != 0 {
@@ -796,6 +864,7 @@ pub fn driver_daemon_attach(exe: String, socket: String, id: String, workspace: 
     let _obs_dir = kova_obs_prepare_registration(socket)
     let digest = daemon_compiler_digest(exe)
     let mut fd = daemon_connect(socket, digest, 1000)
+    if fd < 0 && !daemon_allow_replace() { return -1 }
     if fd < 0 && daemon_spawn_detached(exe, socket, daemon_default_idle_secs()) >= 0 {
         fd = daemon_connect(socket, digest, 2000)
     }
@@ -833,7 +902,8 @@ pub fn driver_daemon_try_query_check(argv: DomainVec[String], compiler: String,
                                      out: fn(String) -> bool, err: fn(String) -> bool) -> Option[i64] {
     if (daemon_env_get("KOVA_QUERY_CHECK") ?? { "" }) != "1" { return None }
     if argv.len() < 3 || argv.index_get(1) != "check" { return None }
-    // Query-check does not send the client's aspect mode to its workspace.
+    // Query-check does not send client-specific annotation modes to its workspace.
+    if (daemon_env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? { "" }) == "1" { return None }
     let aspect_mode = daemon_env_get("KOVA_ASPECT_MODE") ?? { "" }
     if aspect_mode != "" && aspect_mode != "compat" { return None }
     let mut entry_path = ""
@@ -850,6 +920,7 @@ pub fn driver_daemon_try_query_check(argv: DomainVec[String], compiler: String,
         entry_path = arg
     }
     if entry_path == "" || !ends_with(entry_path, ".kova") { return None }
+    if cc_has_project_rules(entry_path) { return None }
     let cwd = unsafe { keel_os_cwd() }
     let compiler_exe = daemon_compiler_executable(compiler)
     if !driver_daemon_in_server() {
@@ -858,13 +929,23 @@ pub fn driver_daemon_try_query_check(argv: DomainVec[String], compiler: String,
         let alive = daemon_ping(sock_path, 150).is_ok()
         if use_daemon || alive {
             if !alive {
+                if !daemon_allow_replace() {
+                    return Some(driver_write(
+                        "kova: daemon unavailable or incompatible at " + sock_path + " (KOVA_DAEMON_ALLOW_REPLACE=0)\n",
+                        err,
+                        DRIVER_FAILURE,
+                    ))
+                }
                 let _ = daemon_spawn_detached(compiler_exe, sock_path, daemon_default_idle_secs())
             }
             let sysroot = daemon_env_get("KOVA_STD_SYSROOT") ?? { "" }
-            let req = daemon_encode_query_check_request(compiler_digest, cwd, entry_path, sysroot, "", daemon_env_get("KOVA_CORO_MODE") ?? { "auto" })
+            let req = daemon_encode_query_check_request(compiler_digest, cwd, entry_path, sysroot, "", daemon_env_get("KOVA_CORO_MODE") ?? { "auto" }, false)
             if let Ok(raw) = daemon_rpc(sock_path, req, 300, 300000) {
                 if let Ok(qresp) = daemon_decode_query_check_response(raw) {
                     defer daemon_query_check_response_destroy(qresp)
+                    if qresp.error == "openness mode mismatch" {
+                        return Some(daemon_query_check_standalone(compiler_exe, cwd, entry_path, sysroot, "", json_mode, out, err))
+                    }
                     if json_mode {
                         return Some(driver_write(raw + "\n", out, qresp.exit_code))
                     }
@@ -873,7 +954,8 @@ pub fn driver_daemon_try_query_check(argv: DomainVec[String], compiler: String,
             }
         }
     }
-    return Some(daemon_query_check_standalone(compiler_exe, cwd, entry_path, json_mode, out, err))
+    let fallback_sysroot = daemon_env_get("KOVA_STD_SYSROOT") ?? { "" }
+    return Some(daemon_query_check_standalone(compiler_exe, cwd, entry_path, fallback_sysroot, "", json_mode, out, err))
 }
 
 // A dev/run process registers by binding kova_obs_<pid>.sock in this
@@ -972,8 +1054,11 @@ fn kova_obs_daemon_socket(exe: String) -> Result[String, String] {
     let compiler = daemon_compiler_executable(exe)
     let path = daemon_resolve_socket("", daemon_compiler_digest(compiler))
     if !kova_obs_local_path(path) { return Err("KOVA_DAEMON_SOCK requires a local socket path") }
-    if daemon_ping(path, 500).is_err() && daemon_spawn_detached(compiler, path, daemon_default_idle_secs()) < 0 {
-        return Err("cannot start local kova daemon")
+    if daemon_ping(path, 500).is_err() {
+        if !daemon_allow_replace() { return Err("kova daemon unavailable (KOVA_DAEMON_ALLOW_REPLACE=0)") }
+        if daemon_spawn_detached(compiler, path, daemon_default_idle_secs()) < 0 {
+            return Err("cannot start local kova daemon")
+        }
     }
     return Ok(path)
 }

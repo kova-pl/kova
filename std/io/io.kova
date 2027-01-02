@@ -38,6 +38,7 @@ pub fn flush_stderr() -> void {
     let _ = unsafe { fflush(0) }
 }
 
+@derive(PartialEq, Eq)
 pub enum IoErr {
     Closed,
     Canceled,
@@ -311,7 +312,7 @@ impl[R: Reader] BufReader[R] {
                 return Err(IoErr.OutOfMemory)
             }
         }
-        let base = builtin.addr(self.buffer.as_mut_ptr())
+        let base = builtin.addr(unsafe { self.buffer.__prepare_init_mut_ptr(capacity) })
         let target = io_destination(base, capacity)
         let count = self.inner.read(target)?
         let size = progress(count, capacity)?
@@ -332,6 +333,39 @@ impl[R: Reader] BufReader[R] {
         let Some(byte) = self.buffer.at(self.position) else { return Err(IoErr.Other) }
         self.position += 1
         return Ok(Some(byte))
+    }
+
+    pub fn read_buffered(mut self, mut dst: Bytes, limit: i64) -> Result[usize, IoErr] {
+        if limit < 0 {
+            return Err(IoErr.InvalidInput)
+        }
+        dst.clear()
+        if limit == 0 {
+            return Ok(0)
+        }
+        let buffered = self.filled - self.position
+        let reserve_bound = if buffered > 0 { buffered } else { self.capacity }
+        let reserve_count = if limit < reserve_bound { limit } else { reserve_bound }
+        dst.try_reserve(reserve_count) catch {
+            return Err(IoErr.OutOfMemory)
+        }
+        if self.position >= self.filled {
+            let count = self.refill()?
+            if count <= 0 {
+                return Ok(0)
+            }
+        }
+        let available = self.filled - self.position
+        let count = if limit < available { limit } else { available }
+        dst.set_len(count)
+        let target = dst.as_mut_slice()
+        let src = builtin.addr(self.buffer.as_slice().as_ptr()) + builtin.lossy_to[usize](self.position)
+        unsafe {
+            let _ = memcpy(ptr.from_addr[*mut u8](builtin.addr(target.as_ptr())),
+                ptr.from_addr[*const u8](src), builtin.lossy_to[usize](count))
+        }
+        self.position += count
+        return Ok(builtin.lossy_to[usize](count))
     }
 
     /// Reads up to and including `delim` (counting `delim` toward `max_len`),
@@ -364,7 +398,7 @@ impl[R: Reader] BufReader[R] {
             let space = max_len - out.len()
             let copied = if count < space { count } else { space }
             if copied > 0 {
-                let data = builtin.addr(self.buffer.as_mut_ptr()) + builtin.lossy_to[usize](self.position)
+                let data = builtin.addr(self.buffer.as_slice().as_ptr()) + builtin.lossy_to[usize](self.position)
                 io_append(mut out, io_source(data, copied))?
                 self.position += copied
             }
@@ -446,6 +480,18 @@ impl[R: Reader] BufReader[R] {
         }
         return Ok(void)
     }
+
+    fn copy_buffered_to_addr(mut self, dst_addr: usize, want: i64) -> i64 {
+        let available = self.filled - self.position
+        let count = if want < available { want } else { available }
+        unsafe {
+            let src = builtin.addr(self.buffer.as_slice().as_ptr()) + builtin.lossy_to[usize](self.position)
+            let _ = memcpy(ptr.from_addr[*mut u8](dst_addr),
+                ptr.from_addr[*const u8](src), builtin.lossy_to[usize](count))
+        }
+        self.position += count
+        return count
+    }
 }
 
 impl[R: Reader] Drop for BufReader[R] {
@@ -456,19 +502,21 @@ impl[R: Reader] Drop for BufReader[R] {
 
 impl[R: Reader] Reader for BufReader[R] {
     pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
-        if dst.len() == 0 { return Ok(0) }
-        // Forward an empty buffer's next block directly. Never keep dst
-        // live across a potentially suspending refill into separate storage.
-        if self.position >= self.filled { return self.inner.read(dst) }
-        let available = self.filled - self.position
-        let count = if dst.len() < available { dst.len() } else { available }
-        unsafe {
-            let src = builtin.addr(self.buffer.as_mut_ptr()) + builtin.lossy_to[usize](self.position)
-            let _ = memcpy(ptr.from_addr[*mut u8](builtin.addr(dst.as_ptr())),
-                ptr.from_addr[*const u8](src), builtin.lossy_to[usize](count))
+        let want = dst.len()
+        if want == 0 { return Ok(0) }
+        if self.position >= self.filled {
+            if want >= self.capacity {
+                return self.inner.read(dst)
+            }
+            // Capture the destination address before a potentially suspending
+            // refill so no []mut u8 borrow remains live across suspension (E0912).
+            let dst_addr = builtin.addr(dst.as_ptr())
+            if self.refill()? == 0 {
+                return Ok(0)
+            }
+            return Ok(builtin.lossy_to[usize](self.copy_buffered_to_addr(dst_addr, want)))
         }
-        self.position += count
-        return Ok(builtin.lossy_to[usize](count))
+        return Ok(builtin.lossy_to[usize](self.copy_buffered_to_addr(builtin.addr(dst.as_ptr()), want)))
     }
 }
 
@@ -570,7 +618,7 @@ pub fn read_append[R: Reader](mut reader: R, mut dst: Bytes, limit: i64) -> Resu
     let old_len = dst.len()
     let capacity = if limit < 4096 { limit } else { 4096 }
     dst.try_reserve(capacity) catch { return Err(IoErr.OutOfMemory) }
-    let base = builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](old_len)
+    let base = builtin.addr(unsafe { dst.__prepare_init_mut_ptr(old_len + capacity) }) + builtin.lossy_to[usize](old_len)
     let target = io_destination(base, capacity)
     let count = reader.read(target)?
     let size = progress(count, capacity)?
@@ -581,7 +629,7 @@ pub fn read_append[R: Reader](mut reader: R, mut dst: Bytes, limit: i64) -> Resu
 /// Borrow the unique buffer for the duration of the write.
 pub fn write_buffer[W: Writer](mut writer: W, mut src: Bytes) -> Result[void, IoErr] {
     let length = src.len()
-    return write_scratch(mut writer, builtin.addr(src.__as_uninit_mut_ptr()), length)
+    return write_scratch(mut writer, builtin.addr(unsafe { src.__as_uninit_mut_ptr() }), length)
 }
 
 // The caller holds exclusive access to stable storage. Reborrow for each suspending call.
@@ -629,7 +677,7 @@ pub fn io_buffered_write[W: Writer](mut writer: W, mut buffer: Bytes, capacity: 
 @internal
 pub fn io_buffered_drain[W: Writer](mut writer: W, mut buffer: Bytes) -> Result[void, IoErr] {
     let total = buffer.len()
-    let base = builtin.addr(buffer.__as_uninit_mut_ptr())
+    let base = builtin.addr(unsafe { buffer.__as_uninit_mut_ptr() })
     let mut offset = 0
     let mut failure: Option[IoErr] = None
     while offset < total {

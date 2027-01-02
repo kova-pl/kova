@@ -1,0 +1,326 @@
+//! Bounded one-shot Z3 workers with isolated subprocesses.
+//!
+//! Ownership is strictly per verification invocation and partitioned by
+//! resolved solver executable, version, and verification policy.
+//! No daemon-global solver state is kept.
+package stage1.verify.z3_pool
+
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.smt_emit.{SmtParamInfo}
+import stage1.verify.z3_runner.{classify_script, CounterexampleBinding, Z3RunResult, VcDeadline, VERIFY_STATUS_SOLVER_ERROR}
+import stage1.verify.z3_scheduler.{SolverJob, SolverSchedulerConfig, SolverTelemetry, schedule,
+    dispatch, scheduler_config, budget_for, script_class}
+import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, starts_with, trim}
+import std.time.{Instant}
+
+pub const Z3_POOL_MAX_WORKERS: i64 = 8
+pub const Z3_POOL_RECYCLE_OBLIGATIONS: i64 = 128
+pub const Z3_POOL_MAX_OUTPUT_BYTES: i64 = 4194304
+pub const Z3_POOL_MEMORY_LIMIT_MIB: i64 = 512
+pub const Z3_POOL_PENDING_MULTIPLIER: i64 = 2
+
+pub struct Z3PoolConfig {
+    pub solver: String,
+    pub policy: String,
+    pub solver_version: String,
+    pub configured_jobs: i64,
+    pub timeout_ms: i64,
+}
+
+pub struct Z3Pool {
+    pub config: Z3PoolConfig,
+    pub partition_key: String,
+    pub max_workers: i64,
+    pub max_pending: i64,
+    pub recycle_limit: i64,
+    pub max_output_bytes: i64,
+    pub memory_limit_mib: i64,
+    pub nonce_seq: i64,
+    pub completed_total: i64,
+    pub poisoned_total: i64,
+    pub recycled_total: i64,
+    pub fallback_total: i64,
+    pub enabled: bool,
+    pub persistent_supported: bool,
+    pub closed: bool,
+}
+
+pub fn z3_pool_partition_key(solver: String, solver_version: String, policy: String) -> String {
+    return fmt_i64(byte_len(solver)) + ":" + solver + "|" +
+        fmt_i64(byte_len(solver_version)) + ":" + solver_version + "|" +
+        fmt_i64(byte_len(policy)) + ":" + policy
+}
+
+pub fn z3_pool_config(solver: String, solver_version: String, policy: String,
+                      configured_jobs: i64, timeout_ms: i64) -> Z3PoolConfig {
+    let jobs = if configured_jobs < 1 { 1 }
+        else if configured_jobs > Z3_POOL_MAX_WORKERS { Z3_POOL_MAX_WORKERS }
+        else { configured_jobs }
+    return Z3PoolConfig {
+        solver: solver,
+        policy: policy,
+        solver_version: solver_version,
+        configured_jobs: jobs,
+        timeout_ms: timeout_ms,
+    }
+}
+
+pub fn z3_pool_open(config: Z3PoolConfig) -> Z3Pool {
+    let workers = if config.configured_jobs < 1 { 1 }
+        else if config.configured_jobs > Z3_POOL_MAX_WORKERS { Z3_POOL_MAX_WORKERS }
+        else { config.configured_jobs }
+    let enabled = config.solver != "" && workers > 0 && config.timeout_ms > 0
+    // Persistent worker supervision requires deadline-bounded Child pipe I/O
+    // and cross-platform kova_pal_child_spawn (currently std.process.Child
+    // hardcodes Deadline.none() and runtime/native/rt_host_daemon_pal.c returns
+    // -3 on non-POSIX). While false, every admissible obligation runs via the
+    // bounded one-shot fallback path with identical 4 MiB output cap and
+    // absolute monotonic VcDeadline, and unsafe/verdict-spoofing scripts (such
+    // as embedded `(echo ...)`) are rejected outright before execution.
+    return Z3Pool {
+        config: config,
+        partition_key: z3_pool_partition_key(config.solver, config.solver_version, config.policy),
+        max_workers: workers,
+        max_pending: workers * Z3_POOL_PENDING_MULTIPLIER,
+        recycle_limit: Z3_POOL_RECYCLE_OBLIGATIONS,
+        max_output_bytes: Z3_POOL_MAX_OUTPUT_BYTES,
+        memory_limit_mib: Z3_POOL_MEMORY_LIMIT_MIB,
+        nonce_seq: 0,
+        completed_total: 0,
+        poisoned_total: 0,
+        recycled_total: 0,
+        fallback_total: 0,
+        enabled: enabled,
+        persistent_supported: false,
+        closed: false,
+    }
+}
+
+pub fn z3_pool_matches(self: Z3Pool, solver: String, policy: String) -> bool {
+    return self.enabled && !self.closed &&
+        self.config.solver == solver && self.config.policy == policy
+}
+
+pub fn z3_pool_matches_partition(self: Z3Pool, solver: String,
+                                 solver_version: String, policy: String) -> bool {
+    if !z3_pool_matches(self, solver, policy) { return false }
+    return self.partition_key == z3_pool_partition_key(solver, solver_version, policy)
+}
+
+pub fn z3_smt2_classify(smt2: String) -> (String, String) {
+    return classify_script(smt2)
+}
+
+/// Return `(true, "")` if script is safe for persistent pooled execution.
+pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
+    let (mode, reason) = z3_smt2_classify(smt2)
+    return (mode == "pool", reason)
+}
+
+pub fn z3_pool_next_nonce(mut self: Z3Pool) -> String {
+    self.nonce_seq += 1
+    let raw = self.partition_key + "#" + fmt_i64(self.nonce_seq) + "#" + fmt_i64(Instant.now().as_ns())
+    return byte_slice(blake3_hex(raw), 0, 32)
+}
+
+pub fn z3_pool_build_preamble(nonce: String, rlimit: i64, timeout_ms: i64, seed: i64) -> String {
+    let safe_rlimit = if rlimit > 0 { rlimit } else { 0 }
+    let safe_timeout = if timeout_ms > 0 { timeout_ms } else { 1 }
+    return "(reset)\n" +
+        "(set-option :produce-models true)\n" +
+        "(set-option :smt.relevancy 2)\n" +
+        "(set-option :smt.random_seed " + fmt_i64(seed) + ")\n" +
+        "(set-option :rlimit " + fmt_i64(safe_rlimit) + ")\n" +
+        "(set-option :timeout " + fmt_i64(safe_timeout) + ")\n" +
+        "(set-option :memory_max_size " + fmt_i64(Z3_POOL_MEMORY_LIMIT_MIB) + ")\n" +
+        "(echo \"BEGIN-" + nonce + "\")\n"
+}
+
+pub fn z3_pool_build_epilogue(nonce: String) -> String {
+    return "(echo \"END-" + nonce + "\")\n"
+}
+
+pub fn z3_pool_build_reset_ack(nonce: String) -> String {
+    return "(reset)\n(echo \"ACK-" + nonce + "\")\n"
+}
+
+/// Extract the exact payload between top-level `BEGIN-<nonce>` and `END-<nonce>`
+/// (and verify `ACK-<nonce>` when `require_ack` is true). Sentinels inside
+/// strings, quoted symbols, comments, or nested S-expressions never match.
+/// Any unsolicited stderr or output exceeding 4 MiB fails closed.
+pub fn z3_pool_extract_frame(stdout_s: String, stderr_s: String,
+                             nonce: String, require_ack: bool) -> Result[String, String] {
+    if stderr_s != "" {
+        return Err("unsolicited stderr poisoned worker")
+    }
+    let total_bytes = byte_len(stdout_s) + byte_len(stderr_s)
+    if total_bytes > Z3_POOL_MAX_OUTPUT_BYTES {
+        return Err("solver output exceeded 4 MiB cap")
+    }
+    let begin_mark = "BEGIN-" + nonce
+    let end_mark = "END-" + nonce
+    let ack_mark = "ACK-" + nonce
+    let n = byte_len(stdout_s)
+    let mut pos: i64 = 0
+    let mut stage: i64 = 0
+    let mut depth: i64 = 0
+    let mut in_string = false
+    let mut in_quoted = false
+    let mut payload = ""
+    while pos < n {
+        let mut line_end = pos
+        while line_end < n && byte_at(stdout_s, line_end) != 10 {
+            line_end += 1
+        }
+        let has_nl = line_end < n
+        let raw_line = byte_slice(stdout_s, pos, line_end)
+        let line_with_nl = if has_nl { raw_line + "\n" } else { raw_line }
+        let stripped = trim(raw_line)
+        let top_level = depth == 0 && !in_string && !in_quoted
+
+        if stage == 0 {
+            if stripped == "" || starts_with(stripped, ";") {
+                pos = if has_nl { line_end + 1 } else { n }
+                continue
+            }
+            if top_level && stripped == begin_mark {
+                stage = 1
+                pos = if has_nl { line_end + 1 } else { n }
+                continue
+            }
+            return Err("unexpected output before BEGIN sentinel")
+        }
+
+        if stage == 1 {
+            if top_level && stripped == end_mark {
+                stage = if require_ack { 2 } else { 3 }
+                pos = if has_nl { line_end + 1 } else { n }
+                continue
+            }
+            // Advance lexical state across raw_line so sentinels inside strings/models never match.
+            let rlen = byte_len(raw_line)
+            let mut k: i64 = 0
+            while k < rlen {
+                let c = byte_at(raw_line, k)
+                if in_string {
+                    if c == 34 {
+                        if k + 1 < rlen && byte_at(raw_line, k + 1) == 34 {
+                            k += 2
+                            continue
+                        }
+                        in_string = false
+                    }
+                    k += 1
+                    continue
+                }
+                if in_quoted {
+                    if c == 124 { in_quoted = false }
+                    k += 1
+                    continue
+                }
+                if c == 59 { break }
+                if c == 34 { in_string = true }
+                else if c == 124 { in_quoted = true }
+                else if c == 40 { depth += 1 }
+                else if c == 41 {
+                    depth -= 1
+                    if depth < 0 { return Err("unbalanced closing parenthesis in solver frame") }
+                }
+                k += 1
+            }
+            payload = payload + line_with_nl
+            pos = if has_nl { line_end + 1 } else { n }
+            continue
+        }
+
+        if stage == 2 {
+            if stripped == "" || starts_with(stripped, ";") {
+                pos = if has_nl { line_end + 1 } else { n }
+                continue
+            }
+            if top_level && stripped == ack_mark {
+                stage = 3
+                pos = if has_nl { line_end + 1 } else { n }
+                continue
+            }
+            return Err("missing or unexpected post-reset ACK sentinel")
+        }
+
+        if stripped != "" && !starts_with(stripped, ";") {
+            return Err("unexpected trailing output after frame terminator")
+        }
+        pos = if has_nl { line_end + 1 } else { n }
+    }
+    if stage == 0 { return Err("missing BEGIN sentinel") }
+    if stage == 1 { return Err("missing END sentinel") }
+    if stage == 2 { return Err("missing ACK sentinel") }
+    if depth != 0 || in_string || in_quoted {
+        return Err("unclosed S-expression inside solver frame")
+    }
+    return Ok(payload)
+}
+
+pub fn z3_pool_run_with_deadline(self: Z3Pool, smt2: String, need_model: bool,
+                                  params: DomainVec[SmtParamInfo], deadline: VcDeadline,
+                                  definitions: String, shrink: bool) -> Z3RunResult {
+    if !self.enabled || self.closed {
+        return Z3RunResult {
+            witness: None,
+            status: VERIFY_STATUS_SOLVER_ERROR,
+            raw_verdict: "solver_error",
+            raw_output: "",
+            error_msg: "z3 worker pool is not initialized or already closed",
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: DomainVec[CounterexampleBinding].new(),
+        }
+    }
+    let (mode, reason) = z3_smt2_classify(smt2)
+    if mode == "reject" {
+        return Z3RunResult {
+            witness: None,
+            status: VERIFY_STATUS_SOLVER_ERROR,
+            raw_verdict: "rejected",
+            raw_output: "",
+            error_msg: "rejected unsafe SMT script: " + reason,
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: DomainVec[CounterexampleBinding].new(),
+        }
+    }
+    let budget = budget_for(scheduler_config(self.max_workers), script_class(smt2))
+    let mut bounded = deadline.capped(budget.solve_ms)
+    return dispatch(self.config.solver, SolverJob { ordinal: 0, smt2: smt2, needs_model: need_model,
+        params: params, definitions: definitions, shrink: shrink }, mut bounded, budget)
+}
+
+pub fn z3_pool_run(self: Z3Pool, smt2: String, need_model: bool,
+                   params: DomainVec[SmtParamInfo], timeout_ms: i64,
+                   definitions: String, shrink: bool) -> Z3RunResult {
+    let deadline = VcDeadline.new(timeout_ms)
+    return z3_pool_run_with_deadline(self, smt2, need_model, params, deadline, definitions, shrink)
+}
+
+pub fn z3_pool_close(self: Z3Pool) -> void {
+    let _ = self
+}
+
+// Only pre-classified admissible cache misses should reach the scheduler.
+// Callers isolate per-VC rejections before batching; this check remains as a
+// defensive guard for direct callers of run_solver_batch.
+pub fn run_solver_batch(pool: Z3Pool, config: SolverSchedulerConfig, jobs: DomainVec[SolverJob],
+    mut telemetry: SolverTelemetry) -> Result[DomainVec[Z3RunResult], String] {
+    let c = pool.config
+    if !z3_pool_matches_partition(pool, c.solver, c.solver_version, c.policy) || config.jobs > pool.max_workers {
+        return Err("solver pool partition or capacity mismatch")
+    }
+    for job in jobs {
+        let (mode, reason) = z3_smt2_classify(job.smt2)
+        if mode == "reject" {
+            telemetry.rejected += 1
+            return Err("rejected unsafe SMT script: " + reason)
+        }
+        if mode != "pool" { telemetry.fallback += 1 }
+    }
+    return schedule(c.solver, c.timeout_ms, config, jobs, mut telemetry)
+}

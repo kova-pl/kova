@@ -1,0 +1,74 @@
+package kov2104.cursor
+
+import std.iter.{IntIter, IterErr, chunk_sum, kmerge_sorted, try_collect}
+
+fn expect_error(result: Result[i64, IterErr], expected: IterErr) {
+    match result {
+        Err(error) => assert_eq(error, expected),
+        Ok(_) => assert(false),
+    }
+}
+
+@test("zero capacity probes once and exact fit ends normally")
+fn zero_and_exact() {
+    let source = IntIter.new([10, 20, 30])
+    expect_error(try_collect(source, []), IterErr.OutputFull)
+    let out: []mut i64 = [-1, -1]
+    assert_eq(try_collect(source, out) catch { -1 }, 2)
+    assert_eq(out[0], 20)
+    assert_eq(out[1], 30)
+    assert_eq(try_collect(source, []) catch { -1 }, 0)
+}
+
+@test("capacity plus one consumes the final value")
+fn one_extra() {
+    let source = IntIter.new([1, 2])
+    let out: []mut i64 = [-1]
+    expect_error(try_collect(source, out), IterErr.OutputFull)
+    assert_eq(out[0], 1)
+    assert_eq(try_collect(source, out) catch { -1 }, 0)
+    assert_eq(out[0], 1)
+}
+
+@test("first and midstream errors consume one event and preserve storage")
+fn source_errors() {
+    let source = IntIter.from_results([
+        Err(IterErr.Overflow), Ok(4), Err(IterErr.InvalidChunkSize), Ok(8),
+    ])
+    let out: []mut i64 = [-1, -2]
+    expect_error(try_collect(source, out), IterErr.Overflow)
+    assert_eq(out[0], -1)
+    assert_eq(out[1], -2)
+    expect_error(try_collect(source, out), IterErr.InvalidChunkSize)
+    assert_eq(out[0], 4)
+    assert_eq(out[1], -2)
+    assert_eq(try_collect(source, out) catch { -1 }, 1)
+    assert_eq(out[0], 8)
+    assert_eq(out[1], -2)
+}
+
+@test("overflow discards a whole chunk and retry starts after it")
+fn chunk_retry() {
+    let source = IntIter.new([1, 2, 4, 8, 16])
+    let sums = chunk_sum(source, 2) catch { assert(false); return }
+    let out: []mut i64 = [-1]
+    expect_error(try_collect(sums, out), IterErr.OutputFull)
+    assert_eq(out[0], 3)
+    assert_eq(try_collect(sums, out) catch { -1 }, 1)
+    assert_eq(out[0], 16)
+}
+
+@test("error at capacity retains merge lookahead for retry")
+fn merge_retry() {
+    let merged = kmerge_sorted([
+        IntIter.new([2, 5]),
+        IntIter.from_results([Ok(1), Err(IterErr.Overflow), Ok(3)]),
+    ])
+    let out: []mut i64 = [-1]
+    expect_error(try_collect(merged, out), IterErr.Overflow)
+    assert_eq(out[0], 1)
+    expect_error(try_collect(merged, out), IterErr.OutputFull)
+    assert_eq(out[0], 2)
+    assert_eq(try_collect(merged, out) catch { -1 }, 1)
+    assert_eq(out[0], 5)
+}

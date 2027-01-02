@@ -1,4 +1,4 @@
-"""Run each expected Vec trap in isolation in both native test modes."""
+"""Run each expected Vec rejection in isolation in both native test modes."""
 
 import os
 from pathlib import Path
@@ -22,12 +22,20 @@ class VecBlockTraps(unittest.TestCase):
             ("v.extend_from_within(0, -1)", "invalid Vec copy count"),
             ("v.extend_from_within(0, 9223372036854775807)", "Vec capacity exceeded"),
             ("let mut owners = Vec[Vec[i64]].new()\n    owners.push(move v)\n"
-             "    owners.extend_from_within(0, 1)", "Vec block copy requires"),
+             "    owners.extend_from_within(0, 1)",
+             "does not implement trait `Copy` required by `extend_from_within`"),
+            # A copyable non-scalar reaches the runtime check. A unique owner
+            # above is already rejected by the method's trait bounds.
+            ("let mut pairs = Vec[Pair].new()\n    pairs.push(Pair { a: 1, b: 2 })\n"
+             "    pairs.extend_from_within(0, 1)", "Vec block copy requires"),
         ]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "trap.kova"
             for operation, message in cases:
                 path.write_text(f"""import std.collections.{{Vec}}
+import std.mem.{{BitwiseCopy}}
+@derive(BitwiseCopy)
+struct Pair {{ a: i64, b: i64 }}
 @test
 fn invalid_operation() -> void {{
     let mut v = Vec[i64].new()

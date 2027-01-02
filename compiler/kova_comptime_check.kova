@@ -18,18 +18,21 @@
 package kova_stage1
 
 import driver_stdio
+import host_project_build.{LockedDependency}
+import stage1.storage.owned.{OwnedDomainVec}
+import stage1.storage.vec.{DomainVec}
 import host_platform
 import kinds
 import kova_hir_model
+import kova_hir_resolve_exports.{hir_bound_import, hir_parse_int_literal}
 import kova_hir_pool.{HIR_TY_ENUM, HIR_TY_STRUCT}
 import kova_query_graph
 import kova_query_model
-import kova_query_scan.{scan_file_exists}
+import kova_query_scan.{scan_dir_exists, scan_file_exists, scan_find_project_root, scan_normalize_path, scan_owner}
 import kova_syntax_arena
-import runtime_abi.{host_env_get, str_slice}
+import runtime_abi.{host_env_get, keel_rt_host_realpath, str_slice}
 import std.collections.map.{HashMap}
-import std.collections.vec.{Vec}
-import std.text.{contains, ends_with, starts_with, trim}
+import std.text.{byte_at, contains, ends_with, starts_with, trim}
 
 // ── Public Result Struct ──────────────────────────────────────────────────────
 
@@ -37,11 +40,11 @@ pub struct ComptimeCheckReport {
     pub error_count: i64,
     pub warn_count: i64,
     pub executed_checkers: i64,
-    pub formatted_lines: Vec[String],
-    pub status_lines: Vec[String],
-    pub status_ids: Vec[String],
-    pub status_kinds: Vec[String],
-    pub status_reasons: Vec[String],
+    pub formatted_lines: DomainVec[String],
+    pub status_lines: DomainVec[String],
+    pub status_ids: DomainVec[String],
+    pub status_kinds: DomainVec[String],
+    pub status_reasons: DomainVec[String],
 }
 
 pub fn empty_comptime_check_report() -> ComptimeCheckReport {
@@ -49,11 +52,11 @@ pub fn empty_comptime_check_report() -> ComptimeCheckReport {
         error_count: 0,
         warn_count: 0,
         executed_checkers: 0,
-        formatted_lines: Vec[String].new(),
-        status_lines: Vec[String].new(),
-        status_ids: Vec[String].new(),
-        status_kinds: Vec[String].new(),
-        status_reasons: Vec[String].new(),
+        formatted_lines: DomainVec[String].new(),
+        status_lines: DomainVec[String].new(),
+        status_ids: DomainVec[String].new(),
+        status_kinds: DomainVec[String].new(),
+        status_reasons: DomainVec[String].new()
     }
 }
 
@@ -135,6 +138,7 @@ struct CcValueFlow {
     caller_fn_id: i64,
     caller_fn_name: String,
     path_text: String,
+    path_fn_ids_text: String,
     span: CcSpan,
 }
 
@@ -148,6 +152,8 @@ struct CcLockAcq {
 }
 
 struct CcCheckerDesc {
+    fact_version: String,
+    rule_version: String,
     checker_id: String,
     pkg_id: i64,
     fn_def_id: i64,
@@ -170,20 +176,22 @@ struct CcDiag {
     pkg_id: i64,
 }
 
+@unique
 struct CcIndex {
-    items: Vec[CcItem],
-    attr_entries: Vec[CcAttrEntry],
-    attr_args: Vec[CcAttrArg],
-    allow_entries: Vec[String],
-    imports: Vec[CcImportEdge],
-    call_edges: Vec[CcCallEdge],
-    sccs: Vec[CcSccGroup],
-    scc_fn_ids: Vec[i64],
-    scc_fn_names: Vec[String],
-    fn_effects: Vec[CcFnEffects],
-    lock_acqs: Vec[CcLockAcq],
-    checkers: Vec[CcCheckerDesc],
-    checker_triggers: Vec[String],
+    items: OwnedDomainVec[CcItem],
+    attr_entries: OwnedDomainVec[CcAttrEntry],
+    attr_args: OwnedDomainVec[CcAttrArg],
+    allow_entries: OwnedDomainVec[String],
+    imports: OwnedDomainVec[CcImportEdge],
+    call_edges: OwnedDomainVec[CcCallEdge],
+    sccs: OwnedDomainVec[CcSccGroup],
+    scc_fn_ids: OwnedDomainVec[i64],
+    scc_fn_names: OwnedDomainVec[String],
+    fn_effects: OwnedDomainVec[CcFnEffects],
+    lock_acqs: OwnedDomainVec[CcLockAcq],
+    checker_entries: OwnedDomainVec[String],
+    checkers: OwnedDomainVec[CcCheckerDesc],
+    checker_triggers: OwnedDomainVec[String],
     fn_key_to_item_id: HashMap[String, i64],
     item_id_to_fn_pkg: HashMap[i64, i64],
     item_id_to_fn_def: HashMap[i64, i64],
@@ -222,7 +230,7 @@ fn cc_fmt_i64(v: i64) -> String {
         neg = true
         n = 0 - n
     }
-    let mut digits = Vec[String].new()
+    let mut digits = DomainVec[String].new()
     while n > 0 {
         let d = n % 10
         if d == 0 { digits.push("0") }
@@ -246,37 +254,20 @@ fn cc_fmt_i64(v: i64) -> String {
     return out
 }
 
-fn cc_parse_i64(raw: String) -> i64 {
+fn cc_parse_hir_int(raw: String) -> Option[i64] {
     let s = trim(raw)
-    if s == "" { return 0 }
-    let mut neg = false
-    let mut i: i64 = 0
+    if s == "" { return None }
     if starts_with(s, "-") {
-        neg = true
-        i = 1
+        let Some(mag) = hir_parse_int_literal(str_slice(s, 1, s.len())) else { return None }
+        if mag == HIR_CONST_I64_MIN { return Some(HIR_CONST_I64_MIN) }
+        if mag < 0 { return None }
+        return Some(0 - mag)
     }
-    let mut acc: i64 = 0
-    let n = s.len()
-    while i < n {
-        let ch = str_slice(s, i, i + 1)
-        if ch == "_" { i += 1; continue }
-        let mut d: i64 = -1
-        if ch == "0" { d = 0 }
-        else if ch == "1" { d = 1 }
-        else if ch == "2" { d = 2 }
-        else if ch == "3" { d = 3 }
-        else if ch == "4" { d = 4 }
-        else if ch == "5" { d = 5 }
-        else if ch == "6" { d = 6 }
-        else if ch == "7" { d = 7 }
-        else if ch == "8" { d = 8 }
-        else if ch == "9" { d = 9 }
-        if d < 0 { break }
-        acc = acc * 10 + d
-        i += 1
-    }
-    if neg { return 0 - acc }
-    return acc
+    return hir_parse_int_literal(s)
+}
+
+fn cc_parse_i64(raw: String) -> i64 {
+    return cc_parse_hir_int(raw) ?? 0
 }
 
 fn cc_strip_quotes(raw: String) -> String {
@@ -325,7 +316,7 @@ fn cc_short_name(full: String) -> String {
     return full
 }
 
-fn cc_vec_str_contains(mut xs: Vec[String], needle: String) -> bool {
+fn cc_vec_str_contains(mut xs: DomainVec[String], needle: String) -> bool {
     let mut i: i64 = 0
     while i < xs.len() {
         if xs.index_get(i) == needle { return true }
@@ -334,7 +325,7 @@ fn cc_vec_str_contains(mut xs: Vec[String], needle: String) -> bool {
     return false
 }
 
-fn cc_vec_i64_contains(mut xs: Vec[i64], needle: i64) -> bool {
+fn cc_vec_i64_contains(mut xs: DomainVec[i64], needle: i64) -> bool {
     let mut i: i64 = 0
     while i < xs.len() {
         if xs.index_get(i) == needle { return true }
@@ -355,12 +346,12 @@ fn cc_make_span(db: QueryDb, sp: AstSpan) -> CcSpan {
         file_id: sp.file_id,
         line: builtin.to[i64](sp.line),
         col: builtin.to[i64](sp.col),
-        raw: sp,
+        raw: sp
     }
 }
 
-fn cc_split_top_level(raw: String, sep: String) -> Vec[String] {
-    let mut out = Vec[String].new()
+fn cc_split_top_level(raw: String, sep: String) -> DomainVec[String] {
+    let mut out = DomainVec[String].new()
     let mut depth: i64 = 0
     let mut in_str = false
     let mut start: i64 = 0
@@ -387,8 +378,8 @@ fn cc_split_top_level(raw: String, sep: String) -> Vec[String] {
     return out
 }
 
-fn cc_parse_attr_args(raw: String) -> Vec[CcAttrArg] {
-    let mut out = Vec[CcAttrArg].new()
+fn cc_parse_attr_args(raw: String) -> DomainVec[CcAttrArg] {
+    let mut out = DomainVec[CcAttrArg].new()
     let cleaned = trim(raw)
     if cleaned == "" { return out }
     let inner = if starts_with(cleaned, "(") && ends_with(cleaned, ")") && cleaned.len() >= 2 {
@@ -483,9 +474,9 @@ fn cc_item_has_attr(mut idx: CcIndex, item: CcItem, attr_name: String) -> bool {
     return false
 }
 
-fn cc_item_attr_args(mut idx: CcIndex, item: CcItem, attr_name: String) -> Vec[CcAttrArg] {
+fn cc_item_attr_args(mut idx: CcIndex, item: CcItem, attr_name: String) -> DomainVec[CcAttrArg] {
     let target = cc_short_name(attr_name)
-    let mut out = Vec[CcAttrArg].new()
+    let mut out = DomainVec[CcAttrArg].new()
     let mut i: i64 = 0
     while i < item.attr_len {
         let a = idx.attr_entries.index_get(item.attr_start + i)
@@ -555,9 +546,29 @@ fn cc_strip_toml_comment(raw: String) -> String {
     return trim(raw)
 }
 
-fn cc_read_enabled_checks_from_toml(input_path: String) -> Vec[String] {
-    let mut enabled = Vec[String].new()
-    let mut candidates = Vec[String].new()
+// Both activation paths must agree on the supported TOML table grammar.
+pub fn cc_check_table(line: String) -> String {
+    let array = starts_with(line, "[[")
+    let width: i64 = if array { 2 } else { 1 }
+    if line.len() <= width * 2 || !ends_with(line, if array { "]]" } else { "]" }) { return "invalid" }
+    let body = trim(str_slice(line, width, line.len() - width))
+    if body == "" || starts_with(body, "[") || ends_with(body, "]") { return "invalid" }
+    let dot = cc_index_of(body, ".")
+    let first = if dot < 0 { body } else { trim(str_slice(body, 0, dot)) }
+    if contains(first, "\\") { return "invalid" }
+    if cc_strip_quotes(first) != "checks" {
+        if starts_with(first, "checks ") || starts_with(first, "checks\t") { return "invalid" }
+        return ""
+    }
+    if array { return "invalid" }
+    if dot < 0 { return "checks" }
+    if cc_strip_quotes(str_slice(body, dot + 1, body.len())) == "rules" { return "checks.rules" }
+    return "invalid"
+}
+
+fn cc_read_enabled_checks_from_toml(input_path: String) -> DomainVec[String] {
+    let mut enabled = DomainVec[String].new()
+    let mut candidates = DomainVec[String].new()
     // 1. Directory target (e.g. `kova check /path/to/proj`)
     if input_path != "" {
         candidates.push(cc_join_path(input_path, "kova.toml"))
@@ -605,7 +616,7 @@ fn cc_read_enabled_checks_from_toml(input_path: String) -> Vec[String] {
             start = i + 1
             if line == "" { i += 1; continue }
             if starts_with(line, "[") && ends_with(line, "]") {
-                in_checks = (line == "[checks]")
+                in_checks = cc_check_table(line) == "checks"
                 i += 1
                 continue
             }
@@ -640,7 +651,135 @@ fn cc_read_enabled_checks_from_toml(input_path: String) -> Vec[String] {
     return enabled
 }
 
+// One inline table per rule in the consumer's [checks.rules]. Never look
+// for these grants in a dependency, an ancestor project or the caller's cwd.
+struct CcRulePin {
+    id: String,
+    package_name: String,
+    instance: String,
+    version: String,
+    source: String,
+    digest: String,
+    revision: String,
+    subdir: String,
+    facts: String,
+    scope: String,
+    budget: i64,
+    policy: String,
+}
+
+fn cc_parse_pin(line: String) -> Result[CcRulePin, String] {
+    let eq = cc_index_of(line, "=")
+    if eq <= 0 { return Err("expected rule ID and inline table") }
+    let id = cc_strip_quotes(str_slice(line, 0, eq))
+    let rhs = trim(str_slice(line, eq + 1, line.len()))
+    if id == "" || !starts_with(rhs, "{") || !ends_with(rhs, "}") {
+        return Err("invalid rule table for " + id)
+    }
+    let mut pin = CcRulePin {
+        id: id, package_name: "", instance: "", version: "", source: "", digest: "", revision: "",
+        subdir: "", facts: "", scope: "", budget: 0, policy: ""
+    }
+    let fields = cc_split_top_level(str_slice(rhs, 1, rhs.len() - 1), ",")
+    let mut seen = DomainVec[String].new()
+    for i in 0..fields.len() {
+        let field = fields.index_get(i)
+        let pos = cc_index_of(field, "=")
+        if pos <= 0 { return Err("invalid field for " + id) }
+        let key = trim(str_slice(field, 0, pos))
+        if cc_vec_str_contains(mut seen, key) { return Err("duplicate field " + key) }
+        seen.push(key)
+        let raw = trim(str_slice(field, pos + 1, field.len()))
+        if key == "budget" {
+            if raw.len() > 6 { return Err("invalid rule budget") }
+            pin.budget = cc_parse_i64(raw)
+            if cc_fmt_i64(pin.budget) != raw { return Err("invalid rule budget") }
+            continue
+        }
+        let value = cc_strip_quotes(raw)
+        if raw != "\"" + value + "\"" || contains(value, "\"") { return Err("expected quoted " + key) }
+        if key == "package" { pin.package_name = value }
+        else if key == "instance" { pin.instance = value }
+        else if key == "version" { pin.version = value }
+        else if key == "source" { pin.source = value }
+        else if key == "digest" { pin.digest = value }
+        else if key == "revision" { pin.revision = value }
+        else if key == "subdir" { pin.subdir = value }
+        else if key == "facts" { pin.facts = value }
+        else if key == "scope" { pin.scope = value }
+        else if key == "policy" { pin.policy = value }
+        else { return Err("unknown rule field " + key) }
+    }
+    if pin.policy != "required" && pin.policy != "advisory" && pin.policy != "disabled" {
+        return Err("invalid policy for " + id)
+    }
+    if pin.scope != "project" || pin.facts != "v1" { return Err("unsupported scope or fact version for " + id) }
+    if pin.budget <= 0 || pin.budget > 200000 { return Err("invalid rule budget for " + id) }
+    if pin.package_name == "" || pin.instance == "" || pin.version == "" || pin.source == "" || pin.digest == "" {
+        return Err("incomplete package pin for " + id)
+    }
+    return Ok(pin)
+}
+
+fn cc_load_pins(project: String, mut pins: DomainVec[CcRulePin]) -> String {
+    if project == "" { return "" }
+    let path = cc_join_path(project, "kova.toml")
+    if !scan_file_exists(path) { return "" }
+    let content = driver_tool_read(path) catch { return "cannot read project kova.toml" }
+    let mut active = false
+    let mut start: i64 = 0
+    for i in 0..(content.len() + 1) {
+        if i < content.len() && str_slice(content, i, i + 1) != "\n" { continue }
+        let line = cc_strip_toml_comment(str_slice(content, start, i))
+        start = i + 1
+        if line == "" { continue }
+        if starts_with(line, "[") {
+            let table = cc_check_table(line)
+            if table == "invalid" { return "unsupported or malformed checks table" }
+            active = table == "checks.rules"
+            continue
+        }
+        if !active { continue }
+        let pin = cc_parse_pin(line) catch err { return err }
+        for j in 0..pins.len() {
+            if pins.index_get(j).id == pin.id { return "duplicate rule " + pin.id }
+        }
+        pins.push(pin)
+    }
+    return ""
+}
+
+fn cc_pin_matches(db: QueryDb, desc: CcCheckerDesc, deps: DomainVec[LockedDependency], pin: CcRulePin) -> bool {
+    if desc.checker_id != pin.id { return false }
+    let Some(dep) = scan_owner(desc.span.file, deps) else { return false }
+    return db.pkgs.index_get(desc.pkg_id).pkg_name == pin.instance &&
+        starts_with(pin.instance, "ki_" + dep.instance + ".") &&
+        dep.package == pin.package_name && dep.version == pin.version && dep.source == pin.source &&
+        dep.digest == pin.digest && dep.revision == pin.revision && dep.subdir == pin.subdir
+}
+
+fn cc_pin_failure(db: QueryDb, mut report: ComptimeCheckReport, id: String, reason: String, advisory: bool) {
+    cc_record_status(mut report, id, "NOT_CHECKED", reason, false)
+    if advisory { report.warn_count += 1 } else { report.error_count += 1 }
+    let pid = cc_first_user_pkg_id(db)
+    if pid >= 0 {
+        let he = db.pkg_hirs.index_get(pid)
+        let sp = AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 1, line: 1 }
+        let message = "[" + id + "] " + reason
+        if advisory { he.hir.diags.warn("E0298", sp, message) }
+        else { he.hir.diags.error("E0298", sp, message) }
+    }
+    let severity = if advisory { "warning" } else { "error" }
+    report.formatted_lines.push(severity + "[E0298] [" + id + "]: " + reason)
+}
+
+pub fn cc_has_project_rules(input_path: String) -> bool {
+    let mut pins = DomainVec[CcRulePin].new()
+    return cc_load_pins(scan_find_project_root(input_path), mut pins) != "" || pins.len() > 0
+}
+
 pub fn has_comptime_check_candidates(db: QueryDb, input_path: String) -> bool {
+    if cc_has_project_rules(input_path) { return true }
     if cc_read_enabled_checks_from_toml(input_path).len() > 0 {
         return true
     }
@@ -739,11 +878,15 @@ fn cc_register_checker_if_present(
     attr_len: i64,
     span: CcSpan
 ) -> void {
+    let mut fact_version = "v1"
+    let mut rule_version = "v1"
+    let mut seen_facts = false
+    let mut seen_rule = false
     let mut has_cc = false
     let mut has_pure = false
     let mut has_no_io = false
     let mut checker_id = pkg_name + "." + fn_name
-    let mut triggers = Vec[String].new()
+    let mut triggers = DomainVec[String].new()
     let mut budget: i64 = 50000
 
     let mut i: i64 = 0
@@ -768,6 +911,12 @@ fn cc_register_checker_if_present(
                         }
                         k += 1
                     }
+                } else if arg.key == "facts" || arg.key == "fact_version" {
+                    fact_version = if seen_facts { "" } else { arg.value }
+                    seen_facts = true
+                } else if arg.key == "rule_version" {
+                    rule_version = if seen_rule { "" } else { arg.value }
+                    seen_rule = true
                 } else if arg.key == "budget" {
                     let b = cc_parse_i64(arg.value)
                     if b > 0 { budget = b }
@@ -783,11 +932,14 @@ fn cc_register_checker_if_present(
     }
 
     if !has_cc || fn_def_id < 0 { return }
+    // Activation deduplicates rule IDs, but every annotated function is an entrypoint.
+    idx.checker_entries.push(cc_fn_key(pkg_id, fn_def_id))
     if budget > 200000 { budget = 200000 }
-    // Avoid duplicate registration of the same checker_id
+    // IDs are local to a package instance. A dependency cannot shadow a local rule.
     let mut ci: i64 = 0
     while ci < idx.checkers.len() {
-        if idx.checkers.index_get(ci).checker_id == checker_id { return }
+        let prior = idx.checkers.index_get(ci)
+        if prior.pkg_id == pkg_id && prior.checker_id == checker_id { return }
         ci += 1
     }
     let trigger_start = idx.checker_triggers.len()
@@ -798,6 +950,8 @@ fn cc_register_checker_if_present(
     }
     let trigger_len = idx.checker_triggers.len() - trigger_start
     idx.checkers.push(CcCheckerDesc {
+        fact_version: fact_version,
+        rule_version: rule_version,
         checker_id: checker_id,
         pkg_id: pkg_id,
         fn_def_id: fn_def_id,
@@ -807,16 +961,16 @@ fn cc_register_checker_if_present(
         budget: budget,
         has_pure: has_pure,
         has_no_io: has_no_io,
-        span: span,
+        span: span
     })
 }
 
 fn cc_hir_body_max_line(hir: TypedHir, body: HirBody, start_line: i64) -> i64 {
     let mut max_line = start_line
-    let mut blk_stack = Vec[u32].new()
-    let mut expr_stack = Vec[u32].new()
-    let mut visited_blks = Vec[i64].new()
-    let mut visited_exprs = Vec[i64].new()
+    let mut blk_stack = DomainVec[u32].new()
+    let mut expr_stack = DomainVec[u32].new()
+    let mut visited_blks = DomainVec[i64].new()
+    let mut visited_exprs = DomainVec[i64].new()
     blk_stack.push(body.root_block)
     while blk_stack.len() > 0 || expr_stack.len() > 0 {
         while blk_stack.len() > 0 {
@@ -963,24 +1117,25 @@ fn cc_compute_fn_end_line(hir: TypedHir, fdef: i64, start_line: i64, next_decl_l
 
 fn cc_build_index(db: QueryDb) -> CcIndex {
     let mut idx = CcIndex {
-        items: Vec[CcItem].new(),
-        attr_entries: Vec[CcAttrEntry].new(),
-        attr_args: Vec[CcAttrArg].new(),
-        allow_entries: Vec[String].new(),
-        imports: Vec[CcImportEdge].new(),
-        call_edges: Vec[CcCallEdge].new(),
-        sccs: Vec[CcSccGroup].new(),
-        scc_fn_ids: Vec[i64].new(),
-        scc_fn_names: Vec[String].new(),
-        fn_effects: Vec[CcFnEffects].new(),
-        lock_acqs: Vec[CcLockAcq].new(),
-        checkers: Vec[CcCheckerDesc].new(),
-        checker_triggers: Vec[String].new(),
+        items: OwnedDomainVec[CcItem].new(),
+        attr_entries: OwnedDomainVec[CcAttrEntry].new(),
+        attr_args: OwnedDomainVec[CcAttrArg].new(),
+        allow_entries: OwnedDomainVec[String].new(),
+        imports: OwnedDomainVec[CcImportEdge].new(),
+        call_edges: OwnedDomainVec[CcCallEdge].new(),
+        sccs: OwnedDomainVec[CcSccGroup].new(),
+        scc_fn_ids: OwnedDomainVec[i64].new(),
+        scc_fn_names: OwnedDomainVec[String].new(),
+        fn_effects: OwnedDomainVec[CcFnEffects].new(),
+        lock_acqs: OwnedDomainVec[CcLockAcq].new(),
+        checker_entries: OwnedDomainVec[String].new(),
+        checkers: OwnedDomainVec[CcCheckerDesc].new(),
+        checker_triggers: OwnedDomainVec[String].new(),
         fn_key_to_item_id: HashMap[String, i64].new(),
         item_id_to_fn_pkg: HashMap[i64, i64].new(),
         item_id_to_fn_def: HashMap[i64, i64].new(),
         file_id_to_pkg: HashMap[i64, String].new(),
-        file_path_to_pkg: HashMap[String, String].new(),
+        file_path_to_pkg: HashMap[String, String].new()
     }
 
     // 1. Walk ASTs of all packages: discover `@comptime_check` across ALL packages,
@@ -1030,14 +1185,14 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                         attr_start: attr_start,
                         attr_len: attr_len,
                         allow_start: allow_start,
-                        allow_len: allow_len,
+                        allow_len: allow_len
                     })
                 } else if decl.kind == AST_IMPORT_DECL && is_user_pkg {
-                    let ipath = arena.str_at(decl.data0)
+                    let ipath = hir_bound_import(arena.resolved_imports, arena.str_at(decl.data0))
                     idx.imports.push(CcImportEdge {
                         from_package: rec.pkg_name,
                         to_package: ipath,
-                        span: cc_make_span(db, decl.span),
+                        span: cc_make_span(db, decl.span)
                     })
                 } else if decl.kind == AST_STRUCT_DECL && is_user_pkg {
                     let sname = arena.str_at(decl.data0)
@@ -1059,7 +1214,7 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                         attr_start: attr_start,
                         attr_len: attr_len,
                         allow_start: allow_start,
-                        allow_len: allow_len,
+                        allow_len: allow_len
                     })
                     let f_start = cc_i64(arena.extra_at(cc_u32(hdr + 2)))
                     let f_len = cc_i64(arena.extra_at(cc_u32(hdr + 3)))
@@ -1084,7 +1239,7 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                                 attr_start: fattr_start,
                                 attr_len: fattr_len,
                                 allow_start: fallow_start,
-                                allow_len: fallow_len,
+                                allow_len: fallow_len
                             })
                         }
                         fidx += 1
@@ -1109,7 +1264,7 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                         attr_start: attr_start,
                         attr_len: attr_len,
                         allow_start: allow_start,
-                        allow_len: allow_len,
+                        allow_len: allow_len
                     })
                 } else if decl.kind == AST_FN_DECL {
                     let fname = arena.str_at(decl.data0)
@@ -1140,7 +1295,7 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                             attr_start: attr_start,
                             attr_len: attr_len,
                             allow_start: allow_start,
-                            allow_len: allow_len,
+                            allow_len: allow_len
                         })
                         if fdef >= 0 {
                             let _ = idx.fn_key_to_item_id.insert(cc_fn_key(pid, fdef), item_id)
@@ -1186,7 +1341,7 @@ fn cc_build_index(db: QueryDb) -> CcIndex {
                                 attr_start: mattr_start,
                                 attr_len: mattr_len,
                                 allow_start: mallow_start,
-                                allow_len: mallow_len,
+                                allow_len: mallow_len
                             })
                             if fdef >= 0 {
                                 let _ = idx.fn_key_to_item_id.insert(cc_fn_key(pid, fdef), item_id)
@@ -1231,15 +1386,57 @@ fn cc_resolve_callee_info(db: QueryDb, mut idx: CcIndex, pkg_id: i64, hir: Typed
                 callee_item_id = cid[0]
             }
         } else {
-            // Try matching imported function by (pkg, name) in indexed user items
+            // Match imported function/method by (canonical pkg, owner, name) in indexed user items.
+            // Require a unique compatible match; fail closed (-1) if receiver owner is missing or ambiguous.
+            let norm_cpkg = cc_underscores_to_dots(cpkg)
+            let want_method = expr.kind == HIR_EXPR_METHOD_CALL || cf.is_method
+            let mut expected_owner = ""
+            if want_method {
+                expected_owner = cc_hir_fn_owner_name(hir, cf)
+                if expected_owner == "" && expr.kind == HIR_EXPR_METHOD_CALL && expr.data2 > 0 {
+                    let recv_eid = cc_hir_extra_u32(hir, cc_i64(expr.data1))
+                    if recv_eid != HIR_NONE && cc_i64(recv_eid) < hir.exprs.len() {
+                        expected_owner = cc_norm_type_name(cc_type_short_name(hir, hir.exprs.index_get(cc_i64(recv_eid)).type_id))
+                    }
+                }
+            }
+            let mut exact_id: i64 = -1
+            let mut exact_pkg = ""
+            let mut exact_matches: i64 = 0
+            let mut norm_id: i64 = -1
+            let mut norm_pkg = ""
+            let mut norm_matches: i64 = 0
             let mut ii: i64 = 0
             while ii < idx.items.len() {
                 let it = idx.items.index_get(ii)
-                if it.kind == "fn" && it.name == cname && (it.package_name == cpkg || cpkg == "") {
-                    callee_item_id = it.id
-                    break
+                if it.kind == "fn" && it.name == cname {
+                    let owner_ok = if !want_method {
+                        it.owner_name == ""
+                    } else if expected_owner == "" {
+                        false
+                    } else {
+                        cc_norm_type_name(it.owner_name) == expected_owner
+                    }
+                    if owner_ok {
+                        if it.package_name == cpkg {
+                            exact_matches = exact_matches + 1
+                            exact_id = it.id
+                            exact_pkg = it.package_name
+                        } else if norm_cpkg != "" && cc_underscores_to_dots(it.package_name) == norm_cpkg {
+                            norm_matches = norm_matches + 1
+                            norm_id = it.id
+                            norm_pkg = it.package_name
+                        }
+                    }
                 }
                 ii += 1
+            }
+            if exact_matches == 1 {
+                callee_item_id = exact_id
+                cpkg = exact_pkg
+            } else if exact_matches == 0 && norm_matches == 1 {
+                callee_item_id = norm_id
+                cpkg = norm_pkg
             }
         }
         return (callee_item_id, cname, cpkg)
@@ -1265,11 +1462,11 @@ fn cc_scan_body_calls_and_effects(
     let mut io_flag = has_io
     let mut alloc_flag = has_alloc
     // Walk all blocks/stmts/exprs reachable from body.root_block using a worklist.
-    let mut blk_stack = Vec[u32].new()
-    let mut expr_stack = Vec[u32].new()
+    let mut blk_stack = DomainVec[u32].new()
+    let mut expr_stack = DomainVec[u32].new()
     blk_stack.push(body.root_block)
-    let mut visited_blks = Vec[i64].new()
-    let mut visited_exprs = Vec[i64].new()
+    let mut visited_blks = DomainVec[i64].new()
+    let mut visited_exprs = DomainVec[i64].new()
 
     while blk_stack.len() > 0 || expr_stack.len() > 0 {
         while blk_stack.len() > 0 {
@@ -1321,7 +1518,7 @@ fn cc_scan_body_calls_and_effects(
                         callee_id: callee_id,
                         callee_name: callee_name,
                         callee_package: callee_pkg,
-                        span: cc_make_span(db, e.span),
+                        span: cc_make_span(db, e.span)
                     })
                     if callee_name == "println" || callee_name == "print" || callee_name == "eprintln" ||
                        callee_name == "eprint" || starts_with(callee_pkg, "std.io") ||
@@ -1450,7 +1647,7 @@ fn cc_populate_call_graph_and_effects(db: QueryDb, mut idx: CcIndex) -> void {
                     has_io: has_io,
                     has_alloc: has_alloc,
                     is_pure: is_pure,
-                    may_suspend: may_suspend,
+                    may_suspend: may_suspend
                 })
             }
         }
@@ -1494,8 +1691,8 @@ fn cc_populate_call_graph_and_effects(db: QueryDb, mut idx: CcIndex) -> void {
 
 fn cc_compute_sccs(mut idx: CcIndex) -> void {
     // Kosaraju's algorithm for deterministic SCCs over indexed fn items.
-    let mut fn_ids = Vec[i64].new()
-    let mut fn_names = Vec[String].new()
+    let mut fn_ids = DomainVec[i64].new()
+    let mut fn_names = DomainVec[String].new()
     let mut i: i64 = 0
     while i < idx.items.len() {
         let it = idx.items.index_get(i)
@@ -1509,7 +1706,7 @@ fn cc_compute_sccs(mut idx: CcIndex) -> void {
     if n == 0 { return }
 
     // For small/medium programs, reachability matrix via BFS per node gives exact SCCs cleanly.
-    let mut assigned = Vec[bool].new()
+    let mut assigned = DomainVec[bool].new()
     i = 0
     while i < n { assigned.push(false); i += 1 }
 
@@ -1552,16 +1749,16 @@ fn cc_compute_sccs(mut idx: CcIndex) -> void {
             scc_id: scc_counter,
             fn_start: fn_start,
             fn_len: fn_len,
-            is_cyclic: is_cyclic,
+            is_cyclic: is_cyclic
         })
         scc_counter += 1
         i += 1
     }
 }
 
-fn cc_reachable_from(mut idx: CcIndex, start_id: i64, reverse: bool) -> Vec[i64] {
-    let mut visited = Vec[i64].new()
-    let mut queue = Vec[i64].new()
+fn cc_reachable_from(mut idx: CcIndex, start_id: i64, reverse: bool) -> DomainVec[i64] {
+    let mut visited = DomainVec[i64].new()
+    let mut queue = DomainVec[i64].new()
     visited.push(start_id)
     queue.push(start_id)
     let mut head: i64 = 0
@@ -1645,7 +1842,7 @@ fn cc_collect_locks_in_block(
     fn_item_id: i64,
     fn_name: String,
     blk_id: u32,
-    mut seq_box: Vec[i64]
+    mut seq_box: DomainVec[i64]
 ) -> void {
     if blk_id == HIR_NONE || cc_i64(blk_id) >= hir.blocks.len() { return }
     let blk = hir.blocks.index_get(cc_i64(blk_id))
@@ -1685,7 +1882,7 @@ fn cc_collect_locks_in_expr(
     fn_item_id: i64,
     fn_name: String,
     eid: u32,
-    mut seq_box: Vec[i64]
+    mut seq_box: DomainVec[i64]
 ) -> void {
     if eid == HIR_NONE || cc_i64(eid) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(cc_i64(eid))
@@ -1718,7 +1915,7 @@ fn cc_collect_locks_in_expr(
                         lock_name: recv_ty_name,
                         rank: ty_rank,
                         seq: seq,
-                        span: cc_make_span(db, e.span),
+                        span: cc_make_span(db, e.span)
                     })
                     return
                 }
@@ -1738,7 +1935,7 @@ fn cc_collect_locks_in_expr(
                             lock_name: lname,
                             rank: f_rank,
                             seq: seq,
-                            span: cc_make_span(db, e.span),
+                            span: cc_make_span(db, e.span)
                         })
                         return
                     }
@@ -1757,7 +1954,7 @@ fn cc_collect_locks_in_expr(
                     lock_name: cname,
                     rank: fn_rank,
                     seq: seq,
-                    span: cc_make_span(db, e.span),
+                    span: cc_make_span(db, e.span)
                 })
             }
         }
@@ -1846,7 +2043,7 @@ fn cc_populate_lock_acquisitions(db: QueryDb, mut idx: CcIndex) -> void {
     while i < idx.items.len() {
         let item = idx.items.index_get(i)
         if item.kind == "fn" && item.pkg_id >= 0 && item.fn_def_id >= 0 {
-            let mut seq_box = Vec[i64].new()
+            let mut seq_box = DomainVec[i64].new()
             seq_box.push(0)
             // If the function itself is annotated with `@lock_order(rank: N)`, record entry acquisition.
             if cc_item_has_attr(mut idx, item, "lock_order") {
@@ -1859,7 +2056,7 @@ fn cc_populate_lock_acquisitions(db: QueryDb, mut idx: CcIndex) -> void {
                     lock_name: item.name,
                     rank: r,
                     seq: 0,
-                    span: item.span,
+                    span: item.span
                 })
             }
             let he = db.pkg_hirs.index_get(item.pkg_id)
@@ -1881,6 +2078,24 @@ struct CcTaint {
     source_item_id: i64,
     source_name: String,
     path_text: String,
+    path_fn_ids_text: String,
+}
+
+struct CcTaintEnv {
+    local_ids: DomainVec[i64],
+    facts: DomainVec[CcTaint],
+}
+
+impl CcTaintEnv {
+    fn new() -> CcTaintEnv {
+        return CcTaintEnv {
+            local_ids: DomainVec[i64].new(),
+            facts: DomainVec[CcTaint].new()
+        }
+    }
+
+    fn destroy(self) -> void {
+    }
 }
 
 fn cc_append_path(path_text: String, step: String) -> String {
@@ -1888,6 +2103,153 @@ fn cc_append_path(path_text: String, step: String) -> String {
     if path_text == "" { return step }
     if path_text == step || ends_with(path_text, ">" + step) { return path_text }
     return path_text + ">" + step
+}
+
+fn cc_csv_has_token(csv: String, needle: String) -> bool {
+    if csv == "" || needle == "" { return false }
+    let parts = cc_split_top_level(csv, ",")
+    let mut i: i64 = 0
+    while i < parts.len() {
+        if trim(parts.index_get(i)) == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+fn cc_append_fn_id(ids_text: String, fn_id: i64) -> String {
+    if fn_id < 0 { return ids_text }
+    let tok = cc_fmt_i64(fn_id)
+    if ids_text == "" { return tok }
+    if cc_csv_has_token(ids_text, tok) { return ids_text }
+    return ids_text + "," + tok
+}
+
+fn cc_taint_set_new() -> DomainVec[CcTaint] {
+    return DomainVec[CcTaint].new()
+}
+
+fn cc_taint_fact_eq(a: CcTaint, b: CcTaint) -> bool {
+    return a.source_item_id == b.source_item_id && a.path_fn_ids_text == b.path_fn_ids_text
+}
+
+fn cc_taint_set_push_dedup(mut dst: DomainVec[CcTaint], fact: CcTaint) -> void {
+    let mut i: i64 = 0
+    while i < dst.len() {
+        if cc_taint_fact_eq(dst.index_get(i), fact) {
+            return
+        }
+        i += 1
+    }
+    dst.push(fact)
+}
+
+fn cc_taint_set_single(source_item_id: i64, source_name: String, path_text: String, path_fn_ids_text: String) -> DomainVec[CcTaint] {
+    let mut out = cc_taint_set_new()
+    out.push(CcTaint {
+        source_item_id: source_item_id,
+        source_name: source_name,
+        path_text: path_text,
+        path_fn_ids_text: path_fn_ids_text
+    })
+    return out
+}
+
+fn cc_taint_set_extend_dedup(mut dst: DomainVec[CcTaint], src: DomainVec[CcTaint]) -> void {
+    let mut i: i64 = 0
+    while i < src.len() {
+        cc_taint_set_push_dedup(mut dst, src.index_get(i))
+        i += 1
+    }
+}
+
+fn cc_taint_set_union(a: DomainVec[CcTaint], b: DomainVec[CcTaint]) -> DomainVec[CcTaint] {
+    let mut out = cc_taint_set_new()
+    cc_taint_set_extend_dedup(mut out, a)
+    cc_taint_set_extend_dedup(mut out, b)
+    return out
+}
+
+fn cc_taint_env_clone(src: CcTaintEnv) -> CcTaintEnv {
+    let mut out = CcTaintEnv.new()
+    let mut i: i64 = 0
+    while i < src.local_ids.len() {
+        out.local_ids.push(src.local_ids.index_get(i))
+        out.facts.push(src.facts.index_get(i))
+        i += 1
+    }
+    return out
+}
+
+fn cc_taint_env_get(env: CcTaintEnv, lid: i64) -> DomainVec[CcTaint] {
+    let mut out = cc_taint_set_new()
+    let mut i: i64 = 0
+    while i < env.local_ids.len() {
+        if env.local_ids.index_get(i) == lid {
+            cc_taint_set_push_dedup(mut out, env.facts.index_get(i))
+        }
+        i += 1
+    }
+    return out
+}
+
+fn cc_taint_env_clear_local(mut env: CcTaintEnv, lid: i64) -> void {
+    let mut i: i64 = 0
+    while i < env.local_ids.len() {
+        if env.local_ids.index_get(i) == lid {
+            let _ = env.local_ids.swap_remove(i)
+            let _ = env.facts.swap_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn cc_taint_env_add_fact(mut env: CcTaintEnv, lid: i64, fact: CcTaint) -> void {
+    let mut i: i64 = 0
+    while i < env.local_ids.len() {
+        if env.local_ids.index_get(i) == lid {
+            if cc_taint_fact_eq(env.facts.index_get(i), fact) {
+                return
+            }
+        }
+        i += 1
+    }
+    env.local_ids.push(lid)
+    env.facts.push(fact)
+}
+
+fn cc_taint_env_add_set(mut env: CcTaintEnv, lid: i64, facts: DomainVec[CcTaint]) -> void {
+    let mut i: i64 = 0
+    while i < facts.len() {
+        cc_taint_env_add_fact(mut env, lid, facts.index_get(i))
+        i += 1
+    }
+}
+
+fn cc_taint_env_set(mut env: CcTaintEnv, lid: i64, facts: DomainVec[CcTaint]) -> void {
+    cc_taint_env_clear_local(mut env, lid)
+    cc_taint_env_add_set(mut env, lid, facts)
+}
+
+fn cc_taint_env_merge_from(mut dst: CcTaintEnv, src: CcTaintEnv) -> void {
+    let mut i: i64 = 0
+    while i < src.local_ids.len() {
+        cc_taint_env_add_fact(mut dst, src.local_ids.index_get(i), src.facts.index_get(i))
+        i += 1
+    }
+}
+
+fn cc_taint_env_replace_from(mut dst: CcTaintEnv, src: CcTaintEnv) -> void {
+    dst.local_ids.clear()
+    dst.facts.clear()
+    cc_taint_env_merge_from(mut dst, src)
+}
+
+fn cc_taint_env_replace_join(mut dst: CcTaintEnv, a: CcTaintEnv, b: CcTaintEnv) -> void {
+    dst.local_ids.clear()
+    dst.facts.clear()
+    cc_taint_env_merge_from(mut dst, a)
+    cc_taint_env_merge_from(mut dst, b)
 }
 
 fn cc_find_annotated_source(mut idx: CcIndex, attr_name: String, kind: String, owner: String, name: String) -> (i64, String) {
@@ -1912,22 +2274,21 @@ fn cc_eval_expr_taint(
     caller_item_id: i64,
     caller_name: String,
     eid: u32,
-    mut local_taint: HashMap[i64, CcTaint],
-    mut flows: Vec[CcValueFlow],
-    mut interproc_seeds: Vec[String]
-) -> Option[CcTaint] {
-    if eid == HIR_NONE || cc_i64(eid) >= hir.exprs.len() { return None }
+    mut local_taint: CcTaintEnv,
+    mut flows: DomainVec[CcValueFlow],
+    mut interproc_seeds: DomainVec[String]
+) -> DomainVec[CcTaint] {
+    if eid == HIR_NONE || cc_i64(eid) >= hir.exprs.len() { return cc_taint_set_new() }
     let e = hir.exprs.index_get(cc_i64(eid))
     if e.kind == HIR_EXPR_LOCAL {
-        if let Some(t) = local_taint.get(cc_i64(e.data0)) {
-            return Some(CcTaint { source_item_id: t[0].source_item_id, source_name: t[0].source_name, path_text: t[0].path_text })
-        }
+        let found = cc_taint_env_get(local_taint, cc_i64(e.data0))
+        if found.len() > 0 { return found }
         let tname = cc_type_short_name(hir, e.type_id)
         let (sid, slabel) = cc_find_annotated_source(mut idx, attr_name, "struct", "", tname)
         if sid >= 0 {
-            return Some(CcTaint { source_item_id: sid, source_name: slabel, path_text: cc_append_path(slabel, caller_name) })
+            return cc_taint_set_single(sid, slabel, cc_append_path(slabel, caller_name), "")
         }
-        return None
+        return cc_taint_set_new()
     }
     if e.kind == HIR_EXPR_FIELD {
         let fname = hir.pool.sym_text(e.data1)
@@ -1936,31 +2297,30 @@ fn cc_eval_expr_taint(
         } else { "" }
         let (fid, flabel) = cc_find_annotated_source(mut idx, attr_name, "field", base_ty, fname)
         if fid >= 0 {
-            return Some(CcTaint { source_item_id: fid, source_name: flabel, path_text: cc_append_path(flabel, caller_name) })
+            return cc_taint_set_single(fid, flabel, cc_append_path(flabel, caller_name), "")
         }
         return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
     }
     if e.kind == HIR_EXPR_STRUCT_LIT {
-        let mut found: Option[CcTaint] = None
+        let mut found = cc_taint_set_new()
         let mut fi: i64 = 0
         while fi < cc_i64(e.data2) {
             let fe = cc_hir_extra_u32(hir, cc_i64(e.data1) + fi)
             let ft = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, fe, mut local_taint, mut flows, mut interproc_seeds)
-            if found.is_none() && ft.is_some() { found = ft }
+            cc_taint_set_extend_dedup(mut found, ft)
             fi += 1
         }
         let tname = cc_type_short_name(hir, e.type_id)
         let (sid, slabel) = cc_find_annotated_source(mut idx, attr_name, "struct", "", tname)
         if sid >= 0 {
-            return Some(CcTaint { source_item_id: sid, source_name: slabel, path_text: cc_append_path(slabel, caller_name) })
+            return cc_taint_set_single(sid, slabel, cc_append_path(slabel, caller_name), "")
         }
         return found
     }
     if e.kind == HIR_EXPR_BINARY {
         let lt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
         let rt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
-        if lt.is_some() { return lt }
-        return rt
+        return cc_taint_set_union(lt, rt)
     }
     if e.kind == HIR_EXPR_UNARY {
         return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
@@ -1970,30 +2330,40 @@ fn cc_eval_expr_taint(
     }
     if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
         let lt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
-        let rt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
-        if lt.is_some() { return lt }
-        return rt
+        let mut fallback_env = cc_taint_env_clone(local_taint)
+        defer fallback_env.destroy()
+        let rt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut fallback_env, mut flows, mut interproc_seeds)
+        cc_taint_env_merge_from(mut local_taint, fallback_env)
+        return cc_taint_set_union(lt, rt)
     }
     if e.kind == HIR_EXPR_INDEX {
         let bt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
-        let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
+        let idx_t = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
         if (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
-            let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
+            let end_t = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
         }
         return bt
     }
     if e.kind == HIR_EXPR_MATCH {
-        let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
-        let mut found: Option[CcTaint] = None
+        let scrut_t = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
+        let mut joined_env = CcTaintEnv.new()
+        defer joined_env.destroy()
+        let mut found = cc_taint_set_new()
         let mut k: i64 = 0
         while k < cc_i64(e.data2) {
             let base = cc_i64(e.data1) + k * 3
             let ge = cc_hir_extra_u32(hir, base + 1)
             let be = cc_hir_extra_u32(hir, base + 2)
-            let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, ge, mut local_taint, mut flows, mut interproc_seeds)
-            let bt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, be, mut local_taint, mut flows, mut interproc_seeds)
-            if found.is_none() && bt.is_some() { found = bt }
+            let mut arm_env = cc_taint_env_clone(local_taint)
+            let gt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, ge, mut arm_env, mut flows, mut interproc_seeds)
+            let bt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, be, mut arm_env, mut flows, mut interproc_seeds)
+            cc_taint_set_extend_dedup(mut found, bt)
+            cc_taint_env_merge_from(mut joined_env, arm_env)
+            arm_env.destroy()
             k += 1
+        }
+        if cc_i64(e.data2) > 0 {
+            cc_taint_env_replace_from(mut local_taint, joined_env)
         }
         return found
     }
@@ -2001,24 +2371,24 @@ fn cc_eval_expr_taint(
         return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
     }
     if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
-        let mut found: Option[CcTaint] = None
+        let mut found = cc_taint_set_new()
         let mut k: i64 = 0
         while k < cc_i64(e.data1) {
             let sub = cc_hir_extra_u32(hir, cc_i64(e.data0) + k)
             let st = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, sub, mut local_taint, mut flows, mut interproc_seeds)
-            if found.is_none() && st.is_some() { found = st }
+            cc_taint_set_extend_dedup(mut found, st)
             k += 1
         }
         return found
     }
     if e.kind == HIR_EXPR_ENUM_CTOR {
         if e.data2 > 1 {
-            let mut found: Option[CcTaint] = None
+            let mut found = cc_taint_set_new()
             let mut k: i64 = 0
             while k < cc_i64(e.data2) {
                 let sub = cc_hir_extra_u32(hir, cc_i64(e.data1) + k)
                 let st = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, sub, mut local_taint, mut flows, mut interproc_seeds)
-                if found.is_none() && st.is_some() { found = st }
+                cc_taint_set_extend_dedup(mut found, st)
                 k += 1
             }
             return found
@@ -2026,11 +2396,11 @@ fn cc_eval_expr_taint(
         if e.data2 == 1 && e.data1 != HIR_NONE && cc_i64(e.data1) < hir.exprs.len() {
             return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
         }
-        return None
+        return cc_taint_set_new()
     }
     if e.kind == HIR_EXPR_WITH {
         if e.data1 != 0 && e.data2 != HIR_NONE {
-            let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
+            let wt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
         }
         return cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
     }
@@ -2043,7 +2413,7 @@ fn cc_eval_expr_taint(
         while ai < cc_i64(e.data2) {
             let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
             let at = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, arg_eid, mut local_taint, mut flows, mut interproc_seeds)
-            if found.is_none() && at.is_some() { found = at }
+            cc_taint_set_extend_dedup(mut found, at)
             ai += 1
         }
         return found
@@ -2051,36 +2421,49 @@ fn cc_eval_expr_taint(
     if e.kind == HIR_EXPR_FIELD_COMPOSE {
         let lt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
         let rt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
-        if lt.is_some() { return lt }
-        return rt
+        return cc_taint_set_union(lt, rt)
     }
     if e.kind == HIR_EXPR_FIELD_OP {
         let t0 = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
         let t1 = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
         let t2 = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
-        if t0.is_some() { return t0 }
-        if t1.is_some() { return t1 }
-        return t2
+        let mut out = cc_taint_set_new()
+        cc_taint_set_extend_dedup(mut out, t0)
+        cc_taint_set_extend_dedup(mut out, t1)
+        cc_taint_set_extend_dedup(mut out, t2)
+        return out
     }
     if e.kind == HIR_EXPR_IF {
-        let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
-        let t1 = cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
-        let t2 = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
-        if t1.is_some() { return t1 }
-        return t2
+        let ct = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
+        let mut then_env = cc_taint_env_clone(local_taint)
+        defer then_env.destroy()
+        let t1 = cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut then_env, mut flows, mut interproc_seeds)
+        let mut else_env = cc_taint_env_clone(local_taint)
+        defer else_env.destroy()
+        let t2 = if e.data2 != HIR_NONE {
+            cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut else_env, mut flows, mut interproc_seeds)
+        } else {
+            cc_taint_set_new()
+        }
+        defer t2.drop()
+        cc_taint_env_replace_join(mut local_taint, then_env, else_env)
+        return cc_taint_set_union(t1, t2)
     }
     if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
         return cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
     }
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         let (callee_id, callee_name, callee_pkg) = cc_resolve_callee_info(db, mut idx, pkg_id, hir, e)
-        let mut arg_taint: Option[CcTaint] = None
+        let mut arg_facts = cc_taint_set_new()
         let mut ai: i64 = 0
         while ai < cc_i64(e.data2) {
             let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
             let at = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, arg_eid, mut local_taint, mut flows, mut interproc_seeds)
-            if let Some(t) = at {
+            let mut fi: i64 = 0
+            while fi < at.len() {
+                let t = at.index_get(fi)
                 let flow_path_text = cc_append_path(t.path_text, callee_name)
+                let ret_fn_ids = cc_append_fn_id(t.path_fn_ids_text, callee_id)
                 flows.push(CcValueFlow {
                     source_item_id: t.source_item_id,
                     source_name: t.source_name,
@@ -2091,33 +2474,34 @@ fn cc_eval_expr_taint(
                     caller_fn_id: caller_item_id,
                     caller_fn_name: caller_name,
                     path_text: flow_path_text,
-                    span: cc_make_span(db, e.span),
+                    path_fn_ids_text: t.path_fn_ids_text,
+                    span: cc_make_span(db, e.span)
                 })
-                if arg_taint.is_none() {
-                    arg_taint = Some(CcTaint {
-                        source_item_id: t.source_item_id,
-                        source_name: t.source_name,
-                        path_text: flow_path_text,
-                    })
-                }
+                cc_taint_set_push_dedup(mut arg_facts, CcTaint {
+                    source_item_id: t.source_item_id,
+                    source_name: t.source_name,
+                    path_text: flow_path_text,
+                    path_fn_ids_text: ret_fn_ids
+                })
                 if callee_id >= 0 {
-                    // Record inter-procedural seed: "callee_item_id|param_idx|source_item_id|source_name|joined_path"
+                    // Record inter-procedural seed: "callee_item_id|param_idx|source_item_id|source_name|joined_path|fn_ids"
                     interproc_seeds.push(
                         cc_fmt_i64(callee_id) + "|" + cc_fmt_i64(ai) + "|" +
-                        cc_fmt_i64(t.source_item_id) + "|" + t.source_name + "|" + flow_path_text
+                        cc_fmt_i64(t.source_item_id) + "|" + t.source_name + "|" + flow_path_text + "|" + ret_fn_ids
                     )
                 }
+                fi += 1
             }
             ai += 1
         }
         // Check if the callee itself is annotated as a source (e.g. `@untrusted fn read_input()`)
         let (fn_sid, fn_slabel) = cc_find_annotated_source(mut idx, attr_name, "fn", "", callee_name)
         if fn_sid >= 0 {
-            return Some(CcTaint { source_item_id: fn_sid, source_name: fn_slabel, path_text: cc_append_path(fn_slabel, caller_name) })
+            return cc_taint_set_single(fn_sid, fn_slabel, cc_append_path(fn_slabel, caller_name), "")
         }
-        return arg_taint
+        return arg_facts
     }
-    return None
+    return cc_taint_set_new()
 }
 
 fn cc_walk_block_taint(
@@ -2129,11 +2513,11 @@ fn cc_walk_block_taint(
     caller_item_id: i64,
     caller_name: String,
     blk_id: u32,
-    mut local_taint: HashMap[i64, CcTaint],
-    mut flows: Vec[CcValueFlow],
-    mut interproc_seeds: Vec[String]
-) -> Option[CcTaint] {
-    if blk_id == HIR_NONE || cc_i64(blk_id) >= hir.blocks.len() { return None }
+    mut local_taint: CcTaintEnv,
+    mut flows: DomainVec[CcValueFlow],
+    mut interproc_seeds: DomainVec[String]
+) -> DomainVec[CcTaint] {
+    if blk_id == HIR_NONE || cc_i64(blk_id) >= hir.blocks.len() { return cc_taint_set_new() }
     let blk = hir.blocks.index_get(cc_i64(blk_id))
     let mut si: i64 = 0
     while si < cc_i64(blk.stmt_len) {
@@ -2142,37 +2526,41 @@ fn cc_walk_block_taint(
             let st = hir.stmts.index_get(cc_i64(sid))
             if st.kind == HIR_STMT_LET {
                 let t = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data1, mut local_taint, mut flows, mut interproc_seeds)
-                if let Some(tv) = t {
-                    let lid = cc_i64(st.data2)
-                    if lid >= 0 {
-                        let _ = local_taint.insert(lid, CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path_text: tv.path_text })
-                    }
+                let lid = cc_i64(st.data2)
+                if lid >= 0 {
+                    cc_taint_env_set(mut local_taint, lid, t)
                 }
             } else if st.kind == HIR_STMT_ASSIGN {
                 let t = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data2, mut local_taint, mut flows, mut interproc_seeds)
-                if let Some(tv) = t {
-                    if st.data1 != HIR_NONE && cc_i64(st.data1) < hir.exprs.len() {
-                        let lhs = hir.exprs.index_get(cc_i64(st.data1))
-                        if lhs.kind == HIR_EXPR_LOCAL {
-                            let _ = local_taint.insert(cc_i64(lhs.data0), CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path_text: tv.path_text })
+                if st.data1 != HIR_NONE && cc_i64(st.data1) < hir.exprs.len() {
+                    let lhs = hir.exprs.index_get(cc_i64(st.data1))
+                    if lhs.kind == HIR_EXPR_LOCAL {
+                        if cc_i64(st.data0) == TOK_EQ {
+                            cc_taint_env_set(mut local_taint, cc_i64(lhs.data0), t)
+                        } else {
+                            cc_taint_env_add_set(mut local_taint, cc_i64(lhs.data0), t)
                         }
                     }
                 }
             } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
                       st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
-                let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data0, mut local_taint, mut flows, mut interproc_seeds)
+                let et = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data0, mut local_taint, mut flows, mut interproc_seeds)
             } else if st.kind == HIR_STMT_WHILE {
-                let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data0, mut local_taint, mut flows, mut interproc_seeds)
-                let _ = cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data1, mut local_taint, mut flows, mut interproc_seeds)
+                let ct = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data0, mut local_taint, mut flows, mut interproc_seeds)
+                let mut body_env = cc_taint_env_clone(local_taint)
+                let bt = cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data1, mut body_env, mut flows, mut interproc_seeds)
+                cc_taint_env_merge_from(mut local_taint, body_env)
+                body_env.destroy()
             } else if st.kind == HIR_STMT_FOR {
                 let it = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data0, mut local_taint, mut flows, mut interproc_seeds)
-                let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data2, mut local_taint, mut flows, mut interproc_seeds)
-                if let Some(tv) = it {
-                    if st.data3 != HIR_NONE {
-                        let _ = local_taint.insert(cc_i64(st.data3), CcTaint { source_item_id: tv.source_item_id, source_name: tv.source_name, path_text: tv.path_text })
-                    }
+                let rg = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data2, mut local_taint, mut flows, mut interproc_seeds)
+                let mut body_env = cc_taint_env_clone(local_taint)
+                if st.data3 != HIR_NONE {
+                    cc_taint_env_set(mut body_env, cc_i64(st.data3), it)
                 }
-                let _ = cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data1, mut local_taint, mut flows, mut interproc_seeds)
+                let bt = cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data1, mut body_env, mut flows, mut interproc_seeds)
+                cc_taint_env_merge_from(mut local_taint, body_env)
+                body_env.destroy()
             }
         }
         si += 1
@@ -2180,12 +2568,12 @@ fn cc_walk_block_taint(
     if blk.tail_expr != HIR_NONE {
         return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, blk.tail_expr, mut local_taint, mut flows, mut interproc_seeds)
     }
-    return None
+    return cc_taint_set_new()
 }
 
-fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> Vec[CcValueFlow] {
-    let mut flows = Vec[CcValueFlow].new()
-    let mut seeds = Vec[String].new()
+fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> DomainVec[CcValueFlow] {
+    let mut flows = DomainVec[CcValueFlow].new()
+    let mut seeds = DomainVec[String].new()
 
     // Pass 1: Analyze all user functions with their direct source annotations.
     let mut i: i64 = 0
@@ -2197,7 +2585,7 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> V
                 let f = he.hir.funcs.index_get(item.fn_def_id)
                 if f.body_id != HIR_NONE && cc_i64(f.body_id) < he.hir.bodies.len() {
                     let body = he.hir.bodies.index_get(cc_i64(f.body_id))
-                    let mut local_taint = HashMap[i64, CcTaint].new()
+                    let mut local_taint = CcTaintEnv.new()
                     // Seed params whose type is annotated with `@<attr_name>`
                     let mut pi: i64 = 0
                     while pi < cc_i64(f.param_len) {
@@ -2205,15 +2593,17 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> V
                         let pty_name = cc_type_short_name(he.hir, p.type_id)
                         let (sid, slabel) = cc_find_annotated_source(mut idx, attr_name, "struct", "", pty_name)
                         if sid >= 0 {
-                            let _ = local_taint.insert(cc_i64(p.local_id), CcTaint {
+                            cc_taint_env_add_fact(mut local_taint, cc_i64(p.local_id), CcTaint {
                                 source_item_id: sid,
                                 source_name: slabel,
                                 path_text: cc_append_path(slabel, item.name),
+                                path_fn_ids_text: ""
                             })
                         }
                         pi += 1
                     }
-                    let _ = cc_walk_block_taint(db, mut idx, item.pkg_id, he.hir, attr_name, item.id, item.name, body.root_block, mut local_taint, mut flows, mut seeds)
+                    let tail_t = cc_walk_block_taint(db, mut idx, item.pkg_id, he.hir, attr_name, item.id, item.name, body.root_block, mut local_taint, mut flows, mut seeds)
+                    local_taint.destroy()
                 }
             }
         }
@@ -2223,9 +2613,9 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> V
     // Pass 2: Inter-procedural propagation (up to 3 hops) for tainted arguments passed into helper fns.
     let mut hop: i64 = 0
     let mut cur_seeds = seeds
-    let mut seen_seed_keys = Vec[String].new()
+    let mut seen_seed_keys = DomainVec[String].new()
     while hop < 3 && cur_seeds.len() > 0 {
-        let mut next_seeds = Vec[String].new()
+        let mut next_seeds = DomainVec[String].new()
         let mut si: i64 = 0
         while si < cur_seeds.len() {
             let raw = cur_seeds.index_get(si)
@@ -2239,6 +2629,7 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> V
             let src_id = cc_parse_i64(parts.index_get(2))
             let src_name = parts.index_get(3)
             let path_str = parts.index_get(4)
+            let path_fn_ids_str = if parts.len() >= 6 { parts.index_get(5) } else { "" }
             if target_item_id < 0 || target_item_id >= idx.items.len() { continue }
             let item = idx.items.index_get(target_item_id)
             if item.pkg_id < 0 || item.fn_def_id < 0 { continue }
@@ -2251,17 +2642,21 @@ fn cc_compute_value_flows(db: QueryDb, mut idx: CcIndex, attr_name: String) -> V
             if p_slot < 0 || p_slot >= he.hir.params.len() { continue }
             let p = he.hir.params.index_get(p_slot)
             let body = he.hir.bodies.index_get(cc_i64(f.body_id))
-            let mut local_taint = HashMap[i64, CcTaint].new()
-            let _ = local_taint.insert(cc_i64(p.local_id), CcTaint {
+            let mut local_taint = CcTaintEnv.new()
+            cc_taint_env_add_fact(mut local_taint, cc_i64(p.local_id), CcTaint {
                 source_item_id: src_id,
                 source_name: src_name,
                 path_text: path_str,
+                path_fn_ids_text: path_fn_ids_str
             })
-            let _ = cc_walk_block_taint(db, mut idx, item.pkg_id, he.hir, attr_name, item.id, item.name, body.root_block, mut local_taint, mut flows, mut next_seeds)
+            let tail_t = cc_walk_block_taint(db, mut idx, item.pkg_id, he.hir, attr_name, item.id, item.name, body.root_block, mut local_taint, mut flows, mut next_seeds)
+            local_taint.destroy()
         }
+        cur_seeds.drop()
         cur_seeds = next_seeds
         hop += 1
     }
+    cur_seeds.drop()
     return flows
 }
 
@@ -2300,6 +2695,25 @@ fn cc_underscores_to_dots(pm: String) -> String {
     return dotted
 }
 
+fn cc_is_hex_digit(ch: String) -> bool {
+    if ch.len() == 0 { return false }
+    let b = byte_at(ch, 0)
+    return (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+fn cc_restore_ki_prefix(dotted: String) -> String {
+    // Module-isolation prefixes have the form `ki_<64-hex>[.<subpkg>]`;
+    // `cc_underscores_to_dots` turns `ki_` into `ki.`, so restore only that separator.
+    if !str_starts_with(dotted, "ki.") || dotted.len() < 67 { return dotted }
+    if dotted.len() > 67 && str_slice(dotted, 67, 68) != "." { return dotted }
+    let mut k: i64 = 3
+    while k < 67 {
+        if !cc_is_hex_digit(str_slice(dotted, k, k + 1)) { return dotted }
+        k += 1
+    }
+    return "ki_" + str_slice(dotted, 3, dotted.len())
+}
+
 fn cc_pkg_from_link_sym(link: String) -> String {
     if str_starts_with(link, "kova_fn_") || str_starts_with(link, "keel_fn_") {
         let rest = str_slice(link, 8, link.len())
@@ -2329,10 +2743,10 @@ fn cc_pkg_from_link_sym(link: String) -> String {
                 k += 1
             }
             if hpos > 0 {
-                return cc_underscores_to_dots(str_slice(after, 0, hpos))
+                return cc_restore_ki_prefix(cc_underscores_to_dots(str_slice(after, 0, hpos)))
             }
             let pm = str_slice(rest, 0, sep)
-            return cc_underscores_to_dots(pm)
+            return cc_restore_ki_prefix(cc_underscores_to_dots(pm))
         }
         return ""
     }
@@ -2384,9 +2798,9 @@ fn cc_push_imported_pkg_fns(
     pkg_hint: String,
     fn_name: String,
     link_sym: String,
-    mut visited_keys: Vec[String],
-    mut work_pkgs: Vec[i64],
-    mut work_fns: Vec[i64]
+    mut visited_keys: DomainVec[String],
+    mut work_pkgs: DomainVec[i64],
+    mut work_fns: DomainVec[i64]
 ) -> bool {
     if fn_name == "" && link_sym == "" { return false }
     // 1. Exact link_sym match across all packages (disambiguates distinct-struct same-name methods).
@@ -2445,11 +2859,25 @@ fn cc_push_imported_pkg_fns(
     return found_any
 }
 
-fn cc_static_sandbox_audit_body(db: QueryDb, entry_pkg_id: i64, entry_fn_def_id: i64) -> String {
+const CC_UNSUPPORTED_INDIRECT: String = "unsupported function reference or indirect call inside @comptime_check sandbox"
+
+fn cc_is_checker_entry(mut idx: CcIndex, pkg_id: i64, fn_id: i64) -> bool {
+    let needle = cc_fn_key(pkg_id, fn_id)
+    let mut i: i64 = 0
+    while i < idx.checker_entries.len() {
+        if idx.checker_entries.index_get(i) == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+fn cc_static_sandbox_audit_body(db: QueryDb, mut idx: CcIndex, entry_pkg_id: i64, entry_fn_def_id: i64) -> String {
     if entry_pkg_id < 0 || entry_pkg_id >= db.pkg_hirs.len() { return "" }
-    let mut work_pkgs = Vec[i64].new()
-    let mut work_fns = Vec[i64].new()
-    let mut visited_keys = Vec[String].new()
+    let mut work_pkgs = DomainVec[i64].new()
+    let mut work_fns = DomainVec[i64].new()
+    let mut visited_keys = DomainVec[String].new()
+    // Finish transitive auditing first so unsafe operations keep their diagnostic.
+    let mut unsupported_call = ""
     work_pkgs.push(entry_pkg_id)
     work_fns.push(entry_fn_def_id)
 
@@ -2481,10 +2909,10 @@ fn cc_static_sandbox_audit_body(db: QueryDb, entry_pkg_id: i64, entry_fn_def_id:
         if cur_fn.body_id == HIR_NONE || cc_i64(cur_fn.body_id) >= hir.bodies.len() { continue }
         let body = hir.bodies.index_get(cc_i64(cur_fn.body_id))
 
-        let mut blk_stack = Vec[u32].new()
-        let mut expr_stack = Vec[u32].new()
-        let mut visited_blks = Vec[i64].new()
-        let mut visited_exprs = Vec[i64].new()
+        let mut blk_stack = DomainVec[u32].new()
+        let mut expr_stack = DomainVec[u32].new()
+        let mut visited_blks = DomainVec[i64].new()
+        let mut visited_exprs = DomainVec[i64].new()
         blk_stack.push(body.root_block)
         while blk_stack.len() > 0 || expr_stack.len() > 0 {
             while blk_stack.len() > 0 {
@@ -2543,6 +2971,9 @@ fn cc_static_sandbox_audit_body(db: QueryDb, entry_pkg_id: i64, entry_fn_def_id:
                     }
                     if e.data0 != HIR_NONE && cc_i64(e.data0) < hir.funcs.len() {
                         let callee_idx = cc_i64(e.data0)
+                        if cc_is_checker_entry(mut idx, cur_pkg_id, callee_idx) {
+                            return "direct call to @comptime_check entrypoint is forbidden"
+                        }
                         let cf = hir.funcs.index_get(callee_idx)
                         cname = cc_short_name(cc_strip_mono(hir.pool.sym_text(cf.name_sym)))
                         clink = hir.pool.sym_text(cf.link_sym)
@@ -2566,6 +2997,7 @@ fn cc_static_sandbox_audit_body(db: QueryDb, entry_pkg_id: i64, entry_fn_def_id:
                                 work_fns.push(callee_idx)
                             }
                         } else if cf.is_imported && !cc_is_trusted_pure_stdlib_pkg(cpkg) {
+                            unsupported_call = "unsupported imported checker helper: " + cname
                             let resolved = cc_push_imported_pkg_fns(db, cpkg, cname, clink, mut visited_keys, mut work_pkgs, mut work_fns)
                             if !resolved {
                                 return "cannot verify imported function `" + cname + "` inside @comptime_check sandbox: HIR body unavailable"
@@ -2584,6 +3016,7 @@ fn cc_static_sandbox_audit_body(db: QueryDb, entry_pkg_id: i64, entry_fn_def_id:
                         ai += 1
                     }
                 } else if e.kind == HIR_EXPR_INDIRECT_CALL {
+                    unsupported_call = CC_UNSUPPORTED_INDIRECT
                     if e.data0 != HIR_NONE { expr_stack.push(e.data0) }
                     let mut ai: i64 = 0
                     while ai < cc_i64(e.data2) {
@@ -2594,6 +3027,7 @@ fn cc_static_sandbox_audit_body(db: QueryDb, entry_pkg_id: i64, entry_fn_def_id:
                 } else if e.kind == HIR_EXPR_SUSPEND {
                     return "suspend/async operation is forbidden inside @comptime_check deterministic sandbox"
                 } else if e.kind == HIR_EXPR_FN_REF {
+                    unsupported_call = CC_UNSUPPORTED_INDIRECT
                     if e.data0 != HIR_NONE && cc_i64(e.data0) < hir.funcs.len() {
                         let ref_idx = cc_i64(e.data0)
                         let rf = hir.funcs.index_get(ref_idx)
@@ -2696,7 +3130,7 @@ fn cc_static_sandbox_audit_body(db: QueryDb, entry_pkg_id: i64, entry_fn_def_id:
             }
         }
     }
-    return ""
+    return unsupported_call
 }
 
 // ── Phase 3: Deterministic Fuel-Bounded HIR Interpreter ───────────────────────
@@ -2729,6 +3163,7 @@ struct CcObj {
     field_len: i64,
 }
 
+@unique
 struct CcVm {
     checker_id: String,
     checker_pkg_id: i64,
@@ -2739,12 +3174,12 @@ struct CcVm {
     aborted: bool,
     abort_reason: String,
     vec_count: i64,
-    vec_owners: Vec[i64],
-    vec_elems: Vec[CcVal],
-    objs: Vec[CcObj],
-    obj_field_names: Vec[String],
-    obj_field_vals: Vec[CcVal],
-    diags: Vec[CcDiag],
+    vec_owners: OwnedDomainVec[i64],
+    vec_elems: OwnedDomainVec[CcVal],
+    objs: OwnedDomainVec[CcObj],
+    obj_field_names: OwnedDomainVec[String],
+    obj_field_vals: OwnedDomainVec[CcVal],
+    diags: OwnedDomainVec[CcDiag],
 }
 
 fn cc_val_void() -> CcVal { return CcVal { tag: CC_VAL_VOID, ival: 0, bval: false, sval: "", list_id: -1, obj_id: -1 } }
@@ -2787,7 +3222,7 @@ fn cc_vm_vec_get(mut vm: CcVm, list_id: i64, idx: i64) -> CcVal {
     return cc_val_void()
 }
 
-fn cc_vm_alloc_obj(mut vm: CcVm, mut names: Vec[String], mut vals: Vec[CcVal]) -> CcVal {
+fn cc_vm_alloc_obj(mut vm: CcVm, mut names: DomainVec[String], mut vals: DomainVec[CcVal]) -> CcVal {
     let id = vm.objs.len()
     let fstart = vm.obj_field_names.len()
     let mut i: i64 = 0
@@ -2817,8 +3252,8 @@ fn cc_vm_obj_get(mut vm: CcVm, obj_val: CcVal, field: String) -> CcVal {
 }
 
 fn cc_vm_make_span_val(mut vm: CcVm, sp: CcSpan) -> CcVal {
-    let mut names = Vec[String].new()
-    let mut vals = Vec[CcVal].new()
+    let mut names = DomainVec[String].new()
+    let mut vals = DomainVec[CcVal].new()
     names.push("file"); vals.push(cc_val_str(sp.file))
     names.push("line"); vals.push(cc_val_int(sp.line))
     names.push("col"); vals.push(cc_val_int(sp.col))
@@ -2841,8 +3276,8 @@ fn cc_vm_extract_span(mut vm: CcVm, v: CcVal) -> CcSpan {
             tok_end: 0,
             file_id: cc_u16(if fid >= 0 { fid } else { 0 }),
             col: cc_u16(if col >= 0 { col } else { 0 }),
-            line: cc_u32(if line >= 0 { line } else { 0 }),
-        },
+            line: cc_u32(if line >= 0 { line } else { 0 })
+        }
     }
 }
 
@@ -2897,7 +3332,7 @@ fn cc_is_allowed_at(mut idx: CcIndex, sp: CcSpan, checker_id: String, code: Stri
     return false
 }
 
-fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: String, mut args: Vec[CcVal]) -> CcVal {
+fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: String, mut args: DomainVec[CcVal]) -> CcVal {
     if method == "items_with_attr" {
         let attr = if args.len() > 0 { args.index_get(0).sval } else { "" }
         let res = cc_vm_alloc_vec(mut vm)
@@ -2905,15 +3340,16 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
         while i < idx.items.len() {
             let it = idx.items.index_get(i)
             if cc_item_has_attr(mut idx, it, attr) {
-                let mut names = Vec[String].new()
-                let mut vals = Vec[CcVal].new()
+                let mut names = DomainVec[String].new()
+                let mut vals = DomainVec[CcVal].new()
                 names.push("id"); vals.push(cc_val_int(it.id))
                 names.push("kind"); vals.push(cc_val_str(it.kind))
                 names.push("name"); vals.push(cc_val_str(it.name))
                 names.push("package_name"); vals.push(cc_val_str(it.package_name))
                 names.push("owner_name"); vals.push(cc_val_str(it.owner_name))
                 names.push("span"); vals.push(cc_vm_make_span_val(mut vm, it.span))
-                cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
+                let obj = cc_vm_alloc_obj(mut vm, mut names, mut vals)
+                cc_vm_vec_push(mut vm, res.list_id, obj)
             }
             i += 1
         }
@@ -2928,11 +3364,12 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
         let mut i: i64 = 0
         while i < aargs.len() {
             let a = aargs.index_get(i)
-            let mut names = Vec[String].new()
-            let mut vals = Vec[CcVal].new()
+            let mut names = DomainVec[String].new()
+            let mut vals = DomainVec[CcVal].new()
             names.push("key"); vals.push(cc_val_str(a.key))
             names.push("value"); vals.push(cc_val_str(a.value))
-            cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
+            let obj = cc_vm_alloc_obj(mut vm, mut names, mut vals)
+            cc_vm_vec_push(mut vm, res.list_id, obj)
             i += 1
         }
         return res
@@ -2942,12 +3379,13 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
         let mut i: i64 = 0
         while i < idx.imports.len() {
             let imp = idx.imports.index_get(i)
-            let mut names = Vec[String].new()
-            let mut vals = Vec[CcVal].new()
+            let mut names = DomainVec[String].new()
+            let mut vals = DomainVec[CcVal].new()
             names.push("from_package"); vals.push(cc_val_str(imp.from_package))
             names.push("to_package"); vals.push(cc_val_str(imp.to_package))
             names.push("span"); vals.push(cc_vm_make_span_val(mut vm, imp.span))
-            cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
+            let obj = cc_vm_alloc_obj(mut vm, mut names, mut vals)
+            cc_vm_vec_push(mut vm, res.list_id, obj)
             i += 1
         }
         return res
@@ -2959,15 +3397,16 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
         while i < idx.call_edges.len() {
             let e = idx.call_edges.index_get(i)
             if e.caller_id == fn_id {
-                let mut names = Vec[String].new()
-                let mut vals = Vec[CcVal].new()
+                let mut names = DomainVec[String].new()
+                let mut vals = DomainVec[CcVal].new()
                 names.push("caller_id"); vals.push(cc_val_int(e.caller_id))
                 names.push("caller_name"); vals.push(cc_val_str(e.caller_name))
                 names.push("callee_id"); vals.push(cc_val_int(e.callee_id))
                 names.push("callee_name"); vals.push(cc_val_str(e.callee_name))
                 names.push("callee_package"); vals.push(cc_val_str(e.callee_package))
                 names.push("span"); vals.push(cc_vm_make_span_val(mut vm, e.span))
-                cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
+                let obj = cc_vm_alloc_obj(mut vm, mut names, mut vals)
+                cc_vm_vec_push(mut vm, res.list_id, obj)
             }
             i += 1
         }
@@ -2978,8 +3417,8 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
         let mut i: i64 = 0
         while i < idx.sccs.len() {
             let s = idx.sccs.index_get(i)
-            let mut names = Vec[String].new()
-            let mut vals = Vec[CcVal].new()
+            let mut names = DomainVec[String].new()
+            let mut vals = DomainVec[CcVal].new()
             let fids_v = cc_vm_alloc_vec(mut vm)
             let fnames_v = cc_vm_alloc_vec(mut vm)
             let mut si2: i64 = 0
@@ -2992,7 +3431,8 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
             names.push("fn_ids"); vals.push(fids_v)
             names.push("fn_names"); vals.push(fnames_v)
             names.push("is_cyclic"); vals.push(cc_val_bool(s.is_cyclic))
-            cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
+            let obj = cc_vm_alloc_obj(mut vm, mut names, mut vals)
+            cc_vm_vec_push(mut vm, res.list_id, obj)
             i += 1
         }
         return res
@@ -3003,8 +3443,8 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
         while i < idx.fn_effects.len() {
             let ef = idx.fn_effects.index_get(i)
             if ef.fn_id == fn_id {
-                let mut names = Vec[String].new()
-                let mut vals = Vec[CcVal].new()
+                let mut names = DomainVec[String].new()
+                let mut vals = DomainVec[CcVal].new()
                 names.push("fn_id"); vals.push(cc_val_int(ef.fn_id))
                 names.push("fn_name"); vals.push(cc_val_str(ef.fn_name))
                 names.push("has_io"); vals.push(cc_val_bool(ef.has_io))
@@ -3015,8 +3455,8 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
             }
             i += 1
         }
-        let mut names = Vec[String].new()
-        let mut vals = Vec[CcVal].new()
+        let mut names = DomainVec[String].new()
+        let mut vals = DomainVec[CcVal].new()
         names.push("fn_id"); vals.push(cc_val_int(fn_id))
         names.push("fn_name"); vals.push(cc_val_str(""))
         names.push("has_io"); vals.push(cc_val_bool(false))
@@ -3032,8 +3472,8 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
         let mut i: i64 = 0
         while i < flows.len() {
             let f = flows.index_get(i)
-            let mut names = Vec[String].new()
-            let mut vals = Vec[CcVal].new()
+            let mut names = DomainVec[String].new()
+            let mut vals = DomainVec[CcVal].new()
             names.push("source_item_id"); vals.push(cc_val_int(f.source_item_id))
             names.push("source_name"); vals.push(cc_val_str(f.source_name))
             names.push("source_attr"); vals.push(cc_val_str(f.source_attr))
@@ -3050,8 +3490,20 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
                 ppi += 1
             }
             names.push("path"); vals.push(path_v)
+            let path_ids_v = cc_vm_alloc_vec(mut vm)
+            let id_parts = cc_split_top_level(f.path_fn_ids_text, ",")
+            let mut pidi: i64 = 0
+            while pidi < id_parts.len() {
+                let raw_id = trim(id_parts.index_get(pidi))
+                if raw_id != "" {
+                    cc_vm_vec_push(mut vm, path_ids_v.list_id, cc_val_int(cc_parse_i64(raw_id)))
+                }
+                pidi += 1
+            }
+            names.push("path_fn_ids"); vals.push(path_ids_v)
             names.push("span"); vals.push(cc_vm_make_span_val(mut vm, f.span))
-            cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
+            let obj = cc_vm_alloc_obj(mut vm, mut names, mut vals)
+            cc_vm_vec_push(mut vm, res.list_id, obj)
             i += 1
         }
         return res
@@ -3061,15 +3513,16 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
         let mut i: i64 = 0
         while i < idx.lock_acqs.len() {
             let a = idx.lock_acqs.index_get(i)
-            let mut names = Vec[String].new()
-            let mut vals = Vec[CcVal].new()
+            let mut names = DomainVec[String].new()
+            let mut vals = DomainVec[CcVal].new()
             names.push("fn_id"); vals.push(cc_val_int(a.fn_id))
             names.push("fn_name"); vals.push(cc_val_str(a.fn_name))
             names.push("lock_name"); vals.push(cc_val_str(a.lock_name))
             names.push("rank"); vals.push(cc_val_int(a.rank))
             names.push("seq"); vals.push(cc_val_int(a.seq))
             names.push("span"); vals.push(cc_vm_make_span_val(mut vm, a.span))
-            cc_vm_vec_push(mut vm, res.list_id, cc_vm_alloc_obj(mut vm, mut names, mut vals))
+            let obj = cc_vm_alloc_obj(mut vm, mut names, mut vals)
+            cc_vm_vec_push(mut vm, res.list_id, obj)
             i += 1
         }
         return res
@@ -3108,12 +3561,31 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
                 msg: msg,
                 notes_text: notes_text,
                 span: sp,
-                pkg_id: vm.checker_pkg_id,
+                pkg_id: vm.checker_pkg_id
             })
         }
         return cc_val_void()
     }
     return cc_val_void()
+}
+
+fn cc_vm_checked_div_rem(mut vm: CcVm, lhs: i64, rhs: i64, is_rem: bool) -> (CcVal, i64) {
+    if rhs == 0 {
+        vm.aborted = true
+        vm.abort_reason = "division by zero in @comptime_check"
+        return (cc_val_void(), CC_FLOW_ABORT)
+    }
+    if lhs == HIR_CONST_I64_MIN && rhs == -1 {
+        vm.aborted = true
+        vm.abort_reason = if is_rem {
+            "integer overflow in @comptime_check remainder"
+        } else {
+            "integer overflow in @comptime_check division"
+        }
+        return (cc_val_void(), CC_FLOW_ABORT)
+    }
+    let res = if is_rem { lhs % rhs } else { lhs / rhs }
+    return (cc_val_int(res), CC_FLOW_NONE)
 }
 
 fn cc_vm_eval_expr(
@@ -3126,10 +3598,17 @@ fn cc_vm_eval_expr(
 ) -> (CcVal, i64) {
     if !cc_vm_charge_fuel(mut vm) { return (cc_val_void(), CC_FLOW_ABORT) }
     if eid == HIR_NONE || cc_i64(eid) >= hir.exprs.len() { return (cc_val_void(), CC_FLOW_NONE) }
-    let e = hir.exprs.index_get(cc_i64(eid))
+    let e = hir_scalar_comparison(hir, hir.exprs.index_get(cc_i64(eid)), TOK_EQEQ)
 
-    if e.kind == HIR_EXPR_INT {
-        return (cc_val_int(cc_parse_i64(hir.pool.sym_text(e.data0))), CC_FLOW_NONE)
+    // The lexer stores character literals as decimal Unicode code points.
+    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_CHAR {
+        let raw = hir.pool.sym_text(e.data0)
+        if let Some(v) = cc_parse_hir_int(raw) {
+            return (cc_val_int(v), CC_FLOW_NONE)
+        }
+        vm.aborted = true
+        vm.abort_reason = "invalid integer literal `" + raw + "` in @comptime_check"
+        return (cc_val_void(), CC_FLOW_ABORT)
     }
     if e.kind == HIR_EXPR_STR {
         return (cc_val_str(hir.pool.sym_text(e.data0)), CC_FLOW_NONE)
@@ -3147,12 +3626,28 @@ fn cc_vm_eval_expr(
         return (cc_val_void(), CC_FLOW_NONE)
     }
     if e.kind == HIR_EXPR_UNARY {
+        let op = cc_i64(e.data0)
+        if op == TOK_MINUS && e.data1 != HIR_NONE && cc_i64(e.data1) < hir.exprs.len() {
+            let inner = hir.exprs.index_get(cc_i64(e.data1))
+            if inner.kind == HIR_EXPR_INT {
+                let raw = hir.pool.sym_text(inner.data0)
+                if let Some(v) = cc_parse_hir_int("-" + raw) {
+                    return (cc_val_int(v), CC_FLOW_NONE)
+                }
+            }
+        }
         let (ov, fl) = cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, e.data1)
         if fl != CC_FLOW_NONE { return (ov, fl) }
-        let op = cc_i64(e.data0)
-        if op == TOK_BANG { return (cc_val_bool(!ov.bval), CC_FLOW_NONE) }
-        if op == TOK_MINUS { return (cc_val_int(0 - ov.ival), CC_FLOW_NONE) }
-        return (ov, CC_FLOW_NONE)
+        if op == TOK_BANG && ov.tag == CC_VAL_BOOL { return (cc_val_bool(!ov.bval), CC_FLOW_NONE) }
+        if op == TOK_MINUS && ov.tag == CC_VAL_INT {
+            if ov.ival == HIR_CONST_I64_MIN {
+                vm.aborted = true
+                vm.abort_reason = "integer negation overflow in @comptime_check"
+                return (cc_val_void(), CC_FLOW_ABORT)
+            }
+            return (cc_val_int(0 - ov.ival), CC_FLOW_NONE)
+        }
+        return (cc_val_void(), CC_FLOW_NONE)
     }
     if e.kind == HIR_EXPR_BINARY {
         let op = cc_i64(e.data0)
@@ -3170,21 +3665,32 @@ fn cc_vm_eval_expr(
         }
         let (rv, rfl) = cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, e.data2)
         if rfl != CC_FLOW_NONE { return (rv, rfl) }
-        if op == TOK_PLUS {
-            if lv.tag == CC_VAL_STR || rv.tag == CC_VAL_STR {
-                return (cc_val_str(lv.sval + rv.sval), CC_FLOW_NONE)
-            }
-            return (cc_val_int(lv.ival + rv.ival), CC_FLOW_NONE)
+        if op == TOK_PLUS && lv.tag == CC_VAL_STR && rv.tag == CC_VAL_STR {
+            return (cc_val_str(lv.sval + rv.sval), CC_FLOW_NONE)
         }
+        let arithmetic = op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR || op == CC_TOK_SLASH || op == CC_TOK_PERCENT
+        if arithmetic && (lv.tag != CC_VAL_INT || rv.tag != CC_VAL_INT) {
+            return (cc_val_void(), CC_FLOW_NONE)
+        }
+        if op == TOK_PLUS { return (cc_val_int(lv.ival + rv.ival), CC_FLOW_NONE) }
         if op == TOK_MINUS { return (cc_val_int(lv.ival - rv.ival), CC_FLOW_NONE) }
         if op == TOK_STAR { return (cc_val_int(lv.ival * rv.ival), CC_FLOW_NONE) }
         if op == CC_TOK_SLASH {
-            if rv.ival == 0 { return (cc_val_int(0), CC_FLOW_NONE) }
-            return (cc_val_int(lv.ival / rv.ival), CC_FLOW_NONE)
+            return cc_vm_checked_div_rem(mut vm, lv.ival, rv.ival, false)
         }
         if op == CC_TOK_PERCENT {
-            if rv.ival == 0 { return (cc_val_int(0), CC_FLOW_NONE) }
-            return (cc_val_int(lv.ival % rv.ival), CC_FLOW_NONE)
+            return cc_vm_checked_div_rem(mut vm, lv.ival, rv.ival, true)
+        }
+        let equality = op == TOK_EQEQ || op == TOK_NE
+        if equality || op == CC_TOK_LT || op == TOK_LE || op == CC_TOK_GT || op == TOK_GE {
+            let supported = lv.tag == CC_VAL_INT || (equality && (lv.tag == CC_VAL_STR || lv.tag == CC_VAL_BOOL))
+            // Unsupported expressions can yield void or an integer placeholder.
+            let lhs_ty = hir.exprs.index_get(cc_i64(e.data1)).type_id
+            if !supported || lv.tag != rv.tag || hir.pool.is_float(lhs_ty) {
+                vm.aborted = true
+                vm.abort_reason = "unsupported comparison operands in @comptime_check"
+                return (cc_val_void(), CC_FLOW_ABORT)
+            }
         }
         if op == TOK_EQEQ {
             if lv.tag == CC_VAL_STR { return (cc_val_bool(lv.sval == rv.sval), CC_FLOW_NONE) }
@@ -3202,6 +3708,16 @@ fn cc_vm_eval_expr(
         if op == TOK_GE { return (cc_val_bool(lv.ival >= rv.ival), CC_FLOW_NONE) }
         return (cc_val_void(), CC_FLOW_NONE)
     }
+    if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) == 0 {
+        let (base, flow) = cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, e.data0)
+        if flow != CC_FLOW_NONE { return (base, flow) }
+        let (index, next) = cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, e.data1)
+        if next != CC_FLOW_NONE { return (index, next) }
+        if base.tag == CC_VAL_VEC && base.list_id >= 0 && base.list_id < vm.vec_count {
+            return (cc_vm_vec_get(mut vm, base.list_id, index.ival), CC_FLOW_NONE)
+        }
+        return (cc_val_void(), CC_FLOW_NONE)
+    }
     if e.kind == HIR_EXPR_FIELD {
         let (bv, fl) = cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, e.data0)
         if fl != CC_FLOW_NONE { return (bv, fl) }
@@ -3209,8 +3725,8 @@ fn cc_vm_eval_expr(
         return (cc_vm_obj_get(mut vm, bv, fname), CC_FLOW_NONE)
     }
     if e.kind == HIR_EXPR_STRUCT_LIT {
-        let mut names = Vec[String].new()
-        let mut vals = Vec[CcVal].new()
+        let mut names = DomainVec[String].new()
+        let mut vals = DomainVec[CcVal].new()
         let def_id = cc_i64(e.data0)
         let mut f_start: i64 = 0
         let mut f_len: i64 = 0
@@ -3255,8 +3771,13 @@ fn cc_vm_eval_expr(
     if e.kind == HIR_EXPR_CAST {
         return cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, e.data0)
     }
+    if e.kind == HIR_EXPR_FN_REF || e.kind == HIR_EXPR_INDIRECT_CALL {
+        vm.aborted = true
+        vm.abort_reason = CC_UNSUPPORTED_INDIRECT
+        return (cc_val_void(), CC_FLOW_ABORT)
+    }
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
-        let mut arg_vals = Vec[CcVal].new()
+        let mut arg_vals = DomainVec[CcVal].new()
         let mut ai: i64 = 0
         while ai < cc_i64(e.data2) {
             let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
@@ -3269,6 +3790,11 @@ fn cc_vm_eval_expr(
         let mut target_fn_id: i64 = -1
         if e.data0 != HIR_NONE && cc_i64(e.data0) < hir.funcs.len() {
             target_fn_id = cc_i64(e.data0)
+            if cc_is_checker_entry(mut idx, vm.checker_pkg_id, target_fn_id) {
+                vm.aborted = true
+                vm.abort_reason = "direct call to @comptime_check entrypoint is forbidden"
+                return (cc_val_void(), CC_FLOW_ABORT)
+            }
             cname = cc_short_name(cc_strip_mono(hir.pool.sym_text(hir.funcs.index_get(target_fn_id).name_sym)))
         } else if e.data3 != HIR_NONE {
             cname = cc_short_name(cc_strip_mono(hir.pool.sym_text(e.data3)))
@@ -3276,7 +3802,7 @@ fn cc_vm_eval_expr(
 
         // 1. AnalysisCtx facade methods (only for actual facade methods, NOT user helper fns taking ctx)
         if arg_vals.len() > 0 && arg_vals.index_get(0).tag == CC_VAL_CTX && cc_is_ctx_facade_method(cname) {
-            let mut rest = Vec[CcVal].new()
+            let mut rest = DomainVec[CcVal].new()
             let mut ri: i64 = 1
             while ri < arg_vals.len() { rest.push(arg_vals.index_get(ri)); ri += 1 }
             return (cc_vm_call_ctx_method(db, mut idx, mut vm, cname, mut rest), CC_FLOW_NONE)
@@ -3348,6 +3874,11 @@ fn cc_vm_eval_expr(
                 vm.abort_reason = "I/O call `" + cname + "` is forbidden inside @comptime_check @no_io sandbox"
                 return (cc_val_void(), CC_FLOW_ABORT)
             }
+            if tf.is_imported {
+                vm.aborted = true
+                vm.abort_reason = "unsupported imported checker helper: " + cname
+                return (cc_val_void(), CC_FLOW_ABORT)
+            }
             // 5. Same-package pure helper function call
             if !tf.is_imported && tf.body_id != HIR_NONE {
                 return (cc_vm_call_fn(db, mut idx, hir, mut vm, target_fn_id, mut arg_vals), if vm.aborted { CC_FLOW_ABORT } else { CC_FLOW_NONE })
@@ -3393,17 +3924,19 @@ fn cc_vm_eval_block(
                         if op == TOK_EQ {
                             let _ = locals.insert(lid, rv)
                         } else {
-                            let cur = if let Some(cv) = locals.get(lid) { cv[0] } else { cc_val_int(0) }
-                            if op == TOK_PLUS_EQ {
-                                if cur.tag == CC_VAL_STR || rv.tag == CC_VAL_STR {
-                                    let _ = locals.insert(lid, cc_val_str(cur.sval + rv.sval))
-                                } else {
-                                    let _ = locals.insert(lid, cc_val_int(cur.ival + rv.ival))
-                                }
-                            }
+                            let cur = if let Some(cv) = locals.get(lid) { cv[0] } else { cc_val_void() }
+                            if op == TOK_PLUS_EQ && cur.tag == CC_VAL_STR && rv.tag == CC_VAL_STR {
+                                let _ = locals.insert(lid, cc_val_str(cur.sval + rv.sval))
+                            } else if cur.tag != CC_VAL_INT || rv.tag != CC_VAL_INT {
+                                let _ = locals.insert(lid, cc_val_void())
+                            } else if op == TOK_PLUS_EQ { let _ = locals.insert(lid, cc_val_int(cur.ival + rv.ival)) }
                             else if op == TOK_MINUS_EQ { let _ = locals.insert(lid, cc_val_int(cur.ival - rv.ival)) }
                             else if op == TOK_MUL_EQ { let _ = locals.insert(lid, cc_val_int(cur.ival * rv.ival)) }
-                            else if op == TOK_DIV_EQ && rv.ival != 0 { let _ = locals.insert(lid, cc_val_int(cur.ival / rv.ival)) }
+                            else if op == TOK_DIV_EQ || op == TOK_MOD_EQ {
+                                let (res, afl) = cc_vm_checked_div_rem(mut vm, cur.ival, rv.ival, op == TOK_MOD_EQ)
+                                if afl != CC_FLOW_NONE { return (res, afl) }
+                                let _ = locals.insert(lid, res)
+                            }
                         }
                     }
                 }
@@ -3440,7 +3973,7 @@ fn cc_vm_eval_block(
     return (cc_val_void(), CC_FLOW_NONE)
 }
 
-fn cc_vm_call_fn(db: QueryDb, mut idx: CcIndex, hir: TypedHir, mut vm: CcVm, fn_def_id: i64, mut arg_vals: Vec[CcVal]) -> CcVal {
+fn cc_vm_call_fn(db: QueryDb, mut idx: CcIndex, hir: TypedHir, mut vm: CcVm, fn_def_id: i64, mut arg_vals: DomainVec[CcVal]) -> CcVal {
     if vm.depth > 64 {
         vm.aborted = true
         vm.abort_reason = "@comptime_check `" + vm.checker_id + "` exceeded maximum call depth (64)"
@@ -3448,12 +3981,17 @@ fn cc_vm_call_fn(db: QueryDb, mut idx: CcIndex, hir: TypedHir, mut vm: CcVm, fn_
     }
     if fn_def_id < 0 || fn_def_id >= hir.funcs.len() { return cc_val_void() }
     let f = hir.funcs.index_get(fn_def_id)
+    if cc_i64(f.param_len) != arg_vals.len() {
+        vm.aborted = true
+        vm.abort_reason = "@comptime_check call argument count mismatch"
+        return cc_val_void()
+    }
     if f.body_id == HIR_NONE || cc_i64(f.body_id) >= hir.bodies.len() { return cc_val_void() }
     let body = hir.bodies.index_get(cc_i64(f.body_id))
 
     let mut frame = HashMap[i64, CcVal].new()
     let mut pi: i64 = 0
-    while pi < cc_i64(f.param_len) && pi < arg_vals.len() {
+    while pi < cc_i64(f.param_len) {
         let p_slot = cc_i64(f.param_start) + pi
         if p_slot >= 0 && p_slot < hir.params.len() {
             let p = hir.params.index_get(p_slot)
@@ -3469,7 +4007,21 @@ fn cc_vm_call_fn(db: QueryDb, mut idx: CcIndex, hir: TypedHir, mut vm: CcVm, fn_
 
 // ── Phase 4: Top-Level Tier-2 Entry Point ─────────────────────────────────────
 
-fn cc_checker_is_activated(mut idx: CcIndex, desc: CcCheckerDesc, mut toml_enabled: Vec[String]) -> bool {
+// Local subdirectories also receive ki_ names. Check the manifest boundary
+// before allowing them to use the legacy annotation and [checks] triggers.
+fn cc_external_checker(db: QueryDb, desc: CcCheckerDesc, project: String, entry_dir: String, deps: DomainVec[LockedDependency]) -> bool {
+    if scan_owner(desc.span.file, deps).is_some() { return true }
+    let name = db.pkgs.index_get(desc.pkg_id).pkg_name
+    if starts_with(name, "std.check.") { return false }
+    let owner = scan_find_project_root(desc.span.file)
+    if owner != project { return true }
+    if project != "" { return false }
+    // Without a manifest only sources under the resolved entry directory are local.
+    let source = scan_normalize_path(unsafe { keel_rt_host_realpath(desc.span.file) })
+    return entry_dir == "" || source == "" || !starts_with(source, entry_dir)
+}
+
+fn cc_checker_is_activated(mut idx: CcIndex, desc: CcCheckerDesc, mut toml_enabled: DomainVec[String]) -> bool {
     // G4: Explicit activation only.
     if cc_vec_str_contains(mut toml_enabled, desc.checker_id) {
         return true
@@ -3511,12 +4063,12 @@ fn cc_format_diag(d: CcDiag) -> String {
     return out
 }
 
-pub fn run_comptime_checks(db: QueryDb, input_path: String) -> ComptimeCheckReport {
-    return run_comptime_checks_inner(db, input_path, false)
+pub fn run_comptime_checks(db: QueryDb, input_path: String, deps: DomainVec[LockedDependency]) -> ComptimeCheckReport {
+    return run_comptime_checks_inner(db, input_path, deps, false)
 }
 
-pub fn run_comptime_check_sandbox_audit(db: QueryDb, input_path: String) -> ComptimeCheckReport {
-    return run_comptime_checks_inner(db, input_path, true)
+pub fn run_comptime_check_sandbox_audit(db: QueryDb, input_path: String, deps: DomainVec[LockedDependency]) -> ComptimeCheckReport {
+    return run_comptime_checks_inner(db, input_path, deps, true)
 }
 
 fn cc_record_status(mut report: ComptimeCheckReport, id: String, kind: String, reason: String, emit_note: bool) -> void {
@@ -3553,7 +4105,7 @@ fn cc_resolve_diag_pkg_and_span(db: QueryDb, sp: CcSpan, fallback_pkg_id: i64) -
         tok_end: sp.raw.tok_end,
         file_id: cc_u16(if fid >= 0 { fid } else { 0 }),
         col: sp.raw.col,
-        line: sp.raw.line,
+        line: sp.raw.line
     }
     let mut target_pkg_id: i64 = -1
     if fid >= 0 {
@@ -3593,11 +4145,48 @@ fn cc_first_user_pkg_id(db: QueryDb) -> i64 {
     return -1
 }
 
-fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool) -> ComptimeCheckReport {
+fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[LockedDependency], sandbox_only: bool) -> ComptimeCheckReport {
     let mut report = empty_comptime_check_report()
 
+    let project = scan_find_project_root(input_path)
+    let entry = scan_normalize_path(unsafe { keel_rt_host_realpath(input_path) })
+    let dir = if entry == "" || scan_dir_exists(entry) { entry } else { cc_dir_of(entry) }
+    let entry_dir = if dir == "" || ends_with(dir, "/") { dir } else { dir + "/" }
     let mut toml_enabled = cc_read_enabled_checks_from_toml(input_path)
     let mut idx = cc_build_index(db)
+    let mut pins = DomainVec[CcRulePin].new()
+    let config_error = cc_load_pins(project, mut pins)
+    if config_error != "" {
+        cc_pin_failure(db, mut report, "checks.rules", config_error, false)
+        return report
+    }
+    // Resolve even when no checker was discovered. A missing required
+    // artifact must never become a successful empty check.
+    let mut selected = Vec[i64].new()
+    for pi in 0..pins.len() {
+        let pin = pins.index_get(pi)
+        let mut found: i64 = -1
+        if pin.policy != "disabled" {
+            let mut reason = "missing rule artifact or locked package identity mismatch"
+            for ki in 0..idx.checkers.len() {
+                let candidate = idx.checkers.index_get(ki)
+                if cc_pin_matches(db, candidate, deps, pin) {
+                    if candidate.fact_version != pin.facts || candidate.rule_version != "v1" {
+                        reason = "incompatible checker fact version or rule interface version"
+                        break
+                    }
+                    found = ki
+                    break
+                }
+            }
+            if found < 0 {
+                cc_pin_failure(db, mut report, pin.id, reason, pin.policy == "advisory")
+            }
+        } else {
+            cc_record_status(mut report, pin.id, "DISABLED", "disabled by project", true)
+        }
+        selected.push(found)
+    }
     if idx.checkers.len() == 0 && toml_enabled.len() == 0 {
         return report
     }
@@ -3612,7 +4201,8 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
             let mut found = false
             let mut ki: i64 = 0
             while ki < idx.checkers.len() {
-                if idx.checkers.index_get(ki).checker_id == req_id {
+                let candidate = idx.checkers.index_get(ki)
+                if candidate.checker_id == req_id && !cc_external_checker(db, candidate, project, entry_dir, deps) {
                     found = true
                     break
                 }
@@ -3626,7 +4216,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
                     file_id: 0,
                     line: 1,
                     col: 1,
-                    raw: AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 1, line: 1 },
+                    raw: AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 1, line: 1 }
                 }
                 let d = CcDiag {
                     severity: 1,
@@ -3635,7 +4225,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
                     msg: reason + " (status: UNKNOWN)",
                     notes_text: "status: UNKNOWN (no @comptime_check with id `" + req_id + "` was found in local or imported packages)",
                     span: sp,
-                    pkg_id: diag_pkg_id,
+                    pkg_id: diag_pkg_id
                 }
                 report.error_count += 1
                 report.formatted_lines.push(cc_format_diag(d))
@@ -3661,18 +4251,51 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
         let desc = idx.checkers.index_get(ci)
         ci += 1
 
-        // G4: Skip unactivated checkers (no silent global pollution), recording visible NOT_CHECKED status.
-        if !cc_checker_is_activated(mut idx, desc, mut toml_enabled) {
+        let mut advisory = false
+        let mut budget = desc.budget
+        if cc_external_checker(db, desc, project, entry_dir, deps) {
+            let mut granted = false
+            let mut configured = false
+            for pi in 0..pins.len() {
+                let pin = pins.index_get(pi)
+                if pin.id == desc.checker_id { configured = true }
+                if selected.index_get(pi) != ci - 1 { continue }
+                granted = true
+                advisory = pin.policy == "advisory"
+                if pin.budget < budget { budget = pin.budget }
+            }
+            if !granted {
+                if !configured {
+                    let instance = db.pkgs.index_get(desc.pkg_id).pkg_name
+                    cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "third-party rule requires a project pin for " + instance, true)
+                }
+                continue
+            }
+        } else if !cc_checker_is_activated(mut idx, desc, mut toml_enabled) {
             cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "not activated by user annotation or kova.toml [checks]", true)
             continue
         }
 
+        if desc.fact_version != "v1" || desc.rule_version != "v1" {
+            cc_pin_failure(db, mut report, desc.checker_id, "incompatible checker fact version or rule interface version", advisory)
+            continue
+        }
         let he = db.pkg_hirs.index_get(desc.pkg_id)
         if !he.has_hir || desc.fn_def_id < 0 || desc.fn_def_id >= he.hir.funcs.len() {
-            cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "checker HIR body unavailable", true)
+            cc_pin_failure(db, mut report, desc.checker_id, "checker HIR body unavailable", advisory)
             continue
         }
         let f = he.hir.funcs.index_get(desc.fn_def_id)
+
+        if f.body_id == HIR_NONE || cc_i64(f.body_id) >= he.hir.bodies.len() {
+            cc_pin_failure(db, mut report, desc.checker_id, "checker HIR body unavailable", advisory)
+            continue
+        }
+
+        if f.param_len != 1 {
+            cc_pin_failure(db, mut report, desc.checker_id, "checker requires exactly one AnalysisCtx parameter", advisory)
+            continue
+        }
 
         // G2: Mandatory `@pure` + `@no_io` sandbox check.
         if !desc.has_pure || !desc.has_no_io {
@@ -3685,7 +4308,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
                 msg: reason,
                 notes_text: "help: annotate `@comptime_check` function `" + desc.fn_name + "` with both `@pure` and `@no_io`",
                 span: desc.span,
-                pkg_id: desc.pkg_id,
+                pkg_id: desc.pkg_id
             }
             report.error_count += 1
             report.formatted_lines.push(cc_format_diag(d))
@@ -3694,7 +4317,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
         }
 
         if f.body_id != HIR_NONE && cc_i64(f.body_id) < he.hir.bodies.len() {
-            let audit_err = cc_static_sandbox_audit_body(db, desc.pkg_id, desc.fn_def_id)
+            let audit_err = cc_static_sandbox_audit_body(db, mut idx, desc.pkg_id, desc.fn_def_id)
             if audit_err != "" {
                 cc_record_status(mut report, desc.checker_id, "SANDBOX_VIOLATION", audit_err, false)
                 let d = CcDiag {
@@ -3704,7 +4327,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
                     msg: audit_err,
                     notes_text: "guardrail: G2 @pure @no_io deterministic sandbox forbids I/O, extern, and unsafe operations",
                     span: desc.span,
-                    pkg_id: desc.pkg_id,
+                    pkg_id: desc.pkg_id
                 }
                 report.error_count += 1
                 report.formatted_lines.push(cc_format_diag(d))
@@ -3718,7 +4341,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
             continue
         }
 
-        let effective_budget = if env_budget > 0 && env_budget < desc.budget { env_budget } else { desc.budget }
+        let effective_budget = if env_budget > 0 && env_budget < budget { env_budget } else { budget }
         let mut vm = CcVm {
             checker_id: desc.checker_id,
             checker_pkg_id: desc.pkg_id,
@@ -3729,15 +4352,15 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
             aborted: false,
             abort_reason: "",
             vec_count: 0,
-            vec_owners: Vec[i64].new(),
-            vec_elems: Vec[CcVal].new(),
-            objs: Vec[CcObj].new(),
-            obj_field_names: Vec[String].new(),
-            obj_field_vals: Vec[CcVal].new(),
-            diags: Vec[CcDiag].new(),
+            vec_owners: OwnedDomainVec[i64].new(),
+            vec_elems: OwnedDomainVec[CcVal].new(),
+            objs: OwnedDomainVec[CcObj].new(),
+            obj_field_names: OwnedDomainVec[String].new(),
+            obj_field_vals: OwnedDomainVec[CcVal].new(),
+            diags: OwnedDomainVec[CcDiag].new()
         }
 
-        let mut init_args = Vec[CcVal].new()
+        let mut init_args = DomainVec[CcVal].new()
         init_args.push(cc_val_ctx())
         report.executed_checkers += 1
         let _ = cc_vm_call_fn(db, mut idx, he.hir, mut vm, desc.fn_def_id, mut init_args)
@@ -3753,7 +4376,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
                 msg: vm.abort_reason,
                 notes_text: "status: " + st_kind + "\nguardrail: G2 hard step budget prevents non-terminating @comptime_check extensions",
                 span: desc.span,
-                pkg_id: desc.pkg_id,
+                pkg_id: desc.pkg_id
             }
             report.error_count += 1
             report.formatted_lines.push(cc_format_diag(d))
@@ -3764,7 +4387,8 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
 
         let mut di: i64 = 0
         while di < vm.diags.len() {
-            let d = vm.diags.index_get(di)
+            let mut d = vm.diags.index_get(di)
+            if advisory { d.severity = 2 }
             if d.severity == 1 { report.error_count += 1 }
             else { report.warn_count += 1 }
             report.formatted_lines.push(cc_format_diag(d))

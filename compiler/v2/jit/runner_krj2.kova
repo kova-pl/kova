@@ -1,0 +1,746 @@
+//! Pre-Warmed Clean Runner (`KRJ2`) wire protocol matching SDD-06 §5.7 exactly
+//! and lifecycle state machine (`Prewarming -> Ready -> Loading -> Running ->
+//! TaintRecycle -> Reaped`).
+//! Every ordinary `kova run` / `kova test` claims an unexecuted clean generation
+//! so globals, TLS, and heap state can never leak across runs (SDD-06 §5.1–§5.9).
+package v2_jit
+
+import std.collections.{Vec}
+import std.bytes.{from_utf8}
+import ctj2_types.{
+    crc32_ieee,
+    digest256_copy_into,
+    digest256_read_from,
+    has_embedded_nul,
+    le_push_i32,
+    le_push_u16,
+    le_push_u32,
+    le_push_u64,
+    le_read_i32,
+    le_read_u16,
+    le_read_u32,
+    le_read_u64,
+    push_bytes_lp,
+    push_string_lp,
+}
+
+pub const KRJ2_VERSION_MAJOR: u16 = 2
+pub const KRJ2_HEADER_BYTES: i64 = 40
+pub const KRJ2_TRAILER_BYTES: i64 = 4
+pub const KRJ2_MAX_FRAME_BYTES: i64 = 4194304
+pub const KRJ2_MAX_PAYLOAD_BYTES: i64 = 4194260
+pub const KRJ2_MAX_CONTEXT_BYTES: i64 = 1048576 // 1 MiB combined args+env+cwd
+
+// Exact SDD-06 §5.7 KRJ2 opcode registry.
+pub const KRJ2_OP_HELLO: u8 = 0x01
+pub const KRJ2_OP_PREPARE: u8 = 0x02
+pub const KRJ2_OP_NEED_GRAPH: u8 = 0x03
+pub const KRJ2_OP_GRAPH_CHUNK: u8 = 0x04
+pub const KRJ2_OP_PREPARED: u8 = 0x05
+pub const KRJ2_OP_EXEC_COMMIT: u8 = 0x06
+pub const KRJ2_OP_STARTED: u8 = 0x07
+pub const KRJ2_OP_OUTPUT: u8 = 0x08
+pub const KRJ2_OP_TEST_EVENT: u8 = 0x09
+pub const KRJ2_OP_EXIT: u8 = 0x0A
+pub const KRJ2_OP_CANCEL: u8 = 0x0B
+pub const KRJ2_OP_SHUTDOWN: u8 = 0x0C
+pub const KRJ2_OP_STATS: u8 = 0x0D
+
+pub const KRJ2_FLAG_REPLY: u8 = 0x01
+pub const KRJ2_FLAG_FINAL: u8 = 0x02
+pub const KRJ2_FLAG_VALID_MASK: u8 = 0x03
+
+pub enum Krj2Error {
+    Truncated,
+    TrailingBytes,
+    BadMagic,
+    VersionMismatch,
+    UnknownOpcode,
+    ReservedFlags,
+    PayloadTooLarge,
+    ChecksumMismatch,
+    InvalidHeaderId,
+    EmbeddedNul,
+    InvalidUtf8,
+    ContextTooLarge,
+    InvalidPayload,
+    InvalidTransition,
+    GenerationTainted,
+    NoCleanSpare,
+}
+
+pub fn krj2_opcode_valid(op: u8) -> bool {
+    return op >= KRJ2_OP_HELLO && op <= KRJ2_OP_STATS
+}
+
+pub struct Krj2Header {
+    pub major: u16,
+    pub opcode: u8,
+    pub flags: u8,
+    pub payload_len: u32,
+    pub sequence: u32,
+    pub session_id: u64,
+    pub generation: u64,
+    pub request_id: u64,
+}
+
+pub struct Krj2Frame {
+    pub header: Krj2Header,
+    pub payload: Vec[u8],
+}
+
+pub fn krj2_encode_frame(header: Krj2Header, payload: Vec[u8]) -> Result[Vec[u8], Krj2Error] {
+    if header.major != KRJ2_VERSION_MAJOR { return Err(Krj2Error.VersionMismatch) }
+    if !krj2_opcode_valid(header.opcode) { return Err(Krj2Error.UnknownOpcode) }
+    if (header.flags & (0xFF ^ KRJ2_FLAG_VALID_MASK)) != 0 { return Err(Krj2Error.ReservedFlags) }
+    if header.sequence == 0 || header.session_id == 0 || header.generation == 0 {
+        return Err(Krj2Error.InvalidHeaderId)
+    }
+    let plen = payload.len()
+    if plen > KRJ2_MAX_PAYLOAD_BYTES { return Err(Krj2Error.PayloadTooLarge) }
+    let mut out = Vec[u8].with_capacity(KRJ2_HEADER_BYTES + plen + KRJ2_TRAILER_BYTES)
+    // Exact ASCII magic "KRJ2" = [0x4B, 0x52, 0x4A, 0x32]
+    out.push(0x4B)
+    out.push(0x52)
+    out.push(0x4A)
+    out.push(0x32)
+    le_push_u16(out, header.major)
+    out.push(header.opcode)
+    out.push(header.flags)
+    le_push_u32(out, builtin.lossy_to[u32](plen))
+    le_push_u32(out, header.sequence)
+    le_push_u64(out, header.session_id)
+    le_push_u64(out, header.generation)
+    le_push_u64(out, header.request_id)
+    let mut i: i64 = 0
+    while i < plen { out.push(payload[i]); i += 1 }
+    let sum = crc32_ieee(out.as_slice())
+    le_push_u32(out, sum)
+    return Ok(out)
+}
+
+pub fn krj2_decode_frame(buf: Vec[u8]) -> Result[Krj2Frame, Krj2Error] {
+    let total = buf.len()
+    if total < KRJ2_HEADER_BYTES + KRJ2_TRAILER_BYTES { return Err(Krj2Error.Truncated) }
+    if total > KRJ2_MAX_FRAME_BYTES { return Err(Krj2Error.PayloadTooLarge) }
+    if buf[0] != 0x4B || buf[1] != 0x52 || buf[2] != 0x4A || buf[3] != 0x32 {
+        return Err(Krj2Error.BadMagic)
+    }
+    let major = le_read_u16(buf, 4)
+    if major != KRJ2_VERSION_MAJOR { return Err(Krj2Error.VersionMismatch) }
+    let op = buf[6]
+    if !krj2_opcode_valid(op) { return Err(Krj2Error.UnknownOpcode) }
+    let flags = buf[7]
+    if (flags & (0xFF ^ KRJ2_FLAG_VALID_MASK)) != 0 { return Err(Krj2Error.ReservedFlags) }
+    let plen_u32 = le_read_u32(buf, 8)
+    let plen = builtin.to[i64](plen_u32)
+    if plen > KRJ2_MAX_PAYLOAD_BYTES { return Err(Krj2Error.PayloadTooLarge) }
+    let expected = KRJ2_HEADER_BYTES + plen + KRJ2_TRAILER_BYTES
+    if total < expected { return Err(Krj2Error.Truncated) }
+    if total > expected { return Err(Krj2Error.TrailingBytes) }
+    let seq = le_read_u32(buf, 12)
+    let sid = le_read_u64(buf, 16)
+    let gen = le_read_u64(buf, 24)
+    let rid = le_read_u64(buf, 32)
+    if seq == 0 || sid == 0 || gen == 0 { return Err(Krj2Error.InvalidHeaderId) }
+    let body_end = KRJ2_HEADER_BYTES + plen
+    if le_read_u32(buf, body_end) != crc32_ieee(buf.as_slice()[0..body_end]) {
+        return Err(Krj2Error.ChecksumMismatch)
+    }
+    let mut payload = Vec[u8].with_capacity(plen)
+    let mut i: i64 = 0
+    while i < plen { payload.push(buf[KRJ2_HEADER_BYTES + i]); i += 1 }
+    return Ok(Krj2Frame {
+        header: Krj2Header {
+            major: major,
+            opcode: op,
+            flags: flags,
+            payload_len: plen_u32,
+            sequence: seq,
+            session_id: sid,
+            generation: gen,
+            request_id: rid,
+        },
+        payload: payload,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Complete SDD-06 §5.7 KRJ2 typed payload codecs
+// ---------------------------------------------------------------------------
+// 0x01 HELLO: nonce[16], build:D, runtime:D, target:D, features:u64 (120B)
+pub struct Krj2Hello {
+    pub nonce: [16]u8,
+    pub build: Digest256,
+    pub runtime: Digest256,
+    pub target: Digest256,
+    pub features: u64,
+}
+
+pub fn krj2_encode_hello(h: Krj2Hello) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(120)
+    let mut i: i64 = 0
+    while i < 16 { out.push(h.nonce[i]); i += 1 }
+    digest256_copy_into(out, h.build)
+    digest256_copy_into(out, h.runtime)
+    digest256_copy_into(out, h.target)
+    le_push_u64(out, h.features)
+    return out
+}
+
+pub fn krj2_decode_hello(buf: Vec[u8]) -> Result[Krj2Hello, Krj2Error] {
+    if buf.len() != 120 { return Err(Krj2Error.InvalidPayload) }
+    let mut nonce: [16]u8 = [0; 16]
+    let mut i: i64 = 0
+    while i < 16 { nonce[i] = buf[i]; i += 1 }
+    return Ok(Krj2Hello {
+        nonce: nonce,
+        build: digest256_read_from(buf, 16),
+        runtime: digest256_read_from(buf, 48),
+        target: digest256_read_from(buf, 80),
+        features: le_read_u64(buf, 112),
+    })
+}
+
+// 0x02 PREPARE: plan:D, runtime:D, mode:u32, V<GraphRef>
+pub const KRJ2_GRAPH_REF_BYTES: i64 = 76 // 32 + 32 + 8 + 4
+
+pub struct Krj2GraphRef {
+    pub cgu_key: Digest256,
+    pub graph_digest: Digest256,
+    pub bytes: u64,
+    pub flags: u32,
+}
+
+pub struct Krj2Prepare {
+    pub plan: Digest256,
+    pub runtime: Digest256,
+    pub mode: u32,
+    pub graphs: Vec[Krj2GraphRef],
+}
+
+pub fn krj2_encode_prepare(p: Krj2Prepare) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(72 + p.graphs.len() * KRJ2_GRAPH_REF_BYTES)
+    digest256_copy_into(out, p.plan)
+    digest256_copy_into(out, p.runtime)
+    le_push_u32(out, p.mode)
+    le_push_u32(out, builtin.lossy_to[u32](p.graphs.len()))
+    let mut i: i64 = 0
+    while i < p.graphs.len() {
+        digest256_copy_into(out, p.graphs[i].cgu_key)
+        digest256_copy_into(out, p.graphs[i].graph_digest)
+        le_push_u64(out, p.graphs[i].bytes)
+        le_push_u32(out, p.graphs[i].flags)
+        i += 1
+    }
+    return out
+}
+
+pub fn krj2_decode_prepare(buf: Vec[u8]) -> Result[Krj2Prepare, Krj2Error] {
+    if buf.len() < 72 { return Err(Krj2Error.Truncated) }
+    let count = builtin.to[i64](le_read_u32(buf, 68))
+    if count > (buf.len() - 72) / KRJ2_GRAPH_REF_BYTES { return Err(Krj2Error.Truncated) }
+    if 72 + count * KRJ2_GRAPH_REF_BYTES != buf.len() { return Err(Krj2Error.TrailingBytes) }
+    let mut graphs = Vec[Krj2GraphRef].with_capacity(count)
+    let mut off: i64 = 72
+    let mut i: i64 = 0
+    while i < count {
+        graphs.push(Krj2GraphRef {
+            cgu_key: digest256_read_from(buf, off),
+            graph_digest: digest256_read_from(buf, off + 32),
+            bytes: le_read_u64(buf, off + 64),
+            flags: le_read_u32(buf, off + 72),
+        })
+        off += KRJ2_GRAPH_REF_BYTES
+        i += 1
+    }
+    return Ok(Krj2Prepare {
+        plan: digest256_read_from(buf, 0),
+        runtime: digest256_read_from(buf, 32),
+        mode: le_read_u32(buf, 64),
+        graphs: graphs,
+    })
+}
+
+// 0x03 NEED_GRAPH: V<D>
+pub fn krj2_encode_need_graph(digests: Vec[Digest256]) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(4 + digests.len() * 32)
+    le_push_u32(out, builtin.lossy_to[u32](digests.len()))
+    let mut i: i64 = 0
+    while i < digests.len() {
+        digest256_copy_into(out, digests[i])
+        i += 1
+    }
+    return out
+}
+
+pub fn krj2_decode_need_graph(buf: Vec[u8]) -> Result[Vec[Digest256], Krj2Error] {
+    if buf.len() < 4 { return Err(Krj2Error.Truncated) }
+    let count = builtin.to[i64](le_read_u32(buf, 0))
+    if count > (buf.len() - 4) / 32 { return Err(Krj2Error.Truncated) }
+    if 4 + count * 32 != buf.len() { return Err(Krj2Error.TrailingBytes) }
+    let mut out = Vec[Digest256].with_capacity(count)
+    let mut i: i64 = 0
+    while i < count {
+        out.push(digest256_read_from(buf, 4 + i * 32))
+        i += 1
+    }
+    return Ok(out)
+}
+
+// 0x04 GRAPH_CHUNK: digest:D, total:u64, offset:u64, bytes:B
+pub struct Krj2GraphChunk {
+    pub graph_digest: Digest256,
+    pub total_bytes: u64,
+    pub chunk_offset: u64,
+    pub chunk_bytes: Vec[u8],
+}
+
+pub fn krj2_encode_graph_chunk(req: Krj2GraphChunk) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(52 + req.chunk_bytes.len())
+    digest256_copy_into(out, req.graph_digest)
+    le_push_u64(out, req.total_bytes)
+    le_push_u64(out, req.chunk_offset)
+    push_bytes_lp(out, req.chunk_bytes)
+    return out
+}
+
+pub fn krj2_decode_graph_chunk(buf: Vec[u8]) -> Result[Krj2GraphChunk, Krj2Error] {
+    if buf.len() < 52 { return Err(Krj2Error.Truncated) }
+    let clen = builtin.to[i64](le_read_u32(buf, 48))
+    if 52 + clen != buf.len() { return Err(Krj2Error.InvalidPayload) }
+    let total = le_read_u64(buf, 32)
+    let offset = le_read_u64(buf, 40)
+    if offset > total || builtin.lossy_to[u64](clen) > total - offset { return Err(Krj2Error.InvalidPayload) }
+    let mut chunk = Vec[u8].with_capacity(clen)
+    let mut i: i64 = 0
+    while i < clen { chunk.push(buf[52 + i]); i += 1 }
+    return Ok(Krj2GraphChunk {
+        graph_digest: digest256_read_from(buf, 0),
+        total_bytes: total,
+        chunk_offset: offset,
+        chunk_bytes: chunk,
+    })
+}
+
+// 0x05 PREPARED: status:u32, plan:D, rx_bytes:u64, rw_bytes:u64 (52B)
+pub struct Krj2Prepared {
+    pub status: u32,
+    pub plan: Digest256,
+    pub rx_bytes: u64,
+    pub rw_bytes: u64,
+}
+
+pub fn krj2_encode_prepared(p: Krj2Prepared) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(52)
+    le_push_u32(out, p.status)
+    digest256_copy_into(out, p.plan)
+    le_push_u64(out, p.rx_bytes)
+    le_push_u64(out, p.rw_bytes)
+    return out
+}
+
+pub fn krj2_decode_prepared(buf: Vec[u8]) -> Result[Krj2Prepared, Krj2Error] {
+    if buf.len() != 52 { return Err(Krj2Error.InvalidPayload) }
+    return Ok(Krj2Prepared {
+        status: le_read_u32(buf, 0),
+        plan: digest256_read_from(buf, 4),
+        rx_bytes: le_read_u64(buf, 36),
+        rw_bytes: le_read_u64(buf, 44),
+    })
+}
+
+// 0x06 EXEC_COMMIT: request:u64, mode:u32, entry:D, seed:u64, timeout_ms:u32, cwd:UTF8, args:B
+pub struct Krj2ExecCommit {
+    pub request_id: u64,
+    pub mode: u32, // 0 = CleanRun, 1 = CleanTest, 2 = LiveReload
+    pub entry_symbol: Digest256,
+    pub seed: u64,
+    pub timeout_ms: u32,
+    pub cwd: String,
+    pub args_bytes: Vec[u8],
+}
+
+pub fn krj2_encode_exec_commit(req: Krj2ExecCommit) -> Result[Vec[u8], Krj2Error] {
+    if has_embedded_nul(req.cwd) { return Err(Krj2Error.EmbeddedNul) }
+    let ctx_len = req.cwd.as_bytes().len() + req.args_bytes.len()
+    if ctx_len > KRJ2_MAX_CONTEXT_BYTES { return Err(Krj2Error.ContextTooLarge) }
+    let mut out = Vec[u8].with_capacity(64 + ctx_len)
+    le_push_u64(out, req.request_id)
+    le_push_u32(out, req.mode)
+    digest256_copy_into(out, req.entry_symbol)
+    le_push_u64(out, req.seed)
+    le_push_u32(out, req.timeout_ms)
+    push_string_lp(out, req.cwd)
+    push_bytes_lp(out, req.args_bytes)
+    return Ok(out)
+}
+
+pub fn krj2_decode_exec_commit(buf: Vec[u8]) -> Result[Krj2ExecCommit, Krj2Error] {
+    if buf.len() < 64 { return Err(Krj2Error.Truncated) }
+    let cwd_len = builtin.to[i64](le_read_u32(buf, 56))
+    let cwd_start: i64 = 60
+    if cwd_start + cwd_len + 4 > buf.len() { return Err(Krj2Error.Truncated) }
+    let mut i: i64 = 0
+    while i < cwd_len {
+        if buf[cwd_start + i] == 0 { return Err(Krj2Error.EmbeddedNul) }
+        i += 1
+    }
+    let cwd_str = from_utf8(buf.as_slice()[cwd_start..(cwd_start + cwd_len)]) catch {
+        return Err(Krj2Error.InvalidUtf8)
+    }
+    let args_off = cwd_start + cwd_len
+    let args_len = builtin.to[i64](le_read_u32(buf, args_off))
+    if args_off + 4 + args_len != buf.len() { return Err(Krj2Error.InvalidPayload) }
+    if cwd_len + args_len > KRJ2_MAX_CONTEXT_BYTES { return Err(Krj2Error.ContextTooLarge) }
+    let mut args = Vec[u8].with_capacity(args_len)
+    let mut j: i64 = 0
+    while j < args_len { args.push(buf[args_off + 4 + j]); j += 1 }
+    return Ok(Krj2ExecCommit {
+        request_id: le_read_u64(buf, 0),
+        mode: le_read_u32(buf, 8),
+        entry_symbol: digest256_read_from(buf, 12),
+        seed: le_read_u64(buf, 44),
+        timeout_ms: le_read_u32(buf, 52),
+        cwd: cwd_str,
+        args_bytes: args,
+    })
+}
+
+// 0x07 STARTED: request:u64, generation:u64, entry_ns:u64 (24B)
+pub struct Krj2Started {
+    pub request_id: u64,
+    pub generation: u64,
+    pub entry_ns: u64,
+}
+
+pub fn krj2_encode_started(s: Krj2Started) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(24)
+    le_push_u64(out, s.request_id)
+    le_push_u64(out, s.generation)
+    le_push_u64(out, s.entry_ns)
+    return out
+}
+
+pub fn krj2_decode_started(buf: Vec[u8]) -> Result[Krj2Started, Krj2Error] {
+    if buf.len() != 24 { return Err(Krj2Error.InvalidPayload) }
+    return Ok(Krj2Started {
+        request_id: le_read_u64(buf, 0),
+        generation: le_read_u64(buf, 8),
+        entry_ns: le_read_u64(buf, 16),
+    })
+}
+
+// 0x08 OUTPUT: stream:u8, reserved[3], bytes:B
+pub struct Krj2Output {
+    pub stream: u8, // 1=stdout, 2=stderr
+    pub bytes: Vec[u8],
+}
+
+pub fn krj2_encode_output(o: Krj2Output) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(8 + o.bytes.len())
+    out.push(o.stream)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    push_bytes_lp(out, o.bytes)
+    return out
+}
+
+pub fn krj2_decode_output(buf: Vec[u8]) -> Result[Krj2Output, Krj2Error] {
+    if buf.len() < 8 { return Err(Krj2Error.Truncated) }
+    let blen = builtin.to[i64](le_read_u32(buf, 4))
+    if 8 + blen != buf.len() { return Err(Krj2Error.InvalidPayload) }
+    let mut bytes = Vec[u8].with_capacity(blen)
+    let mut i: i64 = 0
+    while i < blen { bytes.push(buf[8 + i]); i += 1 }
+    return Ok(Krj2Output { stream: buf[0], bytes: bytes })
+}
+
+// 0x09 TEST_EVENT: test:D, event:u16, flags:u16, duration_ns:u64, detail:B
+pub struct Krj2TestEvent {
+    pub test_id: Digest256,
+    pub event: u16, // 0=start, 1=pass, 2=fail, 3=skip
+    pub flags: u16,
+    pub duration_ns: u64,
+    pub detail: Vec[u8],
+}
+
+pub fn krj2_encode_test_event(ev: Krj2TestEvent) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(48 + ev.detail.len())
+    digest256_copy_into(out, ev.test_id)
+    le_push_u16(out, ev.event)
+    le_push_u16(out, ev.flags)
+    le_push_u64(out, ev.duration_ns)
+    push_bytes_lp(out, ev.detail)
+    return out
+}
+
+pub fn krj2_decode_test_event(buf: Vec[u8]) -> Result[Krj2TestEvent, Krj2Error] {
+    if buf.len() < 48 { return Err(Krj2Error.Truncated) }
+    let dlen = builtin.to[i64](le_read_u32(buf, 44))
+    if 48 + dlen != buf.len() { return Err(Krj2Error.InvalidPayload) }
+    let mut detail = Vec[u8].with_capacity(dlen)
+    let mut i: i64 = 0
+    while i < dlen { detail.push(buf[48 + i]); i += 1 }
+    return Ok(Krj2TestEvent {
+        test_id: digest256_read_from(buf, 0),
+        event: le_read_u16(buf, 32),
+        flags: le_read_u16(buf, 34),
+        duration_ns: le_read_u64(buf, 36),
+        detail: detail,
+    })
+}
+
+// 0x0A EXIT: code:i32, signal:u32, duration_ns:u64, summary:B
+pub struct Krj2ExitStatus {
+    pub exit_code: i32,
+    pub signal: u32,
+    pub duration_ns: u64,
+    pub summary: Vec[u8],
+}
+
+pub fn krj2_encode_exit_status(es: Krj2ExitStatus) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(20 + es.summary.len())
+    le_push_i32(out, es.exit_code)
+    le_push_u32(out, es.signal)
+    le_push_u64(out, es.duration_ns)
+    push_bytes_lp(out, es.summary)
+    return out
+}
+
+pub fn krj2_decode_exit_status(buf: Vec[u8]) -> Result[Krj2ExitStatus, Krj2Error] {
+    if buf.len() < 20 { return Err(Krj2Error.Truncated) }
+    let slen = builtin.to[i64](le_read_u32(buf, 16))
+    if 20 + slen != buf.len() { return Err(Krj2Error.InvalidPayload) }
+    let mut summary = Vec[u8].with_capacity(slen)
+    let mut i: i64 = 0
+    while i < slen { summary.push(buf[20 + i]); i += 1 }
+    return Ok(Krj2ExitStatus {
+        exit_code: le_read_i32(buf, 0),
+        signal: le_read_u32(buf, 4),
+        duration_ns: le_read_u64(buf, 8),
+        summary: summary,
+    })
+}
+
+// 0x0B CANCEL: reason:u32, grace_ms:u32 (8B)
+pub struct Krj2Cancel {
+    pub reason: u32,
+    pub grace_ms: u32,
+}
+
+pub fn krj2_encode_cancel(c: Krj2Cancel) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(8)
+    le_push_u32(out, c.reason)
+    le_push_u32(out, c.grace_ms)
+    return out
+}
+
+pub fn krj2_decode_cancel(buf: Vec[u8]) -> Result[Krj2Cancel, Krj2Error] {
+    if buf.len() != 8 { return Err(Krj2Error.InvalidPayload) }
+    return Ok(Krj2Cancel { reason: le_read_u32(buf, 0), grace_ms: le_read_u32(buf, 4) })
+}
+
+// 0x0C SHUTDOWN: grace_ms:u32 (4B)
+pub struct Krj2Shutdown {
+    pub grace_ms: u32,
+}
+
+pub fn krj2_encode_shutdown(s: Krj2Shutdown) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(4)
+    le_push_u32(out, s.grace_ms)
+    return out
+}
+
+pub fn krj2_decode_shutdown(buf: Vec[u8]) -> Result[Krj2Shutdown, Krj2Error] {
+    if buf.len() != 4 { return Err(Krj2Error.InvalidPayload) }
+    return Ok(Krj2Shutdown { grace_ms: le_read_u32(buf, 0) })
+}
+
+// 0x0D STATS: epoch:u64, rx_bytes:u64, rw_bytes:u64, state:u32 (28B)
+pub struct Krj2Stats {
+    pub epoch: u64,
+    pub rx_bytes: u64,
+    pub rw_bytes: u64,
+    pub state: u32,
+}
+
+pub fn krj2_encode_stats(s: Krj2Stats) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(28)
+    le_push_u64(out, s.epoch)
+    le_push_u64(out, s.rx_bytes)
+    le_push_u64(out, s.rw_bytes)
+    le_push_u32(out, s.state)
+    return out
+}
+
+pub fn krj2_decode_stats(buf: Vec[u8]) -> Result[Krj2Stats, Krj2Error] {
+    if buf.len() != 28 { return Err(Krj2Error.InvalidPayload) }
+    return Ok(Krj2Stats {
+        epoch: le_read_u64(buf, 0),
+        rx_bytes: le_read_u64(buf, 8),
+        rw_bytes: le_read_u64(buf, 16),
+        state: le_read_u32(buf, 24),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Clean Runner State Machine:
+//   Prewarming -> Ready -> Loading -> Running -> TaintRecycle -> Reaped
+// ---------------------------------------------------------------------------
+pub enum RunnerState {
+    Prewarming,
+    Ready,
+    Loading,
+    Running,
+    TaintRecycle,
+    Reaped,
+}
+
+pub fn runner_state_id(st: RunnerState) -> u32 {
+    return match st {
+        RunnerState.Prewarming => 0,
+        RunnerState.Ready => 1,
+        RunnerState.Loading => 2,
+        RunnerState.Running => 3,
+        RunnerState.TaintRecycle => 4,
+        RunnerState.Reaped => 5,
+    }
+}
+
+/// Process-local mutable state isolated per Runner generation.
+/// Resetting is ONLY possible by discarding this generation and claiming a fresh one.
+pub struct RunnerGeneration {
+    pub generation_id: u64,
+    pub state: RunnerState,
+    pub tainted: bool,
+    pub loaded_graphs: u32,
+    pub global_slot: i64,
+    pub tls_slot: i64,
+    pub heap_alloc_count: u64,
+    pub last_exit_code: i32,
+}
+
+impl RunnerGeneration {
+    pub fn prewarm_new(generation_id: u64) -> RunnerGeneration {
+        return RunnerGeneration {
+            generation_id: generation_id,
+            state: RunnerState.Prewarming,
+            tainted: false,
+            loaded_graphs: 0,
+            global_slot: 0,
+            tls_slot: 0,
+            heap_alloc_count: 0,
+            last_exit_code: 0,
+        }
+    }
+
+    pub fn mark_ready(mut self) -> Result[void, Krj2Error] {
+        if self.tainted { return Err(Krj2Error.GenerationTainted) }
+        match self.state {
+            RunnerState.Prewarming => {},
+            _ => { return Err(Krj2Error.InvalidTransition) },
+        }
+        self.state = RunnerState.Ready
+        return Ok(())
+    }
+
+    pub fn begin_load(mut self) -> Result[void, Krj2Error] {
+        if self.tainted { return Err(Krj2Error.GenerationTainted) }
+        match self.state {
+            RunnerState.Ready => {},
+            _ => { return Err(Krj2Error.InvalidTransition) },
+        }
+        self.state = RunnerState.Loading
+        return Ok(())
+    }
+
+    pub fn load_graph(mut self) -> Result[void, Krj2Error] {
+        if self.tainted { return Err(Krj2Error.GenerationTainted) }
+        match self.state {
+            RunnerState.Loading => {},
+            _ => { return Err(Krj2Error.InvalidTransition) },
+        }
+        self.loaded_graphs += 1
+        return Ok(())
+    }
+
+    /// Irreversible `EXEC_COMMIT`: once entered, `tainted` stays true permanently.
+    pub fn commit_run(mut self) -> Result[void, Krj2Error] {
+        if self.tainted { return Err(Krj2Error.GenerationTainted) }
+        match self.state {
+            RunnerState.Loading => {},
+            _ => { return Err(Krj2Error.InvalidTransition) },
+        }
+        self.tainted = true
+        self.state = RunnerState.Running
+        return Ok(())
+    }
+
+    pub fn finish_run(mut self, exit_code: i32) -> Result[void, Krj2Error] {
+        match self.state {
+            RunnerState.Running => {},
+            _ => { return Err(Krj2Error.InvalidTransition) },
+        }
+        self.last_exit_code = exit_code
+        self.state = RunnerState.TaintRecycle
+        return Ok(())
+    }
+
+    pub fn reap(mut self) -> Result[void, Krj2Error] {
+        match self.state {
+            RunnerState.TaintRecycle => {},
+            RunnerState.Ready => {},
+            _ => { return Err(Krj2Error.InvalidTransition) },
+        }
+        self.state = RunnerState.Reaped
+        return Ok(())
+    }
+}
+
+/// Manages one active generation and one pre-warmed clean spare so every
+/// ordinary `kova run`/`kova test` receives an unexecuted pristine process.
+pub struct CleanRunnerPool {
+    pub next_generation: u64,
+    pub spare: Option[RunnerGeneration],
+    pub reaped_count: u64,
+    pub reused_executed_processes: u64, // invariant: MUST stay 0
+}
+
+impl CleanRunnerPool {
+    pub fn new() -> CleanRunnerPool {
+        let mut spare = RunnerGeneration.prewarm_new(1)
+        let _ = spare.mark_ready()
+        return CleanRunnerPool {
+            next_generation: 2,
+            spare: Some(spare),
+            reaped_count: 0,
+            reused_executed_processes: 0,
+        }
+    }
+
+    /// Claim the clean spare and immediately pre-warm a fresh successor spare.
+    pub fn claim_clean_generation(mut self) -> Result[RunnerGeneration, Krj2Error] {
+        let claimed = match self.spare {
+            Some(g) => g,
+            None => { return Err(Krj2Error.NoCleanSpare) },
+        }
+        if claimed.tainted {
+            self.reused_executed_processes += 1
+            return Err(Krj2Error.GenerationTainted)
+        }
+        let next_id = self.next_generation
+        self.next_generation += 1
+        let mut fresh = RunnerGeneration.prewarm_new(next_id)
+        let _ = fresh.mark_ready()
+        self.spare = Some(fresh)
+        return Ok(claimed)
+    }
+
+    pub fn recycle_and_reap(mut self, mut gen: RunnerGeneration) -> Result[void, Krj2Error] {
+        gen.reap()?
+        self.reaped_count += 1
+        return Ok(())
+    }
+}

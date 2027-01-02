@@ -1,0 +1,1129 @@
+//! SDD-02 Compiler v2 Five-Tier `MemManager`, `LedgerChargeGuard`, and Pressure Controller.
+//!
+//! Tiers:
+//!   - `T0_HostPermanent`: coordination, control structures, cleanup reserve, pressure signals
+//!   - `T1_SessionIntern`: structural `InternPool` segments and hash indices
+//!   - `T2_QuerySnapshot`: frozen published artifacts, immutable buffers, artifact mirror
+//!   - `T3_RequestEphemeral`: request and per-query execution scratch
+//!   - `T4_WorkerScratch`: worker-local reusable scratch slabs and pools
+//!
+//! Built directly on `std.mem.ledger.{MemLedger, LedgerQuota, LedgerErr}` and
+//! `std.mem.pinned_buffer.PinnedBuffer`.
+
+package compiler.v2.mem.ledger
+
+import rt.atomic.{atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
+import std.bytes.bytesize.{ByteSize}
+import std.internal.rt.{keel_resource_next_incarnation}
+import std.json.{JsonBuilder}
+import std.mem.ledger.{MemLedger, LedgerQuota, LedgerErr, LedgerStats, PressureLevel as StdPressureLevel}
+import std.mem.pinned_buffer.{PinnedBuffer}
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+
+pub const MIB_BYTES: i64 = 1048576
+pub const DEFAULT_ROOT_SOFT_BYTES: i64 = 402653184   // 384 MiB
+pub const DEFAULT_ROOT_HIGH_BYTES: i64 = 469762048   // 448 MiB
+pub const DEFAULT_ROOT_HARD_BYTES: i64 = 536870912   // 512 MiB
+pub const DEFAULT_CLEANUP_RESERVE_BYTES: i64 = 2097152 // 2 MiB
+pub const DEFAULT_SCRATCH_FIRST_CHUNK: i64 = 65536     // 64 KiB
+pub const DEFAULT_QUOTA_QUANTUM: i64 = 262144          // 256 KiB
+pub const DEFAULT_INTERN_SEGMENT_BYTES: i64 = 1048576  // 1 MiB
+pub const DEFAULT_MIRROR_SOFT_BYTES: i64 = 8388608     // 8 MiB
+pub const DEFAULT_MIRROR_HARD_BYTES: i64 = 16777216    // 16 MiB
+pub const DEFAULT_SNAPSHOT_BUDGET_BYTES: i64 = 201326592 // 192 MiB
+pub const MAX_I64_VALUE: i64 = 9223372036854775807
+
+// Signal table layout: 6 domains (0 = Root, 1 = T0, 2 = T1, 3 = T2, 4 = T3, 5 = T4).
+// Each domain occupies 8 u64 words (64 bytes, one hardware cache line).
+const SIGNAL_DOMAIN_COUNT: i64 = 6
+const SIGNAL_WORDS_PER_DOMAIN: i64 = 8
+const SIGNAL_TOTAL_WORDS: i64 = 48
+
+const SIG_REQUEST_SEQ: i64 = 0
+const SIG_LAST_NEEDED: i64 = 1
+const SIG_REJECT_COUNT: i64 = 2
+const SIG_PENDING: i64 = 3
+const SIG_ALLOC_OPS: i64 = 4
+const SIG_RELEASE_OPS: i64 = 5
+const SIG_PRESSURE_TRANSITIONS: i64 = 6
+const SIG_PEAK_USED: i64 = 7
+
+const DOMAIN_ROOT: i64 = 0
+const DOMAIN_T0: i64 = 1
+const DOMAIN_T1: i64 = 2
+const DOMAIN_T2: i64 = 3
+const DOMAIN_T3: i64 = 4
+const DOMAIN_T4: i64 = 5
+
+const U64_BYTES: i64 = 8
+
+// ── Public Enums & Config Structs ─────────────────────────────────────────────
+
+pub enum MemoryTier {
+    T0_HostPermanent,
+    T1_SessionIntern,
+    T2_QuerySnapshot,
+    T3_RequestEphemeral,
+    T4_WorkerScratch,
+}
+
+@derive(PartialEq, Eq)
+pub enum PressureLevel {
+    Normal,
+    Soft,
+    High,
+    Hard,
+}
+
+pub enum MemErr {
+    InvalidConfig,
+    InvalidLayout,
+    Overflow,
+    BudgetExceeded,
+    OutOfMemory,
+    CapacityExceeded,
+    StaleHandle,
+    GenerationMismatch,
+    InvalidPublication,
+    InvalidRange,
+    PressureBlocked,
+    Busy,
+    Closed,
+}
+
+@repr(.c)
+@derive(BitwiseCopy)
+pub struct TierLimit {
+    pub soft: i64,
+    pub high: i64,
+    pub hard: i64,
+}
+
+pub struct TierBudgetConfig {
+    pub root: TierLimit,
+    pub t0: TierLimit,
+    pub t1: TierLimit,
+    pub t2: TierLimit,
+    pub t3: TierLimit,
+    pub t4: TierLimit,
+
+    pub worker_count: u32,
+    pub max_query_depth: u32,
+
+    pub worker_scratch_soft: i64,
+    pub worker_scratch_hard: i64,
+    pub oversized_grant_max: i64,
+
+    pub scratch_first_chunk: i64,
+    pub quota_quantum: i64,
+
+    pub intern_segment_bytes: i64,
+    pub mirror_soft_bytes: i64,
+    pub mirror_hard_bytes: i64,
+
+    pub snapshot_budget_bytes: i64,
+    pub cleanup_reserve_bytes: i64,
+}
+
+pub struct PressureSignal {
+    pub request_seq: u64,
+    pub last_needed_bytes: u64,
+    pub reject_count: u64,
+    pub pending: bool,
+}
+
+pub struct TierTelemetry {
+    pub used_bytes: i64,
+    pub peak_bytes: i64,
+    pub soft_limit_bytes: i64,
+    pub high_limit_bytes: i64,
+    pub hard_limit_bytes: i64,
+    pub alloc_ops: u64,
+    pub release_ops: u64,
+    pub reject_ops: u64,
+    pub pressure_transitions: u64,
+    pub reclaim_calls: u64,
+    pub hard_rejects: u64,
+    pub soft_hits: u64,
+    pub level: PressureLevel,
+    pub signal: PressureSignal,
+}
+
+pub struct ReclaimReport {
+    pub before_bytes: i64,
+    pub after_bytes: i64,
+    pub mirror_evictions: u64,
+    pub query_evictions: u64,
+    pub released_frames: u64,
+    pub reclaimed_epochs: u64,
+    pub released_slabs: u64,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+@pure
+@no_alloc
+@no_suspend
+pub fn tier_domain_index(tier: MemoryTier) -> i64 {
+    return match tier {
+        .T0_HostPermanent => DOMAIN_T0,
+        .T1_SessionIntern => DOMAIN_T1,
+        .T2_QuerySnapshot => DOMAIN_T2,
+        .T3_RequestEphemeral => DOMAIN_T3,
+        .T4_WorkerScratch => DOMAIN_T4,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn tier_name(tier: MemoryTier) -> String {
+    return match tier {
+        .T0_HostPermanent => "T0_HostPermanent",
+        .T1_SessionIntern => "T1_SessionIntern",
+        .T2_QuerySnapshot => "T2_QuerySnapshot",
+        .T3_RequestEphemeral => "T3_RequestEphemeral",
+        .T4_WorkerScratch => "T4_WorkerScratch",
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pressure_rank(level: PressureLevel) -> i32 {
+    return match level {
+        .Normal => 0,
+        .Soft => 1,
+        .High => 2,
+        .Hard => 3,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn max_pressure(a: PressureLevel, b: PressureLevel) -> PressureLevel {
+    return if pressure_rank(a) >= pressure_rank(b) { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn classify_pressure(used: i64, limit: TierLimit, rejected: bool) -> PressureLevel {
+    if rejected || used >= limit.hard {
+        return PressureLevel.Hard
+    }
+    if used >= limit.high {
+        return PressureLevel.High
+    }
+    if used >= limit.soft {
+        return PressureLevel.Soft
+    }
+    return PressureLevel.Normal
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn hysteresis_margin(hard: i64) -> i64 {
+    return hard / 20 // 5% of hard limit
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn valid_tier_limit(limit: TierLimit) -> bool {
+    return limit.soft > 0 && limit.soft <= limit.high && limit.high <= limit.hard
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pressure_name(level: PressureLevel) -> String {
+    return match level {
+        .Normal => "normal",
+        .Soft => "soft",
+        .High => "high",
+        .Hard => "hard",
+    }
+}
+
+/// Build a validated five-tier `TierBudgetConfig` scaled to a daemon RSS cap.
+pub fn daemon_budget_config(max_rss_bytes: i64, worker_count: u32) -> TierBudgetConfig {
+    let min_cap: i64 = 67108864 // 64 MiB
+    let max_cap: i64 = 68719476736 // 64 GiB
+    let cap: i64 = if max_rss_bytes < min_cap {
+        min_cap
+    } else if max_rss_bytes > max_cap {
+        max_cap
+    } else {
+        max_rss_bytes
+    }
+    let workers: u32 = if worker_count == 0 { 1 } else { worker_count }
+    let t0_hard = cap / 10
+    let t1_hard = cap * 15 / 100
+    let t2_hard = cap * 45 / 100
+    let t3_hard = cap / 5
+    let t4_hard = cap / 10
+    let mirror_hard_raw = cap / 8
+    let mirror_hard = if mirror_hard_raw > 67108864 {
+        67108864
+    } else if mirror_hard_raw > t2_hard {
+        t2_hard
+    } else {
+        mirror_hard_raw
+    }
+    let mirror_soft = mirror_hard / 2
+    let cleanup_res = if DEFAULT_CLEANUP_RESERVE_BYTES < t0_hard / 2 {
+        DEFAULT_CLEANUP_RESERVE_BYTES
+    } else {
+        t0_hard / 4
+    }
+    return TierBudgetConfig {
+        root: TierLimit { soft: cap * 3 / 4, high: cap * 7 / 8, hard: cap },
+        t0: TierLimit { soft: t0_hard * 3 / 4, high: t0_hard * 7 / 8, hard: t0_hard },
+        t1: TierLimit { soft: t1_hard * 3 / 4, high: t1_hard * 7 / 8, hard: t1_hard },
+        t2: TierLimit { soft: t2_hard * 3 / 4, high: t2_hard * 7 / 8, hard: t2_hard },
+        t3: TierLimit { soft: t3_hard * 3 / 4, high: t3_hard * 7 / 8, hard: t3_hard },
+        t4: TierLimit { soft: t4_hard * 3 / 4, high: t4_hard * 7 / 8, hard: t4_hard },
+        worker_count: workers,
+        max_query_depth: 64,
+        worker_scratch_soft: t4_hard / 2,
+        worker_scratch_hard: t4_hard * 3 / 4,
+        oversized_grant_max: t3_hard / 2,
+        scratch_first_chunk: DEFAULT_SCRATCH_FIRST_CHUNK,
+        quota_quantum: DEFAULT_QUOTA_QUANTUM,
+        intern_segment_bytes: DEFAULT_INTERN_SEGMENT_BYTES,
+        mirror_soft_bytes: mirror_soft,
+        mirror_hard_bytes: mirror_hard,
+        snapshot_budget_bytes: t2_hard * 7 / 8,
+        cleanup_reserve_bytes: cleanup_res,
+    }
+}
+
+pub fn default_budget_config() -> TierBudgetConfig {
+    return TierBudgetConfig {
+        root: TierLimit {
+            soft: DEFAULT_ROOT_SOFT_BYTES,
+            high: DEFAULT_ROOT_HIGH_BYTES,
+            hard: DEFAULT_ROOT_HARD_BYTES,
+        },
+        t0: TierLimit { soft: 33554432, high: 41943040, hard: 50331648 },
+        t1: TierLimit { soft: 67108864, high: 83886080, hard: 100663296 },
+        t2: TierLimit { soft: 167772160, high: 201326592, hard: 234881024 },
+        t3: TierLimit { soft: 67108864, high: 83886080, hard: 100663296 },
+        t4: TierLimit { soft: 33554432, high: 41943040, hard: 50331648 },
+        worker_count: 8,
+        max_query_depth: 64,
+        worker_scratch_soft: 8388608,
+        worker_scratch_hard: 12582912,
+        oversized_grant_max: 33554432,
+        scratch_first_chunk: DEFAULT_SCRATCH_FIRST_CHUNK,
+        quota_quantum: DEFAULT_QUOTA_QUANTUM,
+        intern_segment_bytes: DEFAULT_INTERN_SEGMENT_BYTES,
+        mirror_soft_bytes: DEFAULT_MIRROR_SOFT_BYTES,
+        mirror_hard_bytes: DEFAULT_MIRROR_HARD_BYTES,
+        snapshot_budget_bytes: DEFAULT_SNAPSHOT_BUDGET_BYTES,
+        cleanup_reserve_bytes: DEFAULT_CLEANUP_RESERVE_BYTES,
+    }
+}
+
+pub fn validate_budget_config(cfg: TierBudgetConfig) -> Result[void, MemErr] {
+    if !valid_tier_limit(cfg.root) { return Err(MemErr.InvalidConfig) }
+    if !valid_tier_limit(cfg.t0) { return Err(MemErr.InvalidConfig) }
+    if !valid_tier_limit(cfg.t1) { return Err(MemErr.InvalidConfig) }
+    if !valid_tier_limit(cfg.t2) { return Err(MemErr.InvalidConfig) }
+    if !valid_tier_limit(cfg.t3) { return Err(MemErr.InvalidConfig) }
+    if !valid_tier_limit(cfg.t4) { return Err(MemErr.InvalidConfig) }
+
+    if cfg.t0.hard > cfg.root.hard || cfg.t1.hard > cfg.root.hard ||
+       cfg.t2.hard > cfg.root.hard || cfg.t3.hard > cfg.root.hard ||
+       cfg.t4.hard > cfg.root.hard {
+        return Err(MemErr.InvalidConfig)
+    }
+    if cfg.worker_count == 0 { return Err(MemErr.InvalidConfig) }
+    if cfg.max_query_depth == 0 || cfg.max_query_depth > 64 { return Err(MemErr.InvalidConfig) }
+    if cfg.cleanup_reserve_bytes < 0 || cfg.cleanup_reserve_bytes > cfg.t0.hard {
+        return Err(MemErr.InvalidConfig)
+    }
+    if cfg.mirror_soft_bytes < 0 || cfg.mirror_soft_bytes > cfg.mirror_hard_bytes ||
+       cfg.mirror_hard_bytes > cfg.t2.hard {
+        return Err(MemErr.InvalidConfig)
+    }
+    if cfg.snapshot_budget_bytes < 0 || cfg.snapshot_budget_bytes > cfg.t2.hard {
+        return Err(MemErr.InvalidConfig)
+    }
+    if cfg.intern_segment_bytes < 4096 || cfg.intern_segment_bytes > 4194304 {
+        return Err(MemErr.InvalidConfig)
+    }
+    if cfg.quota_quantum <= 0 || cfg.scratch_first_chunk <= 0 {
+        return Err(MemErr.InvalidConfig)
+    }
+    return Ok(void)
+}
+
+fn to_byte_size(bytes: i64) -> Result[ByteSize, MemErr] {
+    if bytes < 0 { return Err(MemErr.InvalidConfig) }
+    return Ok(ByteSize.b(builtin.lossy_to[u64](bytes)))
+}
+
+fn map_ledger_err(err: LedgerErr) -> MemErr {
+    return match err {
+        .HardLimitExceeded => MemErr.BudgetExceeded,
+        .InvalidLimit => MemErr.InvalidConfig,
+        .OutOfMemory => MemErr.OutOfMemory,
+    }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn sig_word_addr(base: usize, domain: i64, field: i64) -> usize {
+    let idx = domain * SIGNAL_WORDS_PER_DOMAIN + field
+    return base + builtin.lossy_to[usize](idx * U64_BYTES)
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn sig_update_peak(base: usize, domain: i64, used: i64) -> void {
+    if used <= 0 { return }
+    let u = builtin.lossy_to[u64](used)
+    let addr = sig_word_addr(base, domain, SIG_PEAK_USED)
+    let cur = atomic_load_u64(addr, .Relaxed)
+    if u > cur {
+        atomic_store_u64(addr, u, .Relaxed)
+    }
+}
+
+/// Synchronous, zero-allocation, lock-free signal-only reclaim hook installed on
+/// every tier ledger and the root ledger. `ctx` is the stable cache-line address
+/// of the domain's 8-word signal record inside `MemManager.signals`.
+@no_alloc
+@no_suspend
+fn compiler_reclaim_hook(ctx: i64, needed_bytes: i64) -> i64 {
+    if ctx == 0 { return 0 }
+    let base = builtin.lossy_to[usize](ctx)
+    let needed_u = if needed_bytes > 0 { builtin.lossy_to[u64](needed_bytes) } else { 0 }
+    let _ = atomic_fetch_add_u64(base + builtin.lossy_to[usize](SIG_REQUEST_SEQ * U64_BYTES), 1)
+    atomic_store_u64(base + builtin.lossy_to[usize](SIG_LAST_NEEDED * U64_BYTES), needed_u, .Release)
+    let _ = atomic_fetch_add_u64(base + builtin.lossy_to[usize](SIG_REJECT_COUNT * U64_BYTES), 1)
+    atomic_store_u64(base + builtin.lossy_to[usize](SIG_PENDING * U64_BYTES), 1, .Release)
+    return 0
+}
+
+// ── LedgerChargeGuard ─────────────────────────────────────────────────────────
+
+/// RAII owner for exactly one outstanding ledger charge.
+/// Non-cloneable; moving transfers the obligation, dropping uncharges exactly once.
+@unique
+pub struct LedgerChargeGuard {
+    ledger: MemLedger,
+    bytes: i64,
+}
+
+impl LedgerChargeGuard {
+    pub fn acquire(ledger: MemLedger, bytes: i64) -> Result[LedgerChargeGuard, MemErr] {
+        if bytes < 0 {
+            return Err(MemErr.InvalidLayout)
+        }
+        if bytes > 0 {
+            let _ = ledger.try_charge(bytes) catch |e| { return Err(map_ledger_err(e)) }
+        }
+        return Ok(LedgerChargeGuard {
+            ledger: ledger.retain(),
+            bytes: bytes,
+        })
+    }
+
+    /// Private constructor adopting bytes already transferred out via `LedgerQuota.transfer_out`
+    /// without double-charging the ledger. External callers cannot forge uncharged guards.
+    fn from_transferred_charge(ledger: MemLedger, bytes: i64) -> Result[LedgerChargeGuard, MemErr] {
+        if bytes < 0 {
+            return Err(MemErr.InvalidLayout)
+        }
+        return Ok(LedgerChargeGuard {
+            ledger: ledger.retain(),
+            bytes: bytes,
+        })
+    }
+
+    pub fn empty(ledger: MemLedger) -> LedgerChargeGuard {
+        return LedgerChargeGuard {
+            ledger: ledger.retain(),
+            bytes: 0,
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn charged_bytes(self) -> i64 {
+        return self.bytes
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.bytes == 0
+    }
+
+    /// Atomically move this exclusively owned charge to `destination` without
+    /// double-charging shared ancestors.
+    @no_alloc
+    @no_suspend
+    pub fn transfer(mut self, destination: MemLedger) -> bool {
+        if self.bytes == 0 {
+            self.ledger = destination.retain()
+            return true
+        }
+        if !self.ledger.transfer_to(destination, self.bytes) {
+            return false
+        }
+        self.ledger = destination.retain()
+        return true
+    }
+
+    /// Release excess charge after the caller has already freed backing bytes.
+    @no_alloc
+    @no_suspend
+    pub fn shrink_to(mut self, new_bytes: i64) -> bool {
+        if new_bytes < 0 || new_bytes > self.bytes {
+            return false
+        }
+        let released = self.bytes - new_bytes
+        self.bytes = new_bytes
+        if released > 0 {
+            self.ledger.uncharge(released)
+        }
+        return true
+    }
+
+    /// Consume the guard and return the retained ledger + charged byte count
+    /// so another owner can assume responsibility without uncharging.
+    pub fn into_raw(move self) -> (MemLedger, i64) {
+        let LedgerChargeGuard { ledger: move ledger, bytes: bytes } = move self
+        return (move ledger, bytes)
+    }
+}
+
+impl Drop for LedgerChargeGuard {
+    fn drop(move self) -> void {
+        let LedgerChargeGuard { ledger: move ledger, bytes: bytes } = move self
+        if bytes > 0 {
+            ledger.uncharge(bytes)
+        }
+    }
+}
+
+// ── Workspace & Request Sub-Scopes ────────────────────────────────────────────
+
+@unique
+pub struct WorkspaceMemory {
+    pub id: u64,
+    control: MemLedger,
+    artifacts: MemLedger,
+    scratch: MemLedger,
+}
+
+@unique
+pub struct RequestMemory {
+    pub id: u64,
+    control: MemLedger,
+    scratch: MemLedger,
+}
+
+impl WorkspaceMemory {
+    pub fn control_ledger(self) -> MemLedger { return self.control.retain() }
+    pub fn artifacts_ledger(self) -> MemLedger { return self.artifacts.retain() }
+    pub fn scratch_ledger(self) -> MemLedger { return self.scratch.retain() }
+
+    pub fn open_request(self, id: u64, control_hard: i64, scratch_hard: i64) -> Result[RequestMemory, MemErr] {
+        let c_soft = if control_hard / 5 * 4 > 0 { control_hard / 5 * 4 } else { control_hard }
+        let s_soft = if scratch_hard / 5 * 4 > 0 { scratch_hard / 5 * 4 } else { scratch_hard }
+        let c = self.control.child_with_soft("request-ctrl", to_byte_size(c_soft)?, to_byte_size(control_hard)?)
+            catch |e| { return Err(map_ledger_err(e)) }
+        let s = self.scratch.child_with_soft("request-scratch", to_byte_size(s_soft)?, to_byte_size(scratch_hard)?)
+            catch |e| { return Err(map_ledger_err(e)) }
+        return Ok(RequestMemory { id: id, control: move c, scratch: move s })
+    }
+}
+
+impl RequestMemory {
+    pub fn control_ledger(self) -> MemLedger { return self.control.retain() }
+    pub fn scratch_ledger(self) -> MemLedger { return self.scratch.retain() }
+}
+
+// ── Tier-Bound Wholesale Quota Ticket ─────────────────────────────────────────
+
+/// Wholesale `LedgerQuota` unforgeably bound to a specific `MemManager` instance
+/// and `MemoryTier`. Prevents cross-manager or cross-tier `adopt_quota_charge` misuse.
+@unique
+pub struct TierQuota {
+    manager_id: u64,
+    tier: MemoryTier,
+    inner: LedgerQuota,
+}
+
+impl TierQuota {
+    pub fn tier(self) -> MemoryTier { return self.tier }
+    pub fn manager_id(self) -> u64 { return self.manager_id }
+    pub fn reserved_bytes(self) -> i64 { return self.inner.reserved_bytes() }
+    pub fn used_bytes(self) -> i64 { return self.inner.used_bytes() }
+    pub fn slack_bytes(self) -> i64 { return self.inner.slack_bytes() }
+    pub fn base_quantum_bytes(self) -> i64 { return self.inner.base_quantum_bytes() }
+
+    pub fn try_acquire(mut self, bytes: i64) -> Result[void, MemErr] {
+        let _ = self.inner.try_acquire(bytes) catch |e| { return Err(map_ledger_err(e)) }
+        return Ok(void)
+    }
+
+    pub fn release(mut self, bytes: i64) -> void {
+        self.inner.release(bytes)
+    }
+
+    pub fn flush_unused(mut self) -> i64 {
+        return self.inner.flush_unused()
+    }
+
+    pub fn release_all(mut self) -> i64 {
+        return self.inner.release_all()
+    }
+}
+
+// ── Five-Tier MemManager ──────────────────────────────────────────────────────
+
+@unique
+pub struct MemManager {
+    manager_id: u64,
+    config: TierBudgetConfig,
+    root: MemLedger,
+    t0: MemLedger,
+    t1: MemLedger,
+    t2: MemLedger,
+    t3: MemLedger,
+    t4: MemLedger,
+    control: MemLedger,
+    mirror: MemLedger,
+    signals: PinnedBuffer[u64],
+    levels: [6]PressureLevel,
+    cooldown: [6]u32,
+    checkpoint_seq: u64,
+    admitting: bool,
+    closed: bool,
+}
+
+impl MemManager {
+    /// Create a five-tier `MemManager` using the reference SDD-02 defaults
+    /// (384 MiB soft / 448 MiB high / 512 MiB hard).
+    pub fn default() -> Result[MemManager, MemErr] {
+        return MemManager.create(default_budget_config())
+    }
+
+    /// Create a five-tier `MemManager` with explicit validated budgets.
+    pub fn create(config: TierBudgetConfig) -> Result[MemManager, MemErr] {
+        validate_budget_config(config)?
+
+        let root = MemLedger.root_with_soft(
+            "v2-root",
+            to_byte_size(config.root.soft)?,
+            to_byte_size(config.root.hard)?,
+        ) catch |e| { return Err(map_ledger_err(e)) }
+
+        let t0 = root.child_with_quantum(
+            "T0_HostPermanent",
+            to_byte_size(config.t0.soft)?,
+            to_byte_size(config.t0.hard)?,
+            to_byte_size(config.quota_quantum)?,
+        ) catch |e| { return Err(map_ledger_err(e)) }
+
+        let t1 = root.child_with_quantum(
+            "T1_SessionIntern",
+            to_byte_size(config.t1.soft)?,
+            to_byte_size(config.t1.hard)?,
+            to_byte_size(config.quota_quantum)?,
+        ) catch |e| { return Err(map_ledger_err(e)) }
+
+        let t2 = root.child_with_quantum(
+            "T2_QuerySnapshot",
+            to_byte_size(config.t2.soft)?,
+            to_byte_size(config.t2.hard)?,
+            to_byte_size(config.quota_quantum)?,
+        ) catch |e| { return Err(map_ledger_err(e)) }
+
+        let t3 = root.child_with_quantum(
+            "T3_RequestEphemeral",
+            to_byte_size(config.t3.soft)?,
+            to_byte_size(config.t3.hard)?,
+            to_byte_size(config.quota_quantum)?,
+        ) catch |e| { return Err(map_ledger_err(e)) }
+
+        let t4 = root.child_with_quantum(
+            "T4_WorkerScratch",
+            to_byte_size(config.t4.soft)?,
+            to_byte_size(config.t4.hard)?,
+            to_byte_size(config.quota_quantum)?,
+        ) catch |e| { return Err(map_ledger_err(e)) }
+
+        let control = t0.child_with_soft(
+            "v2-control",
+            to_byte_size(config.t0.soft)?,
+            to_byte_size(config.t0.hard)?,
+        ) catch |e| { return Err(map_ledger_err(e)) }
+
+        let mirror = t2.child_with_soft(
+            "v2-artifact-mirror",
+            to_byte_size(config.mirror_soft_bytes)?,
+            to_byte_size(config.mirror_hard_bytes)?,
+        ) catch |e| { return Err(map_ledger_err(e)) }
+
+        let signals = PinnedBuffer[u64].try_zeroed_with_ledger(
+            t0.retain(),
+            SIGNAL_TOTAL_WORDS,
+            SIGNAL_TOTAL_WORDS,
+        ) catch { return Err(MemErr.OutOfMemory) }
+
+        let sig_base = signals.ptr_addr()
+        let _ = root.set_reclaim_hook(builtin.lossy_to[i64](sig_word_addr(sig_base, DOMAIN_ROOT, 0)), compiler_reclaim_hook)
+        let _ = t0.set_reclaim_hook(builtin.lossy_to[i64](sig_word_addr(sig_base, DOMAIN_T0, 0)), compiler_reclaim_hook)
+        let _ = t1.set_reclaim_hook(builtin.lossy_to[i64](sig_word_addr(sig_base, DOMAIN_T1, 0)), compiler_reclaim_hook)
+        let _ = t2.set_reclaim_hook(builtin.lossy_to[i64](sig_word_addr(sig_base, DOMAIN_T2, 0)), compiler_reclaim_hook)
+        let _ = t3.set_reclaim_hook(builtin.lossy_to[i64](sig_word_addr(sig_base, DOMAIN_T3, 0)), compiler_reclaim_hook)
+        let _ = t4.set_reclaim_hook(builtin.lossy_to[i64](sig_word_addr(sig_base, DOMAIN_T4, 0)), compiler_reclaim_hook)
+
+        let init_levels: [6]PressureLevel = [
+            PressureLevel.Normal,
+            PressureLevel.Normal,
+            PressureLevel.Normal,
+            PressureLevel.Normal,
+            PressureLevel.Normal,
+            PressureLevel.Normal,
+        ]
+        let init_cooldown: [6]u32 = [0; 6]
+
+        return Ok(MemManager {
+            manager_id: unsafe { keel_resource_next_incarnation() },
+            config: config,
+            root: move root,
+            t0: move t0,
+            t1: move t1,
+            t2: move t2,
+            t3: move t3,
+            t4: move t4,
+            control: move control,
+            mirror: move mirror,
+            signals: move signals,
+            levels: init_levels,
+            cooldown: init_cooldown,
+            checkpoint_seq: 0,
+            admitting: true,
+            closed: false,
+        })
+    }
+
+    pub fn config(self) -> TierBudgetConfig {
+        return self.config
+    }
+
+    pub fn tier_limit(self, tier: MemoryTier) -> TierLimit {
+        return match tier {
+            .T0_HostPermanent => self.config.t0,
+            .T1_SessionIntern => self.config.t1,
+            .T2_QuerySnapshot => self.config.t2,
+            .T3_RequestEphemeral => self.config.t3,
+            .T4_WorkerScratch => self.config.t4,
+        }
+    }
+
+    /// Returns a retained handle to the specified tier's `MemLedger`.
+    pub fn tier_ledger(self, tier: MemoryTier) -> MemLedger {
+        return match tier {
+            .T0_HostPermanent => self.t0.retain(),
+            .T1_SessionIntern => self.t1.retain(),
+            .T2_QuerySnapshot => self.t2.retain(),
+            .T3_RequestEphemeral => self.t3.retain(),
+            .T4_WorkerScratch => self.t4.retain(),
+        }
+    }
+
+    pub fn root_ledger(self) -> MemLedger { return self.root.retain() }
+    pub fn control_ledger(self) -> MemLedger { return self.control.retain() }
+    pub fn mirror_ledger(self) -> MemLedger { return self.mirror.retain() }
+
+    fn domain_limit(self, domain: i64) -> TierLimit {
+        return match domain {
+            DOMAIN_ROOT => self.config.root,
+            DOMAIN_T0 => self.config.t0,
+            DOMAIN_T1 => self.config.t1,
+            DOMAIN_T2 => self.config.t2,
+            DOMAIN_T3 => self.config.t3,
+            _ => self.config.t4,
+        }
+    }
+
+    fn domain_used_bytes(self, domain: i64) -> i64 {
+        return match domain {
+            DOMAIN_ROOT => self.root.used_bytes(),
+            DOMAIN_T0 => self.t0.used_bytes(),
+            DOMAIN_T1 => self.t1.used_bytes(),
+            DOMAIN_T2 => self.t2.used_bytes(),
+            DOMAIN_T3 => self.t3.used_bytes(),
+            _ => self.t4.used_bytes(),
+        }
+    }
+
+    fn domain_stats_raw(self, domain: i64) -> LedgerStats {
+        return match domain {
+            DOMAIN_ROOT => self.root.stats(),
+            DOMAIN_T0 => self.t0.stats(),
+            DOMAIN_T1 => self.t1.stats(),
+            DOMAIN_T2 => self.t2.stats(),
+            DOMAIN_T3 => self.t3.stats(),
+            _ => self.t4.stats(),
+        }
+    }
+
+    fn read_signal_raw(self, domain: i64) -> PressureSignal {
+        let base = self.signals.ptr_addr()
+        return PressureSignal {
+            request_seq: atomic_load_u64(sig_word_addr(base, domain, SIG_REQUEST_SEQ), .Acquire),
+            last_needed_bytes: atomic_load_u64(sig_word_addr(base, domain, SIG_LAST_NEEDED), .Acquire),
+            reject_count: atomic_load_u64(sig_word_addr(base, domain, SIG_REJECT_COUNT), .Acquire),
+            pending: atomic_load_u64(sig_word_addr(base, domain, SIG_PENDING), .Acquire) != 0,
+        }
+    }
+
+    /// Record a pressure transition if `next` escalates above the recorded level.
+    fn record_escalation(mut self, domain: i64, next: PressureLevel) -> void {
+        let prev = self.levels[domain]
+        if pressure_rank(next) > pressure_rank(prev) {
+            self.levels[domain] = next
+            self.cooldown[domain] = 0
+            let base = self.signals.ptr_addr()
+            let _ = atomic_fetch_add_u64(sig_word_addr(base, domain, SIG_PRESSURE_TRANSITIONS), 1)
+        }
+    }
+
+    /// Charge `bytes` explicitly against `tier` (and atomically against `root`).
+    /// On failure, no bytes remain charged anywhere and the domain escalates to `Hard`.
+    pub fn try_charge(mut self, tier: MemoryTier, bytes: i64) -> Result[PressureLevel, MemErr] {
+        if self.closed { return Err(MemErr.Closed) }
+        if !self.admitting { return Err(MemErr.PressureBlocked) }
+        if bytes < 0 { return Err(MemErr.InvalidLayout) }
+
+        let domain = tier_domain_index(tier)
+        let base = self.signals.ptr_addr()
+        let ledger = self.tier_ledger(tier)
+        let res = ledger.try_charge(bytes)
+        match res {
+            Ok(_) => {
+                let _ = atomic_fetch_add_u64(sig_word_addr(base, domain, SIG_ALLOC_OPS), 1)
+                let _ = atomic_fetch_add_u64(sig_word_addr(base, DOMAIN_ROOT, SIG_ALLOC_OPS), 1)
+                let used = self.domain_used_bytes(domain)
+                let root_used = self.root.used_bytes()
+                sig_update_peak(base, domain, used)
+                sig_update_peak(base, DOMAIN_ROOT, root_used)
+                let lvl = classify_pressure(used, self.domain_limit(domain), false)
+                let root_lvl = classify_pressure(root_used, self.config.root, false)
+                self.record_escalation(domain, lvl)
+                self.record_escalation(DOMAIN_ROOT, root_lvl)
+                return Ok(max_pressure(lvl, root_lvl))
+            },
+            Err(e) => {
+                let _ = atomic_fetch_add_u64(sig_word_addr(base, domain, SIG_REJECT_COUNT), 1)
+                let _ = atomic_fetch_add_u64(sig_word_addr(base, DOMAIN_ROOT, SIG_REJECT_COUNT), 1)
+                let needed_u = if bytes > 0 { builtin.lossy_to[u64](bytes) } else { 0 }
+                atomic_store_u64(sig_word_addr(base, domain, SIG_LAST_NEEDED), needed_u, .Release)
+                atomic_store_u64(sig_word_addr(base, domain, SIG_PENDING), 1, .Release)
+                self.record_escalation(domain, PressureLevel.Hard)
+                self.record_escalation(DOMAIN_ROOT, PressureLevel.Hard)
+                return Err(map_ledger_err(e))
+            },
+        }
+    }
+
+    /// Release `bytes` previously charged via `try_charge`.
+    pub fn release_charge(self, tier: MemoryTier, bytes: i64) -> void {
+        if bytes <= 0 { return }
+        let domain = tier_domain_index(tier)
+        let base = self.signals.ptr_addr()
+        let ledger = self.tier_ledger(tier)
+        ledger.uncharge(bytes)
+        let _ = atomic_fetch_add_u64(sig_word_addr(base, domain, SIG_RELEASE_OPS), 1)
+        let _ = atomic_fetch_add_u64(sig_word_addr(base, DOMAIN_ROOT, SIG_RELEASE_OPS), 1)
+    }
+
+    /// Acquire an RAII `LedgerChargeGuard` grant from `tier`.
+    pub fn acquire_grant(mut self, tier: MemoryTier, bytes: i64) -> Result[LedgerChargeGuard, MemErr] {
+        let _ = self.try_charge(tier, bytes)?
+        let ledger = self.tier_ledger(tier)
+        return LedgerChargeGuard.from_transferred_charge(ledger, bytes)
+    }
+
+    /// Safely adopt `bytes` transferred out of a `TierQuota` into an RAII
+    /// `LedgerChargeGuard` without double-charging. Rejects cross-manager or
+    /// cross-tier quotas fail-closed BEFORE calling `transfer_out()`.
+    pub fn adopt_quota_charge(
+        self,
+        tier: MemoryTier,
+        mut quota: TierQuota,
+        bytes: i64,
+    ) -> Result[LedgerChargeGuard, MemErr] {
+        if self.closed { return Err(MemErr.Closed) }
+        if quota.manager_id != self.manager_id ||
+           tier_domain_index(quota.tier) != tier_domain_index(tier) {
+            return Err(MemErr.GenerationMismatch)
+        }
+        let transferred = quota.inner.transfer_out(bytes) catch |e| { return Err(map_ledger_err(e)) }
+        let ledger = self.tier_ledger(tier)
+        return LedgerChargeGuard.from_transferred_charge(ledger, transferred)
+    }
+
+    /// Create a worker-local wholesale `TierQuota` ticket bound to `self` and `tier`.
+    pub fn quota(self, tier: MemoryTier) -> Result[TierQuota, MemErr] {
+        if self.closed { return Err(MemErr.Closed) }
+        return Ok(TierQuota {
+            manager_id: self.manager_id,
+            tier: tier,
+            inner: self.tier_ledger(tier).quota(),
+        })
+    }
+
+    pub fn quota_with_quantum(self, tier: MemoryTier, quantum: i64) -> Result[TierQuota, MemErr] {
+        if self.closed { return Err(MemErr.Closed) }
+        let q = self.tier_ledger(tier).quota_with_quantum(to_byte_size(quantum)?)
+            catch |e| { return Err(map_ledger_err(e)) }
+        return Ok(TierQuota {
+            manager_id: self.manager_id,
+            tier: tier,
+            inner: move q,
+        })
+    }
+
+    pub fn open_workspace(self, id: u64) -> Result[WorkspaceMemory, MemErr] {
+        if self.closed { return Err(MemErr.Closed) }
+        let ctrl = self.control.child_with_soft(
+            "ws-ctrl",
+            to_byte_size(self.config.t0.soft)?,
+            to_byte_size(self.config.t0.hard)?,
+        ) catch |e| { return Err(map_ledger_err(e)) }
+        let arts = self.t2.child_with_soft(
+            "ws-artifacts",
+            to_byte_size(self.config.t2.soft)?,
+            to_byte_size(self.config.t2.hard)?,
+        ) catch |e| { return Err(map_ledger_err(e)) }
+        let scr = self.t3.child_with_soft(
+            "ws-scratch",
+            to_byte_size(self.config.t3.soft)?,
+            to_byte_size(self.config.t3.hard)?,
+        ) catch |e| { return Err(map_ledger_err(e)) }
+        return Ok(WorkspaceMemory {
+            id: id,
+            control: move ctrl,
+            artifacts: move arts,
+            scratch: move scr,
+        })
+    }
+
+    /// Live pressure level for `tier` (immediate escalation from current usage).
+    pub fn pressure_level(self, tier: MemoryTier) -> PressureLevel {
+        let domain = tier_domain_index(tier)
+        let live = classify_pressure(self.domain_used_bytes(domain), self.domain_limit(domain), false)
+        return max_pressure(self.levels[domain], live)
+    }
+
+    pub fn root_pressure(self) -> PressureLevel {
+        let live = classify_pressure(self.root.used_bytes(), self.config.root, false)
+        return max_pressure(self.levels[DOMAIN_ROOT], live)
+    }
+
+    pub fn effective_pressure(self, tier: MemoryTier) -> PressureLevel {
+        return max_pressure(self.pressure_level(tier), self.root_pressure())
+    }
+
+    pub fn is_soft_or_above(self, tier: MemoryTier) -> bool {
+        return pressure_rank(self.effective_pressure(tier)) >= pressure_rank(PressureLevel.Soft)
+    }
+
+    pub fn is_hard(self, tier: MemoryTier) -> bool {
+        return pressure_rank(self.effective_pressure(tier)) >= pressure_rank(PressureLevel.Hard)
+    }
+
+    /// Advance the hysteresis checkpoint clock by 1.
+    /// Escalation is immediate; de-escalation requires 2 consecutive checkpoints
+    /// below the applicable threshold minus 5% of the domain hard limit.
+    pub fn checkpoint_pressure(mut self) -> u64 {
+        self.checkpoint_seq += 1
+        let base = self.signals.ptr_addr()
+        let mut d: i64 = 0
+        while d < SIGNAL_DOMAIN_COUNT {
+            let used = self.domain_used_bytes(d)
+            let limit = self.domain_limit(d)
+            let margin = hysteresis_margin(limit.hard)
+            let cur = self.levels[d]
+            let live = classify_pressure(used, limit, false)
+            if pressure_rank(live) > pressure_rank(cur) {
+                self.levels[d] = live
+                self.cooldown[d] = 0
+                let _ = atomic_fetch_add_u64(sig_word_addr(base, d, SIG_PRESSURE_TRANSITIONS), 1)
+            } else if pressure_rank(cur) > 0 {
+                let threshold = match cur {
+                    .Hard => limit.hard - margin,
+                    .High => limit.high - margin,
+                    .Soft => limit.soft - margin,
+                    .Normal => 0,
+                }
+                if used < threshold {
+                    self.cooldown[d] += 1
+                    if self.cooldown[d] >= 2 {
+                        let next = match cur {
+                            .Hard => if used >= limit.high { PressureLevel.High } else if used >= limit.soft { PressureLevel.Soft } else { PressureLevel.Normal },
+                            .High => if used >= limit.soft { PressureLevel.Soft } else { PressureLevel.Normal },
+                            .Soft => PressureLevel.Normal,
+                            .Normal => PressureLevel.Normal,
+                        }
+                        self.levels[d] = next
+                        self.cooldown[d] = 0
+                        let _ = atomic_fetch_add_u64(sig_word_addr(base, d, SIG_PRESSURE_TRANSITIONS), 1)
+                        if pressure_rank(next) < pressure_rank(PressureLevel.Hard) {
+                            atomic_store_u64(sig_word_addr(base, d, SIG_PENDING), 0, .Release)
+                        }
+                    }
+                } else {
+                    self.cooldown[d] = 0
+                }
+            }
+            d += 1
+        }
+        return self.checkpoint_seq
+    }
+
+    pub fn signal_snapshot(self, tier: MemoryTier) -> PressureSignal {
+        return self.read_signal_raw(tier_domain_index(tier))
+    }
+
+    pub fn root_signal_snapshot(self) -> PressureSignal {
+        return self.read_signal_raw(DOMAIN_ROOT)
+    }
+
+    fn build_telemetry(self, domain: i64) -> TierTelemetry {
+        let base = self.signals.ptr_addr()
+        let limit = self.domain_limit(domain)
+        let st = self.domain_stats_raw(domain)
+        let live = classify_pressure(st.used_bytes, limit, false)
+        let recorded_peak = builtin.lossy_to[i64](atomic_load_u64(sig_word_addr(base, domain, SIG_PEAK_USED), .Relaxed))
+        let peak = if st.peak_bytes > recorded_peak { st.peak_bytes } else { recorded_peak }
+        return TierTelemetry {
+            used_bytes: st.used_bytes,
+            peak_bytes: peak,
+            soft_limit_bytes: limit.soft,
+            high_limit_bytes: limit.high,
+            hard_limit_bytes: limit.hard,
+            alloc_ops: atomic_load_u64(sig_word_addr(base, domain, SIG_ALLOC_OPS), .Relaxed),
+            release_ops: atomic_load_u64(sig_word_addr(base, domain, SIG_RELEASE_OPS), .Relaxed),
+            reject_ops: atomic_load_u64(sig_word_addr(base, domain, SIG_REJECT_COUNT), .Relaxed),
+            pressure_transitions: atomic_load_u64(sig_word_addr(base, domain, SIG_PRESSURE_TRANSITIONS), .Relaxed),
+            reclaim_calls: st.reclaim_calls,
+            hard_rejects: st.hard_rejects,
+            soft_hits: st.soft_hits,
+            level: max_pressure(self.levels[domain], live),
+            signal: self.read_signal_raw(domain),
+        }
+    }
+
+    pub fn tier_stats(self, tier: MemoryTier) -> TierTelemetry {
+        return self.build_telemetry(tier_domain_index(tier))
+    }
+
+    pub fn root_stats(self) -> TierTelemetry {
+        return self.build_telemetry(DOMAIN_ROOT)
+    }
+
+    /// Total bytes charged across the process root (includes the T0 signal buffer).
+    pub fn total_used_bytes(self) -> i64 {
+        return self.root.used_bytes()
+    }
+
+    /// Bytes charged strictly to the signal buffer in T0.
+    pub fn signal_buffer_bytes(self) -> i64 {
+        return self.t0.used_bytes()
+    }
+
+    pub fn clear_reclaim_hooks(self) -> void {
+        self.t4.clear_reclaim_hook()
+        self.t3.clear_reclaim_hook()
+        self.t2.clear_reclaim_hook()
+        self.t1.clear_reclaim_hook()
+        self.t0.clear_reclaim_hook()
+        self.root.clear_reclaim_hook()
+    }
+
+    pub fn close_admission(mut self) -> void {
+        self.admitting = false
+    }
+
+    pub fn reopen_admission(mut self) -> void {
+        if !self.closed {
+            self.admitting = true
+        }
+    }
+
+    pub fn is_admitting(self) -> bool {
+        return self.admitting && !self.closed
+    }
+
+    /// Encode the `"v2_mem"` status JSON object combining five-tier telemetry and ArtifactStore stats.
+    pub fn daemon_mem_status_json(
+        self,
+        puts: u64,
+        gets: u64,
+        mirror_hits: u64,
+        mirror_evictions: u64,
+        mirror_bytes: i64,
+        mirror_entries: i64
+    ) -> String {
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        let root_st = self.root_stats()
+        let t0_st = self.tier_stats(MemoryTier.T0_HostPermanent)
+        let t1_st = self.tier_stats(MemoryTier.T1_SessionIntern)
+        let t2_st = self.tier_stats(MemoryTier.T2_QuerySnapshot)
+        let t3_st = self.tier_stats(MemoryTier.T3_RequestEphemeral)
+        let t4_st = self.tier_stats(MemoryTier.T4_WorkerScratch)
+        json.begin_object()
+        json.begin_field_object("v2_mem")
+        json.field_i64("root_used_bytes", root_st.used_bytes)
+        json.field_i64("root_hard_bytes", root_st.hard_limit_bytes)
+        json.field_str("root_pressure", pressure_name(root_st.level))
+        json.field_i64("t0_used_bytes", t0_st.used_bytes)
+        json.field_i64("t1_used_bytes", t1_st.used_bytes)
+        json.field_i64("t2_used_bytes", t2_st.used_bytes)
+        json.field_i64("t3_used_bytes", t3_st.used_bytes)
+        json.field_i64("t4_used_bytes", t4_st.used_bytes)
+        json.field_i64("artifact_store_puts", builtin.lossy_to[i64](puts))
+        json.field_i64("artifact_store_gets", builtin.lossy_to[i64](gets))
+        json.field_i64("artifact_store_mirror_hits", builtin.lossy_to[i64](mirror_hits))
+        json.field_i64("artifact_store_mirror_evictions", builtin.lossy_to[i64](mirror_evictions))
+        json.field_i64("artifact_store_mirror_bytes", mirror_bytes)
+        json.field_i64("artifact_store_mirror_entries", mirror_entries)
+        json.end_object()
+        json.end_object()
+        return json.finish()
+    }
+
+    pub fn shutdown(move mut self) -> Result[void, MemErr] {
+        self.admitting = false
+        self.closed = true
+        self.clear_reclaim_hooks()
+        return Ok(void)
+    }
+}
+
+impl Drop for MemManager {
+    fn drop(move self) -> void {
+        // Detach hooks before `signals` is dropped so no hook can ever dereference freed memory.
+        self.clear_reclaim_hooks()
+    }
+}

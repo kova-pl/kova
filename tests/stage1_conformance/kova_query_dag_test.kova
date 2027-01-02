@@ -22,9 +22,15 @@ import stage1.kova_query_cache.{
     flush_db_to_cache, hydrate_db_from_cache,
     encode_pkg_exports_sidecar, decode_pkg_exports_sidecar,
 }
-import stage1.kova_hir_model.{hir_attr_prefix}
+import stage1.kova_hir_lower.{lower_source_to_hir}
+import stage1.kova_hir_resolve.{hir_run_resolve_passes}
+import stage1.kova_hir_resolve_exports.{HirResolveContext}
+import stage1.kova_syntax_arena.{AstArena, SyntaxTokenStream}
+import stage1.kova_syntax_decl.{parse_source}
+import stage1.kova_query_scan.{scan_openness_bindings}
+import stage1.kova_hir_model.{hir_attr_prefix, TypedHir}
 import stage1.kova_hir_pool.{
-    PkgExports, ExportedType, ExportedField, HIR_TY_STRUCT,
+    HirTargetLayout, HIR_TID_I64, hir_openness, PkgExports, ExportedType, ExportedField, HIR_TY_STRUCT, HIR_TSEMA_CLOSED,
 }
 import stage1.pir.cbpir_format.{cbpir_validate_blob}
 import stage1.storage.vec.{DomainVec}
@@ -36,6 +42,9 @@ import std.testing.{TestDomain}
 import std.text.{contains}
 import std.fmt.{fmt_i64, fmt_u64}
 
+// Bind the generated test runner to the runtime ABI in this package.
+extern "C" fn keel_argc() -> i64
+extern "C" fn keel_argv(idx: i64) -> String
 extern "C" fn keel_eprintln(s: String)
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
 extern "C" fn keel_write_file(path: String, content: String) -> i64
@@ -1293,6 +1302,9 @@ fn test_no_worker_arenas_serial_fallback_and_repeated_parallel_runs() {
 fn make_single_field_exports(lit_default: Option[String]) -> PkgExports {
     let mut exp = PkgExports.new("def.unit")
     exp.fields.push(ExportedField {
+        literal_kind: "str",
+        expr_default: None,
+        cbpir_flags: 0,
         literal_default: lit_default,
         name: "label",
         type_key: "String",
@@ -1300,12 +1312,17 @@ fn make_single_field_exports(lit_default: Option[String]) -> PkgExports {
         align: 8,
     })
     exp.types.push(ExportedType {
+        origin_file: "",
+        origin_line: 0,
+        origin_col: 0,
+        checked_head_start: 0,
+        checked_head_len: 0,
         pkg_name: "def.unit",
         name: "Cfg",
         kind: HIR_TY_STRUCT,
         cbpir_flags: 0,
         align: 8,
-        sema_flags: 0,
+        sema_flags: HIR_TSEMA_CLOSED,
         type_param_count: 0,
         field_start: 0,
         field_len: 1,
@@ -1314,6 +1331,36 @@ fn make_single_field_exports(lit_default: Option[String]) -> PkgExports {
     })
     exp.exports_digest = exp.compute_digest()
     return exp
+}
+
+@test("Field default kinds participate in the digest and survive sidecar hydration")
+fn test_default_kind_round_trip() {
+    let mut exp = make_single_field_exports(Some("{}"))
+    defer exp.destroy()
+    let string_digest = exp.exports_digest
+    let cgus = DomainVec[CguObjectHandle].new()
+    defer cgus.destroy()
+    for kind in ["str", "struct"] {
+        let mut fields = exp.fields
+        let mut field = fields.index_get(0)
+        field.literal_kind = kind
+        fields.index_set(0, field)
+        exp.exports_digest = exp.compute_digest()
+        if kind == "struct" { assert(exp.exports_digest != string_digest) }
+        let blob = encode_pkg_exports_sidecar(exp, 1, 2, 3, cgus) catch {
+            assert_msg(false, "failed to encode default kind")
+            return
+        }
+        defer blob.drop()
+        let hydrated = decode_pkg_exports_sidecar(blob) catch {
+            assert_msg(false, "failed to hydrate default kind")
+            return
+        }
+        defer hydrated.destroy()
+        let restored = hydrated.exports.fields.index_get(0)
+        assert_eq(restored.literal_kind, kind)
+        assert_eq(restored.literal_default ?? "", "{}")
+    }
 }
 
 @test("13. Exported field literal_default digest sensitivity, None vs empty string, and stale sidecar rejection")
@@ -1345,6 +1392,9 @@ fn test_exported_field_literal_default_digest_and_stale_sidecar() {
     let d_before = exp_removed.compute_digest()
     let mut removed_fields = exp_removed.fields
     removed_fields.index_set(0, ExportedField {
+        literal_kind: "",
+        expr_default: None,
+        cbpir_flags: 0,
         literal_default: None,
         name: "label",
         type_key: "String",
@@ -2389,4 +2439,132 @@ fn test_on_demand_three_hop_transitive_invalidation() {
     }
     assert_eq(db.stats().hir_recomputes, 2)
     assert_eq(db.stats().artifact_recomputes, 1)
+}
+
+// KOV-2078 integration checks share this suite’s compiler and sidecar dependencies.
+fn resolve_seed(pkg: String, src: String, imports: PkgExports) -> TypedHir {
+    let arena = parse_source(src, "generated.kova", 0)
+    defer arena.destroy()
+    assert_eq(arena.error_count(), 0)
+    let asts = DomainVec[AstArena].with_capacity(1)
+    defer asts.destroy()
+    asts.push(arena)
+    let streams = DomainVec[SyntaxTokenStream].with_capacity(0)
+    defer streams.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    return hir_run_resolve_passes(asts, streams, TypedHir.new(pkg), ctx, imports)
+}
+
+@test("type evolution survives export, hydration, aliases and composite refresh")
+fn test_evolution() {
+    let empty = PkgExports.new("")
+    defer empty.destroy()
+    let a = resolve_seed("seed", "package seed\n@open pub enum State { Ready }\nstruct Local {}\n", empty)
+    defer a.destroy()
+    assert_eq(a.error_count(), 0)
+    let state = a.exports.types.index_get(0)
+    assert_eq(state.origin_file, "generated.kova")
+    assert_eq(state.origin_line, 2)
+    assert_eq(hir_openness(state.sema_flags), "open")
+    assert_eq(hir_openness(a.exports.types.index_get(1).sema_flags), "private_closed")
+    let tid = a.types.index_get(0).type_id
+    let opt = a.pool.intern_opt(tid)
+    let res = a.pool.intern_res(tid, HIR_TID_I64)
+    a.pool.refresh_composite_sema_flags()
+    assert_eq(hir_openness(a.pool.type_row(opt).sema_flags), "builtin_closed")
+    assert_eq(hir_openness(a.pool.type_row(res).sema_flags), "builtin_closed")
+
+    let b = resolve_seed("relay", "package relay\nimport seed\npub type Alias = seed.State\n", a.exports)
+    defer b.destroy()
+    assert_eq(b.error_count(), 0)
+    assert_eq(hir_openness(b.exports.types.index_get(0).sema_flags), "open")
+    assert_eq(b.exports.fields.index_get(0).type_key, "seed.State")
+    let closed = resolve_seed("seed", "package seed\n@closed pub enum State { Ready }\nstruct Local {}\n", empty)
+    defer closed.destroy()
+    assert(a.exports.compute_digest() != closed.exports.compute_digest())
+
+    let mut legacy = state
+    legacy.sema_flags = 0
+    let mut rows = a.exports.types
+    rows.index_set(0, legacy)
+    let bad = resolve_seed("consumer", "package consumer\nimport seed\n", a.exports)
+    defer bad.destroy()
+    assert(bad.error_count() > 0)
+}
+
+@test("token lowering exports the declaration basename")
+fn test_token_origin() {
+    let empty = PkgExports.new("")
+    defer empty.destroy()
+    let hir = lower_source_to_hir("package seed\n@closed pub struct S {}\n",
+        "src/seed.kova", 0, empty, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_eq(hir.error_count(), 0)
+    let row = hir.exports.types.index_get(0)
+    assert_eq(row.origin_file, "seed.kova")
+    assert_eq(row.origin_line, 2)
+}
+
+@test("wire contracts cover each public nominal exactly once")
+fn test_wire_names() {
+    let decls = "package seed\n@open pub struct S {}\nstruct Local {}\npub type Alias = S\n"
+    let row = "{\"name\":\"S\",\"openness\":\"open\"}"
+    let other = "{\"name\":\"Local\",\"openness\":\"closed\"}"
+    assert(scan_openness_bindings(decls, "[" + row + "]", "seed.bmeta").is_ok())
+    for rows in ["[]", "[" + row + "," + row + "]", "[" + row + "," + other + "]", "[" + other + "]"] {
+        assert(scan_openness_bindings(decls, rows, "seed.bmeta").is_err())
+    }
+}
+
+@test("open matches and captured environments cross package boundaries")
+fn test_consumer() {
+    let empty = PkgExports.new("")
+    defer empty.destroy()
+    let target = HirTargetLayout.host_default()
+    let body = "fn read(s: State) -> i64 { return match s { State.Ready => 1, } }\n"
+    let seed = lower_source_to_hir("package seed\n@open pub enum State { Ready }\n" + body +
+        "pub fn add(x: i64) -> i64 {\n    let f: fn(i64) -> i64 = |y: i64| { return x + y }\n    return f(1)\n}\n",
+        "seed.kova", 0, empty, target)
+    defer seed.destroy()
+    assert_eq(seed.error_count(), 0)
+    assert(seed.exports.types.len() > 1)
+    assert_eq(hir_openness(seed.exports.types.index_get(1).sema_flags), "private_closed")
+    let cgus = DomainVec[CguObjectHandle].new()
+    defer cgus.destroy()
+    let encoded = encode_pkg_exports_sidecar(seed.exports, 1, 2, 3, cgus) catch msg {
+        assert_msg(false, msg)
+        return
+    }
+    defer encoded.drop()
+    let cached = decode_pkg_exports_sidecar(encoded) catch msg {
+        assert_msg(false, msg)
+        return
+    }
+    defer cached.destroy()
+    let app = lower_source_to_hir("package app\nimport seed\nfn main() { let _ = seed.add(1) }\n",
+        "app.kova", 0, cached.exports, target)
+    defer app.destroy()
+    assert_eq(app.error_count(), 0)
+    let consumer = lower_source_to_hir("package app\nimport seed.{State}\n" + body,
+        "app.kova", 0, seed.exports, target)
+    defer consumer.destroy()
+    assert_eq(consumer.error_count(), 1)
+    assert_eq(consumer.diags.items.index_get(0).code, "E0846")
+}
+
+@test("openness validation is active before the mandatory public gate")
+fn test_invalid_evolution() {
+    let empty = PkgExports.new("")
+    defer empty.destroy()
+    for src in ["@open struct Internal {}", "@closed enum Local { A }",
+                "trait T { @open type Item }", "trait T { @fake.closed type Item }",
+                "trait T { type Item }\nstruct S {}\nimpl T for S { @closed(1) type Item = i64 }",
+                "@open @open pub struct S {}", "@closed @open pub enum E { A }",
+                "@closed(1) pub struct S {}", "@annotation struct open {}",
+                "@open fn f() {}", "@closed type T = i64", "@open pub enum Ordering { Less }"] {
+        let hir = resolve_seed("seed", "package seed\n" + src + "\n", empty)
+        defer hir.destroy()
+        assert_msg(hir.error_count() > 0, src)
+    }
 }

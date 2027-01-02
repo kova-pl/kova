@@ -36,7 +36,7 @@ class Kov2004And2008BorrowViewsCursorTests(unittest.TestCase):
             env=self.env,
             text=True,
             capture_output=True,
-            timeout=timeout,
+            timeout=timeout, encoding="utf-8",
         )
         self.assertEqual(
             res.returncode,
@@ -146,6 +146,8 @@ fn main() -> i64 {
     assert_eq(sso_22.as_bytes().len(), 22)
     assert_eq(sso_23.as_bytes().len(), 23)
     assert_eq(heap_40.as_bytes().len(), 40)
+    assert_eq(sso_22.bytes().len(), 22)
+    assert_eq(heap_40.bytes().len(), 40)
     let sso_copy = sso_22.as_bytes()
     let sso_copy2 = sso_copy
     assert_eq(builtin.to[i64](sso_copy2[0]), 115)
@@ -365,6 +367,11 @@ fn main() -> i64 { return 0 }
             with self.subTest(case=name):
                 self.check_src(name, src, expected_rc=1, diag_substr=code)
 
+            if ".as_bytes()" in src:
+                with self.subTest(case=name, projection="bytes"):
+                    self.check_src("bytes_" + name, src.replace(".as_bytes()", ".bytes()"),
+                                   expected_rc=1, diag_substr=code)
+
     # ── KOV-2008: Cursor callback window & row invalidation ──────────────────
 
     def test_kov2008_positive_row_by_row_batch_copy_field_and_snapshot(self):
@@ -441,13 +448,14 @@ fn main() -> i64 {
     let snap_lens: []mut i64 = [0, 0]
     let snap_first: []mut u8 = [0, 0]
     let cb_sum: []mut i64 = [0]
-    c.scan(mut |row: RowView| {
+    let mut visit: @no_suspend mut fn(RowView) -> void = mut |row: RowView| {
         cb_sum[0] += row.tag + builtin.to[i64](row.bytes[0])
         let snap = Bytes.from_slice(row.bytes)
         defer snap.drop()
         snap_lens[row.tag] = snap.len()
         snap_first[row.tag] = snap.as_slice()[0]
-    })
+    }
+    c.scan(mut visit)
     assert_eq(cb_sum[0], (0 + 50) + (1 + 51))
     assert_eq(snap_lens[0], 1)
     assert_eq(snap_lens[1], 1)

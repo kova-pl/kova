@@ -1,0 +1,76 @@
+//! CTJIT-2: Closed capability bitmask profiles per `CtInvocationKind` and
+//! `read_query` enum allowlist.
+package comptime
+
+import contract.{CtInvocationKind}
+
+pub const CT_CAP_NONE: u64 = 0
+pub const CT_CAP_ARENA_ALLOC: u64 = 1 << 0
+pub const CT_CAP_POLL: u64 = 1 << 1
+pub const CT_CAP_READ_TYPE_INFO: u64 = 1 << 2
+pub const CT_CAP_READ_AST_NODE: u64 = 1 << 3
+pub const CT_CAP_READ_TOKENS: u64 = 1 << 4
+pub const CT_CAP_READ_ATTR: u64 = 1 << 5
+pub const CT_CAP_READ_TARGET_LAYOUT: u64 = 1 << 6
+pub const CT_CAP_READ_QUERY: u64 = 1 << 7
+pub const CT_CAP_EMIT_DIAGNOSTIC: u64 = 1 << 8
+pub const CT_CAP_EMIT_TOKENS: u64 = 1 << 9
+pub const CT_CAP_REPORT_TRAP: u64 = 1 << 10
+
+/// Closed allowlist of compiler query IDs exposed through `CtHostVtable.read_query`.
+pub const CT_QUERY_TYPE_SIZE: u32 = 1
+pub const CT_QUERY_TYPE_ALIGN: u32 = 2
+pub const CT_QUERY_HAS_TRAIT_IMPL: u32 = 3
+pub const CT_QUERY_ITEM_EXISTS: u32 = 4
+pub const CT_QUERY_ATTR_PRESENT: u32 = 5
+pub const CT_QUERY_FIELD_LIST: u32 = 6
+pub const CT_QUERY_TARGET_FEATURE: u32 = 7
+
+pub fn ct_query_kind_allowed(query_kind: u32) -> bool {
+    return query_kind >= CT_QUERY_TYPE_SIZE && query_kind <= CT_QUERY_TARGET_FEATURE
+}
+
+/// Authoritative closed capability profile for each invocation kind.
+/// `ConstEval`/`ComptimeFn` cannot inspect AST/tokens or emit tokens.
+/// `Check` is strictly read-only plus diagnostics (cannot emit tokens).
+/// `Macro`/`Derive` may inspect AST/types/queries and emit hygienic tokens.
+pub fn ct_capabilities_for_kind(kind: CtInvocationKind) -> u64 {
+    let base = CT_CAP_ARENA_ALLOC | CT_CAP_POLL | CT_CAP_READ_TARGET_LAYOUT | CT_CAP_REPORT_TRAP
+    return match kind {
+        CtInvocationKind.ConstEval => base,
+        CtInvocationKind.ComptimeFn => base,
+        CtInvocationKind.Check => base |
+            CT_CAP_READ_TYPE_INFO |
+            CT_CAP_READ_AST_NODE |
+            CT_CAP_READ_TOKENS |
+            CT_CAP_READ_ATTR |
+            CT_CAP_READ_QUERY |
+            CT_CAP_EMIT_DIAGNOSTIC,
+        CtInvocationKind.Macro => base |
+            CT_CAP_READ_TYPE_INFO |
+            CT_CAP_READ_AST_NODE |
+            CT_CAP_READ_TOKENS |
+            CT_CAP_READ_ATTR |
+            CT_CAP_READ_QUERY |
+            CT_CAP_EMIT_DIAGNOSTIC |
+            CT_CAP_EMIT_TOKENS,
+        CtInvocationKind.Derive => base |
+            CT_CAP_READ_TYPE_INFO |
+            CT_CAP_READ_AST_NODE |
+            CT_CAP_READ_TOKENS |
+            CT_CAP_READ_ATTR |
+            CT_CAP_READ_QUERY |
+            CT_CAP_EMIT_DIAGNOSTIC |
+            CT_CAP_EMIT_TOKENS,
+    }
+}
+
+/// Clamp a requested capability mask to the closed profile allowed for `kind`.
+pub fn ct_clamp_capabilities(kind: CtInvocationKind, requested: u64) -> u64 {
+    return requested & ct_capabilities_for_kind(kind)
+}
+
+@inline(always)
+pub fn ct_cap_allowed(granted_mask: u64, required_cap: u64) -> bool {
+    return required_cap != 0 && (granted_mask & required_cap) == required_cap
+}

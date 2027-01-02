@@ -1,12 +1,11 @@
+// verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-perf3 --target kova -j 2 && KOVA_BIN=build-perf3/kova python3 -B tests/verify/perf3_llvm_opt/test_perf3.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_stage1_boundaries.py
 #include "pir_lower_internal.h"
 
-#include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
-#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
@@ -16,14 +15,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <optional>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 namespace kova::pir {
 
@@ -190,43 +183,67 @@ bool PirLowerer::emit_atomic(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
     return false;
 }
 
-bool PirLowerer::emit_cleanups_to(FnCtx& fctx, size_t base_depth, std::string& err,
-                                  llvm::Value* is_err_ret) {
+// Each live defer owns two lazy continuations. Returns carry the selected
+// result and error predicate, loop exits carry a break/continue bit. Popping
+// the lexical entry also drops its caches, even if a sibling reuses the depth.
+enum class ExitKind { Fallthrough, Return, Loop };
+static bool cleanup_chain(auto& fctx, size_t base_depth, ExitKind exit, llvm::Value*& payload,
+                          llvm::Value* is_err_ret, llvm::IRBuilder<>& builder_,
+                          auto runtime, auto lower) {
+    auto& ctx_ = builder_.getContext();
+    auto done = [&] { return !builder_.GetInsertBlock() || builder_.GetInsertBlock()->hasTerminator(); };
     llvm::Value* prev_shield = nullptr;
     llvm::Value* saved_cancelled = fctx.cleanup_cancelled;
     const bool saved_shield_flag = fctx.shield_cleanup;
     llvm::Value* active_cancelled = saved_cancelled;
 
-    for (size_t i = fctx.cleanups.size(); i > base_depth && !is_block_terminated(); --i) {
+    for (size_t i = fctx.cleanups.size(); i > base_depth && !done(); --i) {
         const PirCleanupEntry c = fctx.cleanups[i - 1];
         if (c.kind == PirCleanupEntry::Kind::MemPop) {
-            auto* fn = get_runtime_fn("keel_mem_pop", llvm::Type::getVoidTy(ctx_), {});
+            auto* fn = runtime("keel_mem_pop", llvm::Type::getVoidTy(ctx_), {});
             builder_.CreateCall(fn, {});
         } else if (c.kind == PirCleanupEntry::Kind::CtxPop) {
-            auto* fn = get_runtime_fn("keel_evidence_ctx_pop", llvm::Type::getVoidTy(ctx_),
-                                      {types_.ptr_type(), types_.ptr_type()});
+            auto* fn = runtime("keel_evidence_ctx_pop", builder_.getVoidTy(), {builder_.getPtrTy(), builder_.getPtrTy()});
             builder_.CreateCall(fn, {c.arg0, c.arg1});
         } else if (c.kind == PirCleanupEntry::Kind::BufFree) {
-            auto* fn = get_runtime_fn("keel_buf_free", llvm::Type::getVoidTy(ctx_),
-                                      {llvm::Type::getInt64Ty(ctx_)});
+            auto* fn = runtime("keel_buf_free", builder_.getVoidTy(), {builder_.getInt64Ty()});
             builder_.CreateCall(fn, {c.arg0});
         } else if (c.kind == PirCleanupEntry::Kind::DeferBlock && c.defer_block != CBPIR_NONE) {
             if (c.is_errdefer && is_err_ret == nullptr) {
                 continue;
             }
-            if (!prev_shield && saved_shield_flag && !config_.is_wasm) {
-                if (auto* is_canc = mod_.getFunction("keel_task_is_cancelled")) {
-                    active_cancelled = create_coerced_call(is_canc, {});
+            if (!prev_shield && saved_shield_flag) {
+                if (auto* is_canc = fctx.fn->getParent()->getFunction("keel_task_is_cancelled")) {
+                    active_cancelled = builder_.CreateCall(is_canc, {});
                     if (!active_cancelled->getType()->isIntegerTy(1)) {
                         active_cancelled = builder_.CreateICmpNE(
                             active_cancelled, llvm::ConstantInt::get(active_cancelled->getType(), 0));
                     }
                 }
                 auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
-                auto* enter_fn = get_runtime_fn("keel_cancel_shield_enter", i64_ty, {i64_ty});
-                auto* enter_call = create_coerced_call(enter_fn, {llvm::ConstantInt::get(i64_ty, -1)});
+                auto* enter_fn = runtime("keel_cancel_shield_enter", i64_ty, {i64_ty});
+                auto* enter_call = builder_.CreateCall(enter_fn, {llvm::ConstantInt::get(i64_ty, -1)});
                 enter_call->addFnAttr(llvm::Attribute::get(ctx_, "keel.cleanup.enter"));
                 prev_shield = enter_call;
+            }
+            if (exit != ExitKind::Fallthrough && !fctx.is_raw_ssa) {
+                auto& entry = fctx.cleanups[i - 1];
+                auto& cache = exit == ExitKind::Return ? entry.arg0 : entry.arg1;
+                auto* pred = builder_.GetInsertBlock();
+                bool reuse = cache != nullptr;
+                if (!reuse) cache = llvm::BasicBlock::Create(ctx_, "defer.tail", fctx.fn);
+                auto* tail = llvm::cast<llvm::BasicBlock>(cache);
+                builder_.CreateBr(tail);
+                if (!reuse) builder_.SetInsertPoint(tail);
+                auto it = tail->begin();
+                for (auto* state : {&payload, &is_err_ret, &prev_shield, &active_cancelled}) {
+                    if (!*state) continue;
+                    auto* phi = reuse ? llvm::cast<llvm::PHINode>(&*it++)
+                                      : builder_.CreatePHI((*state)->getType(), 2);
+                    phi->addIncoming(*state, pred);
+                    *state = phi;
+                }
+                if (reuse) return true;
             }
             const size_t saved_locals = fctx.locals.size();
             const size_t saved_cleanups = fctx.cleanups.size();
@@ -238,11 +255,11 @@ bool PirLowerer::emit_cleanups_to(FnCtx& fctx, size_t base_depth, std::string& e
                 auto* cont_bb = llvm::BasicBlock::Create(ctx_, "errdefer.cont." + std::to_string(fctx.tmp_counter++), fctx.fn);
                 builder_.CreateCondBr(is_err_ret, run_bb, cont_bb);
                 builder_.SetInsertPoint(run_bb);
-                ok = lower_structured_block(fctx, c.defer_block, nullptr, err);
-                if (ok && !is_block_terminated()) builder_.CreateBr(cont_bb);
+                ok = lower(c.defer_block);
+                if (ok && !done()) builder_.CreateBr(cont_bb);
                 builder_.SetInsertPoint(cont_bb);
             } else {
-                ok = lower_structured_block(fctx, c.defer_block, nullptr, err);
+                ok = lower(c.defer_block);
             }
             fctx.cleanup_cancelled = saved_cancelled;
             fctx.shield_cleanup = saved_shield_flag;
@@ -251,13 +268,22 @@ bool PirLowerer::emit_cleanups_to(FnCtx& fctx, size_t base_depth, std::string& e
             fctx.locals.resize(saved_locals);
         }
     }
-    if (prev_shield && !is_block_terminated()) {
-        auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
-        auto* leave_fn = get_runtime_fn("keel_cancel_shield_leave", llvm::Type::getVoidTy(ctx_), {i64_ty});
-        auto* leave_call = create_coerced_call(leave_fn, {prev_shield});
+    if (prev_shield && !done()) {
+        auto* i64_ty = builder_.getInt64Ty();
+        auto* leave_fn = runtime("keel_cancel_shield_leave", llvm::Type::getVoidTy(ctx_), {i64_ty});
+        auto* leave_call = builder_.CreateCall(leave_fn, {prev_shield});
         leave_call->addFnAttr(llvm::Attribute::get(ctx_, "keel.cleanup.leave"));
     }
     return true;
+}
+
+bool PirLowerer::emit_cleanups_to(FnCtx& fctx, size_t base_depth, std::string& err,
+                                  llvm::Value* is_err_ret) {
+    llvm::Value* unused = nullptr;
+    return cleanup_chain(fctx, base_depth, ExitKind::Fallthrough, unused, is_err_ret, builder_,
+            [&](llvm::StringRef name, llvm::Type* ret, llvm::ArrayRef<llvm::Type*> args) {
+                return get_runtime_fn(name, ret, args);
+            }, [&](uint32_t block) { return lower_structured_block(fctx, block, nullptr, err); });
 }
 
 bool PirLowerer::emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, std::string& err) {
@@ -267,7 +293,14 @@ bool PirLowerer::emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, 
     if (!types_.is_void(fd.ret_type)) {
         if (!coerce_val(fctx, val, fd.ret_type, coerced, err)) return false;
     }
-    if (run_cleanups) {
+    // Snapshot the result before a defer can mutate a returned local. The
+    // noalias destination also avoids carrying a large value through each PHI.
+    if (fctx.is_dps_sret && coerced.v) {
+        PirTypeLayout layout{};
+        if (!types_.get_layout(fd.ret_type, layout, err)) return false;
+        emit_store_val(fctx, coerced.v, fctx.dps_out_ptr, layout.align);
+    }
+    if (run_cleanups && !fctx.cleanups.empty()) {
         llvm::Value* is_err_ret = nullptr;
         const auto* rt = types_.raw_type(fd.ret_type);
         if (rt && rt->kind == CBPIR_TY_OPT && types_.is_nullable_opt(fd.ret_type)) {
@@ -286,22 +319,17 @@ bool PirLowerer::emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, 
                 is_err_ret = builder_.CreateICmpEQ(tag, llvm::ConstantInt::get(tag->getType(), 0));
             }
         }
-        if (!emit_cleanups_to(fctx, 0u, err, is_err_ret)) return false;
+        if (fctx.is_dps_sret || types_.is_void(fd.ret_type)) coerced.v = nullptr;
+        if (!cleanup_chain(fctx, 0, ExitKind::Return, coerced.v, is_err_ret, builder_,
+            [&](llvm::StringRef name, llvm::Type* ret, llvm::ArrayRef<llvm::Type*> args) {
+                return get_runtime_fn(name, ret, args);
+            }, [&](uint32_t block) { return lower_structured_block(fctx, block, nullptr, err); })) return false;
         if (is_block_terminated()) return true;
     }
     if (fctx.profile_start) {
         auto* leave = get_runtime_fn("keel_bench_profile_leave", llvm::Type::getVoidTy(ctx_),
                                      {types_.ptr_type(), llvm::Type::getInt64Ty(ctx_)});
         builder_.CreateCall(leave, {fctx.fn, fctx.profile_start});
-    }
-    if (fctx.is_dps_sret) {
-        if (coerced.v && !llvm::isa<llvm::UndefValue>(coerced.v)) {
-            PirTypeLayout layout{};
-            if (!types_.get_layout(fd.ret_type, layout, err)) return false;
-            builder_.CreateAlignedStore(coerced.v, fctx.dps_out_ptr, llvm::Align(std::max<uint64_t>(1u, layout.align)));
-        }
-        builder_.CreateRetVoid();
-        return true;
     }
     if (fctx.is_compact_result) {
         llvm::Type* compact_ty = fctx.fn->getReturnType();
@@ -323,6 +351,32 @@ bool PirLowerer::emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, 
         builder_.CreateRet(rv);
     }
     return true;
+}
+
+void PirLowerer::profile_branch(FnCtx& f, uint32_t local, llvm::CondBrInst* br) {
+    auto* r = site(f, local, 2);
+    if (!r) return;
+    if (!f.counters) {
+        br->setMetadata(llvm::LLVMContext::MD_prof, llvm::MDBuilder(ctx_).createBranchWeights(r[2], r[3]));
+        return;
+    }
+    llvm::IRBuilder<> b(br);
+    increment(f, b, b.CreateSelect(br->getCondition(), b.getInt64(r[0]), b.getInt64(r[0] + 1)));
+}
+
+void PirLowerer::profile_switch(FnCtx& f, uint32_t local, llvm::SwitchInst* sw) {
+    auto* r = site(f, local, 3);
+    if (!r || r[1] != sw->getNumSuccessors()) return;
+    llvm::IRBuilder<> b(sw);
+    llvm::Value* offset = b.getInt64(r[0] + r[2]);
+    llvm::SmallVector<uint32_t, 8> weights{uint32_t(r[2])};
+    for (auto item : sw->cases()) {
+        auto w = r[2 + item.getSuccessorIndex()];
+        if (f.counters) offset = b.CreateSelect(b.CreateICmpEQ(sw->getCondition(), item.getCaseValue()), b.getInt64(r[0] + w), offset);
+        else weights.push_back(w);
+    }
+    if (f.counters) increment(f, b, offset);
+    else sw->setMetadata(llvm::LLVMContext::MD_prof, llvm::MDBuilder(ctx_).createBranchWeights(weights));
 }
 
 bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
@@ -372,6 +426,26 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
             nullable_ptr, llvm::ConstantPointerNull::get(types_.ptr_type()));
     }
 
+    llvm::SwitchInst* dispatch = nullptr;
+    // A profile row cannot certify arm shape. Compare constants at the selector width.
+    auto literal_match = [&] {
+        std::unordered_set<llvm::Constant*> tags;
+        for (uint32_t i = 0; i < ins.op2; ++i) {
+            auto id = view_.extra_u32[ins.op1 + i];
+            if (id >= fctx.pod->insts_len) return false;
+            const auto& arm = view_.insts[fctx.pod->insts_start + id];
+            if (arm.opcode != CBPIR_OP_MATCH_ARM || size_t(arm.op2) + 4 > view_.extra_u32_count) return false;
+            auto* meta = view_.extra_u32 + arm.op2;
+            if (meta[3]) return false;
+            if (i + 1 == ins.op2) return arm.op1 == CBPIR_PAT_DEFAULT;
+            if (arm.op1 != CBPIR_PAT_INT && arm.op1 != CBPIR_PAT_BOOL) return false;
+            if (!tags.insert(llvm::ConstantInt::get(tag_val->getType(), meta[0] | (uint64_t(meta[1]) << 32))).second) return false;
+        }
+        return false;
+    };
+    if (auto* row = site(fctx, fctx.cur_inst_local, 3);
+        row && ins.op2 >= 2 && row[1] == ins.op2 && tag_val->getType()->isIntegerTy() && literal_match())
+        dispatch = builder_.CreateSwitch(tag_val, exit_bb, ins.op2 - 1);
     bool any_live = false;
     for (uint32_t ai = 0; ai < ins.op2; ++ai) {
         uint32_t arm_inst_id = view_.extra_u32[ins.op1 + ai];
@@ -419,7 +493,10 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
             eu_mem_tid = view_.extra_u32[st->extra_start + pat_member];
         }
 
-        if (pat_kind == CBPIR_PAT_DEFAULT || pat_kind == CBPIR_PAT_NONE) {
+        if (dispatch) {
+            if (pat_kind == CBPIR_PAT_DEFAULT) dispatch->setDefaultDest(arm_bb);
+            else dispatch->addCase(llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(tag_val->getType()), pat_tag), arm_bb);
+        } else if (pat_kind == CBPIR_PAT_DEFAULT || pat_kind == CBPIR_PAT_NONE) {
             builder_.CreateBr(arm_bb);
         } else {
             next_bb = llvm::BasicBlock::Create(ctx_, "match.next." + std::to_string(fctx.tmp_counter++), fctx.fn);
@@ -451,7 +528,7 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
             } else {
                 cond = builder_.CreateICmpEQ(tag_val, llvm::ConstantInt::get(tag_val->getType(), pat_tag));
             }
-            builder_.CreateCondBr(cond, arm_bb, next_bb);
+            profile_branch(fctx, arm_inst_id, builder_.CreateCondBr(cond, arm_bb, next_bb));
         }
 
         builder_.SetInsertPoint(arm_bb);
@@ -591,9 +668,11 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
         fctx.cleanups.resize(saved_cleanups);
         fctx.locals.resize(saved_locals);
 
+        if (dispatch) continue;
         if (!next_bb) break; // default arm terminates dispatch
         builder_.SetInsertPoint(next_bb);
     }
+    if (dispatch) profile_switch(fctx, fctx.cur_inst_local, dispatch);
 
     if (!is_block_terminated()) {
         builder_.CreateBr(exit_bb);
@@ -667,6 +746,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
             }
             auto* br = builder_.CreateCondBr(cond.v, fctx.cfg_bbs[ins.op1], fctx.cfg_bbs[ins.op2]);
             attach_branch_weights(br, cond.likelihood);
+            profile_branch(fctx, inst_local, br);
             out = {};
             return true;
         }
@@ -676,6 +756,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         auto* join_bb = llvm::BasicBlock::Create(ctx_, "if.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* br = builder_.CreateCondBr(cond.v, yes_bb, no_bb);
         attach_branch_weights(br, cond.likelihood);
+        profile_branch(fctx, inst_local, br);
 
         builder_.SetInsertPoint(yes_bb);
         if (ins.op1 != CBPIR_NONE) {
@@ -715,6 +796,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         auto* join_bb = llvm::BasicBlock::Create(ctx_, "ife.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* br = builder_.CreateCondBr(cond.v, yes_bb, no_bb);
         attach_branch_weights(br, cond.likelihood);
+        profile_branch(fctx, inst_local, br);
 
         builder_.SetInsertPoint(yes_bb);
         PirVal yv{};
@@ -797,6 +879,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
                 }
                 sw->addCase(llvm::ConstantInt::get(ity, view_.consts[cid].bits_or_off), fctx.cfg_bbs[blk]);
             }
+            profile_switch(fctx, inst_local, sw);
             out = {};
             return true;
         }
@@ -819,6 +902,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
             sw->addCase(llvm::ConstantInt::get(ity, view_.consts[cid].bits_or_off), cbb);
             case_bbs.push_back({cbb, blk});
         }
+        profile_switch(fctx, inst_local, sw);
         bool any_live = false;
         for (const auto& [cbb, blk] : case_bbs) {
             builder_.SetInsertPoint(cbb);
@@ -862,6 +946,8 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         auto* head_bb = llvm::BasicBlock::Create(ctx_, "while.head." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* body_bb = llvm::BasicBlock::Create(ctx_, "while.body." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* exit_bb = llvm::BasicBlock::Create(ctx_, "while.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
+        auto* loop = site(fctx, inst_local, 5 | (1 << 8));
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 0));
         builder_.CreateBr(head_bb);
 
         builder_.SetInsertPoint(head_bb);
@@ -870,10 +956,12 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         if (!is_block_terminated()) {
             auto* br = builder_.CreateCondBr(cond.v, body_bb, exit_bb);
             attach_branch_weights(br, cond.likelihood);
+            profile_branch(fctx, inst_local, br);
         }
 
         fctx.loops.push_back({head_bb, exit_bb, fctx.cleanups.size(), nullptr, CBPIR_NONE});
         builder_.SetInsertPoint(body_bb);
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 1));
         if (targs[1].tag == CBPIR_XTAG_BLOCK) {
             if (!lower_structured_block(fctx, targs[1].payload, nullptr, err)) return false;
         }
@@ -881,6 +969,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         fctx.loops.pop_back();
 
         builder_.SetInsertPoint(exit_bb);
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 2));
         out = {};
         return true;
     }
@@ -957,6 +1046,8 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         auto* body_bb = llvm::BasicBlock::Create(ctx_, "for.body." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* step_bb = llvm::BasicBlock::Create(ctx_, "for.step." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* exit_bb = llvm::BasicBlock::Create(ctx_, "for.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
+        auto* loop = site(fctx, inst_local, 5 | (1 << 8));
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 0));
         builder_.CreateBr(head_bb);
 
         builder_.SetInsertPoint(head_bb);
@@ -967,12 +1058,13 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         } else {
             cond = is_unsigned ? builder_.CreateICmpULT(cur, end_val) : builder_.CreateICmpSLT(cur, end_val);
         }
-        builder_.CreateCondBr(cond, body_bb, exit_bb);
+        profile_branch(fctx, inst_local, builder_.CreateCondBr(cond, body_bb, exit_bb));
 
         const size_t saved_locals = fctx.locals.size();
         fctx.locals.push_back({bind_sym, bind_tid, slot, 8u});
         fctx.loops.push_back({step_bb, exit_bb, fctx.cleanups.size(), nullptr, CBPIR_NONE});
         builder_.SetInsertPoint(body_bb);
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 1));
         if (body_blk != CBPIR_NONE) {
             if (!lower_structured_block(fctx, body_blk, nullptr, err)) return false;
         }
@@ -993,24 +1085,25 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         emit_finite_backedge(head_bb);
 
         builder_.SetInsertPoint(exit_bb);
+        if (loop && fctx.counters) increment(fctx, builder_, builder_.getInt64(loop[0] + 2));
         out = {};
         return true;
     }
 
-    case CBPIR_OP_BREAK: {
-        if (fctx.loops.empty()) { err = "cbpir: BREAK outside loop"; return false; }
-        const auto loop = fctx.loops.back();
-        if (!emit_cleanups_to(fctx, loop.cleanup_depth, err)) return false;
-        if (!is_block_terminated()) builder_.CreateBr(loop.break_bb);
-        out = {};
-        return true;
-    }
-
+    case CBPIR_OP_BREAK:
     case CBPIR_OP_CONTINUE: {
-        if (fctx.loops.empty()) { err = "cbpir: CONTINUE outside loop"; return false; }
+        if (fctx.loops.empty()) { err = "cbpir: loop exit outside loop"; return false; }
         const auto loop = fctx.loops.back();
-        if (!emit_cleanups_to(fctx, loop.cleanup_depth, err)) return false;
-        if (!is_block_terminated()) builder_.CreateBr(loop.cont_bb);
+        llvm::Value* breaking = builder_.getInt1(ins.opcode == CBPIR_OP_BREAK);
+        if (!cleanup_chain(fctx, loop.cleanup_depth, ExitKind::Loop, breaking, nullptr, builder_,
+            [&](llvm::StringRef name, llvm::Type* ret, llvm::ArrayRef<llvm::Type*> args) {
+                return get_runtime_fn(name, ret, args);
+            }, [&](uint32_t block) { return lower_structured_block(fctx, block, nullptr, err); })) return false;
+        if (!is_block_terminated()) {
+            if (auto* bit = llvm::dyn_cast<llvm::ConstantInt>(breaking))
+                builder_.CreateBr(bit->isOne() ? loop.break_bb : loop.cont_bb);
+            else builder_.CreateCondBr(breaking, loop.break_bb, loop.cont_bb);
+        }
         out = {};
         return true;
     }
@@ -1077,6 +1170,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         auto* exit_bb = llvm::BasicBlock::Create(ctx_, "prop.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* br = builder_.CreateCondBr(present, yes_bb, no_bb);
         if (ins.opcode == CBPIR_OP_TRY) attach_branch_weights(br, 1);
+        profile_branch(fctx, inst_local, br);
 
         builder_.SetInsertPoint(no_bb);
         if (ins.opcode == CBPIR_OP_TRY) {

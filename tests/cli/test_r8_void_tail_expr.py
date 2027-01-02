@@ -156,7 +156,7 @@ fn main() {
     def test_cbpir_verify_expr_stmt_invariants(self):
         source = """
 import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
-import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.kova_hir_lower.{lower_source_to_hir}
 import stage1.pir.cbpir_format.{
     CBPIR_OP_EXPR_STMT, CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
     cbpir_read_extra_u32, cbpir_read_inst, cbpir_read_section_dir,

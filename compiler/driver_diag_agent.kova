@@ -27,6 +27,10 @@ struct AgentDiagnostic {
     warning: bool,
     order: i64,
     cascade: bool,
+    symbol: String = "",
+    expected_type: String = "",
+    hole_kind: String = "",
+    typed_hole: bool = false,
 }
 
 fn agent_read_entry(entry: String, governance: bool, lint: bool, mut seen: DomainSet[String],
@@ -60,32 +64,106 @@ fn agent_read_entry(entry: String, governance: bool, lint: bool, mut seen: Domai
     if !lint || fresh { diagnostics.push(d) }
 }
 
-fn agent_read_envelope(text: String, nested: bool, mut diagnostics: DomainVec[AgentDiagnostic]) {
+fn agent_read_typed_hole(entry: String, mut diagnostics: DomainVec[AgentDiagnostic]) {
+    let cursor = JsonCursor.create(entry)
+    cursor.expect_object_start() catch { return }
+    let mut d = AgentDiagnostic {
+        original: "", code: "E0242", file: "<cli>", line: 1, col: 1,
+        message: "", trace: "", warning: true, order: diagnostics.len(), cascade: false,
+        symbol: "", expected_type: "UNKNOWN", hole_kind: "typed_hole", typed_hole: true,
+    }
+    while true {
+        let field = cursor.next_object_field() catch { return }
+        let Some(key) = field else { break }
+        if key == "symbol" { d.symbol = cursor.read_string() catch { return } }
+        else if key == "qualified_symbol" {
+            let qualified = cursor.read_string() catch { return }
+            if d.symbol == "" { d.symbol = qualified }
+        }
+        else if key == "kind" { d.hole_kind = cursor.read_string() catch { return } }
+        else if key == "file" { d.file = cursor.read_string() catch { return } }
+        else if key == "line" { d.line = cursor.read_i64() catch { return } }
+        else if key == "col" { d.col = cursor.read_i64() catch { return } }
+        else if key == "message" { d.message = cursor.read_string() catch { return } }
+        else if key == "expected_type" { d.expected_type = cursor.read_string() catch { return } }
+        else { cursor.skip_value() catch { return } }
+    }
+    if d.symbol == "" { d.symbol = "<unknown>" }
+    if d.line <= 0 { d.line = 1 }
+    if d.col <= 0 { d.col = 1 }
+    if d.expected_type == "" { d.expected_type = "UNKNOWN" }
+    if d.hole_kind == "" { d.hole_kind = "typed_hole" }
+    if d.message == "" { d.message = "typed hole in `" + d.symbol + "`" }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("code", d.code)
+    json.field_str("severity", "warning")
+    json.field_str("file", d.file)
+    json.field_i64("line", d.line)
+    json.field_i64("col", d.col)
+    json.field_str("message", d.message)
+    json.field_str("symbol", d.symbol)
+    json.field_str("expected_type", d.expected_type)
+    json.field_str("kind", d.hole_kind)
+    json.end_object()
+    d.original = json.finish()
+    diagnostics.push(d)
+}
+
+fn agent_read_envelope_inner(text: String, nested: bool, mut diagnostics: DomainVec[AgentDiagnostic],
+                             mut nested_holes: DomainVec[String]) {
     let cursor = JsonCursor.create(text)
     cursor.expect_object_start() catch { return }
     // Prefer compiler diagnostics (e.g. W0110 with its deprecation note)
     // over lints at the same site, regardless of JSON field order.
     let mut seen = DomainSet[String].create()
     let mut lints = DomainVec[String].new()
-    defer { seen.drop(); lints.drop() }
+    let mut top_holes = DomainVec[String].new()
+    defer { seen.drop(); lints.drop(); top_holes.drop() }
     while true {
         let field = cursor.next_object_field() catch { return }
         let Some(key) = field else { break }
-        if key != "diagnostics" && key != "lints" && key != "findings" && (nested || key != "targets") {
+        let typed_holes = key == "typed_holes"
+        if key != "diagnostics" && key != "lints" && key != "findings" && (nested || key != "targets") && !typed_holes {
             cursor.skip_value() catch { return }
             continue
         }
         cursor.expect_array_start() catch { return }
         while cursor.next_array_elem() catch { return } {
             let entry = cursor.read_raw_value() catch { return }
-            if key == "targets" { agent_read_envelope(entry, true, mut diagnostics) }
+            if key == "targets" { agent_read_envelope_inner(entry, true, mut diagnostics, mut nested_holes) }
             else if key == "lints" { lints.push(entry) }
+            else if typed_holes {
+                if nested { nested_holes.push(entry) }
+                else { top_holes.push(entry) }
+            }
             else { agent_read_entry(entry, key == "findings", false, mut seen, mut diagnostics) }
+        }
+    }
+    if !nested {
+        // Consume aggregate top-level typed_holes once (preserving sibling-file
+        // holes even when no separate target entry exists). Fall back to nested
+        // target arrays only when the envelope omits top-level typed_holes.
+        if top_holes.len() > 0 {
+            for i in 0..top_holes.len() {
+                agent_read_typed_hole(top_holes.index_get(i), mut diagnostics)
+            }
+        } else {
+            for i in 0..nested_holes.len() {
+                agent_read_typed_hole(nested_holes.index_get(i), mut diagnostics)
+            }
         }
     }
     for i in 0..lints.len() {
         agent_read_entry(lints.index_get(i), false, true, mut seen, mut diagnostics)
     }
+}
+
+fn agent_read_envelope(text: String, nested: bool, mut diagnostics: DomainVec[AgentDiagnostic]) {
+    let mut nested_holes = DomainVec[String].new()
+    defer nested_holes.drop()
+    agent_read_envelope_inner(text, nested, mut diagnostics, mut nested_holes)
 }
 
 fn agent_read_output(output: String, mut diagnostics: DomainVec[AgentDiagnostic]) {
@@ -137,8 +215,9 @@ fn agent_location(d: AgentDiagnostic) -> String {
 }
 
 fn agent_utf8_end(value: String, end: i64) -> i64 {
-    let mut at = end
-    while at < byte_len(value) && byte_at(value, at) >= 128 && byte_at(value, at) < 192 { at -= 1 }
+    let size = byte_len(value)
+    let mut at = if end < 0 { 0 } else if end > size { size } else { end }
+    while at > 0 && at < size && byte_at(value, at) >= 128 && byte_at(value, at) < 192 { at -= 1 }
     return at
 }
 
@@ -326,6 +405,10 @@ fn agent_compact_line(d: AgentDiagnostic, group: String) -> String {
         (if d.warning { ",\"sev\":\"warn\"" } else { "" }) + ",\"msg\":" + agent_quote(agent_message(message)) +
         (if d.id == "" { "" } else { ",\"id\":" + agent_quote(d.id) }) +
         (if d.ai_hint == "" { "" } else { ",\"ai_hint\":" + agent_quote(d.ai_hint) }) +
+        (if d.symbol == "" { "" } else { ",\"symbol\":" + agent_quote(d.symbol) }) +
+        (if d.expected_type == "" { "" } else { ",\"expected_type\":" + agent_quote(d.expected_type) }) +
+        (if d.hole_kind == "" { "" } else { ",\"kind\":" + agent_quote(d.hole_kind) }) +
+        (if d.typed_hole { ",\"typed_hole\":true" } else { "" }) +
         detail + hint + group + "}\n"
 }
 
@@ -486,7 +569,12 @@ fn agent_fragment_end(text: String, offset: i64, budget: i64) -> i64 {
         used += width
         at += 1
     }
-    return agent_utf8_end(text, at)
+    let end = agent_utf8_end(text, at)
+    if end <= offset && offset < byte_len(text) {
+        if at > offset { return at }
+        return offset + 1
+    }
+    return end
 }
 
 fn agent_page(mut diagnostics: DomainVec[AgentDiagnostic], errors: i64, ok: bool, requested: i64) -> String {

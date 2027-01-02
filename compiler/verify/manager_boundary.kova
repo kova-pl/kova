@@ -1,0 +1,67 @@
+//! A single verifier invocation owns the stack. Branches share immutable
+//! entry snapshots. Only guarded consumption of a frame changes its live bit.
+package stage1.verify.manager_boundary
+
+import stage1.kova_hir_model.{ManagerCleanupPlan, TypedHir, MANAGER_ARENA}
+import stage1.kova_hir_pool.{hir_i64}
+import stage1.storage.vec.{DomainVec}
+
+pub const EXIT_NORMAL: u16 = 1
+pub const EXIT_ERROR: u16 = 2
+pub const EXIT_RETURN: u16 = 4
+pub const EXIT_BREAK: u16 = 8
+pub const EXIT_CONTINUE: u16 = 16
+pub const EXIT_CANCEL: u16 = 32
+pub const EXIT_UNWIND: u16 = 64
+
+pub struct ManagerFrame {
+    pub plan: ManagerCleanupPlan,
+    pub saved: String,
+    pub bound: String,
+    pub live: String,
+}
+
+pub struct ManagerState {
+    pub ambient: String = "",
+    pub call_base: i64 = 0,
+    pub loop_base: i64 = 0,
+    pub exit_tag: String = "(_ bv0 64)",
+}
+
+pub struct PendingExit {
+    pub kind: u16,
+    pub guard: String,
+    pub target: i64,
+}
+
+pub fn manager_exit_name(kind: u16) -> String {
+    if kind == EXIT_NORMAL { return "normal" }
+    if kind == EXIT_ERROR { return "error" }
+    if kind == EXIT_RETURN { return "early_return" }
+    if kind == EXIT_BREAK { return "break" }
+    if kind == EXIT_CONTINUE { return "continue" }
+    if kind == EXIT_CANCEL { return "cancel" }
+    return "unwind"
+}
+
+pub fn manager_plan(hir: TypedHir, id: u32) -> Option[ManagerCleanupPlan] {
+    let Some(boundary) = hir.manager_boundaries.get(hir_i64(id)) else { return None }
+    let plan = boundary.cleanup
+    let e = hir.exprs.index_get(hir_i64(id))
+    if plan.boundary_id != id || plan.entry_expr != e.data2 || plan.body_block != e.data0 ||
+       plan.binding_class != MANAGER_ARENA || boundary.owner_identity == "" { return None }
+    return Some(plan)
+}
+
+// The work list discharges the implementation in a fresh proof context,
+// including when the CLI verifies just one client with --fn.
+pub fn schedule_manager(hir: TypedHir, site: u32, fid: u32, work: DomainVec[u32]) -> bool {
+    if !hir.manager_contracts.contains(hir_i64(fid)) { return true }
+    let Some(b) = hir.manager_boundaries.get(hir_i64(site)) else { return false }
+    if b.contract_id != fid || b.owner_identity == "" { return false }
+    for id in work {
+        if id == fid { return true }
+    }
+    work.push(fid)
+    return true
+}

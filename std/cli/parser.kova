@@ -14,19 +14,6 @@ import parser_validate
 import env
 import completion
 
-fn init_slots(scope: CliScope) -> MatchTable {
-    let extra = if scope.command.subcommands.len() > 0 { 1 } else { 0 }
-    let mut slots = MatchTable.create(scope.field_count() + extra)
-    let mut index = 0
-    while index < scope.field_count() {
-        let field = scope.field(index)
-        let kind = if field.is_option() { MatchKind.NamedOption } else { MatchKind.Positional }
-        slots = slots.push(MatchSlot.empty(field.name, kind))
-        index += 1
-    }
-    return slots
-}
-
 fn missing_value(option: String, usage: String) -> CommandError {
     return usage_error(CommandErrKind.MissingValue,
         "option '" + option + "' requires a value", option, usage)
@@ -135,8 +122,16 @@ fn parse_short(scope: CliScope, slots: MatchTable, args: []String, index: i64, t
     return Ok(ShortResult.Consumed(1))
 }
 
+fn descendant_slot(child: Matches, index: i64) -> MatchSlot {
+    let slot = child.slots.data[index]
+    return (best_descendant_option(child, slot.name) ?? slot).detached()
+}
+
 fn merge_child_options(scope: CliScope, slots_in: MatchTable, child: Matches, child_fields: i64, usage: String) -> Result[MatchTable, CommandError] {
-    let mut slots = slots_in
+    // Each descendant can contribute at most one additional named slot.
+    let mut slots = MatchTable.create(slots_in.len + child.slots.len)
+    for i in 0..slots_in.len { slots.data[i] = slots_in.data[i].detached() }
+    slots.len = slots_in.len
     // CliScope.child lays out this scope's globals in slot order after the child's own fields.
     let mut inherited = child_fields
     let mut index = 0
@@ -145,12 +140,11 @@ fn merge_child_options(scope: CliScope, slots_in: MatchTable, child: Matches, ch
         if field.global {
             let slot = child.slots.data[inherited]
             if slot.source != None {
-                let mut current = slots.data[index]
+                let mut current = slots_in.data[index].detached()
                 ensure_not_duplicate(current, field, usage)?
-                if option_source_rank(current.source) >= option_source_rank(slot.source) {
-                    slots.data[index] = current
-                } else {
-                    slots.data[index] = current.merge(slot)
+                if option_source_rank(current.source) < option_source_rank(slot.source) {
+                    let merged = current.merge(slot)
+                    slots.data[index] = merged
                 }
             }
             inherited += 1
@@ -175,16 +169,15 @@ fn merge_child_options(scope: CliScope, slots_in: MatchTable, child: Matches, ch
                 candidate_index += 1
             }
             if existing >= 0 {
-                let current = slots.data[existing]
-                let winner = (best_descendant_option(child, slot.name) ?? slot).detached()
-                if option_source_rank(winner.source) > option_source_rank(current.source) {
+                let winner = descendant_slot(child, index)
+                if option_source_rank(winner.source) > option_source_rank(slots.data[existing].source) {
                     slots.data[existing] = winner
                 }
-                index += 1
-                continue
+            } else {
+                let added = descendant_slot(child, index)
+                slots.data[slots.len] = added
+                slots.len += 1
             }
-            let winner = (best_descendant_option(child, slot.name) ?? slot).detached()
-            slots = slots.push(winner)
         }
         index += 1
     }
@@ -195,7 +188,16 @@ fn parse_level(scope: CliScope, args: []String, start: i64,
                env: CliEnvLookup, root: CliCommandSpec) -> Result[ParseResult, CommandError] {
     let cmd = scope.command
     let usage = help_usage(scope)
-    let mut slots = init_slots(scope)
+    let extra = if scope.command.subcommands.len() > 0 { 1 } else { 0 }
+    let mut slots = MatchTable.create(scope.field_count() + extra)
+    let mut field_index = 0
+    while field_index < scope.field_count() {
+        let field = scope.field(field_index)
+        let kind = if field.is_option() { MatchKind.NamedOption } else { MatchKind.Positional }
+        slots.data[field_index] = MatchSlot.empty(field.name, kind)
+        slots.len += 1
+        field_index += 1
+    }
     let mut positionals = MatchStrings.empty()
     let mut trailing = MatchStrings.empty()
     let mut positional = 0
@@ -244,16 +246,17 @@ fn parse_level(scope: CliScope, args: []String, start: i64,
                 if sub.name == "completion" { return completion_outcome(root, args, index + 1, usage) }
                 let result = parse_level(scope.child(sub), args, index + 1, env, root)?
                 let child = match result {
-                    ParseResult.Matched(value) => value,
+                    ParseResult.Matched(value) => new SubMatchNode { value: value },
                     ParseResult.ExitText(text) => { return Ok(ParseResult.ExitText(text)) },
                 }
-                let mut slot = MatchSlot.empty(sub.name, MatchKind.Subcommand)
-                slots = slots.push(slot.record(Some(sub.name), 1, ValueSource.Subcommand))
-                slots = merge_child_options(scope, slots, child, sub.fields.len(), usage)?
+                slots.data[slots.len] = MatchSlot.empty(sub.name, MatchKind.Subcommand)
+                slots.record(slots.len, Some(sub.name), 1, ValueSource.Subcommand)
+                slots.len += 1
+                slots = merge_child_options(scope, slots, child.value, sub.fields.len(), usage)?
                 sub_index = Some(selected)
                 sub_name = sub.name
-                sub_path = if child.sub_path == "" { sub.name } else { sub.name + " " + child.sub_path }
-                sub_matches = Some(new SubMatchNode { value: child })
+                sub_path = if child.value.sub_path == "" { sub.name } else { sub.name + " " + child.value.sub_path }
+                sub_matches = Some(child)
                 break
             }
         }
@@ -271,7 +274,7 @@ fn parse_level(scope: CliScope, args: []String, start: i64,
     let groups = finalize_fields(cmd, slots, env, usage)?
     let matches = Matches {
         slots: slots, groups: groups, sub_index: sub_index, positionals: positionals,
-        trailing_values: trailing, sub_name: sub_name, sub_path: sub_path, sub: sub_matches,
+        trailing_values: trailing, sub_name: sub_name, sub_path: sub_path, sub: sub_matches
     }
     check_relations(cmd, matches, usage)?
     return Ok(ParseResult.Matched(matches))

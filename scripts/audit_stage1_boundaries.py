@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B -m unittest tests/tooling/test_stage1_boundaries.py && git diff --check
 """Audit stage1 import acyclicity, facade direction, and repository layering."""
 
 import argparse
@@ -38,23 +39,30 @@ BANNED_LEGACY_FILES = frozenset({
 
 def compiler_package_layer(module):
     """Map every stage1 module onto the 5-package acyclic compiler DAG (0..4)."""
-    if module.startswith(("storage/", "kova_syntax_")) or module in (
+    if module.startswith((
+        "storage/", "workspace/", "kova_syntax_",
+        "v2/verify_cores/", "v2/mem/", "v2/syntax/", "v2/diag/",
+    )) or module in (
         "kinds",
         "abi_flags",
         "runtime_abi",
         "session_config",
+        "diagnostics/origin",
         "diagnostics/registry",
         "build_dag_json",
+        "verify/proof_api",
     ):
         return 0
-    if module.startswith(("kova_hir_", "hir_facts/")):
+    if module.startswith(("kova_hir_", "hir/", "hir_facts/", "v2/sema/", "v2/query/")):
         return 1
     if module.startswith((
         "pir/", "direct_aarch64/", "direct_common/", "direct_x86_64/", "compile_baseline/",
+        "v2/pir/", "v2/backend/",
     )) or module in (
         "direct_backend",
         "pkg/solver",
         "opt/coff_x86_64_writer",
+        "opt/dwarf5_ehframe_writer",
         "opt/elf64_direct_writer",
         "direct_aarch64",
         "direct_wasm32",
@@ -523,10 +531,11 @@ def facade_children(module, graph, facts):
         if stem.endswith(marker):
             prefixes.add(stem[:-len(marker)] + "_")
     for prefix in sorted(prefixes, key=lambda value: (-len(value), value)):
+        allowed_parents = (Path(module).parent, Path(module).parent / "driver")
         family = {
             dependency
             for dependency in dependencies
-            if Path(dependency).parent == Path(module).parent
+            if Path(dependency).parent in allowed_parents
             and Path(dependency).stem.startswith(prefix)
         }
         if len(family) >= 2:
@@ -648,13 +657,39 @@ def layering_violations(root):
     )
 
 
+def external_foundation_violations(root):
+    """Enforce closed allowlist for external `packages/kova_isa` L1 foundations."""
+    isa_dir = root / "packages/kova_isa/x/isa"
+    if not isa_dir.is_dir():
+        return []
+    import importlib.util
+
+    audit_path = Path(__file__).resolve().parent / "audit_isa_boundaries.py"
+    spec = importlib.util.spec_from_file_location("audit_isa_boundaries", audit_path)
+    if spec is None or spec.loader is None:
+        return []
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    report = module.audit(root)
+    return [
+        {
+            "layer": "x.isa",
+            "module": violation.get("file", "packages/kova_isa"),
+            "import": "",
+            "line": violation.get("line", 1),
+            "reason": violation.get("detail", violation.get("kind", "isa boundary violation")),
+        }
+        for violation in report["violations"]
+    ]
+
+
 def audit(root):
     root = root.resolve()
     modules, graph, facts = stage1_graph(root)
     facades = detect_facades(graph, facts)
     cycles = import_cycles(graph)
     inversions = facade_inversions(graph, facades)
-    layering = layering_violations(root)
+    layering = layering_violations(root) + external_foundation_violations(root)
     pkg_violations = package_layer_violations(graph)
     banned = banned_legacy_files(root)
     pkg_counts = {name: 0 for name in PACKAGE_LAYER_NAMES}

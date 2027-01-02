@@ -1,0 +1,239 @@
+package graph_test
+import stage1.verify.verify_obs_conflict.{ConflictLedger, EmbeddedPcoFact, ProofFactRecord, conflict_apply_graph}
+import std.fs.{read_to_string}
+import stage1.verify.evidence_graph.{empty_graph, graph_json, parse_graph, graph_digest,
+    EvidenceNode, EvidenceBinding, EvidenceEngine, EvidenceStatus, EvidenceEdge, EvidenceRelation,
+    evidence_id, pco_authorized}
+
+fn node(engine: EvidenceEngine, status: EvidenceStatus) -> EvidenceNode {
+    let mut n = EvidenceNode { id:"", engine:engine, status:status, claim_kind:"operation",
+        subject_digest:"subject", binding:EvidenceBinding { package_id:"pkg", concrete_fn_id:"f",
+            operation_id:"op", contract_digest:"contract", implementation_digest:"impl",
+            target_digest:"cpu", artifact_digest:"a", build_id:"build", code_epoch:"epoch" },
+        payload_digest:"receipt", context_digest:"ctx", bounds_digest:"bounds", coverage_digest:"all",
+        assumption_digest:"pre", tool_digest:"tool" }
+    n.id = evidence_id(n)
+    return n
+}
+
+@test
+fn round_trip() -> void {
+    let mut g = empty_graph()
+    let a = node(EvidenceEngine.RFC0064,EvidenceStatus.Proved)
+    let b = node(EvidenceEngine.SMT,EvidenceStatus.Proved)
+    let c = node(EvidenceEngine.Runtime,EvidenceStatus.Refuted)
+    let aid = a.id
+    let bid = b.id
+    let cid = c.id
+    g.nodes.push(a)
+    g.nodes.push(b)
+    g.nodes.push(c)
+    g.roots.push(aid + "")
+    g.edges.push(EvidenceEdge { source:aid, target:bid, relation:EvidenceRelation.Authorizes,
+        required:true, mapping_digest:"" })
+    let maps: []String = []
+    let raw = graph_json(g) catch { assert(false); return }
+    let parsed = parse_graph(raw) catch { assert(false); return }
+    assert(pco_authorized(parsed,aid,maps))
+    g.edges.push(EvidenceEdge { source:cid, target:bid, relation:EvidenceRelation.Contradicts,
+        required:false, mapping_digest:"" })
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    assert(!pco_authorized(g,aid,maps))
+    let second = graph_json(g) catch { assert(false); return }
+    let again = parse_graph(second) catch { assert(false); return }
+    assert(again.graph_digest == g.graph_digest)
+}
+
+@test
+fn tool_vector() -> void {
+    let raw = read_to_string("tests/verify/fv053/s7/tlc_graph.json") catch { assert(false); return }
+    let g = parse_graph(raw) catch { assert(false); return }
+    let roundtrip = graph_json(g) catch { assert(false); return }
+    assert(roundtrip == raw)
+}
+
+fn edge(a: String,b: String,kind: EvidenceRelation) -> EvidenceEdge {
+    return EvidenceEdge { source:a,target:b,relation:kind,required:true,mapping_digest:"" }
+}
+
+@test
+fn order_and_cycles() -> void {
+    let mut g = empty_graph()
+    let mut h = empty_graph()
+    let a = node(EvidenceEngine.SMT,EvidenceStatus.Proved)
+    let b = node(EvidenceEngine.TLC,EvidenceStatus.FiniteChecked)
+    let aid = a.id
+    let bid = b.id
+    g.nodes.push(a)
+    g.nodes.push(b)
+    h.nodes.push(node(EvidenceEngine.TLC,EvidenceStatus.FiniteChecked))
+    h.nodes.push(node(EvidenceEngine.SMT,EvidenceStatus.Proved))
+    g.roots.push(aid + "")
+    g.roots.push(bid + "")
+    h.roots.push(bid + "")
+    h.roots.push(aid + "")
+    g.edges.push(edge(aid,bid,EvidenceRelation.Assumes))
+    h.edges.push(edge(aid,bid,EvidenceRelation.Assumes))
+    let first = graph_digest(g) catch { assert(false); return }
+    let second = graph_digest(h) catch { assert(false); return }
+    assert(first == second)
+    g.edges.push(edge(bid,aid,EvidenceRelation.Authorizes))
+    if let Ok(_) = graph_digest(g) { assert(false) }
+    h.edges.push(edge(aid,"missing",EvidenceRelation.Discharges))
+    if let Ok(_) = graph_digest(h) { assert(false) }
+}
+
+@test
+fn scoped_quarantine() -> void {
+    let mut g = empty_graph()
+    let mut c = node(EvidenceEngine.SimUniverse,EvidenceStatus.Reproduced)
+    c.binding.code_epoch = "old"
+    c.id = evidence_id(c)
+    let cid = c.id
+    g.nodes.push(c)
+    g.nodes.push(node(EvidenceEngine.RFC0064,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.SMT,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.HIR,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.Runtime,EvidenceStatus.Refuted))
+    let root = g.nodes[1].id + ""
+    let proof = g.nodes[2].id + ""
+    let input = g.nodes[3].id + ""
+    g.roots.push(root + "")
+    g.edges.push(edge(root,proof,EvidenceRelation.Authorizes))
+    g.edges.push(edge(proof,input,EvidenceRelation.Discharges))
+    g.edges.push(edge(cid,input,EvidenceRelation.Contradicts))
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    let maps: []String = []
+    assert(pco_authorized(g,root,maps))
+    g.edges.push(edge(g.nodes[4].id,input,EvidenceRelation.Contradicts))
+    assert(!pco_authorized(g,root,maps))
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    assert(!pco_authorized(g,root,maps))
+    g.nodes.as_mut_slice()[4].payload_digest = "tampered"
+    if let Ok(_) = graph_digest(g) { assert(false) }
+}
+
+@test
+fn reject_finite_authorization_and_bad_maps() -> void {
+    let mut g = empty_graph()
+    g.nodes.push(node(EvidenceEngine.RFC0064,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.TLC,EvidenceStatus.FiniteChecked))
+    let root = g.nodes[0].id + ""
+    let model = g.nodes[1].id + ""
+    g.roots.push(root + "")
+    g.edges.push(edge(root,model,EvidenceRelation.Authorizes))
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    let maps: []String = []
+    assert(!pco_authorized(g,root,maps))
+    g.edges.push(edge(root,model,EvidenceRelation.Refines))
+    if let Ok(_) = graph_digest(g) { assert(false) }
+}
+
+@test
+fn graph_revokes_published_optimizations() {
+    let mut g = empty_graph()
+    g.nodes.push(node(EvidenceEngine.SMT,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.Runtime,EvidenceStatus.Refuted))
+    g.edges.push(edge(g.nodes[1].id,g.nodes[0].id,EvidenceRelation.Contradicts))
+    g.roots.push(g.nodes[0].id + "")
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    let ledger = ConflictLedger.new()
+    defer ledger.destroy()
+    let ids: []String = ["op","consumer","other"]
+    for id in ids {
+        let mut f = ProofFactRecord.empty()
+        f.fact_id = id + ""
+        f.status = "active"
+        f.build_id = "build"
+        f.build_generation = "epoch"
+        f.strong_guarantee_allowed = true
+        f.published_optimizations.push("elide_check")
+        if id == "consumer" { f.depends_on.push("op") }
+        ledger.facts.push(f)
+    }
+    let maps: []String = []
+    conflict_apply_graph(ledger,g,maps) catch { assert(false); return }
+    assert(ledger.facts.index_get(0).status == "quarantined_direct")
+    assert(ledger.facts.index_get(1).status == "quarantined_transitive")
+    for i in 0..2 {
+        let f = ledger.facts.index_get(i)
+        assert(!f.strong_guarantee_allowed && f.runtime_protections_intact)
+        assert(f.rollback_required_optimizations.len() == 1)
+    }
+    assert(ledger.facts.index_get(2).strong_guarantee_allowed)
+}
+
+@test
+fn different_operation_cannot_authorize() -> void {
+    let mut g = empty_graph()
+    let a = node(EvidenceEngine.RFC0064,EvidenceStatus.Proved)
+    let mut b = node(EvidenceEngine.SMT,EvidenceStatus.Proved)
+    b.binding.operation_id = "other"
+    b.id = evidence_id(b)
+    let root = a.id
+    g.roots.push(root + "")
+    g.edges.push(edge(root,b.id,EvidenceRelation.Authorizes))
+    g.nodes.push(a)
+    g.nodes.push(b)
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    let maps: []String = []
+    assert(!pco_authorized(g,root,maps))
+}
+
+@test
+fn required_artifact_must_remain_valid() -> void {
+    let maps: []String = []
+    for invalid in 0..3 {
+        let mut g = empty_graph()
+        g.nodes.push(node(EvidenceEngine.RFC0064,EvidenceStatus.Proved))
+        g.nodes.push(node(EvidenceEngine.SMT,EvidenceStatus.Proved))
+        g.nodes.push(node(EvidenceEngine.LLVM,if invalid == 1 { EvidenceStatus.Invalidated } else { EvidenceStatus.FiniteChecked }))
+        let root = g.nodes[0].id + ""
+        let artifact = g.nodes[2].id + ""
+        g.roots.push(root + "")
+        g.edges.push(edge(root,g.nodes[1].id,EvidenceRelation.Authorizes))
+        g.edges.push(edge(g.nodes[1].id,artifact,EvidenceRelation.BoundTo))
+        if invalid == 2 {
+            g.nodes.push(node(EvidenceEngine.Runtime,EvidenceStatus.Refuted))
+            g.edges.push(edge(g.nodes[3].id,artifact,EvidenceRelation.Contradicts))
+        }
+        g.graph_digest = graph_digest(g) catch { assert(false); return }
+        assert(pco_authorized(g,root,maps) == (invalid == 0))
+    }
+}
+
+@test
+fn admission_requires_exact_ledger_identity() {
+    let mut g = empty_graph()
+    g.nodes.push(node(EvidenceEngine.RFC0064,EvidenceStatus.Proved))
+    g.nodes.push(node(EvidenceEngine.SMT,EvidenceStatus.Proved))
+    let root = g.nodes[0].id
+    g.roots.push(root + "")
+    g.edges.push(edge(root,g.nodes[1].id,EvidenceRelation.Authorizes))
+    g.graph_digest = graph_digest(g) catch { assert(false); return }
+    let maps: []String = []
+    assert(pco_authorized(g,root,maps))
+    let ledger = ConflictLedger.new()
+    defer ledger.destroy()
+    for i in 0..8 {
+        let mut f = ProofFactRecord.empty()
+        f.fact_id = "op"
+        f.build_id = "build"
+        f.build_generation = "epoch"
+        f.status = "active"
+        f.proof_root_id = if i == 1 { "" } else { root + "" }
+        f.receipt_digest = if i == 2 { "other" } else { "receipt" }
+        f.package_id = "pkg"
+        f.concrete_fn_id = if i == 3 { "other" } else { "f" }
+        f.contract_digest = if i == 4 { "other" } else { "contract" }
+        f.implementation_digest = if i == 5 { "other" } else { "impl" }
+        f.target_digest = if i == 6 { "other" } else { "cpu" }
+        f.artifact_digest = if i == 7 { "" } else { "a" }
+        f.pco_facts.push(EmbeddedPcoFact { fact:"bound", vc_goal:"goal", file:"f",
+            line:1, col:1, expr_fingerprint:"expr" })
+        ledger.facts.push(f)
+    }
+    conflict_apply_graph(ledger,g,maps) catch { assert(false); return }
+    assert(ledger.facts.index_get(0).status == "active")
+    for i in 1..8 { assert(ledger.facts.index_get(i).status == "quarantined_direct") }
+}

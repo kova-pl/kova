@@ -1,0 +1,865 @@
+//! SW3 Test 2: CTJ2 Binary Wire Protocol, 5-Tier Dispatch, Unified Fuel Parity,
+//! Separate Semantic/Native Caches, and Worker Pool State Machine.
+package main
+
+import std.collections.{Vec}
+import v2_jit.ctj2_types.{
+    Digest256,
+    CtTier,
+    CtWorkerState,
+    CtTerminalStatus,
+    CtSourceSpan,
+    CtWireValue,
+    CtReadDep,
+    digest256_zero,
+    digest256_from_byte,
+    digest256_eq,
+    ct_tier_id,
+    ct_worker_state_id,
+    ct_status_code,
+    bytes_eq,
+}
+import v2_jit.ctj2_protocol.{
+    CTJ2_VERSION_MAJOR,
+    CTJ2_FLAG_REPLY,
+    CTJ2_FLAG_FINAL,
+    CTJ2_OP_HELLO,
+    CTJ2_OP_INSTALL_IMAGE,
+    CTJ2_OP_INVOKE_REQ,
+    CTJ2_OP_HOST_QUERY_REQ,
+    CTJ2_OP_HOST_QUERY_RESP,
+    CTJ2_OP_INVOKE_RESP,
+    CTJ2_OP_PING,
+    CTJ2_OP_RESET,
+    CTJ2_OP_SHUTDOWN,
+    CTJ2_COMPULSORY_FEATURES,
+    CTJ2_BACKEND_MACOS_SEATBELT,
+    CTJ2_MAX_PAYLOAD_BYTES,
+    Ctj2Header,
+    Ctj2HelloReq,
+    Ctj2HelloResp,
+    Ctj2InstallImageReq,
+    Ctj2InstallImageResp,
+    Ctj2InvokeReq,
+    Ctj2HostQueryReq,
+    Ctj2HostQueryResp,
+    Ctj2HygieneScope,
+    Ctj2Token,
+    Ctj2DiagLabel,
+    Ctj2Diagnostic,
+    Ctj2InvokeResp,
+    Ctj2PingPayload,
+    Ctj2ResetPayload,
+    Ctj2ShutdownPayload,
+    ctj2_encode_frame,
+    ctj2_decode_frame,
+    ctj2_encode_hello_req,
+    ctj2_decode_hello_req,
+    ctj2_encode_hello_resp,
+    ctj2_decode_hello_resp,
+    ctj2_encode_install_image_req,
+    ctj2_decode_install_image_req,
+    ctj2_encode_install_image_resp,
+    ctj2_decode_install_image_resp,
+    ctj2_encode_invoke_req,
+    ctj2_decode_invoke_req,
+    ctj2_encode_host_query_req,
+    ctj2_decode_host_query_req,
+    ctj2_encode_host_query_resp,
+    ctj2_decode_host_query_resp,
+    ctj2_encode_invoke_resp,
+    ctj2_decode_invoke_resp,
+    ctj2_encode_ping,
+    ctj2_decode_ping,
+    ctj2_encode_reset,
+    ctj2_decode_reset,
+    ctj2_encode_shutdown,
+    ctj2_decode_shutdown,
+}
+import v2_jit.ctj2_dispatch.{
+    CtDispatchMode,
+    CtEvalPlan,
+    CtDispatchEnv,
+    CtFuelEvent,
+    CtFuelSchedule,
+    CtTraceOp,
+    ct_cold_cost_estimate,
+    ct_is_native_profitable,
+    ct_ewma_update_clamped,
+    select_ct_tier,
+    ct_eval_trace_interp,
+    ct_eval_trace_native_fused,
+}
+import v2_jit.ctj2_pool.{
+    SemanticKeyInput,
+    SemanticCacheEntry,
+    SemanticResultCache,
+    CompiledKeyInput,
+    NativeCodeCache,
+    CtWorkerPool,
+    compute_semantic_key,
+    compute_compiled_key,
+}
+
+fn make_hdr(op: u8, flags: u8, seq: u32, inv: u64) -> Ctj2Header {
+    return Ctj2Header {
+        major: CTJ2_VERSION_MAJOR,
+        opcode: op,
+        flags: flags,
+        payload_len: 0,
+        sequence: seq,
+        session_id: 0x1122334455667788,
+        generation: 3,
+        invocation_id: inv,
+    }
+}
+
+fn test_ctj2_round_trips() -> void {
+    // 1. HELLO req + resp
+    let mut nonce: [16]u8 = [0; 16]
+    nonce[0] = 0xAB
+    nonce[15] = 0xCD
+    let hreq = Ctj2HelloReq {
+        nonce: nonce,
+        compiler_build: digest256_from_byte(1),
+        host_isa_abi: digest256_from_byte(2),
+        expected_policy: digest256_from_byte(3),
+        host_abi_fuel: digest256_from_byte(4),
+        max_frame_bytes: 4194304,
+        scratch_bytes: 8388608,
+        code_cache_bytes: 33554432,
+        required_features: 0xFF,
+    }
+    let hreq_bytes = ctj2_encode_hello_req(hreq)
+    assert_eq(hreq_bytes.len(), 160)
+    let hreq_frame = ctj2_encode_frame(make_hdr(CTJ2_OP_HELLO, 0, 1, 0), hreq_bytes) catch {
+        assert_msg(false, "encode HELLO req failed"); return
+    }
+    let hreq_dec_frame = ctj2_decode_frame(hreq_frame) catch {
+        assert_msg(false, "decode HELLO req frame failed"); return
+    }
+    let hreq_dec = ctj2_decode_hello_req(hreq_dec_frame.payload) catch {
+        assert_msg(false, "decode HELLO req payload failed"); return
+    }
+    assert_eq(hreq_dec.nonce[0], 0xAB)
+    assert_eq(hreq_dec.nonce[15], 0xCD)
+    assert(digest256_eq(hreq_dec.expected_policy, digest256_from_byte(3)))
+
+    let hresp = Ctj2HelloResp {
+        negotiated: hreq,
+        status: 0,
+        backend_id: CTJ2_BACKEND_MACOS_SEATBELT,
+        effective_features: CTJ2_COMPULSORY_FEATURES,
+        os_page_size: 16384,
+        worker_abi_version: 2,
+        cpu_used_us: 1234,
+    }
+    let hresp_bytes = ctj2_encode_hello_resp(hresp)
+    assert_eq(hresp_bytes.len(), 192)
+    let hresp_dec = ctj2_decode_hello_resp(hresp_bytes) catch {
+        assert_msg(false, "decode HELLO resp failed"); return
+    }
+    assert_eq(hresp_dec.backend_id, CTJ2_BACKEND_MACOS_SEATBELT)
+    assert_eq(hresp_dec.os_page_size, 16384)
+    assert_eq(hresp_dec.cpu_used_us, 1234)
+
+    // 2. INSTALL_IMAGE req + resp
+    let mut chunk = Vec[u8].new()
+    chunk.push(0xDE)
+    chunk.push(0xAD)
+    chunk.push(0xBE)
+    chunk.push(0xEF)
+    let ireq = Ctj2InstallImageReq {
+        def_digest: digest256_from_byte(10),
+        body_digest: digest256_from_byte(11),
+        instance_digest: digest256_from_byte(12),
+        closure_digest: digest256_from_byte(13),
+        host_isa_digest: digest256_from_byte(14),
+        target_sem_digest: digest256_from_byte(15),
+        compiler_build_digest: digest256_from_byte(16),
+        host_abi_digest: digest256_from_byte(17),
+        fuel_digest: digest256_from_byte(18),
+        policy_digest: digest256_from_byte(19),
+        image_digest: digest256_from_byte(20),
+        total_image_bytes: 4,
+        chunk_offset: 0,
+        encoding: 1,
+        chunk_bytes: chunk,
+    }
+    let ireq_bytes = ctj2_encode_install_image_req(ireq) catch {
+        assert_msg(false, "encode INSTALL_IMAGE failed"); return
+    }
+    let ireq_frame = ctj2_encode_frame(make_hdr(CTJ2_OP_INSTALL_IMAGE, CTJ2_FLAG_FINAL, 2, 0), ireq_bytes) catch {
+        assert_msg(false, "frame INSTALL_IMAGE failed"); return
+    }
+    let ireq_df = ctj2_decode_frame(ireq_frame) catch {
+        assert_msg(false, "decode frame INSTALL_IMAGE failed"); return
+    }
+    let ireq_dec = ctj2_decode_install_image_req(ireq_df.payload) catch {
+        assert_msg(false, "decode INSTALL_IMAGE failed"); return
+    }
+    assert_eq(ireq_dec.chunk_bytes.len(), 4)
+    assert_eq(ireq_dec.chunk_bytes[0], 0xDE)
+    assert(digest256_eq(ireq_dec.image_digest, digest256_from_byte(20)))
+
+    let iresp = Ctj2InstallImageResp {
+        status: 0,
+        accepted_bytes: 4,
+        image_id: 77,
+        installed_exec_bytes: 4096,
+        verified_digest: digest256_from_byte(20),
+    }
+    let iresp_bytes = ctj2_encode_install_image_resp(iresp)
+    assert_eq(iresp_bytes.len(), 56)
+    let iresp_dec = ctj2_decode_install_image_resp(iresp_bytes) catch {
+        assert_msg(false, "decode INSTALL_IMAGE resp failed"); return
+    }
+    assert_eq(iresp_dec.image_id, 77)
+
+    // 3. INVOKE_REQ
+    let mut ablob = Vec[u8].new()
+    ablob.push(42)
+    ablob.push(99)
+    let inv_req = Ctj2InvokeReq {
+        image_id: 77,
+        revision_id: 5,
+        invocation_kind: 2,
+        fuel_schedule_version: 2,
+        granted_caps: 0x3FF,
+        fuel_limit: 50000,
+        max_depth: 128,
+        scratch_limit: 65536,
+        wall_deadline_ms: 2000,
+        max_host_queries: 64,
+        compiled_key_digest: digest256_from_byte(30),
+        authority_digest: digest256_from_byte(31),
+        args_digest: digest256_from_byte(32),
+        call_span: CtSourceSpan { source_digest: digest256_from_byte(33), byte_start: 120, byte_length: 14 },
+        args_blob: ablob,
+    }
+    let inv_req_b = ctj2_encode_invoke_req(inv_req)
+    let inv_req_dec = ctj2_decode_invoke_req(inv_req_b) catch {
+        assert_msg(false, "decode INVOKE_REQ failed"); return
+    }
+    assert_eq(inv_req_dec.image_id, 77)
+    assert_eq(inv_req_dec.fuel_limit, 50000)
+    assert_eq(inv_req_dec.call_span.byte_start, 120)
+    assert_eq(inv_req_dec.args_blob[1], 99)
+
+    // 4. HOST_QUERY_REQ + HOST_QUERY_RESP
+    let hq_req = Ctj2HostQueryReq {
+        query_seq: 1,
+        query_kind: 1,
+        authority_id: 9,
+        projection: 3,
+        subject: digest256_from_byte(40),
+        qualifier: digest256_from_byte(41),
+        arguments: Vec[u8].new(),
+    }
+    let hq_req_b = ctj2_encode_host_query_req(hq_req)
+    let hq_req_dec = ctj2_decode_host_query_req(hq_req_b) catch {
+        assert_msg(false, "decode HOST_QUERY_REQ failed"); return
+    }
+    assert_eq(hq_req_dec.query_seq, 1)
+    assert_eq(hq_req_dec.authority_id, 9)
+
+    let dep = CtReadDep {
+        dependency_kind: 1,
+        subkind: 2,
+        subject: digest256_from_byte(40),
+        qualifier: digest256_from_byte(41),
+        present: 1,
+        observed_digest: digest256_from_byte(42),
+    }
+    let hq_resp = Ctj2HostQueryResp {
+        query_seq: 1,
+        status: 0,
+        present: 1,
+        observed_digest: digest256_from_byte(42),
+        observation: dep,
+        result: CtWireValue.from_u64(64),
+    }
+    let hq_resp_b = ctj2_encode_host_query_resp(hq_resp)
+    let hq_resp_dec = ctj2_decode_host_query_resp(hq_resp_b) catch {
+        assert_msg(false, "decode HOST_QUERY_RESP failed"); return
+    }
+    assert_eq(hq_resp_dec.present, 1)
+    assert_eq(hq_resp_dec.observation.dependency_kind, 1)
+
+    // 5. INVOKE_RESP with ALL 4 SDD-06 §4.6 variable vectors (hygiene, tokens, diagnostics, reads)
+    let mut hygiene = Vec[Ctj2HygieneScope].new()
+    hygiene.push(Ctj2HygieneScope {
+        scope_id: 0,
+        parent_id: 0,
+        flavor: 0,
+        definition_site: CtSourceSpan { source_digest: digest256_from_byte(50), byte_start: 0, byte_length: 4 },
+        expansion_ordinal: 0,
+    })
+    hygiene.push(Ctj2HygieneScope {
+        scope_id: 1,
+        parent_id: 0,
+        flavor: 3, // fresh generated scope: parent (0) < scope_id (1)
+        definition_site: CtSourceSpan { source_digest: digest256_from_byte(50), byte_start: 4, byte_length: 4 },
+        expansion_ordinal: 1,
+    })
+    let mut tokens = Vec[Ctj2Token].new()
+    tokens.push(Ctj2Token {
+        kind: 17,
+        flags: 1,
+        scope_id: 1,
+        origin: CtSourceSpan { source_digest: digest256_from_byte(50), byte_start: 10, byte_length: 3 },
+        spelling: "foo",
+    })
+    let mut labels = Vec[Ctj2DiagLabel].new()
+    labels.push(Ctj2DiagLabel {
+        span: CtSourceSpan { source_digest: digest256_from_byte(50), byte_start: 10, byte_length: 3 },
+        text: "defined here",
+    })
+    let mut notes = Vec[String].new()
+    notes.push("macro expansion note")
+    let mut diagnostics = Vec[Ctj2Diagnostic].new()
+    diagnostics.push(Ctj2Diagnostic {
+        severity: 1,
+        code: 901,
+        primary: CtSourceSpan { source_digest: digest256_from_byte(50), byte_start: 10, byte_length: 8 },
+        message: "comptime warning",
+        labels: move labels,
+        notes: move notes,
+    })
+    let mut reads = Vec[CtReadDep].new()
+    reads.push(dep)
+    let inv_resp = Ctj2InvokeResp {
+        status: CtTerminalStatus.Success,
+        peak_depth: 5,
+        fuel_used: 312,
+        peak_scratch_bytes: 1024,
+        trap_code: 0,
+        primary_span: CtSourceSpan { source_digest: digest256_from_byte(50), byte_start: 10, byte_length: 8 },
+        read_set_digest: digest256_from_byte(51),
+        revision_id: 5,
+        result: CtWireValue.from_i64(-12345),
+        hygiene: move hygiene,
+        tokens: move tokens,
+        diagnostics: move diagnostics,
+        reads: move reads,
+    }
+    let inv_resp_b = ctj2_encode_invoke_resp(inv_resp) catch {
+        assert_msg(false, "encode INVOKE_RESP failed"); return
+    }
+    let inv_resp_dec = ctj2_decode_invoke_resp(inv_resp_b) catch {
+        assert_msg(false, "decode INVOKE_RESP failed"); return
+    }
+    assert_eq(ct_status_code(inv_resp_dec.status), 0)
+    assert_eq(inv_resp_dec.fuel_used, 312)
+    assert_eq(inv_resp_dec.hygiene.len(), 2)
+    assert_eq(inv_resp_dec.hygiene[1].parent_id, 0)
+    assert_eq(inv_resp_dec.hygiene[1].scope_id, 1)
+    assert_eq(inv_resp_dec.tokens.len(), 1)
+    assert_eq(inv_resp_dec.tokens[0].spelling, "foo")
+    assert_eq(inv_resp_dec.diagnostics.len(), 1)
+    assert_eq(inv_resp_dec.diagnostics[0].message, "comptime warning")
+    assert_eq(inv_resp_dec.diagnostics[0].labels.len(), 1)
+    assert_eq(inv_resp_dec.diagnostics[0].labels[0].text, "defined here")
+    assert_eq(inv_resp_dec.diagnostics[0].notes.len(), 1)
+    assert_eq(inv_resp_dec.diagnostics[0].notes[0], "macro expansion note")
+    assert_eq(inv_resp_dec.reads.len(), 1)
+
+    // Trailing byte after the 4 variable vectors MUST be rejected!
+    let mut inv_resp_trailing = Vec[u8].new()
+    for i in 0..inv_resp_b.len() { inv_resp_trailing.push(inv_resp_b[i]) }
+    inv_resp_trailing.push(0x99)
+    assert_msg(ctj2_decode_invoke_resp(inv_resp_trailing).is_err(), "must reject trailing bytes in INVOKE_RESP")
+
+    // Invalid generated hygiene scope order (parent_id >= scope_id) MUST be rejected!
+    let mut bad_hygiene = Vec[Ctj2HygieneScope].new()
+    bad_hygiene.push(Ctj2HygieneScope {
+        scope_id: 2,
+        parent_id: 5,
+        flavor: 3,
+        definition_site: CtSourceSpan.empty(),
+        expansion_ordinal: 1,
+    })
+    let bad_scope_resp = Ctj2InvokeResp {
+        status: CtTerminalStatus.Success,
+        peak_depth: 1,
+        fuel_used: 1,
+        peak_scratch_bytes: 0,
+        trap_code: 0,
+        primary_span: CtSourceSpan.empty(),
+        read_set_digest: digest256_zero(),
+        revision_id: 1,
+        result: CtWireValue.unit(),
+        hygiene: move bad_hygiene,
+        tokens: Vec[Ctj2Token].new(),
+        diagnostics: Vec[Ctj2Diagnostic].new(),
+        reads: Vec[CtReadDep].new(),
+    }
+    assert_msg(ctj2_encode_invoke_resp(bad_scope_resp).is_err(), "must reject invalid hygiene scope order")
+
+    // Tag-7 authority leak MUST be rejected!
+    let leak_resp = Ctj2InvokeResp {
+        status: CtTerminalStatus.Success,
+        peak_depth: 1,
+        fuel_used: 1,
+        peak_scratch_bytes: 0,
+        trap_code: 0,
+        primary_span: CtSourceSpan.empty(),
+        read_set_digest: digest256_zero(),
+        revision_id: 1,
+        result: CtWireValue { tag: 7, flags: 0, payload: Vec[u8].new() },
+        hygiene: Vec[Ctj2HygieneScope].new(),
+        tokens: Vec[Ctj2Token].new(),
+        diagnostics: Vec[Ctj2Diagnostic].new(),
+        reads: Vec[CtReadDep].new(),
+    }
+    assert_msg(ctj2_encode_invoke_resp(leak_resp).is_err(), "must reject tag-7 authority leak")
+
+    // Terra R2 #2 regression: encoder MUST enforce notes.len() <= 32 and label/note <= 8192B!
+    let mut too_many_notes = Vec[String].new()
+    for _ in 0..33 { too_many_notes.push("n") }
+    let mut d_notes = Vec[Ctj2Diagnostic].new()
+    d_notes.push(Ctj2Diagnostic {
+        severity: 1,
+        code: 1,
+        primary: CtSourceSpan.empty(),
+        message: "m",
+        labels: Vec[Ctj2DiagLabel].new(),
+        notes: move too_many_notes,
+    })
+    assert_msg(ctj2_encode_invoke_resp(Ctj2InvokeResp {
+        status: CtTerminalStatus.Success, peak_depth: 1, fuel_used: 1, peak_scratch_bytes: 0,
+        trap_code: 0, primary_span: CtSourceSpan.empty(), read_set_digest: digest256_zero(),
+        revision_id: 1, result: CtWireValue.unit(), hygiene: Vec[Ctj2HygieneScope].new(),
+        tokens: Vec[Ctj2Token].new(), diagnostics: move d_notes, reads: Vec[CtReadDep].new(),
+    }).is_err(), "encoder must reject > 32 diagnostic notes")
+
+    let mut big_s = "a"
+    for _ in 0..13 { big_s = big_s + big_s } // 8192 bytes
+    let over_8k = big_s + "x" // 8193 bytes
+    let mut big_labels = Vec[Ctj2DiagLabel].new()
+    big_labels.push(Ctj2DiagLabel { span: CtSourceSpan.empty(), text: over_8k })
+    let mut d_lbl = Vec[Ctj2Diagnostic].new()
+    d_lbl.push(Ctj2Diagnostic {
+        severity: 1, code: 2, primary: CtSourceSpan.empty(), message: "m",
+        labels: move big_labels, notes: Vec[String].new(),
+    })
+    assert_msg(ctj2_encode_invoke_resp(Ctj2InvokeResp {
+        status: CtTerminalStatus.Success, peak_depth: 1, fuel_used: 1, peak_scratch_bytes: 0,
+        trap_code: 0, primary_span: CtSourceSpan.empty(), read_set_digest: digest256_zero(),
+        revision_id: 1, result: CtWireValue.unit(), hygiene: Vec[Ctj2HygieneScope].new(),
+        tokens: Vec[Ctj2Token].new(), diagnostics: move d_lbl, reads: Vec[CtReadDep].new(),
+    }).is_err(), "encoder must reject label text > 8192 bytes")
+
+    let mut big_notes = Vec[String].new()
+    big_notes.push(over_8k)
+    let mut d_nb = Vec[Ctj2Diagnostic].new()
+    d_nb.push(Ctj2Diagnostic {
+        severity: 1, code: 3, primary: CtSourceSpan.empty(), message: "m",
+        labels: Vec[Ctj2DiagLabel].new(), notes: move big_notes,
+    })
+    assert_msg(ctj2_encode_invoke_resp(Ctj2InvokeResp {
+        status: CtTerminalStatus.Success, peak_depth: 1, fuel_used: 1, peak_scratch_bytes: 0,
+        trap_code: 0, primary_span: CtSourceSpan.empty(), read_set_digest: digest256_zero(),
+        revision_id: 1, result: CtWireValue.unit(), hygiene: Vec[Ctj2HygieneScope].new(),
+        tokens: Vec[Ctj2Token].new(), diagnostics: move d_nb, reads: Vec[CtReadDep].new(),
+    }).is_err(), "encoder must reject note text > 8192 bytes")
+
+    // 6. PING / RESET / SHUTDOWN
+    let ping_b = ctj2_encode_ping(Ctj2PingPayload { nonce: 999, timestamp_ns: 123456789 })
+    let ping_f = ctj2_encode_frame(make_hdr(CTJ2_OP_PING, 0, 10, 0), ping_b) catch {
+        assert_msg(false, "encode PING failed"); return
+    }
+    let ping_df = ctj2_decode_frame(ping_f) catch { assert_msg(false, "decode PING frame"); return }
+    let ping_d = ctj2_decode_ping(ping_df.payload) catch { assert_msg(false, "decode PING"); return }
+    assert_eq(ping_d.nonce, 999)
+
+    let reset_b = ctj2_encode_reset(Ctj2ResetPayload { expected_generation: 3, reason: 1, scrub_code_cache: 1 })
+    let reset_d = ctj2_decode_reset(reset_b) catch { assert_msg(false, "decode RESET"); return }
+    assert_eq(reset_d.expected_generation, 3)
+    assert_eq(reset_d.scrub_code_cache, 1)
+
+    let sd_b = ctj2_encode_shutdown(Ctj2ShutdownPayload { reason: 2, grace_ms: 50, completed_calls: 42 })
+    let sd_d = ctj2_decode_shutdown(sd_b) catch { assert_msg(false, "decode SHUTDOWN"); return }
+    assert_eq(sd_d.grace_ms, 50)
+    assert_eq(sd_d.completed_calls, 42)
+}
+
+fn test_ctj2_corrupt_frame_rejection() -> void {
+    let ping_b = ctj2_encode_ping(Ctj2PingPayload { nonce: 7, timestamp_ns: 8 })
+    let good = ctj2_encode_frame(make_hdr(CTJ2_OP_PING, CTJ2_FLAG_REPLY, 1, 0), ping_b) catch {
+        assert_msg(false, "encode good"); return
+    }
+
+    // Bad magic
+    let mut bad_magic = Vec[u8].new()
+    for i in 0..good.len() { bad_magic.push(good[i]) }
+    bad_magic.set(0, 0x00)
+    assert_msg(ctj2_decode_frame(bad_magic).is_err(), "must reject bad magic")
+
+    // Wrong version
+    let mut bad_ver = Vec[u8].new()
+    for i in 0..good.len() { bad_ver.push(good[i]) }
+    bad_ver.set(4, 1) // CTJ1 version
+    assert_msg(ctj2_decode_frame(bad_ver).is_err(), "must reject wrong version")
+
+    // Unknown opcode
+    let mut bad_op = Vec[u8].new()
+    for i in 0..good.len() { bad_op.push(good[i]) }
+    bad_op.set(6, 0x7F)
+    assert_msg(ctj2_decode_frame(bad_op).is_err(), "must reject unknown opcode")
+
+    // Reserved flag bit set
+    let mut bad_flag = Vec[u8].new()
+    for i in 0..good.len() { bad_flag.push(good[i]) }
+    bad_flag.set(7, 0x04)
+    assert_msg(ctj2_decode_frame(bad_flag).is_err(), "must reject reserved flags")
+
+    // Checksum corruption (single flipped bit in payload)
+    let mut bad_crc = Vec[u8].new()
+    for i in 0..good.len() { bad_crc.push(good[i]) }
+    bad_crc.set(40, bad_crc[40] ^ 0x01)
+    assert_msg(ctj2_decode_frame(bad_crc).is_err(), "must reject flipped payload bit")
+
+    // Truncated frame
+    let mut trunc = Vec[u8].new()
+    for i in 0..(good.len() - 1) { trunc.push(good[i]) }
+    assert_msg(ctj2_decode_frame(trunc).is_err(), "must reject truncated frame")
+
+    // Trailing garbage
+    let mut extra = Vec[u8].new()
+    for i in 0..good.len() { extra.push(good[i]) }
+    extra.push(0xAA)
+    assert_msg(ctj2_decode_frame(extra).is_err(), "must reject trailing bytes")
+
+    // Zero sequence ID
+    let mut bad_hdr = make_hdr(CTJ2_OP_PING, 0, 0, 0)
+    assert_msg(ctj2_encode_frame(bad_hdr, ping_b).is_err(), "must reject zero sequence")
+    bad_hdr.sequence = 1
+    bad_hdr.session_id = 0
+    assert_msg(ctj2_encode_frame(bad_hdr, ping_b).is_err(), "must reject zero session")
+    bad_hdr.session_id = 1
+    bad_hdr.generation = 0
+    assert_msg(ctj2_encode_frame(bad_hdr, ping_b).is_err(), "must reject zero generation")
+}
+
+fn base_plan() -> CtEvalPlan {
+    return CtEvalPlan {
+        is_pure_const_foldable: false,
+        semantic_op_count: 32,
+        estimated_dynamic_ops: 32,
+        estimated_loop_iterations: 0,
+        max_static_call_depth: 1,
+        aggregate_bytes: 0,
+        image_bytes: 4096,
+        calls_in_last_32_revs: 0,
+        has_recursion: false,
+        has_host_queries: false,
+        emits_tokens: false,
+        is_macro_or_derive: false,
+        native_supported: true,
+        is_workspace_plugin: false,
+        plugin_trusted: false,
+        installed_in_worker: false,
+    }
+}
+
+fn base_env(mode: CtDispatchMode) -> CtDispatchEnv {
+    return CtDispatchEnv {
+        mode: mode,
+        is_authorized: true,
+        semantic_cache_hit: false,
+        confinement_verified: true,
+        t4_plugin_confinement_verified: true,
+        is_bootstrap: false,
+        is_wasm_host: false,
+        sanitize_mem: false,
+    }
+}
+
+fn test_five_tier_dispatch_and_fuel_parity() -> void {
+    // T0_SemanticCache (authorized validated semantic cache hit)
+    let p_scalar = base_plan()
+    let mut e0 = base_env(CtDispatchMode.Auto)
+    e0.semantic_cache_hit = true
+    let d0 = select_ct_tier(e0, p_scalar)
+    assert(d0.ok)
+    assert_eq(ct_tier_id(d0.tier), ct_tier_id(CtTier.T0_SemanticCache))
+
+    // T1_InlineInterpreter (pure scalar <= 64 ops)
+    let d1 = select_ct_tier(base_env(CtDispatchMode.Auto), p_scalar)
+    assert(d1.ok)
+    assert_eq(ct_tier_id(d1.tier), ct_tier_id(CtTier.T1_InlineInterpreter))
+
+    // T2_Interpreter (ordinary CT evaluation below native break-even)
+    let mut p2 = base_plan()
+    p2.semantic_op_count = 200
+    p2.estimated_dynamic_ops = 200
+    p2.has_host_queries = true
+    let d2 = select_ct_tier(base_env(CtDispatchMode.Auto), p2)
+    assert(d2.ok)
+    assert_eq(ct_tier_id(d2.tier), ct_tier_id(CtTier.T2_Interpreter))
+
+    // T3_SandboxedCtJit (heavy loop exceeding break-even)
+    let mut p3 = base_plan()
+    p3.semantic_op_count = 200
+    p3.estimated_dynamic_ops = 16000
+    p3.estimated_loop_iterations = 500
+    p3.calls_in_last_32_revs = 4
+    let est = ct_cold_cost_estimate(p3)
+    assert(ct_is_native_profitable(est))
+    let d3 = select_ct_tier(base_env(CtDispatchMode.Auto), p3)
+    assert(d3.ok)
+    assert_eq(ct_tier_id(d3.tier), ct_tier_id(CtTier.T3_SandboxedCtJit))
+
+    // Finding #7 regression: `mode == Require` checks confinement/target eligibility
+    // BEFORE any scalar inline shortcut — even for a tiny 4-op const-foldable plan!
+    let mut p_tiny = base_plan()
+    p_tiny.is_pure_const_foldable = true
+    p_tiny.semantic_op_count = 4
+    let mut e_unconf = base_env(CtDispatchMode.Require)
+    e_unconf.confinement_verified = false
+    let d_tiny_fail = select_ct_tier(e_unconf, p_tiny)
+    assert_msg(!d_tiny_fail.ok, "Require mode MUST fail closed even for tiny scalar plan when unconfined")
+    assert_eq(ct_status_code(d_tiny_fail.failure_status), ct_status_code(CtTerminalStatus.SandboxViolation))
+
+    let mut p_tiny_unsup = p_tiny
+    p_tiny_unsup.native_supported = false
+    let d_tiny_unsup = select_ct_tier(base_env(CtDispatchMode.Require), p_tiny_unsup)
+    assert_msg(!d_tiny_unsup.ok, "Require mode MUST fail closed even for tiny scalar plan when native unsupported")
+    assert_eq(ct_status_code(d_tiny_unsup.failure_status), ct_status_code(CtTerminalStatus.Unsupported))
+
+    let d_tiny_req_ok = select_ct_tier(base_env(CtDispatchMode.Require), p_tiny)
+    assert(d_tiny_req_ok.ok)
+    assert_eq(ct_tier_id(d_tiny_req_ok.tier), ct_tier_id(CtTier.T3_SandboxedCtJit))
+
+    // T4_ExplicitTrustedPlugin: untrusted fails closed, trusted routes T4
+    let mut p4 = base_plan()
+    p4.is_workspace_plugin = true
+    p4.plugin_trusted = false
+    let d4_bad = select_ct_tier(base_env(CtDispatchMode.Auto), p4)
+    assert(!d4_bad.ok)
+    assert_eq(ct_status_code(d4_bad.failure_status), ct_status_code(CtTerminalStatus.SandboxViolation))
+    p4.plugin_trusted = true
+    let d4_ok = select_ct_tier(base_env(CtDispatchMode.Auto), p4)
+    assert(d4_ok.ok)
+    assert_eq(ct_tier_id(d4_ok.tier), ct_tier_id(CtTier.T4_ExplicitTrustedPlugin))
+
+    // EWMA clamped to factor-of-2
+    assert_eq(ct_ewma_update_clamped(100, 10000), 200)
+    assert_eq(ct_ewma_update_clamped(100, 0), 88)
+
+    // Unified fuel schedule v2 exact event costs
+    let sched = CtFuelSchedule.v2()
+    assert_eq(sched.version, 2)
+    assert_eq(sched.event_cost(CtFuelEvent.Arith, 0), 1)
+    assert_eq(sched.event_cost(CtFuelEvent.Call, 0), 4)
+    assert_eq(sched.event_cost(CtFuelEvent.HostQuery, 0), 8)
+    assert_eq(sched.event_cost(CtFuelEvent.EmitToken, 0), 2)
+    assert_eq(sched.event_cost(CtFuelEvent.AggregateRead, 17), 3)
+    assert_eq(sched.event_cost(CtFuelEvent.AggregateWrite, 17), 6)
+    assert_eq(sched.event_cost(CtFuelEvent.Diagnostic, 33), 10)
+
+    // 100% fuel parity between interpreter and fused native CT-JIT across exact boundary budgets
+    let mut ops = Vec[CtTraceOp].new()
+    let mut i: i64 = 0
+    while i < 40 {
+        ops.push(CtTraceOp {
+            event: if i % 7 == 0 { CtFuelEvent.Call } else if i % 5 == 0 { CtFuelEvent.HostQuery } else { CtFuelEvent.Arith },
+            units: 0,
+            delta_val: i + 1,
+            span_start: builtin.lossy_to[u32](100 + i * 4),
+            is_enter_frame: i == 5,
+            is_exit_frame: i == 15,
+        })
+        i += 1
+    }
+    let full = ct_eval_trace_interp(ops, 0, 128, -1)
+    let exact_cost = full.fuel_used
+    let budgets: [5]u64 = [0, 1, exact_cost - 1, exact_cost, exact_cost + 1]
+    for b in budgets {
+        let r_i = ct_eval_trace_interp(ops, b, 128, -1)
+        let r_n = ct_eval_trace_native_fused(ops, b, 128, -1)
+        assert_eq(ct_status_code(r_i.status), ct_status_code(r_n.status))
+        assert_eq(r_i.value, r_n.value)
+        assert_eq(r_i.fuel_used, r_n.fuel_used)
+        assert_eq(r_i.peak_depth, r_n.peak_depth)
+        assert_eq(r_i.failing_ordinal, r_n.failing_ordinal)
+        assert_eq(r_i.failing_span_start, r_n.failing_span_start)
+    }
+    // Depth limit exhaustion parity
+    let di = ct_eval_trace_interp(ops, 100000, 1, -1)
+    let dn = ct_eval_trace_native_fused(ops, 100000, 1, -1)
+    assert_eq(ct_status_code(di.status), ct_status_code(CtTerminalStatus.DepthExceeded))
+    assert_eq(ct_status_code(di.status), ct_status_code(dn.status))
+    assert_eq(di.failing_ordinal, dn.failing_ordinal)
+    // Cancellation parity
+    let ci = ct_eval_trace_interp(ops, 100000, 128, 19)
+    let cn = ct_eval_trace_native_fused(ops, 100000, 128, 19)
+    assert_eq(ct_status_code(ci.status), ct_status_code(CtTerminalStatus.Cancelled))
+    assert_eq(ct_status_code(ci.status), ct_status_code(cn.status))
+    assert_eq(ci.fuel_used, cn.fuel_used)
+    assert_eq(ci.failing_ordinal, cn.failing_ordinal)
+}
+
+fn test_caches_and_worker_pool_state_machine() -> void {
+    // Semantic cache is argument-sensitive; native cache is argument-independent.
+    let mut args1 = Vec[u8].new(); args1.push(1)
+    let mut args2 = Vec[u8].new(); args2.push(2)
+    let sk1 = compute_semantic_key(SemanticKeyInput {
+        semantics_version: 2,
+        def_key: digest256_from_byte(1),
+        body_digest: digest256_from_byte(2),
+        instance_key: digest256_from_byte(3),
+        canonical_args: args1,
+        target_digest: digest256_from_byte(4),
+        invocation_kind: 2,
+        effective_caps: 0xFF,
+        authority_domain: digest256_from_byte(5),
+        expansion_context: digest256_zero(),
+        fuel_schedule_digest: digest256_from_byte(6),
+    })
+    let sk2 = compute_semantic_key(SemanticKeyInput {
+        semantics_version: 2,
+        def_key: digest256_from_byte(1),
+        body_digest: digest256_from_byte(2),
+        instance_key: digest256_from_byte(3),
+        canonical_args: args2,
+        target_digest: digest256_from_byte(4),
+        invocation_kind: 2,
+        effective_caps: 0xFF,
+        authority_domain: digest256_from_byte(5),
+        expansion_context: digest256_zero(),
+        fuel_schedule_digest: digest256_from_byte(6),
+    })
+    assert_msg(!digest256_eq(sk1, sk2), "semantic key must depend on arguments")
+
+    let ck = compute_compiled_key(CompiledKeyInput {
+        def_key: digest256_from_byte(1),
+        body_digest: digest256_from_byte(2),
+        instance_key: digest256_from_byte(3),
+        closure_digest: digest256_from_byte(4),
+        host_isa_digest: digest256_from_byte(5),
+        target_sem_digest: digest256_from_byte(6),
+        compiler_build_digest: digest256_from_byte(7),
+        host_abi_digest: digest256_from_byte(8),
+        fuel_digest: digest256_from_byte(9),
+        policy_digest: digest256_from_byte(10),
+    })
+
+    // Pool lifecycle: Spawning -> Handshaking -> Idle -> Executing -> Poisoned -> Reaped
+    let mut pool = CtWorkerPool.new(2, 8192, 16)
+
+    // Non-success outcomes never enter semantic cache
+    let bad_entry = SemanticCacheEntry {
+        key: sk1,
+        value: CtWireValue.from_i64(1),
+        fuel_used: 10,
+        peak_depth: 1,
+        output_bytes: 8,
+        read_set_digest: digest256_from_byte(99),
+        reads: Vec[CtReadDep].new(),
+    }
+    assert(!pool.semantic_cache.insert_if_cacheable(CtTerminalStatus.FuelExhausted, bad_entry))
+    assert(pool.semantic_cache.insert_if_cacheable(CtTerminalStatus.Success, SemanticCacheEntry {
+        key: sk1,
+        value: CtWireValue.from_i64(7),
+        fuel_used: 500,
+        peak_depth: 12,
+        output_bytes: 64,
+        read_set_digest: digest256_from_byte(99),
+        reads: Vec[CtReadDep].new(),
+    }))
+    // Default (0, 0) normalizes to (1_000_000, 128) and hits!
+    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(99), 0, 0, 1024).is_some())
+    // Mismatched read-set invalidates semantic cache lookup
+    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(88), 0, 0, 1024).is_none())
+    // Finding #8 regression: tighter fuel, depth, or output limits MUST miss!
+    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(99), 499, 0, 1024).is_none())
+    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(99), 500, 11, 1024).is_none())
+    assert(pool.semantic_cache.lookup(sk1, digest256_from_byte(99), 500, 12, 63).is_none())
+    // Entry exceeding default fuel (1_000_000) MUST miss when caller passes `fuel = 0` (NOT unlimited!)
+    assert(pool.semantic_cache.insert_if_cacheable(CtTerminalStatus.Success, SemanticCacheEntry {
+        key: sk2,
+        value: CtWireValue.from_i64(9),
+        fuel_used: 1000001,
+        peak_depth: 2,
+        output_bytes: 8,
+        read_set_digest: digest256_from_byte(99),
+        reads: Vec[CtReadDep].new(),
+    }))
+    assert_msg(pool.semantic_cache.lookup(sk2, digest256_from_byte(99), 0, 0, 0).is_none(), "fuel=0 must normalize to 1M, not unlimited")
+    assert(pool.semantic_cache.lookup(sk2, digest256_from_byte(99), 2000000, 0, 0).is_some())
+
+    let idx = pool.spawn_slot(digest256_from_byte(10)) catch { assert_msg(false, "spawn"); return }
+    assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Spawning))
+    // Illegal jump Spawning -> Executing rejected
+    assert(pool.begin_execute(idx, 1).is_err())
+    assert(pool.begin_handshake(idx).is_ok())
+    assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Handshaking))
+    // Unverified confinement MUST poison slot and fail closed!
+    assert(pool.complete_handshake(idx, false, CTJ2_COMPULSORY_FEATURES).is_err())
+    assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Poisoned))
+    let _ = pool.reap_slot(idx)
+    assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Reaped))
+
+    // Respawn fresh generation and run full happy path + pinned-image LRU guard
+    let gen2 = pool.respawn_slot(idx, digest256_from_byte(10)) catch { assert_msg(false, "respawn"); return }
+    assert_msg(gen2 > 1, "respawn must increment generation")
+    assert(pool.begin_handshake(idx).is_ok())
+    assert(pool.complete_handshake(idx, true, CTJ2_COMPULSORY_FEATURES).is_ok())
+    assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Idle))
+
+    let img1 = pool.install_image(idx, ck, 4096) catch { assert_msg(false, "install img1"); return }
+    let img1_hit = pool.install_image(idx, ck, 4096) catch { assert_msg(false, "hit img1"); return }
+    assert_eq(img1, img1_hit)
+
+    let ck2 = digest256_from_byte(21)
+    let ck3 = digest256_from_byte(22)
+    let img2 = pool.install_image(idx, ck2, 4096) catch { assert_msg(false, "install img2"); return }
+
+    // Finding #9 regression: pin img1 by executing it; inserting img3 into full 8192B cache
+    // MUST evict unpinned img2 (NEVER older-but-pinned img1!).
+    let inv = pool.begin_execute(idx, img1) catch { assert_msg(false, "begin_execute"); return }
+    assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Executing))
+    assert_eq(pool.native_cache.image_pin_count(gen2, img1), 1)
+    // Double-execute while Executing is rejected
+    assert(pool.begin_execute(idx, img1).is_err())
+
+    // Simulate cache pressure while img1 is actively executing:
+    let mut cache_evicted = pool.native_cache.evict_lru_one()
+    assert_msg(cache_evicted, "should evict unpinned img2")
+    assert_msg(pool.native_cache.contains_image(gen2, img1), "pinned img1 MUST NOT be evicted")
+    assert_msg(!pool.native_cache.contains_image(gen2, img2), "unpinned img2 should have been evicted")
+
+    // Re-insert img2 directly into cache while Executing, pin it too -> evict MUST fail!
+    assert(pool.native_cache.insert(gen2, ck2, 99, 4096))
+    assert(pool.native_cache.pin_image(gen2, 99))
+    assert_msg(!pool.native_cache.evict_lru_one(), "must refuse to evict when all images are pinned")
+    assert_msg(!pool.native_cache.insert(gen2, ck3, 100, 4096), "insert must reject when cache is full of pinned images")
+    assert(pool.native_cache.unpin_image(gen2, 99))
+
+    // Complete execution -> unpins img1
+    assert(pool.complete_execute(idx, inv, true).is_ok())
+    assert_eq(pool.native_cache.image_pin_count(gen2, img1), 0)
+    assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Idle))
+
+    // Poison during execution -> Reaped purges worker-local native cache
+    let inv2 = pool.begin_execute(idx, img1) catch { assert_msg(false, "begin_execute 2"); return }
+    let _ = inv2
+    assert(pool.poison_slot(idx, "simulated trap/cancel").is_ok())
+    assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Poisoned))
+    assert(pool.begin_execute(idx, img1).is_err())
+    let reclaimed = pool.reap_slot(idx) catch { assert_msg(false, "reap"); return }
+    assert_eq(reclaimed, 8192)
+    assert_eq(pool.native_cache.used_code_bytes, 0)
+    assert_eq(ct_worker_state_id(pool.slots[idx].state), ct_worker_state_id(CtWorkerState.Reaped))
+}
+
+fn main() -> i32 {
+    test_ctj2_round_trips()
+    test_ctj2_corrupt_frame_rejection()
+    test_five_tier_dispatch_and_fuel_parity()
+    test_caches_and_worker_pool_state_machine()
+    println("SW3 test_ctj2_protocol_and_pool PASS")
+    return 0
+}

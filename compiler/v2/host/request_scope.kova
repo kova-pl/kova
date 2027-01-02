@@ -1,0 +1,748 @@
+//! SDD-01 §8.1, §9: RequestScope, normative RequestState state machine
+//! (Created -> Admitted -> Running -> Publishing -> Completed | Cancelled | Failed),
+//! snapshot pinning with budget backpressure, and atomic publication transaction.
+
+package kova.host
+
+import std.collections.{Vec}
+
+@derive(PartialEq, Eq)
+pub enum RequestState {
+    Created,
+    Admitted,
+    Running,
+    Publishing,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+@derive(PartialEq, Eq)
+pub enum CancelReason {
+    ClientRequest,
+    ClientDisconnected,
+    DeadlineExceeded,
+    Superseded(RevisionId),
+    ParentCancelled,
+    HostQuiescing,
+    ResourcePressure,
+    WorkerFailure(SlotKey),
+    ExternalFailure(ProcessKey),
+    InternalFailure(u32),
+}
+
+@derive(PartialEq, Eq)
+pub enum CancelOutcome {
+    Accepted,
+    AlreadyRequested,
+    TooLate,
+    UnknownRequest,
+}
+
+@derive(PartialEq, Eq)
+pub enum StopState {
+    Active,
+    CancelRequested,
+    ChildStopped,
+    ExternalQuiesced,
+    OwnershipReclaimed,
+    StorageReusable,
+}
+
+@derive(PartialEq, Eq)
+pub enum CompletionKind {
+    Success,
+    CompilationFailure,
+    Cancelled,
+    InfrastructureFailure,
+}
+
+@derive(PartialEq, Eq)
+pub enum PublicationState {
+    Open,
+    Prepared,
+    Committed,
+    Aborted,
+}
+
+@derive(PartialEq, Eq)
+pub enum PublicationError {
+    Cancelled,
+    StaleRevision,
+    InvalidOwner,
+    InvalidRange,
+    InvalidDependency,
+    InvalidProof,
+    DigestMismatch,
+    Backpressure,
+    StorageFailure,
+    AlreadyClosed,
+}
+
+@derive(PartialEq, Eq)
+pub enum RequestError {
+    InvalidInvocation(u32),
+    Admission(AdmissionError),
+    StaleRevision(RevisionId),
+    Backpressure,
+    Worker(WorkerError),
+    External(ProcessError),
+    Publication(PublicationError),
+    Cancelled(CancelReason),
+    CleanupFailed(u32),
+    InvalidTransition,
+    InternalInvariant(u32),
+}
+
+/// Pure normative transition kernel for the 7-state RequestScope machine.
+/// Legal edges:
+///   Created    -> Admitted | Cancelled | Failed
+///   Admitted   -> Running  | Cancelled | Failed
+///   Running    -> Publishing | Cancelled | Failed
+///   Publishing -> Completed | Cancelled | Failed
+///   Completed, Cancelled, Failed -> (terminal; no outgoing edges)
+@pure
+@no_alloc
+@no_suspend
+pub fn request_transition_allowed(from: RequestState, to: RequestState) -> bool {
+    match from {
+        .Created => {
+            return to == RequestState.Admitted ||
+                   to == RequestState.Cancelled ||
+                   to == RequestState.Failed
+        },
+        .Admitted => {
+            return to == RequestState.Running ||
+                   to == RequestState.Cancelled ||
+                   to == RequestState.Failed
+        },
+        .Running => {
+            return to == RequestState.Publishing ||
+                   to == RequestState.Cancelled ||
+                   to == RequestState.Failed
+        },
+        .Publishing => {
+            return to == RequestState.Completed ||
+                   to == RequestState.Cancelled ||
+                   to == RequestState.Failed
+        },
+        .Completed => { return false },
+        .Cancelled => { return false },
+        .Failed => { return false },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn request_state_is_terminal(state: RequestState) -> bool {
+    return state == RequestState.Completed ||
+           state == RequestState.Cancelled ||
+           state == RequestState.Failed
+}
+
+pub struct SnapshotEntry {
+    pub id: SnapshotId,
+    pub revision: RevisionId,
+    pub semantic_digest: String,
+    pub bytes: u64,
+    pub active_readers: u32,
+    pub retired: bool,
+}
+
+pub struct SnapshotLease {
+    pub id: SnapshotId,
+    pub revision: RevisionId,
+    pub owner: RequestId,
+    pub bytes: u64,
+    pub active: bool,
+}
+
+pub struct PendingEdit {
+    pub revision: RevisionId,
+    pub semantic_digest: String,
+    pub bytes: u64,
+}
+
+/// Bounded frozen-version snapshot slot with backpressure and edit coalescing (SDD-01 §9.3).
+pub struct SnapshotSlot {
+    pub workspace: WorkspaceId,
+    pub current_revision: RevisionId,
+    pub next_generation: u64,
+    pub max_versions: u32,
+    pub max_retained_bytes: u64,
+    pub retained_bytes: u64,
+    pub versions: Vec[SnapshotEntry],
+    pub pending_edit: Option[PendingEdit],
+    pub closed: bool,
+}
+
+impl SnapshotSlot {
+    pub fn new(workspace: WorkspaceId, max_versions: u32, max_retained_bytes: u64) -> SnapshotSlot {
+        return SnapshotSlot {
+            workspace: workspace,
+            current_revision: RevisionId.invalid(),
+            next_generation: 1,
+            max_versions: max_versions,
+            max_retained_bytes: max_retained_bytes,
+            retained_bytes: 0,
+            versions: Vec[SnapshotEntry].new(),
+            pending_edit: None,
+            closed: false,
+        }
+    }
+
+    pub fn live_leases(self) -> u32 {
+        let mut total: u32 = 0
+        for i in 0..self.versions.len() {
+            total += self.versions[i].active_readers
+        }
+        return total
+    }
+
+    pub fn reclaim_retired(mut self) -> u32 {
+        let mut reclaimed: u32 = 0
+        let mut i: i64 = 0
+        while i < self.versions.len() {
+            if self.versions[i].retired && self.versions[i].active_readers == 0 {
+                let bytes = self.versions[i].bytes
+                if self.retained_bytes >= bytes {
+                    self.retained_bytes -= bytes
+                } else {
+                    self.retained_bytes = 0
+                }
+                let _ = self.versions.remove(i)
+                reclaimed += 1
+            } else {
+                i += 1
+            }
+        }
+        return reclaimed
+    }
+
+    pub fn try_publish(
+        mut self,
+        revision: RevisionId,
+        semantic_digest: String,
+        bytes: u64
+    ) -> Result[SnapshotId, PublicationError] {
+        if self.closed {
+            return Err(PublicationError.AlreadyClosed)
+        }
+        if !revision.is_valid() || revision.workspace != self.workspace {
+            return Err(PublicationError.InvalidDependency)
+        }
+        if self.current_revision.is_valid() && revision.sequence <= self.current_revision.sequence {
+            return Err(PublicationError.StaleRevision)
+        }
+        let _ = self.reclaim_retired()
+        if builtin.lossy_to[u32](self.versions.len()) >= self.max_versions ||
+           self.retained_bytes + bytes > self.max_retained_bytes {
+            // SDD-01 §9.3: preserve only the newest pending edit during backpressure.
+            self.pending_edit = Some(PendingEdit {
+                revision: revision,
+                semantic_digest: semantic_digest,
+                bytes: bytes,
+            })
+            return Err(PublicationError.Backpressure)
+        }
+        let Some(next_gen) = checked_next_seq(self.next_generation) else {
+            return Err(PublicationError.StorageFailure)
+        }
+        let gen = self.next_generation
+        self.next_generation = next_gen
+
+        // Retire prior current versions; they remain retained until readers release leases.
+        for i in 0..self.versions.len() {
+            self.versions.as_mut_slice()[i].retired = true
+        }
+        let snap_id = SnapshotId {
+            workspace: self.workspace,
+            revision: revision.sequence,
+            generation: gen,
+        }
+        self.versions.push(SnapshotEntry {
+            id: snap_id,
+            revision: revision,
+            semantic_digest: semantic_digest,
+            bytes: bytes,
+            active_readers: 0,
+            retired: false,
+        })
+        self.retained_bytes += bytes
+        self.current_revision = revision
+        self.pending_edit = None
+        let _ = self.reclaim_retired()
+        return Ok(snap_id)
+    }
+
+    pub fn retry_pending_edit(mut self) -> Result[Option[SnapshotId], PublicationError] {
+        if let Some(edit) = self.pending_edit {
+            let id = self.try_publish(edit.revision, edit.semantic_digest, edit.bytes)?
+            return Ok(Some(id))
+        }
+        return Ok(None)
+    }
+
+    pub fn acquire_lease(
+        mut self,
+        owner: RequestId,
+        expected_revision: RevisionId
+    ) -> Result[SnapshotLease, RequestError] {
+        if self.closed {
+            return Err(RequestError.Publication(PublicationError.AlreadyClosed))
+        }
+        if !expected_revision.is_valid() || expected_revision != self.current_revision {
+            return Err(RequestError.StaleRevision(self.current_revision))
+        }
+        for i in 0..self.versions.len() {
+            if self.versions[i].revision == expected_revision && !self.versions[i].retired {
+                self.versions.as_mut_slice()[i].active_readers += 1
+                return Ok(SnapshotLease {
+                    id: self.versions[i].id,
+                    revision: self.versions[i].revision,
+                    owner: owner,
+                    bytes: self.versions[i].bytes,
+                    active: true,
+                })
+            }
+        }
+        return Err(RequestError.StaleRevision(self.current_revision))
+    }
+
+    pub fn release_lease(mut self, mut lease: SnapshotLease) -> bool {
+        if !lease.active {
+            return false
+        }
+        for i in 0..self.versions.len() {
+            if self.versions[i].id == lease.id {
+                if self.versions[i].active_readers == 0 {
+                    return false
+                }
+                self.versions.as_mut_slice()[i].active_readers -= 1
+                lease.active = false
+                let _ = self.reclaim_retired()
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn close(mut self) -> void {
+        self.closed = true
+    }
+
+    pub fn is_quiescent(self) -> bool {
+        return self.live_leases() == 0
+    }
+}
+
+pub struct PublicationCandidate {
+    pub artifact: ArtifactId,
+    pub digest: String,
+    pub owner_valid: bool,
+    pub range_valid: bool,
+    pub proof_valid: bool,
+}
+
+pub struct PublicationTransaction {
+    pub request: RequestId,
+    pub revision: Option[RevisionId],
+    pub state: PublicationState,
+    pub candidates: Vec[PublicationCandidate],
+    pub semantic_key: String,
+    pub codegen_key: String,
+    pub manifest_generation: u64,
+}
+
+impl PublicationTransaction {
+    pub fn open(request: RequestId) -> PublicationTransaction {
+        return PublicationTransaction {
+            request: request,
+            revision: None,
+            state: PublicationState.Open,
+            candidates: Vec[PublicationCandidate].new(),
+            semantic_key: "",
+            codegen_key: "",
+            manifest_generation: 0,
+        }
+    }
+
+    pub fn add_candidate(mut self, move cand: PublicationCandidate) -> Result[void, PublicationError] {
+        if self.state != PublicationState.Open {
+            return Err(PublicationError.AlreadyClosed)
+        }
+        if !cand.artifact.is_valid() || !cand.owner_valid {
+            return Err(PublicationError.InvalidOwner)
+        }
+        if !cand.range_valid {
+            return Err(PublicationError.InvalidRange)
+        }
+        if !cand.proof_valid {
+            return Err(PublicationError.InvalidProof)
+        }
+        if cand.digest.len() == 0 {
+            return Err(PublicationError.DigestMismatch)
+        }
+        self.candidates.push(move cand)
+        return Ok(void)
+    }
+
+    pub fn prepare(
+        mut self,
+        expected_revision: RevisionId,
+        current_revision: RevisionId,
+        semantic_key: String,
+        codegen_key: String,
+        cancelled: bool
+    ) -> Result[void, PublicationError] {
+        if self.state != PublicationState.Open {
+            return Err(PublicationError.AlreadyClosed)
+        }
+        if cancelled {
+            self.state = PublicationState.Aborted
+            self.candidates = Vec[PublicationCandidate].new()
+            return Err(PublicationError.Cancelled)
+        }
+        if expected_revision.is_valid() && current_revision.is_valid() && expected_revision != current_revision {
+            self.state = PublicationState.Aborted
+            self.candidates = Vec[PublicationCandidate].new()
+            return Err(PublicationError.StaleRevision)
+        }
+        if semantic_key.len() == 0 || codegen_key.len() == 0 {
+            self.state = PublicationState.Aborted
+            return Err(PublicationError.DigestMismatch)
+        }
+        self.revision = Some(expected_revision)
+        self.semantic_key = semantic_key
+        self.codegen_key = codegen_key
+        self.state = PublicationState.Prepared
+        return Ok(void)
+    }
+
+    /// Atomic linearization point: cancel wins before commit -> Aborted;
+    /// commit wins -> Committed and manifest_generation advances.
+    pub fn commit(
+        mut self,
+        mut next_manifest_generation: u64,
+        cancelled: bool
+    ) -> Result[u64, PublicationError] {
+        if self.state != PublicationState.Prepared {
+            return Err(PublicationError.AlreadyClosed)
+        }
+        if cancelled {
+            self.state = PublicationState.Aborted
+            self.candidates = Vec[PublicationCandidate].new()
+            return Err(PublicationError.Cancelled)
+        }
+        let Some(next_gen) = checked_next_seq(next_manifest_generation) else {
+            self.state = PublicationState.Aborted
+            return Err(PublicationError.StorageFailure)
+        }
+        let committed_gen = next_manifest_generation
+        next_manifest_generation = next_gen
+        self.manifest_generation = committed_gen
+        self.state = PublicationState.Committed
+        return Ok(committed_gen)
+    }
+
+    pub fn abort(mut self) -> void {
+        if self.state == PublicationState.Committed {
+            return
+        }
+        self.state = PublicationState.Aborted
+        self.candidates = Vec[PublicationCandidate].new()
+    }
+}
+
+pub struct RequestResult {
+    pub id: RequestId,
+    pub kind: CompletionKind,
+    pub exit_code: i64,
+    pub revision: Option[RevisionId],
+    pub manifest_generation: u64,
+    pub artifacts: Vec[ArtifactId],
+    pub error: Option[RequestError],
+}
+
+pub struct RequestScope {
+    pub id: RequestId,
+    pub parent: Option[RequestId],
+    pub workspace: WorkspaceId,
+    pub requested_revision: Option[RevisionId],
+    pub state: RequestState,
+    pub stop: StopState,
+    pub command: Command,
+
+    pub received_ns: i64,
+    pub admitted_ns: Option[i64],
+    pub started_ns: Option[i64],
+    pub publishing_ns: Option[i64],
+    pub finished_ns: Option[i64],
+
+    pub budget: Option[ProgressBudget],
+    pub snapshot: Option[SnapshotLease],
+    pub cancel_reason: Option[CancelReason],
+    pub terminal_error: Option[RequestError],
+
+    pub worker_slots: Vec[SlotKey],
+    pub external_ops: Vec[ProcessKey],
+
+    pub pending_permits: u32,
+    pub pending_children: u32,
+    pub pending_native: u32,
+    pub pending_external: u32,
+
+    pub transaction: PublicationTransaction,
+    pub result: Vec[RequestResult],
+
+    pub commit_linearized: bool,
+    pub response_emitted: bool,
+    pub cleanup_complete: bool,
+}
+
+impl RequestScope {
+    pub fn create(
+        id: RequestId,
+        parent: Option[RequestId],
+        workspace: WorkspaceId,
+        requested_revision: Option[RevisionId],
+        move command: Command,
+        now_ns: i64
+    ) -> RequestScope {
+        return RequestScope {
+            id: id,
+            parent: parent,
+            workspace: workspace,
+            requested_revision: requested_revision,
+            state: RequestState.Created,
+            stop: StopState.Active,
+            command: move command,
+            received_ns: now_ns,
+            admitted_ns: None,
+            started_ns: None,
+            publishing_ns: None,
+            finished_ns: None,
+            budget: None,
+            snapshot: None,
+            cancel_reason: None,
+            terminal_error: None,
+            worker_slots: Vec[SlotKey].new(),
+            external_ops: Vec[ProcessKey].new(),
+            pending_permits: 0,
+            pending_children: 0,
+            pending_native: 0,
+            pending_external: 0,
+            transaction: PublicationTransaction.open(id),
+            result: Vec[RequestResult].new(),
+            commit_linearized: false,
+            response_emitted: false,
+            cleanup_complete: false,
+        }
+    }
+
+    fn transition(mut self, target: RequestState) -> Result[void, RequestError] {
+        if !request_transition_allowed(self.state, target) {
+            return Err(RequestError.InvalidTransition)
+        }
+        self.state = target
+        return Ok(void)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        return request_state_is_terminal(self.state)
+    }
+
+    pub fn has_leaked_obligations(self) -> bool {
+        return self.pending_permits != 0 ||
+               self.pending_children != 0 ||
+               self.pending_native != 0 ||
+               self.pending_external != 0 ||
+               self.worker_slots.len() != 0 ||
+               self.external_ops.len() != 0 ||
+               self.snapshot.is_some() ||
+               self.budget.is_some()
+    }
+
+    pub fn mark_admitted(mut self, budget: ProgressBudget, now_ns: i64) -> Result[void, RequestError] {
+        self.transition(RequestState.Admitted)?
+        self.budget = Some(budget)
+        self.admitted_ns = Some(now_ns)
+        return Ok(void)
+    }
+
+    pub fn pin_snapshot(mut self, lease: SnapshotLease) -> Result[void, RequestError] {
+        if self.state != RequestState.Admitted {
+            return Err(RequestError.InvalidTransition)
+        }
+        if self.snapshot.is_some() {
+            return Err(RequestError.InternalInvariant(1))
+        }
+        if let Some(req_rev) = self.requested_revision {
+            if lease.revision != req_rev {
+                return Err(RequestError.StaleRevision(req_rev))
+            }
+        }
+        self.snapshot = Some(lease)
+        return Ok(void)
+    }
+
+    pub fn start(mut self, now_ns: i64) -> Result[void, RequestError] {
+        if self.cancel_reason.is_some() {
+            return Err(RequestError.Cancelled(CancelReason.ClientRequest))
+        }
+        if let Some(req_rev) = self.requested_revision {
+            if let Some(lease) = self.snapshot {
+                if lease.revision != req_rev {
+                    return Err(RequestError.StaleRevision(req_rev))
+                }
+            } else {
+                return Err(RequestError.InvalidInvocation(2))
+            }
+        }
+        self.transition(RequestState.Running)?
+        self.started_ns = Some(now_ns)
+        return Ok(void)
+    }
+
+    pub fn begin_publishing(mut self, now_ns: i64) -> Result[void, RequestError] {
+        if self.cancel_reason.is_some() {
+            return Err(RequestError.Cancelled(CancelReason.ClientRequest))
+        }
+        if self.pending_children != 0 || self.pending_native != 0 || self.pending_external != 0 {
+            return Err(RequestError.InternalInvariant(2))
+        }
+        self.transition(RequestState.Publishing)?
+        self.publishing_ns = Some(now_ns)
+        return Ok(void)
+    }
+
+    pub fn commit_and_complete(
+        mut self,
+        expected_revision: RevisionId,
+        current_revision: RevisionId,
+        semantic_key: String,
+        codegen_key: String,
+        mut next_manifest_generation: u64,
+        now_ns: i64
+    ) -> Result[u64, RequestError] {
+        if self.state != RequestState.Publishing {
+            return Err(RequestError.InvalidTransition)
+        }
+        let cancelled = self.cancel_reason.is_some()
+        let prep_res = self.transaction.prepare(expected_revision, current_revision, semantic_key, codegen_key, cancelled)
+        match prep_res {
+            Ok(_) => {},
+            Err(pe) => {
+                self.terminal_error = Some(RequestError.Publication(pe))
+                return Err(RequestError.Publication(pe))
+            },
+        }
+        let commit_res = self.transaction.commit(mut next_manifest_generation, cancelled)
+        match commit_res {
+            Ok(gen) => {
+                self.commit_linearized = true
+                let mut arts = Vec[ArtifactId].new()
+                for i in 0..self.transaction.candidates.len() {
+                    arts.push(self.transaction.candidates[i].artifact)
+                }
+                self.result = Vec[RequestResult].new()
+                self.result.push(RequestResult {
+                    id: self.id,
+                    kind: CompletionKind.Success,
+                    exit_code: 0,
+                    revision: Some(expected_revision),
+                    manifest_generation: gen,
+                    artifacts: move arts,
+                    error: None,
+                })
+                self.finished_ns = Some(now_ns)
+                self.state = RequestState.Completed
+                self.stop = StopState.OwnershipReclaimed
+                return Ok(gen)
+            },
+            Err(pe) => {
+                self.terminal_error = Some(RequestError.Publication(pe))
+                return Err(RequestError.Publication(pe))
+            },
+        }
+    }
+
+    /// Claim first cancellation reason atomically; returns TooLate once commit linearized.
+    pub fn request_cancel(mut self, reason: CancelReason, now_ns: i64) -> CancelOutcome {
+        if self.commit_linearized || self.state == RequestState.Completed {
+            return CancelOutcome.TooLate
+        }
+        if self.cancel_reason.is_some() || self.state == RequestState.Cancelled {
+            return CancelOutcome.AlreadyRequested
+        }
+        if self.state == RequestState.Failed {
+            return CancelOutcome.TooLate
+        }
+        if !request_transition_allowed(self.state, RequestState.Cancelled) {
+            return CancelOutcome.TooLate
+        }
+        self.transaction.abort()
+        self.cancel_reason = Some(reason)
+        self.terminal_error = Some(RequestError.Cancelled(reason))
+        self.stop = StopState.CancelRequested
+        self.state = RequestState.Cancelled
+        self.finished_ns = Some(now_ns)
+        self.result = Vec[RequestResult].new()
+        self.result.push(RequestResult {
+            id: self.id,
+            kind: CompletionKind.Cancelled,
+            exit_code: 130,
+            revision: None,
+            manifest_generation: 0,
+            artifacts: Vec[ArtifactId].new(),
+            error: Some(RequestError.Cancelled(reason)),
+        })
+        return CancelOutcome.Accepted
+    }
+
+    pub fn fail(mut self, err: RequestError, now_ns: i64) -> Result[void, RequestError] {
+        if self.commit_linearized {
+            return Err(RequestError.InvalidTransition)
+        }
+        self.transition(RequestState.Failed)?
+        self.transaction.abort()
+        self.terminal_error = Some(err)
+        self.stop = StopState.CancelRequested
+        self.finished_ns = Some(now_ns)
+        self.result = Vec[RequestResult].new()
+        self.result.push(RequestResult {
+            id: self.id,
+            kind: CompletionKind.InfrastructureFailure,
+            exit_code: 1,
+            revision: None,
+            manifest_generation: 0,
+            artifacts: Vec[ArtifactId].new(),
+            error: Some(err),
+        })
+        return Ok(void)
+    }
+
+    pub fn mark_cleanup_complete(mut self) -> Result[void, RequestError] {
+        if !self.is_terminal() {
+            return Err(RequestError.InvalidTransition)
+        }
+        if self.has_leaked_obligations() {
+            return Err(RequestError.CleanupFailed(1))
+        }
+        self.stop = StopState.StorageReusable
+        self.cleanup_complete = true
+        return Ok(void)
+    }
+
+    pub fn take_result(mut self) -> Result[RequestResult, RequestError] {
+        if !self.is_terminal() {
+            return Err(RequestError.InvalidTransition)
+        }
+        if let Some(move res) = self.result.pop() {
+            self.response_emitted = true
+            return Ok(move res)
+        }
+        return Err(RequestError.InvalidTransition)
+    }
+}

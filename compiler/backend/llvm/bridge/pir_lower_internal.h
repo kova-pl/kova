@@ -26,7 +26,7 @@
 
 namespace kova::pir {
 
-void apply_kpgo(llvm::Module& module);
+
 
 inline bool vectorization_remarks_requested(const char* value) noexcept {
     if (!value || !*value) return false;
@@ -47,6 +47,7 @@ inline bool vectorization_remarks_requested(const char* value) noexcept {
 }
 
 struct PirLowerConfig {
+    const kova_llvm_bridge_pgo_plan_v2* pgo = nullptr;
     uint32_t opt_level = 0;
     uint32_t flags = 0;
     uint32_t sanitizer = KOVA_LLVM_BRIDGE_SANITIZER_NONE;
@@ -62,6 +63,8 @@ struct PirLowerConfig {
     std::string split_dwarf_name;
     std::string module_name;
     std::unordered_set<uint32_t> shard_fns;
+    const CguAnalysisV1* analysis = nullptr;
+    const CAbiPlanV1* c_abi_plan = nullptr;
     bool has_shard = false;
 
     bool flag(uint32_t bit) const noexcept { return (flags & bit) != 0u; }
@@ -145,8 +148,10 @@ public:
     std::string_view type_name(uint32_t type_id) const noexcept { const auto* t = raw_type(type_id); return t ? view_.sym_str(t->name_sym) : std::string_view{}; }
 
 private:
+    bool load_type_layouts(std::string& err);
+    bool check_byvalue_cycles(std::string& err);
+    bool verify_all_type_layouts(std::string& err);
     llvm::Type* get_option_payload_type(uint32_t inner_id, std::string& err);
-    bool get_option_payload_layout(uint32_t inner_id, PirTypeLayout& out, std::string& err, unsigned depth);
     llvm::Type* make_align_field(uint64_t align);
     bool build_struct_body(uint32_t type_id, llvm::StructType* st, std::string& err);
     bool build_enum_body(uint32_t type_id, llvm::StructType* st, std::string& err);
@@ -163,8 +168,12 @@ private:
     llvm::StructType* dyn_trait_ty_ = nullptr;
 
     std::vector<llvm::Type*> cache_;
-    std::vector<uint8_t> layout_done_;
-    std::vector<PirTypeLayout> layout_cache_;
+    std::vector<cbpir::CbpirTypeLayout> layouts_;
+    std::vector<cbpir::CbpirFieldLayout> field_layouts_;
+    bool has_layouts_ = false;
+    bool layouts_loaded_ = false;
+    bool named_types_defined_ = false;
+    bool defining_named_types_ = false;
     std::unordered_map<uint32_t, PirStructLayoutInfo> struct_info_;
 };
 
@@ -198,6 +207,9 @@ private:
 };
 
 // Lowers a validated CBPIR v1 blob directly into a fresh llvm::Module.
+bool validate_cgu_analysis(const cbpir::CbpirView& view, const uint8_t* pir_blob,
+                           size_t pir_size, const CguAnalysisV1* an, std::string& err);
+bool validate_c_abi_plan(const CAbiPlanV1* plan, const cbpir::CbpirView* view, std::string& err);
 bool lower_cbpir_to_module(const cbpir::CbpirView& view, const PirLowerConfig& config,
                            llvm::LLVMContext& ctx, llvm::Module& mod, std::string& err);
 
@@ -300,52 +312,39 @@ private:
                cbpir::CBPIR_FN_EXTERN;
     }
 
-    enum class CAbiFamily { SysV, Aapcs64, Win64, Wasm };
-    enum class CAbiPass { Direct, Sret, CallerCopy, Byval };
-    struct CAbiPiece {
-        llvm::Type* llvm_ty = nullptr;
-        uint64_t offset = 0;
-        uint64_t size = 0;
+    // Physical C ABI decisions come exclusively from Kova's CAbiPlanV1.
+    using CAbiArg = CAbiArgV1;
+    struct CAbiArgRange {
+        const CAbiArgV1* ret = nullptr;
+        const CAbiArgV1* params = nullptr;
+        uint32_t param_count = 0;
     };
-    struct CAbiLeaf {
-        llvm::Type* llvm_ty = nullptr;
-        uint64_t offset = 0;
-        uint64_t size = 0;
-        uint64_t align = 1;
-    };
-    struct CAbiArg {
-        CAbiPass mode = CAbiPass::Direct;
-        llvm::Attribute::AttrKind extend = llvm::Attribute::None;
-        PirTypeLayout layout{};
-        uint32_t orig_type_id = cbpir::CBPIR_NONE;
-        bool is_text = false;
-        llvm::Type* enum_tag_ty = nullptr;
-        std::vector<CAbiPiece> pieces;
-    };
-
-    CAbiFamily c_abi_family() const noexcept;
+    const CAbiPieceV1* cabi_piece(const CAbiArgV1& arg, uint32_t i) const noexcept {
+        return &config_.c_abi_plan->pieces[arg.piece_start + i];
+    }
+    bool cabi_is_sysv() const noexcept {
+        return config_.c_abi_plan && config_.c_abi_plan->family == KOVA_CABI_FAM_SYSV;
+    }
+    bool cabi_is_win64() const noexcept {
+        return config_.c_abi_plan && config_.c_abi_plan->family == KOVA_CABI_FAM_WIN64;
+    }
     bool unwrap_transparent_type(uint32_t& tid, llvm::SmallVectorImpl<unsigned>& path, std::string& err);
-    bool collect_c_abi_leaves(uint32_t type_id, uint64_t offset,
-                              std::vector<CAbiLeaf>& leaves, size_t limit, std::string& err);
-    bool classify_c_abi(uint32_t type_id, bool is_ret, int& gpr_left, int& fpr_left,
-                        CAbiArg& out, std::string& err);
-    llvm::Type* c_abi_ret_llvm_type(const CAbiArg& arg);
-    bool build_c_abi_fn_type(const cbpir::CbpirFuncDecl& f, bool include_attrs,
-                             llvm::FunctionType*& out_ft, CAbiArg& out_ret,
-                             std::vector<CAbiArg>& out_params, std::string& err);
-    bool build_c_abi_fn_type(uint32_t ret_tid, const uint32_t* param_tids, uint32_t param_count,
-                             llvm::FunctionType*& out_ft, CAbiArg& out_ret,
-                             std::vector<CAbiArg>& out_params, std::string& err);
-    void apply_c_abi_fn_attrs(llvm::Function* fn, const CAbiArg& ret_abi,
-                              const std::vector<CAbiArg>& param_abis);
-    bool apply_c_abi_call_attrs(llvm::CallInst* call, uint64_t sret_align,
-                                const CAbiArg& ret_abi, const std::vector<CAbiArg>& param_abis,
-                                std::string& err);
-    bool emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper, const CAbiArg& ret_abi,
-                                 const std::vector<CAbiArg>& param_abis, bool guard_ffi_trap,
-                                 std::string& err);
-
+    llvm::Type* c_abi_piece_llvm_type(const CAbiArgV1& arg, const CAbiPieceV1& pc, bool is_ret, std::string& err);
     struct FnCtx;
+    bool c_abi_buf_size(const CAbiArgV1& arg, llvm::Type* orig_ty, uint64_t& out_sz, std::string& err);
+    bool c_abi_pack_arg(FnCtx& fctx, const CAbiArgV1& pa, llvm::Value* val,
+                        llvm::SmallVectorImpl<llvm::Value*>& call_args, std::string& err, bool is_ret = false);
+    bool c_abi_unpack_ret(FnCtx& fctx, const CAbiArgV1& ret_abi, llvm::CallInst* call,
+                          llvm::Type* orig_ret_ty, llvm::Value*& out_val, std::string& err);
+    bool validate_c_abi_plan_types(std::string& err);
+    bool build_c_abi_fn_type(uint32_t key_id, bool is_fnptr, llvm::FunctionType*& out_ft,
+                             CAbiArgRange& out_sig, std::string& err);
+    void apply_c_abi_fn_attrs(llvm::Function* fn, const CAbiArgRange& sig);
+    bool apply_c_abi_call_attrs(llvm::CallInst* call, uint64_t sret_align,
+                                const CAbiArgRange& sig, std::string& err);
+    bool emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper, const CAbiArgRange& sig,
+                                 bool guard_ffi_trap, std::string& err);
+
     void apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name);
     bool is_non_poison_scalar_type(uint32_t type_id) const noexcept;
     bool is_mut_slice_type(uint32_t type_id) const noexcept;
@@ -376,13 +375,28 @@ private:
     void attach_branch_weights(llvm::Instruction* br, int8_t likelihood);
 
     // Per-function lowering context
+    using PgoRows = std::unordered_map<uint64_t, const uint64_t*>;
+    std::unordered_map<uint32_t, PgoRows> sites_;
+    std::vector<uint64_t> profile_;
+    bool read_profile();
+    const uint64_t* site(FnCtx&, uint32_t, unsigned);
+    void profile_entry(FnCtx&);
+    void profile_start();
+    void profile_targets();
+    std::unordered_map<uint32_t, llvm::Function*> profile_thunks_;
+    void profile_call(FnCtx&, llvm::CallInst*);
+    void profile_switch(FnCtx&, uint32_t, llvm::SwitchInst*);
+    void increment(FnCtx&, llvm::IRBuilder<>&, llvm::Value*);
+    void profile_branch(FnCtx&, uint32_t, llvm::CondBrInst*);
     struct FnCtx {
+        llvm::Value *counters = nullptr, *discard = nullptr;
         uint32_t fn_id = cbpir::CBPIR_NONE;
         const cbpir::CbpirPod* pod = nullptr;
         llvm::Function* fn = nullptr;
         llvm::DISubprogram* sp = nullptr;
         uint32_t fn_file_id = 0;
         bool is_raw_ssa = false;
+        bool needs_checked_arith = true;
         bool is_dps_sret = false;
         bool is_compact_result = false;
         llvm::Value* dps_out_ptr = nullptr;
@@ -514,6 +528,7 @@ private:
     std::vector<bool> fn_is_dps_sret_;
     std::vector<bool> fn_is_compact_res_;
     std::vector<bool> fn_expands_mut_slice_;
+    std::vector<bool> fn_requires_raw_ssa_;
     std::unordered_map<uint32_t, llvm::GlobalVariable*> tls_globals_;
     std::unordered_map<uint32_t, PirPlace> tls_by_sym_;
     std::unordered_map<uint32_t, PirPlace> rodata_by_sym_;

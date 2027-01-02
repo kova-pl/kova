@@ -3,8 +3,14 @@
 
 package stage1.direct_common.direct_types
 
+import stage1.pir.cbpir_pgo.{PgoCatalog, PGO_FN_ENTRY, PGO_COND_BRANCH}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at, byte_len}
+
+// Keep small fixed-size transfers straight-line on both native architectures.
+pub const DIRECT_UNROLL_BYTES: i64 = 64
 
 pub const DIRECT_TRIPLE_MACOS_ARM64: String = "aarch64-apple-darwin"
 pub const DIRECT_TRIPLE_LINUX_AARCH64: String = "aarch64-unknown-linux-gnu"
@@ -16,10 +22,33 @@ pub enum DirectArch {
     X86_64,
 }
 
+impl PartialEq for DirectArch {
+    @no_suspend
+    pub fn eq(self, other: DirectArch) -> bool {
+        return match (self, other) {
+            (DirectArch.Aarch64, DirectArch.Aarch64) => true,
+            (DirectArch.X86_64, DirectArch.X86_64) => true,
+            _ => false,
+        }
+    }
+}
+
 pub enum DirectOs {
     MacOs,
     Linux,
     Windows,
+}
+
+impl PartialEq for DirectOs {
+    @no_suspend
+    pub fn eq(self, other: DirectOs) -> bool {
+        return match (self, other) {
+            (DirectOs.MacOs, DirectOs.MacOs) => true,
+            (DirectOs.Linux, DirectOs.Linux) => true,
+            (DirectOs.Windows, DirectOs.Windows) => true,
+            _ => false,
+        }
+    }
 }
 
 pub enum DirectAbi {
@@ -27,6 +56,19 @@ pub enum DirectAbi {
     Aapcs64Linux,
     SysVAmd64,
     Win64,
+}
+
+impl PartialEq for DirectAbi {
+    @no_suspend
+    pub fn eq(self, other: DirectAbi) -> bool {
+        return match (self, other) {
+            (DirectAbi.Aapcs64Darwin, DirectAbi.Aapcs64Darwin) => true,
+            (DirectAbi.Aapcs64Linux, DirectAbi.Aapcs64Linux) => true,
+            (DirectAbi.SysVAmd64, DirectAbi.SysVAmd64) => true,
+            (DirectAbi.Win64, DirectAbi.Win64) => true,
+            _ => false,
+        }
+    }
 }
 
 pub enum DirectTarget {
@@ -86,6 +128,40 @@ impl DirectTarget {
             DirectTarget.WindowsX86_64 => DIRECT_TRIPLE_WINDOWS_X86_64,
         }
     }
+
+    pub fn is_macho(self) -> bool {
+        return match self.os() {
+            DirectOs.MacOs => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_elf(self) -> bool {
+        return match self.os() {
+            DirectOs.Linux => true,
+            _ => false,
+        }
+    }
+
+    pub fn supports_dwarf(self) -> bool {
+        return match self.os() {
+            DirectOs.MacOs => true,
+            DirectOs.Linux => true,
+            DirectOs.Windows => false,
+        }
+    }
+}
+
+pub fn direct_target_is_macho(target: DirectTarget) -> bool {
+    return target.is_macho()
+}
+
+pub fn direct_target_is_elf(target: DirectTarget) -> bool {
+    return target.is_elf()
+}
+
+pub fn direct_target_supports_dwarf(target: DirectTarget) -> bool {
+    return target.supports_dwarf()
 }
 
 pub enum DirectMode {
@@ -129,6 +205,7 @@ pub struct DirectLowerOptions {
     pub emit_entry: bool,
     pub export_only: bool,
     pub shard_fns: Option[DomainVec[u32]],
+    pub pgo_plan: Option[NativePlan] = None,
 }
 
 pub fn align_up(value: i64, align: i64) -> i64 {
@@ -163,4 +240,73 @@ pub fn str_ends_with_ascii(s: String, suffix: String) -> bool {
         if byte_at(s, base + i) != byte_at(suffix, i) { return false }
     }
     return true
+}
+
+pub const MIN_OBSERVATIONS: u64 = 64
+
+struct NativeChannel {
+    rank: i64,
+    offset: i64,
+}
+
+// v2 sources are independent measurements. Never add sample counts to
+// instrumentation counters, or use partial recovery over intact counters.
+fn channel_rank(source: u8, observations: u64) -> i64 {
+    if source == 1 { return 3 } // exact
+    if source == 5 { return 2 } // recovered exact
+    if source >= 2 && source <= 4 && observations >= MIN_OBSERVATIONS { return 1 }
+    return 0
+}
+
+pub struct NativePlan {
+    pub plan: CbpirPgoPlan,
+    index: DomainMap[u64, NativeChannel],
+}
+
+fn coordinate(id: u32, inst: u32) -> u64 {
+    return (builtin.to[u64](id) << 32) | builtin.to[u64](inst)
+}
+
+impl NativePlan {
+    // The caller retains ownership of the matched plan and its counter storage.
+    pub fn create(cat: PgoCatalog, plan: CbpirPgoPlan) -> Result[NativePlan, String] {
+        if cat.digest != plan.catalog_digest { return Err("direct: profile catalog mismatch") }
+        let index = DomainMap[u64, NativeChannel].new()
+        for i in 0..plan.evidence.len() {
+            let e = plan.evidence.index_get(i)
+            if e.absent || e.lost != 0 { continue }
+            let site = e.site
+            if site.kind != PGO_FN_ENTRY && site.kind != PGO_COND_BRANCH { continue }
+            let fi = builtin.to[i64](site.function_index)
+            if fi >= cat.functions.len() { continue }
+            let f = cat.functions.index_get(fi)
+            let ordinal = builtin.to[i64](site.ordinal)
+            if ordinal >= f.count || e.count != (if site.kind == PGO_FN_ENTRY { 1 } else { 2 }) ||
+                e.first < 0 || e.first > plan.counts.len() - e.count { continue }
+            let matched = cat.sites.index_get(f.first + ordinal)
+            if matched.kind != site.kind || matched.key != site.key ||
+                matched.pod_local_inst != site.pod_local_inst { continue }
+            let rank = channel_rank(e.source, e.observations)
+            if rank == 0 { continue }
+            let key = coordinate(f.id, site.pod_local_inst)
+            if let Some(prev) = index.get(key) {
+                if prev.rank > rank { continue }
+                if prev.rank == rank {
+                    // Ambiguous peers stay disabled unless better evidence arrives.
+                    let _ = index.insert(key, NativeChannel { rank: rank, offset: -1 })
+                    continue
+                }
+            }
+            let _ = index.insert(key, NativeChannel { rank: rank, offset: e.first })
+        }
+        return Ok(NativePlan { plan: plan, index: index })
+    }
+
+    pub fn count(self, id: u32, inst: u32, edge: i64) -> Option[u64] {
+        let Some(channel) = self.index.get(coordinate(id, inst)) else { return None }
+        if channel.offset < 0 { return None }
+        return self.plan.counts.get(channel.offset + edge)
+    }
+
+    pub fn destroy(self) { self.index.drop() }
 }

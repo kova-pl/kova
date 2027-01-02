@@ -207,6 +207,7 @@ int main(int argc, char** argv) {
 
         uint32_t raw_carrier_count = __atomic_load_n(&hdr->carrier_count, __ATOMIC_RELAXED);
         cand.carrier_count = raw_carrier_count <= KEEL_OBS_MAX_CARRIERS ? raw_carrier_count : KEEL_OBS_MAX_CARRIERS;
+        uint64_t edges = atomic_load_explicit(&hdr->edge_sequence, memory_order_acquire);
         uint32_t raw_lock_edge_count = __atomic_load_n(&hdr->lock_edge_count, __ATOMIC_RELAXED);
         cand.lock_edge_count = raw_lock_edge_count <= KEEL_OBS_MAX_LOCK_EDGES ? raw_lock_edge_count : KEEL_OBS_MAX_LOCK_EDGES;
 
@@ -225,6 +226,9 @@ int main(int argc, char** argv) {
         }
 
         atomic_thread_fence(memory_order_acquire);
+        // A fatal signal can interrupt the edge writer permanently.
+        if ((edges & 1) || edges != atomic_load_explicit(&hdr->edge_sequence, memory_order_relaxed))
+            cand.lock_edge_count = 0;
         uint64_t s2 = atomic_load_explicit(&hdr->seqlock, memory_order_relaxed);
         if (s1 == s2 && (!cand.fatal.valid || cand.fatal.restart_gen == cand.restart_gen)) {
             snap = cand;

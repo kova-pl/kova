@@ -1,5 +1,6 @@
 #include "../runtime/native/rt_sched_deque.h"
 #include "../runtime/native/rt_sched_park.h"
+#include "../runtime/native/rt_sched_tpc.h"
 #include "../runtime/native/rt_stackless_internal.h"
 #include "../runtime/native/rt_causal_internal.h"
 #include "../runtime/native/rt_task_local_internal.h"
@@ -24,6 +25,46 @@ uintptr_t kova_sched_deque_pop(kova_sched_deque_t* deque) {
 uintptr_t kova_sched_deque_steal(kova_sched_deque_t* deque) {
     (void)deque;
     return 0;
+}
+
+/* The seed uses the injection queue only. It has no stackless tasks,
+ * priority lanes or deadline heap until it builds the Kova core. */
+uint32_t kova_sched_deque_depth(uintptr_t deque) {
+    (void)deque;
+    return 0;
+}
+
+uintptr_t kova_mail_consume(_Atomic uintptr_t* head, uintptr_t* tail, _Atomic uintptr_t* stub) {
+    if (*tail != (uintptr_t)stub || atomic_load(head) != (uintptr_t)stub) abort();
+    return 0;
+}
+
+void kova_sched_edf_repair(uintptr_t heap, size_t count, size_t index) {
+    (void)heap; (void)count; (void)index;
+    abort();
+}
+
+uint32_t kova_sched_local_victim(uintptr_t nodes, uint32_t count, uint32_t thief, uint32_t fallback) {
+    (void)nodes; (void)count; (void)thief;
+    return fallback;
+}
+
+uint32_t kova_sched_priority_lane(bool normal, bool high, bool background, bool deadline,
+                                  bool outside, uint32_t urgent, uint32_t elevated,
+                                  uint32_t age, uint32_t local) {
+    (void)outside; (void)urgent; (void)elevated; (void)age; (void)local;
+    if (normal || high || background || deadline) abort();
+    return 4; /* regular worker */
+}
+
+void kova_sched_worker_register(_Atomic uint32_t* word, uint32_t epoch) {
+    atomic_store(word, epoch);
+}
+
+bool kova_sched_worker_wait(_Atomic uint32_t* word, uint32_t epoch, uint64_t deadline_ns) {
+    if (atomic_load(word) != epoch) return false;
+    kova_sched_os_wait(word, epoch, deadline_ns);
+    return true;
 }
 
 uint32_t kova_sched_park_begin(kova_sched_park_t* park) {
@@ -110,6 +151,27 @@ bool kova_sl_runs_here(keel_sl_sched_t* sched) { (void)sched; return false; }
 
 void kova_sl_park_link_task(void* task) { (void)task; abort(); }
 void kova_sl_park_unlink_task(void* task) { (void)task; abort(); }
+
+int32_t kova_sl_wait_wake_gen(void* task, int32_t status, uint32_t expected_gen) {
+    (void)task; (void)status; (void)expected_gen;
+    abort();
+}
+
+void kova_sl_timer_wheel_wake(void* sched, void* task, uint32_t expected_gen) {
+    (void)sched; (void)task; (void)expected_gen;
+    abort();
+}
+
+int32_t kova_chan1_wait_blocking_slow(void* ch, int64_t value, int64_t* out_slot,
+                                      bool send, bool reserve, void* cancel, int64_t deadline) {
+    (void)ch; (void)value; (void)out_slot; (void)send; (void)reserve; (void)cancel; (void)deadline;
+    abort();
+}
+
+bool kova_slock_push_cleanup(void* lock, int32_t kind) {
+    (void)lock; (void)kind;
+    abort();
+}
 
 int32_t kova_select_arm_stackless(const void* arms, size_t count, void* cancel, int64_t deadline,
                                   size_t* winner_out, void* op, void* ctx,
@@ -387,6 +449,15 @@ int32_t kova_sl_arm_completion(void* owner, void* cancel, int64_t deadline,
     (void)owner; (void)cancel; (void)deadline; (void)op; (void)ctx; (void)state; (void)out_deadline;
     abort();
 }
+int32_t kova_sl_arm_resource_predicate(uintptr_t owner, uintptr_t callback, uintptr_t first,
+                                       uintptr_t second, uintptr_t third,
+                                       void* cancel, int64_t deadline, bool fast, bool lock_wait,
+                                       void* op, void* ctx, void* state, uint64_t* out_deadline) {
+    (void)owner; (void)callback; (void)first; (void)second; (void)third;
+    (void)cancel; (void)deadline; (void)fast; (void)lock_wait;
+    (void)op; (void)ctx; (void)state; (void)out_deadline;
+    abort();
+}
 int32_t kova_sl_arm_oneshot(void* ch, int64_t* out_slot, void* cancel, int64_t deadline,
                             void* op, void* ctx, void* state, uint64_t* out_deadline) {
     (void)ch; (void)out_slot; (void)cancel; (void)deadline; (void)op; (void)ctx; (void)state; (void)out_deadline;
@@ -481,3 +552,13 @@ int64_t keel_vthread_scope_join(int64_t handle) {
 
 void keel_vthread_scope_destroy(int64_t handle) { keel_vscope_destroy((keel_vscope_t*)(intptr_t)handle); }
 
+/* The seed never drives thread-per-core shards or their local reactors. */
+keel_reactor_t* kova_reactor_local_create(void) { abort(); }
+
+bool kova_reactor_local_turn(keel_reactor_t* reactor, uint64_t limit_ns) {
+    (void)reactor; (void)limit_ns;
+    abort();
+}
+
+bool kova_reactor_local_signal(keel_reactor_t* reactor) { (void)reactor; abort(); }
+int64_t kova_tpc_pump(int64_t manager) { (void)manager; abort(); }

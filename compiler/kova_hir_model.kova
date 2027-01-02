@@ -1,3 +1,4 @@
+// verify_cmd: bash tests/verify/vt_stackless_spawn/verify.sh
 //! Compact dense-ID `TypedHir` data model and annotation stripping helpers.
 //! Frontend-only annotations (`@allow`, `@expect`, `@deprecated`, `@must_use`,
 //! `@doc`, `@schema`, `@derive`, `@invariant`, etc.) are consumed in HIR and
@@ -23,6 +24,12 @@ import stage1.storage.map.{DomainMap}
 
 // ── Effect & Semantic Bitmasks ────────────────────────────────────────────────
 
+pub fn hir_builtin_consumes_arg(name: String, index: i64) -> bool {
+    if name == "ptr_store" { return index == 2 }
+    return index == 0 && (name == "drop" || name == "builtin.drop_in_place" ||
+        name == "builtin.forget" || name == "$spawn" || name == "$prim.arena_evacuate")
+}
+
 pub const HIR_EFF_NONE: u64 = 0
 pub const HIR_EFF_MAY_SUSPEND: u64 = 1
 pub const HIR_EFF_NO_SUSPEND: u64 = 2
@@ -39,6 +46,11 @@ pub const HIR_EFF_MAY_IO: u64 = 2048
 pub const HIR_EFF_MAY_PANIC: u64 = 4096
 pub const HIR_EFF_GHOST: u64 = 8192
 pub const HIR_EFF_MUT_GLOBAL: u64 = 16384
+pub const HIR_EFF_OBS_PROBE: u64 = 32768
+pub const HIR_EFF_SECRET: u64 = 65536
+// Frontend-only markers must be stripped before CBPIR serialization so
+// downstream progress/effect analyzers never treat them as EFFECT_UNKNOWN.
+pub const HIR_EFF_FRONTEND_ONLY_MASK: u64 = HIR_EFF_OBS_PROBE | HIR_EFF_SECRET
 
 // Unified 5-Dimensional Effect Lattice (`EffectMask`):
 // Dimensions: NO_IO, NO_GLOBAL_MUT (PURE = NO_IO ∩ NO_GLOBAL_MUT), NO_ALLOC, NO_SUSPEND, NO_PANIC
@@ -86,6 +98,28 @@ pub fn hir_is_synthetic_file_id(file_id: u16) -> bool {
 
 pub fn hir_is_synthetic_span(span: AstSpan) -> bool {
     return span.file_id == HIR_SYNTHETIC_FILE_ID
+}
+
+pub struct HirDerivedDeclaration {
+    pub impl_id: DefId,
+    pub owner_type_id: TypeId,
+    pub trait_id: DefId,
+    pub recipe_sym: SymId,
+    pub request_span: AstSpan,
+    pub target_span: AstSpan,
+    pub synthetic_span: AstSpan,
+    pub method_start: u32,
+    pub method_len: u32,
+    pub member_origin_start: u32,
+    pub member_origin_len: u32,
+}
+
+pub struct HirDerivedMemberOrigin {
+    pub synthetic_span: AstSpan,
+    pub source_span: AstSpan,
+    pub member_sym: SymId,
+    pub variant_sym: SymId,
+    pub member_index: u32,
 }
 
 pub struct HirSyntheticSpanOrigin {
@@ -159,27 +193,40 @@ pub const HIR_EXPR_SUSPEND: u16 = 36
 pub const HIR_EXPR_TEMPLATE: u16 = 37
 pub const HIR_EXPR_GHOST: u16 = 38
 
+// AST_EXPR_FIELD.data2 marks a synthetic associated call whose owner is
+// inferred from a value. Parsed receiver calls always leave this slot zero.
+pub const HIR_ASSOCIATED_ON_VALUE: u32 = 1
+
 // HIR Expression Flag Bits
-pub const HIR_EFLAG_NONE: u16 = 0
-pub const HIR_EFLAG_MOVE: u16 = 1
-pub const HIR_EFLAG_MUT_ARG: u16 = 2
-pub const HIR_EFLAG_POLY_WITNESS: u16 = 4
-pub const HIR_EFLAG_LIKELY: u16 = 8
-pub const HIR_EFLAG_UNLIKELY: u16 = 16
-pub const HIR_EFLAG_BORROW_LOAN: u16 = 32
-pub const HIR_EFLAG_CALLBACK_LOAN: u16 = 64
-pub const HIR_EFLAG_TLS_ADDR: u16 = 128
-pub const HIR_EFLAG_BUILTIN: u16 = 256
-pub const HIR_EFLAG_BUILTIN_HAS_TARG: u16 = 512
-pub const HIR_EFLAG_TRAIT_METHOD: u16 = 1024
-pub const HIR_EFLAG_DYN_SYNC: u16 = 2048
-pub const HIR_EFLAG_ARRAY_REPEAT: u16 = 4096
-pub const HIR_EFLAG_SLICE_LIT: u16 = 8192
-pub const HIR_EFLAG_SUBSLICE: u16 = 16384
-pub const HIR_EFLAG_DEFERRED_MUT_ARG: u16 = 32768
+pub const HIR_EFLAG_NONE: u32 = 0
+pub const HIR_EFLAG_MOVE: u32 = 1
+pub const HIR_EFLAG_MUT_ARG: u32 = 2
+pub const HIR_EFLAG_POLY_WITNESS: u32 = 4
+pub const HIR_EFLAG_LIKELY: u32 = 8
+pub const HIR_EFLAG_UNLIKELY: u32 = 16
+pub const HIR_EFLAG_BORROW_LOAN: u32 = 32
+pub const HIR_EFLAG_CALLBACK_LOAN: u32 = 64
+// Call-only bit. Preserved by template cloning, never inferred from the
+// caller that happens to instantiate a generic.
+pub const HIR_EFLAG_CALL_LOCAL_UNSAFE: u32 = 2097152
+pub const HIR_EFLAG_TLS_ADDR: u32 = 128
+pub const HIR_EFLAG_BUILTIN: u32 = 256
+pub const HIR_EFLAG_BUILTIN_HAS_TARG: u32 = 512
+pub const HIR_EFLAG_TRAIT_METHOD: u32 = 1024
+pub const HIR_EFLAG_DYN_SYNC: u32 = 2048
+// Original AST let-form bit retained on HIR if expressions.
+pub const HIR_EFLAG_LET_FORM: u32 = 4096
+// HIR-only expression flags live above the 16-bit AST flag range.
+pub const HIR_EFLAG_COPY_SNAPSHOT: u32 = 65536
+pub const HIR_EFLAG_ARRAY_REPEAT: u32 = 131072
+// Comparison method call or bootstrap binary awaiting a concrete type.
+pub const HIR_EFLAG_COMPARISON: u32 = 262144
+pub const HIR_EFLAG_SLICE_LIT: u32 = 524288
+pub const HIR_EFLAG_SUBSLICE: u32 = 1048576
+pub const HIR_EFLAG_DEFERRED_MUT_ARG: u32 = 4194304
 
 // A pattern move clears the source drop flag only on entry to an owning arm.
-pub const HIR_EFLAG_ARM_MOVE: u16 = 32768
+pub const HIR_EFLAG_ARM_MOVE: u32 = 8388608
 
 // Field[Root, Leaf] runtime op subcodes (stored in data3 of HIR_EXPR_FIELD_OP)
 pub const HIR_FOP_GET: u32 = 1
@@ -217,6 +264,7 @@ pub const HIR_PAT_SLICE_PREFIX_MASK: u16 = 16383
 // `HIR_EXPR_MATCH.data3` tags for compiler-desugared matches guaranteed by construction.
 pub const HIR_MATCH_FLAG_DESUGARED_IF_LET: u32 = 1
 pub const HIR_MATCH_FLAG_DESUGARED_SELECT: u32 = 2
+pub const HIR_MATCH_FLAG_OWNS_SOURCE: u32 = 4
 
 // ── Diagnostic Severity ───────────────────────────────────────────────────────
 
@@ -225,9 +273,76 @@ pub const HIR_DIAG_WARNING: u8 = 2
 
 // ── Core TypedHir Records ─────────────────────────────────────────────────────
 
+pub const HIR_SOURCE_USER: u8 = 0
+pub const HIR_SOURCE_STD: u8 = 1
+pub const HIR_SOURCE_COMPILER: u8 = 2
+
+// A manifest-backed import resolved by graph discovery, scoped to its source file.
+pub struct HirDependencyImport {
+    pub file_id: u16,
+    pub path: String,
+    pub package: String,
+}
+
+// Verification metadata. Shared here so consumers need no dependency on resolution.
+pub struct ManagerContract {
+    pub owner_def: u32,
+    pub operation_def: u32,
+    pub kind: u16,
+    pub owner_param: u32,
+    pub callback_param: u32,
+    pub footprint_start: u32,
+    pub footprint_len: u32,
+    pub transfer_start: u32,
+    pub transfer_len: u32,
+    pub exit_mask: u16,
+    pub contract_digest: String,
+}
+
+pub struct ManagerRoot {
+    pub param: u32,
+    pub path: String,
+    pub type_id: u32,
+}
+
+pub struct ManagerTransfer {
+    pub source: ManagerRoot,
+    pub destination: ManagerRoot,
+}
+
+pub const MANAGER_UNSUPPORTED: u8 = 0
+pub const MANAGER_ARENA: u8 = 1
+pub const MANAGER_SCOPE_ARENA: u8 = 2
+pub const MANAGER_DYNAMIC: u8 = 3
+pub const MANAGER_POLICY: u8 = 4
+
+pub struct ManagerCleanupPlan {
+    pub boundary_id: u32,
+    pub entry_expr: u32,
+    pub body_block: u32,
+    pub binding_class: u8,
+    pub exit_mask: u16,
+}
+
+pub struct ManagerBoundary {
+    pub cleanup: ManagerCleanupPlan,
+    pub boundary_id: u32,
+    pub hir_expr_id: u32,
+    pub contract_id: u32,
+    pub manager_expr_id: u32,
+    pub callback_expr_id: u32,
+    pub lexical_scope_id: u32,
+    pub cleanup_region_id: u32,
+    pub owner_identity: String,
+}
+
 pub struct HirModule {
+    pub stage1_source: bool,
+    pub sdk_origin: u8,
     pub pkg_name: String,
     pub pkg_sym: SymId,
+    pub local_namespace: String = "",
+    pub test_package: String = "",
     pub file_count: u32,
     pub exports_digest: u64,
     pub module_flags: u32,
@@ -238,6 +353,9 @@ pub struct HirModule {
 }
 
 pub struct HirTypeDef {
+    pub origin_file: String = "",
+    pub origin_line: u32 = 0,
+    pub origin_col: u16 = 0,
     pub def_id: DefId,
     pub name_sym: SymId,
     pub pkg_sym: SymId,
@@ -255,6 +373,48 @@ pub struct HirTypeDef {
     pub variant_start: u32,
     pub variant_len: u32,
     pub span: AstSpan,
+}
+
+pub fn hir_foreign_type(hir: TypedHir, td: HirTypeDef, template: Option[String]) -> bool {
+    if let Some(owner) = template { return owner == "" || hir.pool.sym_text(td.pkg_sym) != owner }
+    return td.is_imported || td.pkg_sym != hir.module.pkg_sym
+}
+
+// Use the resolved nominal definition, never an import spelling or alias row.
+// Replayed templates retain the access rights of their defining package.
+pub fn hir_foreign_open_type(hir: TypedHir, td: HirTypeDef, template: Option[String]) -> bool {
+    if (td.sema_flags & HIR_TSEMA_OPEN) == 0 { return false }
+    if let Some(owner) = template { return owner == "" || hir.pool.sym_text(td.pkg_sym) != owner }
+    return td.pkg_sym != hir.module.pkg_sym
+}
+
+pub fn hir_open_struct_message(hir: TypedHir, td: HirTypeDef) -> String {
+    return "cannot construct @open struct `" + hir.pool.sym_text(td.name_sym) +
+        "` outside package `" + hir.pool.sym_text(td.pkg_sym) + "`; use a public constructor or factory"
+}
+
+pub fn hir_private_field_message(hir: TypedHir, td: HirTypeDef, field: String) -> String {
+    let location = if td.origin_line > 0 && td.origin_file != "" {
+        " (" + td.origin_file + ":" + hir_fmt_u32(td.origin_line) + ")"
+    } else { "" }
+    return "field `" + field + "` of imported struct `" + hir.pool.sym_text(td.name_sym) +
+        "` is private to package `" + hir.pool.sym_text(td.pkg_sym) + "`" + location
+}
+
+// Keep the private guard after all source fields, including in generic
+// specializations. It is storage, never a capture or a drop obligation.
+pub fn hir_finish_env_fields(hir: TypedHir, mode: u8, count: u32, span: AstSpan) -> u32 {
+    if mode != HIR_INVOKE_EXCLUSIVE { return count }
+    hir.fields.push(HirFieldDef {
+        name_sym: hir.pool.intern_sym("$active"),
+        type_id: HIR_TID_BOOL,
+        is_pub: false,
+        align: 1,
+        cbpir_flags: 0,
+        has_default: false,
+        span: span
+    })
+    return count + 1
 }
 
 pub struct HirFieldDef {
@@ -301,7 +461,15 @@ pub struct HirTraitMethodDef {
     pub span: AstSpan,
 }
 
+pub struct HirAssocEq {
+    pub name_sym: SymId,
+    pub rhs: TypeId,
+    pub span: AstSpan,
+}
+
 pub struct HirTypeParamBound {
+    pub assoc_start: u32,
+    pub assoc_len: u32,
     pub owner_fn_id: DefId,
     pub param_idx: u32,
     pub trait_id: DefId,
@@ -326,6 +494,8 @@ pub struct HirExternCallbackRef {
 }
 
 pub struct HirImplDef {
+    // Import provenance, independent of both the trait and target packages.
+    pub defining_pkg_sym: SymId = HIR_NONE,
     pub def_id: DefId,
     pub trait_sym: SymId,
     pub trait_arg_type_id: TypeId,
@@ -380,6 +550,7 @@ pub struct HirParam {
 }
 
 pub struct HirFunc {
+    pub is_header: bool = false,
     pub def_id: DefId,
     pub name_sym: SymId,
     pub link_sym: SymId,
@@ -422,6 +593,7 @@ pub struct HirLocal {
 }
 
 pub struct HirBody {
+    pub sdk_origin: u8,
     pub body_id: BodyId,
     pub fn_id: DefId,
     pub root_block: u32,
@@ -460,7 +632,7 @@ pub struct HirStmt {
 
 pub struct HirExpr {
     pub kind: u16,
-    pub flags: u16,
+    pub flags: u32,
     pub type_id: TypeId,
     pub span: AstSpan,
     pub data0: u32,
@@ -523,6 +695,23 @@ pub struct HirPlaceStep {
     pub end_idx: i64,
 }
 
+// A non-owning view into TypedHir. A method binds one already checked
+// receiver expression. A lambda binds the ordered capture rows (including
+// their place provenance) behind one anonymous environment parameter.
+// Keep the target ID so later effect propagation and specialization are visible.
+pub struct HirBoundFields {
+    pub receiver: ExprId,
+    pub capture_start: u32,
+    pub capture_len: u32,
+}
+
+pub struct HirCallableBinding {
+    pub target: DefId,
+    pub bound_fields: HirBoundFields,
+    pub remaining_start: u32,
+    pub remaining_len: u32,
+}
+
 pub struct HirClosureInfo {
     pub closure_id: u32,
     pub owner_fn_id: DefId,
@@ -556,6 +745,7 @@ pub struct HirFieldProjInfo {
 }
 
 pub struct HirDropSite {
+    pub closure_id: u32,
     pub body_id: BodyId,
     pub local_id: LocalId,
     pub type_id: TypeId,
@@ -576,6 +766,7 @@ pub const HIR_CONTRACT_INVARIANT: u32 = 3
 pub const HIR_CONTRACT_TRUSTED_PREMISE: u32 = 5
 
 pub struct HirContract {
+    pub uses_boundary_exit: bool = false,
     pub kind: u32,          // HIR_CONTRACT_REQUIRES | ENSURES | INVARIANT | TRUSTED_PREMISE
     pub owner_id: u32,      // FuncId for requires/ensures/trusted_premise, TypeDefId for invariant
     pub expr_id: ExprId,    // typechecked HIR_TID_BOOL expression in TypedHir.exprs
@@ -588,11 +779,54 @@ pub struct HirContract {
 
 // ── Diagnostics ───────────────────────────────────────────────────────────────
 
+// Imported summaries can omit coordinates. Keep the defining package
+// instead of reporting a misleading position in the consumer's file.
+pub fn hir_decl_location(pkg: String, span: AstSpan) -> String {
+    if span.line == 0 && span.tok_end == 0 { return pkg + " (source position unavailable)" }
+    let file = pkg + " file " + hir_fmt_i64(builtin.to[i64](span.file_id))
+    if span.line == 0 { return file + " token " + hir_fmt_u32(span.tok_start) }
+    return file + ":" + hir_fmt_u32(span.line) + ":" + hir_fmt_i64(builtin.to[i64](span.col))
+}
+
+pub fn hir_impl_location(hir: TypedHir, id: DefId) -> String {
+    let pkg = hir.attributes.get("$impl_pkg$" + hir_fmt_u32(id)) ?? hir.module.pkg_name
+    return hir_decl_location(pkg, hir.impls.index_get(hir_i64(id)).span)
+}
+
+pub fn comparison_declaration(hir: TypedHir, ty: TypeId) -> String {
+    let row = hir.pool.type_row(ty)
+    if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && hir_i64(row.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        return " (type declared at " + hir_decl_location(hir.pool.sym_text(td.pkg_sym), td.span) + ")"
+    }
+    return ""
+}
+
 pub struct HirDiag {
+    pub loan_created: Option[AstSpan] = None,
+    pub loan_reused: Option[AstSpan] = None,
+    pub reason: String,
+    pub operation: String,
+    pub definition: Option[AstSpan],
+    pub construction_type: DefId,
+    pub construction_span: AstSpan,
     pub code: String,
     pub severity: u8,
     pub span: AstSpan,
     pub msg: String,
+    // Serialized `DiagnosticOriginChain` for cross-package generic diagnostics.
+    pub origin: String = "",
+}
+
+pub fn hir_diagnostic_hint(d: HirDiag, fallback: String, enabled: bool) -> String {
+    if d.reason == "" { return fallback }
+    if !enabled { return "" }
+    if d.reason == "missing_field" { return "supply the visible field explicitly" }
+    if d.reason == "unknown_field" { return "check the declaration and update the field name" }
+    if d.reason == "restricted_operation" || d.reason == "missing_protection" {
+        return "use a public API that maintains initialized storage"
+    }
+    return "use a visible public constructor that validates the input"
 }
 
 pub struct HirDiagnostics {
@@ -605,15 +839,34 @@ impl HirDiagnostics {
     }
 
     pub fn destroy(self) -> void {
-        self.items.destroy()
     }
 
     pub fn error(self, code: String, span: AstSpan, msg: String) -> void {
-        self.items.push(HirDiag { code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg })
+        self.items.push(HirDiag { loan_created: None, loan_reused: None, code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg, reason: "", operation: "", definition: None, construction_span: span, construction_type: HIR_NONE, origin: "" })
+    }
+
+    // Capture evidence at the point of rejection, before specialization or
+    // diagnostic formatting loses the resolved operation and declaration.
+    pub fn reject(self, code: String, span: AstSpan, reason: String, operation: String,
+                  definition: Option[AstSpan], msg: String) -> void {
+        self.items.push(HirDiag { loan_created: None, loan_reused: None,
+            code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg,
+            reason: reason, operation: operation, definition: definition, construction_span: span, construction_type: HIR_NONE,
+            origin: ""
+        })
+    }
+
+    pub fn field_error(self, code: String, span: AstSpan, owner: AstSpan, reason: String, operation: String,
+                       td: HirTypeDef, declaration: AstSpan, msg: String) -> void {
+        self.items.push(HirDiag { loan_created: None, loan_reused: None,
+            code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg,
+            reason: reason, operation: operation, definition: if td.is_imported { None } else { Some(declaration) },
+            construction_span: owner, construction_type: td.def_id, origin: ""
+        })
     }
 
     pub fn warn(self, code: String, span: AstSpan, msg: String) -> void {
-        self.items.push(HirDiag { code: code, severity: HIR_DIAG_WARNING, span: span, msg: msg })
+        self.items.push(HirDiag { loan_created: None, loan_reused: None, code: code, severity: HIR_DIAG_WARNING, span: span, msg: msg, reason: "", operation: "", definition: None, construction_span: span, construction_type: HIR_NONE, origin: "" })
     }
 
     pub fn error_count(self) -> i64 {
@@ -634,6 +887,20 @@ impl HirDiagnostics {
             i += 1
         }
         return n
+    }
+
+    pub fn attach_origin_range(self, start: i64, origin: String) -> void {
+        if origin == "" { return }
+        let mut items = self.items
+        let mut index = if start < 0 { 0 } else { start }
+        while index < items.len() {
+            let mut diag = items.index_get(index)
+            if diag.origin == "" {
+                diag.origin = origin
+                items.index_set(index, diag)
+            }
+            index += 1
+        }
     }
 
     pub fn has_code(self, code: String) -> bool {
@@ -669,13 +936,14 @@ impl HirDiagnostics {
 // ── Annotation Classification (Consumed & Stripped vs ABI-Preserved) ──────────
 
 pub fn hir_is_frontend_only_annotation(name: String) -> bool {
-    return str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") ||
+    return name == "open" || name == "closed" || str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") ||
         str_eq(name, "forbid") || str_eq(name, "deprecated") || str_eq(name, "must_use") ||
         str_eq(name, "doc") || str_eq(name, "schema") || str_eq(name, "derive") ||
         str_eq(name, "invariant") || str_eq(name, "json") || str_eq(name, "sensitive") ||
         str_eq(name, "error") || str_eq(name, "from") || str_eq(name, "sql") ||
         str_eq(name, "validate") || str_eq(name, "arg") || str_eq(name, "qualified_imports") || str_eq(name, "test") ||
         str_eq(name, "cfg") || str_eq(name, "preview") || str_eq(name, "requires") ||
+        str_eq(name, "manager_exit_lemma") || str_eq(name, "no_pgo") ||
         str_eq(name, "ensures") || str_eq(name, "loop_invariant") || str_eq(name, "annotation") ||
         str_eq(name, "experimental") || str_eq(name, "internal") ||
         str_eq(name, "budget") || str_eq(name, "bench") || str_eq(name, "fuzz") ||
@@ -683,8 +951,8 @@ pub fn hir_is_frontend_only_annotation(name: String) -> bool {
         str_eq(name, "since") || str_eq(name, "track_caller") || str_eq(name, "no_mangle") ||
         str_eq(name, "observes") || str_eq(name, "pure_api") || str_eq(name, "contract") ||
         str_eq(name, "assumes") || str_eq(name, "decreases") || str_eq(name, "state_machine") ||
-        str_eq(name, "ghost") || str_eq(name, "trusted_premise") ||
-        str_eq(name, "comptime_check")
+        str_eq(name, "ghost") || str_eq(name, "trusted_premise") || str_eq(name, "should_panic") ||
+        str_eq(name, "comptime_check") || str_eq(name, "obs_probe")
 }
 
 pub fn hir_is_abi_annotation(name: String) -> bool {
@@ -729,13 +997,101 @@ pub struct HirMetaTemplate {
 pub type HirAstList = DomainVec[AstArena]
 pub type HirStreamList = DomainVec[SyntaxTokenStream]
 
+pub fn hir_slice_child_width(child: HirPattern) -> i64 {
+    return if child.kind == HIR_PAT_BIND && child.data0 > 0 { hir_i64(child.data0) } else { 1 }
+}
+
+// A variant is fully consumed only when every payload slot moves to a
+// binding. Wildcards, borrowed bindings and nested projections leave work.
+pub fn hir_pat_takes_variant(hir: TypedHir, pid: PatId) -> bool {
+    let p = hir.pats.index_get(hir_i64(pid))
+    if p.kind != HIR_PAT_VARIANT || p.flags == 0 { return false }
+    for i in 0..builtin.to[i64](p.flags) {
+        let child = hir.extra_u32.index_get(hir_i64(p.data1) + i)
+        if child == HIR_NONE { return false }
+        let bind = hir.pats.index_get(hir_i64(child))
+        if bind.kind != HIR_PAT_BIND || bind.local_id == HIR_NONE || bind.data1 != 0 { return false }
+    }
+    return true
+}
+
+pub fn hir_pat_is_struct_choice(hir: TypedHir, pid: PatId) -> bool {
+    if pid == HIR_NONE { return false }
+    let p = hir.pats.index_get(hir_i64(pid))
+    if p.kind != HIR_PAT_OR { return p.kind == HIR_PAT_STRUCT }
+    for i in 0..hir_i64(p.data1) {
+        if !hir_pat_is_struct_choice(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i)) { return false }
+    }
+    return p.data1 > 0
+}
+
 pub fn hir_attr_prefix(hir: TypedHir, td: HirTypeDef, member: String) -> String {
     return hir.pool.sym_text(td.pkg_sym) + "." + hir.pool.sym_text(td.name_sym) + "." + member + "@"
 }
 
+// Snapshot the explicit operands before default synthesis and spread
+// destructuring. The HIR owns both this index and its extra_u32 slice.
+pub struct HirLiteralSite {
+    pub type_def: DefId,
+    pub values: u32,
+    pub spread: ExprId,
+    pub span: AstSpan,
+}
+
+// Lazy, incremental, order-preserving method lookup index keyed by
+// `(owner_type_id << 32) | name_sym`. Allocated only on first lookup.
+struct HirMethodIndex {
+    indexed_len: i64,
+    heads: DomainMap[i64, i64],
+    tails: DomainMap[i64, i64],
+    next_func: DomainVec[i64],
+}
+
+fn hir_method_index_key(owner_type_id: TypeId, name_sym: SymId) -> i64 {
+    return (hir_i64(owner_type_id) << 32) | hir_i64(name_sym)
+}
+
+pub struct HirConcreteInstance {
+    pub origin_fn: u32,
+    pub concrete_fn: u32,
+    pub type_arg_start: u32,
+    pub type_arg_len: u32,
+    pub effect_mask: u64,
+    pub has_effect_specialization: bool,
+    pub implementation_id: String,
+    pub complete: bool,
+}
+
+pub struct HirComponents {
+    pub component: DomainVec[u32],
+    pub members: DomainVec[u32],
+    pub offsets: DomainVec[u32],
+    pub recursive: DomainVec[bool],
+    pub passes: i64,
+}
+
+// Published only after the typed module has been sealed for verification.
+pub struct HirCallGraph {
+    pub components: HirComponents,
+    pub offsets: DomainVec[u32],
+    pub targets: DomainVec[u32],
+    pub edge_count: i64,
+    pub body_count: i64,
+    pub expr_count: i64,
+    pub stmt_count: i64,
+}
+
 pub struct TypedHir {
+    pub proof_graph: DomainVec[HirCallGraph],
+    pub concrete_instances: DomainMap[i64, HirConcreteInstance],
+    pub concrete_instance_args: DomainVec[TypeId],
+    // Scratch owned by the borrow pass, never published with the checked HIR.
+    pub borrow_type_queries: Option[DomainMap[i64, bool]],
+    method_index: DomainVec[HirMethodIndex],
+    pub literal_sites: DomainVec[HirLiteralSite],
     pub attributes: DomainMap[String, String],
     pub meta_templates: DomainVec[HirMetaTemplate],
+    pub file_sdk_origins: DomainVec[u8],
     pub pool: HirInternPool,
     pub module: HirModule,
     pub exports: PkgExports,
@@ -753,6 +1109,7 @@ pub struct TypedHir {
     pub impl_trait_ids: DomainMap[i64, DefId],
     pub impl_type_param_lens: DomainMap[i64, u32],
     pub impl_type_param_bounds: DomainVec[HirTypeParamBound],
+    pub assoc_eqs: DomainVec[HirAssocEq],
     pub impl_assoc_types: DomainMap[String, TypeId],
     pub rodata_blobs: DomainVec[HirRodataBlob],
     pub rodata_bytes: DomainVec[u8],
@@ -772,6 +1129,10 @@ pub struct TypedHir {
     pub field_projs: DomainVec[HirFieldProjInfo],
     pub drops: DomainVec[HirDropSite],
     pub call_edges: DomainVec[HirCallEdge],
+    pub manager_contracts: DomainMap[i64, ManagerContract],
+    pub manager_roots: DomainVec[ManagerRoot],
+    pub manager_transfers: DomainVec[ManagerTransfer],
+    pub manager_boundaries: DomainMap[i64, ManagerBoundary],
     pub contracts: DomainVec[HirContract],
     pub extern_cb_refs: DomainVec[HirExternCallbackRef],
     pub generic_source_digest: u64,
@@ -779,6 +1140,8 @@ pub struct TypedHir {
     pub imported_shared_monos: DomainMap[String, bool],
     pub extra_u32: DomainVec[u32],
     pub diags: HirDiagnostics,
+    pub derived_declarations: DomainVec[HirDerivedDeclaration],
+    pub derived_member_origins: DomainVec[HirDerivedMemberOrigin],
     pub synthetic_span_origins: DomainVec[HirSyntheticSpanOrigin],
     // Annotation stripping audit counters (zero raw frontend annotations retained!)
     pub stripped_frontend_annotations: u32,
@@ -787,14 +1150,31 @@ pub struct TypedHir {
 }
 
 impl TypedHir {
+    pub fn begin_closure_environment(self, span: AstSpan) -> u32 {
+        let start = hir_u32(self.fields.len())
+        // Erased once values keep the two-word callable ABI. The first word
+        // inside the environment is the optional capture destructor.
+        self.fields.push(HirFieldDef {
+            name_sym: self.pool.intern_sym("$drop_env"), type_id: HIR_TID_U64,
+            is_pub: false, align: 8, cbpir_flags: 0, has_default: false, span: span
+        })
+        return start
+    }
+
     pub fn new(pkg_name: String) -> TypedHir {
         let pool = HirInternPool.new()
         let pkg_sym = pool.intern_sym_opt(pkg_name)
         return TypedHir {
+            borrow_type_queries: None,
+            method_index: DomainVec[HirMethodIndex].with_capacity(0),
+            literal_sites: DomainVec[HirLiteralSite].new(),
             attributes: DomainMap[String, String].new(),
             meta_templates: DomainVec[HirMetaTemplate].new(),
+            file_sdk_origins: DomainVec[u8].with_capacity(8),
             pool: pool,
             module: HirModule {
+                stage1_source: false,
+                sdk_origin: HIR_SOURCE_USER,
                 pkg_name: pkg_name,
                 pkg_sym: pkg_sym,
                 file_count: 0,
@@ -803,7 +1183,7 @@ impl TypedHir {
                 unsafe_policy_explicit: false,
                 unsafe_allow_ffi: false,
                 unsafe_allow_mem: false,
-                target_ptr_size: 8,
+                target_ptr_size: 8
             },
             exports: PkgExports.new(pkg_name),
             types: DomainVec[HirTypeDef].with_capacity(16),
@@ -813,6 +1193,9 @@ impl TypedHir {
             trait_methods: DomainVec[HirTraitMethodDef].with_capacity(16),
             type_param_bounds: DomainVec[HirTypeParamBound].with_capacity(16),
             mono_sites: DomainVec[HirMonoCallSite].with_capacity(16),
+            proof_graph: DomainVec[HirCallGraph].new(),
+            concrete_instances: DomainMap[i64, HirConcreteInstance].new(),
+            concrete_instance_args: DomainVec[TypeId].new(),
             mono_origin_fn: DomainMap[i64, DefId].with_capacity(16),
             impls: DomainVec[HirImplDef].with_capacity(8),
             impl_head_types: DomainMap[i64, TypeId].with_capacity(8),
@@ -820,6 +1203,7 @@ impl TypedHir {
             impl_trait_ids: DomainMap[i64, DefId].with_capacity(8),
             impl_type_param_lens: DomainMap[i64, u32].with_capacity(8),
             impl_type_param_bounds: DomainVec[HirTypeParamBound].with_capacity(8),
+            assoc_eqs: DomainVec[HirAssocEq].with_capacity(8),
             impl_assoc_types: DomainMap[String, TypeId].with_capacity(8),
             rodata_blobs: DomainVec[HirRodataBlob].with_capacity(4),
             rodata_bytes: DomainVec[u8].with_capacity(64),
@@ -839,6 +1223,10 @@ impl TypedHir {
             field_projs: DomainVec[HirFieldProjInfo].with_capacity(16),
             drops: DomainVec[HirDropSite].with_capacity(32),
             call_edges: DomainVec[HirCallEdge].with_capacity(32),
+            manager_contracts: DomainMap[i64, ManagerContract].with_capacity(4),
+            manager_roots: DomainVec[ManagerRoot].new(),
+            manager_transfers: DomainVec[ManagerTransfer].new(),
+            manager_boundaries: DomainMap[i64, ManagerBoundary].with_capacity(4),
             contracts: DomainVec[HirContract].with_capacity(8),
             extern_cb_refs: DomainVec[HirExternCallbackRef].with_capacity(8),
             generic_source_digest: 0,
@@ -846,62 +1234,19 @@ impl TypedHir {
             imported_shared_monos: DomainMap[String, bool].with_capacity(16),
             extra_u32: DomainVec[u32].with_capacity(128),
             diags: HirDiagnostics.new(),
+            derived_declarations: DomainVec[HirDerivedDeclaration].with_capacity(4),
+            derived_member_origins: DomainVec[HirDerivedMemberOrigin].with_capacity(8),
             synthetic_span_origins: DomainVec[HirSyntheticSpanOrigin].with_capacity(4),
             stripped_frontend_annotations: 0,
             preserved_abi_flags_count: 0,
-            xpkg_site_index_builds: 0,
+            xpkg_site_index_builds: 0
         }
     }
 
     pub fn destroy(self) -> void {
         for template in self.meta_templates {
-            template.names.destroy()
-            template.tokens.destroy()
         }
-        self.meta_templates.destroy()
-        self.attributes.destroy()
         self.pool.destroy()
-        self.exports.destroy()
-        self.types.destroy()
-        self.fields.destroy()
-        self.variants.destroy()
-        self.traits.destroy()
-        self.trait_methods.destroy()
-        self.type_param_bounds.destroy()
-        self.mono_sites.destroy()
-        self.mono_origin_fn.destroy()
-        self.impls.destroy()
-        self.impl_head_types.destroy()
-        self.checked_construction_heads.destroy()
-        self.impl_trait_ids.destroy()
-        self.impl_type_param_lens.destroy()
-        self.impl_type_param_bounds.destroy()
-        self.impl_assoc_types.destroy()
-        self.rodata_blobs.destroy()
-        self.rodata_bytes.destroy()
-        self.globals.destroy()
-        self.funcs.destroy()
-        self.params.destroy()
-        self.bodies.destroy()
-        self.blocks.destroy()
-        self.stmts.destroy()
-        self.exprs.destroy()
-        self.pats.destroy()
-        self.locals.destroy()
-        self.closures.destroy()
-        self.captures.destroy()
-        self.capture_places.destroy()
-        self.capture_steps.destroy()
-        self.field_projs.destroy()
-        self.drops.destroy()
-        self.call_edges.destroy()
-        self.contracts.destroy()
-        self.extern_cb_refs.destroy()
-        self.generic_providers.destroy()
-        self.imported_shared_monos.destroy()
-        self.extra_u32.destroy()
-        self.diags.destroy()
-        self.synthetic_span_origins.destroy()
     }
 
     pub fn record_synthetic_span_origin(self, syn_span: AstSpan, origin_span: AstSpan) -> void {
@@ -909,25 +1254,32 @@ impl TypedHir {
         self.synthetic_span_origins.push(HirSyntheticSpanOrigin {
             syn_tok_start: syn_span.tok_start,
             syn_tok_end: syn_span.tok_end,
-            origin_span: origin_span,
+            origin_span: origin_span
         })
     }
 
     pub fn resolve_synthetic_origin(self, span: AstSpan) -> Option[AstSpan] {
         if !hir_is_synthetic_span(span) { return Some(span) }
         let mut i: i64 = 0
+        let mut best: Option[AstSpan] = None
+        let mut best_width: u32 = 4294967295
         while i < self.synthetic_span_origins.len() {
             let entry = self.synthetic_span_origins.index_get(i)
             if span.tok_start >= entry.syn_tok_start &&
                 (span.tok_start < entry.syn_tok_end ||
-                 (entry.syn_tok_end == entry.syn_tok_start && span.tok_start == entry.syn_tok_start)) {
+                 (entry.syn_tok_end == entry.syn_tok_start && span.tok_start == entry.syn_tok_start)) &&
+                span.tok_end <= entry.syn_tok_end {
                 if !hir_is_synthetic_span(entry.origin_span) {
-                    return Some(entry.origin_span)
+                    let width = entry.syn_tok_end - entry.syn_tok_start
+                    if best.is_none() || width < best_width {
+                        best = Some(entry.origin_span)
+                        best_width = width
+                    }
                 }
             }
             i += 1
         }
-        return None
+        return best
     }
 
     pub fn push_extra_vec(self, items: DomainVec[u32]) -> u32 {
@@ -940,7 +1292,7 @@ impl TypedHir {
         return start
     }
 
-    pub fn alloc_expr(self, kind: u16, flags: u16, type_id: TypeId, span: AstSpan, d0: u32, d1: u32, d2: u32, d3: u32) -> ExprId {
+    pub fn alloc_expr(self, kind: u16, flags: u32, type_id: TypeId, span: AstSpan, d0: u32, d1: u32, d2: u32, d3: u32) -> ExprId {
         let id = hir_u32(self.exprs.len())
         self.exprs.push(HirExpr {
             kind: kind,
@@ -950,7 +1302,7 @@ impl TypedHir {
             data0: d0,
             data1: d1,
             data2: d2,
-            data3: d3,
+            data3: d3
         })
         return id
     }
@@ -965,7 +1317,7 @@ impl TypedHir {
             data0: d0,
             data1: d1,
             data2: d2,
-            data3: d3,
+            data3: d3
         })
         return id
     }
@@ -979,7 +1331,7 @@ impl TypedHir {
             local_id: local_id,
             span: span,
             data0: d0,
-            data1: d1,
+            data1: d1
         })
         return id
     }
@@ -996,33 +1348,217 @@ impl TypedHir {
         return HIR_NONE
     }
 
-    pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
-        return self.find_method_with_arity(type_id, method_name, -1)
+    pub fn invalidate_method_index(self) -> void {
+        if self.method_index.len() == 0 { return }
+        let mut idx = self.method_index.index_get(0)
+        idx.indexed_len = 0
+        idx.heads.clear()
+        idx.tails.clear()
+        idx.next_func.clear()
+        let mut mi = self.method_index
+        mi.index_set(0, idx)
     }
 
-    pub fn find_method_with_arity(self, type_id: TypeId, method_name: String, arity: i64) -> DefId {
-        let mut fallback: DefId = HIR_NONE
-        let mut i: i64 = 0
-        while i < self.funcs.len() {
+    pub fn warm_method_index(self) -> void {
+        let _ = self.ensure_method_index()
+    }
+
+    fn ensure_method_index(self) -> HirMethodIndex {
+        if self.method_index.len() == 0 {
+            self.method_index.push(HirMethodIndex {
+                indexed_len: 0,
+                heads: DomainMap[i64, i64].with_capacity(32),
+                tails: DomainMap[i64, i64].with_capacity(32),
+                next_func: DomainVec[i64].with_capacity(self.funcs.len()),
+            })
+        }
+        let mut idx = self.method_index.index_get(0)
+        let n = self.funcs.len()
+        if idx.indexed_len > n {
+            idx.indexed_len = 0
+            idx.heads.clear()
+            idx.tails.clear()
+            idx.next_func.clear()
+        }
+        let mut i = idx.indexed_len
+        while i < n {
             let f = self.funcs.index_get(i)
-            if f.is_method && f.owner_type_id == type_id && str_eq(self.pool.sym_text(f.name_sym), method_name) {
-                let mut is_inherent = true
-                if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < self.impls.len() {
-                    if self.impls.index_get(hir_i64(f.impl_id)).trait_sym != HIR_NONE {
-                        is_inherent = false
-                    }
+            idx.next_func.push(-1)
+            if f.is_method {
+                let key = hir_method_index_key(f.owner_type_id, f.name_sym)
+                if let Some(prev_tail) = idx.tails.get(key) {
+                    idx.next_func.index_set(prev_tail, i)
+                } else {
+                    let _ = idx.heads.insert(key, i)
                 }
-                if is_inherent { return f.def_id }
-                if arity >= 0 && hir_i64(f.param_len) == arity { return f.def_id }
-                if fallback == HIR_NONE { fallback = f.def_id }
+                let _ = idx.tails.insert(key, i)
             }
             i += 1
         }
-        return fallback
+        idx.indexed_len = n
+        let mut mi = self.method_index
+        mi.index_set(0, idx)
+        return idx
+    }
+
+    pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
+        let (fid, _, _) = self.lookup_method_target(type_id, method_name)
+        return fid
+    }
+
+    // Resolve by name and owner before inspecting any user argument.
+    pub fn lookup_method_target(self, type_id: TypeId, method_name: String) -> (DefId, bool, DefId) {
+        let name_sym = self.pool.find_sym(method_name)
+        if name_sym == HIR_NONE && !str_eq(method_name, "") {
+            return (HIR_NONE, false, HIR_NONE)
+        }
+        let idx = self.ensure_method_index()
+        let key = hir_method_index_key(type_id, name_sym)
+        let mut i: i64 = idx.heads.get(key) ?? -1
+        if i < 0 { return (HIR_NONE, false, HIR_NONE) }
+        let mut conversions = str_eq(method_name, "from")
+        let mut conversion_trait = HIR_NONE
+        let mut inherent = HIR_NONE
+        let mut ambiguous = false
+        let mut fallback: DefId = HIR_NONE
+        while i >= 0 {
+            let f = self.funcs.index_get(i)
+            let mut is_inherent = true
+            if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < self.impls.len() {
+                let im = self.impls.index_get(hir_i64(f.impl_id))
+                if im.trait_sym != HIR_NONE {
+                    is_inherent = false
+                    if conversions {
+                        let tid = self.impl_trait_ids.get(hir_i64(f.impl_id)) ?? HIR_NONE
+                        if tid == HIR_NONE || (fallback != HIR_NONE && conversion_trait != tid) ||
+                           im.trait_arg_type_id == HIR_NONE || f.param_len != 1 ||
+                           self.params.index_get(hir_i64(f.param_start)).is_self { conversions = false }
+                        conversion_trait = tid
+                    }
+                }
+            }
+            if is_inherent {
+                if inherent != HIR_NONE { return (inherent, true, HIR_NONE) }
+                inherent = f.def_id
+            } else if fallback == HIR_NONE {
+                fallback = f.def_id
+            } else {
+                ambiguous = true
+            }
+            i = idx.next_func.index_get(i)
+        }
+        if inherent != HIR_NONE { return (inherent, false, HIR_NONE) }
+        if conversions && ambiguous && conversion_trait != HIR_NONE {
+            // Classify the declaration once, independently of how each impl spelled it.
+            let tr = self.traits.index_get(hir_i64(conversion_trait))
+            if str_eq(self.pool.sym_text(tr.name_sym), "From") {
+                return (fallback, true, conversion_trait)
+            }
+        }
+        return (fallback, ambiguous, HIR_NONE)
+    }
+
+    // Only for a family already resolved to From. Match the impl head and
+    // trait argument together, never the compatibility of a method parameter.
+    pub fn unique_from_impl(self, trait_id: DefId, target: TypeId, source: TypeId) -> DefId {
+        if trait_id == HIR_NONE { return HIR_NONE }
+        let args = DomainVec[u32].with_capacity(1)
+        args.push(source)
+        let mut result = HIR_NONE
+        for i in 0..self.impls.len() {
+            let im = self.impls.index_get(i)
+            if (self.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE) != trait_id { continue }
+            let head = self.impl_head_types.get(i) ?? im.target_type_id
+            let bindings = DomainMap[i64, TypeId].with_capacity(4)
+            let matches = (head == target || hir_match_impl_head_rec(self.pool, head, target, bindings)) &&
+                self.impl_matches_trait_args_with_bindings(im, args, bindings)
+            if !matches { continue }
+            for j in 0..hir_i64(im.method_len) {
+                let fid = self.extra_u32.index_get(hir_i64(im.method_start) + j)
+                if !str_eq(self.pool.sym_text(self.funcs.index_get(hir_i64(fid)).name_sym), "from") { continue }
+                if result != HIR_NONE { return HIR_NONE }
+                result = fid
+            }
+        }
+        return result
+    }
+
+    pub fn method_candidate(self, type_id: TypeId, method_name: String, arity: i64, receiver: bool, associated_only: bool, unary_input: TypeId, literal_kind: u16) -> (DefId, bool) {
+        let mut fallback: DefId = HIR_NONE
+        let mut best: DefId = HIR_NONE
+        let mut inherent = false
+        let mut ambiguous = false
+        for i in 0..self.funcs.len() {
+            let f = self.funcs.index_get(i)
+            if !f.is_method || f.owner_type_id != type_id || !str_eq(self.pool.sym_text(f.name_sym), method_name) { continue }
+            // Type-qualified calls allow explicit self. Value-qualified calls
+            // search receiver and non-receiver methods separately.
+            if receiver || associated_only {
+                let has_self = f.param_len > 0 && hir_i64(f.param_start) < self.params.len() &&
+                    self.params.index_get(hir_i64(f.param_start)).is_self
+                if receiver != has_self { continue }
+            }
+            let local = f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= self.impls.len() ||
+                self.impls.index_get(hir_i64(f.impl_id)).trait_sym == HIR_NONE
+            if fallback == HIR_NONE || local { fallback = f.def_id }
+            if arity < 0 && local { return (f.def_id, false) }
+            if hir_i64(f.param_len) != arity { continue }
+            if unary_input != HIR_NONE && arity == 1 {
+                let param_ty = self.params.index_get(hir_i64(f.param_start)).type_id
+                let contextual = (literal_kind == AST_EXPR_INT && self.pool.is_int(param_ty)) ||
+                    (literal_kind == AST_EXPR_FLOAT && self.pool.is_float(param_ty))
+                if !contextual && !self.pool.types_compatible(param_ty, unary_input) { continue }
+            }
+            if best == HIR_NONE || (local && !inherent) {
+                best = f.def_id
+                inherent = local
+                ambiguous = false
+            } else if inherent == local && best != f.def_id {
+                // Overlapping implementations of one trait already produce E0721.
+                if !local {
+                    let prev = self.funcs.index_get(hir_i64(best)).impl_id
+                    let tid = self.impl_trait_ids.get(hir_i64(prev)) ?? HIR_NONE
+                    if tid != HIR_NONE && (self.impl_trait_ids.get(hir_i64(f.impl_id)) ?? HIR_NONE) == tid &&
+                       self.impls.index_get(hir_i64(prev)).trait_arg_type_id ==
+                       self.impls.index_get(hir_i64(f.impl_id)).trait_arg_type_id { continue }
+                }
+                ambiguous = true
+            }
+        }
+        if best == HIR_NONE { return (fallback, false) }
+        return (best, ambiguous)
+    }
+
+    pub fn trait_origin(self, tid: DefId) -> String {
+        if tid == HIR_NONE || hir_i64(tid) >= self.traits.len() { return "" }
+        let tr = self.traits.index_get(hir_i64(tid))
+        if tr.def_id != tid { return "" }
+        if !tr.is_imported { return self.module.pkg_name }
+        return self.attributes.get("$tr_pkg$" + hir_fmt_u32(tid)) ?? ""
+    }
+
+    // Missing provenance is still a candidate for rejection, never a grant.
+    pub fn manager_candidate(self, tid: DefId) -> bool {
+        if tid == HIR_NONE || hir_i64(tid) >= self.traits.len() { return false }
+        let name = self.pool.sym_text(self.traits.index_get(hir_i64(tid)).name_sym)
+        if name != "MemManager" && name != "std.mem.MemManager" { return false }
+        let origin = self.trait_origin(tid)
+        return origin == "std.mem" || origin == ""
+    }
+
+    pub fn verified_mem_policy(self, tid: DefId) -> bool {
+        if self.trait_origin(tid) != "std.mem" || !self.attributes.contains("#verified.std.mem") { return false }
+        let name = self.pool.sym_text(self.traits.index_get(hir_i64(tid)).name_sym)
+        return name == "MemPolicy" || name == "std.mem.MemPolicy"
     }
 
     pub fn impl_matches_trait(self, im: HirImplDef, trait_id: DefId) -> bool {
         if im.trait_sym == HIR_NONE || trait_id == HIR_NONE { return false }
+        if self.manager_candidate(trait_id) {
+            return self.trait_origin(trait_id) == "std.mem" &&
+                self.attributes.contains("#verified.std.mem") &&
+                (self.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE) == trait_id
+        }
         if let Some(resolved_tid) = self.impl_trait_ids.get(hir_i64(im.def_id)) {
             if resolved_tid != HIR_NONE {
                 return resolved_tid == trait_id
@@ -1123,7 +1659,6 @@ impl TypedHir {
             } else {
                 is_exact || is_gen
             }
-            bindings.destroy()
             if args_ok {
                 let mut mi: i64 = 0
                 while mi < hir_i64(im.method_len) {
@@ -1166,7 +1701,6 @@ impl TypedHir {
 
     pub fn find_trait_impl_method(self, trait_id: DefId, type_id: TypeId, method_name: String) -> DefId {
         let empty = DomainVec[u32].with_capacity(0)
-        defer empty.destroy()
         return self.find_trait_impl_method_with_args(trait_id, type_id, method_name, empty)
     }
 
@@ -1220,7 +1754,6 @@ impl TypedHir {
                     }
                 }
             }
-            bindings.destroy()
             if is_exact || is_gen {
                 let mut mi: i64 = 0
                 while mi < hir_i64(im.method_len) {
@@ -1305,32 +1838,74 @@ impl TypedHir {
         return HIR_NONE
     }
 
-    pub fn find_trait_bound_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> i64 {
-        let mut bi: i64 = 0
-        while bi < self.type_param_bounds.len() {
+    pub fn find_trait_bound_for_param(self, owner_fn_id: DefId, param_idx: u32, trait_id: DefId) -> i64 {
+        if trait_id == HIR_NONE { return -1 }
+        for bi in 0..self.type_param_bounds.len() {
             let b = self.type_param_bounds.index_get(bi)
-            if b.owner_fn_id == owner_fn_id && b.param_idx == param_idx && b.trait_id != HIR_NONE {
-                let tidx = hir_i64(b.trait_id)
-                if tidx >= 0 && tidx < self.traits.len() {
-                    let tr = self.traits.index_get(tidx)
-                    let mut mi: i64 = 0
-                    while mi < hir_i64(tr.method_len) {
-                        let tm_idx = tr.method_start + hir_u32(mi)
-                        if hir_i64(tm_idx) >= self.trait_methods.len() { break }
-                        let tm = self.trait_methods.index_get(hir_i64(tm_idx))
-                        if str_eq(self.pool.sym_text(tm.name_sym), method_name) {
-                            return bi
-                        }
-                        mi += 1
-                    }
-                }
-            }
-            bi += 1
+            if b.owner_fn_id == owner_fn_id && b.param_idx == param_idx && b.trait_id == trait_id { return bi }
         }
         return -1
     }
 
-    pub fn find_trait_method_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> u32 {
+    // Both self and $env occupy one leading slot. A captureless extern C
+    // callback has no such slot. Never infer that offset from capture count.
+    pub fn callable_binding(self, target: DefId, fields: HirBoundFields) -> HirCallableBinding {
+        if target == HIR_NONE || hir_i64(target) >= self.funcs.len() {
+            return HirCallableBinding {
+                target: target, bound_fields: fields, remaining_start: 0, remaining_len: 0
+            }
+        }
+        let f = self.funcs.index_get(hir_i64(target))
+        let has_self = f.param_len > 0 && hir_i64(f.param_start) + hir_i64(f.param_len) <= self.params.len() &&
+            self.params.index_get(hir_i64(f.param_start)).is_self
+        return self.bind_signature(target, fields, f.param_start, f.param_len, has_self)
+    }
+
+    fn bind_signature(self, target: DefId, fields: HirBoundFields, start: u32, count: u32, has_self: bool) -> HirCallableBinding {
+        let prefix: u32 = if has_self && count > 0 { 1 } else { 0 }
+        return HirCallableBinding {
+            target: target, bound_fields: fields,
+            remaining_start: start + prefix,
+            remaining_len: if hir_i64(start) + hir_i64(count) <= self.params.len() { count - prefix } else { 0 }
+        }
+    }
+
+    // For HIR_EFLAG_TRAIT_METHOD the target indexes trait_methods, not funcs.
+    pub fn trait_binding(self, target: DefId, receiver: ExprId) -> HirCallableBinding {
+        let tm = self.trait_methods.index_get(hir_i64(target))
+        return self.bind_signature(target, HirBoundFields {
+            receiver: if tm.has_self { receiver } else { HIR_NONE }, capture_start: 0, capture_len: 0
+        }, tm.param_start, tm.param_len, tm.has_self)
+    }
+
+    pub fn closure_binding(self, ci: HirClosureInfo) -> HirCallableBinding {
+        return self.callable_binding(ci.lifted_fn_id, HirBoundFields {
+            receiver: HIR_NONE, capture_start: ci.capture_start, capture_len: ci.capture_len
+        })
+    }
+
+    pub fn closure_slot_moves(self, ty: TypeId, index: i64) -> bool {
+        if ty == HIR_NONE { return false }
+        let row = self.pool.type_row(ty)
+        if row.kind != HIR_TY_CLOSURE || (row.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) == 0 ||
+           index >= hir_i64(row.extra_len) || hir_i64(row.second) >= self.closures.len() { return false }
+        let ci = self.closures.index_get(hir_i64(row.second))
+        let binding = self.closure_binding(ci)
+        if index < 0 || index >= hir_i64(binding.remaining_len) { return false }
+        return self.params.index_get(hir_i64(binding.remaining_start) + index).is_move
+    }
+
+    pub fn append_bound_args(self, index: i64, args: DomainVec[u32]) {
+        if index < 0 { return }
+        let b = self.type_param_bounds.index_get(index)
+        for i in 0..hir_i64(b.trait_arg_len) {
+            args.push(self.extra_u32.index_get(hir_i64(b.trait_arg_start) + i))
+        }
+    }
+
+    pub fn find_trait_method_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> (u32, i64, bool) {
+        let mut bound: i64 = -1
+        let mut found = HIR_NONE
         let mut bi: i64 = 0
         while bi < self.type_param_bounds.len() {
             let b = self.type_param_bounds.index_get(bi)
@@ -1344,7 +1919,16 @@ impl TypedHir {
                         if hir_i64(tm_idx) >= self.trait_methods.len() { break }
                         let tm = self.trait_methods.index_get(hir_i64(tm_idx))
                         if str_eq(self.pool.sym_text(tm.name_sym), method_name) {
-                            return tm_idx
+                            if bound >= 0 {
+                                let prev = self.type_param_bounds.index_get(bound)
+                                if found != tm_idx || prev.trait_arg_len != b.trait_arg_len { return (HIR_NONE, -1, true) }
+                                for k in 0..hir_i64(b.trait_arg_len) {
+                                    if self.extra_u32.index_get(hir_i64(prev.trait_arg_start) + k) !=
+                                       self.extra_u32.index_get(hir_i64(b.trait_arg_start) + k) { return (HIR_NONE, -1, true) }
+                                }
+                            }
+                            bound = bi
+                            found = tm_idx
                         }
                         mi += 1
                     }
@@ -1352,7 +1936,7 @@ impl TypedHir {
             }
             bi += 1
         }
-        return HIR_NONE
+        return (found, bound, false)
     }
 
     pub fn fn_has_trait_bounds(self, fn_id: DefId) -> bool {
@@ -1552,6 +2136,29 @@ pub fn hir_mangle_fn_link(pkg_name: String, full_name: String, is_extern: bool, 
     return base
 }
 
+// Only fold the resolved standard scalar implementation. User-defined
+// PartialEq/PartialOrd calls must retain their own semantics.
+pub fn hir_scalar_comparison(hir: TypedHir, e: HirExpr, eq_op: i64) -> HirExpr {
+    if (e.flags & HIR_EFLAG_COMPARISON) == 0 ||
+       (e.kind != HIR_EXPR_MATCH && e.kind != HIR_EXPR_METHOD_CALL) { return e }
+    let ordered = e.kind == HIR_EXPR_MATCH
+    let call = if ordered { hir.exprs.index_get(hir_i64(e.data0)) } else { e }
+    if call.kind != HIR_EXPR_METHOD_CALL || (call.flags & HIR_EFLAG_TRAIT_METHOD) != 0 ||
+       call.data2 != 2 || hir_i64(call.data0) >= hir.funcs.len() { return e }
+    let target = hir.funcs.index_get(hir_i64(call.data0))
+    if !target.is_imported || target.is_generic || target.is_extern { return e }
+    let lhs = hir.extra_u32.index_get(hir_i64(call.data1))
+    let rhs = hir.extra_u32.index_get(hir_i64(call.data1) + 1)
+    let ty = hir.exprs.index_get(hir_i64(lhs)).type_id
+    let kind = hir.pool.type_row(ty).kind
+    if !hir.pool.is_numeric(ty) && kind != HIR_TY_CHAR && (ordered || (kind != HIR_TY_BOOL && kind != HIR_TY_STRING)) { return e }
+    let method = if ordered { ".partial_cmp" } else { ".eq" }
+    let link = hir_mangle_fn_link("std.cmp", hir.pool.canonical_type_key(ty) + method, false, true, false)
+    if hir.pool.sym_text(target.link_sym) != link { return e }
+    return HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: e.type_id, span: e.span,
+        data0: if ordered { e.data3 } else { hir_u32(eq_op) }, data1: lhs, data2: rhs, data3: 0 }
+}
+
 pub const HIR_CONST_I64_MAX: i64 = 9223372036854775807
 pub const HIR_CONST_I64_MIN: i64 = -9223372036854775807 - 1
 
@@ -1715,7 +2322,6 @@ pub fn hir_const_bool_op(op: String) -> bool {
 
 fn const_eval_term(hir: TypedHir, name: String, targs: DomainVec[u32], span: AstSpan) -> String {
     let stack = DomainVec[String].with_capacity(8)
-    defer stack.destroy()
     let mut i = str_len(name)
     while i > 7 {
         let end = i
@@ -1773,9 +2379,8 @@ fn const_eval_term(hir: TypedHir, name: String, targs: DomainVec[u32], span: Ast
     return stack.index_get(0)
 }
 
-fn subst_const_expr(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) -> TypeId {
+fn subst_const_expr(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], span: AstSpan) -> TypeId {
     let row = hir.pool.type_row(tid)
-    let span = AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
     let term = const_eval_term(hir, hir.pool.sym_text(row.name_sym), targs, span)
     if term == "" { return HIR_TID_ERROR }
     if str_starts_with(term, "(") { return hir.pool.intern_type_param("$cexpr$" + term, row.first) }
@@ -1801,10 +2406,10 @@ pub fn hir_array_const_len(hir: TypedHir, tid: TypeId, span: AstSpan) -> u32 {
     return hir_u32(value)
 }
 
-pub fn hir_subst_array_len(hir: TypedHir, length: u32, targs: DomainVec[u32]) -> u32 {
+pub fn hir_subst_array_len_at(hir: TypedHir, length: u32, targs: DomainVec[u32], span: AstSpan) -> u32 {
     let mut arg = HIR_NONE
     if (length & 3221225472) == 3221225472 {
-        arg = subst_const_expr(hir, length & 1073741823, targs)
+        arg = subst_const_expr(hir, length & 1073741823, targs, span)
     } else if (length & 2147483648) != 0 {
         let idx = hir_i64(length & 2147483647)
         if idx < targs.len() { arg = targs.index_get(idx) }
@@ -1816,7 +2421,15 @@ pub fn hir_subst_array_len(hir: TypedHir, length: u32, targs: DomainVec[u32]) ->
     if row.kind == HIR_TY_PARAM && row.tag_bits == 0 && hir_const_term(hir, arg) == "" {
         return 2147483648 | row.first
     }
-    return hir_array_const_len(hir, arg, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 })
+    return hir_array_const_len(hir, arg, span)
+}
+
+pub fn hir_subst_array_len(hir: TypedHir, length: u32, targs: DomainVec[u32]) -> u32 {
+    return hir_subst_array_len_at(hir, length, targs, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 })
+}
+
+pub fn hir_subst_type_list_at(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], span: AstSpan) -> TypeId {
+    return hir_subst_type_at(hir, tid, targs, HIR_NONE, span)
 }
 
 pub fn hir_subst_type_list(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) -> TypeId {
@@ -1826,13 +2439,19 @@ pub fn hir_subst_type_list(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) ->
 // With an inference variable, replace only that identity. Enclosing generic
 // parameters (including array lengths) belong to the caller and stay intact.
 pub fn hir_subst_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], variable: TypeId) -> TypeId {
+    return hir_subst_type_at(hir, tid, targs, variable, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 })
+}
+
+pub fn hir_subst_type_at(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], variable: TypeId, span: AstSpan) -> TypeId {
     if tid == HIR_NONE || targs.len() == 0 { return tid }
     if tid == variable { return targs.index_get(0) }
     let r = hir.pool.type_row(tid)
     if variable == HIR_NONE && r.kind == HIR_TY_PARAM {
         let name = hir.pool.sym_text(r.name_sym)
         if str_starts_with(name, "$const$") { return tid }
-        if str_starts_with(name, "$cexpr$") { return subst_const_expr(hir, tid, targs) }
+        if str_starts_with(name, "$cexpr$") {
+            return subst_const_expr(hir, tid, targs, span)
+        }
         let pidx = hir_i64(r.first)
         if pidx >= 0 && pidx < targs.len() {
             let sub = targs.index_get(pidx)
@@ -1841,77 +2460,75 @@ pub fn hir_subst_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], variabl
         return tid
     }
     if r.kind == HIR_TY_OPT {
-        return hir.pool.intern_opt(hir_subst_type(hir, r.first, targs, variable))
+        return hir.pool.intern_opt(hir_subst_type_at(hir, r.first, targs, variable, span))
     }
     if r.kind == HIR_TY_RES {
         return hir.pool.intern_res(
-            hir_subst_type(hir, r.first, targs, variable),
-            hir_subst_type(hir, r.second, targs, variable),
+            hir_subst_type_at(hir, r.first, targs, variable, span),
+            hir_subst_type_at(hir, r.second, targs, variable, span),
         )
     }
     if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT {
-        return hir.pool.intern_slice(hir_subst_type(hir, r.first, targs, variable), r.kind == HIR_TY_SLICE_MUT)
+        return hir.pool.intern_slice(hir_subst_type_at(hir, r.first, targs, variable, span), r.kind == HIR_TY_SLICE_MUT)
     }
     if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
-        return hir.pool.intern_ptr(hir_subst_type(hir, r.first, targs, variable), r.kind == HIR_TY_PTR_MUT)
+        return hir.pool.intern_ptr(hir_subst_type_at(hir, r.first, targs, variable, span), r.kind == HIR_TY_PTR_MUT)
     }
     if r.kind == HIR_TY_REF {
-        return hir.pool.intern_ref(hir_subst_type(hir, r.first, targs, variable), r.tag_bits)
+        return hir.pool.intern_ref(hir_subst_type_at(hir, r.first, targs, variable, span), r.tag_bits)
     }
     if r.kind == HIR_TY_MAYBE_UNINIT {
-        return hir.pool.intern_maybe_uninit(hir_subst_type(hir, r.first, targs, variable))
+        return hir.pool.intern_maybe_uninit(hir_subst_type_at(hir, r.first, targs, variable, span))
     }
     if r.kind == HIR_TY_ARRAY {
-        let arr_len = if variable == HIR_NONE { hir_subst_array_len(hir, r.second, targs) } else { r.second }
+        let arr_len = if variable == HIR_NONE { hir_subst_array_len_at(hir, r.second, targs, span) } else { r.second }
         if arr_len == HIR_NONE { return HIR_TID_ERROR }
-        return hir.pool.intern_array(hir_subst_type(hir, r.first, targs, variable), arr_len)
+        return hir.pool.intern_array(hir_subst_type_at(hir, r.first, targs, variable, span), arr_len)
     }
     if r.kind == HIR_TY_TUPLE && r.extra_len > 0 {
         let elems = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-        defer elems.destroy()
         let mut i: i64 = 0
         while i < hir_i64(r.extra_len) {
-            elems.push(hir_subst_type(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable))
+            elems.push(hir_subst_type_at(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable, span))
             i += 1
         }
         return hir.pool.intern_tuple(elems)
     }
     if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 && r.def_id != HIR_NONE {
-        let base_tid = hir.types.index_get(hir_i64(r.def_id)).type_id
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        let base_tid = td.type_id
         let new_args = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-        defer new_args.destroy()
         let mut i: i64 = 0
         while i < hir_i64(r.extra_len) {
-            new_args.push(hir_subst_type(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable))
+            new_args.push(hir_subst_type_at(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable, span))
             i += 1
         }
-        return hir_checked_generic_inst(hir, base_tid, new_args, hir.types.index_get(hir_i64(r.def_id)).span)
+        let inst_span = if span.line > 0 { span } else { td.span }
+        return hir_checked_generic_inst(hir, base_tid, new_args, inst_span)
     }
     if r.kind == HIR_TY_FIELD_PROJ {
         return hir.pool.intern_field_proj(
-            hir_subst_type(hir, r.first, targs, variable),
-            hir_subst_type(hir, r.second, targs, variable),
+            hir_subst_type_at(hir, r.first, targs, variable, span),
+            hir_subst_type_at(hir, r.second, targs, variable, span),
         )
     }
     if r.kind == HIR_TY_ERRUNION && r.extra_len > 0 {
         let members = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-        defer members.destroy()
         let mut i: i64 = 0
         while i < hir_i64(r.extra_len) {
-            members.push(hir_subst_type(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable))
+            members.push(hir_subst_type_at(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable, span))
             i += 1
         }
         return hir.pool.intern_errunion(members)
     }
     if r.kind == HIR_TY_FNPTR {
         let ps = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-        defer ps.destroy()
         let mut i: i64 = 0
         while i < hir_i64(r.extra_len) {
-            ps.push(hir_subst_type(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable))
+            ps.push(hir_subst_type_at(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable, span))
             i += 1
         }
-        return hir.pool.intern_fn_type(r.tag_bits, ps, hir_subst_type(hir, r.first, targs, variable))
+        return hir.pool.intern_fn_type(r.tag_bits, ps, hir_subst_type_at(hir, r.first, targs, variable, span))
     }
     return tid
 }
@@ -1924,14 +2541,14 @@ pub fn hir_subst_closure_type(hir: TypedHir, tid: TypeId, new_closure_id: u32, t
         return hir_subst_type_list(hir, tid, targs)
     }
     let ps = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-    defer ps.destroy()
     let mut i: i64 = 0
     while i < hir_i64(r.extra_len) {
         ps.push(hir_subst_type_list(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs))
         i += 1
     }
     let ret_ty = hir_subst_type_list(hir, r.first, targs)
-    return hir.pool.intern_closure_type(new_closure_id, r.tag_bits, ps, ret_ty, is_send, is_sync)
+    return hir.pool.intern_closure_type(new_closure_id, r.tag_bits, ps, ret_ty, is_send, is_sync,
+        (r.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) != 0, (r.sema_flags & HIR_TSEMA_COPY) != 0)
 }
 
 pub fn hir_type_contains_param(pool: HirInternPool, tid: TypeId) -> bool {
@@ -1982,7 +2599,9 @@ pub fn hir_match_impl_head_rec(pool: HirInternPool, pat_tid: TypeId, concrete_ti
         let _ = bindings.insert(key, concrete_tid)
         return true
     }
-    if pat_tid == concrete_tid { return true }
+    // Identical generic heads still bind their parameters. For example,
+    // Wrapper[T] can occur both in an impl head and in a derived field.
+    if pat_tid == concrete_tid && !hir_type_contains_param(pool, pat_tid) { return true }
     let cr = pool.type_row(concrete_tid)
     if pr.kind != cr.kind { return false }
     if pr.kind <= HIR_TY_UNKNOWN { return pat_tid == concrete_tid }
@@ -2102,6 +2721,7 @@ fn hir_legacy_std_scoped_cb_mask(hir: TypedHir, orig_fid: DefId, orig_f: HirFunc
     } else {
         hir.module.pkg_name
     }
+    if !hir.attributes.contains("#verified." + def_pkg) { return 0 }
     if str_eq(def_pkg, "std.contracts") && !orig_f.is_method && orig_f.owner_type_id == HIR_NONE {
         let sc_name = hir.pool.sym_text(orig_f.name_sym)
         if str_eq(sc_name, "forall_range") || str_eq(sc_name, "exists_range") {
@@ -2147,6 +2767,43 @@ pub fn hir_scoped_cb_mask(hir: TypedHir, fn_id: DefId) -> u64 {
     if f.is_extern || orig_f.is_extern { return 0 }
     return hir_verified_scoped_param_mask(hir, fn_id, orig_f) |
         hir_legacy_std_scoped_cb_mask(hir, orig_fid, orig_f)
+}
+
+// Compiler and runtime packages do not force stackless callbacks solely
+// because a signature is public. Importers must use the same convention.
+pub fn hir_internal_callback_abi(pkg: String) -> bool {
+    return str_starts_with(pkg, "rt.") || str_starts_with(pkg, "runtime.") ||
+        str_starts_with(pkg, "stage1.")
+}
+
+// Erased capability-bearing pairs use a stackless entry even when their
+// original target is synchronous. Weakening capabilities preserves the pair.
+pub fn hir_polymorphic_callable(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE { return false }
+    let row = hir.pool.type_row(tid)
+    return row.kind == HIR_TY_FNPTR &&
+        (row.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0 &&
+        (row.tag_bits & (HIR_FN_KIND_SEND | HIR_FN_KIND_SYNC | HIR_FN_KIND_ONCE_FN)) != 0
+}
+
+// Generic instances have caller-local link names. Match the defining
+// method, never the spelling of an unrelated user method.
+pub fn hir_permit_spawn(hir: TypedHir, fid: DefId) -> bool {
+    let origin = hir.mono_origin_fn.get(hir_i64(fid)) ?? fid
+    if origin == HIR_NONE || hir_i64(origin) >= hir.funcs.len() { return false }
+    let link = hir.pool.sym_text(hir.funcs.index_get(hir_i64(origin)).link_sym)
+    return link == "kova_fn_std_task__SpawnPermit.spawn_with_permit$poly"
+}
+
+// Only a literal or an immutable moved binding has a fixed capture layout
+// that task admission can copy into its own storage.
+pub fn hir_spawn_closure(hir: TypedHir, body: HirExpr) -> u32 {
+    if body.kind == HIR_EXPR_CLOSURE { return body.data0 }
+    if body.kind == HIR_EXPR_LOCAL && (body.flags & HIR_EFLAG_MOVE) != 0 {
+        let loc = hir.locals.index_get(hir_i64(body.data0))
+        if !loc.is_mut { return loc.closure_id }
+    }
+    return HIR_NONE
 }
 
 // Conservative escape check for capturing closures: returns false ONLY when
@@ -2207,8 +2864,6 @@ pub fn hir_closure_may_escape(hir: TypedHir, expr_id: ExprId) -> bool {
     }
     let uses = DomainVec[u32].with_capacity(4)
     let safe_uses = DomainVec[u32].with_capacity(4)
-    defer uses.destroy()
-    defer safe_uses.destroy()
     ei = 0
     while ei < nexprs {
         let ex = hir.exprs.index_get(ei)
@@ -2234,6 +2889,10 @@ pub fn hir_closure_may_escape(hir: TypedHir, expr_id: ExprId) -> bool {
                             let ae = hir.exprs.index_get(hir_i64(arg_eid))
                             if ae.kind == HIR_EXPR_LOCAL && ae.data0 == lid &&
                                (ae.flags & HIR_EFLAG_MUT_ARG) == 0 {
+                                // Erased admission transfers just the pair. Its environment
+                                // must outlive the submitting frame even for a scoped call.
+                                if hir.pool.sym_text(hir.funcs.index_get(hir_i64(ex.data0)).link_sym) == "kova_fn_std_task__TaskScope.spawn" &&
+                                   hir_spawn_closure(hir, ae) == HIR_NONE { return true }
                                 safe_uses.push(arg_eid)
                             }
                         }
@@ -2260,4 +2919,41 @@ pub fn hir_closure_may_escape(hir: TypedHir, expr_id: ExprId) -> bool {
         ui += 1
     }
     return false
+}
+
+// Shared BORROW_LARGE exclusion for lowering and read-only cost reports.
+pub fn hir_has_writer_param(hir: TypedHir, f: HirFunc) -> bool {
+    for j in 0..hir_i64(f.param_len) {
+        let param = hir.params.index_get(hir_i64(f.param_start) + j)
+        if param.is_mut && (!param.is_move || param.is_self) { return true }
+    }
+    return false
+}
+
+
+pub fn hir_derived_declaration_for_impl(hir: TypedHir, id: DefId) -> Option[HirDerivedDeclaration] {
+    if id == HIR_NONE { return None }
+    for d in hir.derived_declarations {
+        if d.impl_id == id { return Some(d) }
+    }
+    return None
+}
+
+pub fn hir_derived_origin_for_span(hir: TypedHir, span: AstSpan) -> Option[AstSpan] {
+    return hir.resolve_synthetic_origin(span)
+}
+
+pub fn hir_derived_declarations_for_owner(hir: TypedHir, owner: TypeId) -> DomainVec[HirDerivedDeclaration] {
+    let result = DomainVec[HirDerivedDeclaration].with_capacity(4)
+    for d in hir.derived_declarations {
+        if d.owner_type_id == owner { result.push(d) }
+    }
+    return result
+}
+
+pub fn hir_derived_trait_name(hir: TypedHir, d: HirDerivedDeclaration) -> String {
+    if d.trait_id == HIR_NONE { return hir.pool.sym_text(hir.impls.index_get(hir_i64(d.impl_id)).trait_sym) }
+    let tr = hir.traits.index_get(hir_i64(d.trait_id))
+    let pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(d.trait_id)) ?? hir.module.pkg_name
+    return pkg + "." + hir.pool.sym_text(tr.name_sym)
 }

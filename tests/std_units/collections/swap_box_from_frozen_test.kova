@@ -1,0 +1,59 @@
+package swap_box_from_frozen_test
+
+import std.collections.cmap.{SwapBox}
+import std.mem.{ByteSize, MutIsland}
+import std.testing.{TestDomain}
+
+pub struct Snapshot {
+    pub generation: i64,
+    pub check: i64,
+}
+
+fn snapshot(generation: i64) -> Snapshot {
+    return Snapshot { generation: generation, check: -generation }
+}
+
+@test("swap box destroyed before retained frozen snapshot preserves snapshot and audits clean")
+fn swap_box_destroyed_before_retained_snapshot() -> void {
+    let domain = TestDomain.create(80)
+    defer domain.destroy()
+    let initial = MutIsland[Snapshot].create_with_budget(ByteSize.b(65536), snapshot(1))
+    let box = SwapBox[Snapshot].from_frozen(initial.freeze())
+    let retained = box.load_frozen()
+    assert_eq(retained.root().generation, 1)
+    assert_eq(retained.root().check, -1)
+
+    let next = MutIsland[Snapshot].create_with_budget(ByteSize.b(65536), snapshot(2))
+    let previous = box.swap_frozen(next.freeze())
+    assert_eq(previous.root().generation, 1)
+    previous.drop()
+    assert_eq(box.load().generation, 2)
+
+    // Destruction order A before B: destroy SwapBox while retained snapshot is still live.
+    box.destroy()
+    assert_eq(retained.root().generation, 1)
+    assert_eq(retained.root().check, -1)
+    retained.drop()
+    assert(domain.audit())
+}
+
+@test("retained snapshot dropped before swap box destruction preserves cell and audits clean")
+fn retained_snapshot_dropped_before_swap_box_destruction() -> void {
+    let domain = TestDomain.create(81)
+    defer domain.destroy()
+    let initial = MutIsland[Snapshot].create_with_budget(ByteSize.b(65536), snapshot(10))
+    let box = SwapBox[Snapshot].from_frozen(initial.freeze())
+    let retained = box.load_frozen()
+    assert_eq(retained.root().generation, 10)
+
+    // Destruction order B before A: drop retained snapshot first, then use and destroy SwapBox.
+    retained.drop()
+    assert_eq(box.load().generation, 10)
+    let next = MutIsland[Snapshot].create_with_budget(ByteSize.b(65536), snapshot(20))
+    let previous = box.swap_frozen(next.freeze())
+    assert_eq(previous.root().generation, 10)
+    previous.drop()
+    assert_eq(box.load().generation, 20)
+    box.destroy()
+    assert(domain.audit())
+}

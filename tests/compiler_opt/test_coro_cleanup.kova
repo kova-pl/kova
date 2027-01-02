@@ -1,0 +1,239 @@
+package compiler_opt_coro_cleanup_tests
+
+import stage1.pir.coro_cleanup.{
+    CLEANUP_FIRST_PAYLOAD_FIELD, CLEANUP_INLINE_FIELD, CleanupBitmapPlan,
+    cleanup_bit_offset, cleanup_bitmap_clear, cleanup_bitmap_drain_lifo,
+    cleanup_bitmap_is_empty, cleanup_bitmap_new_state, cleanup_bitmap_popcount,
+    cleanup_bitmap_set, cleanup_bitmap_test, cleanup_overflow_word_count,
+    cleanup_site_mask, cleanup_valid_bits_mask, cleanup_word_count, cleanup_word_index,
+}
+import stage1.storage.vec.{DomainVec}
+
+fn expect_ok_plan(sites: i64, payload_slots: i64) -> CleanupBitmapPlan {
+    return CleanupBitmapPlan.build(sites, payload_slots) catch {
+        assert_msg(false, "CleanupBitmapPlan.build failed")
+        return CleanupBitmapPlan {
+            site_count: 0,
+            word_count: 0,
+            overflow_word_count: 0,
+            inline_fast_path: true,
+            payload_slot_count: 0,
+            inline_field_idx: CLEANUP_INLINE_FIELD,
+            overflow_field_base: CLEANUP_FIRST_PAYLOAD_FIELD,
+            extra_frame_bytes: 0,
+            words: DomainVec[stage1.pir.coro_cleanup.CleanupWordLayout].new(),
+        }
+    }
+}
+
+fn check_site_conformance(sites: i64, expected_words: i64, expected_fast: bool, payload_slots: i64) {
+    let plan = expect_ok_plan(sites, payload_slots)
+    defer plan.destroy()
+    plan.verify_layout_invariants() catch {
+        assert_msg(false, "verify_layout_invariants failed")
+    }
+    assert_eq(plan.site_count, sites)
+    assert_eq(plan.word_count, expected_words)
+    assert_eq(plan.overflow_word_count, expected_words - 1)
+    assert_eq(plan.inline_fast_path, expected_fast)
+    assert_eq(plan.extra_frame_bytes, (expected_words - 1) * 8)
+
+    let init_fields = plan.init_zero_fields()
+    defer init_fields.drop()
+    assert_eq(init_fields.len(), expected_words)
+    assert_eq(builtin.to[i64](init_fields.index_get(0)), builtin.to[i64](CLEANUP_INLINE_FIELD))
+    let expected_overflow_base = builtin.to[i64](CLEANUP_FIRST_PAYLOAD_FIELD) + payload_slots
+    let mut wi: i64 = 1
+    while wi < expected_words {
+        assert_eq(builtin.to[i64](init_fields.index_get(wi)), expected_overflow_base + wi - 1)
+        wi += 1
+    }
+
+    let word_order = plan.word_drain_order_lifo()
+    defer word_order.drop()
+    assert_eq(word_order.len(), expected_words)
+    let mut wj: i64 = 0
+    while wj < expected_words {
+        assert_eq(builtin.to[i64](word_order.index_get(wj)), expected_words - 1 - wj)
+        wj += 1
+    }
+
+    let lifo = plan.drain_order_lifo()
+    defer lifo.drop()
+    assert_eq(lifo.len(), sites)
+    let mut li: i64 = 0
+    while li < sites {
+        assert_eq(builtin.to[i64](lifo.index_get(li)), sites - 1 - li)
+        li += 1
+    }
+
+    let mut state = cleanup_bitmap_new_state(plan)
+    defer state.drop()
+    assert_eq(state.len(), expected_words)
+    assert(cleanup_bitmap_is_empty(state))
+    assert_eq(cleanup_bitmap_popcount(state), 0)
+
+    // Verify every single site maps cleanly, toggles independently, and drains LIFO.
+    let mut s: i64 = 0
+    while s < sites {
+        let su: u32 = builtin.truncate[u32](builtin.bitcast[u64](s))
+        let addr = plan.address_of(su) catch {
+            assert_msg(false, "address_of failed")
+            return
+        }
+        assert_eq(builtin.to[i64](addr.word_idx), s / 64)
+        assert_eq(builtin.to[i64](addr.bit_offset), s % 64)
+        assert_eq(addr.is_inline_word, s < 64)
+        let expected_field = if s < 64 {
+            builtin.to[i64](CLEANUP_INLINE_FIELD)
+        } else {
+            expected_overflow_base + (s / 64) - 1
+        }
+        assert_eq(builtin.to[i64](addr.frame_field_idx), expected_field)
+        cleanup_bitmap_set(plan, mut state, su) catch {
+            assert_msg(false, "set failed")
+        }
+        let is_set = cleanup_bitmap_test(plan, state, su) catch { false }
+        assert(is_set)
+        s += 1
+    }
+    assert_eq(cleanup_bitmap_popcount(state), sites)
+    if sites > 0 {
+        assert(!cleanup_bitmap_is_empty(state))
+    }
+
+    let drained = cleanup_bitmap_drain_lifo(plan, mut state)
+    defer drained.drop()
+    assert_eq(drained.len(), sites)
+    let mut di: i64 = 0
+    while di < sites {
+        assert_eq(builtin.to[i64](drained.index_get(di)), sites - 1 - di)
+        di += 1
+    }
+    assert(cleanup_bitmap_is_empty(state))
+    assert_eq(cleanup_bitmap_popcount(state), 0)
+
+    // Second drain must be a guaranteed no-op.
+    let drained_again = cleanup_bitmap_drain_lifo(plan, mut state)
+    defer drained_again.drop()
+    assert_eq(drained_again.len(), 0)
+}
+
+@test("KOV-2171 cleanup word counts and masks across boundary values")
+fn test_word_counts_and_masks() {
+    assert_eq(cleanup_word_count(0), 1)
+    assert_eq(cleanup_word_count(1), 1)
+    assert_eq(cleanup_word_count(63), 1)
+    assert_eq(cleanup_word_count(64), 1)
+    assert_eq(cleanup_word_count(65), 2)
+    assert_eq(cleanup_word_count(128), 2)
+    assert_eq(cleanup_word_count(129), 3)
+    assert_eq(cleanup_word_count(150), 3)
+
+    assert_eq(cleanup_overflow_word_count(0), 0)
+    assert_eq(cleanup_overflow_word_count(64), 0)
+    assert_eq(cleanup_overflow_word_count(65), 1)
+    assert_eq(cleanup_overflow_word_count(150), 2)
+
+    assert_eq(cleanup_valid_bits_mask(0), 0)
+    assert_eq(cleanup_valid_bits_mask(1), 1)
+    let m63: u64 = 0x7fffffffffffffff
+    let m64: u64 = 0xffffffffffffffff
+    assert_eq(cleanup_valid_bits_mask(63), m63)
+    assert_eq(cleanup_valid_bits_mask(64), m64)
+    assert_eq(cleanup_valid_bits_mask(22), 0x3fffff)
+
+    let s64: u32 = 64
+    let s65: u32 = 65
+    let s149: u32 = 149
+    assert_eq(builtin.to[i64](cleanup_word_index(s64)), 1)
+    assert_eq(builtin.to[i64](cleanup_bit_offset(s64)), 0)
+    assert_eq(cleanup_site_mask(s64), 1)
+    assert_eq(builtin.to[i64](cleanup_word_index(s65)), 1)
+    assert_eq(builtin.to[i64](cleanup_bit_offset(s65)), 1)
+    assert_eq(cleanup_site_mask(s65), 2)
+    assert_eq(builtin.to[i64](cleanup_word_index(s149)), 2)
+    assert_eq(builtin.to[i64](cleanup_bit_offset(s149)), 21)
+    let one: u64 = 1
+    assert_eq(cleanup_site_mask(s149), one << 21)
+}
+
+@test("KOV-2171 conformance for 0, 1, 63, 64, 65, and 150 cleanup sites")
+fn test_boundary_conformance() {
+    check_site_conformance(0, 1, true, 0)
+    check_site_conformance(1, 1, true, 4)
+    check_site_conformance(63, 1, true, 7)
+    check_site_conformance(64, 1, true, 12)
+    check_site_conformance(65, 2, false, 12)
+    check_site_conformance(150, 3, false, 16)
+}
+
+@test("KOV-2171 sparse cross-word activation, clearing, and LIFO drain")
+fn test_sparse_cross_word_drain() {
+    let plan = expect_ok_plan(150, 20)
+    defer plan.destroy()
+    assert_eq(plan.extra_frame_bytes, 16)
+    let mut state = cleanup_bitmap_new_state(plan)
+    defer state.drop()
+
+    let targets: [6]u32 = [0, 63, 64, 127, 128, 149]
+    let mut i: i64 = 0
+    while i < 6 {
+        cleanup_bitmap_set(plan, mut state, targets[i]) catch {
+            assert_msg(false, "set sparse failed")
+        }
+        i += 1
+    }
+    assert_eq(cleanup_bitmap_popcount(state), 6)
+
+    // Clear one site in word 1 and verify neighbors remain untouched.
+    let s64: u32 = 64
+    cleanup_bitmap_clear(plan, mut state, s64) catch {
+        assert_msg(false, "clear failed")
+    }
+    let test64 = cleanup_bitmap_test(plan, state, s64) catch { true }
+    assert(!test64)
+    let s63: u32 = 63
+    let s127: u32 = 127
+    assert(cleanup_bitmap_test(plan, state, s63) catch { false })
+    assert(cleanup_bitmap_test(plan, state, s127) catch { false })
+    assert_eq(cleanup_bitmap_popcount(state), 5)
+
+    // Verify exact valid masks per word for 150 sites (64, 64, 22).
+    let w0: u32 = 0
+    let w1: u32 = 1
+    let w2: u32 = 2
+    let m64: u64 = 0xffffffffffffffff
+    assert_eq(plan.valid_mask_for_word(w0) catch { 0 }, m64)
+    assert_eq(plan.valid_mask_for_word(w1) catch { 0 }, m64)
+    assert_eq(plan.valid_mask_for_word(w2) catch { 0 }, 0x3fffff)
+
+    let drained = cleanup_bitmap_drain_lifo(plan, mut state)
+    defer drained.drop()
+    assert_eq(drained.len(), 5)
+    assert_eq(builtin.to[i64](drained.index_get(0)), 149)
+    assert_eq(builtin.to[i64](drained.index_get(1)), 128)
+    assert_eq(builtin.to[i64](drained.index_get(2)), 127)
+    assert_eq(builtin.to[i64](drained.index_get(3)), 63)
+    assert_eq(builtin.to[i64](drained.index_get(4)), 0)
+}
+
+@test("KOV-2171 rejects out-of-range sites and overlapping overflow fields")
+fn test_error_guards() {
+    assert(CleanupBitmapPlan.build(-1, 0).is_err())
+    assert(CleanupBitmapPlan.build(10, -1).is_err())
+    let ov_inline: u32 = 10
+    let ov_base: u32 = 10
+    assert(CleanupBitmapPlan.build_with_fields(65, ov_inline, ov_base).is_err())
+
+    let plan = expect_ok_plan(65, 5)
+    defer plan.destroy()
+    let bad_site: u32 = 65
+    let bad_word: u32 = 2
+    assert(plan.address_of(bad_site).is_err())
+    assert(plan.field_for_word(bad_word).is_err())
+    let mut state = cleanup_bitmap_new_state(plan)
+    defer state.drop()
+    assert(cleanup_bitmap_set(plan, mut state, bad_site).is_err())
+    assert(cleanup_bitmap_test(plan, state, bad_site).is_err())
+}

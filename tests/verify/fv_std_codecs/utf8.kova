@@ -1,0 +1,81 @@
+//! Width zero means a rejected scalar. The counting loop stops on rejection.
+package fv_utf8
+
+@requires(first >= 0 && first <= 255)
+@ensures(w => (w == 1) == (first < 128) && (w == 2) == (first >= 194 && first < 224) &&
+    (w == 3) == (first >= 224 && first < 240) && (w == 4) == (first >= 240 && first <= 244) &&
+    (w == 0) == ((first >= 128 && first < 194) || first > 244))
+pub fn lead_width(first: i64) -> i64 {
+    if first < 128 { return 1 }
+    if first < 194 || first > 244 { return 0 }
+    return if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+}
+
+// Unroll decode_utf8_scalar's at-most-three continuation steps. Unused
+// trailing bytes are arbitrary. Check the scalar tests against byte ranges
+// independently (E0, ED, F0, F4 are the four restricted second bytes).
+@requires(a >= 0 && a <= 255 && b >= 0 && b <= 255 && c >= 0 && c <= 255 && d >= 0 && d <= 255)
+@ensures(ok => ok == (a < 128 || (b >= 128 && b <= 191 && (
+    (a >= 194 && a < 224) ||
+    (c >= 128 && c <= 191 && (
+        (a >= 224 && a < 240 && (a != 224 || b >= 160) && (a != 237 || b < 160)) ||
+        (a >= 240 && a <= 244 && d >= 128 && d <= 191 && (a != 240 || b >= 144) && (a != 244 || b < 144))))))))
+pub fn valid_scalar(a: i64, b: i64, c: i64, d: i64) -> bool {
+    let width = lead_width(a)
+    if width == 0 { return false }
+    if width == 1 { return true }
+    if b < 128 || b > 191 { return false }
+    let mut code = (a & (127 >> width)) * 64 + b - 128
+    if width >= 3 {
+        if c < 128 || c > 191 { return false }
+        code = code * 64 + c - 128
+    }
+    if width == 4 {
+        if d < 128 || d > 191 { return false }
+        code = code * 64 + d - 128
+    }
+    return !((width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+        (code >= 55296 && code <= 57343) || code > 1114111)
+}
+
+// An accepted slice consumes exactly the classified width. At the next
+// iteration a continuation in lead position is rejected before advancing.
+@requires(pos >= 0 && pos < len && first >= 0 && first <= 255)
+@ensures(next => next == -1 || (pos < next && next <= len && len - next < len - pos &&
+    ((first < 128 && next - pos == 1) || (first >= 194 && first < 224 && next - pos == 2) ||
+     (first >= 224 && first < 240 && next - pos == 3) || (first >= 240 && first <= 244 && next - pos == 4))))
+pub fn scalar_end(pos: i64, len: i64, first: i64) -> i64 {
+    let width = lead_width(first)
+    if width == 0 || width > len - pos { return -1 }
+    return pos + width
+}
+
+@requires(pos >= 0 && pos < bytes.len())
+@ensures(next => next == -1 || (next > pos && next <= bytes.len()))
+fn step(bytes: []u8, pos: i64) -> i64 {
+    let a = builtin.to[i64](bytes[pos])
+    let next = scalar_end(pos, bytes.len(), a)
+    if next < 0 { return -1 }
+    let width = next - pos
+    let b = if width >= 2 { builtin.to[i64](bytes[pos + 1]) } else { 0 }
+    let c = if width >= 3 { builtin.to[i64](bytes[pos + 2]) } else { 0 }
+    let d = if width >= 4 { builtin.to[i64](bytes[pos + 3]) } else { 0 }
+    if !valid_scalar(a, b, c, d) { return -1 }
+    return next
+}
+
+// Model early rejection with a terminal state for the inductive loop.
+@ensures(end => end == -1 || end == bytes.len())
+pub fn walk(bytes: []u8) -> i64 {
+    let len = bytes.len()
+    let mut pos: i64 = 0
+    let mut rejected = false
+    @loop_invariant(pos >= 0 && pos <= len)
+    @decreases(len - pos)
+    while pos < len {
+        let next = step(bytes, pos)
+        rejected = next < 0
+        pos = if rejected { len } else { next }
+    }
+    return if rejected { -1 } else { pos }
+}

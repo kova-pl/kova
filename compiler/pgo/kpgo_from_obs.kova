@@ -1,0 +1,151 @@
+//! One collector per build. Unknown identities never get a synthetic function.
+package stage1.pgo.kpgo_from_obs
+
+import stage1.pgo.kpgo_attribution.{Attribution}
+import stage1.pgo.kpgo_hw_samples.{Sample}
+import stage1.pgo.kpgo_codec_v2.{ABSENT, Profile, Run, checked_sum, kpgo_encode_v2, run_less}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_digest}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_u64, fmt_i64}
+import std.text.{byte_slice}
+
+pub fn build_hex(id: String) -> String {
+    let f = Frame.start("")
+    defer f.drop()
+    let digits = "0123456789abcdef"
+    for b in id.as_bytes() {
+        let n = builtin.to[i64](b)
+        f.raw(byte_slice(digits, n / 16, n / 16 + 1))
+        f.raw(byte_slice(digits, n % 16, n % 16 + 1))
+    }
+    return f.snapshot()
+}
+
+pub struct Capture {
+    pub map: Attribution,
+    counts: DomainMap[i64, u64],
+    runs: DomainVec[Run],
+    periods: Frame,
+    pub known: u64 = 0,
+    pub unknown: u64 = 0,
+    pub lost: u64 = 0,
+    pub polls: u64 = 0,
+    pub elapsed: u64 = 0,
+    pub unknown_elapsed: u64 = 0,
+    pub flows: u64 = 0,
+    pub cancellations: u64 = 0,
+}
+
+impl Capture {
+    pub fn create(map: Attribution) -> Capture {
+        return Capture { map: map, counts: DomainMap[i64, u64].new(), runs: DomainVec[Run].new(), periods: Frame.start("") }
+    }
+    pub fn destroy(self) {
+        self.counts.drop()
+        self.runs.drop()
+        self.periods.drop()
+    }
+
+    pub fn run(self, channel: i64, data: String) {
+        let f = Frame.start("kova.kpgo.capture.v2")
+        defer f.drop()
+        f.number(builtin.bitcast[u64](channel), 1)
+        f.raw(data)
+        self.runs.push(Run { digest: f.digest(), build: self.map.catalog.builds,
+            workload: pgo_digest("kova.kpgo.unknown-workload"), weight: 1, source: channel, quality: 0, duration: 0 })
+    }
+
+    fn add(mut self, owner: i64, channel: i64, weight: u64) -> Result[void, String] {
+        if owner == ABSENT { self.unknown += 1; return Ok(void) }
+        let key = owner * 8 + channel
+        let old = self.counts.get(key) ?? { 0 }
+        let _ = self.counts.insert(key, checked_sum(old, weight)?)
+        self.known += 1
+        return Ok(void)
+    }
+
+    pub fn poll(mut self, loc: i64, elapsed: u64) -> Result[void, String] {
+        let owner = self.map.location(loc)
+        self.polls += 1
+        if owner == ABSENT { self.unknown_elapsed = checked_sum(self.unknown_elapsed, elapsed)? }
+        else { self.elapsed = checked_sum(self.elapsed, elapsed)? }
+        return self.add(owner, 2, 1)
+    }
+
+    pub fn hardware(mut self, origin: String, data: String, rows: DomainVec[Sample]) -> Result[void, String] {
+        let mut pc = false
+        let mut branch = false
+        let mut period: u64 = 0
+        for i in 0..rows.len() {
+            let s = rows.index_get(i)
+            if period != s.period {
+                period = s.period
+                if self.periods.bytes.len() != 0 { self.periods.raw(",") }
+                self.periods.raw("{\"source\":\"" + origin + "\",\"first\":" + fmt_i64(i) +
+                    ",\"sampling_period\":" + fmt_u64(period) + "}")
+            }
+            let owner = self.map.owner(s.from)
+            if s.kind == "pc" {
+                pc = true
+                self.add(owner, 3, s.weight)?
+            } else if s.kind == "allocation" {
+                // No instruction-to-AllocSize proof in a symbol interval.
+                pc = true
+                self.unknown += 1
+            } else {
+                branch = true
+                let dest = self.map.owner(s.to)
+                if owner == ABSENT || dest == ABSENT { self.unknown += 1; continue }
+                // Flow is observed at function granularity. No edge denominator,
+                // indirect-call site, or fallthrough is implied by this sample.
+                self.flows = checked_sum(self.flows, s.weight)?
+                self.add(owner, 4, s.weight)?
+            }
+        }
+        if pc { self.run(3, data) }
+        if branch { self.run(4, data) }
+        return Ok(void)
+    }
+
+    pub fn encode(self) -> Result[String, String] {
+        let cat = self.map.catalog
+        let mut p = Profile.create(cat.target, cat.builds)
+        defer p.destroy()
+        p.dropped = self.lost
+        if self.unknown != 0 || self.lost != 0 { p.flags = 16 }
+        self.runs.sort_by(run_less)
+        for i in 0..self.runs.len() { p.runs.push(self.runs.index_get(i)) }
+        for i in 0..cat.functions.len() {
+            let mut row = cat.functions.index_get(i)
+            let entry = cat.sites.index_get(row.first)
+            row.first = p.sites.len()
+            for source in 2..5 {
+                let Some(weight) = self.counts.get(i * 8 + source) else { continue }
+                let mut site = entry
+                site.function = p.functions.len()
+                site.source = source
+                site.observations = weight
+                // No measured entries. The payload remains zero and only the
+                // sampled observation field carries activity.
+                site.quality = 1
+                p.sites.push(site)
+            }
+            row.count = p.sites.len() - row.first
+            if row.count != 0 { p.functions.push(row) }
+        }
+        return kpgo_encode_v2(p)
+    }
+
+    pub fn report(self) -> String {
+        let total = self.known + self.unknown
+        let coverage = if total == 0 { "null" } else { fmt_u64(self.known * 10000 / total) }
+        return "{\"schema\":\"kova.kpgo-coverage.v2\",\"build_id\":\"" + build_hex(self.map.build) +
+            "\",\"attributed\":" + fmt_u64(self.known) + ",\"unknown\":" + fmt_u64(self.unknown) +
+            ",\"lost\":" + fmt_u64(self.lost) + ",\"attribution_basis_points\":" + coverage +
+            ",\"poll_pairs\":" + fmt_u64(self.polls) + ",\"poll_elapsed_ns\":" + fmt_u64(self.elapsed) +
+            ",\"unknown_poll_elapsed_ns\":" + fmt_u64(self.unknown_elapsed) +
+            ",\"cancellation_events\":" + fmt_u64(self.cancellations) + ",\"observed_flow_weight\":" + fmt_u64(self.flows) +
+            ",\"cpu_ns\":null,\"entries\":null,\"branch_probability\":null,\"sampling\":[" + self.periods.snapshot() + "]}"
+    }
+}

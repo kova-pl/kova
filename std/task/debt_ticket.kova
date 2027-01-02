@@ -1,0 +1,283 @@
+package std.task
+
+import std.contracts.{old}
+import std.internal.rt.{keel_resource_next_incarnation}
+import rt.atomic.{atomic_load_i64, atomic_store_i64, atomic_cmpxchg_i64_relaxed_failure}
+import std.sync.{Mutex, MutexGuard}
+import std.collections.{HashMap}
+import std.mem.{__alloc_state, __free_state}
+
+pub struct UnitV1 {
+    pub code: u16,
+}
+
+@unique
+pub struct DebtTicket {
+    resource_id: u64,
+    generation: u64,
+    unit: UnitV1,
+    amount: u64,
+    unique_ticket_id: u64,
+    origin: i64,
+    incarnation: u64,
+    node: i64,
+}
+
+pub struct DebtSnapshot {
+    pub capacity: u64,
+    pub hard_limit: u64,
+    pub reserve: u64,
+    pub target: u64,
+    pub outstanding: u64,
+    pub retired_outstanding: u64,
+    pub generation: u64,
+    pub revision: u64,
+}
+
+impl DebtTicket {
+    pub fn resource_id(self) -> u64 { return self.resource_id }
+    pub fn generation(self) -> u64 { return self.generation }
+    pub fn unit(self) -> UnitV1 { return self.unit }
+    pub fn amount(self) -> u64 { return self.amount }
+    pub fn unique_ticket_id(self) -> u64 { return self.unique_ticket_id }
+}
+
+// Each ticket owns a preallocated node until explicit settlement or
+// publication to the issuing ledger's atomic stack. Drop never takes a
+// ledger lock, allocates, or waits for a task that may hold a guard.
+struct Retirement {
+    next: i64,
+    id: u64,
+    generation: u64,
+    amount: u64,
+}
+
+impl Drop for DebtTicket {
+    @no_suspend
+    fn drop(move self) -> void {
+        if self.origin == 0 { return }
+        let head = builtin.lossy_to[usize](self.origin)
+        while true {
+            let old = atomic_load_i64(head, .Relaxed)
+            unsafe { ptr_store[Retirement](self.node, 0, Retirement {
+                next: old, id: self.unique_ticket_id, generation: self.generation, amount: self.amount }) }
+            if atomic_cmpxchg_i64_relaxed_failure(head, old, self.node, 0, .Release) { return }
+        }
+    }
+}
+
+struct DebtState {
+    head: usize,
+    spare: i64,
+    view: DebtSnapshot,
+    serial: u64,
+    live: HashMap[u64, u64],
+}
+
+/// Copies share a single authority. Destroy once after all users have
+/// finished and all tickets (including retired ones) have drained.
+pub struct DebtLedger {
+    resource_id: u64,
+    unit: UnitV1,
+    origin: i64,
+    incarnation: u64,
+    state: Mutex[DebtState],
+}
+
+@unique
+pub struct DebtGuard {
+    ledger: DebtLedger,
+    guard: MutexGuard[DebtState],
+}
+
+fn settle_live(mut s: DebtState, id: u64, amount: u64, retired: bool) -> bool {
+    let Some(entry) = s.live.get(id) else { return false }
+    if entry[0] != amount { return false }
+    let _ = s.live.remove(id)
+    discharge_amount(mut s.view, amount, retired)
+    return true
+}
+
+// Only the mutex owner detaches a batch. Rotation may have moved any
+// number of its tickets to retired debt since their publication.
+fn reconcile(mut s: DebtState) {
+    let mut node = atomic_load_i64(s.head, .Acquire)
+    while node != 0 && !atomic_cmpxchg_i64_relaxed_failure(s.head, node, 0, 0, .Acquire) {
+        node = atomic_load_i64(s.head, .Acquire)
+    }
+    while node != 0 {
+        let item = unsafe { ptr_load[Retirement](node, 0) }
+        let retired = item.generation < s.view.generation
+        let settled = settle_live(mut s, item.id, item.amount, retired)
+        assert(settled)
+        __free_state(node)
+        node = item.next
+    }
+}
+
+@manager_exit_lemma(kind: "settle", owner: "v", writes: "v.outstanding,v.retired_outstanding")
+@requires(v.retired_outstanding <= v.capacity && v.outstanding <= v.capacity - v.retired_outstanding)
+@requires(amount > 0 && ((retired && amount <= v.retired_outstanding) || (!retired && amount <= v.outstanding)))
+@ensures(retired || (v.outstanding == old(v.outstanding) - amount && v.retired_outstanding == old(v.retired_outstanding)))
+@ensures(!retired || (v.retired_outstanding == old(v.retired_outstanding) - amount && v.outstanding == old(v.outstanding)))
+fn discharge_amount(mut v: DebtSnapshot, amount: u64, retired: bool) {
+    if retired { v.retired_outstanding -= amount }
+    else { v.outstanding -= amount }
+}
+
+@manager_exit_lemma(kind: "reserve", owner: "v", writes: "v.outstanding")
+@requires(v.retired_outstanding <= v.capacity && v.outstanding <= v.capacity - v.retired_outstanding)
+@requires(amount > 0 && amount <= v.capacity - v.retired_outstanding - v.outstanding)
+@requires(v.outstanding < v.target && amount <= v.target - v.outstanding)
+@ensures(v.outstanding == old(v.outstanding) + amount && v.outstanding <= v.target)
+@ensures(v.retired_outstanding == old(v.retired_outstanding) && v.outstanding <= v.capacity - v.retired_outstanding)
+fn charge_amount(mut v: DebtSnapshot, amount: u64) {
+    v.outstanding += amount
+}
+
+@manager_exit_lemma(kind: "settle", owner: "v", writes: "v.generation,v.revision,v.outstanding,v.retired_outstanding")
+@requires(v.revision < 18446744073709551615 && v.generation < 18446744073709551615)
+@requires(v.retired_outstanding <= v.capacity && v.outstanding <= v.capacity - v.retired_outstanding)
+@ensures(v.generation == old(v.generation) + 1 && v.revision == old(v.revision) + 1)
+@ensures(v.outstanding == 0 && v.retired_outstanding == old(v.retired_outstanding) + old(v.outstanding))
+fn rotate_debt(mut v: DebtSnapshot) {
+    v.generation += 1
+    v.revision += 1
+    v.retired_outstanding += v.outstanding
+    v.outstanding = 0
+}
+
+@manager_exit_lemma(kind: "reserve", owner: "v")
+@requires(v.retired_outstanding <= v.capacity && v.outstanding <= v.capacity - v.retired_outstanding)
+@ensures(result == (amount > 0 && serial < 18446744073709551615 &&
+    v.outstanding < v.target && amount <= v.target - v.outstanding &&
+    amount <= v.capacity - v.retired_outstanding - v.outstanding))
+fn fits(v: DebtSnapshot, serial: u64, amount: u64) -> bool {
+    if amount == 0 || serial == 18446744073709551615 || v.outstanding >= v.target { return false }
+    if v.retired_outstanding > v.capacity || v.outstanding > v.capacity - v.retired_outstanding { return false }
+    return amount <= v.target - v.outstanding && amount <= v.capacity - v.retired_outstanding - v.outstanding
+}
+
+impl DebtGuard {
+    pub fn prepare(self, amount: u64) -> bool {
+        // Grow bookkeeping before any authority in a transaction is charged.
+        return self.guard.with_lock[bool](|mut s| {
+            reconcile(mut s)
+            if !fits(s.view, s.serial, amount) || !s.live.try_reserve(1).is_ok() { return false }
+            // A later dimension may fail preflight. Keep the spare for retry.
+            if s.spare == 0 { s.spare = __alloc_state(builtin.size_of[Retirement]()) }
+            return s.spare != 0
+        })
+    }
+
+    pub fn issue(self, amount: u64) -> DebtTicket {
+        let ledger = self.ledger
+        return self.guard.with_lock[DebtTicket](|mut s| {
+            assert(fits(s.view, s.serial, amount) && s.spare != 0)
+            let node = s.spare
+            s.spare = 0
+            s.serial += 1
+            let inserted = s.live.insert_reserved(s.serial, amount)
+            assert(inserted.is_ok())
+            charge_amount(mut s.view, amount)
+            return DebtTicket { resource_id: ledger.resource_id, unit: ledger.unit,
+                generation: s.view.generation, unique_ticket_id: s.serial,
+                origin: ledger.origin, incarnation: ledger.incarnation, node: node, amount: amount }
+        })
+    }
+}
+
+impl DebtLedger {
+    pub fn new(id: u64, unit: UnitV1, p: u64, h: u64, r: u64, t: u64) -> DebtLedger {
+        assert(h <= p && r <= p - h && t <= h && unit.code != 0)
+        let initial = DebtSnapshot { capacity: p, hard_limit: h, reserve: r, target: t,
+            outstanding: 0, retired_outstanding: 0, generation: 1, revision: 0 }
+        // Distinguish even simultaneous replacements with identical wire IDs.
+        let origin = __alloc_state(8)
+        assert(origin != 0)
+        let head = builtin.lossy_to[usize](origin)
+        atomic_store_i64(head, 0, .Relaxed)
+        return DebtLedger { resource_id: id, unit: unit, origin: origin,
+            incarnation: unsafe { keel_resource_next_incarnation() },
+            state: Mutex[DebtState].new(DebtState { head: head, spare: 0, view: initial, serial: 0,
+                live: HashMap[u64, u64].new() }) }
+    }
+
+    pub fn resource_id(self) -> u64 { return self.resource_id }
+    pub fn unit(self) -> UnitV1 { return self.unit }
+
+    pub fn snapshot(self) -> DebtSnapshot {
+        return self.state.with_lock[DebtSnapshot](|mut s| { reconcile(mut s); return s.view })
+    }
+
+    pub fn set_target(self, expected_generation: u64, expected_revision: u64, new_target: u64) -> bool {
+        return self.state.with_lock[bool](|mut s| {
+            reconcile(mut s)
+            if expected_generation != s.view.generation || expected_revision != s.view.revision ||
+                s.view.revision == 18446744073709551615 || new_target > s.view.hard_limit { return false }
+            s.view.target = new_target
+            s.view.revision += 1
+            return true
+        })
+    }
+
+    pub fn rotate(self) -> bool {
+        return self.state.with_lock[bool](|mut s| {
+            reconcile(mut s)
+            if s.view.revision == 18446744073709551615 || s.view.generation == 18446744073709551615 { return false }
+            rotate_debt(mut s.view)
+            return true
+        })
+    }
+
+    @internal
+    pub fn lock_debt(self) -> DebtGuard {
+        return DebtGuard { ledger: self, guard: self.state.lock() }
+    }
+
+    @manager_exit_lemma(kind: "reserve", owner: "self")
+    pub fn try_reserve(self, amount: u64) -> Option[DebtTicket] {
+        let guard = self.lock_debt()
+        if !guard.prepare(amount) { return None }
+        return Some(guard.issue(amount))
+    }
+
+    fn discharge(self, mut ticket: DebtTicket, retired: bool) -> bool {
+        if ticket.origin != self.origin || ticket.incarnation != self.incarnation ||
+            ticket.resource_id != self.resource_id ||
+            ticket.unit.code != self.unit.code { return false }
+        let id = ticket.unique_ticket_id
+        let amount = ticket.amount
+        let generation = ticket.generation
+        let ok = self.state.with_lock[bool](|mut s| {
+            reconcile(mut s)
+            if generation > s.view.generation || (generation < s.view.generation) != retired { return false }
+            return settle_live(mut s, id, amount, retired)
+        })
+        // A spent ticket must remain inert even after destroy/address reuse.
+        if ok { ticket.origin = 0; __free_state(ticket.node) }
+        return ok
+    }
+
+    @manager_exit_lemma(kind: "settle", owner: "self", writes: "ticket")
+    pub fn settle(self, mut ticket: DebtTicket) -> bool {
+        return self.discharge(mut ticket, false)
+    }
+
+    @manager_exit_lemma(kind: "settle", owner: "self", writes: "ticket")
+    pub fn drain_retired(self, mut ticket: DebtTicket) -> bool {
+        return self.discharge(mut ticket, true)
+    }
+
+    @manager_exit_lemma(kind: "destroy", owner: "self")
+    pub fn destroy(move self) {
+        let spare = self.state.with_lock[i64](|mut s| {
+            reconcile(mut s)
+            assert(s.view.outstanding == 0 && s.view.retired_outstanding == 0)
+            return s.spare
+        })
+        if spare != 0 { __free_state(spare) }
+        self.state.destroy()
+        __free_state(self.origin)
+    }
+}

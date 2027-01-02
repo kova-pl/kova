@@ -1,0 +1,436 @@
+//! The S1 wire format doubles as the immutable descriptor table. Ordinary
+//! words and ICP caches have separate dense cursors in canonical site order.
+package stage1.pgo.kpgo_raw
+
+import stage1.pgo.kpgo_codec_v2.{Profile, edge_count, kpgo_decode_v2, le, small, checked_sum, put}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_before}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.pir.cbpir_pgo.{PgoDeclaration, cbpir_pgo_catalog}
+import stage1.pgo.kpgo_catalog.{kpgo_function}
+import stage1.pgo.kpgo_codec_v2.{Target, Function, Site, function_less, kpgo_encode_v2}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.text.{domain_split}
+import stage1.storage.artifact.{ArtifactRoot, publish_profile}
+import std.bytes.{Bytes}
+import std.encoding.{hex_encode}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_slice, find_byte_offset, starts_with, contains}
+import std.internal.rt.{byte_slice_raw}
+
+pub fn raw_catalog(wire: String, counters: i64, caches: i64) -> Result[Profile, String] {
+    let p = kpgo_decode_v2(wire, None)?
+    let mut words: i64 = 0
+    let mut sites: i64 = 0
+    let mut valid = p.runs.len() == 0 && p.slow.len() == 0 && p.dropped == 0 && p.flags <= 1
+    for i in 0..p.sites.len() {
+        let row = p.sites.index_get(i)
+        if row.source != 1 || row.quality != 0 || row.observations != 0 || row.lost != 0 { valid = false }
+        if row.kind == 4 { sites += 1 }
+        words += edge_count(row)
+        for j in 0..row.payload.len() {
+            if row.kind == 3 && j < 4 { continue }
+            if row.kind == 6 && j == 24 { continue }
+            if byte_at(row.payload, j) != 0 { valid = false }
+        }
+    }
+    if !valid || words != counters || sites != caches {
+        p.destroy()
+        return Err("kpgo: invalid training catalog or range")
+    }
+    return Ok(p)
+}
+
+// Only constructed after validating all layout fields and dictionary indices.
+pub struct RawView {
+    pub data: String,
+    pub dictionary: i64,
+    pub symbols: i64,
+    pub first: i64,
+    pub workers: i64,
+    pub stride: i64,
+    pub bitmap: i64,
+}
+
+pub fn poisoned(v: RawView, shard: i64, offset: i64, legacy_sentinel: bool) -> bool {
+    let flags = le(v.data, shard + 8, 8)
+    if flags == 0 { return false }
+    if flags == 1 { return legacy_sentinel && le(v.data, shard + offset, 8) == 18446744073709551615 }
+    let word = (offset - 24) / 8
+    let bits = le(v.data, shard + v.bitmap + (word / 64) * 8, 8)
+    return ((bits >> builtin.bitcast[u64](word % 64)) & 1) != 0
+}
+
+fn resolve(v: RawView, p: Profile, address: u64) -> Option[String] {
+    let mut lo: i64 = 0
+    let mut hi = v.symbols
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pos = v.dictionary + 16 * mid
+        let key = le(v.data, pos, 8)
+        if key == address {
+            return Some(p.functions.index_get(small(v.data, pos + 8, 4)).sym_hash)
+        }
+        if key < address { lo = mid + 1 } else { hi = mid }
+    }
+    return None
+}
+
+struct Candidate { digest: String, count: u64 }
+
+fn heavier(a: Candidate, b: Candidate) -> bool {
+    if a.count != b.count { return a.count > b.count }
+    return pgo_before(a.digest, b.digest)
+}
+
+pub struct Distribution { pub payload: String, pub approximate: bool }
+
+pub fn raw_icp(v: RawView, p: Profile, offset: i64) -> Result[Distribution, String] {
+    let counts = DomainMap[String, u64].new()
+    defer counts.drop()
+    let mut total: u64 = 0
+    let mut approx = false
+    for i in 0..v.workers {
+        let shard = v.first + i * v.stride
+        if le(v.data, shard, 8) == 0 { continue }
+        let pos = shard + offset
+        if (le(v.data, shard + 16, 8) & 1) != 0 { return Err("kpgo: interrupted update") }
+        let n = le(v.data, pos, 8)
+        if poisoned(v, shard, offset, true) {
+            return Err("kpgo: counter overflow")
+        }
+        total = checked_sum(total, n)?
+        let evicted = le(v.data, pos + 72, 8)
+        if evicted > n / 5 { return Err("kpgo: invalid eviction count") }
+        if evicted > 0 { approx = true }
+        let mut remaining = n - evicted * 5
+        for j in 0..4 {
+            let slot = pos + 8 + j * 16
+            let address = le(v.data, slot, 8)
+            let count = le(v.data, slot + 8, 8)
+            if (address == 0) != (count == 0) || count > remaining { return Err("kpgo: cache mass") }
+            if count == 0 { continue }
+            for k in 0..j {
+                if address == le(v.data, pos + 8 + k * 16, 8) { return Err("kpgo: duplicate address") }
+            }
+            remaining -= count
+            if let Some(symbol) = resolve(v, p, address) {
+                let prior = counts.get(symbol) ?? { 0 }
+                let _ = counts.insert(symbol, checked_sum(prior, count)?)
+            }
+        }
+    }
+    let keys = counts.keys()
+    defer keys.drop()
+    let ranks = DomainVec[Candidate].new()
+    defer ranks.drop()
+    for i in 0..keys.len() {
+        let key = keys.index_get(i)
+        ranks.push(Candidate { digest: key, count: counts.index_get(key) })
+    }
+    ranks.sort_by(heavier)
+    let n = if ranks.len() < 4 { ranks.len() } else { 4 }
+    let mut other = total
+    for i in 0..n { other -= ranks.index_get(i).count }
+    let f = Frame.start("")
+    defer f.drop()
+    f.number(total, 8)
+    f.number(other, 8)
+    put(f, n, 8)
+    for i in 0..n {
+        let target = ranks.index_get(i)
+        f.raw(target.digest)
+        f.number(target.count, 8)
+    }
+    return Ok(Distribution { payload: f.snapshot(), approximate: approx || ranks.len() > 4 })
+}
+
+const BASIS: u64 = 14695981039346656037
+
+fn hash(data: String, initial: u64, start: i64, end: i64) -> u64 {
+    let mut h = initial
+    let bytes = data.as_bytes()
+    for i in start..end { h = (h ^ builtin.to[u64](bytes[i])).wrapping_mul(1099511628211) }
+    return h
+}
+
+fn align(n: i64, multiple: i64) -> i64 { return ((n + multiple - 1) / multiple) * multiple }
+
+pub struct Training {
+    pub view: RawView,
+    pub catalog: Profile,
+    pub counters: i64,
+    pub snapshot: i64,
+    pub loss: bool,
+}
+
+pub fn raw_open(s: String, recovering: bool) -> Result[Training, String] {
+    if s.len() < 192 || s.len() > 536870912 || byte_slice_raw(s, 0, 4) != "KPR2" ||
+        small(s, 4, 2) != 2 || byte_at(s, 6) != 1 || byte_at(s, 7) != 8 ||
+        small(s, 116, 4) != 192 || small(s, 140, 4) != s.len() ||
+        le(s, 160, 8) < 1 || le(s, 160, 8) > 4 || (!recovering && le(s, 160, 8) != 2) {
+        return Err("kpgo: invalid KPR2 header or state")
+    }
+    let workers = small(s, 104, 4)
+    let counters = small(s, 108, 4)
+    let sites = small(s, 112, 4)
+    let end = 192 + small(s, 120, 4)
+    let dict = align(end, 8)
+    let symbols = small(s, 124, 4)
+    let dir = align(dict + symbols * 16, 64)
+    let words = counters + sites * 10
+    let bitmap = 24 + words * 8
+    let extended = align(bitmap + ((words + 63) / 64) * 8, 64)
+    let stride = small(s, 132, 4)
+    if end < 352 || workers < 1 || stride > s.len() || dir != small(s, 128, 4) ||
+        (stride != extended && stride != align(bitmap, 64)) || le(s, 176, 8) > builtin.bitcast[u64](workers) {
+        return Err("kpgo: invalid shard ranges")
+    }
+    let span = workers * stride
+    if dir + span != small(s, 136, 4) || dir + 3 * span + 128 != s.len() ||
+        hash(s, hash(s, BASIS, 0, 152), 192, dir) != le(s, 152, 8) ||
+        byte_slice_raw(s, 8, 40) != byte_slice_raw(s, 304, 336) ||
+        byte_slice_raw(s, 40, 104) != byte_slice_raw(s, 240, 304) {
+        return Err("kpgo: raw catalog binding")
+    }
+    let mut prior: u64 = 0
+    for i in 0..symbols {
+        let pos = dict + i * 16
+        if le(s, pos, 8) <= prior || le(s, pos + 8, 8) >= le(s, 216, 4) {
+            return Err("kpgo: raw dictionary")
+        }
+        prior = le(s, pos, 8)
+    }
+
+    // The commit word, not the advisory sequence in the header, decides
+    // which complete prefix survived. The other slot can be torn anywhere.
+    let mut best: u64 = 0
+    let mut snap: i64 = 0
+    for slot in 0..2 {
+        let pos = dir + span + slot * (64 + span)
+        let seq = le(s, pos, 8)
+        if seq <= best || seq % 2 == builtin.bitcast[u64](slot) { continue }
+        if hash(s, hash(s, BASIS, pos, pos + 8), pos + 16, pos + 64 + span) == le(s, pos + 8, 8) {
+            best = seq
+            snap = pos
+        }
+    }
+    if (!recovering && best != le(s, 168, 8)) || (best == 0 && (!recovering || le(s, 168, 8) != 0)) {
+        return Err("kpgo: missing valid checkpoint")
+    }
+    let first = if snap == 0 { dir } else { snap + 64 }
+    for i in 0..workers {
+        let pos = first + stride * i
+        let owner = le(s, pos, 8)
+        let flags = le(s, pos + 8, 8)
+        if (owner != 0 && owner != builtin.bitcast[u64](i + 1)) ||
+            (flags > 1 && (flags != 3 || stride != extended)) ||
+            (snap != 0 && (le(s, pos + 16, 8) & 1) != 0) {
+            return Err("kpgo: invalid shard")
+        }
+    }
+    let cat = raw_catalog(byte_slice_raw(s, 192, end), counters, sites)?
+    let view = RawView { data: s, dictionary: dict, symbols: symbols, first: first, workers: workers, stride: stride, bitmap: bitmap }
+    return Ok(Training { view: view, catalog: cat, counters: counters, snapshot: snap,
+        loss: snap == 0 || le(s, snap + 16, 8) != 0 })
+}
+
+// Archive planning runs after bootstrap, outside the ordinary compile path.
+// The current driver emits CBPIR for the root only. Bind only definitions
+// whose linkage and entry identity can both be established from that root.
+fn definition(line: String) -> String {
+    if !starts_with(line, "define ") { return "" }
+    let start = find_byte_offset(line, "@", 7) ?? { return "" }
+    let end = find_byte_offset(line, "(", start) ?? { return "" }
+    // LLVM quotes generic linkage names containing '$'. Only remove the
+    // delimiters. An escaped byte sequence is not a proven linkage match.
+    if end > start + 2 && byte_at(line, start + 1) == 34 && byte_at(line, end - 1) == 34 {
+        return byte_slice(line, start + 2, end - 1)
+    }
+    return byte_slice(line, start + 1, end)
+}
+
+fn slot_name(f: Function, shape: String) -> String {
+    let key = Frame.start("kova.kpgo.site.v2")
+    defer key.drop()
+    key.text(f.pkg)
+    key.raw(f.signature)
+    key.raw(f.cfg)
+    key.word(0)
+    key.number(1, 1)
+    key.raw(shape)
+    return "kpgo_offset_" + hex_encode(key.digest())
+}
+
+fn probe(slot: String) -> String {
+    // Leave the existing entry label intact, including any PHI references.
+    return "kpgo.guard:\n  %kpgo.base = load ptr, ptr @kpgo_tls\n" +
+        "  %kpgo.active = icmp ne ptr %kpgo.base, null\n" +
+        "  br i1 %kpgo.active, label %kpgo.count, label %entry\nkpgo.count:\n" +
+        "  %kpgo.index = load i32, ptr @" + slot + "\n" +
+        "  %kpgo.ptr = getelementptr i64, ptr %kpgo.base, i32 %kpgo.index\n" +
+        "  %kpgo.old = load atomic i64, ptr %kpgo.ptr monotonic, align 8\n" +
+        "  %kpgo.next = add i64 %kpgo.old, 1\n" +
+        "  store atomic i64 %kpgo.next, ptr %kpgo.ptr monotonic, align 8\n  br label %entry\n"
+}
+
+fn entry_counts(profile: Profile, counts: DomainMap[String, u64]) {
+    for i in 0..profile.functions.len() {
+        let f = profile.functions.index_get(i)
+        for j in f.first..f.first + f.count {
+            let r = profile.sites.index_get(j)
+            if r.ordinal == 0 && r.kind == 1 && r.source == 1 && r.quality == 0 && r.lost == 0 {
+                let _ = counts.insert(slot_name(f, r.shape), le(r.payload, 0, 8))
+            }
+        }
+    }
+}
+
+fn save_fragment(path: String, p: Profile) -> Result[void, String] {
+    let wire = kpgo_encode_v2(p)?
+    let data = Bytes.from_slice(wire.as_bytes())
+    if !publish_profile(path, data) { return Err("kpgo: cannot publish runtime catalog") }
+    return Ok(void)
+}
+
+pub fn runtime_unit(name: String, input: String, target: Target, profile: String,
+                    excluded: bool) -> Result[void, String] {
+    let fs = ArtifactRoot.open(".") catch { return Err("kpgo: runtime directory") }
+    defer fs.destroy()
+    let ir = fs.read_to_string(name + ".ll", 536870912) catch { return Err("kpgo: runtime module") }
+    let blob = DomainBytes.from_str(input) catch { return Err("kpgo: CBPIR allocation") }
+    defer blob.drop()
+    let meta = DomainMap[i64, PgoDeclaration].new()
+    defer meta.drop()
+    let cat = cbpir_pgo_catalog(blob, meta)?
+    defer cat.destroy()
+    let fragment = Profile.create(target, cat.digest)
+    defer fragment.destroy()
+    let slots = DomainMap[String, String].new()
+    defer slots.drop()
+    let counts = DomainMap[String, u64].new()
+    defer counts.drop()
+    if profile != "" {
+        let p = kpgo_decode_v2(profile, Some(target))?
+        defer p.destroy()
+        if p.runs.len() == 0 || (p.flags & 53) != 1 { return Err("kpgo: runtime use requires complete exact evidence") }
+        entry_counts(p, counts)
+    }
+    let lines = domain_split(ir, "\n")
+    defer lines.drop()
+    let defs = DomainMap[String, bool].new()
+    defer defs.drop()
+    for i in 0..lines.len() - 1 {
+        let symbol = definition(lines.index_get(i))
+        if symbol != "" && starts_with(lines.index_get(i + 1), "entry:") {
+            let _ = defs.insert(symbol, true)
+        }
+    }
+    let globals = Frame.start("")
+    defer globals.drop()
+    let report = Frame.start("")
+    defer report.drop()
+    for i in 0..cat.functions.len() {
+        let fnrow = cat.functions.index_get(i)
+        let mut f = kpgo_function(fnrow)
+        let reason = if excluded { "protected-root" }
+            else if f.pkg == "rt.obs.kpgo" || f.symbol == "main" || contains(f.symbol, "__keel_rt_domain_boot") ||
+                starts_with(f.symbol, "kova_fn_rt_core_domain__kova_domain_boot") ||
+                starts_with(f.symbol, "kova_fn_rt_mem_perf_counters__") ||
+                contains(f.symbol, "__kova_train_") { "bootstrap" }
+            else if !defs.contains(f.symbol) { "missing-definition" } else { "" }
+        if reason != "" { report.raw(reason + " " + f.symbol + "\n"); continue }
+        let shape = cat.sites.index_get(f.first).shape_hash
+        let slot = slot_name(f, shape)
+        if profile != "" && !counts.contains(slot) {
+            report.raw("unmatched " + f.symbol + "\n")
+            continue
+        }
+        f.first = fragment.sites.len()
+        f.count = 1
+        fragment.functions.push(f)
+        fragment.sites.push(Site { function: f.first, ordinal: 0, kind: 1, source: 1, quality: 0,
+            shape: shape, observations: 0, lost: 0, payload: "\0\0\0\0\0\0\0\0" })
+        let _ = slots.insert(f.symbol, slot)
+        if profile == "" { globals.raw("@" + slot + " = external constant i32\n") }
+        report.raw("entry " + slot + " " + f.symbol + "\n")
+    }
+    let out = Frame.start("")
+    defer out.drop()
+    for i in 0..lines.len() {
+        let line = lines.index_get(i)
+        if let Some(slot) = slots.get(definition(line)) {
+            if profile == "" { out.raw(line + "\n" + probe(slot)) }
+            else {
+                let count = counts.index_get(slot)
+                out.raw(byte_slice(line, 0, line.len() - 1) +
+                    " !prof !{!\"function_entry_count\", i64 " + fmt_u64(count) + "} {\n")
+            }
+        } else { out.raw(line + "\n") }
+    }
+    if profile == "" && slots.len() != 0 {
+        // A retained constructor makes the provider a strong dependency
+        // even when all the offset symbols came from a custom image table.
+        out.raw("@kpgo_tls = external thread_local global ptr\n" +
+            "declare ptr @kpgo_linked_catalog()\ndeclare void @kpgo_require_catalog(ptr)\n" +
+            "define internal void @kpgo_bind_member() {\n" +
+            "  %digest = call ptr @kpgo_linked_catalog()\n" +
+            "  call void @kpgo_require_catalog(ptr %digest)\n  ret void\n}\n" +
+            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] " +
+            "[{ i32, ptr, ptr } { i32 65535, ptr @kpgo_bind_member, ptr null }]\n")
+        out.raw(globals.snapshot())
+    }
+    if !fs.write_atomic(name + ".patched.ll", out.snapshot()) ||
+        !fs.write_atomic(name + ".coverage", report.snapshot()) { return Err("kpgo: runtime output") }
+    return save_fragment(name + ".kpgo", fragment)
+}
+
+struct Entry { f: Function, shape: String }
+fn earlier(a: Entry, b: Entry) -> bool { return function_less(a.f, b.f) }
+
+// At final image planning the application may supply its own relocations.
+// The standalone runtime archive carries a matching default table.
+pub fn runtime_catalog(fragments: DomainVec[String], target: Target) -> Result[void, String] {
+    let entries = DomainVec[Entry].new()
+    defer entries.drop()
+    let identity = Frame.start("kova.kpgo.runtime.v2")
+    defer identity.drop()
+    for i in 0..fragments.len() {
+        let p = kpgo_decode_v2(fragments.index_get(i), Some(target))?
+        defer p.destroy()
+        identity.raw(p.builds)
+        for j in 0..p.functions.len() {
+            let f = p.functions.index_get(j)
+            if f.count != 1 { return Err("kpgo: non-entry fragment") }
+            entries.push(Entry { f: f, shape: p.sites.index_get(f.first).shape })
+        }
+    }
+    entries.sort_by(earlier)
+    let bundle = Profile.create(target, identity.digest())
+    defer bundle.destroy()
+    let table = Frame.start("#include <stdint.h>\n")
+    defer table.drop()
+    for i in 0..entries.len() {
+        let e = entries.index_get(i)
+        let mut f = e.f
+        if i > 0 && !function_less(entries.index_get(i - 1).f, f) {
+            if entries.index_get(i - 1).shape != e.shape { return Err("kpgo: conflicting shared definition") }
+            continue
+        }
+        f.first = bundle.sites.len()
+        table.raw("const uint32_t " + slot_name(f, e.shape) + " = " + fmt_i64(f.first) + ";\n")
+        bundle.functions.push(f)
+        bundle.sites.push(Site { function: f.first, ordinal: 0, kind: 1, source: 1, quality: 0,
+            shape: e.shape, observations: 0, lost: 0, payload: "\0\0\0\0\0\0\0\0" })
+    }
+    let wire = kpgo_encode_v2(bundle)?
+    table.raw("const unsigned char *kpgo_linked_catalog(void) {\n    static const unsigned char digest[32] = {")
+    for i in 80..112 { table.raw(fmt_i64(byte_at(wire, i)) + ",") }
+    table.raw("};\n    return digest;\n}\n")
+    let fs = ArtifactRoot.open(".") catch { return Err("kpgo: runtime directory") }
+    defer fs.destroy()
+    if !fs.write_atomic("offsets.c", table.snapshot()) { return Err("kpgo: runtime relocations") }
+    let bytes = Bytes.from_slice(wire.as_bytes())
+    if !publish_profile("runtime.kpgo", bytes) { return Err("kpgo: runtime catalog") }
+    return Ok(void)
+}

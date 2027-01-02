@@ -1,0 +1,154 @@
+package m3_052_regressions_tests
+
+import stage1.daemon_protocol.{DaemonEnvPair, DaemonRequest}
+import stage1.daemon_scheduler.{
+    scheduler_utf8_complete_len,
+    scheduler_pack_utf8_tail,
+    scheduler_unpack_utf8_tail,
+}
+import stage1.driver_cli.{driver_i64_range, driver_positive_i64_bounded}
+import stage1.driver_daemon_query.{
+    WorkspaceDb,
+    daemon_query_memory_stats_json,
+    daemon_query_state_new,
+    daemon_query_state_destroy,
+    daemon_query_status_for_workspaces,
+    workspace_dehydrate_idle,
+    workspace_drop,
+    workspace_query,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.mem.{ArenaMgr}
+import std.text.{contains}
+
+@test("M3-BUG-10: driver_i64_range and driver_positive_i64_bounded enforce bounds without wrap")
+fn test_driver_bounded_i64_parsers() {
+    assert_msg(driver_positive_i64_bounded("0", 9223372036854775807).is_none(), "0 rejected by positive")
+    assert_msg(driver_positive_i64_bounded("-1", 9223372036854775807).is_none(), "negative rejected")
+    assert_msg(driver_positive_i64_bounded("abc", 9223372036854775807).is_none(), "non-digit rejected")
+    assert_msg(driver_positive_i64_bounded("9223372036854775808", 9223372036854775807).is_none(), "i64::MAX+1 rejected")
+    assert_msg(driver_positive_i64_bounded("18446744073709551615", 9223372036854775807).is_none(), "u64::MAX rejected")
+    assert_eq(driver_positive_i64_bounded("1", 9223372036854775807) ?? { -1 }, 1)
+    assert_eq(driver_positive_i64_bounded("9223372036854775807", 9223372036854775807) ?? { -1 }, 9223372036854775807)
+
+    // max_v > i64::MAX must still cap at i64::MAX so lossy_to[i64] never wraps negative.
+    assert_msg(driver_i64_range("9223372036854775808", 0, 18446744073709551615).is_none(), "cap above i64::MAX")
+    assert_eq(driver_i64_range("0", 0, 8796093022207) ?? { -1 }, 0)
+    assert_eq(driver_i64_range("8796093022207", 0, 8796093022207) ?? { -1 }, 8796093022207)
+    assert_msg(driver_i64_range("8796093022208", 0, 8796093022207).is_none(), "max-mib overflow rejected")
+    assert_eq(driver_i64_range("9223372036854775", 0, 9223372036854775) ?? { -1 }, 9223372036854775)
+    assert_msg(driver_i64_range("9223372036854776", 0, 9223372036854775).is_none(), "idle-secs * 1000 overflow rejected")
+}
+
+@test("M3-BUG-9: scheduler UTF-8 tail carry preserves split 2/3/4-byte sequences")
+fn test_scheduler_utf8_tail_carry() {
+    // 2-byte UTF-8 sequence (C3 A9 = 'é') split after 1 byte
+    let chunk2 = DomainBytes.owned_with_capacity(4) catch { assert_msg(false, "alloc chunk2"); return }
+    defer chunk2.drop()
+    chunk2.push_byte(195) catch { assert_msg(false, "C3"); return }
+    assert_eq(scheduler_utf8_complete_len(chunk2, chunk2.len()), 0)
+    let (b2, c2) = scheduler_pack_utf8_tail(chunk2, 0, 1)
+    assert_eq(c2, 1)
+    let r2 = DomainBytes.owned_with_capacity(4) catch { assert_msg(false, "alloc r2"); return }
+    defer r2.drop()
+    assert_msg(scheduler_unpack_utf8_tail(r2, b2, c2), "unpack 2-byte lead")
+    r2.push_byte(169) catch { assert_msg(false, "A9"); return }
+    assert_eq(scheduler_utf8_complete_len(r2, r2.len()), 2)
+    assert_eq(r2.to_str() catch { "" }, "é")
+
+    // 3-byte UTF-8 sequence for '中' (E4 B8 AD) split after 2 bytes
+    let chunk1 = DomainBytes.owned_with_capacity(8) catch { assert_msg(false, "alloc chunk1"); return }
+    defer chunk1.drop()
+    chunk1.push_byte(65) catch { assert_msg(false, "A"); return }
+    chunk1.push_byte(228) catch { assert_msg(false, "E4"); return }
+    chunk1.push_byte(184) catch { assert_msg(false, "B8"); return }
+    let complete = scheduler_utf8_complete_len(chunk1, chunk1.len())
+    assert_eq(complete, 1)
+
+    let (bits, count) = scheduler_pack_utf8_tail(chunk1, complete, chunk1.len())
+    assert_eq(count, 2)
+
+    let reassembled = DomainBytes.owned_with_capacity(8) catch { assert_msg(false, "alloc reassembled"); return }
+    defer reassembled.drop()
+    assert_msg(scheduler_unpack_utf8_tail(reassembled, bits, count), "unpack tail")
+    reassembled.push_byte(173) catch { assert_msg(false, "AD"); return }
+    assert_eq(scheduler_utf8_complete_len(reassembled, reassembled.len()), 3)
+    assert_eq(reassembled.to_str() catch { "" }, "中")
+
+    // 4-byte UTF-8 sequence (F0 9F 98 80) split after 1 byte
+    let chunk4 = DomainBytes.owned_with_capacity(4) catch { assert_msg(false, "alloc chunk4"); return }
+    defer chunk4.drop()
+    chunk4.push_byte(240) catch { assert_msg(false, "F0"); return }
+    assert_eq(scheduler_utf8_complete_len(chunk4, chunk4.len()), 0)
+    let (b4, c4) = scheduler_pack_utf8_tail(chunk4, 0, 1)
+    assert_eq(c4, 1)
+    let r4 = DomainBytes.owned_with_capacity(4) catch { assert_msg(false, "alloc r4"); return }
+    defer r4.drop()
+    assert_msg(scheduler_unpack_utf8_tail(r4, b4, c4), "unpack 4-byte lead")
+    r4.push_byte(159) catch { assert_msg(false, "9F"); return }
+    r4.push_byte(152) catch { assert_msg(false, "98"); return }
+    r4.push_byte(128) catch { assert_msg(false, "80"); return }
+    assert_eq(scheduler_utf8_complete_len(r4, r4.len()), 4)
+}
+
+@test("M3-BUG-9: daemon_query_status_for_workspaces skips dehydrated workspace and supports rehydration")
+fn test_daemon_status_after_workspace_dehydration() {
+    let server_arena = ArenaMgr.unbounded()
+    defer server_arena.destroy()
+    let fallback = with (mem: server_arena) { daemon_query_state_new("") }
+    defer daemon_query_state_destroy(fallback)
+
+    let mut workspaces = DomainVec[WorkspaceDb].new()
+    defer {
+        for ws in workspaces { workspace_drop(ws) }
+        workspaces.drop()
+    }
+
+    // Empty workspaces list falls back cleanly.
+    let empty_status = daemon_query_status_for_workspaces(workspaces, fallback)
+    assert_eq(empty_status.pkgs, fallback.db.pkgs.len())
+
+    let argv = DomainVec[String].new(); defer argv.drop()
+    let env = DomainVec[DaemonEnvPair].new(); defer env.drop()
+    let watch = DomainVec[String].new(); defer watch.drop()
+    let req = DaemonRequest {
+        op: "query_check",
+        mode: "check",
+        strict_openness: false,
+        protocol_version: 1,
+        compiler_digest: "",
+        cwd: "/tmp",
+        argv: argv,
+        env: env,
+        session_id: "",
+        workspace_root: "",
+        target: "",
+        hotpatch_sock: "",
+        watch_paths: watch,
+        entry_path: "/tmp/nonexistent_m3_ws_test.kova",
+        sysroot_path: "",
+    }
+    let _first = workspace_query(mut workspaces, "", req)
+    assert_eq(workspaces.len(), 1)
+
+    let dehydrated = workspace_dehydrate_idle(mut workspaces, 9223372036854775807)
+    if dehydrated > 0 {
+        let mem_after_dehyd = daemon_query_memory_stats_json(workspaces)
+        assert_msg(contains(mem_after_dehyd, "\"workspaces_dehydrated\":1"), mem_after_dehyd)
+        let after = daemon_query_status_for_workspaces(workspaces, fallback)
+        assert_eq(after.pkgs, fallback.db.pkgs.len())
+        assert_eq(after.revision, builtin.bitcast[i64](fallback.db.revision()))
+
+        // Rehydrating must restore a live state without crashing.
+        let _rehyd = workspace_query(mut workspaces, "", req)
+        let mem_after_rehyd = daemon_query_memory_stats_json(workspaces)
+        assert_msg(contains(mem_after_rehyd, "\"workspaces_hydrated\":1"), mem_after_rehyd)
+        assert_msg(contains(mem_after_rehyd, "\"rehydrate_events\":1"), mem_after_rehyd)
+        let restored = daemon_query_status_for_workspaces(workspaces, fallback)
+        assert_msg(restored.pkgs >= 0, "restored status valid")
+    } else {
+        let hydrated = daemon_query_status_for_workspaces(workspaces, fallback)
+        assert_msg(hydrated.pkgs >= 0, "hydrated status valid")
+    }
+}

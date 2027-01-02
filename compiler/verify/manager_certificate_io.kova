@@ -1,0 +1,146 @@
+//! Cache bytes are claims, never a source of authority. These readers have
+//! no mutable access to the authoritative registry or implementation map.
+package stage1.verify.manager_certificate_io
+
+import stage1.build_dag_json.{BuildJsonCursor, build_json_raw, build_canonical_json}
+import stage1.verify.manager_tcb.{PremiseReceipt, reviewed, write_receipt}
+import std.json.{JsonBuilder}
+import stage1.verify.proof_encap
+import stage1.verify.proof_api.{SiteKey, VerifiedFactTable}
+import stage1.storage.vec.{DomainVec}
+
+pub enum CacheAction { Retain, Regenerate, Quarantine, Reject }
+
+pub fn cache_action(d: CertDecision) -> CacheAction {
+    if is_cached_proof_reusable(d) { return CacheAction.Retain }
+    if let CertDecision.Invalidated(reason) = d {
+        if reason == InvalidationReason.EvidenceInvalid { return CacheAction.Quarantine }
+        if reason == InvalidationReason.DependencyCycle { return CacheAction.Reject }
+    }
+    return CacheAction.Regenerate
+}
+
+fn invalid() -> CertDecision {
+    return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+}
+
+// Require the canonical wire form too. Duplicate keys, unknown fields and
+// trailing documents must not be interpreted differently by another reader.
+pub fn check_cached_client(raw: String, expected_theorem: String,
+                           graph: ResolvedPackageGraph) -> CertDecision {
+    let client = proof_cert_from_json(raw) catch { return invalid() }
+    if client.theorem_digest != expected_theorem || proof_cert_to_json(client) != raw { return invalid() }
+    return accept_proof_certificate(client, graph)
+}
+
+// This is only an identity check. The client decision still evaluates the
+// transitive closure and applicable bounds, including stale descendants.
+pub fn matches_live_provider(raw: String, expected: LogicalDependency,
+                             graph: ResolvedPackageGraph) -> bool {
+    let p = provider_cert_from_json(raw) catch { return false }
+    match p.solver_status {
+        SolverStatus.Proved => {},
+        _ => { return false },
+    }
+    if p.key() != expected.key() || p.contract_digest != expected.contract_digest ||
+       !p.discharged || !p.bounds.covers(expected.required_bounds) || !p.bounds.covers(graph.required_bounds) ||
+       !p.verification_context.compatible_with(graph.context) { return false }
+    let Some(resolved) = graph.resolved_impl(p.package_id, p.module_id) else { return false }
+    let Some(current) = graph.get_provider(p.package_id, p.module_id) else { return false }
+    if resolved[0] != p.implementation_digest || provider_cert_to_json(current[0]) != raw { return false }
+    let digest = compute_provider_evidence_digest(p.contract_digest, p.implementation_digest,
+        p.dependencies, p.verification_context, p.bounds, SolverStatus.Proved)
+    return graph.evidence_registry.verify_provider_discharged(p.refinement_evidence_digest, digest)
+}
+
+pub struct ManagerPublication {
+    pub identity: String,
+    pub graph_digest: String,
+    pub site: SiteKey,
+}
+
+// Revoke before doing any work on a replacement, even if translation or
+// solving of the new graph subsequently fails.
+pub fn revoke_changed(mut facts: VerifiedFactTable, sites: DomainVec[ManagerPublication],
+                       identity: String, digest: String) -> bool {
+    let mut changed = false
+    let mut i = sites.len()
+    while i > 0 {
+        i -= 1
+        let item = sites.index_get(i)
+        if item.identity == identity && item.graph_digest != digest {
+            let _ = facts.revoke(item.site)
+            let _ = sites.remove(i)
+            changed = true
+        }
+    }
+    return changed
+}
+
+// A single atomic target record. Premises preserve multiplicity and order,
+// including distinct uses of the same reviewed primitive.
+pub fn premise_array(items: DomainVec[PremiseReceipt]) -> String {
+    let mut out = JsonBuilder.new()
+    defer out.close()
+    out.begin_array()
+    for r in items { write_receipt(mut out, r) }
+    out.end_array()
+    return out.finish()
+}
+
+pub fn encode_manager_record(client: ProofCertificate, graph: ResolvedPackageGraph,
+                             items: DomainVec[PremiseReceipt]) -> String {
+    let mut out = JsonBuilder.new()
+    defer out.close()
+    out.begin_object()
+    out.field_str("schema", "kova.manager.proof.v1")
+    out.field_raw("client", proof_cert_to_json(client))
+    out.begin_field_array("providers")
+    for dep in client.assumptions.as_slice() {
+        let Some(p) = graph.get_provider(dep.package_id, dep.module_id) else { return "" }
+        out.elem_raw(provider_cert_to_json(p[0]))
+    }
+    out.end_array()
+    out.field_raw("premises", premise_array(items))
+    out.end_object()
+    return out.finish()
+}
+
+// Restore only after live discharge. The graph and reviewed premise list
+// are invocation-owned. No disk data can populate either trust source.
+pub fn restore_manager_record(raw: String, client: ProofCertificate, graph: ResolvedPackageGraph,
+                              items: DomainVec[PremiseReceipt]) -> bool {
+    if raw == "" || build_json_raw(raw, "premises") != premise_array(items) { return false }
+    for r in items { if !reviewed(r) { return false } }
+    let c = build_json_raw(raw, "client")
+    if !is_accepted(check_cached_client(c, client.theorem_digest, graph)) { return false }
+    let providers = BuildJsonCursor.create(build_json_raw(raw, "providers"))
+    defer providers.close()
+    providers.expect_array_start() catch { return false }
+    for dep in client.assumptions.as_slice() {
+        if !(providers.next_array_elem() catch { return false }) { return false }
+        let p = providers.read_raw_value() catch { return false }
+        if !matches_live_provider(p, dep, graph) { return false }
+    }
+    if providers.next_array_elem() catch { return false } { return false }
+    // Reject duplicates, unknown fields, alternate encodings and suffixes.
+    return raw == encode_manager_record(client, graph, items)
+}
+
+pub fn record_array(records: DomainVec[String]) -> String {
+    let mut out = JsonBuilder.new()
+    defer out.close()
+    out.begin_array()
+    for raw in records { out.elem_raw(raw) }
+    out.end_array()
+    return out.finish()
+}
+
+// Compare with the independently validated canonical records from this run.
+pub fn matches_manager_receipt(raw: String, records: DomainVec[String], items: DomainVec[PremiseReceipt]) -> bool {
+    if records.is_empty() && items.is_empty() && build_json_raw(raw, "manager_proofs") == "" &&
+       build_json_raw(raw, "manager_tcb") == "" { return true }
+    if build_canonical_json(raw).is_err() { return false }
+    return build_json_raw(raw, "manager_proofs") == record_array(records) &&
+        build_json_raw(raw, "manager_tcb") == premise_array(items)
+}

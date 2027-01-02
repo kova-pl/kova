@@ -38,7 +38,7 @@ pub fn parse_single_annotation(p: SyntaxParser) -> u32 {
     if str_eq(name, "fast_math") {
         p.error_span(start, p.pos(), "E0920", "@fast_math has been removed; use std.math.fast.dot for equal-length []f64 dot products or ordinary strict floating-point arithmetic")
     }
-    let name_id = p.arena.intern_str(name)
+    let name_id = p.arena.intern_ident(name)
     let mut flags: u16 = AST_FLAG_NONE
     let mut arg_start: u32 = syn_to_u32(p.pos())
     let mut arg_end: u32 = arg_start
@@ -78,16 +78,28 @@ pub fn parse_single_annotation(p: SyntaxParser) -> u32 {
 }
 
 pub fn parse_annotations_ex(p: SyntaxParser, stop_at_branch_hint: bool) -> u32 {
+    return parse_annotation_stack(p, stop_at_branch_hint, false)
+}
+
+pub fn parse_annotation_stack(p: SyntaxParser, stop_at_branch_hint: bool, declaration: bool) -> u32 {
     if p.peek_kind() != TOK_AT { return AST_NONE }
     if stop_at_branch_hint && is_branch_hint_start(p) { return AST_NONE }
     let start = p.pos()
     let items = DomainVec[u32].with_capacity(4)
-    defer items.destroy()
     while p.peek_kind() == TOK_AT {
         if stop_at_branch_hint && is_branch_hint_start(p) { break }
         let before = p.pos()
         let ann = parse_single_annotation(p)
-        if ann != AST_NONE { items.push(ann) }
+        if ann != AST_NONE {
+            let node = p.arena.node(ann)
+            if node.data0 != AST_NONE {
+                let name = p.arena.str_at(node.data0)
+                if (name == "open" || name == "closed") && !declaration {
+                    p.error_at(before, "E0801", "@open and @closed require a struct or enum")
+                }
+            }
+            items.push(ann)
+        }
         if p.pos() == before { p.advance() }
     }
     return p.arena.alloc_list(items, p.span_from(start))
@@ -143,7 +155,6 @@ fn parse_type_const_expr(p: SyntaxParser) -> u32 {
     }
     let start = p.pos()
     let minus_starts = DomainVec[i64].with_capacity(4)
-    defer minus_starts.destroy()
     let mut entered: i64 = 0
     let mut exceeded = false
     while p.peek_kind() == TOK_MINUS {
@@ -184,7 +195,7 @@ fn parse_type_const_expr(p: SyntaxParser) -> u32 {
     if k == TOK_INT {
         value = parse_integer_literal(p)
     } else if k == TOK_IDENT {
-        let s = p.arena.intern_str(p.peek_text())
+        let s = p.arena.intern_ident(p.peek_text())
         p.advance()
         value = p.arena.alloc_node(AST_EXPR_IDENT, AST_FLAG_NONE, p.span_from(atom_start), s, 0, 0, 0)
     } else {
@@ -352,9 +363,7 @@ fn bcache_scan_from(p: SyntaxParser, start_pos: i64) -> i64 {
     bcache_write_entry(p, 0, start_pos, 0, -1)
 
     let delim_stack = DomainVec[i64].with_capacity(16)
-    defer delim_stack.destroy()
     let entry_stack = DomainVec[i64].with_capacity(16)
-    defer entry_stack.destroy()
     delim_stack.push(TOK_RBRACKET)
     entry_stack.push(0)
 
@@ -518,7 +527,6 @@ pub fn parse_type_params(p: SyntaxParser) -> u32 {
     let start = p.pos()
     p.advance()
     let params = DomainVec[u32].with_capacity(4)
-    defer params.destroy()
     while !p.at_eof() && p.peek_kind() != TOK_RBRACKET {
         let pstart = p.pos()
         let is_const = p.consume_kw("const")
@@ -532,7 +540,7 @@ pub fn parse_type_params(p: SyntaxParser) -> u32 {
             if !p.consume_kind(TOK_COMMA) { break }
             continue
         }
-        let name_id = p.arena.intern_str(p.peek_text())
+        let name_id = p.arena.intern_ident(p.peek_text())
         p.advance()
         if is_const {
             let mut ty_id: u32 = AST_NONE
@@ -543,7 +551,6 @@ pub fn parse_type_params(p: SyntaxParser) -> u32 {
             params.push(tp)
         } else {
             let bounds = DomainVec[u32].with_capacity(2)
-            defer bounds.destroy()
             if p.consume_kind(TOK_COLON) {
                 let mut more = true
                 while more && !p.at_eof() {
@@ -586,7 +593,6 @@ fn merge_fn_type_annotations(p: SyntaxParser, start: i64, first_list: u32, secon
         }
     }
     let out = p.arena.alloc_list(items, p.span_from(start))
-    items.destroy()
     return out
 }
 
@@ -634,7 +640,6 @@ fn parse_fn_type(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
     }
     let _open = p.expect_kind(TOK_LPAREN, "`(` before function-type parameters")
     let params = DomainVec[u32].with_capacity(4)
-    defer params.destroy()
     while !p.at_eof() && p.peek_kind() != TOK_RPAREN {
         let ps = p.pos()
         let is_mut = p.consume_kw("mut")
@@ -651,7 +656,6 @@ fn parse_fn_type(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
     let p_len = syn_to_u32(params.len())
     let p_start = if p_len > 0 { p.arena.push_extra_vec(params) } else { 0 }
     let hdr = DomainVec[u32].with_capacity(5)
-    defer hdr.destroy()
     hdr.push(all_anns)
     hdr.push(abi_id)
     hdr.push(p_start)
@@ -665,14 +669,13 @@ fn parse_fn_type(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
 
 fn parse_type_arg_list(p: SyntaxParser) -> (u32, u32) {
     let args = DomainVec[u32].with_capacity(4)
-    defer args.destroy()
     while !p.at_eof() && p.peek_kind() != TOK_RBRACKET {
         let astart = p.pos()
         if looks_like_const_type_arg(p) {
             let expr = parse_type_const_expr(p)
             args.push(p.arena.alloc_node(AST_TYPE_CONST_ARG, AST_FLAG_NONE, p.span_from(astart), expr, 0, 0, 0))
         } else if p.peek_kind() == TOK_IDENT && p.peek_kind_at(1) == TOK_EQ {
-            let assoc_name = p.arena.intern_str(p.peek_text())
+            let assoc_name = p.arena.intern_ident(p.peek_text())
             p.advance()
             p.advance()
             let rhs = syn_parse_type(p)
@@ -743,7 +746,6 @@ pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
         let first = syn_parse_type(p)
         if p.consume_kind(TOK_COMMA) {
             let items = DomainVec[u32].with_capacity(4)
-            defer items.destroy()
             items.push(first)
             while !p.at_eof() && p.peek_kind() != TOK_RPAREN {
                 items.push(syn_parse_type(p))
@@ -825,7 +827,7 @@ pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
             break
         }
     }
-    let name_id = p.arena.intern_str(name)
+    let name_id = p.arena.intern_ident(name)
     let mut args_start: u32 = 0
     let mut args_len: u32 = 0
     let mut flags: u16 = AST_FLAG_NONE
@@ -845,7 +847,6 @@ fn parse_union_type(p: SyntaxParser) -> u32 {
         return first
     }
     let members = DomainVec[u32].with_capacity(4)
-    defer members.destroy()
     members.push(first)
     while p.consume_kind(TOK_PIPE) {
         let before = p.pos()

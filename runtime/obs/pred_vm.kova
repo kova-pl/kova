@@ -72,11 +72,16 @@ pub fn verify_native_plan(address: *const NativePredInsn, count: u32, allowed_fi
     if address == 0 || count == 0 || count > 32 { return false }
     let readable = allowed_fields & ~sensitive_fields
     let mut initialized: u32 = 0
+    let mut reads: u32 = 0
     let length = builtin.to[i64](count)
     for i in 0..length {
         let insn = unsafe { ptr_load[NativePredInsn](address, i) }
         if (insn.dst | insn.src0 | insn.src1) >= 16 || insn.op > NATIVE_RET { return false }
         if insn.op == NATIVE_NOP { continue }
+        if insn.op == NATIVE_LOAD_FIELD {
+            reads += 1
+            if reads > 16 { return false }
+        }
         if insn.op == NATIVE_LOAD_FIELD && (insn.field_idx >= 3 || ((readable >> builtin.to[u64](insn.field_idx & 63)) & 1) == 0) {
             return false
         }
@@ -90,8 +95,70 @@ pub fn verify_native_plan(address: *const NativePredInsn, count: u32, allowed_fi
     return false
 }
 
-// Workers evaluate only plans accepted by verify_native_plan.
+@repr(.c)
+pub struct ProbeCostV1 {
+    pub magic: u32, pub version: u16, pub bytes: u16,
+    pub site_id: u32, pub function_id: u32,
+    pub max_instructions: u32, pub max_field_reads: u32,
+    pub max_traversal_nodes: u32, pub max_bytes_read: u32,
+    pub max_call_depth: u16, pub max_stack_bytes: u16,
+    pub vm_instruction_count: u16, pub flags: u16,
+    pub allowed_fields: u64, pub sensitive_fields: u64, pub plan_fingerprint: u64,
+}
+
+fn fingerprint_bytes(seed: u64, address: i64, length: i64) -> u64 {
+    let mut hash = seed
+    for i in 0..length {
+        hash = (hash ^ builtin.to[u64](unsafe { ptr_load[u8](address,i) })).wrapping_mul(1099511628211)
+    }
+    return hash
+}
+
+// The authenticated prefix binds the executable and instance. The fingerprint
+// additionally binds the scalar certificate and all instruction bytes. Static
+// compiler certificates are never interchangeable with a scalar wire plan.
+pub fn native_plan_units(plan: i64, count: u32, site: u32, allowed: u64, sensitive: u64,
+                         descriptor: i64, build: i64) -> u32 {
+    if count == 0 || count > 32 { return 0 }
+    let mut readable = allowed & ~sensitive
+    let mut units = count
+    let mut max_reads: u32 = 16
+    if descriptor != 0 {
+        let d = unsafe { ptr_load[ProbeCostV1](descriptor,0) }
+        if d.magic != 0x4252504b || d.version != 1 || d.bytes != 64 || d.flags != 0 ||
+           d.site_id != site || d.function_id != 0 || builtin.to[u32](d.vm_instruction_count) != count ||
+           d.max_instructions < count || d.max_instructions > 128 || d.max_field_reads > 16 ||
+           d.max_bytes_read > 256 || d.max_traversal_nodes > 16 || d.max_call_depth < 1 || d.max_call_depth > 4 ||
+           d.max_stack_bytes < 128 || d.max_stack_bytes > 256 ||
+           (d.allowed_fields & ~readable) != 0 || d.sensitive_fields != sensitive { return 0 }
+        let identity = fingerprint_bytes(0xcbf29ce484222325,build,32)
+        let header = fingerprint_bytes(identity,descriptor,56)
+        if fingerprint_bytes(header,plan,builtin.to[i64](count)*16) != d.plan_fingerprint { return 0 }
+        readable = d.allowed_fields
+        units = d.max_instructions
+        max_reads = d.max_field_reads
+        if d.max_bytes_read / 8 < max_reads { max_reads = d.max_bytes_read / 8 }
+    }
+    let ptr_plan = unsafe { ptr.from_addr[*const NativePredInsn](builtin.lossy_to[usize](plan)) }
+    if !verify_native_plan(ptr_plan,count,readable,sensitive) { return 0 }
+    for i in 0..builtin.to[i64](count) {
+        let insn = unsafe { ptr_load[NativePredInsn](plan,i) }
+        if insn.op == NATIVE_LOAD_FIELD {
+            if max_reads == 0 { return 0 }
+            max_reads -= 1
+        }
+    }
+    return units
+}
+
+// Public callers can supply arbitrary instruction bytes.
 pub fn eval_native_plan(address: *const NativePredInsn, count: u32, fields: [3]i64) -> bool {
+    if !verify_native_plan(address,count,7,0) { return false }
+    return eval_verified_plan(address,count,fields)
+}
+
+// Workers evaluate only plans accepted by native_plan_units.
+pub fn eval_verified_plan(address: *const NativePredInsn, count: u32, fields: [3]i64) -> bool {
     let address = builtin.lossy_to[i64](builtin.addr(address))
     let mut registers: [16]i64 = [0; 16]
     for i in 0..builtin.to[i64](count) {

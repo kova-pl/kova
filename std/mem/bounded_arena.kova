@@ -1,0 +1,175 @@
+//! Byte-quota contiguous bump allocator with O(1) reset (optional zero-scrub)
+//! and O(1) release. Shared across compiler passes, CT-JIT `CtArena`, and
+//! `kova-pkg/script` execution arenas.
+package std.mem
+
+import std.mem.region_core
+import std.mem.{__alloc_state, __free_sized}
+
+pub enum BoundedArenaErr {
+    OutOfMemory,
+    QuotaExceeded,
+    InvalidLayout,
+    StaleHandle,
+    OutOfBounds,
+}
+
+@no_suspend
+fn bounded_valid_alignment(alignment: i64) -> bool {
+    return alignment > 0 && (alignment & (alignment - 1)) == 0
+}
+
+@no_suspend
+fn bounded_zero_range(base: i64, length: i64) -> void {
+    if base == 0 || length <= 0 { return }
+    let mut i: i64 = 0
+    let word_limit = length & (-8)
+    while i < word_limit {
+        unsafe { ptr_store[u64](base + i, 0, 0) }
+        i += 8
+    }
+    while i < length {
+        unsafe { ptr_store[u8](base + i, 0, 0) }
+        i += 1
+    }
+}
+
+/// Contiguous byte-quota bump allocator.
+///
+/// Enforces a hard byte quota at allocation time, supports aligned allocations,
+/// O(1) offset reset with optional zero-scrub to prevent cross-invocation data
+/// leakage, and O(1) slab release via `drop()`.
+pub struct BoundedArena {
+    base: i64,
+    capacity: i64,
+    offset: i64,
+    peak: i64,
+    alloc_count: u64,
+    generation: u64,
+    alive: bool,
+}
+
+impl BoundedArena {
+    /// Allocate a new bounded arena backed by a contiguous slab of `capacity` bytes.
+    pub fn try_new(capacity: i64) -> Result[BoundedArena, BoundedArenaErr] {
+        if capacity < 0 { return Err(BoundedArenaErr.InvalidLayout) }
+        let base = if capacity == 0 { 0 } else { __alloc_state(capacity) }
+        if capacity > 0 && base == 0 {
+            return Err(BoundedArenaErr.OutOfMemory)
+        }
+        return Ok(BoundedArena {
+            base: base,
+            capacity: capacity,
+            offset: 0,
+            peak: 0,
+            alloc_count: 0,
+            generation: 1,
+            alive: true,
+        })
+    }
+
+    /// Convenience constructor that traps if allocation fails or capacity is invalid.
+    pub fn new(capacity: i64) -> BoundedArena {
+        return BoundedArena.try_new(capacity) catch {
+            assert_msg(false, "BoundedArena allocation failed")
+            return BoundedArena {
+                base: 0,
+                capacity: 0,
+                offset: 0,
+                peak: 0,
+                alloc_count: 0,
+                generation: 0,
+                alive: false,
+            }
+        }
+    }
+
+    /// Allocate `size` bytes aligned to `align` and return the relative offset from `base_addr()`.
+    @no_suspend
+    pub fn try_alloc_offset(mut self, size: i64, align: i64) -> Result[i64, BoundedArenaErr] {
+        if !self.alive { return Err(BoundedArenaErr.StaleHandle) }
+        if size < 0 || !bounded_valid_alignment(align) {
+            return Err(BoundedArenaErr.InvalidLayout)
+        }
+        let cur_addr = builtin.bitcast[u64](self.base.wrapping_add(self.offset))
+        let pad_u = region_core.padding(cur_addr, builtin.bitcast[u64](align))
+        let pad = builtin.bitcast[i64](pad_u)
+        let Some(aligned_off) = self.offset.checked_add(pad) else {
+            return Err(BoundedArenaErr.QuotaExceeded)
+        }
+        let Some(end_off) = aligned_off.checked_add(size) else {
+            return Err(BoundedArenaErr.QuotaExceeded)
+        }
+        if end_off < 0 || end_off > self.capacity {
+            return Err(BoundedArenaErr.QuotaExceeded)
+        }
+        self.offset = end_off
+        if end_off > self.peak {
+            self.peak = end_off
+        }
+        self.alloc_count += 1
+        return Ok(aligned_off)
+    }
+
+    /// Allocate `size` bytes aligned to `align` and return the raw address within the slab.
+    @no_suspend
+    pub fn try_alloc_bytes(mut self, size: i64, align: i64) -> Result[i64, BoundedArenaErr] {
+        let off = self.try_alloc_offset(size, align)?
+        return Ok(self.base.wrapping_add(off))
+    }
+
+    /// Validate that `[offset, offset + len)` lies completely inside the committed arena region.
+    @inline(always)
+    @no_suspend
+    pub fn is_valid_range(self, offset: i64, length: i64) -> bool {
+        if !self.alive || offset < 0 || length < 0 { return false }
+        let Some(end) = offset.checked_add(length) else { return false }
+        return end <= self.capacity
+    }
+
+    /// Validate that `[offset, offset + len)` lies inside the currently allocated prefix.
+    @inline(always)
+    @no_suspend
+    pub fn is_allocated_range(self, offset: i64, length: i64) -> bool {
+        if !self.alive || offset < 0 || length < 0 { return false }
+        let Some(end) = offset.checked_add(length) else { return false }
+        return end <= self.offset
+    }
+
+    /// Reset bump cursor to zero in O(1) (plus optional zero-scrub of used prefix).
+    /// Increments generation so prior arena-scoped handles become stale.
+    @no_suspend
+    pub fn reset(mut self, zero_scrub: bool) -> void {
+        if !self.alive { return }
+        if zero_scrub && self.offset > 0 {
+            bounded_zero_range(self.base, self.offset)
+        }
+        self.offset = 0
+        self.alloc_count = 0
+        self.generation = if self.generation == 0 { 1 } else { self.generation.wrapping_add(1) }
+        if self.generation == 0 { self.generation = 1 }
+    }
+
+    /// Release the backing slab in O(1). Safe to call more than once.
+    @no_suspend
+    pub fn drop(mut self) -> void {
+        if !self.alive { return }
+        if self.base != 0 && self.capacity > 0 {
+            __free_sized(self.base, self.capacity)
+        }
+        self.base = 0
+        self.capacity = 0
+        self.offset = 0
+        self.alive = false
+        self.generation = 0
+    }
+
+    @inline(always) @no_suspend pub fn base_addr(self) -> i64 { return self.base }
+    @inline(always) @no_suspend pub fn capacity_bytes(self) -> i64 { return self.capacity }
+    @inline(always) @no_suspend pub fn used_bytes(self) -> i64 { return self.offset }
+    @inline(always) @no_suspend pub fn remaining_bytes(self) -> i64 { return self.capacity - self.offset }
+    @inline(always) @no_suspend pub fn peak_bytes(self) -> i64 { return self.peak }
+    @inline(always) @no_suspend pub fn alloc_count_total(self) -> u64 { return self.alloc_count }
+    @inline(always) @no_suspend pub fn generation_id(self) -> u64 { return self.generation }
+    @inline(always) @no_suspend pub fn is_alive(self) -> bool { return self.alive }
+}

@@ -1,0 +1,48 @@
+// Keep local manager registration, owner checks and lane fairness in the
+// same code path as TaskMgr.local. Native code owns the mailbox and poll.
+package rt.sched.shard
+
+extern "C" fn kova_vthread_pump_until(manager: i64, limit: i64, deadline: u64) -> i64
+extern "C" fn keel_vthread_active(manager: i64) -> i64
+
+const TPC_IDLE_MIN_NS: i64 = 25000
+const TPC_IDLE_MAX_NS: i64 = 1000000
+
+@thread_local
+let mut tpc_idle_wait_ns: i64 = 0
+
+/// Bounded exponential backoff between 25us and 1ms for active shards that
+/// temporarily produce no runnable step. Resets to 0 on any progress or idle.
+@pure
+@no_alloc
+@no_suspend
+pub fn next_idle_wait_ns(prev_ns: i64) -> i64 {
+    if prev_ns <= 0 { return TPC_IDLE_MIN_NS }
+    if prev_ns >= TPC_IDLE_MAX_NS { return TPC_IDLE_MAX_NS }
+    let doubled = prev_ns * 2
+    return if doubled < TPC_IDLE_MAX_NS { doubled } else { TPC_IDLE_MAX_NS }
+}
+
+// Zero requests an immediate I/O turn. A negative result means no tasks.
+@export("kova_tpc_pump")
+fn pump(manager: i64, deadline: u64, integrated: bool) -> i64 {
+    unsafe {
+        let steps = kova_vthread_pump_until(manager, 32, deadline)
+        if steps < 0 {
+            tpc_idle_wait_ns = 0
+            return -2
+        }
+        if steps != 0 {
+            tpc_idle_wait_ns = 0
+            return 0
+        }
+        if keel_vthread_active(manager) == 0 {
+            tpc_idle_wait_ns = 0
+            return -1
+        }
+        if integrated { return 50000000 }
+        let wait_ns = next_idle_wait_ns(tpc_idle_wait_ns)
+        tpc_idle_wait_ns = wait_ns
+        return wait_ns
+    }
+}

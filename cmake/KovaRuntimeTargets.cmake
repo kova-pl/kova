@@ -16,7 +16,9 @@ set(_keel_wasm_task_sources runtime/native/rt_task_local.c)
 set(_keel_wasm_loader_source runtime/native/rt_wasm_loader.c)
 
 # The published runtime provides the native core ABI through kova_rt_core.
-set(_kova_native_micro_sources ${_keel_wasm_micro_sources} runtime/native/rt_perf_counters.c runtime/native/rt_mem_caller.c)
+set(_kova_native_micro_sources ${_keel_wasm_micro_sources}
+    runtime/native/rt_mem_alloc_system.c
+    runtime/native/rt_perf_counters.c runtime/native/rt_mem_caller.c)
 set(_kova_native_collections_sources ${_keel_wasm_collections_sources})
 set(_kova_native_bytes_sources ${_keel_wasm_bytes_sources})
 set(_kova_native_core_roots
@@ -280,6 +282,8 @@ else()
 set(_keel_runtime_link_scope PUBLIC)
 add_library(kova_rt_core_objects OBJECT
     runtime/core/cpu_features.c
+    runtime/native/rt_lightlock.c
+    runtime/native/rt_memops_simd.c
     ${_kova_native_micro_sources}
     ${_keel_wasm_task_sources}
     ${_kova_native_collections_sources}
@@ -307,17 +311,26 @@ endforeach()
 add_library(kova_rt_sys_objects OBJECT
     runtime/native/keel_rt.c
     runtime/native/rt_core_pal.c
+    runtime/native/rt_math_pal.c
     runtime/native/rt_stackless_pal.c
     runtime/native/rt_stackless_core.c
     runtime/native/rt_stackless_park.c
+    runtime/native/rt_execution_facts.c
     runtime/native/rt_heartbeat.c
     runtime/native/rt_carrier.c
     runtime/native/rt_obs_log_pal.c
     runtime/native/rt_sched.c
+    runtime/native/rt_sched_worker.c
+    runtime/native/rt_sched_local.c
+    runtime/native/rt_sched_obs.c
+    runtime/native/rt_sched_dispatch.c
+    runtime/native/rt_sched_extensions.c
+    runtime/native/rt_execution_facts.c
     runtime/native/rt_io.c
     runtime/native/kova_pal_io.c
     runtime/native/kova_pal_net.c
     runtime/native/rt_tls_dyn.c
+    runtime/native/rt_tls_schannel.c
     runtime/native/rt_tls_sansio.c
     ${_keel_http_sources}
     runtime/native/rt_tls_os_roots.c
@@ -342,6 +355,38 @@ add_library(kova_rt_sys_objects OBJECT
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
+# The shared and sanitizer builds snapshot this source list. Discover only
+# required providers before either snapshot, and keep Android in sync.
+set(_rt053_s2 run_budget)
+set(_rt053_s3 resource resource_ledger task_sidecar reclaim)
+set(_rt053_s4 sched_credit)
+set(_rt053_s5 sched_fair completion_inbox)
+set(_rt053_s6 completion completion_pool)
+set(_rt053_s7 sched_precise)
+set(_rt053_s8 latency)
+foreach(provider IN LISTS _rt053_s2 _rt053_s3 _rt053_s4 _rt053_s5 _rt053_s6 _rt053_s7 _rt053_s8)
+    target_sources(kova_rt_sys_objects PRIVATE "runtime/native/rt_${provider}.c")
+    list(APPEND _rt053_providers "${provider}")
+endforeach()
+if(KOVA_RT053_TEST_HOOKS)
+    target_compile_definitions(kova_rt_sys_objects PRIVATE KOVA_RT_TEST_HOOKS=1)
+endif()
+
+# Each VT provider replaces its own defaults. Track exact filenames so a
+# newly added provider triggers reconfiguration without picking up scratch C.
+foreach(provider IN ITEMS mail idle tpc policy sysmon)
+    file(GLOB provider_source CONFIGURE_DEPENDS "runtime/native/rt_sched_${provider}.c")
+    if(provider_source)
+        target_sources(kova_rt_sys_objects PRIVATE ${provider_source})
+        string(TOUPPER "${provider}" provider_id)
+        set_property(SOURCE runtime/native/rt_sched_extensions.c APPEND PROPERTY
+            COMPILE_DEFINITIONS "KOVA_SCHED_${provider_id}=1")
+    endif()
+endforeach()
+file(GLOB _kova_vt_helpers CONFIGURE_DEPENDS
+    "runtime/native/rt_tpc_affinity.c" "runtime/native/rt_sched_compensate.c")
+target_sources(kova_rt_sys_objects PRIVATE ${_kova_vt_helpers})
+
 include(cmake/KovaNativeCompress.cmake)
 kova_setup_native_compress()
 set(_kova_blake3_core_sources
@@ -491,9 +536,48 @@ add_library(kova_rt_c_core STATIC $<TARGET_OBJECTS:kova_rt_core_objects>)
 add_library(kova_rt_sys STATIC $<TARGET_OBJECTS:kova_rt_sys_objects>)
 set_target_properties(kova_rt_compact_objects kova_rt_core_objects kova_rt_sys_objects
     kova_rt_compact kova_rt_c_core kova_rt_sys PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# Embedded LLD links generated executables directly, without the compiler
+# driver's builtins archive. Generate inline atomics for the Linux arm64
+# runtime archives that those executables consume.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(_keel_rt_atomic_flags -mno-outline-atomics)
+endif()
+# Optional pluggable mimalloc PAL archive. Linked ahead of libkova_rt.a when
+# --allocator=mimalloc is selected (or auto on Linux Static-Musl non-size builds).
+# Never define MI_MALLOC_OVERRIDE because src/alloc-override.c checks #if defined().
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mimalloc/src/static.c")
+    add_library(kova_rt_alloc_mimalloc STATIC
+        runtime/native/rt_mem_alloc_mimalloc.c
+        third_party/mimalloc/src/static.c)
+    target_include_directories(kova_rt_alloc_mimalloc PRIVATE
+        runtime/abi/include
+        runtime/native
+        third_party/mimalloc/include)
+    target_compile_definitions(kova_rt_alloc_mimalloc PRIVATE
+        MI_OVERRIDE=0 MI_OSX_ZONE=0 MI_SECURE=0 MI_DEBUG=0 MI_PADDING=0)
+    set_target_properties(kova_rt_alloc_mimalloc PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(MSVC)
+        target_compile_options(kova_rt_alloc_mimalloc PRIVATE /Gy /utf-8 "$<$<NOT:$<CONFIG:Debug>>:/O2>" /U MI_MALLOC_OVERRIDE)
+        target_compile_definitions(kova_rt_alloc_mimalloc PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    else()
+        target_compile_options(kova_rt_alloc_mimalloc PRIVATE
+            -O2 -UMI_MALLOC_OVERRIDE -ffunction-sections -fdata-sections -fvisibility=hidden
+            -fexceptions ${_keel_rt_atomic_flags})
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_compile_definitions(kova_rt_alloc_mimalloc PRIVATE _GNU_SOURCE)
+        endif()
+        if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+            target_compile_options(kova_rt_alloc_mimalloc PRIVATE "-mmacosx-version-min=14.0")
+        endif()
+    endif()
+    set_property(SOURCE third_party/mimalloc/src/static.c APPEND PROPERTY
+        COMPILE_OPTIONS "$<$<NOT:$<C_COMPILER_ID:MSVC>>:-w>")
+endif()
 # Only the optional recorder member references the safepoint adapter.
 # The off-mode linker leaves both members (including TLS) in the archive.
-set(kova_obs_sources runtime/native/kova_obs_ring.c runtime/native/kova_obs_safepoint.c)
+set(kova_obs_sources runtime/native/kova_obs_ring.c runtime/native/kova_obs_safepoint.c
+    runtime/native/kova_obs_drain.c runtime/native/kova_obs_clock.c
+    runtime/native/kova_obs_export_clock.c)
 add_library(kova_rt STATIC
     ${kova_obs_sources}
     $<TARGET_OBJECTS:kova_rt_core_objects>
@@ -574,12 +658,6 @@ endif()
 foreach(runtime_archive IN ITEMS kova_rt_c_core kova_rt_sys kova_rt)
     target_include_directories(${runtime_archive} PUBLIC runtime/abi/include)
 endforeach()
-# Embedded LLD links generated executables directly, without the compiler
-# driver's builtins archive. Generate inline atomics for the Linux arm64
-# runtime archives that those executables consume.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    set(_keel_rt_atomic_flags -mno-outline-atomics)
-endif()
 foreach(runtime_objects IN ITEMS kova_rt_core_objects kova_rt_sys_objects kova_rt_compact_objects)
     target_include_directories(${runtime_objects} PRIVATE runtime/abi/include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -639,7 +717,7 @@ if(WIN32)
 endif()
 
 if(WIN32)
-    set(_keel_rt_system_libraries ws2_32 bcrypt synchronization advapi32 crypt32 user32)
+    set(_keel_rt_system_libraries ws2_32 secur32 crypt32 bcrypt synchronization advapi32 user32)
     if(TARGET kova_crypto_rt)
         target_link_libraries(kova_crypto_rt INTERFACE crypt32 user32 advapi32)
     endif()
@@ -697,3 +775,11 @@ function(kova_enable_csprng_fault_test target)
     target_sources(${target} PRIVATE $<TARGET_OBJECTS:kova_rt_os_crypto_fault_test_objects>)
     target_compile_definitions(${target} PRIVATE KEEL_CSPRNG_FAULT_INJECTION=1)
 endfunction()
+
+# Stage-1 remains linked against the normal archive. Only final application
+# links should use the selected variant through kova_rt_selected_core.
+set(KOVA_PGO_RUNTIME "normal" CACHE STRING "Application core archive (normal, train or use)")
+set_property(CACHE KOVA_PGO_RUNTIME PROPERTY STRINGS normal train use)
+set(KOVA_PGO_RUNTIME_PROFILE "" CACHE FILEPATH "Complete v2 profile for the use archive")
+set(KOVA_PGO_RUNTIME_MODULES "" CACHE STRING "Optional runtime member subset for development")
+option(KOVA_PGO_REQUIRE_RUNTIME "Reject partial runtime PGO coverage" OFF)

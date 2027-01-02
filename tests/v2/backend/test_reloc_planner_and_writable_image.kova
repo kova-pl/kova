@@ -1,0 +1,228 @@
+package tests.v2.backend.reloc_planner_and_writable_image
+
+import stage1.v2.backend.atom_graph.{
+    AG2_TARGET_LINUX_X86_64, AG2_TARGET_MACOS_ARM64, AG2_TARGET_WINDOWS_X86_64,
+    AtomGraph, AtomId, AtomKind, Digest256, RelocKind, SymbolBinding,
+    SymbolVisibility, read_u32_le, read_u64_le,
+}
+import stage1.v2.backend.reloc_planner.{
+    ARM64_ISLAND_BR_X16, ARM64_ISLAND_LDR_X16_8, ExternalSymAddr,
+    SEC_PERM_EXEC, SEC_PERM_READ, SEC_PERM_WRITE, PlannerConfig, RelocPlanError,
+    check_arm64_adrp_range, check_arm64_b26_range, check_x64_rel32_range,
+    plan_layout_and_relocs,
+}
+import std.collections.{Vec}
+
+fn dzero() -> Digest256 { return Digest256.zero() }
+
+fn push_u32(mut v: Vec[u8], w: u32) -> void {
+    v.push((w & 0xff) as u8)
+    v.push(((w >> 8) & 0xff) as u8)
+    v.push(((w >> 16) & 0xff) as u8)
+    v.push(((w >> 24) & 0xff) as u8)
+}
+
+@test("ARM64 far Call26 (>128 MiB) synthesizes deduplicated branch islands")
+fn test_arm64_branch_island_and_dedup() -> void {
+    let mut g = AtomGraph.new(AG2_TARGET_MACOS_ARM64, dzero(), dzero(), dzero())
+    let mut code: Vec[u8] = Vec.new()
+    push_u32(code, 0x94000000) // bl far_fn
+    push_u32(code, 0x94000000) // bl far_fn -> shares SAME island
+    push_u32(code, 0x14000000) // b far_fn2 -> distinct island
+    push_u32(code, 0xd65f03c0) // ret
+    let _ = g.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, code.as_slice())
+    let _ = g.add_symbol(1, "entry", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 16, dzero(), 0)
+    let _ = g.add_symbol(2, "far_fn", SymbolBinding.External, SymbolVisibility.Default, AtomId.none(), 0, 0, dzero(), 0)
+    let _ = g.add_symbol(3, "far_fn2", SymbolBinding.External, SymbolVisibility.Default, AtomId.none(), 0, 0, dzero(), 0)
+    let _ = g.add_relocation(AtomId { raw: 1 }, 0, 2, RelocKind.Call26, 0, 0)
+    let _ = g.add_relocation(AtomId { raw: 1 }, 4, 2, RelocKind.Call26, 0, 0)
+    let _ = g.add_relocation(AtomId { raw: 1 }, 8, 3, RelocKind.Jump26, 0, 0)
+    g.entry_symbol_id = 1
+
+    let base: u64 = 0x10000000
+    let far1: u64 = 0x30001000
+    let far2: u64 = 0x40002000
+    let exts: [2]ExternalSymAddr = [
+        ExternalSymAddr { sym_id: 2, addr: far1 },
+        ExternalSymAddr { sym_id: 3, addr: far2 },
+    ]
+
+    let mut cfg_no_island = PlannerConfig.default_16k(base)
+    cfg_no_island.allow_branch_islands = false
+    match plan_layout_and_relocs(g, exts.as_slice(), cfg_no_island) {
+        Err(e) => assert(e == RelocPlanError.BranchOutOfRange),
+        Ok(_) => assert_msg(false, "expected BranchOutOfRange"),
+    }
+
+    let plan = plan_layout_and_relocs(g, exts.as_slice(), PlannerConfig.default_16k(base)) catch e {
+        assert_msg(false, e.message()); return
+    }
+    assert_eq(plan.islands.len(), 2)
+    assert_eq(plan.patches[0].island_id, plan.patches[1].island_id)
+    assert(plan.patches[2].island_id != plan.patches[0].island_id)
+    assert_eq(read_u32_le(plan.stub_bytes.as_slice(), 0) catch { 0 }, ARM64_ISLAND_LDR_X16_8)
+    assert_eq(read_u32_le(plan.stub_bytes.as_slice(), 4) catch { 0 }, ARM64_ISLAND_BR_X16)
+    assert_eq(read_u64_le(plan.stub_bytes.as_slice(), 8) catch { 0 }, far1)
+    assert_eq(read_u64_le(plan.stub_bytes.as_slice(), 24) catch { 0 }, far2)
+}
+
+@test("ARM64 ADRP, PageOff12, GotLoad/GotLo12, opcode/pair checks, and separate RX + RW layout")
+fn test_arm64_adrp_got_and_writable_image() -> void {
+    let mut g = AtomGraph.new(AG2_TARGET_MACOS_ARM64, dzero(), dzero(), dzero())
+    let mut code: Vec[u8] = Vec.new()
+    push_u32(code, 0x90000000) // adrp x0, g_data
+    push_u32(code, 0x91000000) // add x0, x0, :lo12:g_data
+    push_u32(code, 0x90000010) // adrp x16, :got:ext_sym
+    push_u32(code, 0xf9400210) // ldr x16, [x16, :got_lo12:ext_sym]
+    let _ = g.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, code.as_slice())
+    let ro: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+    let _ = g.add_atom_bytes(AtomId { raw: 2 }, AtomKind.Rodata, 8, 0, ro.as_slice())
+    let mut data: Vec[u8] = Vec.new()
+    for _ in 0..8 { data.push(0) }
+    let _ = g.add_atom_bytes(AtomId { raw: 3 }, AtomKind.Data, 8, 0, data.as_slice())
+    let _ = g.add_bss_atom(AtomId { raw: 4 }, 64, 0, 256)
+
+    let _ = g.add_symbol(1, "main", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 16, dzero(), 0)
+    let _ = g.add_symbol(2, "g_data", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 3 }, 0, 8, dzero(), 0)
+    let _ = g.add_symbol(3, "ext_sym", SymbolBinding.External, SymbolVisibility.Default, AtomId.none(), 0, 0, dzero(), 0)
+
+    let _ = g.add_relocation(AtomId { raw: 1 }, 0, 2, RelocKind.AdrpPage21, 0, 1)
+    let _ = g.add_relocation(AtomId { raw: 1 }, 4, 2, RelocKind.AddPageOff12, 0, 1)
+    let _ = g.add_relocation(AtomId { raw: 1 }, 8, 3, RelocKind.GotLoad, 0, 2)
+    let _ = g.add_relocation(AtomId { raw: 1 }, 12, 3, RelocKind.GotLo12, 0, 2)
+    let _ = g.add_relocation(AtomId { raw: 3 }, 0, 3, RelocKind.Abs64, 8, 0)
+    g.entry_symbol_id = 1
+
+    let ext_addr: u64 = 0x500000000
+    let exts: [1]ExternalSymAddr = [ExternalSymAddr { sym_id: 3, addr: ext_addr }]
+    let mut cfg = PlannerConfig.default_16k(0x100000000)
+    cfg.function_slot_count = 16
+    let plan = plan_layout_and_relocs(g, exts.as_slice(), cfg) catch e { assert_msg(false, e.message()); return }
+
+    let wimg = plan.writable_image
+    assert(wimg.is_wx_clean())
+    assert_eq(wimg.rx_text_prot, SEC_PERM_READ | SEC_PERM_EXEC)
+    assert_eq(wimg.rw_data_prot, SEC_PERM_READ | SEC_PERM_WRITE)
+    assert_eq(wimg.rw_slot_prot, SEC_PERM_READ | SEC_PERM_WRITE)
+    assert_eq(wimg.rw_slot_count, 16)
+    assert_eq(wimg.rw_slot_size, 128)
+    assert_eq(read_u64_le(plan.got_bytes.as_slice(), 0) catch { 0 }, ext_addr)
+    assert_eq(read_u64_le(plan.data_bytes.as_slice(), 0) catch { 0 }, ext_addr + 8)
+
+    assert(check_arm64_adrp_range(0x100000000, 0x100000000 + 0xfffff000))
+    assert(!check_arm64_adrp_range(0x100000000, 0x100000000 + 0x100000000))
+    assert(check_arm64_b26_range(0x10000000, 0x10000000 + 134217724) catch { false })
+    assert(!(check_arm64_b26_range(0x10000000, 0x10000000 + 134217728) catch { true }))
+
+    // [R1 #6] Invalid opcode for Call26 rejected
+    let mut bad_op = AtomGraph.new(AG2_TARGET_MACOS_ARM64, dzero(), dzero(), dzero())
+    let mut nop_code: Vec[u8] = Vec.new()
+    push_u32(nop_code, 0xd503201f) // NOP, NOT BL!
+    let _ = bad_op.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, nop_code.as_slice())
+    let _ = bad_op.add_symbol(1, "f", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 4, dzero(), 0)
+    let _ = bad_op.add_relocation(AtomId { raw: 1 }, 0, 1, RelocKind.Call26, 0, 0)
+    let empty_exts: Vec[ExternalSymAddr] = Vec.new()
+    match plan_layout_and_relocs(bad_op, empty_exts.as_slice(), PlannerConfig.default_16k(0x100000000)) {
+        Err(e) => assert(e == RelocPlanError.InvalidInstruction),
+        Ok(_) => assert_msg(false, "expected InvalidInstruction"),
+    }
+
+    // [R1 #6] Mismatched pair_id target rejected
+    let mut bad_pair = AtomGraph.new(AG2_TARGET_MACOS_ARM64, dzero(), dzero(), dzero())
+    let _ = bad_pair.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, code.as_slice())
+    let _ = bad_pair.add_symbol(1, "s1", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 16, dzero(), 0)
+    let _ = bad_pair.add_symbol(2, "s2", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 4, 12, dzero(), 0)
+    let _ = bad_pair.add_relocation(AtomId { raw: 1 }, 0, 1, RelocKind.AdrpPage21, 0, 7)
+    let _ = bad_pair.add_relocation(AtomId { raw: 1 }, 4, 2, RelocKind.AddPageOff12, 0, 7)
+    match plan_layout_and_relocs(bad_pair, empty_exts.as_slice(), PlannerConfig.default_16k(0x100000000)) {
+        Err(e) => assert(e == RelocPlanError.PairMismatch),
+        Ok(_) => assert_msg(false, "expected PairMismatch"),
+    }
+}
+
+@test("x86-64 far PcRel32 veneer uses normalized S+A+4 target, rejects non-ctrl far ref, and patches owning buffer")
+fn test_x64_relocs_and_trampoline() -> void {
+    let mut g = AtomGraph.new(AG2_TARGET_LINUX_X86_64, dzero(), dzero(), dzero())
+    let mut code: Vec[u8] = Vec.new()
+    // Offset 0: E8 rel32 (near Rel32)
+    code.push(0xe8); push_u32(code, 0)
+    // Offset 5: E8 disp32 (far ELF PcRel32 with addend -4 -> eff_target = far_va, NOT far_va - 4!)
+    code.push(0xe8); push_u32(code, 0)
+    // Offset 10: E9 disp32 (far Rel32 with addend 0 -> SAME eff_target = far_va -> shares island!)
+    code.push(0xe9); push_u32(code, 0)
+    code.push(0xc3)
+    let _ = g.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, code.as_slice())
+    let mut data: Vec[u8] = Vec.new()
+    for _ in 0..8 { data.push(0) }
+    let _ = g.add_atom_bytes(AtomId { raw: 2 }, AtomKind.Data, 8, 0, data.as_slice())
+    let mut ro: Vec[u8] = Vec.new()
+    for _ in 0..8 { ro.push(0) }
+    let _ = g.add_atom_bytes(AtomId { raw: 3 }, AtomKind.Rodata, 8, 0, ro.as_slice())
+
+    let _ = g.add_symbol(1, "start", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 16, dzero(), 0)
+    let _ = g.add_symbol(2, "near_fn", SymbolBinding.External, SymbolVisibility.Default, AtomId.none(), 0, 0, dzero(), 0)
+    let _ = g.add_symbol(3, "far_x64", SymbolBinding.External, SymbolVisibility.Default, AtomId.none(), 0, 0, dzero(), 0)
+
+    let _ = g.add_relocation(AtomId { raw: 1 }, 1, 2, RelocKind.Rel32, 0, 0)
+    let _ = g.add_relocation(AtomId { raw: 1 }, 6, 3, RelocKind.PcRel32, -4, 0)
+    let _ = g.add_relocation(AtomId { raw: 1 }, 11, 3, RelocKind.Rel32, 0, 0)
+    // [R1 #6] Patch owning Data & Rodata buffers independently!
+    let _ = g.add_relocation(AtomId { raw: 2 }, 0, 1, RelocKind.Addr32Nb, 0, 0)
+    let _ = g.add_relocation(AtomId { raw: 3 }, 0, 2, RelocKind.Abs64, 0, 0)
+
+    let base: u64 = 0x400000
+    let near_va: u64 = 0x401000
+    let far_va: u64 = 0x200000000
+    let exts: [2]ExternalSymAddr = [
+        ExternalSymAddr { sym_id: 2, addr: near_va },
+        ExternalSymAddr { sym_id: 3, addr: far_va },
+    ]
+    let plan = plan_layout_and_relocs(g, exts.as_slice(), PlannerConfig.default_4k(base)) catch e {
+        assert_msg(false, e.message()); return
+    }
+
+    // Rel32 at base+1 -> disp = 0x401000 - 0x400005 = 0xffb
+    assert_eq(read_u32_le(plan.text_bytes.as_slice(), 1) catch { 0 }, 0x00000ffb)
+
+    // [R1 #5] PcRel32(-4) and Rel32(0) to far_va share ONE island whose literal is EXACTLY `far_va`!
+    assert_eq(plan.islands.len(), 1)
+    assert_eq(plan.patches[1].island_id, plan.patches[2].island_id)
+    assert_eq(plan.stub_bytes[0], 0xff)
+    assert_eq(plan.stub_bytes[1], 0x25)
+    assert_eq(read_u64_le(plan.stub_bytes.as_slice(), 6) catch { 0 }, far_va)
+
+    // [R1 #6] Owning buffers patched accurately
+    assert_eq(read_u32_le(plan.data_bytes.as_slice(), 0) catch { 99 }, 0)
+    assert_eq(read_u64_le(plan.rodata_bytes.as_slice(), 0) catch { 0 }, near_va)
+
+    // [R1 #5] Out-of-range non-control-transfer RIP-relative MOV rejected fail-closed!
+    let mut bad_data_ref = AtomGraph.new(AG2_TARGET_LINUX_X86_64, dzero(), dzero(), dzero())
+    let mut mov_code: Vec[u8] = Vec.new()
+    mov_code.push(0x48); mov_code.push(0x8b); mov_code.push(0x05) // mov rax, [rip+disp32]
+    push_u32(mov_code, 0)
+    mov_code.push(0xc3)
+    let _ = bad_data_ref.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Code, 16, 0, mov_code.as_slice())
+    let _ = bad_data_ref.add_symbol(1, "f", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 8, dzero(), 0)
+    let _ = bad_data_ref.add_symbol(2, "far_dat", SymbolBinding.External, SymbolVisibility.Default, AtomId.none(), 0, 0, dzero(), 0)
+    let _ = bad_data_ref.add_relocation(AtomId { raw: 1 }, 3, 2, RelocKind.Rel32, 0, 0)
+    let far_exts: [1]ExternalSymAddr = [ExternalSymAddr { sym_id: 2, addr: 0x200000000 }]
+    match plan_layout_and_relocs(bad_data_ref, far_exts.as_slice(), PlannerConfig.default_4k(base)) {
+        Err(e) => assert(e == RelocPlanError.Rel32OutOfRange),
+        Ok(_) => assert_msg(false, "expected Rel32OutOfRange for non-ctrl RIP-relative ref"),
+    }
+
+    // [R1 #6] GotPcRel inside Data section rejected fail-closed!
+    let mut bad_got = AtomGraph.new(AG2_TARGET_LINUX_X86_64, dzero(), dzero(), dzero())
+    let _ = bad_got.add_atom_bytes(AtomId { raw: 1 }, AtomKind.Data, 8, 0, data.as_slice())
+    let _ = bad_got.add_symbol(1, "d", SymbolBinding.Global, SymbolVisibility.Default, AtomId { raw: 1 }, 0, 8, dzero(), 0)
+    let _ = bad_got.add_relocation(AtomId { raw: 1 }, 0, 1, RelocKind.GotPcRel, 0, 0)
+    let empty_exts: Vec[ExternalSymAddr] = Vec.new()
+    match plan_layout_and_relocs(bad_got, empty_exts.as_slice(), PlannerConfig.default_4k(base)) {
+        Err(e) => assert(e == RelocPlanError.UnsupportedReloc),
+        Ok(_) => assert_msg(false, "expected UnsupportedReloc for GotPcRel in Data"),
+    }
+
+    // Boundary checks
+    assert(check_x64_rel32_range(0x400000, 0x400004 + 2147483647))
+    assert(!check_x64_rel32_range(0x400000, 0x400004 + 2147483648))
+}

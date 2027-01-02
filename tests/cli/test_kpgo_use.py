@@ -1,4 +1,4 @@
-"""Exercise K1 site matching through the native object and IR dump paths."""
+"""Exercise v2 site matching through the native object and IR dump paths."""
 import os
 from pathlib import Path
 import re
@@ -53,9 +53,14 @@ class KpgoUse(unittest.TestCase):
         ir = self.build("--emit-llvm", self.use).read_text()
         body, attrs, choose = function(ir, "choose")
         self.assertIn("hot", attrs)
-        edge = re.search(r"br i1 .*?!prof !(\d+)", body)
-        self.assertIsNotNone(edge)
-        self.assertIn('!' + edge[1] + ' = !{!"branch_weights", i32 94, i32 6}', ir)
+        edges = re.findall(r"br i1 .*?!prof !(\d+)", body)
+        self.assertTrue(any(f'!{edge} = !{{!"branch_weights", i32 94, i32 6}}' in ir
+                            for edge in edges))
+        self.assertIn('!"ProfileSummary"', ir)
+        self.assertIn('!{!"ProfileFormat", !"InstrProf"}', ir)
+        entry = re.match(r"define .* !prof !(\d+)", ir[choose:])[1]
+        self.assertIn(f'!{entry} = !{{!"function_entry_count", i64 100}}', ir)
+        self.assertNotIn("@kpgo_", ir)
         self.assertNotIn("!kova.pgo", ir)
         self.assertNotIn("kova_train_hit", ir)
         _, attrs, mix = function(ir, "mix")
@@ -64,9 +69,10 @@ class KpgoUse(unittest.TestCase):
         self.assertFalse({"hot", "cold"}.intersection(attrs))
         _, attrs, report = function(ir, "Report")
         self.assertIn("cold", attrs)
-        self.assertLess(choose, mix)
-        self.assertLess(mix, refill)
-        self.assertLess(refill, report)
+        # Placement happens at link time. Lowering preserves CBPIR definitions.
+        self.assertLess(refill, choose)
+        self.assertLess(choose, report)
+        self.assertLess(report, mix)
 
         # Existing static trap hints and runtime declarations may be cold.
         plain = self.build("--emit-llvm").read_text()
@@ -115,7 +121,8 @@ class KpgoUse(unittest.TestCase):
         self.train()
         self.invoke(self.build(self.use))
         data = self.profile.read_bytes()
-        for invalid in (b"", b"KPGO", data[:-1], data[:-1] + b"!"):
+        v1 = b"KPGO\x01\x00\x40\x00" + data[8:]
+        for invalid in (b"", b"KPGO", v1, data[:-1], data[:-1] + bytes([data[-1] ^ 1])):
             self.profile.write_bytes(invalid)
             self.build(self.use, ok=False)
 

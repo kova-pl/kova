@@ -28,6 +28,93 @@ extern "C" fn keel_rt_host_spawn_background(path: String, argv: i64, envp: i64) 
 extern "C" fn keel_rt_host_executable_access(path: String) -> i32
 extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
 
+
+/// Move-only RAII wrapper for a host directory handle (`keel_rt_host_dir_open` /
+/// `keel_rt_host_dir_close`). Automatically closes the handle on `Drop`.
+@unique
+pub struct HostDir {
+    handle: i64,
+}
+
+impl HostDir {
+    pub fn open(path: String) -> Option[HostDir] {
+        if path == "" { return None }
+        let handle = unsafe { keel_rt_host_dir_open(path) }
+        if handle == 0 { return None }
+        return Some(HostDir { handle: handle })
+    }
+
+    pub fn exists(path: String) -> bool {
+        let Some(_dir) = HostDir.open(path) else { return false }
+        return true
+    }
+
+    pub fn raw_handle(self) -> i64 {
+        return self.handle
+    }
+
+    /// Consuming fallible close for callers that want explicit close sequencing.
+    pub fn finish(move self) -> Result[void, String] {
+        let HostDir { handle } = move self
+        if handle != 0 {
+            unsafe { keel_rt_host_dir_close(handle) }
+        }
+        return Ok(void)
+    }
+}
+
+impl Drop for HostDir {
+    fn drop(move self) -> void {
+        let HostDir { handle } = move self
+        if handle != 0 {
+            unsafe { keel_rt_host_dir_close(handle) }
+        }
+    }
+}
+
+/// Move-only RAII wrapper for a host OS filesystem/file capability handle
+/// (`keel_fs_os_open` / `keel_fs_os_destroy`). Automatically releases on `Drop`.
+@unique
+pub struct HostFile {
+    handle: i64,
+}
+
+impl HostFile {
+    pub fn open(root: String) -> Option[HostFile] {
+        if root == "" { return None }
+        let handle = unsafe { keel_fs_os_open(root) }
+        if handle == 0 { return None }
+        return Some(HostFile { handle: handle })
+    }
+
+    pub fn exists(root: String) -> bool {
+        let Some(_fs) = HostFile.open(root) else { return false }
+        return true
+    }
+
+    pub fn raw_handle(self) -> i64 {
+        return self.handle
+    }
+
+    /// Consuming fallible close for callers that want explicit close sequencing.
+    pub fn finish(move self) -> Result[void, String] {
+        let HostFile { handle } = move self
+        if handle != 0 {
+            unsafe { keel_fs_os_destroy(handle) }
+        }
+        return Ok(void)
+    }
+}
+
+impl Drop for HostFile {
+    fn drop(move self) -> void {
+        let HostFile { handle } = move self
+        if handle != 0 {
+            unsafe { keel_fs_os_destroy(handle) }
+        }
+    }
+}
+
 pub fn standard_input_path(path: String) -> bool {
     return str_eq(path, "-") || str_eq(path, "<stdin>") || str_eq(path, "/dev/stdin") ||
         str_eq(path, "/dev/fd/0") || str_eq(path, "/proc/self/fd/0")
@@ -60,10 +147,56 @@ fn hps_absolute_path(path: String) -> bool {
     return str_starts_with(path, "/")
 }
 
+fn hps_ascii_lower_byte(ch: i64) -> i64 {
+    return if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn hps_has_drive_prefix(path: String) -> bool {
+    if str_len(path) < 2 || str_at(path, 1) != 58 { return false }
+    let ch = hps_ascii_lower_byte(str_at(path, 0))
+    return ch >= 97 && ch <= 122
+}
+
+fn hps_ends_with_ignore_ascii_case(text: String, suffix: String) -> bool {
+    let tlen = str_len(text)
+    let slen = str_len(suffix)
+    if slen == 0 { return true }
+    if tlen < slen { return false }
+    let start = tlen - slen
+    let mut i: i64 = 0
+    while i < slen {
+        if hps_ascii_lower_byte(str_at(text, start + i)) != hps_ascii_lower_byte(str_at(suffix, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn hps_absolute_for(path: String, cwd: String, windows: bool) -> String {
+    let normalized = if windows { replace_all(path, "\\", "/") } else { path }
+    let is_abs = if windows { has_drive_root(normalized) || str_starts_with(normalized, "//") } else { str_starts_with(normalized, "/") }
+    if is_abs { return normalized }
+    let base = if windows { replace_all(cwd, "\\", "/") } else { cwd }
+    if windows && hps_has_drive_prefix(normalized) {
+        if has_drive_root(base) && hps_ascii_lower_byte(str_at(base, 0)) == hps_ascii_lower_byte(str_at(normalized, 0)) {
+            let rel = str_slice(normalized, 2, str_len(normalized))
+            return if rel == "" { base } else { host_path_join(base, rel) }
+        }
+        return normalized
+    }
+    if windows && str_starts_with(normalized, "/") && !str_starts_with(normalized, "//") && has_drive_root(base) {
+        return str_slice(base, 0, 2) + normalized
+    }
+    if base == "" { return normalized }
+    if normalized == "" { return base }
+    return host_path_join(base, normalized)
+}
+
 fn hps_absolute(path: String) -> String {
-    let path = hps_path(path)
-    if hps_absolute_path(path) { return path }
-    return host_path_join(hps_real("."), path)
+    let normalized = hps_path(path)
+    if hps_absolute_path(normalized) { return normalized }
+    return hps_absolute_for(normalized, hps_real("."), host_os() == "windows")
 }
 
 // Resolve symlinks in the existing prefix of a path. Overlay entries and
@@ -144,7 +277,11 @@ pub fn host_valid_test_seed(seed: String) -> i64 {
     return if hps_unsigned(seed).is_some() { 1 } else { 0 }
 }
 
-struct HpsEnvironment { name: String, value: String, }
+pub struct HpsEnvironment { pub name: String, pub value: String, }
+
+pub fn hps_env_pair_valid(name: String, value: String) -> bool {
+    return name != "" && !hps_has_nul(name) && !build_text_contains(name, "=") && !hps_has_nul(value)
+}
 
 fn hps_c_string(text: String, storage: DomainVec[i64]) -> i64 {
     let buffer = buf_new()
@@ -225,7 +362,7 @@ fn hps_run(path: String, cwd: String, args: DomainVec[String], env: DomainVec[Hp
     return hps_start(path, cwd, args, env, false, false)
 }
 
-fn hps_start(path: String, cwd: String, args: DomainVec[String], env: DomainVec[HpsEnvironment], background: bool, quiet: bool) -> i64 {
+pub fn hps_start(path: String, cwd: String, args: DomainVec[String], env: DomainVec[HpsEnvironment], background: bool, quiet: bool) -> i64 {
     if path == "" || hps_has_nul(path) || hps_has_nul(cwd) { return -1 }
     let program = hps_absolute(path)
     let storage = DomainVec[i64].new()
@@ -246,7 +383,7 @@ fn hps_start(path: String, cwd: String, args: DomainVec[String], env: DomainVec[
         unsafe { ptr_store[i64](argv, i + 1, hps_c_string(text, storage)) }
         i += 1
     }
-    for pair in env { if hps_has_nul(pair.value) { return -1 } }
+    for pair in env { if !hps_env_pair_valid(pair.name, pair.value) { return -1 } }
     let envp = hps_child_env(env, storage)
     if envp == 0 { return -1 }
     defer { unsafe { free(envp) } }
@@ -360,12 +497,18 @@ fn hps_search_dirs(list: String, tools: bool) -> DomainVec[String] {
 
 fn hps_compiler_path(compiler: String) -> String {
     if compiler == "" { return "" }
-    if str_len(host_path_basename(compiler)) < str_len(compiler) { return hps_canonical(compiler) }
+    if str_len(host_path_basename(compiler)) < str_len(compiler) {
+        let suffix = host_executable_suffix()
+        if suffix != "" && !hps_ends_with_ignore_ascii_case(compiler, suffix) && hps_executable(compiler) == "" {
+            let with_suffix = hps_executable(compiler + suffix)
+            if with_suffix != "" { return with_suffix }
+        }
+        return hps_canonical(compiler)
+    }
     let dirs = hps_search_dirs(unsafe { keel_env_get("PATH") }, false)
     defer dirs.drop()
     for dir in dirs {
-        let from = if dir == "" { "." } else { dir }
-        let found = hps_executable(host_path_join(from, compiler))
+        let found = hps_tool_in(dir, compiler)
         if found != "" { return found }
     }
     return hps_canonical(compiler)
@@ -382,12 +525,18 @@ fn hps_safe_tool(tool: String) -> bool {
     return i > 0
 }
 
-fn hps_tool_in(directory: String, name: String) -> String {
+pub fn hps_tool_in_with_suffix(directory: String, name: String, suffix: String) -> String {
     let directory = if directory == "" { "." } else { directory }
-    let suffix = host_executable_suffix()
     let candidate = host_path_join(directory, name)
+    if suffix == "" || hps_ends_with_ignore_ascii_case(name, suffix) {
+        return hps_executable(candidate)
+    }
     let found = hps_executable(candidate + suffix)
-    return if found == "" && suffix != "" { hps_executable(candidate) } else { found }
+    return if found == "" { hps_executable(candidate) } else { found }
+}
+
+fn hps_tool_in(directory: String, name: String) -> String {
+    return hps_tool_in_with_suffix(directory, name, host_executable_suffix())
 }
 
 pub fn host_find_external_tool(tool: String, compiler: String) -> String {
@@ -514,6 +663,175 @@ pub fn driver_tool_read(path: String) -> Result[String, String] {
     let text = unsafe { keel_fs_os_read_string(fs, host_path_basename(path), 9223372036854775807) }
     if unsafe { keel_fs_os_last_err() } != 0 { return Err("cannot read `" + path + "`") }
     return Ok(text)
+}
+
+extern "C" fn keel_fs_os_snapshot(fs: i64, name: String) -> usize
+extern "C" fn keel_fs_os_snapshot_drop(address: usize)
+extern "C" fn keel_fs_os_snapshot_field(address: usize, field: i32) -> i64
+extern "C" fn keel_fs_os_kind_status(fs: i64, path: String) -> i32
+extern "C" fn keel_fs_os_create_atomic(fs: i64, name: String, content: String, snapshot_out: usize) -> i32
+extern "C" fn keel_fs_os_remove_checked(fs: i64, name: String, address: usize, expected: String) -> i32
+extern "C" fn keel_fs_os_remove_checked_report(fs: i64, name: String, address: usize, expected: String,
+    quarantine_out: usize, quarantine_cap: usize) -> i32
+extern "C" fn keel_fs_os_publish_staged(fs: i64, stage_name: String, target_name: String,
+    stage_snap: usize, target_snap: usize, expected_before: String, expected_after: String) -> i32
+extern "C" fn keel_fs_os_replace_checked(fs: i64, name: String, address: usize, before: String, after: String) -> i32
+extern "C" fn keel_fs_os_exists(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_cache_lock(fs: i64, path: String, exclusive: i64) -> i64
+extern "C" fn keel_fs_os_sync_parent_durable(fs: i64, path: String) -> i32
+extern "C" fn keel_rt_host_unlock_file(lock: i64)
+extern "C" fn keel_remove_file(path: String) -> i64
+extern "C" fn keel_buf_new() -> i64
+extern "C" fn keel_buf_push_byte(buf: i64, value: i64)
+extern "C" fn keel_buf_take_text_value(buf: i64) -> i64
+extern "C" fn keel_buf_free(buf: i64)
+
+pub struct DriverRemoveResult {
+    pub status: i32,
+    pub quarantine: String,
+}
+
+pub fn driver_tool_remove_checked_report(path: String, address: usize, expected: String) -> DriverRemoveResult {
+    let parent = host_path_dirname(path)
+    let fs = unsafe { keel_fs_os_open(parent) }
+    if fs == 0 { return DriverRemoveResult { status: 2, quarantine: "" } }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let qbuf = unsafe { calloc(1, 256) }
+    if qbuf == 0 { return DriverRemoveResult { status: 2, quarantine: "" } }
+    defer { unsafe { free(qbuf) } }
+    let status = unsafe {
+        keel_fs_os_remove_checked_report(fs, host_path_basename(path), address, expected,
+            builtin.lossy_to[usize](qbuf), 256)
+    }
+    let mut quarantine = ""
+    let first = unsafe { ptr_load[u8](builtin.lossy_to[usize](qbuf), 0) }
+    if first != 0 {
+        let out = unsafe { keel_buf_new() }
+        if out != 0 {
+            let mut i: i64 = 0
+            while i < 255 {
+                let b = unsafe { ptr_load[u8](builtin.lossy_to[usize](qbuf), i) }
+                if b == 0 { break }
+                unsafe { keel_buf_push_byte(out, builtin.to[i64](b)) }
+                i += 1
+            }
+            quarantine = host_path_join(parent, unsafe { ptr_load[String](builtin.lossy_to[usize](keel_buf_take_text_value(out)), 0) })
+            unsafe { keel_buf_free(out) }
+        }
+    }
+    return DriverRemoveResult { status: status, quarantine: quarantine }
+}
+
+pub fn driver_tool_publish_staged(stage_path: String, target_path: String,
+    stage_snap: usize, target_snap: usize, expected_before: String, expected_after: String) -> i32 {
+    let parent = host_path_dirname(target_path)
+    let fs = unsafe { keel_fs_os_open(parent) }
+    if fs == 0 { return 2 }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return unsafe {
+        keel_fs_os_publish_staged(fs, host_path_basename(stage_path), host_path_basename(target_path),
+            stage_snap, target_snap, expected_before, expected_after)
+    }
+}
+
+pub fn driver_tool_lock(path: String, exclusive: bool) -> i64 {
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
+    if fs == 0 { return 0 }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return unsafe { keel_fs_os_cache_lock(fs, host_path_basename(path), if exclusive { 1 } else { 0 }) }
+}
+
+pub fn driver_tool_unlock(handle: i64) {
+    if handle != 0 { unsafe { keel_rt_host_unlock_file(handle) } }
+}
+
+pub fn driver_tool_sync_parent(path: String) -> i32 {
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
+    if fs == 0 { return 2 }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return unsafe { keel_fs_os_sync_parent_durable(fs, host_path_basename(path)) }
+}
+
+pub fn driver_tool_snapshot_identity(address: usize) -> String {
+    if address == 0 { return "" }
+    let dev = unsafe { keel_fs_os_snapshot_field(address, 0) }
+    let ino = unsafe { keel_fs_os_snapshot_field(address, 1) }
+    let size = unsafe { keel_fs_os_snapshot_field(address, 2) }
+    let mtime = unsafe { keel_fs_os_snapshot_field(address, 3) }
+    let mode = unsafe { keel_fs_os_snapshot_field(address, 4) }
+    if dev < 0 || ino < 0 || size < 0 || mode < 0 { return "" }
+    return f"{dev}:{ino}:{size}:{mtime}:{mode}"
+}
+
+pub struct DriverCreateResult {
+    pub status: i32,
+    pub snapshot: usize,
+}
+
+// Returns >0 for existing entry kind, 0 ONLY on confirmed NotFound, <0 on probe/symlink/permission error.
+pub fn driver_tool_entry_status(path: String) -> i32 {
+    let parent = host_path_dirname(path)
+    let fs = unsafe { keel_fs_os_open(parent) }
+    if fs == 0 { return -1 }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return unsafe { keel_fs_os_kind_status(fs, host_path_basename(path)) }
+}
+
+// Atomically creates a new file only if absent and returns its published snapshot identity.
+// Negative status means the file was published before parent directory sync failed.
+pub fn driver_tool_create_checked(path: String, content: String) -> DriverCreateResult {
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
+    if fs == 0 { return DriverCreateResult { status: 2, snapshot: 0 } }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let slot = unsafe { calloc(1, 8) }
+    if slot == 0 { return DriverCreateResult { status: 2, snapshot: 0 } }
+    defer { unsafe { free(slot) } }
+    let status = unsafe { keel_fs_os_create_atomic(fs, host_path_basename(path), content, builtin.lossy_to[usize](slot)) }
+    let snap = unsafe { ptr_load[usize](builtin.lossy_to[usize](slot), 0) }
+    return DriverCreateResult { status: status, snapshot: snap }
+}
+
+pub fn driver_tool_remove_checked(path: String, address: usize, expected: String) -> i32 {
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
+    if fs == 0 { return 2 }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return unsafe { keel_fs_os_remove_checked(fs, host_path_basename(path), address, expected) }
+}
+
+pub fn driver_tool_exists(path: String) -> bool {
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
+    if fs == 0 { return false }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return unsafe { keel_fs_os_exists(fs, host_path_basename(path)) } != 0
+}
+
+pub fn driver_tool_remove(path: String) -> Result[void, String] {
+    if unsafe { keel_remove_file(path) } != 0 {
+        return Err("cannot remove `" + path + "`")
+    }
+    return Ok(void)
+}
+
+pub fn driver_tool_snapshot(path: String) -> Result[usize, String] {
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
+    if fs == 0 { return Err("cannot open parent of " + path) }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let address = unsafe { keel_fs_os_snapshot(fs, host_path_basename(path)) }
+    if address == 0 { return Err("cannot snapshot " + path) }
+    return Ok(address)
+}
+
+pub fn driver_tool_snapshot_drop(address: usize) {
+    unsafe { keel_fs_os_snapshot_drop(address) }
+}
+
+// Negative status means the swap succeeded but cleanup or durability failed.
+// The snapshot then identifies our published version for guarded rollback.
+pub fn driver_tool_replace(path: String, address: usize, before: String, after: String) -> i32 {
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
+    if fs == 0 { return 2 }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return unsafe { keel_fs_os_replace_checked(fs, host_path_basename(path), address, before, after) }
 }
 
 pub fn driver_tool_write(path: String, text: String) -> Result[void, String] {

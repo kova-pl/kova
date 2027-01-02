@@ -34,6 +34,7 @@ import stage1.diagnostics.incident_bundle.{
     scan_json_for_unredacted_secrets,
     schema_compatibility_name,
 }
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder, JsonCursor}
@@ -1282,4 +1283,38 @@ pub fn verify_replay_capsule_json(
         provenance_complete: prov_complete,
         violations: violations,
     }
+}
+
+// Validate the entire tree, including extension objects skipped by older readers.
+fn replay_value(c: JsonCursor, depth: i64) -> Result[void, String] {
+    if depth > 64 { return Err("JSON nesting limit") }
+    c.skip_ws()
+    if c.peek_byte() == 123 {
+        c.expect_object_start() catch { return Err("invalid object") }
+        let keys = DomainMap[String, bool].new()
+        defer keys.drop()
+        while true {
+            let key = c.next_object_field() catch { return Err("invalid field") }
+            let Some(name) = key else { break }
+            if keys.insert(name, true).is_some() { return Err("duplicate JSON key: " + name) }
+            replay_value(c, depth + 1)?
+        }
+    } else if c.peek_byte() == 91 {
+        c.expect_array_start() catch { return Err("invalid array") }
+        while c.next_array_elem() catch { return Err("invalid array element") } {
+            replay_value(c, depth + 1)?
+        }
+    } else { c.skip_value() catch { return Err("invalid scalar") } }
+    return Ok(void)
+}
+
+pub fn replay_validate_json(raw: String) -> Result[void, String] {
+    let c = JsonCursor.create(raw)
+    replay_value(c, 0)?
+    c.expect_eof() catch { return Err("trailing JSON data") }
+    return Ok(void)
+}
+
+pub fn replay_field(raw: String, key: String) -> String {
+    return rc_json_extract_field(raw, key) ?? ""
 }

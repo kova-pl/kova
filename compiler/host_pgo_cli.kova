@@ -1,0 +1,460 @@
+//! Offline profile operations. Never publish an unchecked or partially reduced file.
+package kova_stage1
+
+import kova_query_build.{PgoArtifact, pgo_alias, qbuild_make_staged_output, qbuild_cleanup_staged_dir, qbuild_publish_pgo}
+import kova_obs_pgo_map.{kova_obs_pgo_map}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.pgo.kpgo_codec_v2.{Target}
+import kova_obs_core.{KovaObsRecord, kova_obs_decode}
+import kova_obs_sidecar.{kova_obs_sidecar_layout}
+import stage1.pgo.kpgo_attribution.{attribution_open}
+import stage1.pgo.kpgo_from_obs.{Capture, build_hex}
+import stage1.pgo.kpgo_hw_samples.{Sample, hardware_json, perf_script}
+import stage1.pgo.kpgo_codec_v2.{small}
+import stage1.pir.cbpir_pgo_hash.{pgo_digest}
+import std.internal.rt.{byte_slice_raw}
+import std.collections.{Vec}
+import std.fmt.{fmt_u64, fmt_i64}
+import driver_main.{driver_session_path}
+import driver_cli
+import driver_stdio
+import driver_verify.{replay_remove_tree}
+import kova_s1_driver.{stage1_dispatch_compiler}
+import host_frontend_cache.{hfc_read_bytes, hfc_canonical}
+import runtime_abi.{keel_make_temp_dir, host_path_join, host_path_dirname}
+import session_config.{compile_session_config_resolve}
+import llvm_lower_link.{host_llvm_default_roots_for, lil_find_native_runtime_libs_for}
+import stage1.pgo.kpgo_catalog.{kpgo_add_runtime}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.artifact.{publish_profile}
+import stage1.pir.cbpir_pgo.{PgoCatalog, PgoDeclaration, cbpir_pgo_catalog}
+import stage1.pgo.kpgo_inspect.{profile_summary, profile_diff, profile_match_report}
+import stage1.pgo.kpgo_recover.{read_raw, reduce_raw}
+import stage1.pgo.kpgo_merge.{WeightedProfile, kpgo_merge}
+import stage1.pgo.kpgo_codec_v2.{kpgo_decode_v2}
+import std.bytes.{Bytes}
+import std.text.{starts_with, byte_slice}
+
+const PGO_HELP: String = "kova pgo from-obs --map MAP --out PROFILE [--report JSON] [--kobs FILE --symbols SYM] [--binary EXE --perf-script FILE|--lbr-json FILE|--spe-json FILE]\n" +
+    "kova pgo inspect PROFILE [--against SOURCE | --diff BASE] [--top N] [--format=json]\n" +
+    "kova pgo diff BASE PROFILE\nkova pgo merge [--input PROFILE [--weight N]]... --out PATH [--allow-duplicate-runs]\n" +
+    "kova pgo recover --input RAW --out PATH (also merge --recover)\n"
+
+pub fn pgo_catalog_file(path: String) -> Result[PgoCatalog, String] {
+    let data = hfc_read_bytes(hfc_canonical(path), 536870912)?
+    defer data.drop()
+    let metadata = DomainMap[i64, PgoDeclaration].new()
+    defer metadata.drop()
+    return cbpir_pgo_catalog(data, metadata)
+}
+
+fn pgo_resolved_target(manifest: DomainBytes) -> Result[Target, String] {
+    let wire = manifest.to_str_raw() catch { return Err("kpgo: missing target snapshot") }
+    let snapshot = kpgo_decode_v2(wire, None)?
+    defer snapshot.destroy()
+    return Ok(snapshot.target)
+}
+
+fn pgo_against(compiler: String, source: String, wire: String) -> Result[String, String] {
+    let dir = unsafe { keel_make_temp_dir("kova-pgo-") }
+    if dir == "" { return Err("kpgo: temporary directory") }
+    defer replay_remove_tree(dir)
+    let args = DomainVec[String].new()
+    defer args.drop()
+    for x in [compiler, "build", source, "--emit-obj", "-o", dir + "/app.o"] { args.push(x) }
+    let mut plan = driver_parse_cli(args)
+    defer driver_plan_destroy(plan)
+    plan.session = compile_session_from_plan(plan)
+    let manifest = DomainBytes.owned_with_capacity(512) catch { return Err("kpgo: target allocation") }
+    defer manifest.drop()
+    plan.pgo_manifest = Some(manifest)
+    let path = dir + "/app.cbpir"
+    plan.options.push(DriverOption { name: "--emit-cbpir", value: path })
+    if driver_plan_status(plan) != DRIVER_SUCCESS || stage1_dispatch_compiler(None, plan) != 0 {
+        return Err("kpgo: cannot build comparison catalog")
+    }
+    let cat = pgo_catalog_file(path)?
+    defer cat.destroy()
+    return profile_match_report(wire, pgo_resolved_target(manifest)?, cat, false, 70, false, "safe")
+}
+
+fn pgo_number(value: String) -> Result[i64, String] {
+    let Some(n) = driver_unsigned(value) else { return Err("kpgo: expected unsigned integer") }
+    if n < 1 || n > 1000000 { return Err("kpgo: expected 1..1000000") }
+    return Ok(builtin.lossy_to[i64](n))
+}
+
+fn pgo_inspect(argv: DomainVec[String], diff: bool) -> Result[String, String] {
+    let first = if diff { 5 } else { 4 }
+    if argv.len() < first { return Err(PGO_HELP) }
+    let mut base = if diff { argv.index_get(3) } else { "" }
+    let mut against = ""
+    let mut top = 20
+    let mut i = first
+    while i < argv.len() {
+        let key = argv.index_get(i)
+        i += 1
+        if key == "--format=json" || key == "--json" { continue }
+        if i == argv.len() { return Err(PGO_HELP) }
+        let value = argv.index_get(i)
+        i += 1
+        if key == "--diff" && base == "" && against == "" { base = value }
+        else if key == "--against" && base == "" && against == "" { against = value }
+        else if key == "--top" { top = pgo_number(value)? }
+        else if key != "--format" || value != "json" { return Err(PGO_HELP) }
+    }
+    let wire = read_raw(argv.index_get(first - 1))?
+    if against != "" { return pgo_against(argv.index_get(0), against, wire) }
+    let p = kpgo_decode_v2(wire, None)?
+    defer p.destroy()
+    if base != "" { return profile_diff(p, read_raw(base)?) }
+    return Ok(profile_summary(p, top, bmeta_quote))
+}
+
+pub fn pgo_publish(output: String, wire: String) -> Result[void, String] {
+    let bytes = Bytes.from_slice(wire.as_bytes())
+    if !publish_profile(output, bytes) { return Err("kpgo: atomic publication failed") }
+    return Ok(void)
+}
+
+fn pgo_merge_files(argv: DomainVec[String], mut recover: bool) -> Result[String, String] {
+    let inputs = DomainVec[WeightedProfile].new()
+    defer inputs.drop()
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    let mut out = ""
+    let mut duplicates = false
+    let mut i = 3
+    while i < argv.len() {
+        let key = argv.index_get(i)
+        i += 1
+        if key == "--recover" && !recover { recover = true; continue }
+        if key == "--allow-duplicate-runs" { duplicates = true; continue }
+        if i >= argv.len() { return Err(PGO_HELP) }
+        let path = argv.index_get(i)
+        i += 1
+        if path == "" { return Err(PGO_HELP) }
+        if key == "--out" && out == "" { out = path; continue }
+        if key != "--input" { return Err(PGO_HELP) }
+        paths.push(path)
+        let mut weight = 1
+        if i + 1 < argv.len() && argv.index_get(i) == "--weight" {
+            weight = pgo_number(argv.index_get(i + 1))?
+            i += 2
+        }
+        inputs.push(WeightedProfile { wire: read_raw(path)?, weight: weight })
+    }
+    if out == "" || inputs.len() == 0 { return Err(PGO_HELP) }
+    let group = DomainVec[WeightedProfile].new()
+    defer group.drop()
+    for j in 0..inputs.len() {
+        let path = paths.index_get(j)
+        if pgo_alias(path, out) { return Err("kpgo: output aliases input") }
+        let mut input = inputs.index_get(j)
+        if recover { input.wire = reduce_raw(input.wire, true)? }
+        // V2 requires unique run digests. Fold repeated identical captures into
+        // one weight. Overlapping partial aggregates cannot be split safely.
+        let mut folded = false
+        if duplicates {
+            for k in 0..group.len() {
+                let mut prev = group.index_get(k)
+                if prev.wire == input.wire {
+                    prev.weight += input.weight
+                    let _ = group.set(k, prev)
+                    folded = true
+                    break
+                }
+            }
+        }
+        if !folded { group.push(input) }
+    }
+    let wire = if group.len() == 1 && group.index_get(0).weight == 1 {
+        group.index_get(0).wire
+    } else { kpgo_merge(group)? }
+    let checked = kpgo_decode_v2(wire, None)?
+    checked.destroy()
+    pgo_publish(out, wire)?
+    return Ok("")
+}
+
+fn pgo_command(argv: DomainVec[String]) -> Result[String, String] {
+    if argv.len() < 3 { return Err(PGO_HELP) }
+    let cmd = argv.index_get(2)
+    if cmd == "--help" || (argv.len() == 4 && argv.index_get(3) == "--help") { return Ok(PGO_HELP) }
+    if cmd == "from-obs" { return pgo_from_obs(argv) }
+    if cmd == "inspect" || cmd == "diff" { return pgo_inspect(argv, cmd == "diff") }
+    if cmd == "merge" || cmd == "recover" { return pgo_merge_files(argv, cmd == "recover") }
+    return Err(PGO_HELP)
+}
+
+pub fn host_pgo_cli(argv: DomainVec[String]) -> Option[i64] {
+    if argv.len() < 2 || argv.index_get(1) != "pgo" { return None }
+    let report = pgo_command(argv) catch err {
+        let _ = stage1_stderr(err + "\n")
+        return Some(1)
+    }
+    if report != "" && !stage1_stdout(report + "\n") { return Some(1) }
+    return Some(0)
+}
+
+fn pgo_runtime_path(plan: DriverCommandPlan, required: bool) -> Result[String, String] {
+    if let Some(path) = driver_option(plan, "--pgo-runtime-catalog") {
+        return Ok(driver_session_path(plan.session.cwd, path))
+    }
+    if !required { return Ok("") }
+    let cfg = compile_session_config_resolve(plan.session.config)
+    let libs = lil_find_native_runtime_libs_for(host_llvm_default_roots_for(cfg), false, cfg)?
+    return Ok(host_path_join(host_path_dirname(libs.full), "kpgo/train/runtime.kpgo"))
+}
+
+fn pgo_check_paths(plan: DriverCommandPlan, output: String, roots: String, outputs: DomainVec[String]) -> Result[void, String] {
+    let inputs = DomainVec[String].new()
+    defer inputs.drop()
+    let cwd = plan.session.cwd
+    if roots != "" { inputs.push(roots) }
+    outputs.push(output)
+    outputs.push(output + ".kova_sym")
+    if driver_has_option(plan, "--release-symbols") {
+        outputs.push(output + ".dSYM")
+        outputs.push(output + ".debug")
+    }
+    for i in 0..plan.inputs.len() { inputs.push(driver_session_path(cwd, plan.inputs.index_get(i))) }
+    for i in 0..plan.options.len() {
+        let opt = plan.options.index_get(i)
+        let name = opt.name
+        if name == "--pgo-use" || name == "--link-lib" || (name == "--use-verified-facts" && opt.value != "live") {
+            inputs.push(driver_session_path(cwd, opt.value))
+        } else if name == "--pgo-map" || name == "--pgo-report" || name == "--emit-cbpir" ||
+            name == "--emit-analysis" || name == "--keep-obj" || name == "--emit-depfile" || name == "--pgo-profile" {
+            outputs.push(driver_session_path(cwd, opt.value))
+        }
+    }
+    // Reporting removes --pgo-use before dispatch. Check the original
+    // inputs here, including an implicitly resolved runtime catalog.
+    if let Some(raw) = driver_option(plan, "--profile-obs") {
+        let profile = driver_session_path(cwd, raw)
+        for input in inputs {
+            if pgo_alias(profile, input) { return Err("obs: profile aliases PGO input: " + input) }
+        }
+    }
+    for i in 0..outputs.len() {
+        let dest = outputs.index_get(i)
+        for j in 0..i {
+            if pgo_alias(dest, outputs.index_get(j)) { return Err("kpgo: output aliases another output: " + dest) }
+        }
+        for j in 0..inputs.len() {
+            if pgo_alias(dest, inputs.index_get(j)) { return Err("kpgo: output aliases input: " + dest) }
+        }
+    }
+    return Ok(void)
+}
+
+fn pgo_stage_file(files: DomainVec[PgoArtifact], dest: String, data: String) -> Result[void, String] {
+    let (stage, tmp) = qbuild_make_staged_output(dest, "pgo")?
+    files.push(PgoArtifact { stage: stage, dest: dest })
+    return pgo_publish(tmp, data)
+}
+
+fn pgo_cleanup(stage: String, retained: DomainVec[String]) {
+    for i in 0..retained.len() {
+        if retained.index_get(i) == stage { return }
+    }
+    qbuild_cleanup_staged_dir(stage)
+}
+
+// The driver already has an entry-package CBPIR export path. Reuse the
+// artifact from this compilation, including cache hits, then join final RVAs.
+pub fn pgo_build(mut plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64) -> Result[i64, String] {
+    let map = driver_option(plan, "--pgo-map") ?? { "" }
+    let report = driver_option(plan, "--pgo-report") ?? { "" }
+    let strict = driver_has_option(plan, "--pgo-strict")
+    let runtime = driver_has_option(plan, "--pgo-require-runtime")
+    let roots = pgo_runtime_path(plan, runtime)?
+    if map == "" && report == "" && !strict && !runtime {
+        if roots != "" { return Err("kpgo: runtime catalog requires a map or report") }
+        return Ok(compile(plan))
+    }
+    let cwd = plan.session.cwd
+    let output = driver_session_path(cwd, driver_output_path(plan))
+    let path = driver_session_path(cwd, map)
+    let result = driver_session_path(cwd, report)
+    let outputs = DomainVec[String].new()
+    defer outputs.drop()
+    pgo_check_paths(plan, output, roots, outputs)?
+    plan.pgo_outputs = Some(outputs)
+    let mut bundle = ""
+    if roots != "" {
+        bundle = read_raw(roots) catch { return Err("kpgo: runtime coverage unavailable, cannot read " + roots) }
+    }
+    if map != "" && (driver_has_option(plan, "--emit-obj") || driver_has_option(plan, "--emit-llvm") ||
+        driver_option(plan, "--obs") == Some("off")) {
+        return Err("kpgo: expected native OBS executable")
+    }
+    let dir = unsafe { keel_make_temp_dir("kova-map-") }
+    if dir == "" { return Err("kpgo: temporary directory") }
+    defer replay_remove_tree(dir)
+    let cbpir = driver_session_path(cwd, driver_option(plan, "--emit-cbpir") ?? { "" })
+    let catalog = dir + "/catalog.cbpir"
+    plan.options.push(DriverOption { name: "--emit-cbpir", value: catalog })
+    let manifest = DomainBytes.owned_with_capacity(512) catch { return Err("kpgo: target allocation") }
+    defer manifest.drop()
+    plan.pgo_manifest = Some(manifest)
+    let mut profile = ""
+    if report != "" || strict || runtime {
+        let source = driver_option(plan, "--pgo-use") ?? { return Err("kpgo: match reporting requires --pgo-use") }
+        let input = driver_session_path(cwd, source)
+        profile = read_raw(input)?
+        // S2's backend consumes only v1. Preserve that path for normal builds.
+        // Explicit report builds can analyze v2 without passing it to the v1 parser.
+        if report == "" { return Err("kpgo: v2 analysis requires --pgo-report on this backend") }
+        let _ = stage1_stderr("kpgo: reporting v2 decisions only. This backend does not apply v2 code generation.\n")
+        for j in 0..plan.options.len() {
+            if plan.options.index_get(j).name == "--pgo-use" {
+                let _removed = plan.options.remove(j)
+                break
+            }
+        }
+    }
+    let (stage, tmp) = qbuild_make_staged_output(output, "pgo")?
+    let extras = DomainVec[PgoArtifact].new()
+    defer extras.drop()
+    let retained = DomainVec[String].new()
+    defer retained.drop()
+    defer {
+        pgo_cleanup(stage, retained)
+        for i in 0..extras.len() { pgo_cleanup(extras.index_get(i).stage, retained) }
+    }
+    plan.output = tmp
+    plan.output_specified = true
+    plan.options.push(DriverOption { name: "-o", value: tmp })
+    let status = compile(plan)
+    if status != 0 { return Ok(status) }
+    let target = pgo_resolved_target(manifest)?
+    let mut cat = pgo_catalog_file(catalog)?
+    defer cat.destroy()
+    if roots != "" { kpgo_add_runtime(mut cat, bundle, target)? }
+    let mut json = ""
+    let mut wire = ""
+    if profile != "" {
+        let minimum = driver_unsigned(driver_option(plan, "--pgo-min-match") ?? { "70" }) ?? { 70 }
+        let level = driver_option(plan, "--pgo-feedback") ?? { "safe" }
+        json = profile_match_report(profile, target, cat, strict, builtin.lossy_to[i64](minimum), runtime, level)?
+    }
+    if map != "" {
+        wire = kova_obs_pgo_map(read_raw(tmp)?, read_raw(tmp + ".kova_sym")?, cat, target)?
+    }
+    if report != "" { pgo_stage_file(extras, result, json + "\n")? }
+    if map != "" { pgo_stage_file(extras, path, wire)? }
+    if cbpir != "" { pgo_stage_file(extras, cbpir, read_raw(catalog)?)? }
+    qbuild_publish_pgo(stage, tmp, output, extras, retained)?
+    return Ok(0)
+}
+
+fn pgo_kobs(mut capture: Capture, data: String) -> Result[void, String] {
+    let mut events = Vec[KovaObsRecord].new()
+    defer events.drop()
+    let h = kova_obs_decode(data.as_bytes(), mut events)?
+    let m = capture.map
+    if h.identity.id != build_hex(m.build) || h.identity.kind != builtin.bitcast[u64](small(m.wire, 18, 1)) ||
+        h.identity.machine != builtin.bitcast[u64](small(m.wire, 16, 2)) || h.text_rva != builtin.bitcast[u64](m.text) {
+        return Err("kpgo: KOBS build mismatch")
+    }
+    capture.run(2, data)
+    // The writer counts worker overwrites and merged-dump truncation.
+    // first_seq skips the spare slot or redundant origin, never extra loss.
+    capture.lost = h.dropped_events
+    // Epoch changes invalidate open pairs, even when the producer reuses a sequence.
+    let pending = DomainMap[String, i64].new()
+    defer pending.drop()
+    let mut epoch = 0
+    let mut open = 0
+    for i in 0..events.len() {
+        let e = events[i]
+        if e.kind == 1 { epoch += 1; continue }
+        if e.kind == 0x1005 || e.kind == 0x1006 { capture.cancellations += 1; continue }
+        if e.kind != 0x1001 && e.kind != 0x1002 {
+            if e.kind == 0x2001 || e.kind == 0x2002 { capture.unknown += 1 }
+            continue
+        }
+        let key = fmt_i64(epoch) + "/" + fmt_i64(builtin.to[i64](e.task_id)) + "/" + fmt_u64(e.arg1)
+        if e.kind == 0x1001 {
+            if pending.get(key).is_some() {
+                let _ = pending.insert(key, -1)
+                capture.unknown += 1
+            } else {
+                let _ = pending.insert(key, i)
+                open += 1
+            }
+        } else {
+            let Some(index) = pending.remove(key) else { capture.unknown += 1; continue }
+            open -= 1
+            if index < 0 || events[index].ticks > e.ticks || events[index].loc_id != e.loc_id ||
+                events[index].arg0 != 0 || e.task_id == 0 {
+                capture.unknown += 1
+                continue
+            }
+            capture.poll(builtin.to[i64](e.loc_id), e.arg0)?
+        }
+    }
+    capture.unknown += builtin.bitcast[u64](open)
+    return Ok(void)
+}
+
+fn pgo_from_obs(argv: DomainVec[String]) -> Result[String, String] {
+    let opts = DomainMap[String, String].new()
+    defer opts.drop()
+    let mut i = 3
+    while i < argv.len() {
+        let key = argv.index_get(i)
+        if i + 1 >= argv.len() || opts.get(key).is_some() ||
+            (key != "--map" && key != "--kobs" && key != "--binary" && key != "--symbols" && key != "--out" &&
+             key != "--report" && key != "--lbr-json" && key != "--spe-json" && key != "--perf-script") { return Err(PGO_HELP) }
+        let value = argv.index_get(i + 1)
+        if value == "" { return Err(PGO_HELP) }
+        let _ = opts.insert(key, value)
+        i += 2
+    }
+    let out = opts.get("--out") ?? { return Err(PGO_HELP) }
+    let report = opts.get("--report") ?? { "" }
+    let path = opts.get("--map") ?? { return Err(PGO_HELP) }
+    let hardware = opts.get("--perf-script").is_some() || opts.get("--lbr-json").is_some() || opts.get("--spe-json").is_some()
+    if !hardware && opts.get("--kobs").is_none() { return Err(PGO_HELP) }
+    if pgo_alias(out, report) { return Err("kpgo: report aliases profile") }
+    for name in ["--map", "--binary", "--kobs", "--symbols", "--lbr-json", "--spe-json", "--perf-script"] {
+        if let Some(input) = opts.get(name) {
+            if pgo_alias(out, input) || pgo_alias(report, input) { return Err("kpgo: output aliases input") }
+        }
+    }
+    let map = attribution_open(read_raw(path)?)?
+    defer map.destroy()
+    let mut capture = Capture.create(map)
+    defer capture.destroy()
+    if let Some(file) = opts.get("--symbols") {
+        let sym = read_raw(file)?
+        let _ = kova_obs_sidecar_layout(sym.as_bytes())?
+        if pgo_digest(sym) != byte_slice_raw(map.wire, 84, 116) ||
+            byte_slice_raw(sym, 10, 14) != byte_slice_raw(map.wire, 16, 20) ||
+            byte_slice_raw(sym, 16, 48) != byte_slice_raw(map.wire, 20, 52) { return Err("kpgo: mismatched symbols") }
+    } else if opts.get("--kobs").is_some() { return Err("kpgo: --symbols required for KOBS") }
+    if let Some(file) = opts.get("--binary") {
+        if pgo_digest(read_raw(file)?) != byte_slice_raw(map.wire, 116, 148) { return Err("kpgo: mismatched image") }
+    } else if hardware { return Err("kpgo: --binary required for hardware samples") }
+    if let Some(file) = opts.get("--kobs") { pgo_kobs(mut capture, read_raw(file)?)? }
+    let build = build_hex(map.build)
+    for name in ["--perf-script", "--lbr-json", "--spe-json"] {
+        let Some(file) = opts.get(name) else { continue }
+        let rows = DomainVec[Sample].new()
+        defer rows.drop()
+        let data = read_raw(file)?
+        let source = if name == "--perf-script" { "perf" } else if name == "--lbr-json" { "lbr" } else { "spe" }
+        if source == "perf" { perf_script(data, build, rows)? }
+        else { hardware_json(data, source, build, rows)? }
+        capture.hardware(source, data, rows)?
+    }
+    let profile = capture.encode()?
+    let summary = capture.report()
+    pgo_publish(out, profile)?
+    if report != "" { pgo_publish(report, summary + "\n")? }
+    return Ok(summary)
+}

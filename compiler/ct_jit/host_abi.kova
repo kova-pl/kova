@@ -1,0 +1,270 @@
+//! CTJIT-5: Fixed-version `@repr(.c)` CT Host ABI v1 structs and slot constants.
+//! Every struct has zero hidden padding on 64-bit targets:
+//!   CtStatus      =  4 bytes
+//!   CtSpan        =  8 bytes
+//!   CtHandle      =  8 bytes (matches `std.mem.GenHandle` exactly!)
+//!   CtValue       = 24 bytes
+//!   CtTokenBuffer = 24 bytes
+//!   CtDiagSink    = 16 bytes
+//!   CtContext     = 64 bytes
+//!   CtOutput      = 64 bytes
+//!   CtHostVtable  = 96 bytes (8B header + 11 immutable 8B slots)
+package ct_jit
+
+import std.mem.{GenHandle}
+
+pub const CT_ABI_VERSION_V1: u32 = 1
+pub const CT_HOST_VTABLE_SLOT_COUNT: u32 = 11
+
+// Status codes aligned 1:1 with `comptime.contract.CtTerminalStatus`.
+pub const CT_STATUS_SUCCESS: u32 = 0
+pub const CT_STATUS_SEMANTIC_TRAP: u32 = 1
+pub const CT_STATUS_FUEL_EXHAUSTED: u32 = 2
+pub const CT_STATUS_DEPTH_EXCEEDED: u32 = 3
+pub const CT_STATUS_RESOURCE_LIMIT: u32 = 4
+pub const CT_STATUS_CANCELLED: u32 = 5
+pub const CT_STATUS_UNSUPPORTED: u32 = 6
+pub const CT_STATUS_RUNTIME_UNAVAILABLE: u32 = 7
+pub const CT_STATUS_ENGINE_FAULT: u32 = 8
+pub const CT_STATUS_SANDBOX_VIOLATION: u32 = 9
+
+// `CtHostVtable` slot indices (immutable ABI v1 contract).
+pub const CT_SLOT_ARENA_ALLOC: u32 = 0
+pub const CT_SLOT_POLL: u32 = 1
+pub const CT_SLOT_READ_TYPE_INFO: u32 = 2
+pub const CT_SLOT_READ_AST_NODE: u32 = 3
+pub const CT_SLOT_READ_TOKENS: u32 = 4
+pub const CT_SLOT_READ_ATTR: u32 = 5
+pub const CT_SLOT_READ_TARGET_LAYOUT: u32 = 6
+pub const CT_SLOT_READ_QUERY: u32 = 7
+pub const CT_SLOT_EMIT_DIAGNOSTIC: u32 = 8
+pub const CT_SLOT_EMIT_TOKENS: u32 = 9
+pub const CT_SLOT_REPORT_TRAP: u32 = 10
+
+// `CtValue` tag values.
+pub const CT_VAL_UNIT: u32 = 0
+pub const CT_VAL_BOOL: u32 = 1
+pub const CT_VAL_I64: u32 = 2
+pub const CT_VAL_U64: u32 = 3
+pub const CT_VAL_BYTES_SPAN: u32 = 4
+pub const CT_VAL_HANDLE: u32 = 5
+pub const CT_VAL_AGGREGATE_SPAN: u32 = 6
+
+/// 4-byte `@repr(.c)` terminal status wrapper.
+@repr(.c)
+pub struct CtStatus {
+    pub code: u32,
+}
+
+impl CtStatus {
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn ok() -> CtStatus { return CtStatus { code: CT_STATUS_SUCCESS } }
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn from_code(code: u32) -> CtStatus { return CtStatus { code: code } }
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn is_ok(self) -> bool { return self.code == CT_STATUS_SUCCESS }
+}
+
+/// 8-byte `@repr(.c)` arena-relative byte span (zero raw host pointers).
+@repr(.c)
+pub struct CtSpan {
+    pub offset: u32,
+    pub len: u32,
+}
+
+impl CtSpan {
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn empty() -> CtSpan { return CtSpan { offset: 0, len: 0 } }
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn new(offset: u32, len: u32) -> CtSpan { return CtSpan { offset: offset, len: len } }
+}
+
+/// 8-byte `@repr(.c)` generational handle matching `std.mem.GenHandle`.
+@repr(.c)
+pub struct CtHandle {
+    pub slot: u32,
+    pub gen: u32,
+}
+
+impl CtHandle {
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn null() -> CtHandle { return CtHandle { slot: 0, gen: 0 } }
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn is_null(self) -> bool { return self.gen == 0 }
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn eq(self, other: CtHandle) -> bool {
+        return self.slot == other.slot && self.gen == other.gen
+    }
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn to_gen_handle(self) -> GenHandle {
+        return GenHandle { slot: self.slot, gen: self.gen }
+    }
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn from_gen_handle(h: GenHandle) -> CtHandle {
+        return CtHandle { slot: h.slot, gen: h.gen }
+    }
+}
+
+/// 24-byte `@repr(.c)` tagged compile-time value.
+@repr(.c)
+pub struct CtValue {
+    pub tag: u32,
+    pub flags: u32,
+    pub payload_lo: u64,
+    pub payload_hi: u64,
+}
+
+impl CtValue {
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn unit() -> CtValue {
+        return CtValue { tag: CT_VAL_UNIT, flags: 0, payload_lo: 0, payload_hi: 0 }
+    }
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn from_bool(v: bool) -> CtValue {
+        return CtValue { tag: CT_VAL_BOOL, flags: 0, payload_lo: if v { 1 } else { 0 }, payload_hi: 0 }
+    }
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn from_i64(v: i64) -> CtValue {
+        return CtValue { tag: CT_VAL_I64, flags: 0, payload_lo: builtin.bitcast[u64](v), payload_hi: 0 }
+    }
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn from_u64(v: u64) -> CtValue {
+        return CtValue { tag: CT_VAL_U64, flags: 0, payload_lo: v, payload_hi: 0 }
+    }
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn from_handle(h: CtHandle) -> CtValue {
+        return CtValue { tag: CT_VAL_HANDLE, flags: 0, payload_lo: h.to_gen_handle().pack_u64(), payload_hi: 0 }
+    }
+}
+
+/// 24-byte `@repr(.c)` arena-backed hygienic token buffer descriptor.
+@repr(.c)
+pub struct CtTokenBuffer {
+    pub data_span: CtSpan,
+    pub count: u32,
+    pub capacity: u32,
+    pub hygiene_scope: u64,
+}
+
+impl CtTokenBuffer {
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn empty() -> CtTokenBuffer {
+        return CtTokenBuffer {
+            data_span: CtSpan.empty(),
+            count: 0,
+            capacity: 0,
+            hygiene_scope: 0,
+        }
+    }
+}
+
+/// 16-byte `@repr(.c)` structured diagnostic sink descriptor.
+@repr(.c)
+pub struct CtDiagSink {
+    pub emitted_count: u32,
+    pub max_count: u32,
+    pub buf_span: CtSpan,
+}
+
+impl CtDiagSink {
+    @inline(always) @pure @no_alloc @no_suspend
+    pub fn empty(max_count: u32) -> CtDiagSink {
+        return CtDiagSink {
+            emitted_count: 0,
+            max_count: max_count,
+            buf_span: CtSpan.empty(),
+        }
+    }
+}
+
+/// 96-byte `@repr(.c)` immutable CT Host vtable v1 (8B header + 11 x 8B slots).
+@repr(.c)
+pub struct CtHostVtable {
+    pub abi_version: u32,
+    pub slot_count: u32,
+    pub slot_arena_alloc: u64,
+    pub slot_poll: u64,
+    pub slot_read_type_info: u64,
+    pub slot_read_ast_node: u64,
+    pub slot_read_tokens: u64,
+    pub slot_read_attr: u64,
+    pub slot_read_target_layout: u64,
+    pub slot_read_query: u64,
+    pub slot_emit_diagnostic: u64,
+    pub slot_emit_tokens: u64,
+    pub slot_report_trap: u64,
+}
+
+impl CtHostVtable {
+    pub fn header_only() -> CtHostVtable {
+        return CtHostVtable {
+            abi_version: CT_ABI_VERSION_V1,
+            slot_count: CT_HOST_VTABLE_SLOT_COUNT,
+            slot_arena_alloc: 0,
+            slot_poll: 0,
+            slot_read_type_info: 0,
+            slot_read_ast_node: 0,
+            slot_read_tokens: 0,
+            slot_read_attr: 0,
+            slot_read_target_layout: 0,
+            slot_read_query: 0,
+            slot_emit_diagnostic: 0,
+            slot_emit_tokens: 0,
+            slot_report_trap: 0,
+        }
+    }
+}
+
+/// 64-byte `@repr(.c)` guest execution context passed to `CtEntry`.
+/// NOTE: `capabilities` is an advisory read-only mirror; authoritative capability
+/// enforcement always uses worker-private host state (`CtHostState`).
+@repr(.c)
+pub struct CtContext {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub invocation_id: u64,
+    pub host_vtable_ptr: u64,
+    pub arena_base: u64,
+    pub arena_capacity: u32,
+    pub invocation_kind: u32,
+    pub capabilities: u64,
+    pub fuel_remaining: u64,
+    pub depth_remaining: u32,
+    pub flags: u32,
+}
+
+/// 64-byte `@repr(.c)` unified output record written by `CtEntry`.
+@repr(.c)
+pub struct CtOutput {
+    pub status: CtStatus,
+    pub result_kind: u32,
+    pub value: CtValue,
+    pub tokens: CtTokenBuffer,
+    pub primary_span: CtSpan,
+}
+
+impl CtOutput {
+    pub fn empty() -> CtOutput {
+        return CtOutput {
+            status: CtStatus.ok(),
+            result_kind: 0,
+            value: CtValue.unit(),
+            tokens: CtTokenBuffer.empty(),
+            primary_span: CtSpan.empty(),
+        }
+    }
+}
+
+/// Verify exact ABI v1 struct byte sizes at runtime (zero hidden padding).
+pub fn ct_abi_verify_sizes() -> bool {
+    return builtin.size_of[CtStatus]() == 4 &&
+        builtin.size_of[CtSpan]() == 8 &&
+        builtin.size_of[CtHandle]() == 8 &&
+        builtin.size_of[GenHandle]() == 8 &&
+        builtin.size_of[CtValue]() == 24 &&
+        builtin.size_of[CtTokenBuffer]() == 24 &&
+        builtin.size_of[CtDiagSink]() == 16 &&
+        builtin.size_of[CtContext]() == 64 &&
+        builtin.size_of[CtOutput]() == 64 &&
+        builtin.size_of[CtHostVtable]() == 96
+}

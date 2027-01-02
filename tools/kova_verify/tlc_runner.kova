@@ -1,0 +1,268 @@
+// verify_cmd: python3 -B tests/verify/sys_verify_tlc/test_sys_verify.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
+//! SV05/06. One private working directory, process group and shared deadline.
+//! Paths are positional arguments to a fixed POSIX launcher, never shell code.
+package kova_verify
+
+import std.crypto.{sha256_hex_slice}
+import std.mem.{ByteSize}
+import std.fs.{write_bytes, OsFs, path_dirname, path_basename, ScopedTempDir, canonicalize, read_to_string, path_join}
+import std.os.{SignalWatcher, home_dir, temp_dir}
+import std.process.{Child, env_or}
+import std.time.{now_mono_ns, Deadline}
+import std.fmt.{fmt_i64}
+import json_ast.{str_contains, str_has_prefix, str_has_suffix, str_byte, str_sub, str_trim}
+import sys_model.{quote}
+import tla_emit.{Artifacts, Cover, save, emit}
+
+pub struct Budget {
+    pub workers: i64,
+    pub timeout_ms: i64,
+    pub cancel: String,
+}
+
+pub struct Outcome {
+    pub level: String,
+    pub jar_sha256: String,
+    pub message: String,
+    pub version: String,
+    pub log: String,
+    pub covers: String,
+}
+
+pub fn incomplete(level: String, reason: String) -> Outcome {
+    return Outcome { jar_sha256: "", level: level, message: reason, version: "", log: "", covers: "{}" }
+}
+
+pub fn decimal(text: String, limit: i64) -> i64 {
+    let mut n = 0
+    for i in 0..text.len() {
+        let b = str_byte(text, i)
+        if b < 48 || b > 57 { return -1 }
+        n = n * 10 + b - 48
+        if n > limit { return -1 }
+    }
+    return n
+}
+
+fn find_jar() -> String {
+    let chosen = env_or("KOVA_TLC_JAR", env_or("TLC_JAR", ""))
+    if chosen != "" { return canonicalize(chosen) catch { return "" } }
+    let home = home_dir() ?? "."
+    let paths: []String = [home + "/.local/share/tla2tools.jar", home + "/.tla/tla2tools.jar",
+        "/usr/share/java/tla2tools.jar", "/usr/local/share/java/tla2tools.jar",
+        "/opt/homebrew/share/java/tla2tools.jar", "/opt/tla/tla2tools.jar", "tla2tools.jar"]
+    for i in 0..paths.len() {
+        if let Ok(path) = canonicalize(paths[i]) { return path }
+    }
+    return ""
+}
+
+struct Session {
+    dir: String,
+    jar: String,
+    workers: String,
+    until: i64,
+    cancel: String,
+    signals: SignalWatcher,
+}
+
+struct Output {
+    code: i64,
+    text: String,
+}
+
+fn cancelled(s: Session) -> bool {
+    if s.cancel == "" { return false }
+    if let Ok(_) = canonicalize(s.cancel) { return true }
+    return false
+}
+
+fn invoke(s: Session, config: String) -> Result[Output, String] {
+    if cancelled(s) { return Err("CANCELLED") }
+    if now_mono_ns() >= s.until { return Err("TIMEOUT") }
+    // Redirection keeps either pipe from blocking a long counterexample.
+    let sany = "cd \"$1\" || exit 125; exec java -Xmx512m -cp \"$2\" tla2sany.SANY System.tla >tool.log 2>&1"
+    // TLC 1.7.4 can leave a timestamped state directory after an initial
+    // violation. Isolate configurations that start within the same second.
+    let tlc = "cd \"$1\" || exit 125; exec java -Xmx512m -XX:+UseParallelGC -cp \"$2\" tlc2.TLC " +
+        "-workers \"$3\" -metadir \"$4.states\" -config \"$4\" System.tla >tool.log 2>&1"
+    let script = if config == "" { sany } else { tlc }
+    let args: []String = ["-c", script, "kova-verify", s.dir, s.jar, s.workers, config]
+    let mut child = Child.spawn("/bin/sh", args) catch { return Err("UNAVAILABLE") }
+    defer child.destroy()
+    while true {
+        if cancelled(s) { return Err("CANCELLED") }
+        let now = now_mono_ns()
+        if now >= s.until { return Err("TIMEOUT") }
+        let status = child.try_wait() catch { return Err("TOOL_ERROR") }
+        if let Some(code) = status {
+            let text = read_to_string(path_join(s.dir, "tool.log")) catch { return Err("TOOL_ERROR") }
+            return Ok(Output { code: code, text: text })
+        }
+        let wake = if now + 20000000 < s.until { now + 20000000 } else { s.until }
+        let signal = s.signals.wait(Deadline.at_ns(wake)) catch { return Err("TOOL_ERROR") }
+        if let Some(_) = signal { return Err("CANCELLED") }
+    }
+    return Err("TOOL_ERROR")
+}
+
+fn first_line(log: String, prefix: String) -> String {
+    let mut start = 0
+    while start < log.len() {
+        let mut end = start
+        while end < log.len() && str_byte(log, end) != 10 { end += 1 }
+        let line = str_trim(str_sub(log, start, end))
+        if str_has_prefix(line, prefix) { return line }
+        start = end + 1
+    }
+    return ""
+}
+
+pub fn version_of(log: String) -> String {
+    return first_line(log, "TLC2 Version ")
+}
+
+pub struct Counts {
+    pub generated: i64,
+    pub distinct: i64,
+}
+
+// Only consume the final summary. Progress snapshots start with "Progress".
+fn leading_count(line: String, offset: i64) -> i64 {
+    let mut n = 0
+    let mut i = offset
+    while i < line.len() {
+        let c = str_byte(line, i)
+        if c == 32 { break }
+        if c != 44 {
+            if c < 48 || c > 57 || n > 922337203685477579 { return -1 }
+            n = n * 10 + (c - 48)
+        }
+        i += 1
+    }
+    return if i > offset { n } else { -1 }
+}
+
+pub fn state_counts(log: String) -> Counts {
+    let mut start = 0
+    let mut counts = Counts { generated: -1, distinct: -1 }
+    while start < log.len() {
+        let mut end = start
+        while end < log.len() && str_byte(log, end) != 10 { end += 1 }
+        let line = str_trim(str_sub(log, start, end))
+        start = end + 1
+        if !str_contains(line, " generated, ") || !str_contains(line, " distinct state") { continue }
+        let generated = leading_count(line, 0)
+        if generated < 0 { continue }
+        for i in 1..line.len() {
+            if str_byte(line, i - 1) == 44 && str_byte(line, i) == 32 {
+                let distinct = leading_count(line, i + 1)
+                if distinct >= 0 { counts = Counts { generated: generated, distinct: distinct } }
+                break
+            }
+        }
+    }
+    return counts
+}
+
+fn completed(out: Output) -> bool {
+    let prefix = "Finished computing initial states: "
+    let initial = first_line(out.text,prefix)
+    let counts = state_counts(out.text)
+    // Distinct reachable states imply a nonempty initial set on versions
+    // omitting the initial-state line. An explicit zero is never admissible.
+    if initial != "" && leading_count(initial,prefix.len()) <= 0 { return false }
+    return out.code == 0 && counts.generated >= counts.distinct && counts.distinct > 0 &&
+        str_contains(out.text,"Model checking completed. No error has been found.") &&
+        str_contains(out.text,", 0 states left on queue") && !str_contains(out.text,"Error:")
+}
+
+// Only the EC.ExitStatus violations emitted by our configurations are evidence.
+// A cover run must violate its own negated invariant, even in the initial state.
+fn counterexample(out: Output, goal: String) -> bool {
+    if out.code < 11 || out.code > 13 { return false }
+    let line = first_line(out.text, "Error: ")
+    if goal != "" {
+        let prefix = "Error: Invariant " + goal
+        return out.code == 12 && (line == prefix + " is violated." || line == prefix + " is violated by the initial state:")
+    }
+    if out.code == 11 { return line == "Error: Deadlock reached." }
+    if out.code == 12 {
+        return str_has_prefix(line, "Error: Invariant ") && (str_has_suffix(line, " is violated.") ||
+            str_has_suffix(line, " is violated by the initial state:"))
+    }
+    return line == "Error: Temporal properties were violated." ||
+        (str_has_prefix(line, "Error: Temporal property ") && str_has_suffix(line, " was violated."))
+}
+
+fn execute_tools(s: Session, goals: []Cover) -> Result[Outcome, String] {
+    let parse = invoke(s, "")?
+    if parse.code != 0 || !str_contains(parse.text, "Semantic processing of module System") || str_contains(parse.text, "*** Errors") {
+        let level = if str_contains(parse.text, "SANY2 Version") { "TOOL_ERROR" } else { "UNAVAILABLE" }
+        return Ok(Outcome { jar_sha256: "", level: level, message: "SANY failed. Install Java and set KOVA_TLC_JAR to tla2tools.jar",
+            version: "", log: parse.text, covers: "{}" })
+    }
+    let out = invoke(s, "System.cfg")?
+    let version = version_of(out.text)
+    let mut level = "TOOL_ERROR"
+    let mut message = "TLC did not complete"
+    let mut covers = ""
+    if version == "" && out.code == 0 {
+        level = "UNAVAILABLE"
+        message = "Install Java and set KOVA_TLC_JAR to a jar containing TLC and SANY"
+    } else if version != "" && counterexample(out, "") {
+        level = "COUNTEREXAMPLE"
+        message = "TLC found a counterexample"
+    } else if str_contains(out.text, ", 0 distinct states found,") {
+        message = "no reachable initial state"
+    } else if completed(out) {
+        level = "FINITE_MODEL_CHECKED"
+        message = ""
+        for i in 0..goals.len() {
+            let witness = invoke(s, goals[i].filename)?
+            let hit = counterexample(witness, goals[i].operator)
+            if !hit && !completed(witness) { return Err("TOOL_ERROR") }
+            if i > 0 { covers = covers + "," }
+            covers = covers + quote(goals[i].operator) + ":" + (if hit { "true" } else { "false" })
+        }
+    }
+    return Ok(Outcome { jar_sha256: "", level: level, message: message, version: version, log: out.text, covers: "{" + covers + "}" })
+}
+
+fn launch(dir: String, budget: Budget, goals: []Cover) -> Outcome {
+    let jar = find_jar()
+    if jar == "" {
+        return incomplete("UNAVAILABLE", "Install Java and download tla2tools.jar from https://github.com/tlaplus/tlaplus/releases then set KOVA_TLC_JAR or TLC_JAR")
+    }
+    let fs = OsFs.open(path_dirname(jar)) catch { return incomplete("UNAVAILABLE","cannot open jar directory") }
+    defer fs.destroy()
+    let bytes = fs.read_bytes(path_basename(jar), ByteSize.b(67108864)) catch { return incomplete("UNAVAILABLE","cannot read jar") }
+    let digest = sha256_hex_slice(bytes.as_slice())
+    // Run SANY, TLC and all covers from the exact hashed bytes.
+    let snapshot = path_join(dir,"tla2tools.jar")
+    write_bytes(snapshot,bytes.as_slice()) catch { return incomplete("TOOL_ERROR","cannot stage jar") }
+    let signals = SignalWatcher.new() catch { return incomplete("TOOL_ERROR", "cannot watch shutdown signals") }
+    defer signals.close()
+    let s = Session { dir: dir, jar: snapshot, workers: fmt_i64(budget.workers), signals: signals,
+        until: now_mono_ns() + budget.timeout_ms * 1000000, cancel: budget.cancel }
+    let mut result = execute_tools(s, goals) catch reason { return incomplete(reason, "TLC run interrupted or unavailable") }
+    result.jar_sha256 = digest
+    return result
+}
+
+pub fn doctor() -> Outcome {
+    let tmp = ScopedTempDir.new(temp_dir()) catch { return incomplete("TOOL_ERROR", "cannot create probe directory") }
+    let dir = tmp.path()
+    let module = "---- MODULE System ----\nVARIABLE x\nInit == x = FALSE\nNext == x' = ~x\n====\n"
+    save(dir, "System.tla", module) catch msg { return incomplete("TOOL_ERROR", msg) }
+    save(dir, "System.cfg", "INIT Init\nNEXT Next\n") catch msg { return incomplete("TOOL_ERROR", msg) }
+    let goals: []Cover = []
+    return launch(dir, Budget { workers: 1, timeout_ms: 15000, cancel: "" }, goals)
+}
+
+pub fn check_model(files: Artifacts, budget: Budget) -> Outcome {
+    let tmp = ScopedTempDir.new(temp_dir()) catch { return incomplete("TOOL_ERROR", "cannot create private directory") }
+    let dir = tmp.path()
+    emit(dir, files) catch msg { return incomplete("TOOL_ERROR", msg) }
+    return launch(dir, budget, files.covers.as_slice())
+}

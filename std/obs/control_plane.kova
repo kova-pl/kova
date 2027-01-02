@@ -9,6 +9,8 @@
 @experimental(reason: "Observation and tracing interfaces may change")
 package std.obs.control_plane
 
+import std.obs.tail_retention.{TailRetention, TailPolicy, TailTrigger}
+import std.obs.projected_event.{ProjectedEvent}
 import std.collections.{Vec}
 import std.obs.causal_graph.{ObsEventKind}
 
@@ -40,7 +42,7 @@ pub enum TriggerAction {
     Record,
     /// Freeze the causal flight-recorder window around the anomaly without crashing.
     HindsightFreeze,
-    /// Update `RuntimePressureVector` for self-regulating `@state_machine` degradation.
+    /// Update `RuntimePressureBpsV1` for self-regulating `@state_machine` degradation.
     SignalPressure,
     /// Debug / test / `SimUniverse` fail-fast trap.
     Trap,
@@ -48,7 +50,7 @@ pub enum TriggerAction {
 
 /// Self-regulating pressure vector updated by `TriggerAction.SignalPressure`.
 /// Pressure levels are normalized in basis points (`0..=10000`).
-pub struct RuntimePressureVector {
+pub struct RuntimePressureBpsV1 {
     pub memory_pressure_bps: u32,
     pub contention_pressure_bps: u32,
     pub budget_pressure_bps: u32,
@@ -57,12 +59,16 @@ pub struct RuntimePressureVector {
     pub last_signal_ns: u64,
 }
 
-impl RuntimePressureVector {
+/// Compatibility for the std.obs facade. Normalized basis points only.
+/// Never reinterpret native KovaRuntimePressureRawV1 bytes as this type.
+pub type RuntimePressureVector = RuntimePressureBpsV1
+
+impl RuntimePressureBpsV1 {
     @pure
     @no_alloc
     @no_suspend
-    pub fn zero() -> RuntimePressureVector {
-        return RuntimePressureVector {
+    pub fn zero() -> RuntimePressureBpsV1 {
+        return RuntimePressureBpsV1 {
             memory_pressure_bps: 0,
             contention_pressure_bps: 0,
             budget_pressure_bps: 0,
@@ -382,15 +388,34 @@ fn evaluate_rule_slot(
 /// Hot-configurable 3-axis control plane governing built-in hooks, premises, and probes.
 @unique
 pub struct ObsControlPlane {
+    pub tail: TailRetention,
     global_killed: bool,
     global_kill_epoch: u64,
     config_epoch: u64,
     default_rule: ObsControlRule,
     rules: Vec[ObsControlRule],
-    pressure: RuntimePressureVector,
+    pressure: RuntimePressureBpsV1,
 }
 
 impl ObsControlPlane {
+    pub fn tail_pressure_window(mut self, utilization_bps: u32) {
+        self.tail.pressure(self.pressure.max_pressure_bps(),utilization_bps)
+    }
+
+    fn tail_enabled(self, site: u32) -> bool {
+        return !self.global_killed && self.config_snapshot(site).sampling_rate_ppm != 0
+    }
+
+    pub fn retain(mut self, event: ProjectedEvent) {
+        let enabled = self.tail_enabled(event.site_id)
+        self.tail.observe(event,enabled)
+    }
+
+    pub fn trigger_tail(mut self, trigger: TailTrigger) -> bool {
+        let enabled = self.tail_enabled(trigger.operation_id)
+        return self.tail.trigger(trigger,enabled)
+    }
+
     pub fn new() -> ObsControlPlane {
         return ObsControlPlane.with_defaults(
             CompileGate.On,
@@ -405,12 +430,13 @@ impl ObsControlPlane {
         action: TriggerAction,
     ) -> ObsControlPlane {
         return ObsControlPlane {
+            tail: TailRetention.new(TailPolicy.defaults()),
             global_killed: false,
             global_kill_epoch: 0,
             config_epoch: 1,
             default_rule: ObsControlRule.new(0, compile_gate, sampling, action),
             rules: Vec[ObsControlRule].new(),
-            pressure: RuntimePressureVector.zero(),
+            pressure: RuntimePressureBpsV1.zero(),
         }
     }
 
@@ -669,7 +695,7 @@ impl ObsControlPlane {
         return true
     }
 
-    /// Update the self-regulating `RuntimePressureVector` in response to `TriggerAction.SignalPressure`.
+    /// Update the self-regulating `RuntimePressureBpsV1` in response to `TriggerAction.SignalPressure`.
     @no_alloc
     @no_suspend
     pub fn signal_pressure(mut self, kind: ObsEventKind, pressure_bps: u32, now_ns: u64) -> void {
@@ -687,7 +713,7 @@ impl ObsControlPlane {
     @pure
     @no_alloc
     @no_suspend
-    pub fn pressure_vector(self) -> RuntimePressureVector {
+    pub fn pressure_vector(self) -> RuntimePressureBpsV1 {
         return self.pressure
     }
 
@@ -712,7 +738,8 @@ impl ObsControlPlane {
 
 impl Drop for ObsControlPlane {
     fn drop(move self) -> void {
-        let ObsControlPlane { rules: move rules, .. } = move self
+        let ObsControlPlane { rules: move rules, tail: move tail, .. } = move self
+        tail.drop()
         rules.drop()
     }
 }

@@ -1,0 +1,203 @@
+//! CBPIR instruction support. Expand uses multiple operations or a runtime
+//! helper. Lower and Expand still require the normal type and ABI checks.
+package stage1.direct_common.direct_caps
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor, direct_shard_contains}
+import stage1.direct_common.direct_types.{DirectArch, DirectError, u32_to_i64}
+import stage1.pir.cbpir_format.{CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_u64}
+
+pub enum Capability { Lower, Expand, Fallback, Reject }
+
+pub struct BackendCaps {
+    pub llvm: Capability,
+    pub aarch64: Capability,
+    pub x86_64: Capability,
+}
+
+fn caps(llvm: Capability, arm: Capability, x64: Capability) -> BackendCaps {
+    return BackendCaps { llvm: llvm, aarch64: arm, x86_64: x64 }
+}
+
+pub fn direct_opcode_caps(op: u16) -> BackendCaps {
+    return match op {
+        0 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // NOP
+        1 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // BLOCK
+        2 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // PARAM
+        3 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // CONST
+        4 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // COPY
+        5 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // LOAD
+        6 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // STORE
+        7 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ADD
+        8 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // SUB
+        9 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // MUL
+        10 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // DIV
+        11 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // EQ
+        12 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // LT
+        13 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // CALL
+        14 => caps(Capability.Lower, Capability.Expand, Capability.Expand), // SWITCH
+        15 => caps(Capability.Lower, Capability.Expand, Capability.Expand), // AGGREGATE
+        16 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // EXTRACT
+        17 => caps(Capability.Lower, Capability.Expand, Capability.Expand), // INSERT
+        18 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // JUMP
+        19 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // BRANCH
+        20 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // RETURN
+        21 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // UNREACHABLE
+        22 => caps(Capability.Lower, Capability.Expand, Capability.Expand), // PHI
+        23 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ALLOCA
+        24 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // CAST
+        25 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ADDRESS_OF
+        26 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // CALL_RESOLVED
+        27 => caps(Capability.Lower, Capability.Expand, Capability.Expand), // REM
+        28 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // NE
+        29 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // LE
+        30 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // GT
+        31 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // GE
+        32 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // BIT_AND
+        33 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // BIT_OR
+        34 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // BIT_XOR
+        35 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // SHL
+        36 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // SHR
+        37 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // LOG_AND
+        38 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // LOG_OR
+        39 => caps(Capability.Expand, Capability.Expand, Capability.Fallback), // STR_CONCAT
+        40 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // NEG
+        41 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // NOT
+        42 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // BIT_NOT
+        43 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // DEREF
+        44 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ADDR_LOCAL
+        45 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // INTOP
+        46 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // BITCAST
+        47 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // WIDEN
+        48 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // SIZEOF
+        49 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ALIGNOF
+        50 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // VAR
+        51 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // LET
+        52 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // SET
+        53 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // UPDATE
+        54 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // WHILE
+        55 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // FOR
+        56 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // BREAK
+        57 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // CONTINUE
+        58 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // IF_EXPR
+        59 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // MATCH
+        60 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // MATCH_ARM
+        61 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // TRY
+        62 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // ORELSE
+        63 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // CATCH
+        64 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // DEFER
+        65 => caps(Capability.Expand, Capability.Fallback, Capability.Fallback), // WITH_MEM
+        66 => caps(Capability.Expand, Capability.Fallback, Capability.Fallback), // WITH_CTX
+        67 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // WITH_EXPR
+        68 => caps(Capability.Lower, Capability.Fallback, Capability.Fallback), // MUST_TAIL_CALL
+        69 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // WRAP
+        70 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // ENUM_CTOR
+        71 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // FIELD
+        72 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // STRUCT_SPREAD
+        73 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ARRAY_LIT
+        74 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // ARRAY_REPEAT
+        75 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ARRAY_GET
+        76 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ARRAY_SET
+        77 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // ARRAY_WITH
+        78 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // ARRAY_SUB
+        79 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // SLICE_LIT
+        80 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // SLICE_LEN
+        81 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // SLICE_INDEX
+        82 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // SLICE_SUB
+        83 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // STRING_SUB
+        84 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // PTR_LOAD
+        85 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // PTR_STORE
+        86 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // NEW
+        87 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // TYPED_ALLOC
+        88 => caps(Capability.Expand, Capability.Fallback, Capability.Fallback), // BOX_OP
+        89 => caps(Capability.Expand, Capability.Fallback, Capability.Fallback), // CHANNEL_OP
+        90 => caps(Capability.Expand, Capability.Fallback, Capability.Fallback), // SELECT_WAIT
+        91 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // CLOSURE
+        92 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // FN_ADDR
+        93 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // INVOKE
+        94 => caps(Capability.Expand, Capability.Fallback, Capability.Fallback), // SPAWN_CLOSURE
+        95 => caps(Capability.Expand, Capability.Expand, Capability.Fallback), // MAKE_DYN
+        96 => caps(Capability.Expand, Capability.Expand, Capability.Fallback), // DYN_CALL
+        97 => caps(Capability.Expand, Capability.Fallback, Capability.Fallback), // CTX_ID
+        98 => caps(Capability.Expand, Capability.Fallback, Capability.Fallback), // CTX_GET
+        99 => caps(Capability.Expand, Capability.Fallback, Capability.Fallback), // EVIDENCE_GET
+        100 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // ASSERT
+        101 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // BRANCH_HINT
+        102 => caps(Capability.Expand, Capability.Expand, Capability.Expand), // FMT_SPEC
+        103 => caps(Capability.Expand, Capability.Expand, Capability.Fallback), // MEM_OP
+        104 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ATOMIC_LOAD
+        105 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ATOMIC_STORE
+        106 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ATOMIC_RMW
+        107 => caps(Capability.Lower, Capability.Expand, Capability.Expand), // ATOMIC_CMPXCHG
+        108 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ATOMIC_FENCE
+        109 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // ATOMIC_SPIN_HINT
+        110 => caps(Capability.Expand, Capability.Expand, Capability.Fallback), // SUSPEND_YIELD
+        111 => caps(Capability.Expand, Capability.Expand, Capability.Fallback), // SUSPEND_SLEEP
+        112 => caps(Capability.Expand, Capability.Expand, Capability.Fallback), // SUSPEND_RECV
+        113 => caps(Capability.Expand, Capability.Expand, Capability.Fallback), // SUSPEND_SEND
+        114 => caps(Capability.Expand, Capability.Expand, Capability.Fallback), // SUSPEND_CHUNK
+        115 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // EXPR_STMT
+        116 => caps(Capability.Lower, Capability.Lower, Capability.Lower), // VOID_VAL
+        117 => caps(Capability.Lower, Capability.Fallback, Capability.Fallback), // SIMD
+        _ => caps(Capability.Reject, Capability.Reject, Capability.Reject),
+    }
+}
+
+pub fn direct_arch_capability(arch: DirectArch, op: u16) -> Capability {
+    let row = direct_opcode_caps(op)
+    return match arch {
+        DirectArch.Aarch64 => row.aarch64,
+        DirectArch.X86_64 => row.x86_64,
+    }
+}
+
+pub fn direct_legacy_win64_capability(op: u16) -> Capability {
+    return match op {
+        14 | 17 | 18 | 22 | 25 | 48 | 49 | 55 | 56 | 57 | 64 |
+        76 | 77 | 83 | 84 | 85 | 86 | 87 | 102 |
+        104 | 105 | 106 | 107 | 108 | 109 => Capability.Fallback,
+        _ => direct_arch_capability(DirectArch.X86_64, op),
+    }
+}
+
+fn check_unit_capabilities(cur: CbpirCursor, arch: DirectArch,
+                           shard: Option[DomainVec[u32]],
+                           legacy_win64: bool) -> Result[void, DirectError] {
+    for i in 0..cur.pod_count {
+        let pod = cur.pod_row(i)?
+        let id = u32_to_i64(pod.fn_id)
+        if !direct_shard_contains(shard, id) { continue }
+        let f = cur.func_row(id)?
+        if (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
+        let start = u32_to_i64(pod.insts_start)
+        let count = u32_to_i64(pod.insts_len)
+        if start + count > cur.inst_count {
+            return Err(DirectError.InvalidCbpir("inst index out of range"))
+        }
+        for j in 0..count {
+            let op = cur.read_u16(cur.insts_off + (start + j) * 32)
+            let cap = if legacy_win64 { direct_legacy_win64_capability(op) }
+                      else { direct_arch_capability(arch, op) }
+            if let Capability.Lower = cap { continue }
+            if let Capability.Expand = cap { continue }
+            let prefix = if arch == DirectArch.Aarch64 { "" } else { "direct_x86_64: " }
+            let msg = prefix + "unsupported CBPIR opcode=" + fmt_u64(builtin.to[u64](op)) + " in " + (cur.sym_str(f.name_sym)?)
+            if let Capability.Reject = cap { return Err(DirectError.InvalidCbpir(msg)) }
+            return Err(DirectError.Fallback(msg))
+        }
+    }
+    return Ok(void)
+}
+
+// Inspect only the opcode word of each selected instruction, before emitting
+// any bodies. Keep the function context used by the late fallback diagnostics.
+pub fn direct_check_unit_capabilities(cur: CbpirCursor, arch: DirectArch,
+                                      shard: Option[DomainVec[u32]]) -> Result[void, DirectError] {
+    return check_unit_capabilities(cur, arch, shard, false)
+}
+
+pub fn direct_check_legacy_win64_capabilities(cur: CbpirCursor,
+                                              shard: Option[DomainVec[u32]]) -> Result[void, DirectError] {
+    return check_unit_capabilities(cur, DirectArch.X86_64, shard, true)
+}

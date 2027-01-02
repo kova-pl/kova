@@ -1,0 +1,338 @@
+//! Proof consumers reconstruct the expected site from the current HIR. A
+//! diagnostic span or a serialized sidecar never supplies that identity.
+package stage1.pir.pco_plan
+
+import stage1.storage.map.{DomainMap}
+import stage1.verify.proof_api
+import stage1.kova_hir_proof_index.{ConcreteFnIdentity, ProofTarget}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{blake3_hex}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64}
+
+pub struct PcoContext {
+    pub source_digest: String,
+    pub dependency_digest: String,
+    pub target: String,
+    pub config: String,
+    pub pointer_bytes: u32,
+}
+
+// Until per-declaration dependency summaries are available use the complete
+// package source (including contracts, measures and borrow inputs). This loses
+// reuse on unrelated edits but cannot retain an old entry assumption.
+pub fn pco_function(ctx: PcoContext, pkg: String, link: String, _fid: u32) -> FunctionKey {
+    return FunctionKey.new(ProofInputV1 {
+        package_identity: pkg, function_id: link, function_name: link,
+        concrete_type_args: Vec[String].new(), body_digest: ctx.source_digest,
+        contract_digest: ctx.source_digest, measure_digest: ctx.source_digest,
+        dependency_digest: ctx.dependency_digest, frame_digest: ctx.source_digest,
+        target_id: ctx.target, target_config: ctx.config })
+}
+
+// Single canonical SiteKey builder is defined below as `pco_build_site_key`.
+
+pub struct PcoEvidence {
+    pub function_id: u32,
+    pub hir_site_id: u32,
+    pub fact: VerifiedFactV1,
+    pub outcome: ProofOutcomeV1,
+    pub provider_evidence: String = "",
+    pub provider_graph: String = "",
+    pub contract_digest: String = "",
+    pub hir_contract_digest: String = "",
+    pub provider_implementation: String = "",
+    pub policy_digest: String = "",
+    pub solver_version: String = "",
+    pub cleanup_digest: String = "",
+    pub premises_consistent: bool,
+    pub operation_id: u32 = 0,
+    pub policy_generation: u64 = 0,
+    pub check_mode: SiteCheckMode = SiteCheckMode.VerifiedElision,
+}
+
+// Ordinary (non-Manager) PCO acceptance. Manager predicates require live
+// verifier-owned authority and full guard/provider VC reconstruction via
+// pco_accept_manager; reject them unconditionally here.
+pub fn pco_accept(table: VerifiedFactTable, evidence: PcoEvidence,
+                  expected: SiteKey, ctx: PcoContext) -> bool {
+    if ctx.source_digest == "" || ctx.dependency_digest == "" || ctx.config == "" { return false }
+    // The current SMT encoder assumes 64-bit pointer arithmetic. Conservatively
+    // reject all overflow facts for other pointer widths at this boundary.
+    if ctx.pointer_bytes != 8 && expected.fact_kind == Some(FactKind.NoOverflow) { return false }
+    let kind = expected.fact_kind ?? { return false }
+    if manager_operation(kind) != "" { return false }
+    if evidence.fact.site_key.format() != expected.format() || evidence.fact.fact_kind != kind { return false }
+    let row = table.lookup(expected) ?? { return false }
+    if row[0].proof_vc_key.format() != evidence.fact.proof_vc_key.format() { return false }
+    return check_evidence(row[0], evidence.outcome, expected, ctx.target,
+        evidence.outcome.dep_digest == ctx.dependency_digest, evidence.premises_consistent).eligible
+}
+
+// Independent live provider authority populated directly from the verifier's
+// ManagerEvidence discharge, never read back from candidate PcoEvidence rows.
+pub struct ManagerProviderAuthority {
+    pub provider_id: u32,
+    pub operation_symbol: String,
+    pub contract_digest: String,
+    pub hir_contract_digest: String,
+    pub provider_evidence: String,
+    pub provider_graph: String,
+    pub provider_implementation: String,
+    pub policy_digest: String,
+    pub solver_id: String,
+    pub solver_version: String,
+    pub active: bool = true,
+    pub revoked: bool = false,
+}
+
+// Manager PCO acceptance requires both a verifier-owned VerifiedFactTable and
+// an independent live ManagerProviderAuthority registry. Provider digests,
+// policy, cleanup, and the VcDescriptorV1 key are reconstructed exclusively
+// from the independent provider authority (never self-referenced from evidence).
+pub fn pco_accept_manager(table: VerifiedFactTable,
+                          providers: DomainMap[u32, ManagerProviderAuthority],
+                          provider_id: u32, evidence: PcoEvidence, expected: SiteKey,
+                          ctx: PcoContext, guard_id: String, hir_contract_digest: String,
+                          path_digest: String, expected_script: String) -> bool {
+    if ctx.source_digest == "" || ctx.dependency_digest == "" || ctx.config == "" { return false }
+    let kind = expected.fact_kind ?? { return false }
+    if manager_operation(kind) == "" || !manager_abi(kind, expected.operation_kind,
+        expected.bit_width, expected.signedness, ctx.pointer_bytes) { return false }
+    let auth = providers.get(provider_id) ?? { return false }
+    if !auth.active || auth.revoked || auth.provider_id != provider_id ||
+       auth.operation_symbol == "" || auth.contract_digest == "" ||
+       auth.hir_contract_digest == "" || auth.provider_evidence == "" ||
+       auth.provider_graph == "" || auth.provider_implementation == "" ||
+       auth.policy_digest == "" || auth.solver_id == "" ||
+       auth.solver_version == "" || auth.solver_version == "unknown" { return false }
+    if guard_id == "" || hir_contract_digest == "" || path_digest == "" || expected_script == "" {
+        return false
+    }
+    if guard_id != blake3_hex("guard/" + expected.format()) { return false }
+    if auth.hir_contract_digest != hir_contract_digest { return false }
+    let expected_policy = blake3_hex("manager-pco/v1/" + ctx.config +
+        auth.solver_id + auth.solver_version)
+    if auth.policy_digest != expected_policy { return false }
+    let expected_cleanup = blake3_hex("no-cleanup/v1/" + path_digest + auth.provider_implementation)
+    // Candidate evidence must match the independent live provider authority on every field.
+    if evidence.contract_digest != auth.contract_digest ||
+       evidence.hir_contract_digest != auth.hir_contract_digest ||
+       evidence.provider_evidence != auth.provider_evidence ||
+       evidence.provider_graph != auth.provider_graph ||
+       evidence.provider_implementation != auth.provider_implementation ||
+       evidence.policy_digest != auth.policy_digest ||
+       evidence.outcome.solver_id != auth.solver_id ||
+       evidence.solver_version != auth.solver_version ||
+       evidence.cleanup_digest != expected_cleanup { return false }
+    if evidence.fact.site_key.format() != expected.format() || evidence.fact.fact_kind != kind { return false }
+    if evidence.outcome.proof_kind != ProofKind.Exact || evidence.outcome.trust_mode != TrustMode.ModeA ||
+       evidence.outcome.coverage != Coverage.Complete { return false }
+    // Reconstruct the VC exclusively from the independent provider authority.
+    let mut deps = Vec[String].new()
+    deps.push(auth.contract_digest)
+    deps.push(auth.provider_evidence)
+    deps.push(auth.provider_graph)
+    deps.push(auth.hir_contract_digest)
+    let rebuilt = VcDescriptorV1.new(guard_id, expected, expected.operation_kind, expected_script,
+        move deps, Vec[String].new(), "manager-pco/v1", auth.policy_digest, 1000)
+    let expected_vc = rebuilt.vc_key.format()
+    if evidence.fact.proof_vc_key.format() != expected_vc ||
+       evidence.outcome.vc_key.format() != expected_vc { return false }
+    let row = table.lookup(expected) ?? { return false }
+    if row[0].proof_vc_key.format() != expected_vc { return false }
+    return check_evidence(row[0], evidence.outcome, expected, ctx.target,
+        evidence.outcome.dep_digest == ctx.dependency_digest, evidence.premises_consistent).eligible
+}
+
+// All keys, including the original arithmetic keys, pass through this
+// constructor. Do not change the wire spelling of the non-Manager fields.
+pub fn pco_build_site_key(ctx: PcoContext, pkg: String, link: String, fid: u32, body: u32,
+                          operation: String, op: String, kind: FactKind, operands: String,
+                          types: String, bits: i64, signed: bool,
+                          manager: Option[ManagerGuardIdentity]) -> Option[SiteKey] {
+    if bits <= 0 || link == "" { return None }
+    let mut args = operands
+    let mut ty = types
+    let mut flow = f"body:{body}/" + ctx.source_digest
+    if let Some(m) = manager {
+        if !manager_abi(kind, op, bits, signed, ctx.pointer_bytes) ||
+            m.owner_version < 0 || m.footprint_version < 0 || m.owner == "" || m.resource == "" ||
+            m.operands == "" || m.sub_operation == "" || m.manager_type == "" || m.resource_type == "" ||
+            m.boundary_digest == "" || m.path_digest == "" || m.frontier_digest == "" { return None }
+        args = m.operand_key()
+        ty = m.type_key()
+        flow = flow + m.flow_key()
+    } else if manager_operation(kind) != "" { return None }
+    return Some(SiteKey { function_key: pco_function(ctx, pkg, link, fid),
+        operation_id: operation, operation_kind: op, fact_kind: Some(kind),
+        operand_identity: args, type_identity: ty, bit_width: bits,
+        signedness: signed, control_flow_context: flow })
+}
+
+pub fn manager_abi(kind: FactKind, op: String, bits: i64, signed: bool, bytes: u32) -> bool {
+    if signed || op == "" || manager_operation(kind) != op || (bytes != 4 && bytes != 8) { return false }
+    if kind == FactKind.LiveHandle { return bits == 32 }
+    if kind == FactKind.DisjointRegion { return bits == 8 * builtin.to[i64](bytes) }
+    return bits == 64
+}
+
+pub enum ManagerEvent {
+    Reset, Destroy, Remove, Reuse, BorrowMutation, Spend, Rotate, Transfer,
+    AliasWrite, Suspend, Ffi, Revoke,
+}
+
+// One lattice cell per (owner, resource, predicate, ordered operands).
+// Unresolved aliases and calls are applied to every potentially overlapping
+// cell. A killed value cannot become valid again by reusing a counter.
+pub struct ManagerState {
+    pub kind: FactKind,
+    pub identity: String,
+    pub version: i64 = 0,
+    pub footprint: i64 = 0,
+    pub rejection: String = "",
+}
+
+impl ManagerState {
+    pub fn invalidate(mut self, event: ManagerEvent) {
+        let mut reason = "alias_interference"
+        if event == ManagerEvent.Reset || event == ManagerEvent.Destroy {
+            if self.kind != FactKind.ValidEpoch && self.kind != FactKind.DisjointRegion { return }
+            reason = "stale_epoch"
+        } else if event == ManagerEvent.Remove || event == ManagerEvent.Reuse {
+            if self.kind != FactKind.LiveHandle { return }
+            reason = "stale_epoch"
+        } else if event == ManagerEvent.Spend || event == ManagerEvent.Rotate {
+            if self.kind != FactKind.BudgetReserved { return }
+            reason = "reservation_consumed"
+        } else if event == ManagerEvent.Revoke { reason = "provider_suspended" }
+        if event == ManagerEvent.AliasWrite || event == ManagerEvent.Ffi ||
+           event == ManagerEvent.BorrowMutation || event == ManagerEvent.Suspend { self.footprint += 1 }
+        self.version += 1
+        if self.rejection == "" { self.rejection = reason }
+    }
+
+    pub fn intersect(mut self, other: ManagerState) {
+        if self.kind != other.kind || self.identity != other.identity ||
+           self.version != other.version || self.footprint != other.footprint ||
+           other.rejection != "" { self.invalidate(ManagerEvent.AliasWrite) }
+    }
+}
+
+pub enum SiteCheckMode {
+    Checked,
+    VerifiedElision,
+    CheckedCanary,
+    ShadowChecked,
+    QuarantinedChecked,
+}
+
+pub struct SiteCheckPlan {
+    pub operation_id: u32 = 0,
+    pub check_mode: SiteCheckMode = SiteCheckMode.Checked,
+    pub fact_digest: String = "",
+    pub policy_generation: u64 = 0,
+    pub flags: u16 = 0,
+}
+
+pub const CHECK_CANARY: u16 = 0x1200
+pub const CHECK_PASS: u16 = 0x1201
+pub const CHECK_FAIL: u16 = 0x1202
+pub const PREMISE_UNKNOWN: u16 = 0x1203
+pub const SHADOW_DIVERGENCE: u16 = 0x1204
+pub const CHECK_BUDGET_EXHAUSTED: u16 = 0x1205
+
+// One instance per worker. Charge elapsed time even for failed attempts.
+// Budget admission never controls whether the checked instruction executes.
+pub struct ShadowWindow {
+    pub start_ns: u64 = 0,
+    pub spent_ns: u64 = 0,
+    pub count: u32 = 0,
+}
+
+impl ShadowWindow {
+    pub fn admit(mut self, now: u64, projection_bytes: u32) -> bool {
+        if now < self.start_ns || projection_bytes > 64 { return false }
+        if now - self.start_ns >= 100000000 {
+            self.start_ns = now
+            self.spent_ns = 0
+            self.count = 0
+        }
+        if self.count >= 256 || self.spent_ns >= 100000 { return false }
+        self.count += 1
+        return true
+    }
+
+    pub fn charge(mut self, elapsed: u64) {
+        if elapsed >= 100000 { self.spent_ns = 100000 }
+        else { self.spent_ns += elapsed }
+    }
+}
+
+pub fn shadow_sample(id: u32, incarnation: u64, occurrence: u64) -> bool {
+    if id == 0 { return false }
+    if occurrence == 0 { return true }
+    let salt = builtin.to[u64](id) ^ incarnation ^ (incarnation >> 32)
+    return ((occurrence ^ salt ^ (salt >> 10)) & 1023) == 0
+}
+
+pub enum EntryVariant {
+    Original,
+    Guarded,
+    DischargedInternal,
+}
+
+pub struct EntryVariantPlan {
+    pub hir_fn_id: u32,
+    pub variant: EntryVariant,
+    pub original_symbol: String,
+    pub variant_symbol: String,
+    pub argument_abi_digest: String,
+    pub assumptions_digest: String,
+    pub guard_digest: String,
+    pub allowed_call_sites: DomainVec[String],
+    pub authorized_operations: DomainVec[String],
+}
+
+pub fn pco_target_config(target: ProofTarget) -> String {
+    return blake3_hex(key_field(target.triple) + key_field(fmt_i64(builtin.to[i64](target.pointer_bytes))) +
+        key_field(fmt_i64(target.pointer_bits)) + key_field(fmt_i64(builtin.to[i64](target.pointer_align))) +
+        key_field(target.byte_order) + key_field(target.data_layout_digest) + key_field(target.arithmetic_semantics) +
+        key_field(target.assertion_profile) + key_field(target.abi_digest))
+}
+
+// Driver supplies the logical dependency, contract and measure digests.
+// Both lowering and proof production use the same V1 field ordering.
+pub fn pco_concrete_function(instance: ConcreteFnIdentity, target: ProofTarget, body: String,
+                             contract: String, measure: String, dependencies: String,
+                             frame: String) -> Result[FunctionKey, String] {
+    if !instance.complete || instance.concrete_fn_id == "" || target.triple == "" ||
+       (target.pointer_bytes != 4 && target.pointer_bytes != 8) ||
+       target.pointer_bits != builtin.to[i64](target.pointer_bytes) * 8 ||
+       target.pointer_align == 0 || target.byte_order == "" || target.data_layout_digest == "" ||
+       target.arithmetic_semantics == "" || target.assertion_profile == "" || target.abi_digest == "" ||
+       body == "" || contract == "" || measure == "" || dependencies == "" || frame == "" {
+        return Err("incomplete concrete proof input")
+    }
+    let mut args = Vec[String].new()
+    for i in 0..instance.concrete_type_args.len() { args.push(instance.concrete_type_args.index_get(i)) }
+    return Ok(FunctionKey.new(ProofInputV1 {
+        package_identity: instance.package_id, function_id: instance.concrete_fn_id,
+        function_name: instance.concrete_symbol, concrete_type_args: move args, body_digest: body,
+        contract_digest: contract, measure_digest: measure, dependency_digest: dependencies,
+        frame_digest: frame, target_id: target.triple, target_config: pco_target_config(target),
+    }))
+}
+
+pub fn pco_build_op_site_key(function_key: FunctionKey, op: OperationIdentity, predicate: Option[FactKind]) -> SiteKey {
+    return SiteKey { function_key: function_key, operation_id: op.operation_id, operation_kind: op.operation_kind,
+        fact_kind: predicate, operand_identity: op.operand_identity, type_identity: op.type_identity,
+        bit_width: op.bit_width, signedness: op.signedness, control_flow_context: op.control_flow_context }
+}
+
+pub fn pco_plan_digest(target_config: String, artifact_input: String, entry_authority: String,
+                       generation: i64, sorted_admitted: Vec[String]) -> String {
+    return blake3_hex(key_field("kova.pco.plan.v2") + key_field(target_config) + key_field(artifact_input) +
+        key_field(entry_authority) + key_field(fmt_i64(generation)) + key_list(sorted_admitted))
+}

@@ -20,19 +20,35 @@
 //!   INFRA_ERROR   | infra_error   |  2   | Invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error
 package stage1.verify.verify_driver
 
+import stage1.verify.manager_certificate_io.{ManagerPublication, revoke_changed, matches_manager_receipt, record_array, premise_array}
+import stage1.verify.manager_refinement.{Permission}
+import stage1.verify.manager_tcb.{PremiseReceipt, write_receipt}
+import stage1.verify.manager_provider.{MANAGER_SEMANTICS, ManagerEvidence, resolve_managers, prepare_managers, discharge_managers}
+import stage1.verify.proof_encap.{ContextDigest, PROOF_ENCAP_DOMAIN}
+import stage1.verify_cache.{read_proved, publish_proved}
+import stage1.verify.repro.{decode_arguments, ReproSite, repro_site, replay_source, ReproResult}
+import stage1.verify.proof_api.{VerifiedFactTable, ProofKind, VerificationCoverage, DimensionVerdict}
+import stage1.verify.proof_admission.{ProofSnapshot}
+import stage1.verify.proof_session.{ProofExecution, ProofSession, proof_annotations, proof_frame, proof_key, verify_function, save_function, open_session_pool, close_session_pool, VcBatch, solve_vc_batch, commit_vc}
+import stage1.verify.semantic_closure.{SemanticGraph, proof_dependencies, semantic_field}
+import stage1.kova_syntax_arena.{SyntaxTokenStream}
+import stage1.verify.semantic_hir.{theory_diagnostic, proof_expression, proof_symbol}
+
 import runtime_abi.{host_path_join}
-import stage1.kova_hir_model.{HIR_EFF_GHOST, HirContract, TypedHir}
+import stage1.kova_hir_model.{HIR_EFF_GHOST, HirContract, HirFunc, TypedHir}
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
+import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{
     BuiltinAssumeRecord, DebugGuardRecord, FnParamSpec, FnVerifyBundle,
     TrustedPremiseRecord, UsedAxiomRecord, VERIFY_AXIOM_KERNEL_VERSION,
     VerifyVcGoal,
-    hir_build_fn_vcs_with_rlimit, hir_fn_has_contracts,
+    reduce_coverage, hir_fn_has_contracts, hir_fn_fingerprint,
 }
 import stage1.verify.smt_emit.{smt_sanitize_ident}
 import stage1.verify.verify_receipt.{
-    FrameworkEvidence, empty_framework_evidence, write_framework_fields, framework_digest, format_framework_text,
+    dimension_name, coverage_json, coverage_binding, write_solver_telemetry,
+    projected_fact_digest, FrameworkEvidence, empty_framework_evidence, write_framework_fields, framework_digest, format_framework_text,
     ParsedVerifyReceipt, VERIFY_RECEIPT_SCHEMA, VERIFY_VERIFIER_VERSION,
     VerifyIdentity, VerifyInvalidation, VerifyLiveCounts,
     verify_axiom_definition_digest, verify_check_cached_axioms,
@@ -42,18 +58,20 @@ import stage1.verify.verify_receipt.{
     verify_fmt_tcb_axiom_line, verify_fmt_tcb_tep_line,
     verify_parse_receipt_json, verify_parse_receipt_json_for_check, verify_write_shared_receipt_fields,
 }
+import stage1.verify.z3_scheduler.{SolverTelemetry, solver_telemetry}
+import std.process.{env_get}
 import stage1.verify.z3_runner.{
     CounterexampleBinding,
     VERIFY_STATUS_EMITTED, VERIFY_STATUS_FAILED, VERIFY_STATUS_MISSING_SOLVER,
     VERIFY_STATUS_PROVED, VERIFY_STATUS_SOLVER_ERROR, VERIFY_STATUS_TIMEOUT,
     VERIFY_STATUS_UNKNOWN,
-    Z3RunResult, z3_missing_solver_hint, z3_probe_solver_version,
-    z3_resolve_solver, z3_run_smt2, z3_status_name,
+    z3_missing_solver_hint, z3_probe_solver_version,
+    z3_resolve_solver, z3_status_name,
 }
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
-import std.text.{byte_at, byte_len, byte_slice, contains}
+import std.text.{byte_at, byte_len, byte_slice, contains, parse_i64}
 
 pub const VERIFY_EXIT_OK: i64 = 0
 pub const VERIFY_EXIT_USAGE: i64 = 2
@@ -136,6 +154,9 @@ pub fn verify_exit_code_for_verdict(v: i64) -> i64 {
 }
 
 pub struct VerifyOptions {
+    pub all_concrete: bool = false,
+    pub emit_repro_dir: String = "",
+    pub target_triple: String = "",
     pub revoked_rules: DomainVec[String],
     pub json_output: bool,
     pub output_format: String,
@@ -211,6 +232,7 @@ impl TargetReplayReport {
 }
 
 pub struct VerifyTargetReport {
+    pub coverage: VerificationCoverage,
     pub fn_name: String,
     pub ret_type: String,
     pub file: String,
@@ -235,9 +257,6 @@ pub struct VerifyTargetReport {
 
 impl VerifyTargetReport {
     pub fn destroy(self) -> void {
-        self.inputs.destroy()
-        self.used_axioms.destroy()
-        self.trusted_entry_points.destroy()
     }
 }
 
@@ -251,6 +270,11 @@ pub struct SkippedTargetReport {
 }
 
 pub struct PcoFactItem {
+    pub site_key: String,
+    pub vc_key: String,
+    pub target_id: String,
+    pub bit_width: i64,
+    pub signedness: bool,
     pub fact_kind: String,
     pub vc_goal: String,
     pub file: String,
@@ -261,6 +285,7 @@ pub struct PcoFactItem {
 
 pub struct PcoFnFactsReport {
     pub fn_name: String,
+    pub function_identity: String,
     pub file: String,
     pub fn_hir_fingerprint: String,
     pub proof_mode: String,
@@ -269,11 +294,20 @@ pub struct PcoFnFactsReport {
 
 impl PcoFnFactsReport {
     pub fn destroy(self) -> void {
-        self.facts.destroy()
     }
 }
 
 pub struct VerifyGoalReport {
+    pub operation_id: String = "",
+    pub vc_key: String = "",
+    pub repro_site: ReproSite = ReproSite {},
+    pub replay_source: String = "",
+    pub regression_source: String = "",
+    pub exact_replay: bool = false,
+    pub repro: ReproResult = ReproResult {},
+    pub arguments_ready: bool = false,
+    pub argument_decls: String = "",
+    pub call_args: String = "",
     pub fn_name: String,
     pub goal_name: String,
     pub kind: String,
@@ -300,12 +334,22 @@ pub struct VerifyGoalReport {
 
 impl VerifyGoalReport {
     pub fn destroy(self) -> void {
-        self.counterexample.destroy()
-        self.used_axioms.destroy()
     }
 }
 
 pub struct VerifyReport {
+    pub telemetry: SolverTelemetry,
+    pub solver_ms: i64 = 0,
+    pub model_ms: i64 = 0,
+    pub shrink_ms: i64 = 0,
+    pub cached_goals: i64 = 0,
+    pub admission_solved: i64 = 0,
+    pub admission_reused: i64 = 0,
+    pub cache_root: String = "",
+    pub compiler_digest: String = "",
+    pub solver_digest: String = "",
+    pub function_hits: i64 = 0,
+    pub vc_hits: i64 = 0,
     pub framework: FrameworkEvidence,
     pub exit_code: i64,
     pub solver_resolved: String,
@@ -354,7 +398,14 @@ pub struct VerifyReport {
     pub skipped_keys: DomainVec[String],
     pub source_file_digests: DomainVec[String],
     pub target_fn_fingerprints: DomainVec[String],
+    pub manager_sites: DomainVec[ManagerPublication],
+    pub manager_receipts: DomainVec[PremiseReceipt],
+    pub manager_evidence: DomainVec[ManagerEvidence],
+    pub manager_records: DomainVec[String],
+    pub manager_hits: i64 = 0,
+    pub outstanding_managers: i64 = 0,
     pub dep_digests: DomainVec[String],
+    pub lock_digests: DomainVec[String],
     pub cert_entries: DomainVec[String],
     pub premise_entries: DomainVec[String],
 }
@@ -362,6 +413,7 @@ pub struct VerifyReport {
 impl VerifyReport {
     pub fn new() -> VerifyReport {
         return VerifyReport {
+            telemetry: solver_telemetry(),
             framework: empty_framework_evidence(),
             exit_code: VERIFY_EXIT_OK,
             solver_resolved: "",
@@ -410,7 +462,12 @@ impl VerifyReport {
             skipped_keys: DomainVec[String].with_capacity(8),
             source_file_digests: DomainVec[String].with_capacity(4),
             target_fn_fingerprints: DomainVec[String].with_capacity(16),
+            manager_sites: DomainVec[ManagerPublication].new(),
+            manager_records: DomainVec[String].new(),
+            manager_receipts: DomainVec[PremiseReceipt].new(),
+            manager_evidence: DomainVec[ManagerEvidence].new(),
             dep_digests: DomainVec[String].with_capacity(8),
+            lock_digests: DomainVec[String].with_capacity(8),
             cert_entries: DomainVec[String].with_capacity(16),
             premise_entries: DomainVec[String].with_capacity(8),
         }
@@ -422,33 +479,16 @@ impl VerifyReport {
             self.results.index_get(i).destroy()
             i += 1
         }
-        self.results.destroy()
         i = 0
         while i < self.targets.len() {
             self.targets.index_get(i).destroy()
             i += 1
         }
-        self.targets.destroy()
-        self.skipped_targets.destroy()
-        self.trusted_premises.destroy()
-        self.builtin_assumes.destroy()
-        self.debug_guards.destroy()
         i = 0
         while i < self.pco_functions.len() {
             self.pco_functions.index_get(i).destroy()
             i += 1
         }
-        self.pco_functions.destroy()
-        self.stale_reasons.destroy()
-        self.affected_targets.destroy()
-        self.target_files.destroy()
-        self.target_functions.destroy()
-        self.skipped_keys.destroy()
-        self.source_file_digests.destroy()
-        self.target_fn_fingerprints.destroy()
-        self.dep_digests.destroy()
-        self.cert_entries.destroy()
-        self.premise_entries.destroy()
     }
 }
 
@@ -550,11 +590,12 @@ fn verify_file_for_id(file_paths: DomainVec[String], file_id: u16) -> String {
     return "<input>"
 }
 
-fn clone_ce(src: DomainVec[CounterexampleBinding]) -> DomainVec[CounterexampleBinding] {
+fn clone_ce(src: DomainVec[CounterexampleBinding], include_result: bool) -> DomainVec[CounterexampleBinding] {
     let dst = DomainVec[CounterexampleBinding].with_capacity(src.len())
     let mut i: i64 = 0
     while i < src.len() {
-        dst.push(src.index_get(i))
+        let binding = src.index_get(i)
+        if include_result || binding.kind != "result" { dst.push(binding) }
         i += 1
     }
     return dst
@@ -585,8 +626,31 @@ fn verify_fn_matches_exact_filter(hir: TypedHir, fid: u32, fname: String, fn_fil
     return false
 }
 
+// Proof collection and VC generation must agree on the roots, including
+// concrete instances selected via their generic template's name.
+pub fn verify_selected(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContract],
+                       loop_owners: DomainMap[i64, u32], opts: VerifyOptions) -> bool {
+    if f.is_imported || f.span.file_id != 0 { return false }
+    let name = hir.pool.sym_text(f.name_sym)
+    if opts.fn_filter != "" { return verify_fn_matches_exact_filter(hir, f.def_id, name, opts.fn_filter) }
+    return (f.effect_flags & HIR_EFF_GHOST) == 0 &&
+        (opts.pattern_filter == "" || verify_pattern_matches(opts.pattern_filter, name)) &&
+        (opts.all_concrete || hir_fn_has_contracts(contracts, f.def_id, hir, loop_owners))
+}
+
+fn goal_dimension(status: i64) -> DimensionVerdict {
+    if status == VERIFY_STATUS_PROVED { return DimensionVerdict.Proved }
+    if status == VERIFY_STATUS_FAILED { return DimensionVerdict.Failed }
+    if status == VERIFY_STATUS_TIMEOUT { return DimensionVerdict.Timeout }
+    if status == VERIFY_STATUS_UNKNOWN { return DimensionVerdict.Unknown }
+    return DimensionVerdict.Error
+}
+
 pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
-                      file_paths: DomainVec[String], opts: VerifyOptions,
+                      loop_owners: DomainMap[i64, u32], graph: SemanticGraph,
+                      file_paths: DomainVec[String], streams: DomainVec[SyntaxTokenStream], opts: VerifyOptions,
+                      execution: Option[ProofExecution], source: String, target: String, external: String,
+                      file_digest: fn(String) -> String,
                       write_file: fn(String, String) -> Result[void, String],
                       mut report: VerifyReport) -> VerifyReport {
     if !report.solver_probed {
@@ -595,7 +659,29 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         if let Some(sp) = solver_opt {
             report.solver_resolved = sp
             report.solver_available = true
-            report.solver_version = z3_probe_solver_version(sp)
+            report.solver_digest = file_digest(sp)
+            if report.solver_digest == "" { report.cache_root = "" }
+            let version_key = "version:" + semantic_field(sp) + report.solver_digest
+            let mut cached_version = ""
+            if report.cache_root != "" {
+                cached_version = read_proved(report.cache_root, version_key)
+            }
+            if cached_version != "" && cached_version != "unknown" {
+                report.solver_version = cached_version
+            } else {
+                report.solver_version = z3_probe_solver_version(sp)
+                // Retry a transient failed probe before disabling the entire
+                // proof cache. Never bind a receipt to a guessed identity.
+                if report.solver_version == "unknown" {
+                    report.solver_version = z3_probe_solver_version(sp)
+                }
+                if report.solver_version == "" || report.solver_version == "unknown" {
+                    report.solver_version = "unknown"
+                    report.cache_root = ""
+                } else if report.cache_root != "" {
+                    let _ = publish_proved(report.cache_root, version_key, report.solver_version)
+                }
+            }
         } else {
             report.solver_resolved = ""
             report.solver_available = false
@@ -618,9 +704,25 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
     let checking_receipt = opts.check_receipt_path != ""
     let export_only = opts.emit_only || !report.solver_available
 
+    let policy = sha256_hex("fv-next-2.v1" + semantic_field(report.compiler_digest) +
+        semantic_field(report.solver_resolved) + semantic_field(report.solver_digest) +
+        semantic_field(report.solver_version) + semantic_field(opts.assertion_profile) +
+        semantic_field(target) +
+        semantic_field(VERIFY_AXIOM_KERNEL_VERSION) + sha256_hex(report.axioms_source) +
+        f"{unroll}/{opts.rlimit}/" + external)
+    let mut session = ProofSession { root: report.cache_root, solver: report.solver_resolved,
+        policy: policy, target: target, timeout_ms: timeout_ms, unroll: unroll, rlimit: opts.rlimit,
+        execution: execution }
+    let manager_context = ContextDigest { toolchain_version: VERIFY_VERIFIER_VERSION + report.compiler_digest,
+        proof_format: PROOF_ENCAP_DOMAIN, target_triple: target, semantics_version: MANAGER_SEMANTICS,
+        solver_id: report.solver_digest + report.solver_version }
+    // Pool configuration clamps the invocation to 1..8 solver lanes.
+    let jobs = parse_i64(env_get("KOVA_VERIFY_JOBS") ?? "4") ?? 4
+    let pool = open_session_pool(session, report.solver_version, jobs)
+    defer close_session_pool(pool)
+
     // Collect generic template def_ids that have at least one non-imported concrete instantiation.
     let instantiated_origins = DomainVec[u32].with_capacity(8)
-    defer instantiated_origins.destroy()
     let mut mi: i64 = 0
     while mi < hir.funcs.len() {
         let mf = hir.funcs.index_get(mi)
@@ -632,77 +734,88 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         mi += 1
     }
 
+    let components = DomainMap[String, String].new()
+    let mut facts = VerifiedFactTable.new()
     let mut fi: i64 = 0
     while fi < hir.funcs.len() {
         let f = hir.funcs.index_get(fi)
         let fid = f.def_id
         fi += 1
-        if f.is_imported { continue }
+        if !verify_selected(hir, f, contracts, loop_owners, opts) { continue }
+        if let Some(run) = execution { run.select(fid) }
         let fname = hir.pool.sym_text(f.name_sym)
         let fpath = verify_file_for_id(file_paths, f.span.file_id)
-        let is_ghost = (f.effect_flags & HIR_EFF_GHOST) != 0
-        let has_contracts = hir_fn_has_contracts(contracts, fid, hir)
-
-        // Track uninstantiated generics explicitly instead of silently dropping them.
-        if f.is_generic && f.type_param_len > 0 {
-            if verify_u32_vec_contains(instantiated_origins, fid) {
-                continue
-            }
-            let selected = if opts.fn_filter != "" {
-                fname == opts.fn_filter
-            } else if opts.pattern_filter != "" {
-                !is_ghost && has_contracts && verify_pattern_matches(opts.pattern_filter, fname)
-            } else {
-                !is_ghost && has_contracts
-            }
-            if selected {
-                if opts.fn_filter != "" { report.fn_filter_matches += 1 }
-                verify_record_skip(
-                    report, fname, fpath,
-                    builtin.to[i64](f.span.line), builtin.to[i64](f.span.col),
-                    "uninstantiated_generic",
-                    "generic function `" + fname + "` has contracts but no concrete monomorphized instantiation in target scope",
-                )
-            }
+        let generic = f.is_generic && f.type_param_len > 0
+        if generic && verify_u32_vec_contains(instantiated_origins, fid) { continue }
+        if opts.fn_filter != "" { report.fn_filter_matches += 1 }
+        if generic || f.is_extern {
+            verify_record_skip(
+                report, fname, fpath,
+                builtin.to[i64](f.span.line), builtin.to[i64](f.span.col),
+                if generic { "uninstantiated_generic" } else { "extern_no_body" },
+                if generic {
+                    "generic function `" + fname + "` has contracts but no concrete monomorphized instantiation in target scope"
+                } else {
+                    "extern function `" + fname + "` has no Kova body to verify"
+                },
+            )
             continue
-        }
-
-        // Track extern declarations with contracts explicitly instead of silently dropping them.
-        if f.is_extern {
-            let selected = if opts.fn_filter != "" {
-                fname == opts.fn_filter
-            } else if opts.pattern_filter != "" {
-                !is_ghost && has_contracts && verify_pattern_matches(opts.pattern_filter, fname)
-            } else {
-                !is_ghost && has_contracts
-            }
-            if selected {
-                if opts.fn_filter != "" { report.fn_filter_matches += 1 }
-                verify_record_skip(
-                    report, fname, fpath,
-                    builtin.to[i64](f.span.line), builtin.to[i64](f.span.col),
-                    "extern_no_body",
-                    "extern function `" + fname + "` has no Kova body to verify",
-                )
-            }
-            continue
-        }
-
-        if opts.fn_filter != "" {
-            if !verify_fn_matches_exact_filter(hir, fid, fname, opts.fn_filter) { continue }
-            report.fn_filter_matches += 1
-        } else if opts.pattern_filter != "" {
-            if is_ghost || !has_contracts { continue }
-            if !verify_pattern_matches(opts.pattern_filter, fname) { continue }
-        } else {
-            if is_ghost { continue }
-            if !has_contracts { continue }
         }
 
         report.functions_checked += 1
         report.target_functions.push(fname)
-        let bundle = hir_build_fn_vcs_with_rlimit(hir, contracts, fid, fpath, unroll, opts.rlimit)
-        report.target_fn_fingerprints.push(fname + "=" + bundle.fn_hir_fingerprint)
+        let symbol = proof_symbol(hir, f)
+        let cone = graph.digest(symbol, components) catch err {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = err
+            return report
+        }
+        let mut managers = resolve_managers(hir, f, contracts, graph, components, manager_context, policy)
+        // Receipts are unsigned. Reconstruct the registry with independent
+        // solver outcomes even when the receipt matches all input digests.
+        let receipt_only = checking_receipt && managers.dependency == ""
+        if managers.dependency != "" { report.outstanding_managers += 1 }
+        session.manager_dependency = managers.dependency
+        session.accepted_manager_key = ""
+        let deps = proof_dependencies(graph, symbol, components)
+        let package_id = semantic_field(hir.module.pkg_name) + fpath
+        let frame = proof_frame(hir, f)
+        let (contract, measure) = proof_annotations(f, contracts, loop_owners)
+        let mut key = proof_key(session, package_id, symbol, fname, cone, contract, measure, deps, frame)
+        let mut proof = verify_function(session, key, hir, f, contracts, fpath, streams,
+            !export_only && !checking_receipt && opts.emit_smt2_dir == "")
+        let revoked = verify_is_rule_revoked(VERIFY_VERIFIER_VERSION, opts.revoked_rules)
+        let gap = prepare_managers(mut managers, hir, proof.bundle, policy, unroll, report.manager_receipts)
+        let identity = semantic_field(hir.module.pkg_name) + symbol
+        if managers.dependency != "" {
+            session.manager_dependency = managers.dependency
+            key = proof_key(session, package_id, symbol, fname, cone, contract, measure, deps, frame)
+            if !proof.bind_manager_key(key) { proof.bundle.unsupported_reason = "E1824 stale Manager proof" }
+            report.cert_entries.push("manager:" + semantic_field(identity) + managers.dependency)
+            if revoked { proof.bundle.unsupported_reason = "E1825 revoked Manager verification policy" }
+        }
+        if gap != "" && proof.bundle.unsupported_reason == "" { proof.bundle.unsupported_reason = gap }
+        let vc_context = proof_key(session, package_id, symbol, fname, "canonical-vc", contract, measure, deps, frame)
+        let publication = if proof.bundle.unsupported_reason != "" { "" } else { managers.dependency }
+        if revoke_changed(mut facts, report.manager_sites, identity, publication) {
+            let mut prior = report.pco_functions.len()
+            while prior > 0 {
+                prior -= 1
+                if report.pco_functions.index_get(prior).function_identity == identity {
+                    let _ = report.pco_functions.remove(prior)
+                }
+            }
+        }
+        let bundle = proof.bundle
+        let statuses = DomainVec[DimensionVerdict].new()
+        defer statuses.drop()
+        let restored = proof.is_restored()
+        if restored { report.function_hits += 1 }
+        report.target_fn_fingerprints.push(semantic_field(symbol))
+        report.dep_digests.push(semantic_field(symbol) + cone + managers.dependency)
+        if let Some(root) = graph.nodes.get(symbol) {
+            for part in root.parts { report.source_file_digests.push(part.digest) }
+        }
 
         let fn_has_tp = bundle.trusted_premises.len() > 0
         let fn_has_assume = bundle.uses_builtin_assume
@@ -742,7 +855,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                     line: tp_line,
                     col: tp_col,
                 })
-                report.premise_entries.push(tp.fn_name + "<-" + tp.origin_fn + ":" + tp.expr + ":" + tp.reason)
+                report.premise_entries.push(tp.fn_name + "<-" + tp.origin_fn + ":" + semantic_field(proof_expression(tp.expr)))
             }
         }
 
@@ -778,7 +891,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                     line: ba_line,
                     col: ba_col,
                 })
-                report.premise_entries.push("assume:" + ba.fn_name + "<-" + ba.origin_fn + ":" + ba_file + ":" + fmt_i64(ba_line))
+                report.premise_entries.push("assume:" + ba.fn_name + "<-" + ba.origin_fn + ":" + ba_file)
             }
         }
 
@@ -815,7 +928,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         if target_axioms.len() > 0 { target_teps.push("axiom_kernel") }
         if fn_has_tp { target_teps.push("trusted_premise") }
         if fn_has_assume { target_teps.push("builtin_assume") }
-        if !export_only && !checking_receipt && report.solver_available {
+        if !export_only && !receipt_only && report.solver_available {
             target_teps.push("smt_solver:" + report.solver_version)
         }
 
@@ -836,6 +949,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             }
             let unsup_tmode = if fn_has_tp || fn_has_assume { "mode_b" } else { "unproved" }
             report.results.push(VerifyGoalReport {
+                repro_site: ReproSite {}, repro: ReproResult {},
                 fn_name: fname,
                 goal_name: "translate",
                 kind: "unsupported",
@@ -860,6 +974,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 replay: TargetReplayReport.not_run(),
             })
             report.targets.push(VerifyTargetReport {
+                coverage: reduce_coverage(bundle, statuses),
                 fn_name: fname,
                 ret_type: bundle.ret_type_name,
                 file: fpath,
@@ -881,19 +996,25 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 used_axioms: target_axioms,
                 trusted_entry_points: target_teps,
             })
-            bundle.destroy()
+            proof.destroy()
             continue
         }
 
-        let mut fn_all_proved = !export_only && !checking_receipt && bundle.goals.len() > 0
+        let mut fn_all_proved = !export_only && !receipt_only && bundle.goals.len() > 0
         let mut fn_goals_proved: i64 = 0
         let mut fn_goals_failed: i64 = 0
         let mut fn_goals_timeout: i64 = 0
         let mut fn_goals_unknown: i64 = 0
         let mut fn_goals_infra: i64 = 0
         let mut fn_goals_emitted: i64 = 0
-        let mut fn_raw_verdict = if bundle.goals.len() == 0 { "no_goals" } else if export_only || checking_receipt { "not_run" } else { "unsat" }
-        let fn_pco_facts = DomainVec[PcoFactItem].with_capacity(4)
+        let mut fn_raw_verdict = if bundle.goals.len() == 0 { "no_goals" } else if export_only || receipt_only { "not_run" } else { "unsat" }
+        let batch = VcBatch.new()
+        defer batch.drop()
+        if !receipt_only && !export_only {
+            solve_vc_batch(batch, pool, session, vc_context, proof, hir, f,
+                opts.replay_counterexamples, mut report.telemetry)
+        }
+        let result_start = report.results.len()
         let mut gi: i64 = 0
         while gi < bundle.goals.len() {
             let g = bundle.goals.index_get(gi)
@@ -901,7 +1022,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             report.goals_total += 1
             let gpath = verify_file_for_id(file_paths, g.span.file_id)
             report.cert_entries.push(
-                fname + "::" + g.goal_name + "=" + g.expr_fingerprint + ":" + sha256_hex(g.smt2)
+                semantic_field(symbol) + semantic_field(g.kind) + semantic_field(g.proof_mode) + sha256_hex(g.semantic_smt)
             )
             let mut smt_out_path = ""
             if opts.emit_smt2_dir != "" {
@@ -909,18 +1030,14 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 let base_name = fstem + "__" + smt_sanitize_ident(fname) + "__" + smt_sanitize_ident(g.goal_name) + "_" + fmt_i64(gi) + ".smt2"
                 smt_out_path = host_path_join(opts.emit_smt2_dir, base_name)
                 write_file(smt_out_path, g.smt2) catch err {
-                    target_inputs.destroy()
-                    target_axioms.destroy()
-                    target_teps.destroy()
-                    fn_pco_facts.destroy()
-                    bundle.destroy()
+                    proof.destroy()
                     report.exit_code = VERIFY_EXIT_USAGE
                     report.error_message = "failed to write SMT-LIB2 file `" + smt_out_path + "`: " + err
                     return report
                 }
             }
 
-            if checking_receipt {
+            if receipt_only {
                 continue
             }
 
@@ -937,6 +1054,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 fn_raw_verdict = "not_run"
                 report.goals_emitted += 1
                 report.results.push(VerifyGoalReport {
+                    repro_site: ReproSite {}, repro: ReproResult {},
                     fn_name: fname,
                     goal_name: g.goal_name,
                     kind: g.kind,
@@ -964,17 +1082,32 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             }
 
             // A satisfying entry model witnesses consistency, never a counterexample.
+            // A failing safety check traps before any result is returned.
             let premise = g.kind == "premise_consistency"
-            let zres = z3_run_smt2(report.solver_resolved, g.smt2, !premise, g.params, timeout_ms)
-            let ce_copy = if premise { DomainVec[CounterexampleBinding].new() } else { clone_ce(zres.counterexample) }
+            let replay = opts.replay_counterexamples && !premise && !restored
+            let (zres, outcome, vc_hit) = commit_vc(batch, session, mut proof, hir, f)
+            if vc_hit { report.vc_hits += 1 }
+            let ce_copy = if premise { DomainVec[CounterexampleBinding].new() } else { clone_ce(zres.counterexample, g.kind != "safety") }
             let contradictory = premise && zres.status == VERIFY_STATUS_PROVED
             let st_code = if contradictory { VERIFY_STATUS_FAILED }
                 else if premise && zres.status == VERIFY_STATUS_FAILED { VERIFY_STATUS_PROVED }
                 else { zres.status }
+            statuses.push(goal_dimension(st_code))
+            if restored || vc_hit { report.cached_goals += 1 }
+            else {
+                report.solver_ms += zres.elapsed_ms
+                if let Some(w) = zres.witness {
+                    report.model_ms += w.extraction_ms
+                    report.shrink_ms += w.shrink_ms
+                }
+            }
             let raw_v = zres.raw_verdict
             let raw_out = zres.raw_output
             let el_ms = zres.elapsed_ms
-            let emsg = if contradictory { "contradictory_premise: vacuous proof rejected" } else { zres.error_msg }
+            let emsg = if contradictory { "contradictory_premise: vacuous proof rejected" }
+                else if st_code == VERIFY_STATUS_UNKNOWN || st_code == VERIFY_STATUS_TIMEOUT {
+                    zres.error_msg + theory_diagnostic(hir, f, streams, g)
+                } else { zres.error_msg }
             zres.destroy()
 
             let mut g_verdict = "unknown"
@@ -982,16 +1115,6 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 report.goals_proved += 1
                 fn_goals_proved += 1
                 g_verdict = if fn_trust_mode == "mode_b" { "conditionally_proved" } else { "proved" }
-                if g.pco_fact_kind != "" {
-                    fn_pco_facts.push(PcoFactItem {
-                        fact_kind: g.pco_fact_kind,
-                        vc_goal: g.goal_name,
-                        file: gpath,
-                        line: builtin.to[i64](g.span.line),
-                        col: builtin.to[i64](g.span.col),
-                        expr_fingerprint: g.expr_fingerprint,
-                    })
-                }
             } else if st_code == VERIFY_STATUS_FAILED {
                 fn_all_proved = false
                 fn_goals_failed += 1
@@ -1018,7 +1141,23 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 report.goals_unknown += 1
             }
 
+            let (ready, decls, args) = if replay && st_code == VERIFY_STATUS_FAILED {
+                decode_arguments(hir, f, ce_copy)
+            } else { (false, "", "") }
+            let site = if opts.emit_repro_dir != "" && st_code == VERIFY_STATUS_FAILED && !premise {
+                repro_site(hir, f, streams, g, sha256_hex(key.format() + semantic_field(g.kind) +
+                    semantic_field(g.goal_name) + fmt_i64(gi) + sha256_hex(g.semantic_smt)))
+            } else { ReproSite {} }
             report.results.push(VerifyGoalReport {
+                repro: ReproResult {},
+                operation_id: if let Some(origin) = g.origin { origin.operation_id } else { "" },
+                vc_key: outcome.vc_key.format(), repro_site: site,
+                // The entry snapshot belongs to file zero. A later read could
+                // replay a different revision from the one the solver saw.
+                replay_source: if !ready || g.span.file_id != 0 { "" }
+                    else if site.id == "" { source }
+                    else { replay_source(source, hir, f, streams.index_get(0), graph, site) },
+                arguments_ready: ready, argument_decls: decls, call_args: args,
                 fn_name: fname,
                 goal_name: g.goal_name,
                 kind: g.kind,
@@ -1044,9 +1183,25 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             })
         }
 
+        let accepted = fn_all_proved && discharge_managers(mut managers, hir, proof, key.format(), session, report.manager_evidence)
+        if accepted && managers.dependency != "" {
+            report.outstanding_managers -= 1
+            report.manager_records.push(managers.record)
+            report.cert_entries.push("manager-proof:" + sha256_hex(managers.record))
+            if managers.restored { report.manager_hits += 1 }
+        }
+        if accepted && managers.permission == Permission.Optimize { session.accepted_manager_key = key.format() }
+        if fn_all_proved && !accepted {
+            fn_all_proved = false
+            fn_goals_unknown += 1
+            report.goals_unknown += 1
+            report.goals_total += 1
+            verify_record_skip(report, fname, fpath, builtin.to[i64](f.span.line), builtin.to[i64](f.span.col),
+                "manager_certificate", if managers.error != "" { managers.error } else { "E1824 undischarged Manager provider" })
+        }
         let target_verdict = if bundle.goals.len() == 0 {
             "no_goals"
-        } else if checking_receipt {
+        } else if receipt_only {
             "checked_receipt"
         } else if fn_goals_failed > 0 {
             "failed"
@@ -1070,7 +1225,24 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         } else {
             "unproved"
         }
+        // Legacy report records omit origins. Regenerate the inventory before
+        // projecting cached results, without granting authority to the cache.
+        let coverage = if restored && execution.is_none() {
+            let current = verify_function(session, key, hir, f, contracts, fpath, streams, false)
+            defer current.destroy()
+            let mut matches = current.bundle.goals.len() == bundle.goals.len()
+            if matches {
+                for j in 0..bundle.goals.len() {
+                    let a = bundle.goals.index_get(j)
+                    let b = current.bundle.goals.index_get(j)
+                    if a.kind != b.kind || a.semantic_smt != b.semantic_smt || a.goal_name != b.goal_name { matches = false }
+                }
+            }
+            if !matches { statuses.clear() }
+            reduce_coverage(current.bundle, statuses)
+        } else { reduce_coverage(bundle, statuses) }
         report.targets.push(VerifyTargetReport {
+            coverage: coverage,
             fn_name: fname,
             ret_type: bundle.ret_type_name,
             file: fpath,
@@ -1093,24 +1265,91 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             trusted_entry_points: target_teps,
         })
 
-        // Strict Mode A soundness gate: ONLY export PCO proved facts when ALL goals
-        // of the function are Z3-proved AND zero `@trusted_premise` / `builtin.assume` exist.
-        if fn_all_proved && !fn_has_tp && !bundle.uses_builtin_assume && fn_pco_facts.len() > 0 {
+        if accepted { save_function(session, proof, f) }
+        let fn_pco_facts = DomainVec[PcoFactItem].new()
+        // Keep the legacy function fingerprint for inlined/synthetic goals.
+        // Only a uniquely resolved operation below can populate its facts.
+        let mut has_safety_candidate = false
+        if accepted && proof.complete() && (managers.dependency != "" || session.execution.is_none()) &&
+           (managers.dependency == "" || managers.permission == Permission.Optimize) {
+            for i in 0..bundle.goals.len() {
+                let goal = bundle.goals.index_get(i)
+                if goal.pco_fact_kind == "" { continue }
+                has_safety_candidate = true
+                let result = report.results.index_get(result_start + i)
+                if let Some(item) = publish_facts(mut facts, proof, session, hir, f, i, revoked) {
+                    if managers.dependency != "" {
+                        report.manager_sites.push(ManagerPublication { identity: identity,
+                            graph_digest: managers.dependency, site: item.site_key })
+                    }
+                    fn_pco_facts.push(PcoFactItem {
+                        site_key: item.site_key.format(), vc_key: item.proof_vc_key.format(),
+                        bit_width: item.bit_width, signedness: item.signedness, target_id: item.target_id,
+                        fact_kind: goal.pco_fact_kind, vc_goal: goal.goal_name, file: result.file,
+                        line: result.line, col: result.col, expr_fingerprint: goal.expr_fingerprint })
+                }
+            }
+        }
+        if has_safety_candidate && !revoked {
             report.pco_functions.push(PcoFnFactsReport {
                 fn_name: fname,
+                function_identity: semantic_field(hir.module.pkg_name) + symbol,
                 file: fpath,
                 fn_hir_fingerprint: bundle.fn_hir_fingerprint,
                 proof_mode: bundle.proof_mode,
                 facts: fn_pco_facts,
             })
         } else {
-            fn_pco_facts.destroy()
+            fn_pco_facts.drop()
         }
-        bundle.destroy()
+        proof.destroy()
     }
 
     let v = verify_compute_verdict(report)
     report.exit_code = verify_exit_code_for_verdict(v)
+    return report
+}
+
+// Project only accepted operations from the invocation's proof batch.
+pub fn verify_project_admission(hir: TypedHir, contracts: DomainVec[HirContract], files: DomainVec[String],
+                                snapshot: ProofSnapshot, mut facts: VerifiedFactTable,
+                                mut report: VerifyReport) -> VerifyReport {
+    report.admission_solved += snapshot.solved
+    report.admission_reused += snapshot.reused
+    let groups = DomainMap[i64, i64].new()
+    defer groups.drop()
+    let projected = DomainMap[String, String].new()
+    defer projected.drop()
+    for i in 0..snapshot.len() {
+        let row = snapshot.diagnostic(i)
+        let item = row.evidence.fact
+        let fid = hir_i64(row.evidence.function_id)
+        let f = hir.funcs.index_get(fid)
+        let path = verify_file_for_id(files, f.span.file_id)
+        if !groups.contains(fid) {
+            let _ = groups.insert(fid, report.pco_functions.len())
+            report.pco_functions.push(PcoFnFactsReport { fn_name: hir.pool.sym_text(f.name_sym),
+                function_identity: item.function_key.format(), file: path,
+                fn_hir_fingerprint: hir_fn_fingerprint(hir, contracts, f.def_id),
+                proof_mode: if row.evidence.outcome.proof_kind == ProofKind.Exact { "exact" } else { "inductive" },
+                facts: DomainVec[PcoFactItem].new() })
+        }
+        report.pco_functions.index_get(groups.index_get(fid)).facts.push(PcoFactItem {
+            site_key: item.site_key.format(), vc_key: item.proof_vc_key.format(),
+            bit_width: item.bit_width, signedness: item.signedness, target_id: item.target_id,
+            fact_kind: row.predicate, vc_goal: row.goal, file: path, line: row.line, col: row.col,
+            expr_fingerprint: row.fingerprint })
+        let _ = projected.insert(semantic_field(item.site_key.operation_id) + semantic_field(row.goal),
+            item.proof_vc_key.format())
+        let _ = facts.insert(move item)
+    }
+    for i in 0..report.results.len() {
+        let mut result = report.results.index_get(i)
+        if result.operation_id == "" { continue }
+        let vc = projected.get(semantic_field(result.operation_id) + semantic_field(result.goal_name)) ?? { continue }
+        result.vc_key = vc
+        let _ = report.results.set(i, result)
+    }
     return report
 }
 
@@ -1147,6 +1386,7 @@ pub fn verify_finalize_report(
         report.source_file_digests,
         report.target_fn_fingerprints,
         report.dep_digests,
+        report.lock_digests,
         report.cert_entries,
         report.premise_entries,
     )
@@ -1189,12 +1429,28 @@ pub fn verify_finalize_report(
                             if !dup { live_ax_pairs.push(pair) }
                         }
                     }
-                    let fresh = verify_check_receipt_freshness(
+                    let mut fresh = verify_check_receipt_freshness(
                         cached, report.invalidation, report.identity, live,
                         report.axioms_source, live_ax_pairs, report.stale_reasons, report.affected_targets,
                     )
-                    live_ax_pairs.destroy()
+                    if !matches_manager_receipt(raw, report.manager_records, report.manager_receipts) {
+                        report.stale_reasons.push("Manager certificate or premise array mismatch")
+                        fresh = false
+                    }
+                    if report.outstanding_managers != 0 {
+                        report.stale_reasons.push("Manager discharge missing or failed")
+                        fresh = false
+                    }
+                    // Receipt-only checks do not reconstruct the proved fact table.
+                    // Never publish a projection that the receipt did not bind.
+                    if opts.emit_facts_path != "" &&
+                        projected_fact_digest(verify_format_facts_json(report)) != cached.verified_fact_digest {
+                        report.stale_reasons.push("verified_fact_digest mismatch: receipt fact projection cannot be restored")
+                        fresh = false
+                    }
                     if !fresh {
+                        report.manager_evidence.clear()
+                        report.manager_records.clear()
                         report.is_stale = true
                         report.receipt_fresh = false
                     } else {
@@ -1237,7 +1493,19 @@ fn verify_trust_mode_and_classification(report: VerifyReport, verdict: i64) -> (
 }
 
 pub fn verify_format_human(report: VerifyReport) -> String {
-    return verify_solver_text(report) + format_framework_text(report.framework)
+    let mut count: i64 = 0
+    for group in report.pco_functions { count += group.facts.len() }
+    let facts = if count == 0 { "" } else { f"Verified safety facts: {count}\n" }
+    let mut details = ""
+    for t in report.targets {
+        let c = t.coverage
+        details = details + "Coverage " + t.fn_name + " functional=" + dimension_name(c.functional.verdict) +
+            " safety=" + dimension_name(c.runtime_safety.verdict) + " termination=" + dimension_name(c.termination.verdict) +
+            " cleanup=" + dimension_name(c.cleanup_order.verdict) + " resources=" + dimension_name(c.resource_effects.verdict) +
+            " concurrency=" + dimension_name(c.concurrency.verdict) + "\n"
+    }
+    let telemetry = f"Solver launched={report.telemetry.launched} cached={report.cached_goals} admission_solved={report.admission_solved} admission_reused={report.admission_reused}\n"
+    return verify_solver_text(report) + facts + details + telemetry + format_framework_text(report.framework)
 }
 
 fn verify_solver_text(report: VerifyReport) -> String {
@@ -1369,7 +1637,7 @@ fn verify_solver_text(report: VerifyReport) -> String {
     return out
 }
 
-fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport) -> void {
+fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport, fact_digest: String) -> void {
     // Collect deduplicated union of used axioms across verified targets (NEVER unused axioms!).
     let ax_syms = DomainVec[String].with_capacity(8)
     let ax_ids = DomainVec[String].with_capacity(8)
@@ -1444,6 +1712,12 @@ fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport) -> v
     jb.end_array()
 
     jb.begin_field_array("trusted_entry_points")
+    jb.begin_object()
+    jb.field_str("kind", "proof_service")
+    jb.field_str("name", "VerifiedFactTable")
+    jb.field_str("version", fact_digest)
+    jb.field_i64("used_count", report.pco_functions.len())
+    jb.end_object()
     if ax_syms.len() > 0 {
         jb.begin_object()
         jb.field_str("kind", "axiom_kernel")
@@ -1479,11 +1753,6 @@ fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport) -> v
     jb.end_array()
     jb.end_object()
 
-    ax_syms.destroy()
-    ax_ids.destroy()
-    ax_fams.destroy()
-    ax_locs.destroy()
-    ax_vers.destroy()
 
     // Separate formal proofs from debug runtime guards explicitly in `evidence`.
     let mut mode_a_cnt: i64 = 0
@@ -1543,6 +1812,7 @@ fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport) -> v
         ti += 1
         jb.begin_object()
         jb.field_str("function", t.fn_name)
+        jb.field_raw("coverage", coverage_json(t.coverage))
         jb.field_str("ret_type", t.ret_type)
         jb.field_str("file", t.file)
         jb.field_i64("line", t.line)
@@ -1600,6 +1870,8 @@ fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport) -> v
 }
 
 fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) -> void {
+    write_solver_telemetry(jb, report.telemetry, report.solver_ms, report.model_ms, report.shrink_ms,
+        report.cached_goals, report.admission_solved, report.admission_reused)
     jb.begin_field_object("summary")
     jb.field_i64("functions", report.functions_checked)
     jb.field_i64("goals_total", report.goals_total)
@@ -1676,7 +1948,7 @@ fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) ->
     jb.end_array()
 }
 
-fn verify_compute_report_tcb_evidence_digest(report: VerifyReport) -> String {
+fn verify_compute_report_tcb_evidence_digest(report: VerifyReport, fact_digest: String) -> String {
     let ax_syms = DomainVec[String].with_capacity(8)
     let ax_ids = DomainVec[String].with_capacity(8)
     let mut ti: i64 = 0
@@ -1720,10 +1992,10 @@ fn verify_compute_report_tcb_evidence_digest(report: VerifyReport) -> String {
             if has_ax { tgts_for_ax.push(t.fn_name) }
         }
         used_ax_lines.push(verify_fmt_tcb_axiom_line(aid, sym, def_dig, tgts_for_ax))
-        tgts_for_ax.destroy()
     }
 
-    let tep_lines = DomainVec[String].with_capacity(4)
+    let tep_lines = DomainVec[String].with_capacity(5)
+    tep_lines.push(verify_fmt_tcb_tep_line("proof_service", "VerifiedFactTable", fact_digest, report.pco_functions.len()))
     if ax_syms.len() > 0 {
         tep_lines.push(verify_fmt_tcb_tep_line(
             "axiom_kernel", "std.contracts.axioms", VERIFY_AXIOM_KERNEL_VERSION, ax_syms.len(),
@@ -1768,8 +2040,7 @@ fn verify_compute_report_tcb_evidence_digest(report: VerifyReport) -> String {
             t.verdict, t.raw_verdict, t.solver_version, t.goals_total, t.goals_proved,
             t.goals_failed, t.trusted_premise_count, t.builtin_assume_count,
             t.debug_guard_count, t.model_divergence, t_ax_syms, t.trusted_entry_points,
-        ))
-        t_ax_syms.destroy()
+        ) + coverage_binding(coverage_json(t.coverage)))
     }
 
     let dg_lines = DomainVec[String].with_capacity(report.debug_guards.len())
@@ -1791,12 +2062,6 @@ fn verify_compute_report_tcb_evidence_digest(report: VerifyReport) -> String {
         report.goals_emitted, mode_a_cnt, mode_b_cnt, unverified_cnt,
         dg_lines, target_lines,
     )
-    ax_syms.destroy()
-    ax_ids.destroy()
-    used_ax_lines.destroy()
-    tep_lines.destroy()
-    target_lines.destroy()
-    dg_lines.destroy()
     return dig
 }
 
@@ -1805,7 +2070,8 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     let vname = verify_verdict_name(verdict)
     let vslug = verify_status_slug(verdict)
     let (tmode, pclass) = verify_trust_mode_and_classification(report, verdict)
-    let te_digest = verify_compute_report_tcb_evidence_digest(report)
+    let fact_digest = projected_fact_digest(verify_format_facts_json(report))
+    let te_digest = verify_compute_report_tcb_evidence_digest(report, fact_digest)
     let rdigest = verify_compute_receipt_digest(
         vname, vslug, report.exit_code,
         report.functions_checked, report.goals_total, report.goals_proved,
@@ -1818,6 +2084,31 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", "kova.verify.v1")
+    jb.begin_field_array("manager_tcb")
+    for r in report.manager_receipts { write_receipt(mut jb, r) }
+    jb.end_array()
+    jb.begin_field_array("manager_certificates")
+    for item in report.manager_evidence {
+        jb.begin_object()
+        jb.field_str("operation", item.operation)
+        jb.field_str("theorem_digest", item.theorem)
+        jb.field_str("client_evidence_digest", item.client)
+        jb.field_str("proof_class", item.mode)
+        jb.field_bool("pco_eligible", item.optimize)
+        jb.field_bool("unbounded", item.bounds.unbounded)
+        jb.field_i64("max_pages", item.bounds.max_pages)
+        jb.field_i64("max_generations", item.bounds.max_generations)
+        jb.field_i64("max_threads", item.bounds.max_threads)
+        jb.field_i64("max_steps", item.bounds.max_steps)
+        jb.field_str("contract_digest", item.contract)
+        jb.field_str("implementation_digest", item.implementation)
+        jb.field_str("refinement_evidence_digest", item.evidence)
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.field_i64("manager_cache_hits", report.manager_hits)
+    jb.field_i64("function_cache_hits", report.function_hits)
+    jb.field_i64("vc_cache_hits", report.vc_hits)
     write_framework_fields(jb, report.framework)
     jb.field_str("framework_digest", framework_digest(report.framework, rdigest))
     jb.field_str("verifier_version", report.identity.verifier_version)
@@ -1830,6 +2121,7 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     jb.field_bool("model_divergence", report.replay_diverged > 0)
     jb.field_i64("exit_code", report.exit_code)
     jb.field_str("receipt_digest", rdigest)
+    jb.field_str("verified_fact_digest", fact_digest)
     jb.field_bool("receipt_fresh", report.receipt_fresh)
     if report.error_message != "" {
         jb.field_str("error", report.error_message)
@@ -1855,7 +2147,7 @@ pub fn verify_format_json(report: VerifyReport) -> String {
         report.scope_export_only, report.target_functions, report.skipped_keys,
     )
     verify_write_summary_and_audits(jb, report)
-    verify_write_tcb_and_evidence(jb, report)
+    verify_write_tcb_and_evidence(jb, report, fact_digest)
 
     jb.begin_field_array("results")
     let mut i: i64 = 0
@@ -1865,6 +2157,7 @@ pub fn verify_format_json(report: VerifyReport) -> String {
         jb.begin_object()
         jb.field_str("function", r.fn_name)
         jb.field_str("goal", r.goal_name)
+        if r.vc_key != "" { jb.field_str("vc_key", r.vc_key) }
         jb.field_str("kind", r.kind)
         jb.field_str("proof_mode", r.proof_mode)
         jb.field_str("trust_mode", r.trust_mode)
@@ -1911,6 +2204,14 @@ pub fn verify_format_json(report: VerifyReport) -> String {
             jb.end_object()
         }
         jb.end_array()
+        if r.repro.metadata_file != "" {
+            jb.begin_field_object("repro")
+            jb.field_str("status", r.repro.status)
+            jb.field_str("obligation_id", r.repro_site.id)
+            jb.field_str("test", r.repro.test_file)
+            jb.field_str("metadata", r.repro.metadata_file)
+            jb.end_object()
+        }
         jb.begin_field_object("replay")
         jb.field_str("status", r.replay.status)
         jb.field_bool("model_divergence", r.replay.model_divergence)
@@ -1952,7 +2253,8 @@ fn verify_agent_page(report: VerifyReport, verdict: i64, elide: bool) -> String 
     let ev_class = verify_evidence_class(verdict)
     let is_proved = verdict == VERIFY_VERDICT_PROVED
     let is_ok = report.exit_code == VERIFY_EXIT_OK
-    let te_digest = verify_compute_report_tcb_evidence_digest(report)
+    let fact_digest = projected_fact_digest(verify_format_facts_json(report))
+    let te_digest = verify_compute_report_tcb_evidence_digest(report, fact_digest)
     let rdigest = verify_compute_receipt_digest(
         vname, vslug, report.exit_code,
         report.functions_checked, report.goals_total, report.goals_proved,
@@ -2156,7 +2458,8 @@ pub fn verify_format_receipt_json(report: VerifyReport) -> String {
     let vname = verify_verdict_name(verdict)
     let vslug = verify_status_slug(verdict)
     let (tmode, pclass) = verify_trust_mode_and_classification(report, verdict)
-    let te_digest = verify_compute_report_tcb_evidence_digest(report)
+    let fact_digest = projected_fact_digest(verify_format_facts_json(report))
+    let te_digest = verify_compute_report_tcb_evidence_digest(report, fact_digest)
     let rdigest = verify_compute_receipt_digest(
         vname, vslug, report.exit_code,
         report.functions_checked, report.goals_total, report.goals_proved,
@@ -2169,6 +2472,10 @@ pub fn verify_format_receipt_json(report: VerifyReport) -> String {
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", VERIFY_RECEIPT_SCHEMA)
+    if !report.manager_records.is_empty() || !report.manager_receipts.is_empty() {
+        jb.field_raw("manager_proofs", record_array(report.manager_records))
+        jb.field_raw("manager_tcb", premise_array(report.manager_receipts))
+    }
     write_framework_fields(jb, report.framework)
     jb.field_str("framework_digest", framework_digest(report.framework, rdigest))
     jb.field_str("verifier_version", report.identity.verifier_version)
@@ -2181,13 +2488,14 @@ pub fn verify_format_receipt_json(report: VerifyReport) -> String {
     jb.field_bool("model_divergence", report.replay_diverged > 0)
     jb.field_i64("exit_code", report.exit_code)
     jb.field_str("receipt_digest", rdigest)
+    jb.field_str("verified_fact_digest", fact_digest)
     verify_write_shared_receipt_fields(
         jb, report.identity, report.invalidation,
         report.target_files, report.scope_fn_filter, report.scope_pattern_filter,
         report.scope_export_only, report.target_functions, report.skipped_keys,
     )
     verify_write_summary_and_audits(jb, report)
-    verify_write_tcb_and_evidence(jb, report)
+    verify_write_tcb_and_evidence(jb, report, fact_digest)
     jb.end_object()
     return jb.finish() + "\n"
 }
@@ -2208,6 +2516,7 @@ pub fn verify_format_facts_json(report: VerifyReport) -> String {
         fi += 1
         jb.begin_object()
         jb.field_str("function", pf.fn_name)
+        jb.field_str("function_identity", pf.function_identity)
         jb.field_str("file", pf.file)
         jb.field_str("fn_hir_fingerprint", pf.fn_hir_fingerprint)
         jb.field_str("proof_mode", pf.proof_mode)
@@ -2218,6 +2527,11 @@ pub fn verify_format_facts_json(report: VerifyReport) -> String {
             let f = pf.facts.index_get(ki)
             ki += 1
             jb.begin_object()
+            jb.field_str("site_key", f.site_key)
+            jb.field_str("vc_key", f.vc_key)
+            jb.field_str("target_id", f.target_id)
+            jb.field_i64("bit_width", f.bit_width)
+            jb.field_bool("signed", f.signedness)
             jb.field_str("fact", f.fact_kind)
             jb.field_str("vc_goal", f.vc_goal)
             jb.field_str("file", f.file)

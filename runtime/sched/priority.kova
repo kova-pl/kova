@@ -1,0 +1,35 @@
+//! Selection is cooperative. All budgets count dispatches, never elapsed time.
+package rt.sched.priority
+
+import rt.atomic.{atomic_load_u64}
+
+@export("kova_sched_deque_depth")
+@no_alloc
+@no_suspend
+fn deque_depth(deque: usize) -> u32 {
+    let top = atomic_load_u64(deque, .Acquire)
+    let bottom = atomic_load_u64(deque + 64, .Acquire)
+    let depth = builtin.bitcast[i64](bottom.wrapping_sub(top))
+    // An owner pop can temporarily put bottom below top.
+    if depth <= 0 { return 0 }
+    return builtin.lossy_to[u32](depth)
+}
+
+// Lanes 0..2 are FIFO. 3 is the deadline heap, 4 is the regular worker
+// path (pins, native work and overflow). Reserve 3:1 high to normal turns.
+@export("kova_sched_priority_lane")
+@no_alloc
+@no_suspend
+fn priority_lane(normal: bool, high: bool, background: bool, deadline: bool,
+                 outside: bool, urgent: u32, elevated: u32, age: u32, local: u32) -> u32 {
+    if background && age >= 63 { return 2 }
+    if outside && local >= 8 { return 4 }
+    if deadline && urgent < 8 { return 3 }
+    if high && (elevated < 3 || !normal) { return 1 }
+    if normal { return 0 }
+    if outside { return 4 }
+    if background { return 2 }
+    // Extend a deadline burst only if every other lane is empty.
+    if deadline { return 3 }
+    return 4
+}

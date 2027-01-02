@@ -8,6 +8,7 @@ import std.internal.rt
 import std.mem.buffer.{buffer_copy, buffer_slice}
 import std.encoding.{ByteString, hex_decode}
 import std.crypto.{sha256_hex_bytes}
+import std.hash.blake3.{blake3}
 import storage
 import vec.{DomainVec}
 
@@ -49,11 +50,6 @@ impl DomainBytes {
         let handle = unsafe { keel_bytes_create(0) }
         assert_msg(handle != 0, "cannot allocate compiler byte buffer")
         return DomainBytes { handle: handle }
-    }
-
-    // Existing callers use try_with_capacity to retain output across arenas.
-    pub fn try_with_capacity(capacity: i64) -> Result[DomainBytes, BytesErr] {
-        return DomainBytes.owned_with_capacity(capacity)
     }
 
     // Allocate a buffer the caller can release independently of the active memory scope.
@@ -249,11 +245,40 @@ impl DomainBytes {
         return Ok(unsafe { *ptr.from_addr[*const String](address) })
     }
 
-    pub fn destroy(self) -> void {
+    pub fn drop(self) -> void {
         unsafe { keel_bytes_destroy(self.handle) }
     }
 
-    pub fn drop(self) -> void { self.destroy() }
+    // Zero-copy BLAKE3 lowercase hex digest over the initialized prefix.
+    pub fn blake3_hex(self) -> String {
+        let len = self.len()
+        if len == 0 {
+            let empty: [1]u8 = [0]
+            return domain_digest_to_hex(blake3(empty[0..0]))
+        }
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(self.as_mut_ptr())) }
+        let [..bytes] = buffer_slice[u8](address, len)
+        return domain_digest_to_hex(blake3(bytes))
+    }
+}
+
+fn domain_digest_hex_digit(n: i64) -> i64 {
+    return if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn domain_digest_to_hex(digest: [32]u8) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut i = 0
+    while i < 32 {
+        let byte = builtin.to[i64](digest[i])
+        unsafe {
+            keel_buf_push_byte(buffer, domain_digest_hex_digit(byte >> 4))
+            keel_buf_push_byte(buffer, domain_digest_hex_digit(byte & 15))
+        }
+        i += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } + ""
 }
 
 // Convert only the initialized prefix. ByteString.from_slice takes a snapshot
@@ -290,7 +315,7 @@ fn domain_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
 // The caller owns the returned 32-byte digest.
 pub fn domain_sha256(input: DomainBytes) -> Option[DomainBytes] {
     if input.len() > 4294967295 { return None }
-    let digest = DomainBytes.try_with_capacity(32) catch { return None }
+    let digest = DomainBytes.owned_with_capacity(32) catch { return None }
     let data = unsafe { builtin.ptr_cast[*const u8](input.as_mut_ptr()) }
     if !domain_hash_into(data, builtin.truncate[u32](input.len()), digest.as_mut_ptr()) {
         digest.drop()
@@ -329,7 +354,7 @@ pub fn domain_hash_prefix(frame: DomainBytes, bytes: DomainBytes, length: i64) -
 // Only for fixed-width rows with no interior padding. Reject tail padding
 // and arithmetic overflow before accessing the initialized prefix.
 pub fn domain_hash_rows[T](frame: DomainBytes, rows: DomainVec[T], width: i64) -> bool {
-    if width <= 0 || builtin.size_of[T]() != width || domain_contiguous_stride[T]() != width { return false }
+    if width <= 0 || builtin.size_of[T]() != width || domain_contiguous_stride_for(builtin.size_of[T](), builtin.align_of[T]()) != width { return false }
     let count = rows.len()
     if count == 0 { return true }
     if count < 0 || count > 9223372036854775807 / width { return false }

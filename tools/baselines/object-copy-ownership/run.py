@@ -18,11 +18,6 @@ DEFAULT_KOVA = Path(r"C:\Users\jihua\.gemini\antigravity\scratch\kova\build\win-
 SDK_BIN = Path(r"C:\Users\jihua\kova-ci-parity-1091cec1\keel-llvm-sdk\bin")
 BASELINE_COMMIT = "729c4aa8bc315dd7d6f0a166f6dbfbb56e74ac38"
 FIXTURES = HERE / "fixtures"
-# The pinned sanitizer aborts the nested-clone probe on several platforms. Accept
-# POSIX signal exits (128 + SIGTRAP/SIGABRT/SIGBUS/SIGSEGV), the matching negative
-# codes (Python reports -signal when the child itself is signalled), and Windows
-# STATUS_HEAP_CORRUPTION (0xC0000374).
-CRASH_STATUSES = {133, 134, 138, 139, -5, -6, -10, -11, 3221226356}
 
 
 def _env() -> dict[str, str]:
@@ -128,16 +123,18 @@ def _nonzero_run_rc(run_rc) -> bool:
     return run_rc is not None and run_rc != 0
 
 
-def _crash_stdout(stdout) -> bool:
-    return stdout in ("", "1 1\n")
-
-
-def _crash_run_rc(run_rc) -> bool:
-    return run_rc in CRASH_STATUSES
-
-
 def _contains_all(*fragments: str):
     return lambda text: all(fragment in text for fragment in fragments)
+
+
+def _moved_field_stderr(stdout: str) -> bool:
+    # kova >= KOV-1798 renders `<file>:<line>:<col>: error[E0208]: msg` with a
+    # caret snippet; older stage-1 emitted `probe: [E0208] msg`. Accept either
+    # so the witness tracks the diagnostic body, not the presentation.
+    return "[stderr]" in stdout and (
+        "[E0208] use of moved field `value`" in stdout
+        or "error[E0208]: use of moved field `value`" in stdout
+    )
 
 
 def _expected(check_rc: int, run_rc, stdout="", diagnostics=None) -> dict:
@@ -259,7 +256,7 @@ fn main() -> i64 {
                 _expected(
                     1,
                     1,
-                    "[stderr]\nprobe: [E0208] use of moved field `value`\n",
+                    _moved_field_stderr,
                     [{
                         "code": "E0208",
                         "severity": "error",
@@ -386,7 +383,7 @@ fn main() -> i64 {
     let s = shared_owner.as_slice()
     let mut exclusive_owner = Vec[i64].new()
     exclusive_owner.push(20)
-    let m = exclusive_owner.as_mut_slice()
+    let mut m = exclusive_owner.as_mut_slice()
     println(f"{shared(s)} {exclusive(mut m)}")
     return 0
 }
@@ -418,6 +415,8 @@ fn main() -> i64 {
 
         # Shared and exclusive borrows cannot overlap on the same owner.
         view_reject = FIXTURES / "view_exclusive_mismatch.kova"
+        view_rc, view_diags = _check(kova, directory, view_reject)
+        view_run_rc, view_output = _run(kova, directory, view_reject)
         records.append(
             _row(
                 "view_exclusive_mismatch",
@@ -430,24 +429,19 @@ fn main() -> i64 {
                     "drop_sequence": "no_owner_drop_for_view",
                 },
                 _expected(
-                    0,
-                    _nonzero_run_rc,
-                    _contains_all(
-                        "lower CBPIR to LLVM IR",
-                        "Call parameter type does not match function signature",
-                    ),
-                    [],
+                    1, 1, _contains_all("error[E0202]", "expects `[]mut i64`, got `[]i64`"),
+                    [{"code": "E0202", "severity": "error", "line": 8,
+                      "message": "argument 1 of `exclusive` expects `[]mut i64`, got `[]i64`"}],
                 ),
                 {
-                    "check_rc": _check(kova, directory, view_reject)[0],
-                    "diagnostics": _check(kova, directory, view_reject)[1],
-                    "run_rc": _run(kova, directory, view_reject)[0],
-                    "stdout": _run(kova, directory, view_reject)[1],
+                    "check_rc": view_rc,
+                    "diagnostics": view_diags,
+                    "run_rc": view_run_rc,
+                    "stdout": view_output,
                 },
                 "overlapping shared/exclusive borrows must be rejected before lowering",
-                "check accepts two arr[..] borrows; run fails in CBPIR->LLVM lowering, not in ownership diagnostics",
-                "missing earlier borrow-conflict diagnostic; lowering call signature mismatch"
-                " (message matched without platform-specific LLVM debug ids)",
+                "type checking rejects a shared slice passed as an exclusive view",
+                "slice type mismatch prevents testing overlapping borrows independently",
             )
         )
 
@@ -491,8 +485,9 @@ fn main() -> i64 {
             )
         )
 
-        # Vec[File] has the same observed clone capability but is compile-only:
-        # File's drop obligation is not executable without external I/O.
+        # Vec[File] is compile-only because File's drop obligation is not
+        # executable without external I/O. KOV-2140's Clone bound rejects the
+        # copy rather than silently duplicating that obligation.
         vec_file = FIXTURES / "vec_file_clone.kova"
         check_rc, diagnostics = _check(kova, directory, vec_file)
         records.append(
@@ -502,11 +497,21 @@ fn main() -> i64 {
                 str(vec_file.relative_to(ROOT)),
                 {
                     "source_after_assignment": "usable",
-                    "clone_allowed": True,
-                    "owner_after_failure": "compile_only;two_owners_if_cloned",
-                    "drop_sequence": "compile_only;file_drop_obligation_duplicated_by_clone_signature",
+                    "clone_allowed": False,
+                    "owner_after_failure": "original_owner",
+                    "drop_sequence": "compile_only;file_drop_obligation_not_duplicated",
                 },
-                _expected(0, None, "", []),
+                _expected(
+                    1,
+                    None,
+                    "",
+                    [{
+                        "code": "E0210",
+                        "severity": "error",
+                        "line": 9,
+                        "message": "type `std.fs.File` does not implement trait `Clone` required by `clone`",
+                    }],
+                ),
                 {
                     "check_rc": check_rc,
                     "diagnostics": diagnostics,
@@ -514,15 +519,13 @@ fn main() -> i64 {
                     "stdout": "",
                 },
                 "Vec[File] clone must not silently duplicate a non-copyable File drop obligation",
-                "compile accepts Vec[File].clone(); no runtime probe because external I/O is forbidden",
-                "compile-only case shows a clone signature without a Copy bound; target policy unresolved",
+                "check rejects Vec[File].clone() with E0210; no runtime probe because external I/O is forbidden",
+                "KOV-2140 enforces the Clone bound for owned clone payloads",
             )
         )
 
-        # Nested Vec clone is callable and reaches the nested element, then the
-        # pinned sanitizer crashes. This expectation is deliberately failed:
-        # the target asks for an exact nested drop sequence, which is not
-        # observable from a crashing process.
+        # Nested Vec is Clone because its element is Clone. KOV-2140 dispatches
+        # the nested clone and the probe now completes without a sanitizer crash.
         nested = _write(
             directory,
             "nested_vec.kova",
@@ -545,12 +548,12 @@ fn main() -> i64 {
                 "container",
                 "generated",
                 {
-                    "source_after_assignment": "usable_before_crash",
+                    "source_after_assignment": "usable",
                     "clone_allowed": True,
-                    "owner_after_failure": "two_clone_owners_unverified_by_crash",
-                    "drop_sequence": "nested_source_and_clone_each_once_unverified",
+                    "owner_after_failure": "two_clone_owners",
+                    "drop_sequence": "nested_source_and_clone_drop_once_each_at_scope_exit",
                 },
-                _expected(0, _crash_run_rc, _crash_stdout),
+                _expected(0, 0, "1 1\n"),
                 {
                     "check_rc": _check(kova, directory, nested)[0],
                     "diagnostics": _check(kova, directory, nested)[1],
@@ -558,8 +561,8 @@ fn main() -> i64 {
                     "stdout": _run(kova, directory, nested)[1],
                 },
                 "nested Vec clone must establish nested ownership and exact drops",
-                "nested clone crashed under the pinned sanitizer before exact drops could be observed",
-                "nested drop sequence unverified; sanitizer crash blocks target guarantee",
+                "nested clone completed and both vectors remained readable",
+                "KOV-2140 dispatches Clone through nested builtin vectors",
             )
         )
 
@@ -715,7 +718,6 @@ fn main() -> i64 {
         },
         "targets_checked": ["native"],
         "uncovered_items": [
-            "Vec.clone copyability enforcement",
             "owner replacement after failed assignment",
             "cross-process/foreign ownership",
             "KOV-319 call-timing detail",
@@ -736,8 +738,7 @@ def main() -> int:
         "passed": sum(1 for row in report["records"] if row["passed"]),
         "failed": sum(1 for row in report["records"] if not row["passed"]),
     }, sort_keys=True))
-    # The baseline is reproducible when every observed row was checked; one
-    # deliberate failed row records the nested sanitizer crash.
+    # The test separately checks that each observation matches its expectation.
     return 0 if all("observed" in row for row in report["records"]) else 1
 
 

@@ -1,0 +1,1099 @@
+//! Conformance suite for RFC 0066 (minimal manager signals) and
+//! RFC 0069 (sustainable capacity & hidden-debt detection harness).
+
+package tests.conformance.rfc0066_0069_capacity
+
+import std.collections.{Vec}
+import std.bytes.{ByteSize}
+import std.mem.{ArenaMgr, EpochDomain}
+import std.obs.capacity.{
+    CapacityEvaluator, CapacityPolicy, CapacityReport, CapacityVerdict,
+    CapacityWindow, CertificateState, compute_latency_summary,
+    certify_load_grid, evaluate_capacity, mul_div_i64_exact,
+    theil_sen_slope_scaled,
+}
+import std.obs.signals.{
+    AggregationKind, Constraint, ConstraintKind, ConstraintState,
+    CpuAccounting, CpuOwner, Debt, ManagerSignals, Progress, Reading,
+    RegistryErr, SignalDescriptor, SignalDomain, SignalEntry, SignalRegistry,
+    SignalUnit, SlPressureSnapshot, UnknownReason, adapt_arena_mgr,
+    adapt_db_pool_unknown_maintenance, adapt_epoch_domain, adapt_sl_pressure,
+    adapt_sl_pressure_debt, adapt_sl_pressure_with_prev_rejections,
+    adapt_task_mgr, adapt_task_stats_snapshot, sum_compatible_debt,
+    unknown_reason_eq, validate_debt_conservation,
+}
+import std.task.{TaskMgr}
+import std.time.{Deadline}
+
+const SRC_COMPACTION: u64 = 101
+const SRC_ARENA: u64 = 102
+const SRC_EPOCH: u64 = 103
+const SEC_NS: u64 = 1_000_000_000
+
+fn compaction_desc(gen: u64, required: bool) -> SignalDescriptor {
+    return SignalDescriptor {
+        source_id: SRC_COMPACTION,
+        name: "db.compaction_bytes",
+        domain: SignalDomain.DbPool,
+        debt_unit: SignalUnit.Bytes,
+        progress_unit: SignalUnit.Bytes,
+        generation: gen,
+        max_age_ns: 120 * SEC_NS,
+        aggregation: AggregationKind.ConservedDebt,
+        required: required,
+    }
+}
+
+fn items_desc(id: u64, name: String) -> SignalDescriptor {
+    return SignalDescriptor {
+        source_id: id,
+        name: name,
+        domain: SignalDomain.Task,
+        debt_unit: SignalUnit.Items,
+        progress_unit: SignalUnit.Items,
+        generation: 1,
+        max_age_ns: 120 * SEC_NS,
+        aggregation: AggregationKind.ConservedDebt,
+        required: false,
+    }
+}
+
+fn make_debt_signal(
+    gen: u64,
+    rev: u64,
+    ts_ns: u64,
+    generated: u64,
+    retired: u64,
+    outstanding: u64,
+    oldest_age_ns: Reading[u64],
+    cstate: ConstraintState,
+) -> ManagerSignals {
+    return ManagerSignals {
+        generation: gen,
+        revision: rev,
+        timestamp_ns: ts_ns,
+        progress: Reading.Known(Progress {
+            completed: retired,
+            failed: 0,
+            cancelled: 0,
+        }),
+        debt: Reading.Known(Debt {
+            generated: generated,
+            retired: retired,
+            outstanding: outstanding,
+            oldest_age_ns: oldest_age_ns,
+        }),
+        constraint: Reading.Known(Constraint {
+            kind: ConstraintKind.Storage,
+            state: Reading.Known(cstate),
+        }),
+        cpu_ns: Reading.Unknown(UnknownReason.Unsupported),
+        cpu: Reading.Known(CpuAccounting.from_wall_clock_only(CpuOwner.RuntimeCleanup)),
+    }
+}
+
+/// Deterministic discrete-time simulation of RFC 0069 Experiment 1:
+/// - 60s maintenance cycle (inactive first 30s, active last 30s)
+/// - 1 KiB logical write / req, 2 KiB maintenance generated / req
+/// - Active retirement rate: 400 KiB/s (healthy) or 396 KiB/s (degraded)
+/// - 30 * 60s = 1800s measurement + 5 * 60s = 300s drain
+fn run_experiment1_load(
+    offered_rps: u64,
+    active_retire_kib_per_s: u64,
+    pinned_debt_kib: u64,
+    p99_ms: u64,
+    inject_unknown_compaction: bool,
+    force_saturated: bool,
+    age_tracks_wall_clock: bool,
+) -> CapacityReport {
+    let mut reg = SignalRegistry.new(4)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    // Preallocated scratch buffer exercises the allocation-free snapshot_into path.
+    let mut prealloc_buf = Vec[SignalEntry].with_capacity(4)
+    let init_cap = prealloc_buf.capacity()
+
+    let mut eval = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+    let mut generated_total: u64 = pinned_debt_kib
+    let mut retired_total: u64 = 0
+    let mut outstanding: u64 = pinned_debt_kib
+    let mut rev: u64 = 0
+
+    // 30 aligned 60-second measurement windows (1800s total).
+    for w in 0..30 {
+        let win_u64 = builtin.lossy_to[u64](w)
+        let start_s = win_u64 * 60
+        let end_s = (win_u64 + 1) * 60
+        let win_gen = 2 * offered_rps * 60
+        let win_ret_cap = active_retire_kib_per_s * 30
+        let avail = outstanding + win_gen
+        let retireable = if avail > pinned_debt_kib { avail - pinned_debt_kib } else { 0 }
+        let win_ret = if retireable < win_ret_cap { retireable } else { win_ret_cap }
+
+        generated_total += win_gen
+        retired_total += win_ret
+        outstanding = outstanding + win_gen - win_ret
+        rev += 1
+
+        let end_ns = end_s * SEC_NS
+        if inject_unknown_compaction && w == 10 {
+            assert(reg.record_unknown(SRC_COMPACTION, 1, rev, end_ns, UnknownReason.Unsupported).is_ok())
+        } else {
+            let age_ns: u64 = if outstanding > 0 {
+                if age_tracks_wall_clock { (win_u64 + 1) * 60 * SEC_NS } else { 10 * SEC_NS }
+            } else {
+                0
+            }
+            let cstate = if force_saturated { ConstraintState.Saturated } else { ConstraintState.Clear }
+            let sig = make_debt_signal(
+                1, rev, end_ns, generated_total, retired_total, outstanding,
+                Reading.Known(age_ns), cstate,
+            )
+            assert(reg.record(SRC_COMPACTION, sig).is_ok())
+        }
+
+        assert(reg.snapshot_into(mut prealloc_buf).is_ok())
+        assert_eq(prealloc_buf.capacity(), init_cap)
+        let snap = reg.snapshot(end_ns)
+        eval.push_window(CapacityWindow {
+            window_index: win_u64,
+            start_ns: start_s * SEC_NS,
+            end_ns: end_ns,
+            offered_rps: offered_rps,
+            admitted: offered_rps * 60,
+            completed: offered_rps * 60,
+            failed: 0,
+            rejected: 0,
+            unfinished: 0,
+            p50_ns: 6_000_000,
+            p99_ns: p99_ms * 1_000_000,
+            generator_lag_max_ns: 100_000,
+            logical_bytes_committed: offered_rps * 60,
+            physical_bytes_written: offered_rps * 60,
+            maintenance_bytes_generated: win_gen,
+            maintenance_bytes_retired: win_ret,
+            is_drain_window: false,
+            registry: move snap,
+        })
+    }
+
+    // 5 aligned 60-second drain windows (300s total, lambda_t = 0).
+    for d in 0..5 {
+        let d_u64 = builtin.lossy_to[u64](d)
+        let start_s = 1800 + d_u64 * 60
+        let end_s = 1800 + (d_u64 + 1) * 60
+        let retireable = if outstanding > pinned_debt_kib { outstanding - pinned_debt_kib } else { 0 }
+        let win_ret_cap = active_retire_kib_per_s * 30
+        let win_ret = if retireable < win_ret_cap { retireable } else { win_ret_cap }
+
+        retired_total += win_ret
+        outstanding -= win_ret
+        rev += 1
+
+        let end_ns = end_s * SEC_NS
+        if !inject_unknown_compaction {
+            let age_ns: u64 = if outstanding > 0 { end_ns } else { 0 }
+            let sig = make_debt_signal(
+                1, rev, end_ns, generated_total, retired_total, outstanding,
+                Reading.Known(age_ns), ConstraintState.Clear,
+            )
+            assert(reg.record(SRC_COMPACTION, sig).is_ok())
+        } else {
+            assert(reg.record_unknown(SRC_COMPACTION, 1, rev, end_ns, UnknownReason.Unsupported).is_ok())
+        }
+
+        assert(reg.snapshot_into(mut prealloc_buf).is_ok())
+        assert_eq(prealloc_buf.capacity(), init_cap)
+        let snap = reg.snapshot(end_ns)
+        eval.push_window(CapacityWindow {
+            window_index: 30 + d_u64,
+            start_ns: start_s * SEC_NS,
+            end_ns: end_ns,
+            offered_rps: 0,
+            admitted: 0,
+            completed: 0,
+            failed: 0,
+            rejected: 0,
+            unfinished: 0,
+            p50_ns: 0,
+            p99_ns: 0,
+            generator_lag_max_ns: 0,
+            logical_bytes_committed: 0,
+            physical_bytes_written: 0,
+            maintenance_bytes_generated: 0,
+            maintenance_bytes_retired: win_ret,
+            is_drain_window: true,
+            registry: move snap,
+        })
+    }
+
+    return eval.evaluate()
+}
+
+// ============================================================================
+// (a) Debt conservation equation: D(t2) == D(t1) + G - R + A
+// ============================================================================
+
+@test("RFC 0066: debt conservation validates exact equation, adjustment, reset, and violations")
+fn test_debt_conservation_equation() {
+    let d1 = Debt { generated: 100, retired: 60, outstanding: 40, oldest_age_ns: Reading.Known(500) }
+    let d2_ok = Debt { generated: 250, retired: 180, outstanding: 70, oldest_age_ns: Reading.Known(300) }
+    // 40 + (250 - 100) - (180 - 60) + 0 = 40 + 150 - 120 = 70.
+    let c_ok = validate_debt_conservation(d1, d2_ok, 1, 1, 0)
+    assert(match c_ok.verdict { Reading.Known(true) => true, _ => false })
+    assert_eq(c_ok.discrepancy, 0)
+
+    // Reconciliation transfer A = -10 accounts for explicitly transferred ownership.
+    let d2_adj = Debt { generated: 250, retired: 180, outstanding: 60, oldest_age_ns: Reading.Known(300) }
+    let c_adj = validate_debt_conservation(d1, d2_adj, 1, 1, -10)
+    assert(match c_adj.verdict { Reading.Known(true) => true, _ => false })
+    assert_eq(c_adj.discrepancy, 0)
+
+    // Silently discarded work (no adjustment A) MUST fail conservation!
+    let c_leak = validate_debt_conservation(d1, d2_adj, 1, 1, 0)
+    assert(match c_leak.verdict { Reading.Known(false) => true, _ => false })
+    assert_eq(c_leak.discrepancy, -10)
+
+    // Generation change -> Unknown(CounterReset), never false pass.
+    let c_gen = validate_debt_conservation(d1, d2_ok, 1, 2, 0)
+    assert(match c_gen.verdict { Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.CounterReset), _ => false })
+
+    // Non-monotonic retired counter within same generation -> Unknown(CounterReset).
+    let d2_regressed = Debt { generated: 250, retired: 50, outstanding: 200, oldest_age_ns: Reading.Known(300) }
+    let c_reg = validate_debt_conservation(d1, d2_regressed, 1, 1, 0)
+    assert(match c_reg.verdict { Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.CounterReset), _ => false })
+
+    // Incompatible unit summation MUST yield Unknown(Unattributable).
+    let d_bytes = compaction_desc(1, true)
+    let d_items = items_desc(2, "task.runnable")
+    let bad_sum = sum_compatible_debt(d_bytes, Reading.Known(100), d_items, Reading.Known(5))
+    assert(match bad_sum { Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.Unattributable), _ => false })
+    let ok_sum = sum_compatible_debt(d_bytes, Reading.Known(100), d_bytes, Reading.Known(55))
+    assert(match ok_sum { Reading.Known(155) => true, _ => false })
+}
+
+// ============================================================================
+// (b) Unknown CPU / compaction propagation without zero-forging
+// ============================================================================
+
+@test("RFC 0066: Unknown CPU and DB compaction debt propagate honestly without zero-forging")
+fn test_unknown_cpu_and_compaction_propagation() {
+    // Wall-clock only NEVER fakes CPU time.
+    let wall = CpuAccounting.from_wall_clock_only(CpuOwner.TaskPoll(42))
+    assert(wall.measured_total_ns.is_unknown())
+    assert(wall.unattributed_ns.is_unknown())
+    assert(wall.coverage_bps.is_unknown())
+    assert(wall.is_conserved().is_unknown())
+    assert(!wall.sufficient_for_per_task_control(8000))
+
+    // Inseparable/mixed execution keeps all CPU unattributed with 0 bps coverage.
+    let mixed = CpuAccounting.unattributable(1000)
+    assert_eq(mixed.attributed_ns, 0)
+    assert(match mixed.unattributed_ns { Reading.Known(1000) => true, _ => false })
+    assert(match mixed.coverage_bps { Reading.Known(0) => true, _ => false })
+    assert(match mixed.is_conserved() { Reading.Known(true) => true, _ => false })
+    assert(!mixed.sufficient_for_per_task_control(100))
+
+    // Valid isolated TaskPoll measurement exposes exact basis-point coverage.
+    let good = CpuAccounting.from_measured(CpuOwner.TaskPoll(7), 1000, 850)
+    assert(match good.unattributed_ns { Reading.Known(150) => true, _ => false })
+    assert(match good.coverage_bps { Reading.Known(8500) => true, _ => false })
+    assert(match good.is_conserved() { Reading.Known(true) => true, _ => false })
+    assert(good.sufficient_for_per_task_control(8000))
+    assert(!good.sufficient_for_per_task_control(9000))
+
+    // Over-attributed measurement reports Incomplete instead of clamping silently.
+    let bad = CpuAccounting.from_measured(CpuOwner.TaskPoll(7), 100, 150)
+    assert(match bad.coverage_bps { Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.Incomplete), _ => false })
+
+    // DB pool adapter reports maintenance debt as Unknown(Unsupported).
+    let db_sig = adapt_db_pool_unknown_maintenance(500, false, 1, 1, 1000)
+    assert(match db_sig.debt { Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.Unsupported), _ => false })
+    assert(db_sig.has_unknown_cpu())
+
+    // Missing required compaction telemetry makes capacity verdict Inconclusive!
+    let report = run_experiment1_load(100, 400, 0, 10, true, false, true)
+    assert(report.verdict.is_inconclusive())
+    assert(match report.certificate { CertificateState.Inconclusive => true, _ => false })
+    assert(report.missing_required_signals > 0)
+}
+
+@test("RFC 0066: bounded SignalRegistry and non-intrusive manager adapters")
+fn test_bounded_registry_and_adapters() {
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    assert(reg.register(items_desc(2, "task.runnable")).is_ok())
+    // Duplicate rejected.
+    assert(match reg.register(compaction_desc(1, true)) { Err(RegistryErr.DuplicateSource) => true, _ => false })
+    // Bounded capacity enforced with drop accounting.
+    assert(match reg.register(items_desc(3, "overflow")) { Err(RegistryErr.CapacityFull) => true, _ => false })
+    assert_eq(reg.len(), 2)
+    assert_eq(reg.dropped_registrations(), 1)
+
+    // Non-intrusive SlPressureSnapshot adapter (no RT import, zero side effects).
+    let sl = SlPressureSnapshot {
+        active: 4, limit: 8, ready_depth: 2, parked_depth: 1,
+        destroying_depth: 1, frame_bytes_live: 1024, rejected_hard_cap: 0,
+    }
+    let sl_sig = adapt_sl_pressure(sl, 1, 1, 1000, 10)
+    assert(sl_sig.debt.is_unknown())
+    assert(sl_sig.has_unknown_cpu())
+    assert(!sl_sig.is_saturated())
+
+    let sl_debt = adapt_sl_pressure_debt(sl, 13, 10, 1, 2, 2000)
+    assert(match sl_debt.debt { Reading.Known(d) => d.outstanding == 3 && d.generated == 13 && d.retired == 10, _ => false })
+
+    // Non-intrusive TaskMgr adapter (P1 #9): separate getters cannot guarantee
+    // atomic conservation, so debt MUST be Unknown(Unattributable).
+    let task_mgr = TaskMgr.local(8)
+    let task_sig = adapt_task_mgr(task_mgr, 1, 1, 3000)
+    assert(task_sig.has_unknown_cpu())
+    assert(match task_sig.debt { Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.Unattributable), _ => false })
+    task_mgr.destroy()
+
+    // Non-intrusive ArenaMgr adapter (P0 #1): never mixes used_bytes and live_objects.
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    let arena_sig = adapt_arena_mgr(arena, 1, 1, 4000)
+    assert(arena_sig.has_unknown_cpu())
+    assert(match arena_sig.debt { Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.Unsupported), _ => false })
+    assert(match arena_sig.progress { Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.Unsupported), _ => false })
+    arena.destroy()
+
+    // Non-intrusive EpochDomain adapter preserves exact conservation.
+    let mut epoch_dom = match EpochDomain[i64].new(42) {
+        Ok(move d) => move d,
+        Err(_) => { assert(false); return },
+    }
+    let e1 = adapt_epoch_domain(epoch_dom, 1, 1, 5000)
+    assert(match e1.debt { Reading.Known(d) => d.generated == 0 && d.retired == 0 && d.outstanding == 0, _ => false })
+    assert(epoch_dom.publish(99).is_ok())
+    let e2 = adapt_epoch_domain(epoch_dom, 1, 2, 6000)
+    assert(match e2.debt { Reading.Known(d) => d.generated == 1 && d.retired == 0 && d.outstanding == 1, _ => false })
+    let _ = epoch_dom.try_reclaim()
+    let e3 = adapt_epoch_domain(epoch_dom, 1, 3, 7000)
+    assert(match e3.debt { Reading.Known(d) => d.generated == 1 && d.retired == 1 && d.outstanding == 0, _ => false })
+    assert(match e1.debt { Reading.Known(d1) => match e3.debt { Reading.Known(d3) => match validate_debt_conservation(d1, d3, 1, 1, 0).verdict { Reading.Known(true) => true, _ => false }, _ => false }, _ => false })
+}
+
+// ============================================================================
+// (c) Healthy sustainable offered load -> Sustainable
+// ============================================================================
+
+@test("RFC 0069: healthy offered load certifies Sustainable and grid envelope == 100 rps")
+fn test_healthy_sustainable_capacity() {
+    let r80 = run_experiment1_load(80, 400, 0, 10, false, false, true)
+    let r90 = run_experiment1_load(90, 400, 0, 10, false, false, true)
+    let r100 = run_experiment1_load(100, 400, 0, 10, false, false, true)
+    let r110 = run_experiment1_load(110, 400, 0, 10, false, false, true)
+
+    assert(r80.verdict.is_sustainable())
+    assert(r90.verdict.is_sustainable())
+    assert(r100.verdict.is_sustainable())
+    assert(match r100.certificate { CertificateState.Pass => true, _ => false })
+    assert(r100.p99_within_slo)
+    assert(r100.drain_completed)
+    assert(!r100.hidden_debt_under_healthy_p99)
+    assert_eq(r100.conservation_violations, 0)
+
+    // 110 rps generates 220 KiB/s > 200 KiB/s avg retirement -> UnsustainableDebt!
+    assert(r110.verdict.is_unsustainable_debt())
+    assert(r110.hidden_debt_under_healthy_p99)
+
+    let mut grid = Vec[CapacityReport].new()
+    grid.push(move r80)
+    grid.push(move r90)
+    grid.push(move r100)
+    grid.push(move r110)
+    assert_eq(certify_load_grid(grid.as_slice()), 100)
+}
+
+// ============================================================================
+// (d) Hidden cleanup-debt growth under low P99 -> UnsustainableDebt
+// ============================================================================
+
+@test("RFC 0069: degraded retirement detects hidden UnsustainableDebt under low P99 (600 KiB/5m, 3600 KiB/30m)")
+fn test_hidden_debt_growth_under_low_p99() {
+    let r90 = run_experiment1_load(90, 396, 0, 10, false, false, true)
+    let r100 = run_experiment1_load(100, 396, 0, 10, false, false, true)
+
+    assert(r90.verdict.is_sustainable())
+    // At 100 rps with degraded 396 KiB/s active retirement:
+    // P99 stays 10 ms (<< 50 ms SLA), yet debt grows 120 KiB/min = 600 KiB/5m = 3600 KiB/30m!
+    assert(r100.p99_within_slo)
+    assert_eq(r100.p99_ns_max, 10_000_000)
+    assert(r100.verdict.is_unsustainable_debt())
+    assert(match r100.certificate { CertificateState.Fail => true, _ => false })
+    assert(r100.hidden_debt_under_healthy_p99)
+    assert_eq(r100.conservation_violations, 0)
+
+    let trends = r100.debt_trends.as_slice()
+    assert_eq(trends.len(), 1)
+    assert(match trends[0].debt_slope_per_trend_window { Reading.Known(600) => true, _ => false })
+    assert(match trends[0].peak_outstanding { Reading.Known(3600) => true, _ => false })
+    assert(match trends[0].oldest_age_slope_ns_per_trend_window { Reading.Known(s) => s > 0, _ => false })
+    assert(trends[0].conserved)
+
+    // Determinism check: re-running yields identical verdict, slope, and peak.
+    let r100_again = run_experiment1_load(100, 396, 0, 10, false, false, true)
+    assert(r100_again.verdict.is_unsustainable_debt())
+    assert(match r100_again.debt_trends.as_slice()[0].peak_outstanding { Reading.Known(3600) => true, _ => false })
+
+    let mut grid = Vec[CapacityReport].new()
+    grid.push(move r90)
+    grid.push(move r100)
+    assert_eq(certify_load_grid(grid.as_slice()), 90)
+}
+
+@test("RFC 0069: permanently pinned epoch fails recovery (constant age) and flags age drift (aging)")
+fn test_pinned_epoch_fails_recovery() {
+    // With constant age during measurement (flat debt slope == 0), drain fails recovery.
+    let r_flat = run_experiment1_load(100, 400, 256, 10, false, false, false)
+    assert(r_flat.p99_within_slo)
+    assert(r_flat.verdict.is_recovery_failed())
+    assert(match r_flat.certificate { CertificateState.Fail => true, _ => false })
+    assert(!r_flat.drain_completed)
+
+    // With flat outstanding debt (256 KiB, slope == 0) but monotonically aging oldest item,
+    // oldest_age_ns drift flags UnsustainableDebt even before drain!
+    let r_aging = run_experiment1_load(100, 400, 256, 10, false, false, true)
+    assert(r_aging.p99_within_slo)
+    assert(r_aging.verdict.is_unsustainable_debt())
+    assert(r_aging.hidden_debt_under_healthy_p99)
+    assert(match r_aging.debt_trends.as_slice()[0].debt_slope_per_trend_window { Reading.Known(0) => true, _ => false })
+    assert(match r_aging.debt_trends.as_slice()[0].oldest_age_slope_ns_per_trend_window { Reading.Known(s) => s > 0, _ => false })
+}
+
+// ============================================================================
+// (e) Saturation & Conservation violation
+// ============================================================================
+
+@test("RFC 0069: P99 breach and Saturated constraint both classify as Saturated")
+fn test_saturation_detection() {
+    // P99 = 80 ms > 50 ms SLA -> Saturated.
+    let r_p99 = run_experiment1_load(100, 400, 0, 80, false, false, true)
+    assert(!r_p99.p99_within_slo)
+    assert(r_p99.verdict.is_saturated())
+    assert(match r_p99.certificate { CertificateState.Fail => true, _ => false })
+
+    // ConstraintState.Saturated even with low P99 -> Saturated.
+    let r_flag = run_experiment1_load(100, 400, 0, 10, false, true, true)
+    assert(r_flag.verdict.is_saturated())
+
+    // Verify deterministic latency percentile helper.
+    let mut lats = Vec[u64].new()
+    for i in 1..101 {
+        lats.push(builtin.lossy_to[u64](i) * 1_000_000)
+    }
+    let summary = compute_latency_summary(lats.as_slice(), 0, 500_000)
+    assert_eq(summary.p50_ns, 50_000_000)
+    assert_eq(summary.p99_ns, 99_000_000)
+    assert_eq(summary.max_ns, 100_000_000)
+}
+
+@test("RFC 0069: conservation violation between windows is flagged")
+fn test_conservation_violation_flagged() {
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+
+    let mut policy = CapacityPolicy.experiment1_default()
+    policy.require_drain = false
+    policy.min_trend_windows = 0
+    let mut eval = CapacityEvaluator.new(policy)
+
+    // Window 0: D=100 (G=100, R=0). Window 1: D=120 (G=200, R=0) -> missing 80!
+    for w in 0..3 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = (wu + 1) * 60 * SEC_NS
+        let outstanding: u64 = if w == 1 { 120 } else if w == 2 { 220 } else { 100 }
+        let gen = (wu + 1) * 100
+        let sig = make_debt_signal(
+            1, wu + 1, ts, gen, 0, outstanding, Reading.Known(10 * SEC_NS), ConstraintState.Clear,
+        )
+        assert(reg.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg.snapshot(ts)
+        eval.push_window(CapacityWindow {
+            window_index: wu,
+            start_ns: wu * 60 * SEC_NS,
+            end_ns: ts,
+            offered_rps: 100,
+            admitted: 6000,
+            completed: 6000,
+            failed: 0,
+            rejected: 0,
+            unfinished: 0,
+            p50_ns: 5_000_000,
+            p99_ns: 10_000_000,
+            generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000,
+            physical_bytes_written: 6000,
+            maintenance_bytes_generated: 100,
+            maintenance_bytes_retired: 0,
+            is_drain_window: false,
+            registry: move snap,
+        })
+    }
+    let report = eval.evaluate()
+    assert(report.verdict.is_conservation_violated())
+    assert(report.conservation_violations > 0)
+}
+
+@test("RFC 0069: integer Theil-Sen slope estimator is exact and order-safe")
+fn test_theil_sen_slope() {
+    let mut xs = Vec[i64].new()
+    let mut ys = Vec[i64].new()
+    xs.push(0); ys.push(0)
+    xs.push(60); ys.push(120)
+    xs.push(120); ys.push(240)
+    xs.push(180); ys.push(9999) // single outlier ignored by median slope!
+    xs.push(240); ys.push(480)
+    let slope = theil_sen_slope_scaled(xs.as_slice(), ys.as_slice(), 300)
+    assert(match slope { Reading.Known(600) => true, _ => false })
+}
+
+// ============================================================================
+// Astra High R1 Regression Tests (P0 #1..#5 and P1 #6..#10)
+// ============================================================================
+
+@test("R1 P0 #1: adapt_arena_mgr never subtracts live_objects from used_bytes")
+fn test_r1_p0_1_arena_adapter_units() {
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    with (mem: arena) {
+        let mut buf = Vec[u64].with_capacity(512) // 4096 bytes, 1 buffer object
+        for i in 0..512 {
+            buf.push(builtin.lossy_to[u64](i))
+        }
+        let sig = adapt_arena_mgr(arena, 1, 1, 1000)
+        // Must NOT report 4095 retired / 1 outstanding bytes!
+        assert(match sig.debt { Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.Unsupported), _ => false })
+        assert(match sig.progress { Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.Unsupported), _ => false })
+        assert(!sig.is_saturated())
+        assert_eq(buf.len(), 512)
+    }
+    arena.destroy()
+}
+
+@test("R1 P0 #2: exact 128-bit mul_div_i64_exact prevents silent zeroing on overflow")
+fn test_r1_p0_2_exact_scaled_slope_overflow() {
+    // dy * unit_span = 3e20 > u64::MAX, yet exact quotient is 5_000_000_000.
+    let exact = mul_div_i64_exact(1_000_000_000, 300_000_000_000, 60_000_000_000)
+    assert(match exact { Some(5_000_000_000) => true, _ => false })
+    let neg_exact = mul_div_i64_exact(-1_000_000_000, 300_000_000_000, 60_000_000_000)
+    assert(match neg_exact { Some(-5_000_000_000) => true, _ => false })
+    // True quotient overflows i64 -> None (propagated as Unknown, never saturated/zeroed).
+    let over = mul_div_i64_exact(9_223_372_036_854_775_807, 10, 2)
+    assert(over.is_none())
+
+    let mut xs = Vec[i64].new()
+    let mut ys = Vec[i64].new()
+    xs.push(0); ys.push(0)
+    xs.push(60_000_000_000); ys.push(1_000_000_000)
+    xs.push(120_000_000_000); ys.push(2_000_000_000)
+    let slope = theil_sen_slope_scaled(xs.as_slice(), ys.as_slice(), 300_000_000_000)
+    assert(match slope { Reading.Known(5_000_000_000) => true, _ => false })
+}
+
+@test("R1 P0 #3: missing, stale, or generation-reset drain evidence yields Inconclusive")
+fn test_r1_p0_3_drain_evidence_required() {
+    // Helper: build 18 healthy 60s windows (3 full 300s trend intervals) + 1 bad drain window.
+    for case_id in 0..3 {
+        let mut reg = SignalRegistry.new(2)
+        assert(reg.register(compaction_desc(1, true)).is_ok())
+        let mut eval = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+        for w in 0..18 {
+            let wu = builtin.lossy_to[u64](w)
+            let ts = (wu + 1) * 60 * SEC_NS
+            let sig = make_debt_signal(
+                1, wu + 1, ts, wu * 100, wu * 100, 0, Reading.Known(0), ConstraintState.Clear,
+            )
+            assert(reg.record(SRC_COMPACTION, sig).is_ok())
+            let snap = reg.snapshot(ts)
+            eval.push_window(CapacityWindow {
+                window_index: wu, start_ns: wu * 60 * SEC_NS, end_ns: ts,
+                offered_rps: 100, admitted: 6000, completed: 6000,
+                failed: 0, rejected: 0, unfinished: 0,
+                p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+                logical_bytes_committed: 6000, physical_bytes_written: 6000,
+                maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+                is_drain_window: false, registry: move snap,
+            })
+        }
+        let d_end = 24 * 60 * SEC_NS
+        if case_id == 0 {
+            // Empty drain registry: required source missing!
+            let empty_reg = SignalRegistry.new(2)
+            let snap = empty_reg.snapshot(d_end)
+            eval.push_window(CapacityWindow {
+                window_index: 18, start_ns: 18 * 60 * SEC_NS, end_ns: d_end,
+                offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+                p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+                logical_bytes_committed: 0, physical_bytes_written: 0,
+                maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+                is_drain_window: true, registry: move snap,
+            })
+        } else if case_id == 1 {
+            // Stale drain snapshot (timestamp from measurement window, 360s old > 120s max_age).
+            let snap = reg.snapshot(d_end)
+            eval.push_window(CapacityWindow {
+                window_index: 18, start_ns: 18 * 60 * SEC_NS, end_ns: d_end,
+                offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+                p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+                logical_bytes_committed: 0, physical_bytes_written: 0,
+                maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+                is_drain_window: true, registry: move snap,
+            })
+        } else {
+            // Fresh drain snapshot, but counter generation reset (gen 2 != gen 1)!
+            let sig = make_debt_signal(
+                2, 1, d_end, 0, 0, 0, Reading.Known(0), ConstraintState.Clear,
+            )
+            assert(reg.record(SRC_COMPACTION, sig).is_ok())
+            let snap = reg.snapshot(d_end)
+            eval.push_window(CapacityWindow {
+                window_index: 18, start_ns: 18 * 60 * SEC_NS, end_ns: d_end,
+                offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+                p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+                logical_bytes_committed: 0, physical_bytes_written: 0,
+                maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+                is_drain_window: true, registry: move snap,
+            })
+        }
+        let report = eval.evaluate()
+        assert(report.verdict.is_inconclusive())
+        assert(!report.drain_completed)
+    }
+}
+
+@test("R1 P0 #4: certify_load_grid requires ALL repetitions at each load to pass")
+fn test_r1_p0_4_certify_load_grid_groups() {
+    let r90_pass = run_experiment1_load(90, 400, 0, 10, false, false, true)
+    let r100_pass = run_experiment1_load(100, 400, 0, 10, false, false, true)
+    let r100_fail = run_experiment1_load(100, 396, 0, 10, false, false, true)
+
+    let mut grid = Vec[CapacityReport].new()
+    grid.push(move r90_pass)
+    grid.push(move r100_pass)
+    grid.push(move r100_fail)
+    assert_eq(certify_load_grid(grid.as_slice()), 90)
+}
+
+@test("R1 P0 #5: timestamp above i64::MAX yields Inconclusive, never Sustainable")
+fn test_r1_p0_5_unknown_trend_is_inconclusive() {
+    let big_ts: u64 = 9_223_372_036_854_775_900
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    let mut eval = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+    for w in 0..18 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = big_ts + (wu + 1) * 60 * SEC_NS
+        let sig = make_debt_signal(
+            1, wu + 1, ts, wu * 100, wu * 100, 0, Reading.Known(0), ConstraintState.Clear,
+        )
+        assert(reg.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg.snapshot(ts)
+        eval.push_window(CapacityWindow {
+            window_index: wu, start_ns: big_ts + wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 6000, completed: 6000,
+            failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000, physical_bytes_written: 6000,
+            maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let d_end = big_ts + 19 * 60 * SEC_NS
+    let dsig = make_debt_signal(1, 19, d_end, 1700, 1700, 0, Reading.Known(0), ConstraintState.Clear)
+    assert(reg.record(SRC_COMPACTION, dsig).is_ok())
+    let dsnap = reg.snapshot(d_end)
+    eval.push_window(CapacityWindow {
+        window_index: 18, start_ns: big_ts + 18 * 60 * SEC_NS, end_ns: d_end,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move dsnap,
+    })
+    let report = eval.evaluate()
+    assert(report.verdict.is_inconclusive())
+    assert(report.missing_required_signals > 0)
+}
+
+@test("R1 P1 #6: zero observed outcomes with positive offered load yields Inconclusive")
+fn test_r1_p1_6_zero_outcomes_inconclusive() {
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    let mut eval = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+    for w in 0..18 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = (wu + 1) * 60 * SEC_NS
+        let sig = make_debt_signal(1, wu + 1, ts, 0, 0, 0, Reading.Known(0), ConstraintState.Clear)
+        assert(reg.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg.snapshot(ts)
+        eval.push_window(CapacityWindow {
+            window_index: wu, start_ns: wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+            logical_bytes_committed: 0, physical_bytes_written: 0,
+            maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let d_end = 19 * 60 * SEC_NS
+    let dsig = make_debt_signal(1, 19, d_end, 0, 0, 0, Reading.Known(0), ConstraintState.Clear)
+    assert(reg.record(SRC_COMPACTION, dsig).is_ok())
+    let dsnap = reg.snapshot(d_end)
+    eval.push_window(CapacityWindow {
+        window_index: 18, start_ns: 18 * 60 * SEC_NS, end_ns: d_end,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move dsnap,
+    })
+    let report = eval.evaluate()
+    assert(report.verdict.is_inconclusive())
+}
+
+@test("R1 P1 #7: short 180s horizon is Inconclusive; bounded 60s sawtooth stays Sustainable")
+fn test_r1_p1_7_trend_alignment_and_sawtooth() {
+    // Only 3 x 60s = 180s (< min_trend_windows=3 * 300s=900s) -> Inconclusive!
+    let mut reg_short = SignalRegistry.new(2)
+    assert(reg_short.register(compaction_desc(1, true)).is_ok())
+    let mut eval_short = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+    for w in 0..3 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = (wu + 1) * 60 * SEC_NS
+        let sig = make_debt_signal(1, wu + 1, ts, wu * 100, wu * 100, 0, Reading.Known(0), ConstraintState.Clear)
+        assert(reg_short.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg_short.snapshot(ts)
+        eval_short.push_window(CapacityWindow {
+            window_index: wu, start_ns: wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000, physical_bytes_written: 6000,
+            maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let short_report = eval_short.evaluate()
+    assert(short_report.verdict.is_inconclusive())
+
+    // Bounded periodic sawtooth (0, 40, 0, 40, ...) across 30 x 60s windows:
+    // Adjacent 60s step +40 extrapolated 5x would falsely yield +200 > 60,
+    // whereas aligned 300s endpoints stay within [-40, +40] <= 60 -> Sustainable!
+    let mut reg_saw = SignalRegistry.new(2)
+    assert(reg_saw.register(compaction_desc(1, true)).is_ok())
+    let mut eval_saw = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+    let mut gen_t: u64 = 0
+    let mut ret_t: u64 = 0
+    let mut out_d: u64 = 0
+    for w in 0..30 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = (wu + 1) * 60 * SEC_NS
+        let target: u64 = if w % 2 == 1 { 40 } else { 0 }
+        let g: u64 = 100
+        let r: u64 = out_d + g - target
+        gen_t += g
+        ret_t += r
+        out_d = target
+        let sig = make_debt_signal(1, wu + 1, ts, gen_t, ret_t, out_d, Reading.Known(0), ConstraintState.Clear)
+        assert(reg_saw.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg_saw.snapshot(ts)
+        eval_saw.push_window(CapacityWindow {
+            window_index: wu, start_ns: wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000, physical_bytes_written: 6000,
+            maintenance_bytes_generated: g, maintenance_bytes_retired: r,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let d_end = 31 * 60 * SEC_NS
+    ret_t += out_d
+    out_d = 0
+    let dsig = make_debt_signal(1, 31, d_end, gen_t, ret_t, out_d, Reading.Known(0), ConstraintState.Clear)
+    assert(reg_saw.record(SRC_COMPACTION, dsig).is_ok())
+    let dsnap = reg_saw.snapshot(d_end)
+    eval_saw.push_window(CapacityWindow {
+        window_index: 30, start_ns: 30 * 60 * SEC_NS, end_ns: d_end,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move dsnap,
+    })
+    let saw_report = eval_saw.evaluate()
+    assert(saw_report.verdict.is_sustainable())
+}
+
+@test("R1 P1 #8: cumulative SlPressureSnapshot rejections do not latch permanent saturation")
+fn test_r1_p1_8_sl_pressure_rejection_delta() {
+    let idle_after_hist_reject = SlPressureSnapshot {
+        active: 0, limit: 8, ready_depth: 0, parked_depth: 0,
+        destroying_depth: 0, frame_bytes_live: 0, rejected_hard_cap: 5,
+    }
+    let sig_clear = adapt_sl_pressure(idle_after_hist_reject, 1, 1, 1000, 10)
+    assert(!sig_clear.is_saturated())
+
+    // Delta API reports Saturated only when cumulative count increases.
+    let sig_delta_sat = adapt_sl_pressure_with_prev_rejections(idle_after_hist_reject, 4, 1, 2, 2000, 10)
+    assert(sig_delta_sat.is_saturated())
+    let sig_delta_clear = adapt_sl_pressure_with_prev_rejections(idle_after_hist_reject, 5, 1, 3, 3000, 10)
+    assert(!sig_delta_clear.is_saturated())
+    let sig_delta_reset = adapt_sl_pressure_with_prev_rejections(idle_after_hist_reject, 9, 1, 4, 4000, 10)
+    assert(match sig_delta_reset.constraint {
+        Reading.Known(c) => match c.state {
+            Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.CounterReset),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+@test("R1 P1 #9: coherent TaskMgr snapshot validates conservation; torn snapshot yields Unknown")
+fn test_r1_p1_9_task_snapshot_coherence() {
+    let ok = adapt_task_stats_snapshot(10, 7, 3, 8, 1, 1, 1000)
+    assert(match ok.debt {
+        Reading.Known(d) => d.generated == 10 && d.retired == 7 && d.outstanding == 3,
+        _ => false,
+    })
+    assert(!ok.is_saturated())
+
+    let torn = adapt_task_stats_snapshot(10, 7, 4, 8, 1, 2, 2000)
+    assert(match torn.debt {
+        Reading.Unknown(r) => unknown_reason_eq(r, UnknownReason.Incomplete),
+        _ => false,
+    })
+}
+
+@test("R1 P1 #10: SignalRegistry.snapshot_into rejects undersized buffers without allocating")
+fn test_r1_p1_10_snapshot_into_prealloc() {
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    assert(reg.register(items_desc(2, "task.runnable")).is_ok())
+
+    let mut tiny = Vec[SignalEntry].with_capacity(1)
+    assert(match reg.snapshot_into(mut tiny) { Err(RegistryErr.CapacityFull) => true, _ => false })
+    assert_eq(tiny.capacity(), 1)
+    assert_eq(tiny.len(), 0)
+
+    let mut enough = Vec[SignalEntry].with_capacity(2)
+    assert(match reg.snapshot_into(mut enough) { Ok(2) => true, _ => false })
+    assert_eq(enough.capacity(), 2)
+    assert_eq(enough.len(), 2)
+}
+
+// ============================================================================
+// Terra High R2 Regression Tests (4 P1 defects)
+// ============================================================================
+
+@test("R2 P1 #1: missing drain evidence and unknown trends force Inconclusive even when require_complete_telemetry is false")
+fn test_r2_p1_1_mandatory_evidence_ignores_permissive_policy() {
+    let mut policy = CapacityPolicy.experiment1_default()
+    policy.require_complete_telemetry = false
+
+    // Case A: Missing required drain source with require_complete_telemetry = false.
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    let mut eval = CapacityEvaluator.new(policy)
+    for w in 0..18 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = (wu + 1) * 60 * SEC_NS
+        let sig = make_debt_signal(1, wu + 1, ts, wu * 100, wu * 100, 0, Reading.Known(0), ConstraintState.Clear)
+        assert(reg.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg.snapshot(ts)
+        eval.push_window(CapacityWindow {
+            window_index: wu, start_ns: wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000, physical_bytes_written: 6000,
+            maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let empty_drain = SignalRegistry.new(2).snapshot(19 * 60 * SEC_NS)
+    eval.push_window(CapacityWindow {
+        window_index: 18, start_ns: 18 * 60 * SEC_NS, end_ns: 19 * 60 * SEC_NS,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move empty_drain,
+    })
+    let report_a = eval.evaluate()
+    assert(report_a.verdict.is_inconclusive())
+    assert(!report_a.drain_completed)
+
+    // Case B: Unknown trend (timestamp > i64::MAX) with require_complete_telemetry = false.
+    let big_ts: u64 = 9_223_372_036_854_775_900
+    let mut reg_b = SignalRegistry.new(2)
+    assert(reg_b.register(compaction_desc(1, true)).is_ok())
+    let mut eval_b = CapacityEvaluator.new(policy)
+    for w in 0..18 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = big_ts + (wu + 1) * 60 * SEC_NS
+        let sig = make_debt_signal(1, wu + 1, ts, wu * 100, wu * 100, 0, Reading.Known(0), ConstraintState.Clear)
+        assert(reg_b.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg_b.snapshot(ts)
+        eval_b.push_window(CapacityWindow {
+            window_index: wu, start_ns: big_ts + wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000, physical_bytes_written: 6000,
+            maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let d_end = big_ts + 19 * 60 * SEC_NS
+    assert(reg_b.record(SRC_COMPACTION, make_debt_signal(1, 19, d_end, 1700, 1700, 0, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let dsnap = reg_b.snapshot(d_end)
+    eval_b.push_window(CapacityWindow {
+        window_index: 18, start_ns: big_ts + 18 * 60 * SEC_NS, end_ns: d_end,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move dsnap,
+    })
+    let report_b = eval_b.evaluate()
+    assert(report_b.verdict.is_inconclusive())
+}
+
+@test("R2 P1 #2: zero admitted with nonzero completed fails outcome conservation as Inconclusive")
+fn test_r2_p1_2_zero_admitted_outcome_mismatch() {
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    let mut eval = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+    for w in 0..18 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = (wu + 1) * 60 * SEC_NS
+        let sig = make_debt_signal(1, wu + 1, ts, wu * 100, wu * 100, 0, Reading.Known(0), ConstraintState.Clear)
+        assert(reg.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg.snapshot(ts)
+        eval.push_window(CapacityWindow {
+            window_index: wu, start_ns: wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 0, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000, physical_bytes_written: 6000,
+            maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let d_end = 19 * 60 * SEC_NS
+    assert(reg.record(SRC_COMPACTION, make_debt_signal(1, 19, d_end, 1700, 1700, 0, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let dsnap = reg.snapshot(d_end)
+    eval.push_window(CapacityWindow {
+        window_index: 18, start_ns: 18 * 60 * SEC_NS, end_ns: d_end,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move dsnap,
+    })
+    let report = eval.evaluate()
+    assert(report.verdict.is_inconclusive())
+    assert(report.missing_required_signals > 0)
+}
+
+@test("R2 P1 #3: gapped measurement windows cannot masquerade as continuous trend horizon")
+fn test_r2_p1_3_gapped_windows_inconclusive() {
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    let mut eval = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+
+    // Window 0: [0s, 60s]. Window 1: [1200s, 1260s] (1140s gap!).
+    let t0 = 60 * SEC_NS
+    assert(reg.record(SRC_COMPACTION, make_debt_signal(1, 1, t0, 100, 100, 0, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let s0 = reg.snapshot(t0)
+    eval.push_window(CapacityWindow {
+        window_index: 0, start_ns: 0, end_ns: t0,
+        offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+        logical_bytes_committed: 6000, physical_bytes_written: 6000,
+        maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+        is_drain_window: false, registry: move s0,
+    })
+    let t1_start = 1200 * SEC_NS
+    let t1_end = 1260 * SEC_NS
+    assert(reg.record(SRC_COMPACTION, make_debt_signal(1, 2, t1_end, 200, 200, 0, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let s1 = reg.snapshot(t1_end)
+    eval.push_window(CapacityWindow {
+        window_index: 1, start_ns: t1_start, end_ns: t1_end,
+        offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+        logical_bytes_committed: 6000, physical_bytes_written: 6000,
+        maintenance_bytes_generated: 100, maintenance_bytes_retired: 100,
+        is_drain_window: false, registry: move s1,
+    })
+    let d_end = 1320 * SEC_NS
+    assert(reg.record(SRC_COMPACTION, make_debt_signal(1, 3, d_end, 200, 200, 0, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let ds = reg.snapshot(d_end)
+    eval.push_window(CapacityWindow {
+        window_index: 2, start_ns: t1_end, end_ns: d_end,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move ds,
+    })
+    let report = eval.evaluate()
+    assert(report.verdict.is_inconclusive())
+    assert(report.missing_required_signals > 0)
+}
+
+@test("R2 P1 #4: overlapping 300s window spike (60s -> 360s) is caught by max_consecutive_delta")
+fn test_r2_p1_4_overlapping_trend_spike_caught() {
+    let mut reg = SignalRegistry.new(2)
+    assert(reg.register(compaction_desc(1, true)).is_ok())
+    let mut eval = CapacityEvaluator.new(CapacityPolicy.experiment1_default())
+    let mut gen_t: u64 = 0
+    let mut ret_t: u64 = 0
+    let mut out_d: u64 = 0
+
+    // At w=5 (end=360s), debt spikes to 120 (> 60 limit) while w=0 (end=60s) is 0;
+    // w=4 (end=300s) is 120? Wait: keep w=0 (end=60s) = 0, w=4 (end=300s) = 0, w=5 (end=360s) = 120,
+    // and w=9 (end=600s) = 120, rest 0!
+    // Non-overlapping jump-by-j checks: (60s->360s) vs (360s->660s) — wait, w=0 IS 60s!
+    // To catch a pair skipped by jumping i=j from index 0:
+    // Make index 0 (60s) -> index 5 (360s) = +0 (jumps straight to index 5 = 360s!),
+    // while index 1 (120s) -> index 6 (420s) = +120 (> 60)!
+    for w in 0..18 {
+        let wu = builtin.lossy_to[u64](w)
+        let ts = (wu + 1) * 60 * SEC_NS
+        let target: u64 = if w == 6 { 120 } else { 0 }
+        let g: u64 = 200
+        let r: u64 = out_d + g - target
+        gen_t += g
+        ret_t += r
+        out_d = target
+        let sig = make_debt_signal(1, wu + 1, ts, gen_t, ret_t, out_d, Reading.Known(0), ConstraintState.Clear)
+        assert(reg.record(SRC_COMPACTION, sig).is_ok())
+        let snap = reg.snapshot(ts)
+        eval.push_window(CapacityWindow {
+            window_index: wu, start_ns: wu * 60 * SEC_NS, end_ns: ts,
+            offered_rps: 100, admitted: 6000, completed: 6000, failed: 0, rejected: 0, unfinished: 0,
+            p50_ns: 5_000_000, p99_ns: 10_000_000, generator_lag_max_ns: 0,
+            logical_bytes_committed: 6000, physical_bytes_written: 6000,
+            maintenance_bytes_generated: g, maintenance_bytes_retired: r,
+            is_drain_window: false, registry: move snap,
+        })
+    }
+    let d_end = 19 * 60 * SEC_NS
+    assert(reg.record(SRC_COMPACTION, make_debt_signal(1, 19, d_end, gen_t, ret_t, out_d, Reading.Known(0), ConstraintState.Clear)).is_ok())
+    let ds = reg.snapshot(d_end)
+    eval.push_window(CapacityWindow {
+        window_index: 18, start_ns: 18 * 60 * SEC_NS, end_ns: d_end,
+        offered_rps: 0, admitted: 0, completed: 0, failed: 0, rejected: 0, unfinished: 0,
+        p50_ns: 0, p99_ns: 0, generator_lag_max_ns: 0,
+        logical_bytes_committed: 0, physical_bytes_written: 0,
+        maintenance_bytes_generated: 0, maintenance_bytes_retired: 0,
+        is_drain_window: true, registry: move ds,
+    })
+    let report = eval.evaluate()
+    // Median slope is 0, peak (120) << ceiling (8192), drain is 0,
+    // YET overlapping pair (120s -> 420s) has growth +120 > 60 -> UnsustainableDebt!
+    assert(report.p99_within_slo)
+    assert(report.verdict.is_unsustainable_debt())
+    assert(match report.debt_trends.as_slice()[0].max_consecutive_growth {
+        Reading.Known(g) => g == 120,
+        _ => false,
+    })
+}

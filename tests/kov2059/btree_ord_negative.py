@@ -312,7 +312,7 @@ fn main() -> void {{
     let _dup = m.{proj}
 }}
 """,
-            "E0713",
+            "E0210", "Copy",
         )
 
     with ThreadPoolExecutor(max_workers=4) as pool:

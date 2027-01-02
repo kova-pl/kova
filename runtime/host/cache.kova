@@ -186,6 +186,15 @@ fn valid_digest(digest: usize) -> bool {
     return true
 }
 
+// On Windows keep the stage writable until the rename succeeds. The
+// exclusive handle still holds FILE_WRITE_ATTRIBUTES after publication.
+@cfg(target_os: "windows")
+fn seal_stage(_fd: i64) -> i32 { return OK }
+@cfg(target_os: "linux")
+fn seal_stage(fd: i64) -> i32 { return unsafe { keel_pal_fs_chmod(fd, 292) } }
+@cfg(target_os: "macos")
+fn seal_stage(fd: i64) -> i32 { return unsafe { keel_pal_fs_chmod(fd, 292) } }
+
 pub fn publish_blob(id: i64, path: usize, digest: usize, bytes: i64) -> i32 {
     if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
     if path == 0 || !valid_digest(digest) { return INVALID }
@@ -213,7 +222,7 @@ pub fn publish_blob(id: i64, path: usize, digest: usize, bytes: i64) -> i32 {
     let file = Temporary { fd: fd, name: name }
     let length = builtin.lossy_to[usize](size)
     let mut status = transfer(fd, 0, data, length, true, 0)
-    if status == OK { status = unsafe { keel_pal_fs_chmod(fd, 292) } }
+    if status == OK { status = seal_stage(fd) }
     if durable && status == OK { status = unsafe { keel_pal_fs_sync(fd, 0) } }
     if status == OK { status = publish_staged(stage, file, target, data, length) }
     if status != OK { discard_staged(stage, file) }

@@ -1,0 +1,944 @@
+//! Dual-ABI x86_64 Call, Closure, Aggregate, `sret`, and Variadic Lowering (`x64_lower_calls`).
+//!
+//! Driven strictly by `x64_sysv_plan.kova`'s unified `X64UnifiedCallPlan` across all four
+//! orthogonal combinations: `{SysVAmd64, Win64} × {LlvmFca, CAbi}`.
+//!
+//! Enforces:
+//! - Exact caller/callee symmetry for `sret` (`RDI` on SysV, `RCX` on Win64), hidden closure
+//!   `env` pointer, flattened LLVM-FCA leaves (including `%keel.text` 7-leaf expansion),
+//!   SysV C eightbyte pairs / `MemoryByVal`, Win64 1/2/4/8B vs `IndirectPtr`, and 32B shadow space.
+//! - Safe materialization order: all argument values and C-string conversions land in stable
+//!   stack homes first, then outgoing stack args (`[RSP + off]`), then XMM args, then GPR args,
+//!   then `env` and `sret`, and finally `AL` XMM count (SysV C variadic) right before `CALL`.
+//! - Static 16-byte stack alignment before every `CALL` via `X64FramePlan.reserve_outgoing_bytes`.
+//! - Strict fail-closed `DirectError.Fallback(...)` for unsupported edge cases (x87 `ST(0)`
+//!   returns, `CBPIR_FN_COMPACT_RESULT`, length-aware extern text primitives, etc.).
+
+package stage1.direct_x86_64.x64_lower_calls
+
+import stage1.direct_common.direct_cbpir.{
+    CbpirCursor, StructPhysicalField, direct_data_layout_for_abi, direct_fn_uses_large_agg_abi,
+}
+import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, str_starts_with_ascii, u32_to_i64}
+import stage1.direct_x86_64.x64_cfg.{X64Val, X64ValLoc, x64_void_val}
+import stage1.direct_x86_64.x64_fca.{
+    X64AbiPolicy, X64FcaLeaf, X64FcaLeafLoc, X64MachineAbi, X64SigKind,
+    x64_policy, x64_policy_for_func,
+}
+import stage1.direct_x86_64.x64_frame.{X64FramePlan}
+import stage1.direct_x86_64.x64_isa.{
+    ALU_OR, SHIFT_SHL, SHIFT_SHR, X64CodeBuf, X64Cond, X64Reg, X64Xmm,
+    reg_r10, reg_r11, reg_rax, reg_rbp, reg_rcx, reg_rdi, reg_rdx, reg_rsi,
+    reg_rsp, xmm_0,
+}
+import stage1.direct_x86_64.x64_lower_ops.{
+    X64CallEmitter, x64_materialize_to_slot, x64_memcpy_reg, x64_store_gp_slot,
+    x64_store_xmm_slot, x64_val_load_gp, x64_zst_val,
+}
+import stage1.direct_x86_64.x64_sysv_plan.{
+    X64UnifiedCallPlan, X64UnifiedParamMode, X64UnifiedParamPlan,
+    X64_PARAM_IDX_ENV, x64_plan_unified_call, x64_plan_unified_call_with_ptrs, x64_plan_unified_func,
+}
+import stage1.pir.cbpir_format.{
+    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT,
+    CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_IF_AUX_A,
+    CBPIR_NONE, CBPIR_OP_INVOKE, CBPIR_TYF_C_ABI, CBPIR_TYF_TRANSPARENT,
+    CBPIR_TY_CLOSURE, CBPIR_TY_FNPTR, CBPIR_TY_STRUCT,
+    CbpirFuncDecl, CbpirInst,
+}
+import stage1.storage.vec.{DomainVec}
+
+// C-ABI text conversion scratch layout: 24B keel_str_value_cstr buffer + 8B resulting ptr.
+const TEXT_CSTR_SCRATCH_BYTES: i64 = 32
+const TEXT_CSTR_PTR_OFF: i64 = 24
+
+pub struct X64AbiCallEmitter {}
+
+impl X64CallEmitter for X64AbiCallEmitter {
+    fn supports_full_abi(self) -> bool { return true }
+
+    fn emit_call(self, cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
+                 frame: X64FramePlan, abi: DirectAbi, ins: CbpirInst,
+                 dst_tid: u32, args: DomainVec[X64Val]) -> Result[X64Val, DirectError] {
+        return x64_emit_call_inst(cur, unit, code, frame, abi, ins, dst_tid, args)
+    }
+}
+
+pub fn x64_func_link_name(cur: CbpirCursor, f: CbpirFuncDecl) -> Result[String, DirectError] {
+    let link = cur.sym_str(f.link_sym)?
+    if link != "" { return Ok(link) }
+    return cur.sym_str(f.name_sym)
+}
+
+fn is_c_fn_ptr(cur: CbpirCursor, tid: u32) -> bool {
+    if tid == CBPIR_NONE { return false }
+    let ty = cur.type_row(tid) catch { return false }
+    return ty.kind == CBPIR_TY_FNPTR && (ty.flags & CBPIR_TYF_C_ABI) != 0
+}
+
+fn is_closure_ty(cur: CbpirCursor, tid: u32) -> bool {
+    if tid == CBPIR_NONE { return false }
+    let ty = cur.type_row(tid) catch { return false }
+    return ty.kind == CBPIR_TY_CLOSURE
+}
+
+fn map_builtin_extern_name(name: String) -> String {
+    if name == "println" || name == "print_str" || name == "print_i64" ||
+       name == "print_bool" || name == "print_f64" || name == "trap" ||
+       name == "assert_eq" {
+        return "keel_" + name
+    }
+    return name
+}
+
+fn is_length_aware_text_primitive(name: String) -> bool {
+    return name == "keel_str_byte_len" || name == "keel_str_byte_at" ||
+        name == "keel_str_eq_cstr" || name == "keel_str_address" ||
+        name == "keel_str_slice_cstr" || name == "keel_str_slice_bytes" ||
+        name == "keel_str_concat" || name == "keel_buf_push_str" ||
+        name == "keel_buf_push_str_r" || name == "keel_buf_push_text_slice" ||
+        name == "keel_buf_as_str" || name == "keel_buf_take_str"
+}
+
+// Mirror `x64_sysv_plan.kova::unwrap_c_transparent_type`: unwrap `@transparent` structs to
+// their single nonzero-sized physical field before C-ABI text validation and conversion.
+fn unwrap_c_transparent_type(cur: CbpirCursor, abi: DirectAbi, tid: u32) -> Result[u32, DirectError] {
+    let dl = direct_data_layout_for_abi(abi)
+    let mut cur_tid = tid
+    for depth in 0..64 {
+        if cur_tid == CBPIR_NONE || cur.is_void(cur_tid) { return Ok(cur_tid) }
+        let t = cur.type_row(cur_tid)?
+        if t.kind != CBPIR_TY_STRUCT || (t.flags & CBPIR_TYF_TRANSPARENT) == 0 {
+            return Ok(cur_tid)
+        }
+        let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(t.extra_len))
+        defer fields.drop()
+        let _ = cur.struct_physical_fields(t, depth, dl, fields)?
+        let mut found: u32 = CBPIR_NONE
+        let mut found_cnt: i64 = 0
+        for i in 0..fields.len() {
+            let f = fields.index_get(i)
+            if f.size == 0 || f.is_void { continue }
+            if found_cnt > 0 {
+                return Err(DirectError.Fallback("C ABI transparent struct has multiple nonzero fields"))
+            }
+            found = f.type_id
+            found_cnt += 1
+        }
+        if found_cnt == 0 { return Ok(cur_tid) }
+        cur_tid = found
+    }
+    return Err(DirectError.Fallback("recursive transparent struct in C ABI"))
+}
+
+pub fn x64_is_unsupported_call_name(name: String) -> bool {
+    return str_starts_with_ascii(name, "$") || str_starts_with_ascii(name, "llvm.")
+}
+
+// Exact-width GPR memory store (1..8 bytes, incl. non-power-of-two 3/5/6/7B C aggregates).
+// Never writes past `disp + width`. Preserves `src` and every non-scratch register.
+pub fn x64_store_exact_gpr_to_mem(code: X64CodeBuf, base: X64Reg, disp: i64, width: i64, src: X64Reg) {
+    if width <= 0 { return }
+    if width == 1 || width == 2 || width == 4 || width == 8 {
+        code.store_mem(src, base, disp, width)
+        return
+    }
+    let eff = if width > 8 { 8 } else { width }
+    let scr = if src.eq(reg_r11()) || base.eq(reg_r11()) { reg_r10() } else { reg_r11() }
+    code.mov_rr64(scr, src)
+    let mut off: i64 = 0
+    while off < eff {
+        let left = eff - off
+        let chunk = if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        code.store_mem(scr, base, disp + off, chunk)
+        off += chunk
+        if off < eff {
+            code.shift_imm(SHIFT_SHR, scr, builtin.truncate[u8](builtin.bitcast[u64](chunk * 8)), 64)
+        }
+    }
+}
+
+// Exact-width GPR memory load (1..8 bytes, incl. non-power-of-two 3/5/6/7B C aggregates).
+// Zero-extends upper bytes and NEVER reads past `disp + width`.
+pub fn x64_load_exact_gpr_from_mem(code: X64CodeBuf, base: X64Reg, disp: i64, width: i64, dst: X64Reg) {
+    if width <= 0 { code.mov_ri64(dst, 0); return }
+    if width == 1 || width == 2 || width == 4 || width == 8 {
+        code.load_mem(dst, base, disp, width, false)
+        return
+    }
+    let eff = if width > 8 { 8 } else { width }
+    let scr = if dst.eq(reg_r11()) || base.eq(reg_r11()) { reg_r10() } else { reg_r11() }
+    // Assemble little-endian from highest chunk down to lowest so dst holds exact bytes.
+    if eff == 3 {
+        code.load_mem(dst, base, disp + 2, 1, false)
+        code.shift_imm(SHIFT_SHL, dst, 16, 64)
+        code.load_mem(scr, base, disp, 2, false)
+        code.alu_rr(ALU_OR, dst, scr, 64)
+    } else if eff == 5 {
+        code.load_mem(dst, base, disp + 4, 1, false)
+        code.shift_imm(SHIFT_SHL, dst, 32, 64)
+        code.load_mem(scr, base, disp, 4, false)
+        code.alu_rr(ALU_OR, dst, scr, 64)
+    } else if eff == 6 {
+        code.load_mem(dst, base, disp + 4, 2, false)
+        code.shift_imm(SHIFT_SHL, dst, 32, 64)
+        code.load_mem(scr, base, disp, 4, false)
+        code.alu_rr(ALU_OR, dst, scr, 64)
+    } else if eff == 7 {
+        code.load_mem(dst, base, disp + 6, 1, false)
+        code.shift_imm(SHIFT_SHL, dst, 16, 64)
+        code.load_mem(scr, base, disp + 4, 2, false)
+        code.alu_rr(ALU_OR, dst, scr, 64)
+        code.shift_imm(SHIFT_SHL, dst, 32, 64)
+        code.load_mem(scr, base, disp, 4, false)
+        code.alu_rr(ALU_OR, dst, scr, 64)
+    } else {
+        code.load_mem(dst, base, disp, 8, false)
+    }
+}
+
+fn load_leaf_to_gpr(code: X64CodeBuf, src_rbp_off: i64, lf: X64FcaLeaf,
+                    p: X64UnifiedParamPlan, dst: X64Reg) {
+    let eff_off = src_rbp_off + lf.offset
+    // P0 #1: Check narrow variadic promotion BEFORE needs_sext/needs_zext so register-resident
+    // variadic i8/u8/i16/u16 never reads 4 bytes from a 1-2 byte temp slot!
+    if p.is_variadic_arg && p.size < p.promoted_size && p.size <= 4 {
+        code.load_mem(dst, reg_rbp(), eff_off, p.size, p.is_signed)
+    } else if p.needs_sext && lf.size <= 4 {
+        code.load_mem(dst, reg_rbp(), eff_off, lf.size, true)
+    } else if p.needs_zext && lf.size <= 4 {
+        code.load_mem(dst, reg_rbp(), eff_off, lf.size, false)
+    } else {
+        x64_load_exact_gpr_from_mem(code, reg_rbp(), eff_off, lf.size, dst)
+    }
+}
+
+fn load_leaf_to_xmm(code: X64CodeBuf, src_rbp_off: i64, lf: X64FcaLeaf,
+                    p: X64UnifiedParamPlan, dst: X64Xmm) {
+    let eff_off = src_rbp_off + lf.offset
+    if p.is_variadic_arg && p.size == 4 && p.promoted_size == 8 {
+        // C default argument promotion: variadic `f32 -> f64`.
+        code.movss_load(dst, reg_rbp(), eff_off)
+        code.cvtss2sd(dst, dst)
+    } else if lf.size == 4 {
+        code.movss_load(dst, reg_rbp(), eff_off)
+    } else {
+        code.movsd_load(dst, reg_rbp(), eff_off)
+    }
+}
+
+fn store_leaf_from_gpr(code: X64CodeBuf, dst_rbp_off: i64, lf: X64FcaLeaf, src: X64Reg) {
+    x64_store_exact_gpr_to_mem(code, reg_rbp(), dst_rbp_off + lf.offset, lf.size, src)
+}
+
+fn store_leaf_from_xmm(code: X64CodeBuf, dst_rbp_off: i64, lf: X64FcaLeaf, src: X64Xmm) {
+    if lf.size == 4 {
+        code.movss_store(src, reg_rbp(), dst_rbp_off + lf.offset)
+    } else {
+        code.movsd_store(src, reg_rbp(), dst_rbp_off + lf.offset)
+    }
+}
+
+fn is_void_placeholder_param(cur: CbpirCursor, p: X64UnifiedParamPlan) -> bool {
+    return p.param_idx >= 0 && (p.type_id == CBPIR_NONE || cur.is_void(p.type_id))
+}
+
+fn emit_cstr_convert(unit: ObjUnit, code: X64CodeBuf, frame: X64FramePlan,
+                     abi: DirectAbi, text_slot: i64) -> i64 {
+    let scratch_slot = frame.alloc_slot(TEXT_CSTR_SCRATCH_BYTES, 8)
+    let ptr_slot = scratch_slot + TEXT_CSTR_PTR_OFF
+    frame.reserve_outgoing_bytes(if abi == DirectAbi.Win64 { 32 } else { 0 })
+    if abi == DirectAbi.Win64 {
+        code.lea_mem(reg_rcx(), reg_rbp(), text_slot)
+        code.lea_mem(reg_rdx(), reg_rbp(), scratch_slot)
+    } else {
+        code.lea_mem(reg_rdi(), reg_rbp(), text_slot)
+        code.lea_mem(reg_rsi(), reg_rbp(), scratch_slot)
+    }
+    code.call_sym(unit.intern_sym("keel_str_value_cstr"))
+    code.store_mem(reg_rax(), reg_rbp(), ptr_slot, 8)
+    return ptr_slot
+}
+
+// Emit a complete unified call sequence for a pre-computed `X64UnifiedCallPlan`.
+// Handles: direct calls (`target_sym = Some(sym)`), indirect/closure calls (`fn_ptr_slot = Some(off)`),
+// `sret` hidden return buffer, closure `env` pointer, aggregate pass-by-reg / pass-by-stack /
+// pass-by-hidden-ptr, variadic `%al` XMM count (SysV C), Win64 variadic FP dual reg (XMM+GPR),
+// and Win64 32B shadow space + 16B stack alignment before every `CALL`.
+pub fn x64_emit_unified_call(
+    cur: CbpirCursor,
+    unit: ObjUnit,
+    code: X64CodeBuf,
+    frame: X64FramePlan,
+    plan: X64UnifiedCallPlan,
+    dst_tid: u32,
+    arg_vals: DomainVec[X64Val],
+    target_sym: Option[u32],
+    fn_ptr_slot: Option[i64],
+    env_ptr_slot: Option[i64],
+) -> Result[X64Val, DirectError] {
+    let empty_byref = DomainVec[bool].new()
+    defer empty_byref.drop()
+    return x64_emit_unified_call_ex(
+        cur, unit, code, frame, plan, dst_tid, arg_vals, empty_byref, target_sym, fn_ptr_slot, env_ptr_slot,
+    )
+}
+
+fn x64_emit_unified_call_ex(
+    cur: CbpirCursor,
+    unit: ObjUnit,
+    code: X64CodeBuf,
+    frame: X64FramePlan,
+    plan: X64UnifiedCallPlan,
+    dst_tid: u32,
+    arg_vals: DomainVec[X64Val],
+    arg_is_byref: DomainVec[bool],
+    target_sym: Option[u32],
+    fn_ptr_slot: Option[i64],
+    env_ptr_slot: Option[i64],
+) -> Result[X64Val, DirectError] {
+    let abi = plan.abi
+    let is_c = plan.policy.sig_kind == X64SigKind.CAbi
+
+    // P0 #3 / P0 #5: Unwrap `@transparent` wrappers before validating C-ABI text returns.
+    if is_c && dst_tid != CBPIR_NONE && !cur.is_void(dst_tid) {
+        let eff_ret_tid = unwrap_c_transparent_type(cur, abi, dst_tid)?
+        if eff_ret_tid != CBPIR_NONE && cur.is_text(eff_ret_tid) {
+            return Err(DirectError.Fallback("direct_x86_64: C-ABI call returning text unsupported"))
+        }
+    }
+    // P0 #2 / P0 #3: Fail closed on indirect C-ABI calls receiving (possibly `@transparent`-wrapped)
+    // text arguments, since the callee may be a length-aware text primitive.
+    if is_c && fn_ptr_slot.is_some() {
+        for i in 0..arg_vals.len() {
+            let atid = arg_vals.index_get(i).type_id
+            if atid == CBPIR_NONE || cur.is_void(atid) { continue }
+            let eff_atid = unwrap_c_transparent_type(cur, abi, atid)?
+            if eff_atid != CBPIR_NONE && cur.is_text(eff_atid) {
+                return Err(DirectError.Fallback("direct_x86_64: indirect C-ABI call with text arg unsupported"))
+            }
+        }
+    }
+
+    // Reserve 16-byte aligned outgoing call stack area (includes 32B Win64 shadow space).
+    frame.reserve_outgoing_bytes(plan.outgoing_stack_bytes)
+
+    // Allocate destination slot for return value (if non-void / non-ZST).
+    let ret_lay = if dst_tid != CBPIR_NONE && !cur.is_void(dst_tid) {
+        Some(cur.type_layout_for_abi(dst_tid, abi)?)
+    } else {
+        None
+    }
+    let dst_slot: Option[i64] = match ret_lay {
+        Some(rl) => {
+            if rl.size > 0 {
+                let sret_align = if abi == DirectAbi.Win64 && plan.ret_is_sret && rl.align < 16 { 16 } else { rl.align }
+                Some(frame.alloc_slot(rl.size, sret_align))
+            } else { None }
+        },
+        None => None,
+    }
+
+    // Step 1: Materialize EVERY source argument into a stable RBP-relative stack home BEFORE
+    // touching any argument register or outgoing stack slot.
+    let arg_slots = DomainVec[i64].new()
+    defer arg_slots.drop()
+    for i in 0..arg_vals.len() {
+        let av = arg_vals.index_get(i)
+        let is_byref_arg = i < arg_is_byref.len() && arg_is_byref.index_get(i)
+        if is_byref_arg {
+            let aslot = frame.alloc_slot(8, 8)
+            x64_val_load_gp(code, unit, abi, av, reg_rax())
+            x64_store_gp_slot(code, reg_rax(), aslot, 8)
+            arg_slots.push(aslot)
+            continue
+        }
+        if av.type_id == CBPIR_NONE || cur.is_void(av.type_id) {
+            arg_slots.push(0)
+            continue
+        }
+        let al = cur.type_layout_for_abi(av.type_id, abi)?
+        if al.size <= 0 {
+            arg_slots.push(0)
+            continue
+        }
+        let mut is_indirect = false
+        for pi in 0..plan.params.len() {
+            let p = plan.params.index_get(pi)
+            if p.param_idx == i {
+                is_indirect = match p.mode { X64UnifiedParamMode.IndirectPtr => true, _ => false }
+                break
+            }
+        }
+        // Win64 ABI requires hidden IndirectPtr aggregate copies to be 16-byte aligned.
+        let min_align: i64 = if abi == DirectAbi.Win64 && is_indirect { 16 } else { 8 }
+        let slot_align = if al.align < min_align { min_align } else { al.align }
+        let aslot = frame.alloc_slot(if al.size < 8 { 8 } else { al.size }, slot_align)
+        x64_materialize_to_slot(code, unit, abi, frame, av, aslot, al.size, al.is_float)
+        let is_c_text = if is_c {
+            let eff_atid = unwrap_c_transparent_type(cur, abi, av.type_id)?
+            eff_atid != CBPIR_NONE && cur.is_text(eff_atid)
+        } else {
+            false
+        }
+        if is_c_text {
+            let cstr_slot = emit_cstr_convert(unit, code, frame, abi, aslot)
+            arg_slots.push(cstr_slot)
+        } else {
+            arg_slots.push(aslot)
+        }
+    }
+
+    // Step 2: Populate ALL outgoing STACK arguments FIRST (using R11 / XMM0 as scratch).
+    for pi in 0..plan.params.len() {
+        let p = plan.params.index_get(pi)
+        if p.param_idx == X64_PARAM_IDX_ENV {
+            let loc = plan.param_leaves.index_get(p.leaf_start)
+            if let X64FcaLeafLoc.Stack(off, _, _) = loc {
+                let es = env_ptr_slot ?? 0
+                code.load_mem(reg_r11(), reg_rbp(), es, 8, false)
+                code.store_mem(reg_r11(), reg_rsp(), off, 8)
+            }
+            continue
+        }
+        if p.param_idx < 0 || p.param_idx >= arg_slots.len() { continue }
+        let is_byref_p = p.param_idx < arg_is_byref.len() && arg_is_byref.index_get(p.param_idx)
+        // P0 #2: Void placeholder emits deterministic 0 without reading `[RBP + 0]`.
+        if !is_byref_p && is_void_placeholder_param(cur, p) {
+            for li in 0..p.leaf_len {
+                let loc = plan.param_leaves.index_get(p.leaf_start + li)
+                if let X64FcaLeafLoc.Stack(off, _, _) = loc {
+                    code.mov_ri64(reg_r11(), 0)
+                    code.store_mem(reg_r11(), reg_rsp(), off, 8)
+                }
+            }
+            continue
+        }
+        let aslot = arg_slots.index_get(p.param_idx)
+        match p.mode {
+            X64UnifiedParamMode.Void => {},
+            X64UnifiedParamMode.MemoryByVal => {
+                // P1 #7: Spilled C variadic scalars arrive as MemoryByVal with promoted_size > size.
+                // Promote `f32 -> f64` via `cvtss2sd` and narrow ints -> `i32`/`u32` via movsx/movzx.
+                if p.is_variadic_arg && p.size < p.promoted_size {
+                    let meta = plan.param_leaf_meta.index_get(p.leaf_start)
+                    if meta.kind.is_fp() && p.size == 4 && p.promoted_size == 8 {
+                        code.movss_load(xmm_0(), reg_rbp(), aslot)
+                        code.cvtss2sd(xmm_0(), xmm_0())
+                        code.movsd_store(xmm_0(), reg_rsp(), p.mem_off)
+                    } else if !meta.kind.is_fp() && p.size <= 4 {
+                        code.mov_ri64(reg_r11(), 0)
+                        code.store_mem(reg_r11(), reg_rsp(), p.mem_off, 8)
+                        code.load_mem(reg_r11(), reg_rbp(), aslot, p.size, p.is_signed)
+                        x64_store_exact_gpr_to_mem(code, reg_rsp(), p.mem_off, p.promoted_size, reg_r11())
+                    } else {
+                        x64_memcpy_reg(code, reg_rsp(), p.mem_off, reg_rbp(), aslot, p.mem_size)
+                    }
+                } else {
+                    x64_memcpy_reg(code, reg_rsp(), p.mem_off, reg_rbp(), aslot, p.mem_size)
+                }
+            },
+            X64UnifiedParamMode.IndirectPtr => {
+                let loc = plan.param_leaves.index_get(p.leaf_start)
+                if let X64FcaLeafLoc.Stack(off, _, _) = loc {
+                    if is_byref_p {
+                        code.load_mem(reg_r11(), reg_rbp(), aslot, 8, false)
+                    } else {
+                        code.lea_mem(reg_r11(), reg_rbp(), aslot)
+                    }
+                    code.store_mem(reg_r11(), reg_rsp(), off, 8)
+                }
+            },
+            _ => {
+                for li in 0..p.leaf_len {
+                    let loc = plan.param_leaves.index_get(p.leaf_start + li)
+                    if let X64FcaLeafLoc.Stack(off, _, _) = loc {
+                        let meta = plan.param_leaf_meta.index_get(p.leaf_start + li)
+                        if meta.kind.is_fp() {
+                            load_leaf_to_xmm(code, aslot, meta, p, xmm_0())
+                            if p.is_variadic_arg && p.size == 4 && p.promoted_size == 8 {
+                                code.movsd_store(xmm_0(), reg_rsp(), off)
+                            } else if meta.size == 4 {
+                                // P1 #5: Zero full 8B outgoing slot before 4B f32 movss_store.
+                                code.mov_ri64(reg_r11(), 0)
+                                code.store_mem(reg_r11(), reg_rsp(), off, 8)
+                                code.movss_store(xmm_0(), reg_rsp(), off)
+                            } else {
+                                code.movsd_store(xmm_0(), reg_rsp(), off)
+                            }
+                        } else if p.is_variadic_arg && p.size < p.promoted_size && p.size <= 4 {
+                            // P1 #7: Zero full 8B slot, then write promoted width (i32/u32).
+                            code.mov_ri64(reg_r11(), 0)
+                            code.store_mem(reg_r11(), reg_rsp(), off, 8)
+                            load_leaf_to_gpr(code, aslot, meta, p, reg_r11())
+                            x64_store_exact_gpr_to_mem(code, reg_rsp(), off, p.promoted_size, reg_r11())
+                        } else {
+                            // P0 #1/#4: Copy exact payload width (`meta.size`) into zeroed 8B slot.
+                            if meta.size < 8 {
+                                code.mov_ri64(reg_r11(), 0)
+                                code.store_mem(reg_r11(), reg_rsp(), off, 8)
+                            }
+                            load_leaf_to_gpr(code, aslot, meta, p, reg_r11())
+                            x64_store_exact_gpr_to_mem(code, reg_rsp(), off, meta.size, reg_r11())
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    // Step 3: Load ALL XMM register arguments (safe from GPR loads).
+    for pi in 0..plan.params.len() {
+        let p = plan.params.index_get(pi)
+        if p.param_idx < 0 || p.param_idx >= arg_slots.len() { continue }
+        let aslot = arg_slots.index_get(p.param_idx)
+        match p.mode {
+            X64UnifiedParamMode.VariadicFpDual => {
+                let meta = plan.param_leaf_meta.index_get(p.leaf_start)
+                if let Some(xr) = p.dual_xmm {
+                    load_leaf_to_xmm(code, aslot, meta, p, xr)
+                    if let Some(gr) = p.dual_gpr {
+                        code.movq_r64_xmm(gr, xr)
+                    }
+                }
+            },
+            X64UnifiedParamMode.DirectLeaf => {
+                let loc = plan.param_leaves.index_get(p.leaf_start)
+                if let X64FcaLeafLoc.Xmm(xr) = loc {
+                    let meta = plan.param_leaf_meta.index_get(p.leaf_start)
+                    load_leaf_to_xmm(code, aslot, meta, p, xr)
+                }
+            },
+            X64UnifiedParamMode.DirectPair => {
+                for li in 0..p.leaf_len {
+                    let loc = plan.param_leaves.index_get(p.leaf_start + li)
+                    if let X64FcaLeafLoc.Xmm(xr) = loc {
+                        let meta = plan.param_leaf_meta.index_get(p.leaf_start + li)
+                        load_leaf_to_xmm(code, aslot, meta, p, xr)
+                    }
+                }
+            },
+            X64UnifiedParamMode.FlattenedFca => {
+                for li in 0..p.leaf_len {
+                    let loc = plan.param_leaves.index_get(p.leaf_start + li)
+                    if let X64FcaLeafLoc.Xmm(xr) = loc {
+                        let meta = plan.param_leaf_meta.index_get(p.leaf_start + li)
+                        load_leaf_to_xmm(code, aslot, meta, p, xr)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // Step 4: Load ALL GPR register arguments (user params, then env, then sret).
+    for pi in 0..plan.params.len() {
+        let p = plan.params.index_get(pi)
+        if p.param_idx == X64_PARAM_IDX_ENV {
+            let loc = plan.param_leaves.index_get(p.leaf_start)
+            if let X64FcaLeafLoc.Gpr(gr) = loc {
+                let es = env_ptr_slot ?? 0
+                code.load_mem(gr, reg_rbp(), es, 8, false)
+            }
+            continue
+        }
+        if p.param_idx < 0 || p.param_idx >= arg_slots.len() { continue }
+        let is_byref_p = p.param_idx < arg_is_byref.len() && arg_is_byref.index_get(p.param_idx)
+        // P0 #2: Void placeholder emits deterministic 0 without reading `[RBP + 0]`.
+        if !is_byref_p && is_void_placeholder_param(cur, p) {
+            for li in 0..p.leaf_len {
+                let loc = plan.param_leaves.index_get(p.leaf_start + li)
+                if let X64FcaLeafLoc.Gpr(gr) = loc {
+                    code.mov_ri64(gr, 0)
+                }
+            }
+            continue
+        }
+        let aslot = arg_slots.index_get(p.param_idx)
+        match p.mode {
+            X64UnifiedParamMode.IndirectPtr => {
+                let loc = plan.param_leaves.index_get(p.leaf_start)
+                if let X64FcaLeafLoc.Gpr(gr) = loc {
+                    if is_byref_p {
+                        code.load_mem(gr, reg_rbp(), aslot, 8, false)
+                    } else {
+                        code.lea_mem(gr, reg_rbp(), aslot)
+                    }
+                }
+            },
+            X64UnifiedParamMode.DirectLeaf => {
+                let loc = plan.param_leaves.index_get(p.leaf_start)
+                if let X64FcaLeafLoc.Gpr(gr) = loc {
+                    let meta = plan.param_leaf_meta.index_get(p.leaf_start)
+                    load_leaf_to_gpr(code, aslot, meta, p, gr)
+                }
+            },
+            X64UnifiedParamMode.DirectPair => {
+                for li in 0..p.leaf_len {
+                    let loc = plan.param_leaves.index_get(p.leaf_start + li)
+                    if let X64FcaLeafLoc.Gpr(gr) = loc {
+                        let meta = plan.param_leaf_meta.index_get(p.leaf_start + li)
+                        load_leaf_to_gpr(code, aslot, meta, p, gr)
+                    }
+                }
+            },
+            X64UnifiedParamMode.FlattenedFca => {
+                for li in 0..p.leaf_len {
+                    let loc = plan.param_leaves.index_get(p.leaf_start + li)
+                    if let X64FcaLeafLoc.Gpr(gr) = loc {
+                        let meta = plan.param_leaf_meta.index_get(p.leaf_start + li)
+                        load_leaf_to_gpr(code, aslot, meta, p, gr)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // Load hidden `sret` pointer (`RDI` on SysV, `RCX` on Win64).
+    if plan.has_sret {
+        if let Some(sr) = plan.sret_gpr {
+            let ds = dst_slot ?? 0
+            code.lea_mem(sr, reg_rbp(), ds)
+        }
+    }
+
+    // Step 5: On SysV C variadic calls, write exact XMM arg count (`0..8`) into `AL`.
+    if plan.policy.machine == X64MachineAbi.SysVAmd64 && is_c && plan.policy.is_variadic {
+        code.mov_ri64(reg_rax(), builtin.to[u64](plan.vararg_al_byte()))
+    }
+
+    // Step 6: Emit direct or indirect CALL (`R10` is not an arg reg in either SysV or Win64).
+    if let Some(sym) = target_sym {
+        code.call_sym(sym)
+    } else if let Some(fps) = fn_ptr_slot {
+        code.load_mem(reg_r10(), reg_rbp(), fps, 8, false)
+        code.call_reg(reg_r10())
+    } else {
+        return Err(DirectError.Encode("x64 call missing target symbol and fn pointer"))
+    }
+
+    // Step 7: Store returned scalar / multi-leaf registers into `dst_slot`.
+    let Some(rl) = ret_lay else { return Ok(x64_zst_val(dst_tid)) }
+    let Some(ds) = dst_slot else { return Ok(x64_zst_val(dst_tid)) }
+    if !plan.ret_is_sret {
+        for ri in 0..plan.ret_leaves.len() {
+            let rloc = plan.ret_leaves.index_get(ri)
+            if rloc.is_xmm {
+                if let Some(xr) = rloc.xmm {
+                    store_leaf_from_xmm(code, ds, rloc.leaf, xr)
+                }
+            } else if let Some(gr) = rloc.gpr {
+                store_leaf_from_gpr(code, ds, rloc.leaf, gr)
+            }
+        }
+    }
+    return Ok(X64Val {
+        loc: X64ValLoc.StackSlot(ds, rl.size, rl.is_signed, rl.is_float),
+        type_id: dst_tid,
+    })
+}
+
+// High-level CBPIR call instruction emitter (`CALL`, `CALL_RESOLVED`, `INVOKE`).
+// Expects `args` to hold pre-evaluated argument values (plus `callable` at index 0 for `INVOKE`).
+pub fn x64_emit_call_inst(
+    cur: CbpirCursor,
+    unit: ObjUnit,
+    code: X64CodeBuf,
+    frame: X64FramePlan,
+    abi: DirectAbi,
+    ins: CbpirInst,
+    dst_tid: u32,
+    all_args: DomainVec[X64Val],
+) -> Result[X64Val, DirectError] {
+    let is_invoke = ins.opcode == CBPIR_OP_INVOKE
+    let mut is_extern = (ins.flags & CBPIR_IF_AUX_A) != 0
+    let mut is_closure = false
+    let mut is_variadic = false
+    let mut kova_large = false
+    let mut fixed_count: i64 = all_args.len()
+    let mut target_sym: Option[u32] = None
+    let mut fn_ptr_slot: Option[i64] = None
+    let mut env_ptr_slot: Option[i64] = None
+
+    let call_args = DomainVec[X64Val].new()
+    defer call_args.drop()
+    let arg_is_byref = DomainVec[bool].new()
+    defer arg_is_byref.drop()
+
+    let mut call_name = ""
+    if is_invoke {
+        if all_args.len() == 0 {
+            return Err(DirectError.InvalidCbpir("INVOKE missing callable operand"))
+        }
+        let callable = all_args.index_get(0)
+        is_closure = is_closure_ty(cur, callable.type_id)
+        is_extern = is_c_fn_ptr(cur, callable.type_id)
+        if let X64ValLoc.GlobalSym(sid) = callable.loc {
+            let sidx = u32_to_i64(sid)
+            if sidx >= 0 && sidx < unit.syms.len() {
+                call_name = unit.syms.index_get(sidx).name
+            }
+        }
+        let cslot = frame.alloc_slot(if is_closure { 16 } else { 8 }, 8)
+        x64_materialize_to_slot(code, unit, abi, frame, callable, cslot, if is_closure { 16 } else { 8 }, false)
+        fn_ptr_slot = Some(cslot)
+        if is_closure {
+            env_ptr_slot = Some(cslot + 8)
+        }
+        for i in 1..all_args.len() {
+            call_args.push(all_args.index_get(i))
+        }
+        fixed_count = call_args.len()
+        kova_large = !is_extern
+    } else if is_extern {
+        let raw_name = cur.sym_str(ins.op2)?
+        call_name = map_builtin_extern_name(raw_name)
+        if x64_is_unsupported_call_name(call_name) {
+            return Err(DirectError.Fallback("direct_x86_64: special extern call " + call_name))
+        }
+        for i in 0..all_args.len() {
+            call_args.push(all_args.index_get(i))
+        }
+        fixed_count = call_args.len()
+        target_sym = Some(unit.intern_sym(call_name))
+    } else {
+        let f = cur.func_row(u32_to_i64(ins.op2))?
+        if (f.flags & CBPIR_FN_COMPACT_RESULT) != 0 {
+            return Err(DirectError.Fallback("direct_x86_64: CBPIR_FN_COMPACT_RESULT unsupported"))
+        }
+        if (f.flags & CBPIR_FN_DPS_SRET) != 0 {
+            return Err(DirectError.Fallback("direct_x86_64: explicit dps_sret"))
+        }
+        call_name = x64_func_link_name(cur, f)?
+        if x64_is_unsupported_call_name(call_name) {
+            return Err(DirectError.Fallback("direct_x86_64: special call " + call_name))
+        }
+        is_extern = (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY)) == CBPIR_FN_EXTERN
+        kova_large = direct_fn_uses_large_agg_abi(cur, f)?
+        let fp_start = u32_to_i64(f.params_start)
+        let fp_len = u32_to_i64(f.params_len)
+        let f_borrowed = (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
+        for i in 0..all_args.len() {
+            call_args.push(all_args.index_get(i))
+            let byref = !is_extern && ((i == 0 && f_borrowed) ||
+                (i < fp_len && ((cur.field_row(fp_start + i)?).flags & CBPIR_FIELDF_SCOPED_MUT) != 0))
+            arg_is_byref.push(byref)
+        }
+        let decl_params = u32_to_i64(f.params_len)
+        if is_extern && call_args.len() > decl_params {
+            is_variadic = true
+            fixed_count = decl_params
+        } else {
+            fixed_count = call_args.len()
+        }
+        target_sym = Some(unit.intern_sym(call_name))
+    }
+
+    // P0 #2 / P0 #3 / P0 #5: Apply C-ABI text-return and text-argument guards UNIFORMLY
+    // after unwrapping `@transparent` single-field structs for ALL call kinds (direct, extern,
+    // AND indirect `INVOKE` through C fn pointers).
+    if is_extern && dst_tid != CBPIR_NONE && !cur.is_void(dst_tid) {
+        let eff_ret_tid = unwrap_c_transparent_type(cur, abi, dst_tid)?
+        if eff_ret_tid != CBPIR_NONE && cur.is_text(eff_ret_tid) {
+            return Err(DirectError.Fallback("direct_x86_64: extern call returning text " + call_name))
+        }
+    }
+    if is_extern && (is_invoke || (call_name != "" && is_length_aware_text_primitive(call_name))) {
+        for i in 0..call_args.len() {
+            let av = call_args.index_get(i)
+            if av.type_id == CBPIR_NONE || cur.is_void(av.type_id) { continue }
+            let eff_atid = unwrap_c_transparent_type(cur, abi, av.type_id)?
+            if eff_atid != CBPIR_NONE && cur.is_text(eff_atid) {
+                if is_invoke {
+                    return Err(DirectError.Fallback("direct_x86_64: indirect C-ABI call with text arg " + call_name))
+                }
+                return Err(DirectError.Fallback("direct_x86_64: length-aware text primitive " + call_name))
+            }
+        }
+    }
+
+    let fixed_tids = DomainVec[u32].new()
+    defer fixed_tids.drop()
+    let vararg_tids = DomainVec[u32].new()
+    defer vararg_tids.drop()
+    for i in 0..call_args.len() {
+        let tid = call_args.index_get(i).type_id
+        if i < fixed_count { fixed_tids.push(tid) } else { vararg_tids.push(tid) }
+    }
+
+    let sig_kind = if is_extern { X64SigKind.CAbi } else { X64SigKind.LlvmFca }
+    let policy = x64_policy(abi, sig_kind, is_variadic, is_closure)
+    let plan = x64_plan_unified_call_with_ptrs(
+        cur, policy, fixed_tids, arg_is_byref, vararg_tids, dst_tid, kova_large,
+    )?
+    defer plan.destroy()
+
+    return x64_emit_unified_call_ex(cur, unit, code, frame, plan, dst_tid, call_args, arg_is_byref,
+                                    target_sym, fn_ptr_slot, env_ptr_slot)
+}
+
+// ---------------------------------------------------------------------------
+// Callee Incoming Parameter & Outgoing Return Marshaling (symmetric to caller)
+// ---------------------------------------------------------------------------
+// Saves all register-resident incoming args first (disjoint from callee-saved promoted GPRs
+// `RBX, R12..R15`), then loads stack-resident args using `frame.incoming_stack_base() - shadow_bytes`.
+pub fn x64_emit_incoming_plan_params(
+    code: X64CodeBuf,
+    frame: X64FramePlan,
+    plan: X64UnifiedCallPlan,
+    param_slots: DomainVec[i64],
+    param_regs: DomainVec[Option[X64Reg]],
+    param_is_byref: DomainVec[bool],
+    sret_ptr_slot: Option[i64],
+) {
+    // Pass 1: Save hidden `sret` pointer (`RDI` on SysV, `RCX` on Win64).
+    if plan.has_sret {
+        if let (Some(sr), Some(ss)) = (plan.sret_gpr, sret_ptr_slot) {
+            code.store_mem(sr, reg_rbp(), ss, 8)
+        }
+    }
+
+    // Pass 2: Save ALL register-resident parameter leaves (GPR & XMM) before reading stack.
+    for pi in 0..plan.params.len() {
+        let p = plan.params.index_get(pi)
+        if p.param_idx < 0 || p.param_idx >= param_slots.len() { continue }
+        let slot_off = param_slots.index_get(p.param_idx)
+        let promo_opt = if p.param_idx < param_regs.len() { param_regs.index_get(p.param_idx) } else { None }
+        // P0 #2: Skip void/ZST placeholders with no home slot (NEVER write to `[RBP + 0]`).
+        if slot_off == 0 && promo_opt.is_none() { continue }
+        let is_byref = p.param_idx < param_is_byref.len() && param_is_byref.index_get(p.param_idx)
+        match p.mode {
+            X64UnifiedParamMode.Void => {},
+            X64UnifiedParamMode.IndirectPtr => {
+                let loc = plan.param_leaves.index_get(p.leaf_start)
+                if let X64FcaLeafLoc.Gpr(gr) = loc {
+                    if let Some(pr) = promo_opt {
+                        code.mov_rr64(pr, gr)
+                    } else if is_byref {
+                        code.store_mem(gr, reg_rbp(), slot_off, 8)
+                    } else if p.size > 0 {
+                        x64_memcpy_reg(code, reg_rbp(), slot_off, gr, 0, p.size)
+                    }
+                }
+            },
+            X64UnifiedParamMode.MemoryByVal => {},
+            _ => {
+                for li in 0..p.leaf_len {
+                    let loc = plan.param_leaves.index_get(p.leaf_start + li)
+                    let meta = plan.param_leaf_meta.index_get(p.leaf_start + li)
+                    match loc {
+                        X64FcaLeafLoc.Gpr(gr) => {
+                            if let Some(pr) = promo_opt {
+                                code.mov_rr64(pr, gr)
+                            } else {
+                                store_leaf_from_gpr(code, slot_off, meta, gr)
+                            }
+                        },
+                        X64FcaLeafLoc.Xmm(xr) => {
+                            store_leaf_from_xmm(code, slot_off, meta, xr)
+                        },
+                        _ => {},
+                    }
+                }
+            },
+        }
+    }
+
+    // Pass 3: Load stack-resident incoming arguments (safe to clobber R10/R11/XMM0 now).
+    let stk_base = frame.incoming_stack_base() - plan.shadow_bytes
+    for pi in 0..plan.params.len() {
+        let p = plan.params.index_get(pi)
+        if p.param_idx < 0 || p.param_idx >= param_slots.len() { continue }
+        let slot_off = param_slots.index_get(p.param_idx)
+        let promo_opt = if p.param_idx < param_regs.len() { param_regs.index_get(p.param_idx) } else { None }
+        // P0 #2: Skip void/ZST placeholders with no home slot (NEVER write to `[RBP + 0]`).
+        if slot_off == 0 && promo_opt.is_none() { continue }
+        let is_byref = p.param_idx < param_is_byref.len() && param_is_byref.index_get(p.param_idx)
+        match p.mode {
+            X64UnifiedParamMode.Void => {},
+            X64UnifiedParamMode.MemoryByVal => {
+                if p.mem_size > 0 {
+                    x64_memcpy_reg(code, reg_rbp(), slot_off, reg_rbp(), stk_base + p.mem_off, p.mem_size)
+                }
+            },
+            X64UnifiedParamMode.IndirectPtr => {
+                let loc = plan.param_leaves.index_get(p.leaf_start)
+                if let X64FcaLeafLoc.Stack(off, _, _) = loc {
+                    code.load_mem(reg_r10(), reg_rbp(), stk_base + off, 8, false)
+                    if let Some(pr) = promo_opt {
+                        code.mov_rr64(pr, reg_r10())
+                    } else if is_byref {
+                        code.store_mem(reg_r10(), reg_rbp(), slot_off, 8)
+                    } else if p.size > 0 {
+                        x64_memcpy_reg(code, reg_rbp(), slot_off, reg_r10(), 0, p.size)
+                    }
+                }
+            },
+            _ => {
+                for li in 0..p.leaf_len {
+                    let loc = plan.param_leaves.index_get(p.leaf_start + li)
+                    if let X64FcaLeafLoc.Stack(off, _, _) = loc {
+                        let meta = plan.param_leaf_meta.index_get(p.leaf_start + li)
+                        if meta.kind.is_fp() {
+                            if meta.size == 4 {
+                                code.movss_load(xmm_0(), reg_rbp(), stk_base + off)
+                                code.movss_store(xmm_0(), reg_rbp(), slot_off + meta.offset)
+                            } else {
+                                code.movsd_load(xmm_0(), reg_rbp(), stk_base + off)
+                                code.movsd_store(xmm_0(), reg_rbp(), slot_off + meta.offset)
+                            }
+                        } else if let Some(pr) = promo_opt {
+                            // P0 #1: Load exact leaf payload width (`meta.size`), NEVER 8B ABI slot width.
+                            x64_load_exact_gpr_from_mem(code, reg_rbp(), stk_base + off, meta.size, pr)
+                        } else {
+                            // P0 #1/#4: Copy exact leaf payload width (`meta.size`) to avoid overwriting RBP.
+                            x64_memcpy_reg(code, reg_rbp(), slot_off + meta.offset, reg_rbp(), stk_base + off, meta.size)
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+// Emit outgoing return value marshaling driven strictly by `X64UnifiedCallPlan`.
+// For `sret` returns, copies payload into `[sret_ptr]` and returns `sret_ptr` in `RAX`.
+pub fn x64_emit_plan_return(
+    code: X64CodeBuf,
+    plan: X64UnifiedCallPlan,
+    ret_slot: Option[i64],
+    ret_size: i64,
+    sret_ptr_slot: Option[i64],
+) {
+    if plan.ret_is_sret {
+        if let (Some(ss), Some(rs)) = (sret_ptr_slot, ret_slot) {
+            code.load_mem(reg_rax(), reg_rbp(), ss, 8, false)
+            if ret_size > 0 {
+                x64_memcpy_reg(code, reg_rax(), 0, reg_rbp(), rs, ret_size)
+            }
+        }
+        return
+    }
+    let Some(rs) = ret_slot else { return }
+    for ri in 0..plan.ret_leaves.len() {
+        let rloc = plan.ret_leaves.index_get(ri)
+        if rloc.is_xmm {
+            if let Some(xr) = rloc.xmm {
+                load_leaf_to_xmm_plain(code, rs, rloc.leaf, xr)
+            }
+        } else if let Some(gr) = rloc.gpr {
+            // P0 #4: Exact-width load for 3/5/6/7B C aggregates & partial final eightbytes.
+            x64_load_exact_gpr_from_mem(code, reg_rbp(), rs + rloc.leaf.offset, rloc.leaf.size, gr)
+        }
+    }
+}
+
+fn load_leaf_to_xmm_plain(code: X64CodeBuf, src_rbp_off: i64, lf: X64FcaLeaf, dst: X64Xmm) {
+    if lf.size == 4 {
+        code.movss_load(dst, reg_rbp(), src_rbp_off + lf.offset)
+    } else {
+        code.movsd_load(dst, reg_rbp(), src_rbp_off + lf.offset)
+    }
+}

@@ -1,0 +1,1682 @@
+//! Pure Kova non-blocking UDP/TCP async DNS resolver (KOV-2179).
+//! Replaces blocking getaddrinfo() with Reactor-driven RFC 1035 resolution,
+//! CSPRNG transaction IDs, strict compression bounds checks, CNAME chasing,
+//! SRV lookup, TC=1 TCP fallback, /etc/hosts & /etc/resolv.conf parsing, and
+//! safe KOVA_DNS_MODE=auto|kova|system fallback.
+
+package rt.net.dns_async
+
+import rt.mem.allocation.{calloc, free}
+import rt.net.egress.{read, write}
+
+extern "C" fn keel_default_reactor() -> usize
+extern "C" fn keel_reactor_wait_fd(reactor: usize, fd: i64, events: u32, cancel: usize, deadline: u64) -> i32
+extern "C" fn keel_cancel_is_canceled(cancel: usize) -> bool
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn keel_crypto_random_bytes(out: usize, length: usize) -> i32
+extern "C" fn keel_rt_alloc_cstr(bytes: usize) -> usize
+extern "C" fn kova_core_empty_cstr() -> usize
+extern "C" fn keel_str_address(text: String) -> i64
+extern "C" fn getenv(name: String) -> usize
+extern "C" fn strlen(text: usize) -> usize
+extern "C" fn memcpy(out: usize, from: usize, size: usize) -> usize
+extern "C" fn memcmp(left: usize, right: usize, size: usize) -> i32
+
+extern "C" fn kova_pal_net_literal(text: usize, bytes: usize) -> i32
+extern "C" fn kova_pal_dns_is_windows() -> bool
+extern "C" fn kova_pal_dns_socket(family: i32, tcp: bool) -> i64
+extern "C" fn kova_pal_dns_sendto(fd: i64, family: i32, addr: usize, port: u16, data: usize, len: i32) -> i64
+extern "C" fn kova_pal_dns_recvfrom(fd: i64, family: i32, expect_addr: usize, expect_port: u16, out: usize, max_len: i32) -> i64
+extern "C" fn kova_pal_dns_connect(fd: i64, family: i32, addr: usize, port: u16) -> i32
+extern "C" fn kova_pal_dns_connected(fd: i64) -> bool
+extern "C" fn kova_pal_dns_send(fd: i64, data: usize, len: i32) -> i64
+extern "C" fn kova_pal_dns_recv(fd: i64, out: usize, max_len: i32) -> i64
+extern "C" fn kova_pal_dns_close(fd: i64)
+extern "C" fn kova_pal_net_addr_make(family: i32, bytes: usize, port: u16, udp: bool) -> usize
+extern "C" fn kova_pal_net_addr_link(tail: usize, next: usize)
+pub extern "C" fn kova_pal_net_addr_free(list: usize)
+extern "C" fn kova_pal_dns_format_ip(family: i32, bytes: usize, out: usize, cap: i32) -> bool
+extern "C" fn kova_pal_dns_read_file_async(path: String, out: usize, max_bytes: usize, deadline_ns: u64, cancel: usize) -> i64
+
+pub const DNS_MODE_AUTO: i32 = 0
+pub const DNS_MODE_KOVA: i32 = 1
+pub const DNS_MODE_SYSTEM: i32 = 2
+
+pub const STATUS_OK: i32 = 0
+pub const STATUS_FALLBACK: i32 = 1
+pub const STATUS_NOT_FOUND: i32 = 2
+pub const STATUS_INTERRUPTED: i32 = 3
+
+const TYPE_A: i32 = 1
+const TYPE_CNAME: i32 = 5
+const TYPE_AAAA: i32 = 28
+const TYPE_SRV: i32 = 33
+const CLASS_IN: i32 = 1
+
+const REACTOR_READ: u32 = 1
+const REACTOR_WRITE: u32 = 2
+
+const SOCKET_PENDING: i64 = -2
+const SOCKET_INTERRUPTED: i64 = -3
+const SOCKET_SRC_MISMATCH: i64 = -4
+
+const EXCH_OK: i32 = 0
+const EXCH_TIMEOUT: i32 = 1
+const EXCH_CANCELED: i32 = 2
+const EXCH_NET_ERR: i32 = 3
+const EXCH_DEADLINE: i32 = 5
+
+const MAX_SERVERS: usize = 8
+const MAX_SEARCH: usize = 6
+const MAX_NAME_LEN: usize = 253
+const MAX_CNAME_HOPS: i32 = 8
+const MAX_COMPRESSION_HOPS: i32 = 128
+const MAX_QUERY_LEN: usize = 512
+const MAX_TCP_PACKET: usize = 65535
+const RESP_BUF_SIZE: usize = 65536
+const MAX_UDP_PACKET: usize = 4096
+const MAX_CONFIG_FILE: usize = 65536
+const MAX_SRV_RECORDS: usize = 32
+const MAX_RESULT_IPS: usize = 64
+
+fn is_retryable_rcode(rcode: i32) -> bool {
+    return rcode == 1 || rcode == 2 || rcode == 4 || rcode == 5
+}
+
+@repr(.c)
+struct DnsServer {
+    family: i32,
+    port: u16,
+    pad: u16,
+    addr: [16]u8,
+}
+
+@repr(.c)
+struct ResolvConfig {
+    server_count: i32,
+    search_count: i32,
+    ndots: i32,
+    timeout_ms: i32,
+    attempts: i32,
+    pad: i32,
+    servers: [8]DnsServer,
+    search: [1536]u8, // 6 * 256 bytes
+}
+
+@repr(.c)
+struct SrvEntry {
+    priority: i32,
+    weight: i32,
+    port: i32,
+    target_len: i32,
+    target: [256]u8,
+}
+
+@repr(.c)
+struct IpEntry {
+    family: i32,
+    addr: [16]u8,
+}
+
+fn cstr_eq_ci(a: usize, a_len: usize, b: String) -> bool {
+    let b_addr = builtin.lossy_to[usize](unsafe { keel_str_address(b) })
+    let b_len = unsafe { strlen(b_addr) }
+    if a_len != b_len { return false }
+    let mut i: usize = 0
+    while i < a_len {
+        let mut ca = read[u8](a + i)
+        let mut cb = read[u8](b_addr + i)
+        if ca >= 65 && ca <= 90 { ca += 32 }
+        if cb >= 65 && cb <= 90 { cb += 32 }
+        if ca != cb { return false }
+        i += 1
+    }
+    return true
+}
+
+fn bytes_eq_ci(a: usize, a_len: usize, b: usize, b_len: usize) -> bool {
+    if a_len != b_len { return false }
+    let mut i: usize = 0
+    while i < a_len {
+        let mut ca = read[u8](a + i)
+        let mut cb = read[u8](b + i)
+        if ca >= 65 && ca <= 90 { ca += 32 }
+        if cb >= 65 && cb <= 90 { cb += 32 }
+        if ca != cb { return false }
+        i += 1
+    }
+    return true
+}
+
+fn lower_byte(ch: u8) -> u8 {
+    return if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn is_ws(ch: u8) -> bool {
+    return ch == 32 || ch == 9 || ch == 13
+}
+
+fn read_u16_be(buf: usize, offset: usize) -> i32 {
+    let hi = builtin.lossy_to[i32](read[u8](buf + offset))
+    let lo = builtin.lossy_to[i32](read[u8](buf + offset + 1))
+    return (hi << 8) | lo
+}
+
+fn write_u16_be(buf: usize, offset: usize, value: i32) {
+    write[u8](buf + offset, builtin.truncate[u8]((value >> 8) & 255))
+    write[u8](buf + offset + 1, builtin.truncate[u8](value & 255))
+}
+
+fn parse_u32_slice(ptr: usize, len: usize, max_val: i32) -> i32 {
+    if len == 0 { return -1 }
+    let mut val: i32 = 0
+    let mut i: usize = 0
+    while i < len {
+        let ch = read[u8](ptr + i)
+        if ch < 48 || ch > 57 { return -1 }
+        val = val * 10 + builtin.lossy_to[i32](ch - 48)
+        if val > max_val { return -1 }
+        i += 1
+    }
+    return val
+}
+
+pub fn dns_mode() -> i32 {
+    let raw = unsafe { getenv("KOVA_DNS_MODE") }
+    if raw == 0 { return DNS_MODE_AUTO }
+    let len = unsafe { strlen(raw) }
+    if len == 0 || cstr_eq_ci(raw, len, "auto") { return DNS_MODE_AUTO }
+    if cstr_eq_ci(raw, len, "kova") { return DNS_MODE_KOVA }
+    if cstr_eq_ci(raw, len, "system") { return DNS_MODE_SYSTEM }
+    return DNS_MODE_AUTO
+}
+
+fn strip_trailing_dot(ptr: usize, len: usize) -> usize {
+    if len > 0 && read[u8](ptr + len - 1) == 46 {
+        return len - 1
+    }
+    return len
+}
+
+fn is_localhost_name(ptr: usize, raw_len: usize) -> bool {
+    let len = strip_trailing_dot(ptr, raw_len)
+    return cstr_eq_ci(ptr, len, "localhost")
+}
+
+fn is_mdns_name(ptr: usize, raw_len: usize) -> bool {
+    let len = strip_trailing_dot(ptr, raw_len)
+    if len < 6 { return false }
+    if read[u8](ptr + len - 6) != 46 { return false }
+    return cstr_eq_ci(ptr + len - 5, 5, "local")
+}
+
+fn count_dots(ptr: usize, raw_len: usize) -> i32 {
+    let len = strip_trailing_dot(ptr, raw_len)
+    let mut dots: i32 = 0
+    let mut i: usize = 0
+    while i < len {
+        if read[u8](ptr + i) == 46 { dots += 1 }
+        i += 1
+    }
+    return dots
+}
+
+fn parse_ip_literal_bracketed(text: usize, text_len: usize, out_bytes: usize) -> i32 {
+    if text_len == 0 || text_len > 254 { return 0 }
+    if read[u8](text) == 91 {
+        if text_len < 3 || read[u8](text + text_len - 1) != 93 { return 0 }
+        let inner_len = text_len - 2
+        let tmp = unsafe { calloc(1, inner_len + 1) }
+        if tmp == 0 { return 0 }
+        defer { unsafe { free(tmp) } }
+        let _ = unsafe { memcpy(tmp, text + 1, inner_len) }
+        write[u8](tmp + inner_len, 0)
+        let fam = unsafe { kova_pal_net_literal(tmp, out_bytes) }
+        return if fam == 6 { 6 } else { 0 }
+    }
+    return unsafe { kova_pal_net_literal(text, out_bytes) }
+}
+
+fn parse_server_spec(spec: usize, spec_len: usize, out: usize) -> bool {
+    if spec_len == 0 || spec_len > 128 { return false }
+    let tmp = unsafe { calloc(1, 144) }
+    if tmp == 0 { return false }
+    defer { unsafe { free(tmp) } }
+    let addr_buf = tmp + 128
+    let mut port: i32 = 53
+    let mut host_ptr = spec
+    let mut host_len = spec_len
+    if read[u8](spec) == 91 {
+        let mut close: usize = 0
+        let mut i: usize = 1
+        while i < spec_len {
+            if read[u8](spec + i) == 93 { close = i; break }
+            i += 1
+        }
+        if close == 0 { return false }
+        host_ptr = spec + 1
+        host_len = close - 1
+        if close + 1 < spec_len {
+            if read[u8](spec + close + 1) != 58 { return false }
+            port = parse_u32_slice(spec + close + 2, spec_len - close - 2, 65535)
+            if port <= 0 { return false }
+        }
+    }
+    if host_len == 0 || host_len >= 128 { return false }
+    let _ = unsafe { memcpy(tmp, host_ptr, host_len) }
+    write[u8](tmp + host_len, 0)
+    let fam = unsafe { kova_pal_net_literal(tmp, addr_buf) }
+    if fam != 4 && fam != 6 { return false }
+    write[i32](out, fam)
+    write[u16](out + 4, builtin.truncate[u16](port))
+    write[u16](out + 6, 0)
+    let _ = unsafe { memcpy(out + 8, addr_buf, if fam == 4 { 4 } else { 16 }) }
+    return true
+}
+
+fn random_txid() -> i32 {
+    let mut raw: [2]u8 = [0; 2]
+    let addr = unsafe { builtin.addr(builtin.stack_addr(raw)) }
+    if unsafe { keel_crypto_random_bytes(addr, 2) } != 0 {
+        return -1
+    }
+    return read_u16_be(addr, 0)
+}
+
+fn encode_query(id: i32, name: usize, raw_len: usize, qtype: i32, out: usize, out_cap: usize) -> i64 {
+    if id < 0 || id > 65535 || out_cap < 18 { return -1 }
+    let name_len = strip_trailing_dot(name, raw_len)
+    if name_len == 0 || name_len > MAX_NAME_LEN { return -1 }
+    write_u16_be(out, 0, id)
+    write_u16_be(out, 2, 256) // RD=1
+    write_u16_be(out, 4, 1)   // QDCOUNT=1
+    write_u16_be(out, 6, 0)
+    write_u16_be(out, 8, 0)
+    write_u16_be(out, 10, 0)
+    let mut pos: usize = 12
+    let mut start: usize = 0
+    let mut i: usize = 0
+    while i <= name_len {
+        let at_end = i == name_len
+        let ch: u8 = if at_end { 46 } else { read[u8](name + i) }
+        if ch == 46 {
+            let label_len = i - start
+            if label_len == 0 || label_len > 63 { return -1 }
+            if pos + 1 + label_len + 5 > out_cap { return -1 }
+            write[u8](out + pos, builtin.truncate[u8](label_len))
+            pos += 1
+            let _ = unsafe { memcpy(out + pos, name + start, label_len) }
+            pos += label_len
+            start = i + 1
+        } else if ch <= 32 || ch == 92 || ch >= 127 {
+            return -1
+        }
+        i += 1
+    }
+    if pos + 5 > out_cap { return -1 }
+    write[u8](out + pos, 0)
+    pos += 1
+    write_u16_be(out, pos, qtype)
+    pos += 2
+    write_u16_be(out, pos, CLASS_IN)
+    pos += 2
+    return builtin.lossy_to[i64](pos)
+}
+
+// Strict RFC 1035 name decoder with cycle, forward-pointer, jump-count, and length guards.
+// Returns decoded text length (>= 0) or -1 on malformed input.
+fn decode_name(
+    pkt: usize,
+    pkt_len: usize,
+    start: usize,
+    out: usize,
+    out_cap: usize,
+    out_next: usize,
+) -> i64 {
+    if start >= pkt_len { return -1 }
+    let mut pos = start
+    let mut limit = pkt_len
+    let mut segment_start = start
+    let mut next_pos: usize = 0
+    let mut have_next = false
+    let mut hops: i32 = 0
+    let mut wire_size: usize = 1
+    let mut written: usize = 0
+    while pos < limit {
+        let count = builtin.lossy_to[i32](read[u8](pkt + pos))
+        if count == 0 {
+            if !have_next { next_pos = pos + 1 }
+            if out_next != 0 { write[usize](out_next, next_pos) }
+            if out != 0 {
+                if written >= out_cap { return -1 }
+                write[u8](out + written, 0)
+            }
+            return builtin.lossy_to[i64](written)
+        }
+        if count >= 192 {
+            if pos + 1 >= limit || hops >= MAX_COMPRESSION_HOPS { return -1 }
+            let hi = count - 192
+            let lo = builtin.lossy_to[i32](read[u8](pkt + pos + 1))
+            let target = builtin.lossy_to[usize](hi * 256 + lo)
+            // Must point strictly backwards into a prior segment after the 12-byte header.
+            if target < 12 || target >= segment_start { return -1 }
+            if !have_next {
+                next_pos = pos + 2
+                have_next = true
+            }
+            limit = pos
+            segment_start = target
+            pos = target
+            hops += 1
+        } else {
+            if count > 63 { return -1 }
+            let label_len = builtin.lossy_to[usize](count)
+            if pos + label_len >= limit { return -1 }
+            if wire_size + label_len + 1 > 255 { return -1 }
+            if out != 0 {
+                if written > 0 {
+                    if written + 1 >= out_cap { return -1 }
+                    write[u8](out + written, 46)
+                    written += 1
+                }
+                if written + label_len >= out_cap { return -1 }
+                let _ = unsafe { memcpy(out + written, pkt + pos + 1, label_len) }
+                written += label_len
+            }
+            pos += label_len + 1
+            wire_size += label_len + 1
+        }
+    }
+    return -1
+}
+
+fn validate_packet(
+    pkt: usize,
+    pkt_len: usize,
+    expect_id: i32,
+    expect_name: usize,
+    expect_name_len: usize,
+    expect_qtype: i32,
+    out_flags: usize,
+    out_an: usize,
+    out_ans_pos: usize,
+) -> bool {
+    if pkt_len < 12 || pkt_len > MAX_TCP_PACKET { return false }
+    if read_u16_be(pkt, 0) != expect_id { return false }
+    let flags = read_u16_be(pkt, 2)
+    // Must be a response (QR=1) with reserved Z bit clear.
+    if (flags & 32768) == 0 || (flags & 64) != 0 { return false }
+    let qd = read_u16_be(pkt, 4)
+    let an = read_u16_be(pkt, 6)
+    let ns = read_u16_be(pkt, 8)
+    let ar = read_u16_be(pkt, 10)
+    if qd < 1 { return false }
+    let min_bytes = builtin.lossy_to[usize](qd * 5 + (an + ns + ar) * 11)
+    if min_bytes > pkt_len - 12 { return false }
+
+    let scratch = unsafe { calloc(1, 256 + 16) }
+    if scratch == 0 { return false }
+    defer { unsafe { free(scratch) } }
+    let next_ptr = scratch + 256
+    let norm_len = strip_trailing_dot(expect_name, expect_name_len)
+
+    let mut pos: usize = 12
+    let mut qi: i32 = 0
+    while qi < qd {
+        let qname_len = decode_name(pkt, pkt_len, pos, if qi == 0 { scratch } else { 0 }, 256, next_ptr)
+        if qname_len < 0 { return false }
+        pos = read[usize](next_ptr)
+        if pkt_len - pos < 4 { return false }
+        let qtype = read_u16_be(pkt, pos)
+        let qclass = read_u16_be(pkt, pos + 2)
+        if qi == 0 {
+            if !bytes_eq_ci(scratch, builtin.lossy_to[usize](qname_len), expect_name, norm_len) {
+                return false
+            }
+            if qtype != expect_qtype || qclass != CLASS_IN { return false }
+        }
+        pos += 4
+        qi += 1
+    }
+    let ans_pos = pos
+    let total_rr = an + ns + ar
+    let mut ri: i32 = 0
+    while ri < total_rr {
+        let nlen = decode_name(pkt, pkt_len, pos, 0, 0, next_ptr)
+        if nlen < 0 { return false }
+        pos = read[usize](next_ptr)
+        if pkt_len - pos < 10 { return false }
+        let rtype = read_u16_be(pkt, pos)
+        let rclass = read_u16_be(pkt, pos + 2)
+        let rdlen = builtin.lossy_to[usize](read_u16_be(pkt, pos + 8))
+        pos += 10
+        if rdlen > pkt_len - pos { return false }
+        if rclass == CLASS_IN {
+            if rtype == TYPE_A && rdlen != 4 { return false }
+            if rtype == TYPE_AAAA && rdlen != 16 { return false }
+            if rtype == TYPE_CNAME {
+                if decode_name(pkt, pkt_len, pos, 0, 0, next_ptr) < 0 { return false }
+                if read[usize](next_ptr) != pos + rdlen { return false }
+            }
+            if rtype == TYPE_SRV {
+                if rdlen < 7 { return false }
+                if decode_name(pkt, pkt_len, pos + 6, 0, 0, next_ptr) < 0 { return false }
+                if read[usize](next_ptr) != pos + rdlen { return false }
+            }
+        }
+        pos += rdlen
+        ri += 1
+    }
+    if pos != pkt_len { return false }
+    if out_flags != 0 { write[i32](out_flags, flags) }
+    if out_an != 0 { write[i32](out_an, an) }
+    if out_ans_pos != 0 { write[usize](out_ans_pos, ans_pos) }
+    return true
+}
+
+fn check_interrupt(cancel: usize, deadline_ns: u64) -> i32 {
+    if cancel != 0 && unsafe { keel_cancel_is_canceled(cancel) } { return EXCH_CANCELED }
+    if deadline_ns != 0 && unsafe { keel_monotonic_now_ns() } >= deadline_ns { return EXCH_TIMEOUT }
+    return EXCH_OK
+}
+
+fn wait_socket(fd: i64, events: u32, cancel: usize, deadline_ns: u64) -> i32 {
+    let intr = check_interrupt(cancel, deadline_ns)
+    if intr != EXCH_OK { return intr }
+    let reactor = unsafe { keel_default_reactor() }
+    if reactor == 0 { return EXCH_NET_ERR }
+    let st = unsafe { keel_reactor_wait_fd(reactor, fd, events, cancel, deadline_ns) }
+    if st == 0 { return EXCH_OK }
+    let after = check_interrupt(cancel, deadline_ns)
+    if after != EXCH_OK { return after }
+    return EXCH_NET_ERR
+}
+
+fn tcp_send_all(fd: i64, data: usize, len: usize, cancel: usize, deadline_ns: u64) -> i32 {
+    let mut sent: usize = 0
+    while sent < len {
+        let intr = check_interrupt(cancel, deadline_ns)
+        if intr != EXCH_OK { return intr }
+        let rem = builtin.lossy_to[i32](len - sent)
+        let n = unsafe { kova_pal_dns_send(fd, data + sent, rem) }
+        if n > 0 {
+            sent += builtin.lossy_to[usize](n)
+        } else if n == SOCKET_PENDING {
+            let ws = wait_socket(fd, REACTOR_WRITE, cancel, deadline_ns)
+            if ws != EXCH_OK { return ws }
+        } else if n == SOCKET_INTERRUPTED {
+            continue
+        } else {
+            return EXCH_NET_ERR
+        }
+    }
+    return EXCH_OK
+}
+
+fn tcp_recv_exact(fd: i64, out: usize, len: usize, cancel: usize, deadline_ns: u64) -> i32 {
+    let mut got: usize = 0
+    while got < len {
+        let intr = check_interrupt(cancel, deadline_ns)
+        if intr != EXCH_OK { return intr }
+        let rem = builtin.lossy_to[i32](len - got)
+        let n = unsafe { kova_pal_dns_recv(fd, out + got, rem) }
+        if n > 0 {
+            got += builtin.lossy_to[usize](n)
+        } else if n == SOCKET_PENDING {
+            let ws = wait_socket(fd, REACTOR_READ, cancel, deadline_ns)
+            if ws != EXCH_OK { return ws }
+        } else if n == SOCKET_INTERRUPTED {
+            continue
+        } else {
+            return EXCH_NET_ERR
+        }
+    }
+    return EXCH_OK
+}
+
+fn exchange_tcp(
+    server: usize,
+    query: usize,
+    query_len: usize,
+    expect_id: i32,
+    expect_name: usize,
+    expect_name_len: usize,
+    expect_qtype: i32,
+    cancel: usize,
+    deadline_ns: u64,
+    out_buf: usize,
+    out_cap: usize,
+    out_len: usize,
+    out_flags: usize,
+    out_an: usize,
+    out_ans_pos: usize,
+) -> i32 {
+    let intr = check_interrupt(cancel, deadline_ns)
+    if intr != EXCH_OK { return intr }
+    let family = read[i32](server)
+    let port = read[u16](server + 4)
+    let addr_ptr = server + 8
+    let fd = unsafe { kova_pal_dns_socket(family, true) }
+    if fd < 0 { return EXCH_NET_ERR }
+    defer { unsafe { kova_pal_dns_close(fd) } }
+
+    let mut cst = unsafe { kova_pal_dns_connect(fd, family, addr_ptr, port) }
+    while cst == -3 {
+        let ic = check_interrupt(cancel, deadline_ns)
+        if ic != EXCH_OK { return ic }
+        cst = unsafe { kova_pal_dns_connect(fd, family, addr_ptr, port) }
+    }
+    if cst == -2 {
+        let ws = wait_socket(fd, REACTOR_WRITE, cancel, deadline_ns)
+        if ws != EXCH_OK { return ws }
+        if !unsafe { kova_pal_dns_connected(fd) } { return EXCH_NET_ERR }
+    } else if cst != 0 {
+        return EXCH_NET_ERR
+    }
+
+    let mut prefix: [2]u8 = [0; 2]
+    let prefix_ptr = unsafe { builtin.addr(builtin.stack_addr(prefix)) }
+    write_u16_be(prefix_ptr, 0, builtin.lossy_to[i32](query_len))
+    let st_p = tcp_send_all(fd, prefix_ptr, 2, cancel, deadline_ns)
+    if st_p != EXCH_OK { return st_p }
+    let st_q = tcp_send_all(fd, query, query_len, cancel, deadline_ns)
+    if st_q != EXCH_OK { return st_q }
+
+    let st_rlen = tcp_recv_exact(fd, prefix_ptr, 2, cancel, deadline_ns)
+    if st_rlen != EXCH_OK { return st_rlen }
+    let resp_len = builtin.lossy_to[usize](read_u16_be(prefix_ptr, 0))
+    if resp_len < 12 || resp_len > out_cap || resp_len > MAX_TCP_PACKET { return EXCH_NET_ERR }
+    let st_body = tcp_recv_exact(fd, out_buf, resp_len, cancel, deadline_ns)
+    if st_body != EXCH_OK { return st_body }
+    if !validate_packet(out_buf, resp_len, expect_id, expect_name, expect_name_len, expect_qtype, out_flags, out_an, out_ans_pos) {
+        return EXCH_NET_ERR
+    }
+    write[usize](out_len, resp_len)
+    return EXCH_OK
+}
+
+fn exchange_udp_or_tcp(
+    server: usize,
+    query: usize,
+    query_len: usize,
+    expect_id: i32,
+    expect_name: usize,
+    expect_name_len: usize,
+    expect_qtype: i32,
+    cancel: usize,
+    deadline_ns: u64,
+    out_buf: usize,
+    out_cap: usize,
+    out_len: usize,
+    out_flags: usize,
+    out_an: usize,
+    out_ans_pos: usize,
+) -> i32 {
+    let intr = check_interrupt(cancel, deadline_ns)
+    if intr != EXCH_OK { return intr }
+    let family = read[i32](server)
+    let port = read[u16](server + 4)
+    let addr_ptr = server + 8
+    let fd = unsafe { kova_pal_dns_socket(family, false) }
+    if fd < 0 { return EXCH_NET_ERR }
+
+    let mut sent = false
+    while !sent {
+        let ic = check_interrupt(cancel, deadline_ns)
+        if ic != EXCH_OK {
+            unsafe { kova_pal_dns_close(fd) }
+            return ic
+        }
+        let n = unsafe { kova_pal_dns_sendto(fd, family, addr_ptr, port, query, builtin.lossy_to[i32](query_len)) }
+        if n == builtin.lossy_to[i64](query_len) {
+            sent = true
+        } else if n == SOCKET_PENDING {
+            let ws = wait_socket(fd, REACTOR_WRITE, cancel, deadline_ns)
+            if ws != EXCH_OK {
+                unsafe { kova_pal_dns_close(fd) }
+                return ws
+            }
+        } else if n == SOCKET_INTERRUPTED {
+            continue
+        } else {
+            unsafe { kova_pal_dns_close(fd) }
+            return EXCH_NET_ERR
+        }
+    }
+
+    let recv_cap = if out_cap < MAX_UDP_PACKET { out_cap } else { MAX_UDP_PACKET }
+    while true {
+        let ic = check_interrupt(cancel, deadline_ns)
+        if ic != EXCH_OK {
+            unsafe { kova_pal_dns_close(fd) }
+            return ic
+        }
+        let got = unsafe { kova_pal_dns_recvfrom(fd, family, addr_ptr, port, out_buf, builtin.lossy_to[i32](recv_cap)) }
+        if got >= 0 {
+            let pkt_len = builtin.lossy_to[usize](got)
+            if validate_packet(out_buf, pkt_len, expect_id, expect_name, expect_name_len, expect_qtype, out_flags, out_an, out_ans_pos) {
+                unsafe { kova_pal_dns_close(fd) }
+                let flags = read[i32](out_flags)
+                if (flags & 512) != 0 {
+                    // TC=1 (truncated): automatic RFC 1035 §4.2.2 TCP fallback!
+                    return exchange_tcp(server, query, query_len, expect_id, expect_name, expect_name_len, expect_qtype, cancel, deadline_ns, out_buf, out_cap, out_len, out_flags, out_an, out_ans_pos)
+                }
+                write[usize](out_len, pkt_len)
+                return EXCH_OK
+            }
+            // Mismatched TXID / question / malformed packet: ignore and keep waiting.
+        } else if got == SOCKET_SRC_MISMATCH || got == SOCKET_INTERRUPTED {
+            continue
+        } else if got == SOCKET_PENDING {
+            let ws = wait_socket(fd, REACTOR_READ, cancel, deadline_ns)
+            if ws != EXCH_OK {
+                unsafe { kova_pal_dns_close(fd) }
+                return ws
+            }
+        } else {
+            unsafe { kova_pal_dns_close(fd) }
+            return EXCH_NET_ERR
+        }
+    }
+    unsafe { kova_pal_dns_close(fd) }
+    return EXCH_NET_ERR
+}
+
+pub fn nsswitch_allows_async_text(buf: usize, total: usize) -> bool {
+    let mut pos: usize = 0
+    while pos < total {
+        let mut eol = pos
+        while eol < total && read[u8](buf + eol) != 10 { eol += 1 }
+        let mut end = eol
+        let mut k = pos
+        while k < end {
+            if read[u8](buf + k) == 35 { end = k; break }
+            k += 1
+        }
+        let mut s = pos
+        while s < end && is_ws(read[u8](buf + s)) { s += 1 }
+        if end - s >= 6 && cstr_eq_ci(buf + s, 6, "hosts:") {
+            s += 6
+            let mut token_count: i32 = 0
+            let mut first_ok = false
+            let mut second_ok = false
+            while s < end {
+                while s < end && is_ws(read[u8](buf + s)) { s += 1 }
+                if s >= end { break }
+                // Reject any action bracket [...] because we do not evaluate NSS actions.
+                if read[u8](buf + s) == 91 { return false }
+                let t0 = s
+                while s < end && !is_ws(read[u8](buf + s)) && read[u8](buf + s) != 91 { s += 1 }
+                let tlen = s - t0
+                if s < end && read[u8](buf + s) == 91 { return false }
+                if tlen > 0 {
+                    token_count += 1
+                    if token_count == 1 {
+                        first_ok = cstr_eq_ci(buf + t0, tlen, "files")
+                    } else if token_count == 2 {
+                        second_ok = cstr_eq_ci(buf + t0, tlen, "dns")
+                    } else {
+                        return false
+                    }
+                }
+            }
+            // Strictly accept only exact ordered `hosts: files dns`.
+            return token_count == 2 && first_ok && second_ok
+        }
+        pos = eol + 1
+    }
+    return true
+}
+
+pub fn nsswitch_allows_async_for_test(text: usize) -> bool {
+    if text == 0 { return false }
+    return nsswitch_allows_async_text(text, unsafe { strlen(text) })
+}
+
+// Returns 1 if allowed, 0 if disallowed (delegate to system), -2 if interrupted.
+fn nsswitch_allows_async(cancel: usize, deadline_ns: u64) -> i32 {
+    let buf = unsafe { calloc(1, MAX_CONFIG_FILE) }
+    if buf == 0 { return 1 }
+    defer { unsafe { free(buf) } }
+    let n = unsafe { kova_pal_dns_read_file_async("/etc/nsswitch.conf", buf, MAX_CONFIG_FILE, deadline_ns, cancel) }
+    if n == -2 { return -2 }
+    if n <= 0 { return 1 }
+    return if nsswitch_allows_async_text(buf, builtin.lossy_to[usize](n)) { 1 } else { 0 }
+}
+
+fn parse_resolv_options(line: usize, end: usize, cfg: usize) {
+    let mut s = line
+    while s < end {
+        while s < end && is_ws(read[u8](s)) { s += 1 }
+        if s >= end { break }
+        let t0 = s
+        while s < end && !is_ws(read[u8](s)) { s += 1 }
+        let tlen = s - t0
+        if tlen > 6 && cstr_eq_ci(t0, 6, "ndots:") {
+            let v = parse_u32_slice(t0 + 6, tlen - 6, 15)
+            if v >= 0 { write[i32](cfg + 8, v) }
+        } else if tlen > 8 && cstr_eq_ci(t0, 8, "timeout:") {
+            let v = parse_u32_slice(t0 + 8, tlen - 8, 30)
+            if v > 0 { write[i32](cfg + 12, v * 1000) }
+        } else if tlen > 9 && cstr_eq_ci(t0, 9, "attempts:") {
+            let v = parse_u32_slice(t0 + 9, tlen - 9, 5)
+            if v > 0 { write[i32](cfg + 16, v) }
+        }
+    }
+}
+
+fn parse_resolv_conf_from_text(buf: usize, total: usize, cfg: usize) -> bool {
+    write[i32](cfg, 0)         // server_count
+    write[i32](cfg + 4, 0)     // search_count
+    write[i32](cfg + 8, 1)     // ndots
+    write[i32](cfg + 12, 5000) // timeout_ms
+    write[i32](cfg + 16, 2)    // attempts
+    let servers_base = cfg + 24
+    let search_base = servers_base + MAX_SERVERS * 24
+    let mut pos: usize = 0
+    while pos < total {
+        let mut eol = pos
+        while eol < total && read[u8](buf + eol) != 10 { eol += 1 }
+        let mut end = eol
+        let mut k = pos
+        while k < end {
+            let ch = read[u8](buf + k)
+            if ch == 35 || ch == 59 { end = k; break }
+            k += 1
+        }
+        let mut s = pos
+        while s < end && is_ws(read[u8](buf + s)) { s += 1 }
+        let kw0 = s
+        while s < end && !is_ws(read[u8](buf + s)) { s += 1 }
+        let kw_len = s - kw0
+        if kw_len > 0 {
+            if cstr_eq_ci(buf + kw0, kw_len, "nameserver") {
+                while s < end && is_ws(read[u8](buf + s)) { s += 1 }
+                let a0 = s
+                while s < end && !is_ws(read[u8](buf + s)) { s += 1 }
+                let count = read[i32](cfg)
+                if s > a0 && builtin.lossy_to[usize](count) < MAX_SERVERS {
+                    let slot = servers_base + builtin.lossy_to[usize](count) * 24
+                    if parse_server_spec(buf + a0, s - a0, slot) {
+                        write[i32](cfg, count + 1)
+                    }
+                }
+            } else if cstr_eq_ci(buf + kw0, kw_len, "search") || cstr_eq_ci(buf + kw0, kw_len, "domain") {
+                let is_domain = cstr_eq_ci(buf + kw0, kw_len, "domain")
+                let mut sc: i32 = 0
+                while s < end && builtin.lossy_to[usize](sc) < MAX_SEARCH {
+                    while s < end && is_ws(read[u8](buf + s)) { s += 1 }
+                    let d0 = s
+                    while s < end && !is_ws(read[u8](buf + s)) { s += 1 }
+                    let dlen = strip_trailing_dot(buf + d0, s - d0)
+                    if dlen > 0 && dlen <= MAX_NAME_LEN {
+                        let dst = search_base + builtin.lossy_to[usize](sc) * 256
+                        let _ = unsafe { memcpy(dst, buf + d0, dlen) }
+                        write[u8](dst + dlen, 0)
+                        sc += 1
+                    }
+                    if is_domain { break }
+                }
+                if sc > 0 { write[i32](cfg + 4, sc) }
+            } else if cstr_eq_ci(buf + kw0, kw_len, "options") {
+                parse_resolv_options(buf + s, buf + end, cfg)
+            }
+        }
+        pos = eol + 1
+    }
+    return read[i32](cfg) > 0
+}
+
+// Returns 1 if valid nameservers loaded, 0 if missing/empty, -2 if interrupted.
+fn parse_resolv_conf(cfg: usize, cancel: usize, deadline_ns: u64) -> i32 {
+    let buf = unsafe { calloc(1, MAX_CONFIG_FILE) }
+    if buf == 0 { return 0 }
+    defer { unsafe { free(buf) } }
+    let n = unsafe { kova_pal_dns_read_file_async("/etc/resolv.conf", buf, MAX_CONFIG_FILE, deadline_ns, cancel) }
+    if n == -2 { return -2 }
+    if n <= 0 { return 0 }
+    return if parse_resolv_conf_from_text(buf, builtin.lossy_to[usize](n), cfg) { 1 } else { 0 }
+}
+
+pub fn parse_resolv_options_for_test(
+    text: usize,
+    out_ndots: usize,
+    out_timeout_ms: usize,
+    out_attempts: usize,
+) -> bool {
+    if text == 0 { return false }
+    let cfg = unsafe { calloc(1, builtin.size_of[ResolvConfig]() as usize) }
+    if cfg == 0 { return false }
+    defer { unsafe { free(cfg) } }
+    let ok = parse_resolv_conf_from_text(text, unsafe { strlen(text) }, cfg)
+    if out_ndots != 0 { write[i32](out_ndots, read[i32](cfg + 8)) }
+    if out_timeout_ms != 0 { write[i32](out_timeout_ms, read[i32](cfg + 12)) }
+    if out_attempts != 0 { write[i32](out_attempts, read[i32](cfg + 16)) }
+    return ok
+}
+
+fn append_ip_unique(list: usize, count_ptr: usize, family: i32, addr_ptr: usize) {
+    let count = read[i32](count_ptr)
+    if builtin.lossy_to[usize](count) >= MAX_RESULT_IPS { return }
+    let byte_len: usize = if family == 4 { 4 } else { 16 }
+    let mut i: i32 = 0
+    while i < count {
+        let slot = list + builtin.lossy_to[usize](i) * 20
+        if read[i32](slot) == family && unsafe { memcmp(slot + 4, addr_ptr, byte_len) } == 0 {
+            return
+        }
+        i += 1
+    }
+    let dst = list + builtin.lossy_to[usize](count) * 20
+    write[i32](dst, family)
+    let _ = unsafe { memcpy(dst + 4, addr_ptr, byte_len) }
+    write[i32](count_ptr, count + 1)
+}
+
+// Returns 0 on normal completion, -2 if interrupted (cancel/deadline).
+fn lookup_hosts_ips(host: usize, host_raw_len: usize, list: usize, count_ptr: usize, cancel: usize, deadline_ns: u64) -> i32 {
+    let host_len = strip_trailing_dot(host, host_raw_len)
+    if host_len == 0 { return 0 }
+    let buf = unsafe { calloc(1, MAX_CONFIG_FILE + 160) }
+    if buf == 0 { return 0 }
+    defer { unsafe { free(buf) } }
+    let tmp_ip = buf + MAX_CONFIG_FILE
+    let raw_bytes = tmp_ip + 128
+    let n = unsafe { kova_pal_dns_read_file_async("/etc/hosts", buf, MAX_CONFIG_FILE, deadline_ns, cancel) }
+    if n == -2 { return -2 }
+    if n <= 0 { return 0 }
+    let total = builtin.lossy_to[usize](n)
+    let mut pos: usize = 0
+    while pos < total {
+        let mut eol = pos
+        while eol < total && read[u8](buf + eol) != 10 { eol += 1 }
+        let mut end = eol
+        let mut k = pos
+        while k < end {
+            if read[u8](buf + k) == 35 { end = k; break }
+            k += 1
+        }
+        let mut s = pos
+        while s < end && is_ws(read[u8](buf + s)) { s += 1 }
+        let ip0 = s
+        while s < end && !is_ws(read[u8](buf + s)) { s += 1 }
+        let ip_len = s - ip0
+        if ip_len > 0 && ip_len < 128 {
+            let _ = unsafe { memcpy(tmp_ip, buf + ip0, ip_len) }
+            write[u8](tmp_ip + ip_len, 0)
+            let fam = unsafe { kova_pal_net_literal(tmp_ip, raw_bytes) }
+            if fam == 4 || fam == 6 {
+                let mut matched = false
+                while s < end && !matched {
+                    while s < end && is_ws(read[u8](buf + s)) { s += 1 }
+                    let h0 = s
+                    while s < end && !is_ws(read[u8](buf + s)) { s += 1 }
+                    let hlen = strip_trailing_dot(buf + h0, s - h0)
+                    if bytes_eq_ci(buf + h0, hlen, host, host_len) {
+                        matched = true
+                    }
+                }
+                if matched {
+                    append_ip_unique(list, count_ptr, fam, raw_bytes)
+                }
+            }
+        }
+        pos = eol + 1
+    }
+    return 0
+}
+
+fn append_localhost_ips(list: usize, count_ptr: usize) {
+    let mut v4: [4]u8 = [127, 0, 0, 1]
+    let mut v6: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    append_ip_unique(list, count_ptr, 4, unsafe { builtin.addr(builtin.stack_addr(v4)) })
+    append_ip_unique(list, count_ptr, 6, unsafe { builtin.addr(builtin.stack_addr(v6)) })
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    return if a == 0 { b } else if b == 0 { a } else if a < b { a } else { b }
+}
+
+fn query_qtype_with_cname(
+    servers: usize,
+    server_count: i32,
+    timeout_ms: i32,
+    attempts: i32,
+    name: usize,
+    name_len: usize,
+    qtype: i32,
+    cancel: usize,
+    overall_deadline_ns: u64,
+    out_ips: usize,
+    ip_count_ptr: usize,
+    out_rcode: usize,
+) -> i32 {
+    // Every sub-buffer offset is a multiple of 8 bytes (RESP_BUF_SIZE = 65536).
+    let arena = unsafe { calloc(1, MAX_QUERY_LEN + RESP_BUF_SIZE + 256 + 256 + 256 + 64) }
+    if arena == 0 { return EXCH_NET_ERR }
+    defer { unsafe { free(arena) } }
+    let query_buf = arena
+    let resp_buf = query_buf + MAX_QUERY_LEN
+    let cur_name = resp_buf + RESP_BUF_SIZE
+    let owner_buf = cur_name + 256
+    let cname_buf = owner_buf + 256
+    let meta = cname_buf + 256
+    let out_len_ptr = meta
+    let out_flags_ptr = meta + 8
+    let out_an_ptr = meta + 16
+    let out_ans_pos_ptr = meta + 24
+    let next_ptr = meta + 32
+
+    let init_len = strip_trailing_dot(name, name_len)
+    if init_len == 0 || init_len > MAX_NAME_LEN { return EXCH_NET_ERR }
+    let _ = unsafe { memcpy(cur_name, name, init_len) }
+    write[u8](cur_name + init_len, 0)
+    let mut cur_len = init_len
+    let mut hops: i32 = 0
+
+    while hops <= MAX_CNAME_HOPS {
+        let txid = random_txid()
+        if txid < 0 { return EXCH_NET_ERR }
+        let qlen = encode_query(txid, cur_name, cur_len, qtype, query_buf, MAX_QUERY_LEN)
+        if qlen <= 0 { return EXCH_NET_ERR }
+
+        let mut ok = false
+        let mut last_st = EXCH_NET_ERR
+        let mut att: i32 = 0
+        while att < attempts && !ok {
+            let mut si: i32 = 0
+            while si < server_count && !ok {
+                let now = unsafe { keel_monotonic_now_ns() }
+                if overall_deadline_ns != 0 && now >= overall_deadline_ns {
+                    return EXCH_DEADLINE
+                }
+                let per_try_ns = now + (builtin.lossy_to[u64](timeout_ms)) * 1000000
+                let try_dl = min_u64(per_try_ns, overall_deadline_ns)
+                let srv = servers + builtin.lossy_to[usize](si) * 24
+                let st = exchange_udp_or_tcp(
+                    srv, query_buf, builtin.lossy_to[usize](qlen),
+                    txid, cur_name, cur_len, qtype,
+                    cancel, try_dl,
+                    resp_buf, MAX_TCP_PACKET,
+                    out_len_ptr, out_flags_ptr, out_an_ptr, out_ans_pos_ptr,
+                )
+                last_st = st
+                if st == EXCH_CANCELED { return EXCH_CANCELED }
+                if st == EXCH_TIMEOUT {
+                    let after = unsafe { keel_monotonic_now_ns() }
+                    if overall_deadline_ns != 0 && after >= overall_deadline_ns {
+                        return EXCH_DEADLINE
+                    }
+                } else if st == EXCH_OK {
+                    let rcode = read[i32](out_flags_ptr) & 15
+                    if is_retryable_rcode(rcode) {
+                        // SERVFAIL/REFUSED/FORMERR/NOTIMP: fail over to next server/attempt.
+                        last_st = EXCH_NET_ERR
+                    } else {
+                        ok = true
+                    }
+                }
+                si += 1
+            }
+            att += 1
+        }
+        if !ok { return last_st }
+
+        let resp_len = read[usize](out_len_ptr)
+        let flags = read[i32](out_flags_ptr)
+        let rcode = flags & 15
+        if out_rcode != 0 { write[i32](out_rcode, rcode) }
+        if rcode != 0 { return EXCH_OK }
+
+        let an = read[i32](out_an_ptr)
+        let mut pos = read[usize](out_ans_pos_ptr)
+        let mut found_ip = false
+        let mut found_cname = false
+        let mut cname_len: usize = 0
+        let mut ri: i32 = 0
+        while ri < an {
+            // Decode RR owner into owner_buf so a subsequent RR never overwrites cname_buf.
+            let nlen = decode_name(resp_buf, resp_len, pos, owner_buf, 256, next_ptr)
+            if nlen < 0 { break }
+            pos = read[usize](next_ptr)
+            let rtype = read_u16_be(resp_buf, pos)
+            let rclass = read_u16_be(resp_buf, pos + 2)
+            let rdlen = builtin.lossy_to[usize](read_u16_be(resp_buf, pos + 8))
+            pos += 10
+            if rclass == CLASS_IN && bytes_eq_ci(owner_buf, builtin.lossy_to[usize](nlen), cur_name, cur_len) {
+                if rtype == qtype && ((qtype == TYPE_A && rdlen == 4) || (qtype == TYPE_AAAA && rdlen == 16)) {
+                    let fam: i32 = if qtype == TYPE_A { 4 } else { 6 }
+                    append_ip_unique(out_ips, ip_count_ptr, fam, resp_buf + pos)
+                    found_ip = true
+                } else if rtype == TYPE_CNAME && !found_cname {
+                    let tlen = decode_name(resp_buf, resp_len, pos, cname_buf, 256, next_ptr)
+                    if tlen > 0 && read[usize](next_ptr) == pos + rdlen {
+                        cname_len = builtin.lossy_to[usize](tlen)
+                        found_cname = true
+                    }
+                }
+            }
+            pos += rdlen
+            ri += 1
+        }
+        if found_ip || !found_cname { return EXCH_OK }
+        if bytes_eq_ci(cname_buf, cname_len, cur_name, cur_len) { return EXCH_OK }
+        let _ = unsafe { memcpy(cur_name, cname_buf, cname_len) }
+        write[u8](cur_name + cname_len, 0)
+        cur_len = cname_len
+        hops += 1
+    }
+    return EXCH_OK
+}
+
+fn query_fqdn_ips(
+    servers: usize,
+    server_count: i32,
+    timeout_ms: i32,
+    attempts: i32,
+    name: usize,
+    name_len: usize,
+    cancel: usize,
+    deadline_ns: u64,
+    out_ips: usize,
+    ip_count_ptr: usize,
+) -> i32 {
+    let mut rcode_v4: i32 = 0
+    let mut rcode_v6: i32 = 0
+    let r4_ptr = unsafe { builtin.addr(builtin.stack_addr(rcode_v4)) }
+    let r6_ptr = unsafe { builtin.addr(builtin.stack_addr(rcode_v6)) }
+    let st4 = query_qtype_with_cname(
+        servers, server_count, timeout_ms, attempts,
+        name, name_len, TYPE_A, cancel, deadline_ns, out_ips, ip_count_ptr, r4_ptr,
+    )
+    if st4 == EXCH_CANCELED { return EXCH_CANCELED }
+    if st4 == EXCH_DEADLINE {
+        return if read[i32](ip_count_ptr) > 0 { EXCH_OK } else { EXCH_DEADLINE }
+    }
+    let st6 = query_qtype_with_cname(
+        servers, server_count, timeout_ms, attempts,
+        name, name_len, TYPE_AAAA, cancel, deadline_ns, out_ips, ip_count_ptr, r6_ptr,
+    )
+    if st6 == EXCH_CANCELED { return EXCH_CANCELED }
+    if read[i32](ip_count_ptr) > 0 { return EXCH_OK }
+    if st6 == EXCH_DEADLINE { return EXCH_DEADLINE }
+    if st4 == EXCH_OK || st6 == EXCH_OK { return EXCH_OK }
+    return st4
+}
+
+fn resolve_ips_with_cfg(
+    host: usize,
+    host_len: usize,
+    cfg: usize,
+    use_search: bool,
+    cancel: usize,
+    deadline_ns: u64,
+    out_ips: usize,
+    ip_count_ptr: usize,
+) -> i32 {
+    let server_count = read[i32](cfg)
+    let search_count = read[i32](cfg + 4)
+    let ndots = read[i32](cfg + 8)
+    let timeout_ms = read[i32](cfg + 12)
+    let attempts = read[i32](cfg + 16)
+    let servers = cfg + 24
+    let search_base = servers + MAX_SERVERS * 24
+    let has_trailing_dot = host_len > 0 && read[u8](host + host_len - 1) == 46
+    let norm_len = strip_trailing_dot(host, host_len)
+    if norm_len == 0 || norm_len > MAX_NAME_LEN { return STATUS_NOT_FOUND }
+
+    let try_direct_first = !use_search || has_trailing_dot || search_count == 0 || count_dots(host, host_len) >= ndots
+    let mut last_st = EXCH_NET_ERR
+    if try_direct_first {
+        last_st = query_fqdn_ips(servers, server_count, timeout_ms, attempts, host, norm_len, cancel, deadline_ns, out_ips, ip_count_ptr)
+        if last_st == EXCH_CANCELED || check_interrupt(cancel, 0) == EXCH_CANCELED { return STATUS_INTERRUPTED }
+        if read[i32](ip_count_ptr) > 0 { return STATUS_OK }
+        if last_st == EXCH_DEADLINE { return STATUS_INTERRUPTED }
+    }
+    if use_search && !has_trailing_dot && search_count > 0 {
+        let cand = unsafe { calloc(1, 256) }
+        if cand != 0 {
+            defer { unsafe { free(cand) } }
+            let mut i: i32 = 0
+            while i < search_count {
+                let dom = search_base + builtin.lossy_to[usize](i) * 256
+                let dlen = unsafe { strlen(dom) }
+                if dlen > 0 && norm_len + 1 + dlen <= MAX_NAME_LEN {
+                    let _ = unsafe { memcpy(cand, host, norm_len) }
+                    write[u8](cand + norm_len, 46)
+                    let _ = unsafe { memcpy(cand + norm_len + 1, dom, dlen) }
+                    write[u8](cand + norm_len + 1 + dlen, 0)
+                    let st = query_fqdn_ips(servers, server_count, timeout_ms, attempts, cand, norm_len + 1 + dlen, cancel, deadline_ns, out_ips, ip_count_ptr)
+                    last_st = st
+                    if st == EXCH_CANCELED || check_interrupt(cancel, 0) == EXCH_CANCELED { return STATUS_INTERRUPTED }
+                    if read[i32](ip_count_ptr) > 0 { return STATUS_OK }
+                    if st == EXCH_DEADLINE { return STATUS_INTERRUPTED }
+                }
+                i += 1
+            }
+        }
+    }
+    if !try_direct_first {
+        last_st = query_fqdn_ips(servers, server_count, timeout_ms, attempts, host, norm_len, cancel, deadline_ns, out_ips, ip_count_ptr)
+        if last_st == EXCH_CANCELED || check_interrupt(cancel, 0) == EXCH_CANCELED { return STATUS_INTERRUPTED }
+        if read[i32](ip_count_ptr) > 0 { return STATUS_OK }
+        if last_st == EXCH_DEADLINE { return STATUS_INTERRUPTED }
+    }
+    if last_st == EXCH_OK { return STATUS_NOT_FOUND }
+    return STATUS_FALLBACK
+}
+
+fn ips_to_addrinfo(list: usize, count: i32, port: u16, udp: bool) -> usize {
+    let mut head: usize = 0
+    let mut tail: usize = 0
+    let mut i: i32 = 0
+    while i < count {
+        let slot = list + builtin.lossy_to[usize](i) * 20
+        let fam = read[i32](slot)
+        let node = unsafe { kova_pal_net_addr_make(fam, slot + 4, port, udp) }
+        if node != 0 {
+            if head == 0 { head = node } else { unsafe { kova_pal_net_addr_link(tail, node) } }
+            tail = node
+        }
+        i += 1
+    }
+    return head
+}
+
+fn ips_to_cstr(list: usize, count: i32) -> usize {
+    if count <= 0 { return unsafe { kova_core_empty_cstr() } }
+    let tmp = unsafe { calloc(1, 64) }
+    if tmp == 0 { return unsafe { kova_core_empty_cstr() } }
+    defer { unsafe { free(tmp) } }
+    let mut total: usize = 0
+    let mut i: i32 = 0
+    while i < count {
+        let slot = list + builtin.lossy_to[usize](i) * 20
+        if unsafe { kova_pal_dns_format_ip(read[i32](slot), slot + 4, tmp, 64) } {
+            total += unsafe { strlen(tmp) } + 1
+        }
+        i += 1
+    }
+    if total == 0 { return unsafe { kova_core_empty_cstr() } }
+    let out = unsafe { keel_rt_alloc_cstr(total - 1) }
+    if out == 0 { return unsafe { kova_core_empty_cstr() } }
+    let mut used: usize = 0
+    i = 0
+    while i < count {
+        let slot = list + builtin.lossy_to[usize](i) * 20
+        if unsafe { kova_pal_dns_format_ip(read[i32](slot), slot + 4, tmp, 64) } {
+            let l = unsafe { strlen(tmp) }
+            if used + l < total {
+                let _ = unsafe { memcpy(out + used, tmp, l) }
+                used += l
+                write[u8](out + used, 10)
+                used += 1
+            }
+        }
+        i += 1
+    }
+    write[u8](out + (if used == 0 { 0 } else { used - 1 }), 0)
+    return out
+}
+
+// Primary runtime entry point called by rt.net.dns.resolve().
+// Writes resulting synthetic addrinfo* list to out_addrs when returning STATUS_OK.
+pub fn resolve_addrs_async(
+    host: usize,
+    host_len: usize,
+    port: i64,
+    udp: bool,
+    mode: i32,
+    cancel: usize,
+    deadline_ns: u64,
+    out_addrs: usize,
+) -> i32 {
+    write[usize](out_addrs, 0)
+    if mode == DNS_MODE_SYSTEM { return STATUS_FALLBACK }
+    if host == 0 || host_len == 0 || port < 0 || port > 65535 { return STATUS_NOT_FOUND }
+    if unsafe { keel_default_reactor() } == 0 { return STATUS_FALLBACK }
+
+    let ips = unsafe { calloc(1, MAX_RESULT_IPS * 20 + 16) }
+    if ips == 0 { return STATUS_FALLBACK }
+    defer { unsafe { free(ips) } }
+    let count_ptr = ips + MAX_RESULT_IPS * 20
+    let port_u16 = builtin.truncate[u16](port)
+
+    // 1. Numeric IP literal fast-path (IPv4, IPv6, bracketed [IPv6]) — zero network I/O.
+    let mut lit_bytes: [16]u8 = [0; 16]
+    let lit_ptr = unsafe { builtin.addr(builtin.stack_addr(lit_bytes)) }
+    let lit_fam = parse_ip_literal_bracketed(host, host_len, lit_ptr)
+    if lit_fam == 4 || lit_fam == 6 {
+        append_ip_unique(ips, count_ptr, lit_fam, lit_ptr)
+        let list = ips_to_addrinfo(ips, read[i32](count_ptr), port_u16, udp)
+        if list != 0 {
+            write[usize](out_addrs, list)
+            return STATUS_OK
+        }
+        return STATUS_FALLBACK
+    }
+
+    // 2. localhost fast-path — zero network I/O.
+    if is_localhost_name(host, host_len) {
+        append_localhost_ips(ips, count_ptr)
+        let list = ips_to_addrinfo(ips, read[i32](count_ptr), port_u16, udp)
+        if list != 0 {
+            write[usize](out_addrs, list)
+            return STATUS_OK
+        }
+        return STATUS_FALLBACK
+    }
+
+    // 3. In auto mode, defer Windows, mDNS (.local), and non-`files dns` NSS configs.
+    if check_interrupt(cancel, deadline_ns) != EXCH_OK { return STATUS_INTERRUPTED }
+    if mode == DNS_MODE_AUTO {
+        if unsafe { kova_pal_dns_is_windows() } { return STATUS_FALLBACK }
+        if is_mdns_name(host, host_len) { return STATUS_FALLBACK }
+        let nss = nsswitch_allows_async(cancel, deadline_ns)
+        if nss == -2 { return STATUS_INTERRUPTED }
+        if nss == 0 { return STATUS_FALLBACK }
+        if check_interrupt(cancel, deadline_ns) != EXCH_OK { return STATUS_INTERRUPTED }
+    }
+
+    // 4. /etc/hosts lookup (5s TTL snapshot cache; off-worker on cold miss; recheck cancel/deadline).
+    if !unsafe { kova_pal_dns_is_windows() } {
+        let hst = lookup_hosts_ips(host, host_len, ips, count_ptr, cancel, deadline_ns)
+        if hst == -2 || check_interrupt(cancel, deadline_ns) != EXCH_OK { return STATUS_INTERRUPTED }
+        if read[i32](count_ptr) > 0 {
+            let list = ips_to_addrinfo(ips, read[i32](count_ptr), port_u16, udp)
+            if list != 0 {
+                write[usize](out_addrs, list)
+                return STATUS_OK
+            }
+        }
+    }
+
+    // 5. /etc/resolv.conf + Reactor UDP/TCP async resolution.
+    let cfg = unsafe { calloc(1, builtin.size_of[ResolvConfig]() as usize) }
+    if cfg == 0 { return STATUS_FALLBACK }
+    defer { unsafe { free(cfg) } }
+    let rct = parse_resolv_conf(cfg, cancel, deadline_ns)
+    if rct == -2 || check_interrupt(cancel, deadline_ns) != EXCH_OK { return STATUS_INTERRUPTED }
+    if rct == 0 {
+        return if mode == DNS_MODE_KOVA { STATUS_NOT_FOUND } else { STATUS_FALLBACK }
+    }
+    let st = resolve_ips_with_cfg(host, host_len, cfg, true, cancel, deadline_ns, ips, count_ptr)
+    if st == STATUS_OK {
+        let list = ips_to_addrinfo(ips, read[i32](count_ptr), port_u16, udp)
+        if list != 0 {
+            write[usize](out_addrs, list)
+            return STATUS_OK
+        }
+        return STATUS_NOT_FOUND
+    }
+    if st == STATUS_INTERRUPTED { return STATUS_INTERRUPTED }
+    if mode == DNS_MODE_KOVA { return STATUS_NOT_FOUND }
+    return STATUS_FALLBACK
+}
+
+// Exported testable API: resolve A/AAAA (with CNAME chasing & TC=1 TCP fallback) against a specific nameserver.
+pub fn resolve_with_server(
+    host: usize,
+    server_ip: usize,
+    server_port: i64,
+    timeout_ms: i64,
+    attempts: i64,
+    cancel: usize,
+    deadline_ns: u64,
+) -> usize {
+    let empty = unsafe { kova_core_empty_cstr() }
+    if host == 0 || server_ip == 0 || server_port <= 0 || server_port > 65535 { return empty }
+    let host_len = unsafe { strlen(host) }
+    let server_len = unsafe { strlen(server_ip) }
+    if host_len == 0 || host_len > 254 || server_len == 0 { return empty }
+    if unsafe { keel_default_reactor() } == 0 { return empty }
+
+    let ips = unsafe { calloc(1, MAX_RESULT_IPS * 20 + 16) }
+    if ips == 0 { return empty }
+    defer { unsafe { free(ips) } }
+    let count_ptr = ips + MAX_RESULT_IPS * 20
+
+    // Numeric IP / localhost fast-path still works offline.
+    let mut lit_bytes: [16]u8 = [0; 16]
+    let lit_ptr = unsafe { builtin.addr(builtin.stack_addr(lit_bytes)) }
+    let lit_fam = parse_ip_literal_bracketed(host, host_len, lit_ptr)
+    if lit_fam == 4 || lit_fam == 6 {
+        append_ip_unique(ips, count_ptr, lit_fam, lit_ptr)
+        return ips_to_cstr(ips, read[i32](count_ptr))
+    }
+    if is_localhost_name(host, host_len) {
+        append_localhost_ips(ips, count_ptr)
+        return ips_to_cstr(ips, read[i32](count_ptr))
+    }
+
+    let cfg = unsafe { calloc(1, builtin.size_of[ResolvConfig]() as usize) }
+    if cfg == 0 { return empty }
+    defer { unsafe { free(cfg) } }
+    let srv = cfg + 24
+    if !parse_server_spec(server_ip, server_len, srv) { return empty }
+    write[u16](srv + 4, builtin.truncate[u16](server_port))
+    write[i32](cfg, 1)
+    write[i32](cfg + 4, 0)
+    write[i32](cfg + 8, 1)
+    let tms: i32 = if timeout_ms > 0 && timeout_ms <= 60000 { builtin.lossy_to[i32](timeout_ms) } else { 2000 }
+    let att: i32 = if attempts > 0 && attempts <= 5 { builtin.lossy_to[i32](attempts) } else { 2 }
+    write[i32](cfg + 12, tms)
+    write[i32](cfg + 16, att)
+
+    let st = resolve_ips_with_cfg(host, host_len, cfg, false, cancel, deadline_ns, ips, count_ptr)
+    if st != STATUS_OK { return empty }
+    return ips_to_cstr(ips, read[i32](count_ptr))
+}
+
+fn srv_write_decimal(out: usize, val: i32) -> usize {
+    let mut digits: [16]u8 = [0; 16]
+    let dptr = unsafe { builtin.addr(builtin.stack_addr(digits)) }
+    if val == 0 {
+        write[u8](out, 48)
+        return 1
+    }
+    let mut n = val
+    let mut len: usize = 0
+    while n > 0 && len < 16 {
+        write[u8](dptr + len, builtin.truncate[u8](48 + (n % 10)))
+        n /= 10
+        len += 1
+    }
+    let mut i: usize = 0
+    while i < len {
+        write[u8](out + i, read[u8](dptr + len - 1 - i))
+        i += 1
+    }
+    return len
+}
+
+fn format_srv_entries(entries: usize, count: i32) -> usize {
+    if count <= 0 { return unsafe { kova_core_empty_cstr() } }
+    let entry_size = builtin.size_of[SrvEntry]() as usize
+    // Insertion sort by priority ASC, then weight DESC (RFC 2782).
+    let tmp = unsafe { calloc(1, entry_size) }
+    if tmp == 0 { return unsafe { kova_core_empty_cstr() } }
+    defer { unsafe { free(tmp) } }
+    let mut i: i32 = 1
+    while i < count {
+        let cur_addr = entries + builtin.lossy_to[usize](i) * entry_size
+        let _ = unsafe { memcpy(tmp, cur_addr, entry_size) }
+        let cur_p = read[i32](tmp)
+        let cur_w = read[i32](tmp + 4)
+        let mut j = i - 1
+        while j >= 0 {
+            let prev = entries + builtin.lossy_to[usize](j) * entry_size
+            let pp = read[i32](prev)
+            let pw = read[i32](prev + 4)
+            if pp > cur_p || (pp == cur_p && pw < cur_w) {
+                let dst = entries + builtin.lossy_to[usize](j + 1) * entry_size
+                let _ = unsafe { memcpy(dst, prev, entry_size) }
+                j -= 1
+            } else {
+                break
+            }
+        }
+        let put = entries + builtin.lossy_to[usize](j + 1) * entry_size
+        let _ = unsafe { memcpy(put, tmp, entry_size) }
+        i += 1
+    }
+
+    // Format each record as "priority weight port target\n".
+    let max_out = builtin.lossy_to[usize](count) * 300
+    let scratch = unsafe { calloc(1, max_out + 1) }
+    if scratch == 0 { return unsafe { kova_core_empty_cstr() } }
+    defer { unsafe { free(scratch) } }
+    let mut used: usize = 0
+    i = 0
+    while i < count {
+        let e = entries + builtin.lossy_to[usize](i) * entry_size
+        used += srv_write_decimal(scratch + used, read[i32](e))
+        write[u8](scratch + used, 32)
+        used += 1
+        used += srv_write_decimal(scratch + used, read[i32](e + 4))
+        write[u8](scratch + used, 32)
+        used += 1
+        used += srv_write_decimal(scratch + used, read[i32](e + 8))
+        write[u8](scratch + used, 32)
+        used += 1
+        let tlen = builtin.lossy_to[usize](read[i32](e + 12))
+        let _ = unsafe { memcpy(scratch + used, e + 16, tlen) }
+        used += tlen
+        write[u8](scratch + used, 10)
+        used += 1
+        i += 1
+    }
+    let out_len = if used > 0 { used - 1 } else { 0 }
+    let out = unsafe { keel_rt_alloc_cstr(out_len) }
+    if out == 0 { return unsafe { kova_core_empty_cstr() } }
+    if out_len > 0 {
+        let _ = unsafe { memcpy(out, scratch, out_len) }
+    }
+    write[u8](out + out_len, 0)
+    return out
+}
+
+fn resolve_srv_with_cfg(name: usize, name_len: usize, cfg: usize, cancel: usize, deadline_ns: u64) -> usize {
+    let empty = unsafe { kova_core_empty_cstr() }
+    let norm_len = strip_trailing_dot(name, name_len)
+    if norm_len == 0 || norm_len > MAX_NAME_LEN { return empty }
+    let server_count = read[i32](cfg)
+    let timeout_ms = read[i32](cfg + 12)
+    let attempts = read[i32](cfg + 16)
+    let servers = cfg + 24
+
+    let entry_size = builtin.size_of[SrvEntry]() as usize
+    // Every sub-buffer offset is a multiple of 8 bytes (RESP_BUF_SIZE = 65536).
+    let arena = unsafe { calloc(1, MAX_QUERY_LEN + RESP_BUF_SIZE + 512 + MAX_SRV_RECORDS * entry_size) }
+    if arena == 0 { return empty }
+    defer { unsafe { free(arena) } }
+    let query_buf = arena
+    let resp_buf = query_buf + MAX_QUERY_LEN
+    let meta = resp_buf + RESP_BUF_SIZE
+    let out_len_ptr = meta
+    let out_flags_ptr = meta + 8
+    let out_an_ptr = meta + 16
+    let out_ans_pos_ptr = meta + 24
+    let next_ptr = meta + 32
+    let owner_buf = meta + 48
+    let entries = meta + 512
+
+    let txid = random_txid()
+    if txid < 0 { return empty }
+    let qlen = encode_query(txid, name, norm_len, TYPE_SRV, query_buf, MAX_QUERY_LEN)
+    if qlen <= 0 { return empty }
+
+    let mut ok = false
+    let mut att: i32 = 0
+    while att < attempts && !ok {
+        let mut si: i32 = 0
+        while si < server_count && !ok {
+            let now = unsafe { keel_monotonic_now_ns() }
+            if deadline_ns != 0 && now >= deadline_ns { return empty }
+            let per_try_ns = now + (builtin.lossy_to[u64](timeout_ms)) * 1000000
+            let try_dl = min_u64(per_try_ns, deadline_ns)
+            let srv = servers + builtin.lossy_to[usize](si) * 24
+            let st = exchange_udp_or_tcp(
+                srv, query_buf, builtin.lossy_to[usize](qlen),
+                txid, name, norm_len, TYPE_SRV,
+                cancel, try_dl,
+                resp_buf, MAX_TCP_PACKET,
+                out_len_ptr, out_flags_ptr, out_an_ptr, out_ans_pos_ptr,
+            )
+            if st == EXCH_CANCELED { return empty }
+            if st == EXCH_OK {
+                let rcode = read[i32](out_flags_ptr) & 15
+                if !is_retryable_rcode(rcode) {
+                    ok = true
+                }
+            }
+            si += 1
+        }
+        att += 1
+    }
+    if !ok { return empty }
+    if (read[i32](out_flags_ptr) & 15) != 0 { return empty }
+
+    let resp_len = read[usize](out_len_ptr)
+    let an = read[i32](out_an_ptr)
+    let mut pos = read[usize](out_ans_pos_ptr)
+    let mut srv_count: i32 = 0
+    let mut ri: i32 = 0
+    while ri < an && builtin.lossy_to[usize](srv_count) < MAX_SRV_RECORDS {
+        let nlen = decode_name(resp_buf, resp_len, pos, owner_buf, 256, next_ptr)
+        if nlen < 0 { break }
+        pos = read[usize](next_ptr)
+        let rtype = read_u16_be(resp_buf, pos)
+        let rclass = read_u16_be(resp_buf, pos + 2)
+        let rdlen = builtin.lossy_to[usize](read_u16_be(resp_buf, pos + 8))
+        pos += 10
+        if rtype == TYPE_SRV && rclass == CLASS_IN && rdlen >= 7 {
+            let e = entries + builtin.lossy_to[usize](srv_count) * entry_size
+            let tlen = decode_name(resp_buf, resp_len, pos + 6, e + 16, 256, next_ptr)
+            if tlen >= 0 && read[usize](next_ptr) == pos + rdlen {
+                write[i32](e, read_u16_be(resp_buf, pos))
+                write[i32](e + 4, read_u16_be(resp_buf, pos + 2))
+                write[i32](e + 8, read_u16_be(resp_buf, pos + 4))
+                if tlen == 0 {
+                    write[u8](e + 16, 46)
+                    write[u8](e + 17, 0)
+                    write[i32](e + 12, 1)
+                } else {
+                    write[i32](e + 12, builtin.lossy_to[i32](tlen))
+                }
+                srv_count += 1
+            }
+        }
+        pos += rdlen
+        ri += 1
+    }
+    return format_srv_entries(entries, srv_count)
+}
+
+pub fn resolve_srv_with_server(
+    name: usize,
+    server_ip: usize,
+    server_port: i64,
+    timeout_ms: i64,
+    attempts: i64,
+    cancel: usize,
+    deadline_ns: u64,
+) -> usize {
+    let empty = unsafe { kova_core_empty_cstr() }
+    if name == 0 || server_ip == 0 || server_port <= 0 || server_port > 65535 { return empty }
+    if unsafe { keel_default_reactor() } == 0 { return empty }
+    let cfg = unsafe { calloc(1, builtin.size_of[ResolvConfig]() as usize) }
+    if cfg == 0 { return empty }
+    defer { unsafe { free(cfg) } }
+    let srv = cfg + 24
+    if !parse_server_spec(server_ip, unsafe { strlen(server_ip) }, srv) { return empty }
+    write[u16](srv + 4, builtin.truncate[u16](server_port))
+    write[i32](cfg, 1)
+    let tms: i32 = if timeout_ms > 0 && timeout_ms <= 60000 { builtin.lossy_to[i32](timeout_ms) } else { 2000 }
+    let att: i32 = if attempts > 0 && attempts <= 5 { builtin.lossy_to[i32](attempts) } else { 2 }
+    write[i32](cfg + 12, tms)
+    write[i32](cfg + 16, att)
+    return resolve_srv_with_cfg(name, unsafe { strlen(name) }, cfg, cancel, deadline_ns)
+}
+
+fn parse_server_list_into_cfg(list: usize, list_len: usize, cfg: usize) -> i32 {
+    let servers = cfg + 24
+    let mut count: i32 = 0
+    let mut pos: usize = 0
+    while pos < list_len && builtin.lossy_to[usize](count) < MAX_SERVERS {
+        while pos < list_len && (is_ws(read[u8](list + pos)) || read[u8](list + pos) == 44) {
+            pos += 1
+        }
+        let start = pos
+        while pos < list_len && read[u8](list + pos) != 44 { pos += 1 }
+        let mut end = pos
+        while end > start && is_ws(read[u8](list + end - 1)) { end -= 1 }
+        if end > start {
+            let slot = servers + builtin.lossy_to[usize](count) * 24
+            // Accept both [ip]:port and IPv4 ip:port entries.
+            let mut spec_ok = parse_server_spec(list + start, end - start, slot)
+            if !spec_ok && read[u8](list + start) != 91 {
+                let mut colon: usize = 0
+                let mut k = start
+                let mut colons: i32 = 0
+                while k < end {
+                    if read[u8](list + k) == 58 { colon = k; colons += 1 }
+                    k += 1
+                }
+                if colons == 1 && colon > start && colon + 1 < end {
+                    let port = parse_u32_slice(list + colon + 1, end - colon - 1, 65535)
+                    if port > 0 && parse_server_spec(list + start, colon - start, slot) {
+                        write[u16](slot + 4, builtin.truncate[u16](port))
+                        spec_ok = true
+                    }
+                }
+            }
+            if spec_ok { count += 1 }
+        }
+    }
+    write[i32](cfg, count)
+    return count
+}
+
+pub fn resolve_with_servers(
+    host: usize,
+    server_list: usize,
+    timeout_ms: i64,
+    attempts: i64,
+    cancel: usize,
+    deadline_ns: u64,
+) -> usize {
+    let empty = unsafe { kova_core_empty_cstr() }
+    if host == 0 || server_list == 0 { return empty }
+    let host_len = unsafe { strlen(host) }
+    let list_len = unsafe { strlen(server_list) }
+    if host_len == 0 || host_len > 254 || list_len == 0 { return empty }
+    if unsafe { keel_default_reactor() } == 0 { return empty }
+    let ips = unsafe { calloc(1, MAX_RESULT_IPS * 20 + 16) }
+    if ips == 0 { return empty }
+    defer { unsafe { free(ips) } }
+    let count_ptr = ips + MAX_RESULT_IPS * 20
+    let cfg = unsafe { calloc(1, builtin.size_of[ResolvConfig]() as usize) }
+    if cfg == 0 { return empty }
+    defer { unsafe { free(cfg) } }
+    if parse_server_list_into_cfg(server_list, list_len, cfg) <= 0 { return empty }
+    let tms: i32 = if timeout_ms > 0 && timeout_ms <= 60000 { builtin.lossy_to[i32](timeout_ms) } else { 2000 }
+    let att: i32 = if attempts > 0 && attempts <= 5 { builtin.lossy_to[i32](attempts) } else { 2 }
+    write[i32](cfg + 12, tms)
+    write[i32](cfg + 16, att)
+    let st = resolve_ips_with_cfg(host, host_len, cfg, false, cancel, deadline_ns, ips, count_ptr)
+    if st != STATUS_OK { return empty }
+    return ips_to_cstr(ips, read[i32](count_ptr))
+}
+
+pub fn resolve_srv_with_servers(
+    name: usize,
+    server_list: usize,
+    timeout_ms: i64,
+    attempts: i64,
+    cancel: usize,
+    deadline_ns: u64,
+) -> usize {
+    let empty = unsafe { kova_core_empty_cstr() }
+    if name == 0 || server_list == 0 { return empty }
+    if unsafe { keel_default_reactor() } == 0 { return empty }
+    let cfg = unsafe { calloc(1, builtin.size_of[ResolvConfig]() as usize) }
+    if cfg == 0 { return empty }
+    defer { unsafe { free(cfg) } }
+    if parse_server_list_into_cfg(server_list, unsafe { strlen(server_list) }, cfg) <= 0 { return empty }
+    let tms: i32 = if timeout_ms > 0 && timeout_ms <= 60000 { builtin.lossy_to[i32](timeout_ms) } else { 2000 }
+    let att: i32 = if attempts > 0 && attempts <= 5 { builtin.lossy_to[i32](attempts) } else { 2 }
+    write[i32](cfg + 12, tms)
+    write[i32](cfg + 16, att)
+    return resolve_srv_with_cfg(name, unsafe { strlen(name) }, cfg, cancel, deadline_ns)
+}
+
+pub fn resolve_srv_system(name: usize, cancel: usize, deadline_ns: u64) -> usize {
+    let empty = unsafe { kova_core_empty_cstr() }
+    if name == 0 || unsafe { keel_default_reactor() } == 0 { return empty }
+    let cfg = unsafe { calloc(1, builtin.size_of[ResolvConfig]() as usize) }
+    if cfg == 0 { return empty }
+    defer { unsafe { free(cfg) } }
+    if parse_resolv_conf(cfg, cancel, deadline_ns) != 1 { return empty }
+    return resolve_srv_with_cfg(name, unsafe { strlen(name) }, cfg, cancel, deadline_ns)
+}

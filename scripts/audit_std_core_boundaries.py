@@ -497,8 +497,13 @@ def contract_violations(root: Path) -> list[Violation]:
         cleanup = set()
         reads = set()
         returns = {}
+        struct_fields = {}
         functions = []
         for _, _, masked in files:
+            for decl in re.finditer(r"\bstruct\s+(\w+)[^{]*\{", masked):
+                sbody = declaration_body(masked, decl.end())
+                for fname, ftype in re.findall(r"\b(\w+)\s*:\s*(\w+)\b", sbody):
+                    struct_fields[(decl[1], fname)] = ftype
             impls = []
             for impl in re.finditer(r"\bimpl(?:\[[^\]]*\])?\s+(\w+)\b[^{}]*\{", masked):
                 body = declaration_body(masked, impl.end())
@@ -539,11 +544,24 @@ def contract_violations(root: Path) -> list[Violation]:
                         elif suffix.startswith("("):
                             receivers[local] = returns.get((None, initializer))
                         elif suffix.startswith("."):
-                            receivers[local] = None  # Field projection
+                            proj = re.match(r"\.\s*(\w+)\b", suffix)
+                            base_ty = receivers.get(initializer)
+                            receivers[local] = struct_fields.get((base_ty, proj[1])) if (proj and base_ty) else None
                         else:
                             receivers[local] = receivers.get(initializer, initializer)
                 elif receiver in receivers:
-                    reads.add((receivers[receiver], field))
+                    cur_ty = receivers[receiver]
+                    if cur_ty:
+                        reads.add((cur_ty, field))
+                        cur_ty = struct_fields.get((cur_ty, field))
+                        pos = access.end()
+                        while cur_ty:
+                            nxt = re.match(r"\s*\.\s*(\w+)\b(?!\s*(?:=(?!=)|\())", body[pos:])
+                            if not nxt:
+                                break
+                            reads.add((cur_ty, nxt[1]))
+                            cur_ty = struct_fields.get((cur_ty, nxt[1]))
+                            pos += nxt.end()
 
         for path, source, masked in files:
             for decl in re.finditer(r"((?:@\w+(?:\([^)]*\))?\s+)*)(pub\s+)?struct\s+(\w+)[^{]*\{", masked):
@@ -553,6 +571,12 @@ def contract_violations(root: Path) -> list[Violation]:
                     for field in re.findall(r"\b(\w+)\s*:", body):
                         # LoadedConfig.value is decoded output for callers, not an input policy.
                         if (path, name, field) == ("x/config_core/config_core.kova", "LoadedConfig", "value"):
+                            continue
+                        # dns_parse_resolv_conf returns these decoded /etc/resolv.conf
+                        # fields to callers. They aren't resolver policy inputs.
+                        if (path, name) == ("std/net/dns.kova", "DnsResolvConfig") and field in {
+                            "nameservers", "search_domains", "ndots", "timeout_secs", "attempts",
+                        }:
                             continue
                         if (name, field) not in reads:
                             failures.append(Violation("LINT-STD-DEAD-POLICY",
@@ -674,12 +698,28 @@ def audit(root: Path, manifest_path: Path) -> dict:
                 )
             )
         compiler_imports = []
+        allowed_x_isa_prefixes = (
+            "compiler/direct_aarch64/",
+            "compiler/direct_x86_64/",
+            "compiler/direct_common/",
+            "compiler/ct_jit/",
+            "compiler/v2/backend/",
+        )
         for path in compiler_files:
+            rel_path = relative_posix(path, root)
             for imported in imported_packages(path):
                 if imported.startswith("x."):
+                    # In-repo `packages/kova_isa` (`x.isa`) is governed by
+                    # `audit_isa_boundaries.py` and `cmake/KovaIsaBootstrapSources.cmake`
+                    # (strictly closed 7-file L1 allowlist for Stage-1, zero circular
+                    # external repo dependency). Permit it only in direct ISA & CT-JIT modules.
+                    if (imported == "x.isa" or imported.startswith("x.isa.")) and rel_path.startswith(
+                        allowed_x_isa_prefixes
+                    ):
+                        continue
                     compiler_imports.append(
                         {
-                            "path": relative_posix(path, root),
+                            "path": rel_path,
                             "imported": imported,
                         }
                     )
@@ -687,7 +727,7 @@ def audit(root: Path, manifest_path: Path) -> dict:
                         Violation(
                             "compiler_x_import",
                             f"compiler imports {imported}; compiler -> external repo -> compiler is forbidden",
-                            path=relative_posix(path, root),
+                            path=rel_path,
                             imported=imported,
                         )
                     )

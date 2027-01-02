@@ -1,0 +1,214 @@
+//! Kova 0.5.3 Compiler v2 — VK-01: Shared Binary Cursor & Slice Bounds Kernel.
+//! Pure, allocation-free, non-suspending checked cursor arithmetic used by
+//! KQEX v2, CBPIR, AG2, and CTJ2 binary codecs.
+package kova.v2.verify_cores.cursor_bounds
+
+@invariant(self.pos <= self.limit)
+pub struct Cursor {
+    pub pos: u64,
+    pub limit: u64,
+}
+
+pub struct CursorStep {
+    pub ok: bool,
+    pub next: u64,
+}
+
+pub struct SubsliceRange {
+    pub ok: bool,
+    pub start: u64,
+    pub len: u64,
+    pub end: u64,
+}
+
+@spec
+fn is_pow2(a: u64) -> bool {
+    return a > 0 && (a & (a - 1)) == 0
+}
+
+@spec
+fn fits_table_pow2(pos: u64, limit: u64, count: u64, shift: u64) -> bool {
+    return pos <= limit && shift <= 6 && count <= ((limit - pos) >> shift)
+}
+
+@spec
+fn fits_subslice(pos: u64, limit: u64, offset: u64, len: u64) -> bool {
+    return pos <= limit && offset <= limit - pos && len <= (limit - pos) - offset
+}
+
+@spec
+fn pow2_pad(pos: u64, alignment: u64) -> u64 {
+    if alignment == 0 {
+        return 0
+    }
+    let rem = pos & (alignment - 1)
+    return if rem == 0 { 0u64 } else { alignment - rem }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result.pos == 0 && result.limit == limit)
+pub fn cursor_new(limit: u64) -> Cursor {
+    return Cursor { pos: 0, limit: limit }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(c.pos <= c.limit)
+@ensures(result == c.limit - c.pos)
+pub fn remaining(c: Cursor) -> u64 {
+    return c.limit - c.pos
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(c.pos <= c.limit)
+@ensures(result == (c.pos == c.limit))
+pub fn at_end(c: Cursor) -> bool {
+    return c.pos == c.limit
+}
+
+/// Checked advance by raw byte count with exact acceptance equivalence.
+@pure
+@no_alloc
+@no_suspend
+@requires(c.pos <= c.limit)
+@ensures(result.ok == (bytes <= c.limit - c.pos))
+@ensures(result.ok || result.next == c.pos)
+@ensures(!result.ok || (result.next >= c.pos && result.next - c.pos == bytes && result.next <= c.limit))
+pub fn take_bytes(c: Cursor, bytes: u64) -> CursorStep {
+    let room = c.limit - c.pos
+    if bytes > room {
+        return CursorStep { ok: false, next: c.pos }
+    }
+    return CursorStep { ok: true, next: c.pos + bytes }
+}
+
+/// Checked table take for power-of-two element widths `1..=64` bytes (`shift` in `0..=6`).
+/// Proves EXACT bidirectional acceptance equivalence against `(limit - pos) / (1 << shift)`
+/// cleanly in Z3 `QF_BV` with zero overflow.
+@pure
+@no_alloc
+@no_suspend
+@requires(c.pos <= c.limit)
+@ensures(result.ok == fits_table_pow2(c.pos, c.limit, count, shift))
+@ensures(result.ok == (shift <= 6 && count <= (c.limit - c.pos) / (1u64 << shift)))
+@ensures(result.ok || result.next == c.pos)
+@ensures(!result.ok || shift <= 6)
+@ensures(!result.ok || result.next >= c.pos)
+@ensures(!result.ok || result.next <= c.limit)
+@ensures(!result.ok || result.next - c.pos == (count << shift))
+pub fn take_pow2(c: Cursor, count: u64, shift: u64) -> CursorStep {
+    if shift > 6 {
+        return CursorStep { ok: false, next: c.pos }
+    }
+    let room = c.limit - c.pos
+    if count > (room >> shift) {
+        return CursorStep { ok: false, next: c.pos }
+    }
+    let bytes = count << shift
+    return CursorStep { ok: true, next: c.pos + bytes }
+}
+
+/// Checked table take for arbitrary `u64` element widths (e.g. 80-byte KSYS1 entries).
+/// Uses widening `u128` multiply + room check; proves exact bounds safety and
+/// `next == pos + count * width` on acceptance.
+@pure
+@no_alloc
+@no_suspend
+@requires(c.pos <= c.limit)
+@ensures(result.ok || result.next == c.pos)
+@ensures(!result.ok || width > 0)
+@ensures(!result.ok || result.next >= c.pos)
+@ensures(!result.ok || result.next <= c.limit)
+@ensures(!result.ok || result.next == c.pos + count * width)
+pub fn take(c: Cursor, count: u64, width: u64) -> CursorStep {
+    if width == 0 {
+        return CursorStep { ok: false, next: c.pos }
+    }
+    let bytes128 = (count as u128) * (width as u128)
+    let room = c.limit - c.pos
+    if bytes128 > (room as u128) {
+        return CursorStep { ok: false, next: c.pos }
+    }
+    let bytes = bytes128 as u64
+    return CursorStep { ok: true, next: c.pos + bytes }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(c.pos <= c.limit)
+@ensures(result.ok == (n <= c.limit - c.pos))
+@ensures(result.ok || result.next == c.pos)
+@ensures(!result.ok || (result.next >= c.pos && result.next - c.pos == n && result.next <= c.limit))
+pub fn advance(c: Cursor, n: u64) -> CursorStep {
+    return take_bytes(c, n)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(c.pos <= c.limit)
+@ensures(result.ok == fits_subslice(c.pos, c.limit, offset, len))
+@ensures(result.ok || (result.start == c.pos && result.len == 0 && result.end == c.pos))
+@ensures(!result.ok || (result.start >= c.pos && result.start - c.pos == offset))
+@ensures(!result.ok || result.len == len)
+@ensures(!result.ok || (result.end >= result.start && result.end - result.start == len))
+@ensures(!result.ok || result.end <= c.limit)
+pub fn subslice(c: Cursor, offset: u64, len: u64) -> SubsliceRange {
+    let room = c.limit - c.pos
+    if offset > room || len > room - offset {
+        return SubsliceRange { ok: false, start: c.pos, len: 0, end: c.pos }
+    }
+    let start = c.pos + offset
+    let end = start + len
+    return SubsliceRange { ok: true, start: start, len: len, end: end }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(c.pos <= c.limit)
+@ensures(result.ok == (is_pow2(alignment) && pow2_pad(c.pos, alignment) <= c.limit - c.pos))
+@ensures(result.ok || result.next == c.pos)
+@ensures(!result.ok || is_pow2(alignment))
+@ensures(!result.ok || result.next >= c.pos)
+@ensures(!result.ok || result.next <= c.limit)
+@ensures(!result.ok || result.next - c.pos < alignment)
+@ensures(!result.ok || result.next % alignment == 0)
+pub fn align_pow2(c: Cursor, alignment: u64) -> CursorStep {
+    if alignment == 0 || (alignment & (alignment - 1)) != 0 {
+        return CursorStep { ok: false, next: c.pos }
+    }
+    let rem = c.pos & (alignment - 1)
+    let pad = if rem == 0 { 0u64 } else { alignment - rem }
+    let room = c.limit - c.pos
+    if pad > room {
+        return CursorStep { ok: false, next: c.pos }
+    }
+    return CursorStep { ok: true, next: c.pos + pad }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(c.pos <= c.limit)
+@ensures(result.ok == (pow2_pad(c.pos, 8) <= c.limit - c.pos))
+@ensures(result.ok || result.next == c.pos)
+@ensures(!result.ok || result.next >= c.pos)
+@ensures(!result.ok || result.next <= c.limit)
+@ensures(!result.ok || result.next - c.pos < 8)
+@ensures(!result.ok || result.next % 8 == 0)
+pub fn align8(c: Cursor) -> CursorStep {
+    let rem = c.pos & 7
+    let pad = if rem == 0 { 0u64 } else { 8u64 - rem }
+    let room = c.limit - c.pos
+    if pad > room {
+        return CursorStep { ok: false, next: c.pos }
+    }
+    return CursorStep { ok: true, next: c.pos + pad }
+}

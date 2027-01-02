@@ -11,6 +11,36 @@
 extern "C" {
 #endif
 
+/* A pool has one allocating worker. Returned records and the final pool
+ * reference may come from any worker. The cleanup reserve is disjoint. */
+typedef struct kova_completion_pool kova_completion_pool_t;
+typedef struct kova_io_completion kova_io_completion_t;
+kova_completion_pool_t *kova_completion_pool_create(uint16_t worker, uint32_t cleanup_lanes);
+void kova_completion_pool_destroy(kova_completion_pool_t *pool);
+kova_io_completion_t *kova_completion_alloc(kova_completion_pool_t *pool, uint64_t slot_gen,
+                                             uint64_t wait_gen, bool cleanup);
+void completion_retain(kova_io_completion_t *c);
+void completion_release(kova_io_completion_t *c);
+bool kova_completion_read(kova_io_completion_t *c, int32_t *status, int64_t *result);
+void kova_completion_detach(kova_io_completion_t *c);
+
+/* Install before exposing a producer. Ownership of the target and scheduler
+ * leases transfers to the binding. validate checks slot, incarnation and
+ * attachment. drop clears that attachment and releases both leases.
+ * Keep this table live through drop. Each successful pin needs an unpin
+ * before releasing the reference that covers it. */
+typedef struct {
+    bool (*validate)(kova_io_completion_t *, void *);
+    void (*drop)(kova_io_completion_t *, void *);
+    /* Null selects the 48-bit ctrl protocol. Gated schedulers provide
+     * their own validation and delivery under the scheduler gate. */
+    bool (*deliver)(kova_io_completion_t *, void *);
+} kova_completion_binding_t;
+void kova_completion_bind(kova_io_completion_t *c, void *task, void *scheduler,
+                          uint32_t slot, const kova_completion_binding_t *binding);
+void *kova_completion_pin(kova_io_completion_t *c);
+void kova_completion_unpin(kova_io_completion_t *c);
+
 int64_t keel_stdio_transfer(int32_t stream, uintptr_t address, int64_t length);
 
 typedef enum {
@@ -102,6 +132,13 @@ bool keel_io_sim_post_cqe(keel_io_loop_t* loop, uint64_t id, keel_io_result_t re
 typedef struct keel_reactor keel_reactor_t;
 enum { KEEL_REACTOR_READ = 1, KEEL_REACTOR_WRITE = 2 };
 
+/* A non-null handle retains the supplied record. The caller keeps its
+ * original reference. Release closes delivery without waiting for a driver.
+ * A null handle returns an immediate status and leaves the record untouched. */
+int32_t kova_reactor_wait_fd_completion(void *reactor, int64_t fd, uint32_t events,
+    void *cancel, uint64_t deadline_ns, kova_io_completion_t *c, void **out);
+int32_t kova_reactor_sleep_completion(void *reactor, uint64_t ns, void *cancel,
+    kova_io_completion_t *c, void **out);
 keel_reactor_t* keel_reactor_create(void);
 /* Closes admission, wakes existing waits with CLOSED, and joins the driver.
  * The owner must exclude new API calls while destroying the reactor. */
@@ -173,8 +210,22 @@ typedef int64_t (*keel_blocking_fn_t)(void* arg);
 typedef struct keel_offload_pool keel_offload_pool_t;
 
 /* Capacity counts queued jobs, in addition to the running jobs. Both
- * dimensions must be nonzero. */
+ * dimensions must be nonzero. Admission waits default to min(capacity,
+ * 1024), pending storage to 64 MiB and time in either queue to 100 ms.
+ * The explicit constructor accepts the internal kova_offload_limits_t. */
+keel_offload_pool_t* kova_offload_pool_create_with_limits(const void *limits);
 keel_offload_pool_t* keel_offload_pool_create(size_t workers, size_t capacity);
+/* Success transfers arg to the job. drop_input runs after the last worker
+ * access. Poll with a result destination to take a successful owned result,
+ * otherwise drop_result handles it on retirement. Release once per success.
+ * The caller retains its original completion reference. */
+int32_t kova_offload_submit_sized(keel_offload_pool_t *pool, keel_blocking_fn_t fn,
+    void *arg, void *cancel, bool wait_admission, uint64_t bytes, uint64_t deadline_ns,
+    void (*drop_input)(void *), void (*drop_result)(int64_t),
+    kova_io_completion_t *completion, void **out_job);
+bool kova_offload_poll_async(void *job, int32_t *status, int64_t *result);
+bool kova_offload_cancel_async(void *job);
+void kova_offload_release_async(void *job);
 /* Close admission and drain accepted work. Exclude new API calls during
  * destruction and call from outside the pool and its waiting tasks. */
 void keel_offload_pool_destroy(keel_offload_pool_t* pool);

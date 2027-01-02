@@ -1,0 +1,40 @@
+// Single-consumer half of the intrusive queue in rt_sched_mail.h.
+// Links point at the atomic mail_next word, including the permanent stub.
+package rt.sched.mail
+
+import rt.atomic.{atomic_load_usize, atomic_store_usize, atomic_exchange_usize}
+
+const EMPTY: usize = 0
+const GAP: usize = 1
+
+@export("kova_mail_consume")
+@no_alloc
+@no_suspend
+fn consume(head_ptr: *mut void, cursor: *mut usize, stub_ptr: *mut void) -> usize {
+    let head = builtin.addr(head_ptr)
+    let stub = builtin.addr(stub_ptr)
+    let mut tail = unsafe { *cursor }
+    let mut next = atomic_load_usize(tail, .Acquire)
+    if tail == stub {
+        if next == 0 {
+            return if atomic_load_usize(head, .Acquire) == stub { EMPTY } else { GAP }
+        }
+        tail = next
+        unsafe { *cursor = tail }
+        next = atomic_load_usize(tail, .Acquire)
+    }
+    if next == 0 {
+        if atomic_load_usize(head, .Acquire) != tail { return GAP }
+        // Append the stub through the producer protocol. A concurrent
+        // producer can still win the exchange and pause before linking.
+        atomic_store_usize(stub, 0, .Relaxed)
+        let prev = atomic_exchange_usize(head, stub)
+        atomic_store_usize(prev, stub, .Release)
+        next = atomic_load_usize(tail, .Acquire)
+        if next == 0 { return GAP }
+    }
+    // Observing the successor retires the last possible writer to tail.
+    unsafe { *cursor = next }
+    atomic_store_usize(tail, 0, .Relaxed)
+    return tail
+}

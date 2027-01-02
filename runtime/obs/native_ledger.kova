@@ -4,9 +4,9 @@ package rt.obs.native_ledger
 import rt.atomic.{atomic_load_u64, atomic_store_u64}
 import rt.obs.native_event_ring.{EXPIRES, PLAN_COUNT, PROJECTION, PLAN, WORKERS, WORKER_BYTES,
     WORKER_COUNT, RING_CAPACITY, READ_DONE,
-    native_copy, native_now, active_site, publish_site, worker_count, worker_address, workers_quiescent,
-    worker_exhausted, worker_page_units, set_worker_page_units, reset_worker, ring_drops, read_native_ring}
-import rt.obs.pred_vm.{NativePredInsn, verify_native_plan}
+    native_copy, native_now, lease_site, active_lease, active_site, publish_lease, clear_lease, worker_count, worker_address, workers_quiescent,
+    worker_exhausted, worker_page_units, set_worker_page_units, reset_worker, ring_coverage, ring_drops, read_native_ring}
+import rt.obs.pred_vm.{native_plan_units}
 import rt.obs.wire.{LEASE_FRESH, LEASE_REPLAYED}
 
 // Native state offsets are asserted beside the PAL allocation in rt_obs_stub.c.
@@ -30,6 +30,12 @@ const USED_KEYS: i64 = 236
 const KEYS: i64 = 760
 const RING_BYTES: i64 = 25336
 const RINGS_LIVE: i64 = 25344
+const COVERAGE_EPOCH: i64 = 25368
+const COVERAGE_GENERATION: i64 = 25376
+const COVERAGE_CURSOR: i64 = 25384
+const COVERAGE_NEXT: i64 = 25392
+const COVERAGE_LEASE: i64 = 25396
+const COVERAGE_SITE: i64 = 25400
 const CONFIG_BYTES: usize = 176
 const POOL_LIMIT: u64 = 8 * 1024 * 1024
 
@@ -158,7 +164,7 @@ fn reclaim_retired_rings(stub: i64) -> void {
 }
 
 fn trip(stub: i64, now: u64) -> void {
-    publish_site(stub, 0)
+    clear_lease(stub)
     let generation = builtin.lossy_to[usize](stub + DISABLED_GEN)
     atomic_store_u64(generation, atomic_load_u64(generation, .Relaxed) + 1, .Relaxed)
     write_u32(stub + BREAKER, OPEN)
@@ -166,9 +172,10 @@ fn trip(stub: i64, now: u64) -> void {
     write_u64(stub + PROBE_UNTIL, 0)
 }
 
-pub fn native_health(stub: i64, mut pressure: u32) -> u32 {
+pub fn native_health(stub: i64, initial_pressure: u32) -> u32 {
+    let mut pressure = initial_pressure
     let now = native_now(stub)
-    if active_site(stub) != 0 && now >= read_u64(stub + EXPIRES) { publish_site(stub, 0) }
+    if active_site(stub) != 0 && now >= read_u64(stub + EXPIRES) { clear_lease(stub) }
     let soft = read_u32(stub + SOFT_PRESSURE)
     let hard = read_u32(stub + HARD_PRESSURE)
     let probe_until = read_u64(stub + PROBE_UNTIL)
@@ -188,10 +195,10 @@ pub fn native_health(stub: i64, mut pressure: u32) -> u32 {
     } else if probe_exhausted || pressure >= hard || (pressure >= soft && state != CLOSED) {
         trip(stub, now)
     } else if pressure >= soft {
-        publish_site(stub, 0)
+        clear_lease(stub)
         write_u32(stub + BREAKER, DEGRADED)
     } else if state == DEGRADED || (probe_until != 0 && now >= probe_until) {
-        publish_site(stub, 0)
+        clear_lease(stub)
         write_u64(stub + PROBE_UNTIL, 0)
         write_u32(stub + BREAKER, CLOSED)
     }
@@ -220,7 +227,18 @@ fn open_lease(stub: i64, body: i64, input: u32, out: i64, now: u64) -> NativeRes
     if now == MAX_U64 { return status(UNAVAILABLE) }
     if input < OPEN_PREFIX { return status(BAD_REQUEST) }
     let count = read_u32(body + 92)
-    if count > 32 || input != OPEN_PREFIX + count * 16 { return status(BAD_REQUEST) }
+    if count == 0 || count > 32 { return status(BAD_REQUEST) }
+    let legacy = OPEN_PREFIX + count*16
+    if input != legacy && input != legacy+64 { return status(BAD_REQUEST) }
+    let site = read_u32(body + 88)
+    if site == 0 || site > SITE_COUNT { return status(BAD_REQUEST) }
+    let anchor = unsafe { keel_obs_pal_sites() } + builtin.to[i64](site - 1) * 8
+    let allowed = builtin.to[u64](unsafe { ptr_load[u8](anchor, 6) })
+    let sensitive = builtin.to[u64](unsafe { ptr_load[u8](anchor, 7) })
+    let descriptor = if input == legacy { 0 } else { body+96 }
+    let source_plan = if input == legacy { body+96 } else { body+160 }
+    let units = native_plan_units(source_plan,count,site,allowed,sensitive,descriptor,stub)
+    if units == 0 { return status(BAD_REQUEST) }
 
     let active = active_site(stub)
     let used = read_u32(stub + USED_KEYS)
@@ -241,18 +259,11 @@ fn open_lease(stub: i64, body: i64, input: u32, out: i64, now: u64) -> NativeRes
         (!probe && now < read_u64(stub + NEXT_ADMIT)) || used == MAX_KEYS {
         return status(DENIED)
     }
-    let site = read_u32(body + 88)
     let ttl = read_u64(body + 80)
     let probe_window = read_u64(stub + PROBE_WINDOW)
-    if site == 0 || site > SITE_COUNT || ttl == 0 || ttl > read_u64(stub + MAX_TTL) || (probe && ttl < probe_window) {
+    if ttl == 0 || ttl > read_u64(stub + MAX_TTL) || (probe && ttl < probe_window) {
         return status(BAD_REQUEST)
     }
-    let sites = unsafe { keel_obs_pal_sites() }
-    let anchor = sites + builtin.to[i64](site - 1) * 8
-    let allowed = builtin.to[u64](unsafe { ptr_load[u8](anchor, 6) })
-    let sensitive = builtin.to[u64](unsafe { ptr_load[u8](anchor, 7) })
-    let source_plan = body + builtin.to[i64](OPEN_PREFIX)
-    if !verify_native_plan(ptr.from_addr[*const NativePredInsn](builtin.lossy_to[usize](source_plan)), count, allowed, sensitive) { return status(BAD_REQUEST) }
     if !workers_quiescent(stub) { return status(UNAVAILABLE) }
     if read_u32(stub + RINGS_LIVE) == 0 {
         if !unsafe { keel_obs_pal_warm(stub) } { return status(UNAVAILABLE) }
@@ -265,10 +276,11 @@ fn open_lease(stub: i64, body: i64, input: u32, out: i64, now: u64) -> NativeRes
     for i in 0..builtin.to[i64](worker_count(stub)) {
         let attempts = if !probe { attempt_budget } else if i == 0 { probe_budget / 2 } else { 0 as u32 }
         let pages = if !probe { page_budget } else if i == 0 { probe_budget - attempts } else { 0 as u32 }
-        reset_worker(worker_address(stub, builtin.lossy_to[u32](i)), attempts, pages)
+        reset_worker(worker_address(stub, builtin.lossy_to[u32](i)), attempts, pages, units)
     }
 
-    write_u32(stub + PROJECTION, builtin.truncate[u32](allowed & ~sensitive))
+    let projection = if descriptor != 0 { read_u64(descriptor+40) } else { allowed & ~sensitive }
+    write_u32(stub + PROJECTION, builtin.truncate[u32](projection))
     write_u32(stub + PLAN_COUNT, count)
     native_copy(stub + PLAN, source_plan, builtin.to[usize](count) * 16)
     let expires = native_deadline(now, if probe { probe_window } else { ttl })
@@ -281,7 +293,7 @@ fn open_lease(stub: i64, body: i64, input: u32, out: i64, now: u64) -> NativeRes
     write_u64(entry + 16, expires)
     let lease = used + 1
     write_u32(stub + USED_KEYS, lease)
-    publish_site(stub, site)
+    publish_lease(stub, lease, site)
     lease_response(body, out, lease, expires)
     return NativeResponse { status: OBS_OK, admission: LEASE_FRESH }
 }
@@ -325,7 +337,8 @@ fn auth_matches(body: i64, stub: i64) -> bool {
 }
 
 fn matches_active_lease(stub: i64, body: i64) -> bool {
-    return active_site(stub) != 0 && read_u64(body + 64) == builtin.to[u64](read_u32(stub + USED_KEYS))
+    let current = active_lease(stub)
+    return current != 0 && (current >> 32) == read_u64(body + 64)
 }
 
 fn snapshot(stub: i64, opcode: u16, body: i64, input: u32, out: i64) -> u32 {
@@ -352,7 +365,7 @@ fn snapshot(stub: i64, opcode: u16, body: i64, input: u32, out: i64) -> u32 {
     let result = call_snapshot(stub, opcode, id, generation, body, out)
     if native_now(stub) < read_u64(stub + EXPIRES) { return result }
     write_u32(out, 0)
-    publish_site(stub, 0)
+    clear_lease(stub)
     return EXPIRED
 }
 
@@ -372,9 +385,10 @@ pub fn native_request(stub: i64, opcode: u16, body: i64, out: i64) -> NativeResp
     if !auth_matches(body, stub) { return status(DENIED) }
 
     let now = native_now(stub)
-    if now >= read_u64(stub + EXPIRES) && active_site(stub) != 0 { publish_site(stub, 0) }
+    if now >= read_u64(stub + EXPIRES) && active_site(stub) != 0 { clear_lease(stub) }
     reclaim_retired_rings(stub)
     if opcode == OVERVIEW {
+        if input == 96 { return status(coverage_page(stub,body,out)) }
         if input != AUTH_BYTES { return status(BAD_REQUEST) }
         let state = read_u32(stub + BREAKER)
         if read_u64(stub + SNAPSHOT_CALLBACK) != 0 && state == CLOSED && now >= read_u64(stub + NEXT_SNAPSHOT) {
@@ -401,7 +415,60 @@ pub fn native_request(stub: i64, opcode: u16, body: i64, out: i64) -> NativeResp
     if !matches_active_lease(stub, body) { return status(EXPIRED) }
     if opcode == POLL_RING { return status(poll_ring(stub, body, input, out)) }
     if read_u32(stub + BREAKER) == HALF_OPEN { trip(stub, now) }
-    else { publish_site(stub, 0) }
+    else { clear_lease(stub) }
     reclaim_retired_rings(stub)
     return status(OBS_OK)
+}
+
+// A single in-progress scan per authenticated controller. Cursor and epoch
+// checks happen before updating state or overwriting the in-place request.
+fn coverage_page(stub: i64, body: i64, out: i64) -> u32 {
+    let magic = read_u32(body+64)
+    let epoch = read_u64(body+72)
+    let first = read_u32(body+80)
+    let requested = read_u32(body+84)
+    let cursor = read_u64(body+88)
+    let total = worker_count(stub)
+    let lease = read_u32(stub+USED_KEYS)
+    let current = active_lease(stub)
+    let site = lease_site(current)
+    if read_u32(body+68) != 1 || epoch == 0 || first >= total || requested == 0 || requested > 16 {
+        return BAD_REQUEST
+    }
+    let mut generation = read_u64(stub+COVERAGE_GENERATION)
+    if magic == 0x33564f43 {
+        if first != 0 || cursor != 0 { return BAD_REQUEST }
+        if epoch <= read_u64(stub+COVERAGE_EPOCH) || generation >= 0xffffffff { return EXPIRED }
+        generation += 1
+        write_u64(stub+COVERAGE_EPOCH,epoch)
+        write_u64(stub+COVERAGE_GENERATION,generation)
+        write_u32(stub+COVERAGE_LEASE,lease)
+        write_u32(stub+COVERAGE_SITE,site)
+    } else if magic == 0x33474150 {
+        if first == 0 || cursor == 0 { return BAD_REQUEST }
+        if epoch != read_u64(stub+COVERAGE_EPOCH) || first != read_u32(stub+COVERAGE_NEXT) ||
+           cursor != read_u64(stub+COVERAGE_CURSOR) || lease != read_u32(stub+COVERAGE_LEASE) ||
+           site != read_u32(stub+COVERAGE_SITE) { return EXPIRED }
+    } else { return BAD_REQUEST }
+
+    let count = if requested > total-first { total-first } else { requested }
+    let next = first+count
+    let token: u64 = if next < total { (generation << 32) | builtin.to[u64](next) } else { 0 }
+    let mut partial = next < total
+    for i in 0..builtin.to[i64](count) {
+        let id = first+builtin.lossy_to[u32](i)
+        if !ring_coverage(worker_address(stub,id),body+40+32*i,id,lease,site != 0) { partial = true }
+    }
+    if active_lease(stub) != current { return EXPIRED }
+    write_u64(stub+COVERAGE_CURSOR,token)
+    write_u32(stub+COVERAGE_NEXT,next)
+    write_u32(body,magic)
+    write_u32(body+4,if partial { 65537 } else { 1 })
+    write_u64(body+8,epoch)
+    write_u64(body+16,generation)
+    write_u64(body+24,token)
+    write_u32(body+32,total)
+    write_u32(body+36,count)
+    write_u32(out,40+32*count)
+    return if partial { PARTIAL } else { OBS_OK }
 }

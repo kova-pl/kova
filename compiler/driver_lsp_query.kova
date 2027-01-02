@@ -12,14 +12,21 @@ import kova_syntax_decl
 import kova_hir_pool
 import kova_hir_model
 import kova_hir_borrow
+import kova_hir_lower
 import kova_query_model
 import kova_query_graph
 import kova_query_scan
 import kova_query_dag
 import stage1.diagnostics.repair
+import stage1.v2.diag.diagnostics.{
+    DiagnosticBag, DiagnosticCode, DiagFact, LocalCollector,
+    FAM_SYNTAX, FAM_RESOLVE, FAM_TYPE, FAM_OWNERSHIP, FAM_EFFECT, FAM_INTERNAL,
+    PHASE_PARSE, PHASE_RESOLVE, PHASE_TYPECHECK,
+    SEV_ERROR, SEV_WARNING,
+}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import std.text.{copy_string, byte_at, byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
+import std.text.{copy_string, byte_at, byte_len, byte_slice, find_byte_offset, starts_with, ends_with, contains, trim_ascii, to_lower}
 import std.fmt.{fmt_i64}
 
 // ── Public LSP Query Result Models ────────────────────────────────────────────
@@ -136,10 +143,6 @@ impl LspQuerySnapshot {
     }
 
     pub fn destroy(self) -> void {
-        self.symbols.destroy()
-        self.references.destroy()
-        self.imports.destroy()
-        self.diagnostics.destroy()
     }
 }
 
@@ -212,20 +215,8 @@ impl LspQueryEngine {
         i = 0
         while i < self.file_metas.len() {
             let fmeta = self.file_metas.index_get(i)
-            fmeta.imports.destroy()
-            fmeta.resolved_import_paths.destroy()
-            fmeta.unresolved_imports.destroy()
             i += 1
         }
-        self.file_streams.destroy()
-        self.file_metas.destroy()
-        self.open_errors.destroy()
-        self.import_errors.destroy()
-        self.graph_dirty.destroy()
-        self.diag_sync_dirty.destroy()
-        self.last_metrics_box.destroy()
-        self.pkg_in_cycle.destroy()
-        self.pkg_cycle_msg.destroy()
         self.db.destroy()
     }
 
@@ -261,6 +252,7 @@ impl LspQueryEngine {
 
     pub fn affected_paths_for(self, path: String) -> Option[DomainVec[String]] {
         if self.is_graph_dirty() || self.is_diag_sync_dirty() || str_eq(path, "") { return None }
+        let path = scan_normalize_path(path)
         let Some(fid) = self.db.file_by_path.get(path) else { return None }
         let fidx = qdb_i64(fid)
         if fidx < 0 || fidx >= self.file_metas.len() { return None }
@@ -324,6 +316,7 @@ impl LspQueryEngine {
     }
 
     pub fn file_text(self, path: String) -> String {
+        let path = scan_normalize_path(path)
         if let Some(fid) = self.db.file_by_path.get(path) {
             let idx = qdb_i64(fid)
             if idx >= 0 && idx < self.file_metas.len() && self.file_metas.index_get(idx).active {
@@ -334,6 +327,7 @@ impl LspQueryEngine {
     }
 
     pub fn uri_for_path(self, path: String) -> String {
+        let path = scan_normalize_path(path)
         if let Some(fid) = self.db.file_by_path.get(path) {
             let idx = qdb_i64(fid)
             if idx >= 0 && idx < self.file_metas.len() {
@@ -408,6 +402,7 @@ impl LspQueryEngine {
 
     pub fn did_open(self, path: String, uri: String, version: i64, text: String) -> void {
         if str_eq(path, "") { return }
+        let path = scan_normalize_path(path)
         let had = self.db.file_by_path.contains(path)
         let fid = self.db.try_register_file(path, text, 0, -1) catch msg {
             let _old = self.open_errors.insert(path, msg)
@@ -425,6 +420,7 @@ impl LspQueryEngine {
 
     pub fn did_change(self, path: String, version: i64, text: String) -> bool {
         if str_eq(path, "") { return false }
+        let path = scan_normalize_path(path)
         let Some(fid) = self.db.file_by_path.get(path) else {
             self.did_open(path, "", version, text)
             return true
@@ -449,6 +445,7 @@ impl LspQueryEngine {
 
     pub fn did_save(self, path: String, opt_text: Option[String]) -> void {
         if str_eq(path, "") { return }
+        let path = scan_normalize_path(path)
         if let Some(text) = opt_text {
             let mut version: i64 = 0
             if let Some(fid) = self.db.file_by_path.get(path) {
@@ -469,8 +466,9 @@ impl LspQueryEngine {
     }
 
     pub fn did_close(self, path: String) -> void {
-        let _prior = self.open_errors.remove(path)
         if str_eq(path, "") { return }
+        let path = scan_normalize_path(path)
+        let _prior = self.open_errors.remove(path)
         let Some(fid) = self.db.file_by_path.get(path) else { return }
         let idx = qdb_i64(fid)
         if idx < 0 || idx >= self.file_metas.len() { return }
@@ -502,10 +500,9 @@ impl LspQueryEngine {
                          versions: DomainVec[i64], texts: DomainVec[String]) -> void {
         self.open_errors.clear()
         let present = DomainMap[String, bool].with_capacity(paths.len() + 4)
-        defer present.destroy()
         let mut i: i64 = 0
         while i < paths.len() {
-            let p = paths.index_get(i)
+            let p = scan_normalize_path(paths.index_get(i))
             let u = uris.index_get(i)
             let v = versions.index_get(i)
             let t = texts.index_get(i)
@@ -528,7 +525,7 @@ impl LspQueryEngine {
         while i < self.file_metas.len() {
             let fmeta = self.file_metas.index_get(i)
             if fmeta.is_open {
-                let fpath = self.db.files.index_get(i).path
+                let fpath = scan_normalize_path(self.db.files.index_get(i).path)
                 if !present.contains(fpath) {
                     self.did_close(fpath)
                 }
@@ -556,25 +553,62 @@ impl LspQueryEngine {
         return st
     }
 
+    fn try_load_disk_candidate(self, cand: String, norm_from: String) -> Result[Option[u32], String] {
+        if !lspq_disk_file_exists(cand) { return Ok(None) }
+        let mut norm_cand = lsp_normalized(cand)
+        if str_eq(norm_cand, "") {
+            norm_cand = scan_normalize_path(cand)
+        }
+        if !str_eq(norm_from, "") && str_eq(norm_cand, norm_from) {
+            return Ok(None)
+        }
+        if let Some(existing_fid) = self.db.file_by_path.get(norm_cand) {
+            let eidx = qdb_i64(existing_fid)
+            if eidx >= 0 && eidx < self.file_metas.len() {
+                let em = self.file_metas.index_get(eidx)
+                if em.is_open || em.active {
+                    return Ok(Some(existing_fid))
+                }
+            }
+        }
+        let text = unsafe { keel_read_file(cand) }
+        // Preserve F5: propagate try_register_file error instead of infallible sentinel 0xffffffff.
+        let fid = self.db.try_register_file(norm_cand, text, 0, -1)?
+        self.ensure_slot_capacity(fid, norm_cand, "", 0, false)
+        let _hc = self.refresh_file_header(fid, norm_cand, text)
+        return Ok(Some(fid))
+    }
+
     fn try_load_disk_import(self, from_path: String, imp_name: String) -> Result[Option[u32], String] {
         let dir = host_path_dirname(from_path)
-        let rel = lspq_dotted_to_relpath(imp_name)
-        let leaf = lspq_last_segment(imp_name)
-        let c0 = host_path_join(dir, rel + ".kova")
-        let c1 = host_path_join(dir, leaf + ".kova")
-        let c2 = host_path_join(host_path_join(dir, rel), leaf + ".kova")
-        let candidates: [3]String = [c0, c1, c2]
-        let mut i: i64 = 0
-        while i < 3 {
-            let cand = candidates[i]
-            if lspq_disk_file_exists(cand) {
-                let text = unsafe { keel_read_file(cand) }
-                let fid = self.db.try_register_file(cand, text, 0, -1)?
-                self.ensure_slot_capacity(fid, cand, "", 0, false)
-                let _hc = self.refresh_file_header(fid, cand, text)
+        let mut norm_from = lsp_normalized(from_path)
+        if str_eq(norm_from, "") {
+            norm_from = scan_normalize_path(from_path)
+        }
+        // Pass 1: longest-prefix full relative paths (dir/<rel>.kova and dir/<rel>/<leaf>.kova).
+        let mut cur = imp_name
+        while !str_eq(cur, "") {
+            let rel = lspq_dotted_to_relpath(cur)
+            let leaf = lspq_last_segment(cur)
+            let c0 = host_path_join(dir, rel + ".kova")
+            if let Some(fid) = self.try_load_disk_candidate(c0, norm_from)? {
                 return Ok(Some(fid))
             }
-            i += 1
+            let c2 = host_path_join(host_path_join(dir, rel), leaf + ".kova")
+            if let Some(fid) = self.try_load_disk_candidate(c2, norm_from)? {
+                return Ok(Some(fid))
+            }
+            cur = lspq_strip_last_dot_segment(cur)
+        }
+        // Pass 2: bare leaf fallback (dir/<leaf>.kova) only if no full relative path matched.
+        cur = imp_name
+        while !str_eq(cur, "") {
+            let leaf = lspq_last_segment(cur)
+            let c1 = host_path_join(dir, leaf + ".kova")
+            if let Some(fid) = self.try_load_disk_candidate(c1, norm_from)? {
+                return Ok(Some(fid))
+            }
+            cur = lspq_strip_last_dot_segment(cur)
         }
         return Ok(None)
     }
@@ -605,18 +639,15 @@ impl LspQueryEngine {
 
         // Step 2: Group active files by pkg_name (deterministic order)
         let pkg_names = DomainVec[String].with_capacity(16)
-        defer pkg_names.destroy()
         let pkg_idx_map = DomainMap[String, i64].with_capacity(16)
-        defer pkg_idx_map.destroy()
         let pkg_files = DomainVec[DomainVec[u32]].with_capacity(16)
         defer {
             let mut k: i64 = 0
-            while k < pkg_files.len() { pkg_files.index_get(k).destroy(); k += 1 }
-            pkg_files.destroy()
+            while k < pkg_files.len() { pkg_files.index_get(k).drop(); k += 1 }
+            pkg_files.drop()
         }
         // Also map file stem -> pkg_name for single-file sibling imports (`import helper`)
         let stem_to_pkg = DomainMap[String, String].with_capacity(16)
-        defer stem_to_pkg.destroy()
 
         fi = 0
         while fi < self.file_metas.len() {
@@ -643,9 +674,7 @@ impl LspQueryEngine {
 
         // Step 3: Register active packages into QueryDb (preserving existing pkg_ids!)
         let active_pkg_ids = DomainMap[String, u32].with_capacity(pkg_names.len() + 4)
-        defer active_pkg_ids.destroy()
         let empty_deps = DomainVec[u32].new()
-        defer empty_deps.destroy()
 
         let mut gi: i64 = 0
         while gi < pkg_names.len() {
@@ -711,7 +740,6 @@ impl LspQueryEngine {
                 k += 1
             }
             let _updated = self.db.register_package(pname, fids, dep_ids)
-            dep_ids.destroy()
             gi += 1
         }
 
@@ -722,7 +750,6 @@ impl LspQueryEngine {
             if !active_pkg_ids.contains(prec.pkg_name) {
                 let empty_f = DomainVec[u32].new()
                 let _p = self.db.register_package(prec.pkg_name, empty_f, empty_deps)
-                empty_f.destroy()
             }
             pidx += 1
         }
@@ -741,9 +768,7 @@ impl LspQueryEngine {
             ci += 1
         }
         let all_active = DomainVec[bool].with_capacity(n_pkgs)
-        defer all_active.destroy()
         let remaining_active = DomainVec[bool].with_capacity(n_pkgs)
-        defer remaining_active.destroy()
         ci = 0
         while ci < n_pkgs {
             let is_act = self.db.pkgs.index_get(ci).file_ids.len() > 0
@@ -757,7 +782,6 @@ impl LspQueryEngine {
         while true {
             let cyc = find_deterministic_cycle(n_pkgs, self.db, remaining_active)
             if cyc.len() == 0 {
-                cyc.destroy()
                 break
             }
             let mb = unsafe { keel_buf_new() }
@@ -783,7 +807,6 @@ impl LspQueryEngine {
                 }
                 k += 1
             }
-            cyc.destroy()
         }
 
         // Catch remaining nodes in overlapping/multi-cycle SCCs (e.g. A <-> B and B <-> C)
@@ -862,7 +885,6 @@ impl LspQueryEngine {
                             ring.push(rev.index_get(rk))
                             rk -= 1
                         }
-                        rev.destroy()
                     }
                     // Rotate ring to start at minimum pkg_id for deterministic diagnostic text
                     let rlen = ring.len()
@@ -896,12 +918,7 @@ impl LspQueryEngine {
                         }
                         ri += 1
                     }
-                    ring.destroy()
                 }
-                nbrs.destroy()
-                queue.destroy()
-                parent.destroy()
-                visited.destroy()
             }
             u += 1
         }
@@ -930,8 +947,9 @@ impl LspQueryEngine {
     }
 
     fn try_ensure_file_ready(self, path: String) -> Result[Option[(u32, u32)], String] {
-        if let Some(msg) = self.open_errors.get(path) { return Err(msg) }
         if str_eq(path, "") { return Ok(None) }
+        let path = scan_normalize_path(path)
+        if let Some(msg) = self.open_errors.get(path) { return Err(msg) }
         if !self.db.file_by_path.contains(path) {
             if !lspq_disk_file_exists(path) { return Ok(None) }
             let disk = unsafe { keel_read_file(path) }
@@ -1184,23 +1202,27 @@ pub fn lspq_resolve_import_pkg(imp: String, active_pkgs: DomainMap[String, u32],
         }
     }
     // Strip trailing `.symbol` segments (e.g. `acme.lib_00.compute` -> `acme.lib_00`)
-    let mut cur = imp
-    while true {
-        let n = byte_len(cur)
-        let mut last_dot: i64 = -1
-        let mut i: i64 = 0
-        while i < n {
-            if byte_at(cur, i) == 46 { last_dot = i }
-            i += 1
-        }
-        if last_dot <= 0 { break }
-        cur = byte_slice(cur, 0, last_dot)
+    let mut cur = lspq_strip_last_dot_segment(imp)
+    while !str_eq(cur, "") {
         if let Some(pid) = active_pkgs.get(cur) { return Some(pid) }
         if let Some(pname) = stem_to_pkg.get(cur) {
             if let Some(pid) = active_pkgs.get(pname) { return Some(pid) }
         }
+        cur = lspq_strip_last_dot_segment(cur)
     }
     return None
+}
+
+fn lspq_strip_last_dot_segment(name: String) -> String {
+    let n = byte_len(name)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(name, i) == 46 { last_dot = i }
+        i += 1
+    }
+    if last_dot <= 0 { return "" }
+    return byte_slice(name, 0, last_dot)
 }
 
 pub fn lspq_is_ident_char(ch: i64) -> bool {
@@ -1343,7 +1365,6 @@ pub fn lspq_extract_doc_comment(source: String, decl_offset: i64) -> String {
         line_start -= 1
     }
     let lines = DomainVec[String].with_capacity(4)
-    defer lines.destroy()
     let mut cur_end = line_start
     while cur_end > 0 {
         let mut prev_end = cur_end - 1 // skip '\n'
@@ -1382,6 +1403,51 @@ pub fn lspq_extract_doc_comment(source: String, decl_offset: i64) -> String {
 }
 
 
+fn lspq_v2_diag_code(code: String, is_syntax: bool) -> DiagnosticCode {
+    let fam: u16 = if is_syntax { FAM_SYNTAX }
+        else if starts_with(code, "E01") { FAM_RESOLVE }
+        else if starts_with(code, "E02") || starts_with(code, "E03") { FAM_TYPE }
+        else if starts_with(code, "E04") || starts_with(code, "E05") { FAM_OWNERSHIP }
+        else if starts_with(code, "E06") || starts_with(code, "E19") { FAM_EFFECT }
+        else { FAM_INTERNAL }
+    let mut num: u32 = 0
+    let n = byte_len(code)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(code, i)
+        if ch >= 48 && ch <= 57 {
+            num = num * 10 + builtin.truncate[u32](ch - 48)
+        }
+        i += 1
+    }
+    return DiagnosticCode.new(fam, num)
+}
+
+fn lspq_emit_v2_diag(
+    mut collector: LocalCollector,
+    file_id: u32,
+    code: String,
+    severity: i64,
+    message: String,
+    offset: i64,
+    length: i64,
+    phase: u8,
+) -> void {
+    let is_syntax = phase == PHASE_PARSE
+    let start_i = if offset > 0 { offset } else { 0 }
+    let end_i = if length > 0 { start_i + length } else { start_i }
+    let mut fact = DiagFact.new(
+        file_id,
+        builtin.truncate[u32](start_i),
+        lspq_v2_diag_code(code, is_syntax),
+        if severity == 2 { SEV_WARNING } else { SEV_ERROR },
+        phase,
+        code + "\x1f" + message,
+    )
+    fact.byte_end = builtin.truncate[u32](end_i)
+    let _ = collector.emit(move fact)
+}
+
 pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_id: u32,
                                  out: DomainVec[LspQueryDiag]) -> (i64, i64) {
     let fidx = qdb_i64(file_id)
@@ -1391,11 +1457,7 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
     let st = engine.ensure_stream(file_id)
     let src_len = byte_len(ft.content)
 
-    let seen = DomainMap[String, bool].with_capacity(16)
-    defer seen.destroy()
-
-    let mut syn_count: i64 = 0
-    let mut sem_count: i64 = 0
+    let mut collector = LocalCollector.new(file_id, PHASE_TYPECHECK, 0)
 
     // 1. Unresolved local imports (E0151) from fast import graph
     let fmeta = engine.file_metas.index_get(fidx)
@@ -1423,20 +1485,7 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
                 Some(reason) => "cannot load imported module `" + missing + "`: " + reason,
                 None => "cannot resolve imported module `" + missing + "`",
             }
-            let key = "E0151:" + fmt_i64(off) + ":" + msg
-            if !seen.contains(key) {
-                let _old = seen.insert(key, true)
-                out.push(LspQueryDiag {
-                    file: ft.path,
-                    code: "E0151",
-                    severity: 1,
-                    message: msg,
-                    offset: off,
-                    length: len,
-                    is_syntax: false,
-                })
-                sem_count += 1
-            }
+            lspq_emit_v2_diag(mut collector, file_id, "E0151", 1, msg, off, len, PHASE_RESOLVE)
             ui += 1
         }
     }
@@ -1476,20 +1525,7 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
             }
         }
         let msg = engine.pkg_cycle_message(pkg_id)
-        let key = "E0152:" + fmt_i64(off) + ":" + msg
-        if !seen.contains(key) {
-            let _old = seen.insert(key, true)
-            out.push(LspQueryDiag {
-                file: ft.path,
-                code: "E0152",
-                severity: 1,
-                message: msg,
-                offset: off,
-                length: len,
-                is_syntax: false,
-            })
-            sem_count += 1
-        }
+        lspq_emit_v2_diag(mut collector, file_id, "E0152", 1, msg, off, len, PHASE_RESOLVE)
     }
 
     // 2. Syntax diagnostics directly from `kova_syntax` (`AstArena`)
@@ -1505,20 +1541,7 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
             }
             let hint = diagnostic_hint_suffix(d3_repair_hint(sd.code, ""))
             let msg = sd.msg + hint
-            let key = sd.code + ":" + fmt_i64(off) + ":" + sd.msg
-            if !seen.contains(key) {
-                let _old = seen.insert(key, true)
-                out.push(LspQueryDiag {
-                    file: ft.path,
-                    code: sd.code,
-                    severity: 1,
-                    message: msg,
-                    offset: off,
-                    length: len,
-                    is_syntax: true,
-                })
-                syn_count += 1
-            }
+            lspq_emit_v2_diag(mut collector, file_id, sd.code, 1, msg, off, len, PHASE_PARSE)
             i += 1
         }
     }
@@ -1540,25 +1563,43 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
             }
             if !hir_is_synthetic_span(diag_span) && diag_span.file_id == fid16 {
                 let (off, len) = lspq_span_bytes(st, diag_span, src_len)
-                let key = hd.code + ":" + fmt_i64(off) + ":" + hd.msg
-                if !seen.contains(key) {
-                    let _old = seen.insert(key, true)
-                    let hint = diagnostic_hint_suffix(d3_repair_hint(hd.code, ""))
-                    let sev: i64 = if hd.severity == HIR_DIAG_WARNING { 2 } else { 1 }
-                    out.push(LspQueryDiag {
-                        file: ft.path,
-                        code: hd.code,
-                        severity: sev,
-                        message: hd.msg + hint,
-                        offset: off,
-                        length: len,
-                        is_syntax: false,
-                    })
-                    if sev == 1 { sem_count += 1 }
-                }
+                let hint = diagnostic_hint_suffix(d3_repair_hint(hd.code, ""))
+                let sev: i64 = if hd.severity == HIR_DIAG_WARNING { 2 } else { 1 }
+                lspq_emit_v2_diag(mut collector, file_id, hd.code, sev, hd.msg + hint, off, len, PHASE_TYPECHECK)
             }
             i += 1
         }
+    }
+
+    // 4. Deterministic canonical sort, deduplication, and sealing via V2 `DiagnosticBag`.
+    let mut bag = DiagnosticBag.new(0, 0)
+    bag.merge_collector(move collector)
+    let _digest = bag.seal()
+
+    let mut syn_count: i64 = 0
+    let mut sem_count: i64 = 0
+    let fs = bag.facts.as_slice()
+    for fi in 0..fs.len() {
+        let raw = fs[fi].message
+        let sep = find_byte_offset(raw, "\x1f", 0) ?? { -1 }
+        let code = if sep >= 0 { copy_string(byte_slice(raw, 0, sep)) } else { "E0000" }
+        let msg = if sep >= 0 { copy_string(byte_slice(raw, sep + 1, byte_len(raw))) } else { copy_string(raw) }
+        let off = builtin.to[i64](fs[fi].byte_offset)
+        let end_off = builtin.to[i64](fs[fi].byte_end)
+        let len = if end_off > off { end_off - off } else { 0 }
+        let sev: i64 = if fs[fi].severity == SEV_WARNING { 2 } else { 1 }
+        let is_syn = fs[fi].phase == PHASE_PARSE
+        out.push(LspQueryDiag {
+            file: ft.path,
+            code: code,
+            severity: sev,
+            message: msg,
+            offset: off,
+            length: len,
+            is_syntax: is_syn,
+        })
+        if is_syn { syn_count += 1 }
+        else if sev == 1 { sem_count += 1 }
     }
     return (syn_count, sem_count)
 }

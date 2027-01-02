@@ -4,32 +4,38 @@
 package std.task
 
 import local
+import join
+import join_set
+import race
+import supervisor
 import std.time.{Duration, Deadline}
 
+import rt.atomic.{atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64, atomic_fetch_sub_u64,
+                  atomic_fetch_or_u64, atomic_fetch_and_u64, atomic_cmpxchg_u64_raw}
 import std.internal.opaque.{OpaqueHandle}
 import std.mem.buffer.{buffer_copy}
 import std.mem.{__alloc_state, __free_state}
 import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_unlock}
 import std.internal.rt.{keel_monotonic_now_ns}
 import std.internal.task.{is_cancelled}
+import std.contracts.manager_lemmas
+import std.contracts.{old}
+import std.contracts.sim_caps.{active_clock}
 import std.sync.{Completion}
 
+extern "C" fn kova_vthread_can_wait_bounded(handle: i64) -> bool
 extern "C" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
+extern "C" fn kova_vthread_isolated_with_options(workers: i64, max_tasks: i64, options: usize) -> i64
 extern "C" fn keel_vthread_local_create(max_tasks: i64) -> i64
 extern "C" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
 extern "C" fn keel_vthread_call_entry(entry: i64, arg: i64) -> void
 @no_suspend
-extern "C" fn keel_vthread_spawn_prepare(manager: i64, size: i64, alignment: i64) -> i64
+extern "C" fn kova_sl_permit_reserve(handle: i64, scoped: bool, init: RootInit, job: i64) -> i32
 @no_suspend
-extern "C" fn keel_vthread_scope_spawn_prepare(scope: i64, size: i64, alignment: i64) -> i64
-@no_suspend
-extern "C" fn keel_vthread_scope_try_reserve(scope: i64, size: i64, alignment: i64) -> i64
-@no_suspend
-extern "C" fn keel_vthread_spawn_permit_storage(permit: i64) -> i64
-@no_suspend
-extern "C" fn keel_vthread_spawn_permit_commit(permit: i64, run: extern "C" fn(i64) -> void, drop: extern "C" fn(i64) -> void) -> void
-@no_suspend
-extern "C" fn keel_vthread_spawn_permit_abort(permit: i64) -> void
+extern "C" fn kova_sl_permit_resolve(job: i64, commit: bool) -> void
+extern "C" fn keel_rt_host_sleep_ms(ms: i64) -> void
+extern "C" fn keel_coro_yield() -> void
+extern "C" fn kova_carrier_yield_once() -> void
 extern "C" fn keel_vthread_pump(manager: i64, limit: i64) -> i64
 extern "C" fn keel_vthread_join(manager: i64, deadline_ns: i64) -> i64
 extern "C" fn keel_vthread_spawned(manager: i64) -> i64
@@ -51,10 +57,32 @@ extern "C" fn keel_vthread_scope_spawn_dispatch(scope: i64, entry: i64, arg: i64
 extern "C" fn keel_vthread_scope_cancel(scope: i64) -> void
 extern "C" fn keel_vthread_scope_join(scope: i64) -> i64
 @no_suspend
+extern "C" fn kova_sl_scope_active(scope: i64) -> i64
+@no_suspend
+extern "C" fn kova_vscope_close(scope: usize) -> bool
+@no_suspend
 extern "C" fn keel_vthread_scope_poll(scope: i64) -> bool
 extern "C" fn keel_vthread_scope_destroy(scope: i64) -> void
 
 pub fn is_canceled() -> bool { return is_cancelled() }
+
+/// Lightweight cooperative safepoint query for long-running compute tasks,
+/// `kova-pkg/script` VM/JIT fuel checkpoints, and CT-JIT host polling.
+/// Returns true when the current task has been cancelled or its deadline has
+/// expired; serves as the single hook where future runtime fair-slice
+/// preemption flags are folded in alongside cancellation.
+@inline(always)
+@no_suspend
+pub fn should_yield() -> bool {
+    return is_cancelled()
+}
+
+/// Cooperatively yield the current virtual thread to Kova's fair scheduler.
+/// Safe to invoke outside a coroutine context (falls back to OS/spin yield).
+@inline(always)
+pub fn yield_now() -> void {
+    unsafe { kova_carrier_yield_once() }
+}
 
 // Waiting on a manager does not close admission or cancel its children.
 pub enum TaskErr {
@@ -75,6 +103,7 @@ pub enum DrainErr {
     Failed(i64),
 }
 
+@derive(PartialEq, Eq)
 pub enum SpawnErr {
     Overloaded,
     ShuttingDown,
@@ -90,28 +119,122 @@ pub enum SpawnErr {
 // Use `move || { ... }` when the task captures local values.
 pub type TaskEntry = fn() -> void
 
-// The payload type is the captured type, a tuple of captured types in order
-// of first use, or TaskEntry for a non-capturing callable. Resolve the permit before join.
+// Payload labels the reservation. Storage holds a fixed-size callable owner,
+// independent of the capture layout. Resolve the permit before join.
 @unique
 pub struct SpawnPermit[Payload] {
     handle: i64,
 }
 
 impl[Payload] SpawnPermit[Payload] {
-    // The compiler moves captures into the reserved storage and publishes
-    // the task. This operation has no admission error.
-    pub fn spawn_with_permit(move self, move body: once fn() -> void) -> void {
-        self.drop()
-        assert_msg(false, "spawn_with_permit requires a direct call")
-        body()
+    // Publication cannot suspend. Only the child invokes the callable.
+    @no_suspend
+    @manager_exit_lemma(kind: "spawn", owner: "self")
+    pub fn spawn_with_permit(move self, move body: send once fn() -> void) -> void {
+        let SpawnPermit { handle: handle } = move self
+        let slot = handle + builtin.size_of[ReservedJob]()
+        unsafe { ptr_store[TaskBody](slot, 0, TaskBody { body: move body, limiter: 0 }) }
+        if is_cancelled() {
+            unsafe { kova_sl_permit_resolve(handle, false) }
+            release_permit_canceled(handle)
+            return
+        }
+        let limiter = unsafe { ptr_load[ReservedJob](handle, 0) }.limiter
+        if limiter != 0 { limit_commit_reserved(limiter) }
+        unsafe { kova_sl_permit_resolve(handle, true) }
     }
+}
+
+// Prefix shared with kova_sl_permit_reserve. The trailing TaskBody is
+// initialized exactly once on commit. The child claims it on first poll.
+@repr(.c)
+struct ReservedJob {
+    task: i64,
+    descriptor: i64,
+    done: PermitEntry,
+    limiter: i64,
+    claimed: bool,
+}
+
+// Worker claim transfers the initialized closure out of the reservation.
+// Cleanup still owns an initialized body canceled before its first poll.
+@inline(always) @pure @no_suspend
+@manager_exit_lemma(kind: "release", owner: "claimed")
+@ensures(result == (initialized && !claimed))
+fn drop_unclaimed(initialized: bool, claimed: bool) -> bool {
+    return initialized && !claimed
+}
+
+fn run_reserved(address: i64) {
+    let mut header = unsafe { ptr_load[ReservedJob](address, 0) }
+    header.claimed = true
+    unsafe { ptr_store[ReservedJob](address, 0, header) }
+    let job = unsafe { ptr_load[TaskBody](address + builtin.size_of[ReservedJob](), 0) }
+    if is_cancelled() { return }
+    let TaskBody { body: run, limiter: _ } = move job
+    run()
+}
+
+fn release_permit(address: i64, initialized: bool) {
+    defer __free_state(address)
+    let header = unsafe { ptr_load[ReservedJob](address, 0) }
+    defer {
+        if header.limiter != 0 {
+            if initialized { limit_release_held(header.limiter) }
+            else { limit_release_reserved(header.limiter) }
+        }
+    }
+    if drop_unclaimed(initialized, header.claimed) {
+        let unused = unsafe { ptr_load[TaskBody](address + builtin.size_of[ReservedJob](), 0) }
+    }
+}
+
+fn release_permit_canceled(address: i64) {
+    defer __free_state(address)
+    let header = unsafe { ptr_load[ReservedJob](address, 0) }
+    defer { if header.limiter != 0 { limit_release_reserved(header.limiter) } }
+    if drop_unclaimed(true, header.claimed) {
+        let unused = unsafe { ptr_load[TaskBody](address + builtin.size_of[ReservedJob](), 0) }
+    }
+}
+
+fn abort_permit(address: i64) {
+    unsafe { kova_sl_permit_resolve(address, false) }
+    release_permit(address, false)
 }
 
 impl[Payload] Drop for SpawnPermit[Payload] {
     fn drop(move self) -> void {
         let SpawnPermit { handle: handle } = move self
-        unsafe { keel_vthread_spawn_permit_abort(handle) }
+        abort_permit(handle)
     }
+}
+
+// Keep the callback address and its generated entry in the same package.
+// Payload specializations in callers only need the opaque reservation.
+fn reserve_job(owner: i64, scoped: bool, address: i64) -> i32 {
+    let root: RootInit = |ctx: *mut void, arg: i64, out: *mut void| {
+        let start: send fn(i64) -> void = run_reserved
+        let entry = unsafe { ptr_load[JobInit](builtin.lossy_to[i64](builtin.addr(&start)), 0) }
+        return unsafe { entry(0, ctx, arg, out) }
+    }
+    return unsafe { kova_sl_permit_reserve(owner, scoped, root, address) }
+}
+
+fn reserve_permit[Payload](owner: i64, scoped: bool, limiter: i64) -> Result[SpawnPermit[Payload], SpawnErr] {
+    if is_cancelled() { return Err(SpawnErr.Canceled) }
+    let address = __alloc_state(builtin.size_of[ReservedJob]() + builtin.size_of[TaskBody]())
+    if address == 0 { return Err(SpawnErr.Overloaded) }
+    let done: PermitEntry = |job: i64| { release_permit(job, true) }
+    unsafe { ptr_store[ReservedJob](address, 0, ReservedJob {
+        task: 0, descriptor: 0, done: done, limiter: limiter, claimed: false
+    }) }
+    let status = reserve_job(owner, scoped, address)
+    if status != 0 {
+        __free_state(address)
+        spawn_result(status as i64)?
+    }
+    return Ok(SpawnPermit[Payload] { handle: address })
 }
 
 fn spawn_result(status: i64) -> Result[void, SpawnErr] {
@@ -126,45 +249,139 @@ fn spawn_result(status: i64) -> Result[void, SpawnErr] {
     }
 }
 
-type NativeEntry = extern "C" fn(i64) -> void
-extern "C" fn keel_vthread_spawn_native(manager: i64, run: NativeEntry, arg: i64) -> i64
-extern "C" fn keel_vscope_spawn(scope: i64, run: extern "C" fn(*mut void, i64, *mut i64) -> i32, arg: i64) -> i32
+type PermitEntry = extern "C" fn(i64) -> void
 
-// The caller lends the capture record only until admission. Keep the entry
-// and aligned captures in one allocation owned by the scheduled callback.
-struct NativeTask {
-    run: NativeEntry,
+// Closure entries take the environment first. The scheduler supplies context
+// first and owns the root frame until completion, including child suspensions.
+type TaskInit = extern "C" fn(i64, *mut void, *mut void) -> *mut void
+type RootInit = extern "C" fn(*mut void, i64, *mut void) -> *mut void
+type JobInit = extern "C" fn(i64, *mut void, i64, *mut void) -> *mut void
+extern "C" fn keel_vthread_spawn_stackless_frame(manager: i64, init: RootInit, arg: i64, out: i64) -> i32
+extern "C" fn keel_vscope_spawn_stackless(scope: i64, init: RootInit, arg: i64, out: i64) -> i32
+
+@repr(.c)
+struct TaskDescriptor {
+    init: TaskInit,
     env: i64,
+    limiter: i64,
 }
 
-fn run_native_task(address: i64) -> void {
+@unique
+@repr(.c)
+struct TaskBody {
+    body: once fn() -> void,
+    limiter: i64,
+}
+
+fn run_task(address: i64) -> void {
     defer __free_state(address)
-    let task = unsafe { ptr_load[NativeTask](address, 0) }
-    unsafe { task.run(task.env) }
+    // Keep the lease through destruction even if cancellation arrived in
+    // the ready queue. Register both outer cleanups before taking the owner.
+    let limiter = unsafe { ptr_load[TaskDescriptor](address, 0) }.limiter
+    defer { if limiter != 0 { limit_release_held(limiter) } }
+    // The descriptor prefix is the two-word callable (initializer, environment).
+    let job = unsafe { ptr_load[TaskBody](address, 0) }
+    if is_cancelled() { return }
+    let TaskBody { body: run, limiter: _ } = move job
+    run()
 }
 
-fn spawn_native_task(handle: i64, scoped: bool, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
-    let mask = alignment - 1
-    let address = __alloc_state(builtin.size_of[NativeTask]() + mask + size)
-    if address == 0 { return Err(SpawnErr.Overloaded) }
-    let data = (address + builtin.size_of[NativeTask]() + mask) & ~mask
-    buffer_copy(data, env, size)
-    unsafe { ptr_store[NativeTask](address, 0, NativeTask { run: run, env: data }) }
-    let status = if scoped {
-        let child: extern "C" fn(*mut void, i64, *mut i64) -> i32 = |_cancel: *mut void, arg: i64, _result: *mut i64| {
-            run_native_task(arg)
-            return 0
-        }
-        unsafe { keel_vscope_spawn(handle, child, address) } as i64
-    } else {
-        let child: NativeEntry = |arg: i64| { run_native_task(arg) }
-        unsafe { keel_vthread_spawn_native(handle, child, address) }
+// Structured-handle variant of run_task: always invokes the internal wrapper
+// even when cancellation arrived before first poll so wrappers can publish
+// terminal Canceled state and update counters before skipping user code.
+fn run_task_always(address: i64) -> void {
+    defer __free_state(address)
+    let limiter = unsafe { ptr_load[TaskDescriptor](address, 0) }.limiter
+    defer { if limiter != 0 { limit_release_held(limiter) } }
+    let job = unsafe { ptr_load[TaskBody](address, 0) }
+    let TaskBody { body: run, limiter: _ } = move job
+    run()
+}
+
+fn publish_task_always(handle: i64, scoped: bool, address: i64) -> Result[void, SpawnErr] {
+    let root: RootInit = |ctx: *mut void, arg: i64, out: *mut void| {
+        let start: send fn(i64) -> void = run_task_always
+        let entry = unsafe { ptr_load[JobInit](builtin.lossy_to[i64](builtin.addr(&start)), 0) }
+        return unsafe { entry(0, ctx, arg, out) }
     }
-    if status != 0 { __free_state(address) }
-    return spawn_result(status)
+    let status = if scoped {
+        unsafe { keel_vscope_spawn_stackless(handle, root, address, 0) }
+    } else {
+        unsafe { keel_vthread_spawn_stackless_frame(handle, root, address, 0) }
+    }
+    return spawn_result(status as i64)
 }
 
-// Native spawn lowering reads both handle fields as ABI words.
+fn spawn_task_always(handle: i64, scoped: bool, limiter: i64, init: TaskInit, env: i64,
+                     size: i64, alignment: i64) -> Result[void, SpawnErr] {
+    if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
+    let mask = alignment - 1
+    let address = __alloc_state(builtin.size_of[TaskDescriptor]() + mask + size)
+    if address == 0 { return Err(SpawnErr.Overloaded) }
+    let data = (address + builtin.size_of[TaskDescriptor]() + mask) & ~mask
+    buffer_copy(data, env, size)
+    unsafe { ptr_store[TaskDescriptor](address, 0, TaskDescriptor { init: init, env: data, limiter: limiter }) }
+    let result = publish_task_always(handle, scoped, address)
+    if !result.is_ok() { __free_state(address) }
+    return result
+}
+
+fn spawn_owned_always(handle: i64, scoped: bool, limiter: i64, move body: once fn() -> void) -> Result[void, SpawnErr] {
+    if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
+    let address = __alloc_state(builtin.size_of[TaskBody]())
+    if address == 0 { return Err(SpawnErr.Overloaded) }
+    unsafe { ptr_store[TaskBody](address, 0, TaskBody { body: move body, limiter: limiter }) }
+    let result = publish_task_always(handle, scoped, address)
+    if !result.is_ok() {
+        defer __free_state(address)
+        let unused = unsafe { ptr_load[TaskBody](address, 0) }
+    }
+    return result
+}
+
+fn publish_task(handle: i64, scoped: bool, address: i64) -> Result[void, SpawnErr] {
+    let root: RootInit = |ctx: *mut void, arg: i64, out: *mut void| {
+        // A named function has no environment. Invoke its stackless entry.
+        let start: send fn(i64) -> void = run_task
+        let entry = unsafe { ptr_load[JobInit](builtin.lossy_to[i64](builtin.addr(&start)), 0) }
+        return unsafe { entry(0, ctx, arg, out) }
+    }
+    let status = if scoped {
+        unsafe { keel_vscope_spawn_stackless(handle, root, address, 0) }
+    } else {
+        unsafe { keel_vthread_spawn_stackless_frame(handle, root, address, 0) }
+    }
+    return spawn_result(status as i64)
+}
+
+// An already erased owner has stable storage and carries its own drop glue.
+fn spawn_owned(handle: i64, scoped: bool, limiter: i64, move body: once fn() -> void) -> Result[void, SpawnErr] {
+    if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
+    let address = __alloc_state(builtin.size_of[TaskBody]())
+    if address == 0 { return Err(SpawnErr.Overloaded) }
+    unsafe { ptr_store[TaskBody](address, 0, TaskBody { body: move body, limiter: limiter }) }
+    let result = publish_task(handle, scoped, address)
+    if !result.is_ok() {
+        defer __free_state(address)
+        let unused = unsafe { ptr_load[TaskBody](address, 0) }
+    }
+    return result
+}
+
+fn spawn_task(handle: i64, scoped: bool, limiter: i64, init: TaskInit, env: i64,
+              size: i64, alignment: i64) -> Result[void, SpawnErr] {
+    if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
+    let mask = alignment - 1
+    let address = __alloc_state(builtin.size_of[TaskDescriptor]() + mask + size)
+    if address == 0 { return Err(SpawnErr.Overloaded) }
+    let data = (address + builtin.size_of[TaskDescriptor]() + mask) & ~mask
+    buffer_copy(data, env, size)
+    unsafe { ptr_store[TaskDescriptor](address, 0, TaskDescriptor { init: init, env: data, limiter: limiter }) }
+    let result = publish_task(handle, scoped, address)
+    if !result.is_ok() { __free_state(address) }
+    return result
+}
+
 type TaskManagerWord = i64
 type TaskScopeWord = i64
 
@@ -190,22 +407,27 @@ impl TaskMgr {
         return TaskMgr { handle: handle }
     }
 
+    // Internal adapters keep keel_sched_options_t alive until creation returns.
+    @internal
+    pub fn __with_options(workers: i64, max_tasks: i64, options: usize) -> Option[TaskMgr] {
+        let handle = unsafe { kova_vthread_isolated_with_options(workers, max_tasks, options) }
+        if handle == 0 { return None }
+        return Some(TaskMgr { handle: handle })
+    }
+
     pub fn local(max_tasks: i64) -> TaskMgr {
         let handle = unsafe { keel_vthread_local_create(max_tasks) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
         return TaskMgr { handle: handle }
     }
 
-    // Requires the application to define keel_vthread_entry(entry, arg).
     @internal
-    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
-        return spawn_native_task(self.handle, false, run, env, size, alignment)
+    pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        return spawn_task(self.handle, false, 0, init, env, size, alignment)
     }
 
     pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
-        assert_msg(false, "spawn requires a direct call")
-        body()
-        return Err(SpawnErr.Other)
+        return spawn_owned(self.handle, false, 0, move body)
     }
 
     @internal
@@ -213,11 +435,9 @@ impl TaskMgr {
         return spawn_result(unsafe { keel_vthread_spawn_dispatch(self.handle, entry, arg) })
     }
 
+    @manager_exit_lemma(kind: "reserve", owner: "self")
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
-        let handle = unsafe { keel_vthread_spawn_prepare(self.handle, builtin.size_of[Payload](), builtin.align_of[Payload]()) }
-        if handle == -1 { return Err(SpawnErr.Overloaded) }
-        if handle == -2 { return Err(SpawnErr.ShuttingDown) }
-        return Ok(SpawnPermit[Payload] { handle: handle })
+        return reserve_permit[Payload](self.handle, false, 0)
     }
 
     // Runs a CPU callback on this manager's separate, bounded OS thread
@@ -343,10 +563,24 @@ fn effective_deadline_ns(limit: Deadline) -> i64 {
     return requested
 }
 
+// Inline bodies run on the caller, before a child cancellation context
+// exists. Bind the bound on the task so it survives suspension and unwind.
+// Private negative slot outside both dynamic IDs and Local.named (<= -1025).
+fn inline_deadline() -> Local[i64] { return Local[i64] { id: -7 } }
+
+fn scope_deadline_ns(limit: Deadline) -> i64 {
+    let outer = inline_deadline().get_or(0)
+    let requested = effective_deadline_ns(limit)
+    if outer != 0 && (requested == 0 || outer < requested) { return outer }
+    return requested
+}
+
 @unique
 pub struct TaskScope {
     handle: TaskScopeWord,
+    manager: TaskManagerWord,
     guarded: bool,
+    completion: bool,
 }
 
 // A non-owning scope capability can be copied into child closures. The
@@ -357,6 +591,7 @@ pub struct TaskScopeHandle {
 
 impl TaskScopeHandle {
     @no_suspend
+    @manager_exit_lemma(kind: "cancel", owner: "self")
     pub fn cancel(self) -> void {
         unsafe { keel_vthread_scope_cancel(self.handle) }
     }
@@ -366,39 +601,45 @@ impl TaskScope {
     // The manager must outlive this scope. Deadline.none() still inherits
     // the parent deadline. Use the earlier nonzero bound.
     pub fn new(mgr: TaskMgr, limit: Deadline) -> TaskScope {
-        let handle = unsafe { keel_vthread_scope_create(mgr.handle, effective_deadline_ns(limit)) }
+        let handle = unsafe { keel_vthread_scope_create(mgr.handle, scope_deadline_ns(limit)) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
-        return TaskScope { handle: handle, guarded: false }
+        return TaskScope { handle: handle, manager: mgr.handle, guarded: false, completion: false }
     }
 
-    pub fn handle(mut self) -> TaskScopeHandle {
+    pub fn handle(self) -> TaskScopeHandle {
         return TaskScopeHandle { handle: self.handle }
     }
 
     @internal
-    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
-        return spawn_native_task(self.handle, true, run, env, size, alignment)
+    pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        if self.completion {
+            return spawn_task_always(self.handle, true, 0, init, env, size, alignment)
+        }
+        return spawn_task(self.handle, true, 0, init, env, size, alignment)
     }
 
+    // The compiler distinguishes a borrowed, statically sized capture from
+    // an erased owner. A borrowed environment must never escape by pointer.
     @scoped(body)
     pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
-        assert_msg(false, "spawn requires a direct call")
-        body()
         return Err(SpawnErr.Other)
+    }
+
+    @internal
+    pub fn __spawn_owned(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
+        if self.completion {
+            return spawn_owned_always(self.handle, true, 0, move body)
+        }
+        return spawn_owned(self.handle, true, 0, move body)
     }
 
     /// Reserve before moving an owned payload. Failure leaves the payload
     /// with the caller. Commit transfers it even if cancellation arrives
     /// before dispatch. The worker then drops it without entering the body.
     /// Commit or drop the permit before join, destroy, or leaving scope.
+    @manager_exit_lemma(kind: "reserve", owner: "self")
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
-        let handle = unsafe { keel_vthread_scope_try_reserve(self.handle, builtin.size_of[Payload](), builtin.align_of[Payload]()) }
-        if handle == -1 { return Err(SpawnErr.Overloaded) }
-        if handle == -2 { return Err(SpawnErr.ShuttingDown) }
-        if handle == -3 { return Err(SpawnErr.TimedOut) }
-        if handle == -4 { return Err(SpawnErr.Canceled) }
-        if handle <= 0 { return Err(SpawnErr.Other) }
-        return Ok(SpawnPermit[Payload] { handle: handle })
+        return reserve_permit[Payload](self.handle, true, 0)
     }
 
     @internal
@@ -408,8 +649,16 @@ impl TaskScope {
 
     // Signal only. Joining, which can suspend, remains a separate operation.
     @no_suspend
+    @manager_exit_lemma(kind: "cancel", owner: "self")
     pub fn cancel(self) -> void {
         unsafe { keel_vthread_scope_cancel(self.handle) }
+    }
+
+    /// Momentary activity, including unpublished reservations. Admission
+    /// remains open and a zero observation does not establish a join.
+    @no_suspend
+    pub fn active(self) -> i64 {
+        return unsafe { kova_sl_scope_active(self.handle) }
     }
 
     /// Legacy alias for close_and_poll. This permanently closes admission.
@@ -422,6 +671,7 @@ impl TaskScope {
     /// Pending permits count as active. True means drained, not successful.
     /// Call join for the result.
     @no_suspend
+    @manager_exit_lemma(kind: "drain", owner: "self")
     pub fn close_and_poll(self) -> bool {
         return unsafe { keel_vthread_scope_poll(self.handle) }
     }
@@ -430,6 +680,7 @@ impl TaskScope {
     // manager can drain it with TaskMgr.join before joining pending children.
     /// Closes admission. UnresolvedPermit means an explicit reservation
     /// still exists. Commit or drop it, then retry join before destruction.
+    @manager_exit_lemma(kind: "drain", owner: "self")
     pub fn join(self) -> Result[void, SpawnErr] {
         let status = unsafe { keel_vthread_scope_join(self.handle) }
         if status == 0 { return Ok(void) }
@@ -483,88 +734,221 @@ impl TaskManager for TaskMgr {
     }
 }
 
+// Single-cache-line atomic permit & lifecycle state for LimitMgr.
+// Every mutable field is accessed exclusively via rt.atomic at its offset:
+//   offset 0:  permits (bits 0..62: available, bit 63: LIMIT_WAITERS_BIT)
+//   offset 8:  users_state (bits 0..61: users, bit 62: RETIRING, bit 63: FREE_ON_ZERO)
+//   offset 16: held (atomic u64)
+//   offset 24: reserved (atomic u64; unpublished permits / waiter deliveries)
+//   offset 32: admitted (atomic u64)
+//   offset 40: rejected (atomic u64)
+//   offset 48: max_concurrent (immutable i64 after init)
+//   offset 56: queued_waiters (atomic u64, modified under resource lock)
+//
+// Invariant: available + held + reserved == max_concurrent.
+@repr(.c, align: 8)
 struct LimitState {
-    admitted: i64,
-    rejected: i64,
-    inflight: i64,
+    permits: u64,
+    users_state: u64,
+    held: u64,
+    reserved: u64,
+    admitted: u64,
+    rejected: u64,
     max_concurrent: i64,
-    users: i64,
-    retiring: bool,
-    free_on_zero: bool,
+    queued_waiters: u64,
 }
 
-fn limit_state(address: i64) -> LimitState {
-    return unsafe { ptr_load[LimitState](address, 0) }
+const LIMIT_PERMITS_OFF: i64 = 0
+const LIMIT_USERS_OFF: i64 = 8
+const LIMIT_HELD_OFF: i64 = 16
+const LIMIT_RESERVED_OFF: i64 = 24
+const LIMIT_ADMITTED_OFF: i64 = 32
+const LIMIT_REJECTED_OFF: i64 = 40
+const LIMIT_MAX_OFF: i64 = 48
+const LIMIT_WAITERS_OFF: i64 = 56
+
+const LIMIT_PERMIT_MASK: u64 = 9223372036854775807
+const LIMIT_WAITERS_BIT: u64 = 9223372036854775808
+const LIMIT_USERS_MASK: u64 = 4611686018427387903
+const LIMIT_RETIRING_BIT: u64 = 4611686018427387904
+const LIMIT_FREE_BIT: u64 = 9223372036854775808
+
+fn limit_init(address: i64, max_concurrent: i64) -> void {
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_PERMITS_OFF), builtin.lossy_to[u64](max_concurrent), .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_USERS_OFF), 0, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_HELD_OFF), 0, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_RESERVED_OFF), 0, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_ADMITTED_OFF), 0, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_REJECTED_OFF), 0, .Relaxed)
+    unsafe { ptr_store[i64](address + LIMIT_MAX_OFF, 0, max_concurrent) }
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_WAITERS_OFF), 0, .Relaxed)
 }
 
-fn limit_store(address: i64, state: LimitState) -> void {
-    unsafe { ptr_store[LimitState](address, 0, state) }
+fn limit_max(address: i64) -> i64 {
+    return unsafe { ptr_load[i64](address + LIMIT_MAX_OFF, 0) }
 }
 
-// Every limiter operation holds a state lease. Spawn leases remain held until
-// the runtime invokes the completion callback, including failed reservations.
-fn limit_enter(address: i64) -> bool {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    if state.retiring {
-        unsafe { keel_sync_resource_unlock(gate) }
-        return false
+// Every limiter operation holds a state lease. Spawn leases acquire 2 at once
+// (caller + completion callback) in a single CAS so a fast child cannot free
+// state before record_admission() finishes.
+fn limit_enter_n(address: i64, count: u64) -> bool {
+    let addr = builtin.lossy_to[usize](address + LIMIT_USERS_OFF)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(addr, .Acquire)
+    while true {
+        if !manager_lemmas.can_enter(cur, count) {
+            return false
+        }
+        if atomic_cmpxchg_u64_raw(addr, cur, cur + count, out) {
+            return true
+        }
+        cur = observed
     }
-    state.users += 1
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
-    return true
+    return false
 }
 
-fn limit_exit(address: i64) -> void {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    state.users -= 1
-    let should_free = state.free_on_zero && state.users == 0
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
-    if should_free {
+fn limit_enter(address: i64) -> bool {
+    return limit_enter_n(address, 1)
+}
+
+fn limit_exit_n(address: i64, count: u64) -> void {
+    let old = atomic_fetch_sub_u64(builtin.lossy_to[usize](address + LIMIT_USERS_OFF), count)
+    if (old & LIMIT_FREE_BIT) != 0 && (old & LIMIT_USERS_MASK) == count {
         __free_state(address)
     }
 }
 
-// A successful reservation keeps one lease for the submitting operation and
-// one lease for the runtime callback. The callback lease prevents a fast task
-// from freeing state before record_admission() finishes.
-fn limit_retain(address: i64) -> void {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    state.users += 1
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
+fn limit_exit(address: i64) -> void {
+    limit_exit_n(address, 1)
 }
 
 fn limit_retire(address: i64) -> bool {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    if state.retiring {
-        unsafe { keel_sync_resource_unlock(gate) }
-        return false
+    let addr = builtin.lossy_to[usize](address + LIMIT_USERS_OFF)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(addr, .Acquire)
+    while true {
+        if (cur & LIMIT_RETIRING_BIT) != 0 {
+            return false
+        }
+        if atomic_cmpxchg_u64_raw(addr, cur, cur | LIMIT_RETIRING_BIT, out) {
+            return true
+        }
+        cur = observed
     }
-    state.retiring = true
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
-    return true
+    return false
 }
 
 fn limit_unretire(address: i64) -> void {
+    let _ = atomic_fetch_and_u64(builtin.lossy_to[usize](address + LIMIT_USERS_OFF), ~LIMIT_RETIRING_BIT)
+}
+
+fn limit_users(address: i64) -> u64 {
+    return atomic_load_u64(builtin.lossy_to[usize](address + LIMIT_USERS_OFF), .Acquire) & LIMIT_USERS_MASK
+}
+
+// Slow path invoked only when LIMIT_WAITERS_BIT is set so new arrivals do not
+// starve queued waiters. Serialized on the resource-local gate.
+fn limit_try_acquire_slow(address: i64) -> bool {
     let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    state.retiring = false
-    limit_store(address, state)
+    let permits_addr = builtin.lossy_to[usize](address + LIMIT_PERMITS_OFF)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut acquired = false
+    let mut cur = atomic_load_u64(permits_addr, .Acquire)
+    while true {
+        let avail = cur & LIMIT_PERMIT_MASK
+        let waiters = atomic_load_u64(builtin.lossy_to[usize](address + LIMIT_WAITERS_OFF), .Acquire)
+        if avail == 0 || waiters != 0 {
+            break
+        }
+        if atomic_cmpxchg_u64_raw(permits_addr, cur, manager_lemmas.reserve_slot(avail), out) {
+            acquired = true
+            break
+        }
+        cur = observed
+    }
+    unsafe { keel_sync_resource_unlock(gate) }
+    return acquired
+}
+
+fn limit_release_slow(address: i64) -> void {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    let permits_addr = builtin.lossy_to[usize](address + LIMIT_PERMITS_OFF)
+    let max_c = builtin.lossy_to[u64](limit_max(address))
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(permits_addr, .Acquire)
+    while true {
+        let avail = cur & LIMIT_PERMIT_MASK
+        assert_msg(avail < max_c, "LimitMgr permit overflow")
+        let waiters = atomic_load_u64(builtin.lossy_to[usize](address + LIMIT_WAITERS_OFF), .Acquire)
+        let next_flags = if waiters != 0 { LIMIT_WAITERS_BIT } else { 0 }
+        let next = manager_lemmas.return_slot(avail, max_c) | next_flags
+        if atomic_cmpxchg_u64_raw(permits_addr, cur, next, out) {
+            break
+        }
+        cur = observed
+    }
     unsafe { keel_sync_resource_unlock(gate) }
 }
 
-fn limit_users(address: i64) -> i64 {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let users = limit_state(address).users
-    unsafe { keel_sync_resource_unlock(gate) }
-    return users
+// Atomic permit acquisition fast path (zero OS mutex when uncontended and no
+// waiters are queued). Acquires `leases` state leases on success.
+fn limit_acquire_permit(address: i64, leases: u64, as_reserved: bool) -> bool {
+    if !limit_enter_n(address, leases) { return false }
+    let permits_addr = builtin.lossy_to[usize](address + LIMIT_PERMITS_OFF)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(permits_addr, .Acquire)
+    while true {
+        if (cur & LIMIT_WAITERS_BIT) != 0 {
+            if limit_try_acquire_slow(address) {
+                break
+            }
+            let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_REJECTED_OFF), 1)
+            limit_exit_n(address, leases)
+            return false
+        }
+        let avail = cur & LIMIT_PERMIT_MASK
+        if avail == 0 {
+            let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_REJECTED_OFF), 1)
+            limit_exit_n(address, leases)
+            return false
+        }
+        if atomic_cmpxchg_u64_raw(permits_addr, cur, manager_lemmas.reserve_slot(avail), out) {
+            break
+        }
+        cur = observed
+    }
+    let counter_off = if as_reserved { LIMIT_RESERVED_OFF } else { LIMIT_HELD_OFF }
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + counter_off), 1)
+    return true
+}
+
+fn limit_release_permit(address: i64, from_reserved: bool) -> void {
+    let counter_off = if from_reserved { LIMIT_RESERVED_OFF } else { LIMIT_HELD_OFF }
+    let _ = atomic_fetch_sub_u64(builtin.lossy_to[usize](address + counter_off), 1)
+    let permits_addr = builtin.lossy_to[usize](address + LIMIT_PERMITS_OFF)
+    let max_c = builtin.lossy_to[u64](limit_max(address))
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(permits_addr, .Acquire)
+    while true {
+        if (cur & LIMIT_WAITERS_BIT) != 0 {
+            limit_release_slow(address)
+            limit_exit(address)
+            return
+        }
+        let avail = cur & LIMIT_PERMIT_MASK
+        assert_msg(avail < max_c, "LimitMgr permit overflow")
+        if atomic_cmpxchg_u64_raw(permits_addr, cur, manager_lemmas.return_slot(avail, max_c), out) {
+            limit_exit(address)
+            return
+        }
+        cur = observed
+    }
 }
 
 // Concurrency-capped TaskManager. Each admitted task owns one slot until its
@@ -572,72 +956,82 @@ fn limit_users(address: i64) -> i64 {
 @unique
 pub struct LimitMgr {
     inner: TaskMgr,
+    scope: TaskScopeWord,
     state: OpaqueHandle[LimitState],
 }
 
 impl LimitMgr {
     pub fn new(inner: TaskMgr, max_concurrent: i64) -> LimitMgr {
+        return LimitMgr.wrap(inner, 0, max_concurrent)
+    }
+
+    /// Takes ownership of an explicit scope. The caller still owns its
+    /// manager and must keep it alive until this limiter is destroyed.
+    pub fn from_scope(move children: TaskScope, max_concurrent: i64) -> LimitMgr {
+        let TaskScope { handle: handle, manager: manager, guarded: guarded, completion: _ } = move children
+        assert(!guarded)
+        return LimitMgr.wrap(TaskMgr { handle: manager }, handle, max_concurrent)
+    }
+
+    fn wrap(inner: TaskMgr, scope: TaskScopeWord, max_concurrent: i64) -> LimitMgr {
         let mut limit = max_concurrent
         if limit <= 0 { limit = 1 }
         let address = __alloc_state(builtin.size_of[LimitState]())
         assert_eq(if address != 0 { 1 } else { 0 }, 1)
-        limit_store(address, LimitState {
-            admitted: 0,
-            rejected: 0,
-            inflight: 0,
-            max_concurrent: limit,
-            users: 0,
-            retiring: false,
-            free_on_zero: false,
-        })
-        return LimitMgr { inner: inner, state: OpaqueHandle[LimitState].from_raw(address) }
+        limit_init(address, limit)
+        return LimitMgr { inner: inner, scope: scope, state: OpaqueHandle[LimitState].from_raw(address) }
     }
 
     @doc(hidden)
     pub fn create(inner: TaskMgr, max_concurrent: i64) -> LimitMgr { return LimitMgr.new(inner, max_concurrent) }
 
-    fn lock(self) -> usize {
-        return unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state.raw())) }
-    }
-
     pub fn admitted_count(self) -> i64 {
-        if !limit_enter(self.state.raw()) { return 0 }
-        let gate = self.lock()
-        let admitted = limit_state(self.state.raw()).admitted
-        unsafe { keel_sync_resource_unlock(gate) }
-        limit_exit(self.state.raw())
+        let raw = self.state.raw()
+        if !limit_enter(raw) { return 0 }
+        let admitted = builtin.lossy_to[i64](atomic_load_u64(builtin.lossy_to[usize](raw + LIMIT_ADMITTED_OFF), .Acquire))
+        limit_exit(raw)
         return admitted
     }
 
     pub fn rejected_count(self) -> i64 {
-        if !limit_enter(self.state.raw()) { return 0 }
-        let gate = self.lock()
-        let rejected = limit_state(self.state.raw()).rejected
-        unsafe { keel_sync_resource_unlock(gate) }
-        limit_exit(self.state.raw())
+        let raw = self.state.raw()
+        if !limit_enter(raw) { return 0 }
+        let rejected = builtin.lossy_to[i64](atomic_load_u64(builtin.lossy_to[usize](raw + LIMIT_REJECTED_OFF), .Acquire))
+        limit_exit(raw)
         return rejected
     }
 
     pub fn max_concurrent(self) -> i64 {
-        if !limit_enter(self.state.raw()) { return 0 }
-        let gate = self.lock()
-        let max_concurrent = limit_state(self.state.raw()).max_concurrent
-        unsafe { keel_sync_resource_unlock(gate) }
-        limit_exit(self.state.raw())
+        let raw = self.state.raw()
+        if !limit_enter(raw) { return 0 }
+        let max_concurrent = limit_max(raw)
+        limit_exit(raw)
         return max_concurrent
     }
 
+    /// Non-closing snapshot of in-flight and unpublished reserved permits.
+    @no_suspend
+    pub fn active(self) -> i64 {
+        return self.active_count()
+    }
+
     pub fn inner(move self) -> TaskMgr {
-        let LimitMgr { inner: inner, state: state } = move self
+        let LimitMgr { inner: inner, scope: scope, state: state } = move self
+        if scope != 0 {
+            // Local children need their owner to dispatch cancellation.
+            // Stop as soon as this scope drains, leaving siblings alone.
+            unsafe { keel_vthread_scope_cancel(scope) }
+            while !unsafe { keel_vthread_scope_poll(scope) } {
+                let progress = inner.pump(1)
+                if progress < 0 { break }
+                // A shielded cleanup may only become runnable on a timer tick.
+                if progress == 0 { unsafe { keel_rt_host_sleep_ms(1) } }
+            }
+            unsafe { keel_vthread_scope_destroy(scope) }
+        }
         let raw = state.raw()
-        let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](raw)) }
-        let mut s = limit_state(raw)
-        s.retiring = true
-        s.free_on_zero = true
-        let should_free = s.users == 0
-        limit_store(raw, s)
-        unsafe { keel_sync_resource_unlock(gate) }
-        if should_free {
+        let old = atomic_fetch_or_u64(builtin.lossy_to[usize](raw + LIMIT_USERS_OFF), LIMIT_RETIRING_BIT | LIMIT_FREE_BIT)
+        if (old & LIMIT_USERS_MASK) == 0 {
             __free_state(raw)
         }
         return inner
@@ -662,146 +1056,129 @@ fn limit_retire_inner(inner: TaskMgr, state: i64) -> void {
 
 impl Drop for LimitMgr {
     fn drop(move self) -> void {
-        let LimitMgr { inner: inner, state: state } = move self
+        if self.scope != 0 {
+            let _ = self.inner()
+            return
+        }
+        let LimitMgr { inner: inner, scope: _, state: state } = move self
         limit_retire_inner(inner, state.raw())
     }
 }
 
 impl LimitMgr {
+    fn owner(self) -> i64 {
+        return if self.scope == 0 { self.inner.handle } else { self.scope }
+    }
+
+    /// The local lease follows the same linear owner as the scheduler slot.
+    @manager_exit_lemma(kind: "reserve", owner: "self")
+    pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
+        let state = self.state.raw()
+        if !limit_reserve_reserved(state) { return Err(SpawnErr.Overloaded) }
+        let permit = reserve_permit[Payload](self.owner(), self.scope != 0, state) catch error {
+            limit_release_reserved(state)
+            return Err(error)
+        }
+        return Ok(move permit)
+    }
 
     pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
-        assert_msg(false, "spawn requires a direct call")
-        body()
-        return Err(SpawnErr.Other)
+        let state = self.state.raw()
+        if !limit_reserve_held(state, 2) { return Err(SpawnErr.Overloaded) }
+        defer limit_exit(state)
+        let result = spawn_owned(self.owner(), self.scope != 0, state, move body)
+        if result.is_ok() { limit_record_admission(state) }
+        else { limit_release_held(state) }
+        return result
     }
 
     @internal
-    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
-        let align = if alignment > 8 { alignment } else { 8 }
-        let mask = align - 1
-        let total_size = builtin.size_of[NativeTask]() + mask + size
-        let permit = limit_spawn_prepare(self, total_size, align)
-        if permit <= 0 {
-            if permit == 0 { return Err(SpawnErr.Other) }
-            return spawn_result(-permit)
-        }
-        let storage = unsafe { keel_vthread_spawn_permit_storage(permit) }
-        let data = (storage + builtin.size_of[NativeTask]() + mask) & ~mask
-        buffer_copy(data, env, size)
-        unsafe { ptr_store[NativeTask](storage, 0, NativeTask { run: run, env: data }) }
-        let invoke: NativeEntry = |p: i64| {
-            defer __free_state(p)
-            let raw = unsafe { keel_vthread_spawn_permit_storage(p) }
-            let task = unsafe { ptr_load[NativeTask](raw, 0) }
-            unsafe { task.run(task.env) }
-        }
-        let discard: NativeEntry = |p: i64| {
-            __free_state(p)
-        }
-        unsafe { keel_vthread_spawn_permit_commit(permit, invoke, discard) }
-        return Ok(void)
-    }
-
-    fn reserve_slot(self) -> Result[void, SpawnErr] {
-        if !limit_reserve_slot(self.state.raw()) { return Err(SpawnErr.Overloaded) }
-        return Ok(void)
-    }
-
-    // reserve_slot holds the state lease while the scheduler publishes the
-    // permit. Keep that lease through this update and the done callback.
-    fn record_admission(self) -> void {
-        limit_record_admission(self.state.raw())
-    }
-
-    fn release_slot(self) -> void {
-        limit_release_slot(self.state.raw())
+    pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        let state = self.state.raw()
+        // The task can complete before publish returns. Hold an independent
+        // reference for accounting even if the worker already released its slot.
+        if !limit_reserve_held(state, 2) { return Err(SpawnErr.Overloaded) }
+        defer limit_exit(state)
+        let result = spawn_task(self.owner(), self.scope != 0, state, init, env, size, alignment)
+        if result.is_ok() { limit_record_admission(state) }
+        else { limit_release_held(state) }
+        return result
     }
 }
 
-fn limit_reserve_slot(address: i64) -> bool {
-    if !limit_enter(address) { return false }
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    if state.inflight >= state.max_concurrent {
-        state.rejected += 1
-        limit_store(address, state)
-        unsafe { keel_sync_resource_unlock(gate) }
-        limit_exit(address)
-        return false
-    }
-    state.inflight += 1
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
-    return true
+fn limit_reserve_held(address: i64, leases: u64) -> bool {
+    return limit_acquire_permit(address, leases, false)
+}
+
+fn limit_reserve_reserved(address: i64) -> bool {
+    return limit_acquire_permit(address, 1, true)
+}
+
+fn limit_commit_reserved(address: i64) -> void {
+    // The permit CAS already charged the slot. Move the diagnostic counters
+    // before publishing to the worker, without creating a second charge.
+    let reserved = atomic_fetch_sub_u64(builtin.lossy_to[usize](address + LIMIT_RESERVED_OFF), 1)
+    assert_msg(reserved > 0, "LimitMgr: missing reservation")
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_HELD_OFF), 1)
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_ADMITTED_OFF), 1)
 }
 
 fn limit_record_admission(address: i64) -> void {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    state.admitted += 1
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_ADMITTED_OFF), 1)
 }
 
-fn limit_release_slot(address: i64) -> void {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    state.inflight -= 1
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
-    limit_exit(address)
+fn limit_release_held(address: i64) -> void {
+    limit_release_permit(address, false)
 }
 
-// limit_spawn_prepare owns one limiter slot until the runtime has either
-// executed the task or finished destroying its never-started environment.
-// A failed scheduler reservation never publishes a task and runs no callback.
-@no_suspend
-extern "C" fn keel_vthread_spawn_prepare_notified(manager: i64, size: i64, alignment: i64, done: extern "C" fn(i64) -> void, ctx: i64) -> i64
-
-fn limit_spawn_prepare(manager: LimitMgr, size: i64, alignment: i64) -> i64 {
-    let state = manager.state.raw()
-    let inner = manager.inner.handle
-    if !limit_reserve_slot(state) { return -1 }
-    limit_retain(state)
-    let done: extern "C" fn(i64) -> void = |address: i64| {
-        limit_release_slot(address)
-    }
-    let permit = unsafe {
-        keel_vthread_spawn_prepare_notified(inner, size, alignment, done, state)
-    }
-    if permit <= 0 {
-        limit_release_slot(state)
-        limit_exit(state)
-        return permit
-    }
-    limit_record_admission(state)
-    limit_exit(state)
-    return permit
-}
-
-// Compatibility entry for compilers that still box plain closures.
-fn limit_spawn_closure(manager: LimitMgr, run: extern "C" fn(i64) -> void, env: i64) -> Result[void, SpawnErr] {
-    assert_msg(false, "limit closure spawning requires a direct call")
-    unsafe { run(env) }
-    return Err(SpawnErr.Other)
+fn limit_release_reserved(address: i64) -> void {
+    limit_release_permit(address, true)
 }
 
 impl TaskManager for LimitMgr {
     pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
-        return self.spawn(move || { unsafe { keel_vthread_call_entry(entry, arg) } })
+        let job: send once fn() -> void = move || { unsafe { keel_vthread_call_entry(entry, arg) } }
+        return self.spawn(move job)
     }
 
     pub fn join_all(self, deadline: Deadline) -> bool {
-        return self.inner.join(deadline)
+        let bound = scope_deadline_ns(deadline)
+        let limit = if bound == 0 { Deadline.none() } else { Deadline.at_ns(bound) }
+        if self.scope == 0 { return self.inner.join(limit) }
+        // Unpublished permits count as active but cannot be pumped.
+        if !unsafe { kova_vscope_close(builtin.lossy_to[usize](self.scope)) } { return false }
+        // A recursive yield can run an owner-only child inline and prevent
+        // the parent from observing its deadline. A drained scope needs no drive.
+        if limit.as_ns() != 0 && !unsafe { kova_vthread_can_wait_bounded(self.inner.handle) } {
+            if !unsafe { keel_vthread_scope_poll(self.scope) } { return false }
+        }
+        while !unsafe { keel_vthread_scope_poll(self.scope) } {
+            if limit.expired() { return false }
+            let progress = self.inner.pump(1)
+            if progress < 0 {
+                if limit.as_ns() == 0 { break }
+                unsafe { keel_coro_yield() }
+            } else if progress == 0 {
+                unsafe { keel_rt_host_sleep_ms(1) }
+            }
+        }
+        let status = unsafe { keel_vthread_scope_join(self.scope) }
+        if status == -3 { return false } // Unresolved permit needs its owner.
+        // Scope exit can precede the final post-poll lease callback.
+        while self.active_count() != 0 {
+            if limit.expired() { return false }
+            unsafe { keel_coro_yield() }
+        }
+        return status == 0
     }
 
     pub fn active_count(self) -> i64 {
-        if !limit_enter(self.state.raw()) { return 0 }
-        let gate = self.lock()
-        let active = limit_state(self.state.raw()).inflight
-        unsafe { keel_sync_resource_unlock(gate) }
-        limit_exit(self.state.raw())
-        return active
+        let raw = self.state.raw()
+        if !limit_enter(raw) { return 0 }
+        let max_c = limit_max(raw)
+        let avail = builtin.lossy_to[i64](atomic_load_u64(builtin.lossy_to[usize](raw + LIMIT_PERMITS_OFF), .Acquire) & LIMIT_PERMIT_MASK)
+        limit_exit(raw)
+        return max_c - avail
     }
 }
 
@@ -840,6 +1217,14 @@ extern "C" fn keel_cleanup_pop(node: i64) -> void
 extern "C" fn keel_coro_pin_freeze() -> void
 extern "C" fn keel_coro_unpin_freeze() -> void
 
+@manager_exit_lemma(kind: "drain", owner: "children", writes: "children.handle,children.guarded")
+@requires(children.guarded && children.handle != 0)
+@ensures(children.handle == 0 && !children.guarded && children.manager == old(children.manager))
+fn scope_handoff(mut children: TaskScope) {
+    children.handle = 0
+    children.guarded = false
+}
+
 fn drain_and_destroy_scope(address: i64) -> void {
     let guard = unsafe { ptr_load[ScopeCleanup](address, 0) }
     // Native destruction closes admission under the child-count lock and
@@ -866,9 +1251,11 @@ fn register_scope_cleanup(address: i64) -> void {
 // The manager must be able to run children while the caller joins. Use an
 // isolated manager or call from within a running local manager. The borrowed
 // scope is valid during body. Return values may be used after all children join.
+@manager_exit_lemma(kind: "drain", owner: "$fresh", body: "body", writes: "scope")
 @scoped(body)
+@callback_send(body)
 pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
-    return with_task_scope_handle[Result[T, SpawnErr]](mgr.handle, limit, |children| {
+    return with_task_scope_handle[Result[T, SpawnErr]](mgr.handle, limit, move |children| {
         let result: Result[T, SpawnErr] = Ok(body(children))
         children.join() catch error {
             match result { Ok(_) => {}, Err(_) => {} };
@@ -882,14 +1269,16 @@ pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Resu
 // admission cancels the workers already running before the scope joins them.
 // Zero workers is an empty batch. A negative count is invalid.
 @scoped(worker)
+@callback_send(worker)
 @callback_sync(worker)
 pub fn scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScopeHandle) -> void) -> Result[void, SpawnErr] {
     if count < 0 { return Err(SpawnErr.Other) }
     if count == 0 { return Ok(void) }
-    return with_task_scope_handle[Result[void, SpawnErr]](mgr.handle, Deadline.none(), |mut children| {
+    return with_task_scope_handle[Result[void, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
         for _ in 0..count {
-            children.spawn(move || { worker(child_handle) }) catch error {
+            let job: scoped send once fn() -> void = move || { worker(child_handle) }
+            children.spawn(move job) catch error {
                 children.cancel()
                 // The original admission error takes precedence over cancellation.
                 let _ = children.join().is_ok()
@@ -913,30 +1302,35 @@ fn with_task_scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -
 @scoped(body)
 fn with_task_scope_handle[T](manager: i64, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
     if is_cancelled() { return Err(cancellation_error()) }
-    if limit.expired() { return Err(SpawnErr.TimedOut) }
+    let bound = scope_deadline_ns(limit)
+    if bound != 0 && monotonic_now_ns() >= bound { return Err(SpawnErr.TimedOut) }
     let guard = __alloc_state(builtin.size_of[ScopeCleanup]())
     assert_msg(guard != 0, "cannot allocate task scope guard")
-    let handle = unsafe { keel_vthread_scope_create(manager, effective_deadline_ns(limit)) }
+    let handle = unsafe { keel_vthread_scope_create(manager, bound) }
     if handle == 0 {
         __free_state(guard)
+        if bound >= 0 && unsafe { keel_vthread_is_closing(manager) } {
+            return Err(SpawnErr.ShuttingDown)
+        }
         return Err(SpawnErr.Other)
     }
-    let mut children = TaskScope { handle: handle, guarded: true }
+    let mut children = TaskScope { handle: handle, manager: manager, guarded: true, completion: false }
     unsafe {
         ptr_store[ScopeCleanup](guard, 0, ScopeCleanup {
-            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, scope: handle,
+            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, scope: handle
         })
     }
     // Children can borrow addresses from the parent's stack until join.
     unsafe { keel_coro_pin_freeze() }
     register_scope_cleanup(guard)
+    let binding = if bound == 0 { 0 } else { inline_deadline().__push(bound) }
     let result = body(children)
+    if binding != 0 { Local[i64].__pop(binding) }
     // The registered node handles runtime unwind while the body is active.
     unsafe { keel_cleanup_pop(guard) }
     // Native destruction takes ownership of the handle. Disarm the local
     // unique value before its automatic Drop runs at function exit.
-    children.handle = 0
-    children.guarded = false
+    scope_handoff(mut children)
     drain_and_destroy_scope(guard)
     return Ok(move result)
 }
@@ -1042,17 +1436,14 @@ fn par_start(address: i64) -> Completion {
 fn par_join(children: TaskScope, address: i64) -> Result[i64, SpawnErr] {
     let start = par_start(address)
     start.complete()
-    let join_error: Option[SpawnErr] = match children.join() {
-        Ok(_) => None,
-        Err(error) => Some(error),
-    }
+    let joined = children.join()
     // Branch failure cancels the child scope. Cancellation of the joining
     // task takes precedence over the recorded branch error.
     if is_cancelled() { return Err(cancellation_error()) }
     let batch = unsafe { ptr_load[ParBatch](address, 0) }
     if batch.winner != 0 { return Ok(batch.winner) }
-    let Some(error) = join_error else { return Ok(0) }
-    return Err(error)
+    joined?
+    return Ok(0)
 }
 
 fn par_invariant[T](message: String) -> T {
@@ -1076,10 +1467,12 @@ fn par_pair[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E]
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
     let start = par_start(batch)
-    return with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |mut children| {
+    return with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
-        children.spawn(move || { par_execute[A, E](child_handle, start, batch, a, if fail_fast { 1 } else { 0 }, first) })?
-        children.spawn(move || { par_execute[B, E](child_handle, start, batch, b, if fail_fast { 2 } else { 0 }, second) })?
+        let job_A: scoped send once fn() -> void = move || { par_execute[A, E](child_handle, start, batch, a, if fail_fast { 1 } else { 0 }, first) }
+        children.spawn(move job_A)?
+        let job_B: scoped send once fn() -> void = move || { par_execute[B, E](child_handle, start, batch, b, if fail_fast { 2 } else { 0 }, second) }
+        children.spawn(move job_B)?
         return par_join(children, batch)
     })?
 }
@@ -1130,11 +1523,14 @@ pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Res
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
     let start = par_start(batch)
-    let winner = (with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |mut children| {
+    let winner = (with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
-        children.spawn(move || { par_execute[A, E](child_handle, start, batch, a, 1, first) })?
-        children.spawn(move || { par_execute[B, E](child_handle, start, batch, b, 2, second) })?
-        children.spawn(move || { par_execute[C, E](child_handle, start, batch, c, 3, third) })?
+        let job_A: scoped send once fn() -> void = move || { par_execute[A, E](child_handle, start, batch, a, 1, first) }
+        children.spawn(move job_A)?
+        let job_B: scoped send once fn() -> void = move || { par_execute[B, E](child_handle, start, batch, b, 2, second) }
+        children.spawn(move job_B)?
+        let job_C: scoped send once fn() -> void = move || { par_execute[C, E](child_handle, start, batch, c, 3, third) }
+        children.spawn(move job_C)?
         return par_join(children, batch)
     })?)?
     let result: Result[(A, B, C), E] = if winner == 1 { Err(par_failure[A, E](a)) }
@@ -1164,3 +1560,324 @@ pub fn par_settled[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Resul
 extern "C" fn keel_vthread_is_retired(manager: i64) -> bool
 @no_suspend
 extern "C" fn keel_vthread_is_registered(manager: i64) -> bool
+@no_suspend
+extern "C" fn keel_vthread_is_closing(manager: i64) -> bool
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_sleep_supported() -> bool
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_is_canceled() -> bool
+@no_suspend
+extern "C" fn keel_task_timeout_trap_register(scope_handle: i64, node_addr: i64) -> bool
+@no_suspend
+extern "C" fn keel_task_timeout_trap_unregister(scope_handle: i64) -> void
+
+// ===========================================================================
+// KOV-2183A: Structured Timeout (`timeout` / `timeout_until`)
+// ===========================================================================
+
+/// Errors returned by `std.task.timeout` and `std.task.timeout_until`.
+@derive(PartialEq, Eq)
+pub enum TimeoutErr {
+    TimedOut,
+    Canceled,
+    Spawn(SpawnErr),
+    Trapped,
+    Unsupported,
+    Other,
+}
+
+const TIMEOUT_OPEN: i64 = 0
+const TIMEOUT_VALUE: i64 = 1
+const TIMEOUT_TRAPPED: i64 = 2
+const TIMEOUT_TIMED_OUT: i64 = 3
+const TIMEOUT_CANCELED: i64 = 4
+
+// Intrusive prefix MUST match `sl_timeout_trap_node_t` in rt_stackless_core.c
+// (`{ trapped, scope_handle, next }` = 24B). Zero extra allocation on register.
+@repr(.c)
+struct TimeoutState {
+    trapped: i64,
+    scope_handle: i64,
+    next: i64,
+    winner: i64,
+}
+
+fn timeout_state_alloc() -> i64 {
+    let address = __alloc_state(builtin.size_of[TimeoutState]())
+    if address == 0 { return 0 }
+    unsafe {
+        ptr_store[TimeoutState](address, 0, TimeoutState {
+            trapped: 0,
+            scope_handle: 0,
+            next: 0,
+            winner: TIMEOUT_OPEN,
+        })
+    }
+    return address
+}
+
+fn timeout_state_destroy(address: i64) -> void {
+    if address != 0 { __free_state(address) }
+}
+
+fn timeout_cell[T](storage: i64) -> *mut Option[T] {
+    let mask = builtin.align_of[Option[T]]() - 1
+    return unsafe { ptr.from_addr[*mut Option[T]](builtin.lossy_to[usize]((storage + mask) & ~mask)) }
+}
+
+fn timeout_slot_alloc[T]() -> i64 {
+    let mask = builtin.align_of[Option[T]]() - 1
+    let storage = __alloc_state(builtin.size_of[Option[T]]() + mask)
+    if storage != 0 {
+        let cell = timeout_cell[T](storage)
+        unsafe { *cell = None }
+    }
+    return storage
+}
+
+fn timeout_take[T](storage: i64) -> Option[T] {
+    let cell = timeout_cell[T](storage)
+    let slot = unsafe { *cell }
+    unsafe { *cell = None }
+    return move slot
+}
+
+fn timeout_slot_destroy[T](storage: i64) -> void {
+    if storage == 0 { return }
+    let slot = timeout_take[T](storage)
+    __free_state(storage)
+    match move slot {
+        Some(move value) => { drop(move value) },
+        None => {},
+    };
+}
+
+const TIMEOUT_TRAPPED_OFFSET: i64 = 0
+const TIMEOUT_WINNER_OFFSET: i64 = 24
+
+fn timeout_mark_winner(state_addr: i64, candidate: i64) -> i64 {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](state_addr)) }
+    // Never load/store the whole TimeoutState while registered: bytes [0..24)
+    // belong exclusively to the C intrusive trap registry.
+    let winner_addr = state_addr + TIMEOUT_WINNER_OFFSET
+    let mut winner = unsafe { ptr_load[i64](winner_addr, 0) }
+    if winner == TIMEOUT_OPEN {
+        winner = candidate
+        unsafe { ptr_store[i64](winner_addr, 0, winner) }
+    }
+    unsafe { keel_sync_resource_unlock(gate) }
+    return winner
+}
+
+// Call strictly AFTER keel_task_timeout_trap_unregister has returned.
+fn timeout_read_outcome(state_addr: i64) -> (i64, i64) {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](state_addr)) }
+    let trapped = unsafe { ptr_load[i64](state_addr + TIMEOUT_TRAPPED_OFFSET, 0) }
+    let winner = unsafe { ptr_load[i64](state_addr + TIMEOUT_WINNER_OFFSET, 0) }
+    unsafe { keel_sync_resource_unlock(gate) }
+    return (trapped, winner)
+}
+
+fn timeout_classify_cancel(bound: i64) -> TimeoutErr {
+    if bound != 0 && monotonic_now_ns() >= bound {
+        return TimeoutErr.TimedOut
+    }
+    return TimeoutErr.Canceled
+}
+
+@scoped(body)
+@callback_send(body)
+@callback_sync(body)
+fn timeout_execute[T: Send](
+    state_addr: i64,
+    slot_addr: i64,
+    bound: i64,
+    body: fn() -> T,
+) -> void {
+    // Check absolute deadline BEFORE cancellation so an expired scope deadline
+    // is never misclassified as explicit cancellation via `is_cancelled()`.
+    if bound != 0 && monotonic_now_ns() >= bound {
+        let _ = timeout_mark_winner(state_addr, TIMEOUT_TIMED_OUT)
+        return
+    }
+    if unsafe { keel_task_is_canceled() } {
+        if bound != 0 && monotonic_now_ns() >= bound {
+            let _ = timeout_mark_winner(state_addr, TIMEOUT_TIMED_OUT)
+        } else {
+            let _ = timeout_mark_winner(state_addr, TIMEOUT_CANCELED)
+        }
+        return
+    }
+    let value = body()
+    // Reject late completion before publishing so the losing value drops here
+    // without touching the parent-owned cell.
+    if bound != 0 && monotonic_now_ns() >= bound {
+        let _ = timeout_mark_winner(state_addr, TIMEOUT_TIMED_OUT)
+        drop(move value)
+        return
+    }
+    // Single writer while child runs; parent reads/destroys only after join.
+    let cell = timeout_cell[T](slot_addr)
+    unsafe { *cell = Some(move value) }
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](state_addr)) }
+    let winner_addr = state_addr + TIMEOUT_WINNER_OFFSET
+    if unsafe { ptr_load[i64](winner_addr, 0) } == TIMEOUT_OPEN {
+        let next_winner = if bound != 0 && monotonic_now_ns() >= bound {
+            TIMEOUT_TIMED_OUT
+        } else {
+            TIMEOUT_VALUE
+        }
+        unsafe { ptr_store[i64](winner_addr, 0, next_winner) }
+    }
+    unsafe { keel_sync_resource_unlock(gate) }
+}
+
+/// Runs `body` inside a private structured child scope bounded by `duration`.
+///
+/// Cancellation already observable returns `Err(TimeoutErr.Canceled)` without
+/// invoking `body`. Non-positive durations return `Err(TimeoutErr.TimedOut)`
+/// without invoking `body`. When expiration or parent cancellation wins, the
+/// child is canceled and unconditionally drained before returning so borrowed
+/// captures remain valid and any losing `T` is destroyed exactly once.
+/// Uses the same `@scoped(body) @callback_send(body) @callback_sync(body)`
+/// closure convention as `std.task.par`.
+@scoped(body)
+@callback_send(body)
+@callback_sync(body)
+pub fn timeout[T: Send](
+    mgr: TaskMgr,
+    duration: Duration,
+    body: fn() -> T,
+) -> Result[T, TimeoutErr] {
+    if unsafe { keel_task_is_canceled() } {
+        if !active_clock().is_sim() && unsafe { keel_task_sleep_supported() } {
+            let inherited = scope_deadline_ns(Deadline.none())
+            if inherited != 0 && monotonic_now_ns() >= inherited {
+                return Err(TimeoutErr.TimedOut)
+            }
+        }
+        return Err(TimeoutErr.Canceled)
+    }
+    let ns = duration.as_ns()
+    if ns <= 0 { return Err(TimeoutErr.TimedOut) }
+    if active_clock().is_sim() { return Err(TimeoutErr.Unsupported) }
+    if !unsafe { keel_task_sleep_supported() } { return Err(TimeoutErr.Unsupported) }
+    let inherited = scope_deadline_ns(Deadline.none())
+    if inherited != 0 && monotonic_now_ns() >= inherited { return Err(TimeoutErr.TimedOut) }
+    if is_cancelled() { return Err(timeout_classify_cancel(inherited)) }
+    let now = monotonic_now_ns()
+    let target = now.saturating_add(ns)
+    let limit = Deadline.at_ns(if target <= 0 { 1 } else { target })
+    return timeout_until[T](mgr, limit, body)
+}
+
+/// Runs `body` inside a private structured child scope bounded by absolute monotonic `limit`.
+///
+/// Cancellation already observable returns `Err(TimeoutErr.Canceled)` without
+/// invoking `body`. Already-expired deadlines return `Err(TimeoutErr.TimedOut)`
+/// without invoking `body`. `Deadline.none()` executes structurally without an
+/// additional deadline (still inheriting any enclosing task deadline).
+/// Guarantees mandatory child drainage before returning.
+/// Uses the same `@scoped(body) @callback_send(body) @callback_sync(body)`
+/// closure convention as `std.task.par`.
+@scoped(body)
+@callback_send(body)
+@callback_sync(body)
+pub fn timeout_until[T: Send](
+    mgr: TaskMgr,
+    limit: Deadline,
+    body: fn() -> T,
+) -> Result[T, TimeoutErr] {
+    let requested = limit.as_ns()
+    if requested != 0 && active_clock().is_sim() { return Err(TimeoutErr.Unsupported) }
+    if !unsafe { keel_task_sleep_supported() } { return Err(TimeoutErr.Unsupported) }
+    let bound = scope_deadline_ns(limit)
+    if bound != 0 && monotonic_now_ns() >= bound { return Err(TimeoutErr.TimedOut) }
+    if unsafe { keel_task_is_canceled() } { return Err(timeout_classify_cancel(bound)) }
+    if is_cancelled() { return Err(timeout_classify_cancel(bound)) }
+
+    let state_addr = timeout_state_alloc()
+    if state_addr == 0 { return Err(TimeoutErr.Spawn(SpawnErr.Overloaded)) }
+    defer timeout_state_destroy(state_addr)
+
+    let slot_addr = timeout_slot_alloc[T]()
+    if slot_addr == 0 { return Err(TimeoutErr.Spawn(SpawnErr.Overloaded)) }
+    defer timeout_slot_destroy[T](slot_addr)
+
+    let join_res: Result[Result[void, SpawnErr], SpawnErr] = with_task_scope_handle[Result[void, SpawnErr]](
+        mgr.handle,
+        limit,
+        |children| {
+            let scope_handle = children.handle
+            if !unsafe { keel_task_timeout_trap_register(scope_handle, state_addr) } {
+                return Err(SpawnErr.Overloaded)
+            }
+            defer { unsafe { keel_task_timeout_trap_unregister(scope_handle) } }
+            let job: scoped send once fn() -> void = move || {
+                timeout_execute[T](state_addr, slot_addr, bound, body)
+            }
+            children.spawn(move job) catch spawn_err {
+                match spawn_err {
+                    SpawnErr.ShuttingDown => {
+                        if bound != 0 && monotonic_now_ns() >= bound {
+                            return Err(SpawnErr.TimedOut)
+                        }
+                        if unsafe { keel_task_is_canceled() } {
+                            return Err(SpawnErr.Canceled)
+                        }
+                        return Err(SpawnErr.ShuttingDown)
+                    },
+                    SpawnErr.Canceled => {
+                        if bound != 0 && monotonic_now_ns() >= bound {
+                            return Err(SpawnErr.TimedOut)
+                        }
+                        return Err(SpawnErr.Canceled)
+                    },
+                    e => { return Err(e) },
+                };
+            }
+            return children.join()
+        },
+    )
+
+    let (trapped, winner) = timeout_read_outcome(state_addr)
+    if trapped != 0 || winner == TIMEOUT_TRAPPED { return Err(TimeoutErr.Trapped) }
+
+    // Distinguish pre-scope rejection (no drainage occurred) from the native
+    // scope join result (which preserves the winning reason recorded before
+    // drainage, never flipped by cleanup duration).
+    match join_res {
+        Err(SpawnErr.TimedOut) => { return Err(TimeoutErr.TimedOut) },
+        Err(SpawnErr.Canceled) => { return Err(timeout_classify_cancel(bound)) },
+        Err(e) => { return Err(TimeoutErr.Spawn(e)) },
+        Ok(inner) => {
+            match inner {
+                Err(SpawnErr.Canceled) => { return Err(TimeoutErr.Canceled) },
+                Err(SpawnErr.TimedOut) => {
+                    if winner == TIMEOUT_VALUE {
+                        match timeout_take[T](slot_addr) {
+                            Some(move value) => { return Ok(move value) },
+                            None => { return Err(TimeoutErr.Other) },
+                        };
+                    }
+                    return Err(TimeoutErr.TimedOut)
+                },
+                Err(e) => { return Err(TimeoutErr.Spawn(e)) },
+                Ok(_) => {},
+            };
+        },
+    };
+
+    if winner == TIMEOUT_VALUE {
+        match timeout_take[T](slot_addr) {
+            Some(move value) => { return Ok(move value) },
+            None => { return Err(TimeoutErr.Other) },
+        };
+    }
+    if winner == TIMEOUT_TIMED_OUT { return Err(TimeoutErr.TimedOut) }
+    if winner == TIMEOUT_CANCELED { return Err(TimeoutErr.Canceled) }
+    if unsafe { keel_task_is_canceled() } { return Err(TimeoutErr.Canceled) }
+    return Err(TimeoutErr.TimedOut)
+}

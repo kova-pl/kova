@@ -1,0 +1,73 @@
+package stage1.verify.obs_binding
+
+import stage1.build_dag_json.{build_json_raw, build_json_text}
+
+pub struct ObservationBinding {
+    pub operation_id: u32,
+    pub operation_dictionary_digest: String,
+    pub build_id: String,
+    pub fact_id: String,
+    pub site_key: String,
+    pub vc_key: String,
+    pub fact_receipt: String,
+    pub code_epoch: u64,
+    pub capture_digest: String,
+    pub witness_event: String,
+    pub check_kind: u16,
+    pub check_outcome: u16,
+    pub premise_known_mask: u64,
+    pub premise_pass_mask: u64,
+    pub required_planes: u64,
+    pub evidence_complete: bool,
+}
+
+// Supplied by the validated frame decoder. The two low premise bits mean
+// known/pass for the exact arithmetic or index domain, respectively.
+pub struct CheckedEvent {
+    pub operation_id: u32,
+    pub event_id: String,
+    pub kind: u16,
+    pub predicate: u16,
+    pub ticket: u64,
+    pub attempt: u64,
+    pub aux: u64,
+    pub code_epoch: u64,
+    pub identity_valid: bool,
+}
+
+fn binding_is_hex64(s: String) -> bool {
+    if s.len() != 64 { return false }
+    for b in s.as_bytes() {
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+    }
+    return true
+}
+
+pub fn bind_checked_event(row: String, dictionary_digest: String, capture_digest: String,
+                          ev: CheckedEvent) -> Option[ObservationBinding] {
+    if ev.operation_id == 0 || ev.code_epoch == 0 ||
+        build_json_raw(row, "operation_id") != f"{ev.operation_id}" ||
+        build_json_raw(row, "code_epoch") != f"{ev.code_epoch}" { return None }
+    let site = build_json_text(row, "site_key")
+    let vc = build_json_text(row, "vc_key")
+    let receipt = build_json_text(row, "proof_receipt")
+    let bid = build_json_text(row, "build_id")
+    let fid = build_json_text(row, "fact_id")
+    let predicate = build_json_text(row, "fact_kind")
+    let supported = (predicate == "in_bounds" && ev.predicate == 2) ||
+        (predicate == "no_overflow" && ev.predicate == 1)
+    let complete_kind = ev.kind == 0x1201 || ev.kind == 0x1202 || ev.kind == 0x1204
+    let complete = supported && ev.identity_valid && ev.event_id != "" && bid != "" && fid != "" &&
+        ev.ticket != 0 && ev.ticket == ev.attempt && complete_kind &&
+        binding_is_hex64(dictionary_digest) && binding_is_hex64(capture_digest) &&
+        binding_is_hex64(site) && binding_is_hex64(vc) && binding_is_hex64(receipt) &&
+        (ev.aux & 1) != 0
+    return Some(ObservationBinding {
+        operation_id: ev.operation_id, operation_dictionary_digest: dictionary_digest,
+        build_id: bid, fact_id: fid,
+        site_key: site, vc_key: vc, fact_receipt: receipt, code_epoch: ev.code_epoch,
+        capture_digest: capture_digest, witness_event: ev.event_id, check_kind: ev.predicate,
+        check_outcome: ev.kind, premise_known_mask: ev.aux & 1,
+        premise_pass_mask: (ev.aux >> 1) & 1, required_planes: 1, evidence_complete: complete })
+}

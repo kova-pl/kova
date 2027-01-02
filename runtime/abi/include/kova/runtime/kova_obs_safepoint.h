@@ -45,6 +45,9 @@ typedef struct kova_obs_probe_lease {
     kova_obs_pred_t pred_vm[KOVA_OBS_MAX_PRED];
 } kova_obs_probe_lease_t;
 
+// Optional worker-local, nonblocking lease accounting. Cleared on detach.
+typedef bool (*kova_obs_budget_hook_t)(uint64_t lease_id, uint32_t bytes);
+void kova_obs_set_budget_hook(kova_obs_budget_hook_t hook);
 struct kova_obs_record;
 // One lease per bound worker. Site N uses bit N. Bytes include the whole slot.
 // Only static loc_id, PROBE_HIT and the runtime timestamp are unconditional metadata.

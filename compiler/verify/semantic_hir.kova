@@ -1,0 +1,629 @@
+//! Slice declarations using frontend spans, then discard coordinates. Call
+//! targets and constant values come from the resolved HIR, never token names.
+package stage1.verify.semantic_hir
+
+import stage1.kova_hir_model.{
+    TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT,
+    HIR_EXPR_BINARY, HIR_EXPR_INT, HIR_EXPR_INDEX, HIR_EXPR_STR, HIR_EXPR_GLOBAL, HIR_EXPR_LOCAL, HIR_PAT_BIND, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EXPR_FN_REF, HIR_EFLAG_BUILTIN,
+}
+import stage1.kova_hir_pool.{HIR_NONE, hir_fmt_u32, hir_i64, hir_u32,
+    HIR_TY_ARRAY, HIR_TY_OPT, HIR_TY_RES, HIR_TY_REF, HIR_TY_SLICE, HIR_TY_SLICE_MUT,
+    HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_MAYBE_UNINIT, HIR_TY_FNPTR, HIR_TY_CLOSURE,
+    HIR_TY_STRUCT, HIR_TY_ENUM, HIR_TY_TRAIT, HIR_TY_TUPLE, HIR_TY_ERRUNION, HIR_TY_FIELD_PROJ,
+}
+import stage1.kinds.{TOK_STR}
+import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream, lex_syntax_source}
+import stage1.storage.map.{DomainMap, DomainSet}
+import stage1.storage.vec.{DomainVec}
+import std.text.{contains}
+import stage1.kova_hir_proof_index.{ModuleProofIndex, ProofTarget, SccSummary, SummaryKind}
+import stage1.kova_hir_region_effect.{HirVisit, WriteSetSummary, RegionRootKind, RegionAccess, effect_walk, empty_write_set, walk_hir_effects, encode_hir_trace, finalize_effect_digest}
+import stage1.kova_hir_model.{HIR_CONTRACT_REQUIRES, HIR_CONTRACT_ENSURES}
+import stage1.verify.termination.{HIR_CONTRACT_DECREASES}
+import stage1.verify.proof_encap.{AbstractContractDescriptor, AbstractTypeIdentity, GhostDefinition, LogicalDependency, VerificationBounds, compute_contract_digest}
+import stage1.verify.semantic_closure.{implementation_digest}
+import stage1.build_dag_json.{build_less}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex}
+import stage1.verify.smt_emit.{smt_type_from_hir}
+import stage1.verify.hir_to_smt.{VerifyVcGoal, HIR_CONTRACT_LOOP_INVARIANT}
+import stage1.verify.semantic_closure.{SemanticGraph, semantic_field}
+import std.fmt.{Buf, fmt_i64}
+
+pub fn proof_symbol(hir: TypedHir, f: HirFunc) -> String {
+    let mut key = semantic_field(hir.pool.sym_text(f.link_sym))
+    key = key + semantic_field(hir.pool.canonical_type_key(f.owner_type_id))
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        key = key + semantic_field(hir.pool.canonical_type_key(p.type_id))
+    }
+    return key + "->" + hir.pool.canonical_type_key(f.ret_type)
+}
+
+// Number simple local bindings within their own body. Only replace tokens
+// identified by typed binding/use spans. Never substitute by spelling alone.
+fn proof_binding(hir: TypedHir, stream: SyntaxTokenStream, file_id: i64, ordinals: DomainMap[i64, i64],
+    names: DomainMap[i64, String], span: AstSpan, lid: u32) {
+    let slot = ordinals.get(hir_i64(lid)) ?? { return }
+    let file = builtin.to[i64](span.file_id)
+    if file != file_id || hir_i64(lid) >= hir.locals.len() { return }
+    let pos = hir_i64(span.tok_start)
+    if pos >= stream.len() || hir_i64(span.tok_end) != pos + 1 { return }
+    let local = hir.locals.index_get(hir_i64(lid))
+    if local.is_param || stream.texts.index_get(pos) != hir.pool.sym_text(local.name_sym) { return }
+    let _ = names.insert(file * 4294967296 + pos, "$local" + fmt_i64(slot))
+}
+
+fn proof_bindings(hir: TypedHir, stream: SyntaxTokenStream, file_id: i64, names: DomainMap[i64, String]) {
+    let ordinals = DomainMap[i64, i64].new()
+    for body in hir.bodies {
+        if hir.mono_origin_fn.contains(hir_i64(body.fn_id)) { continue }
+        if hir_i64(body.fn_id) >= hir.funcs.len() ||
+           builtin.to[i64](hir.funcs.index_get(hir_i64(body.fn_id)).span.file_id) != file_id { continue }
+        for i in 0..hir_i64(body.local_len) {
+            let _ = ordinals.insert(hir_i64(body.local_start) + i, i)
+        }
+    }
+    for pat in hir.pats {
+        if pat.kind == HIR_PAT_BIND { proof_binding(hir, stream, file_id, ordinals, names, pat.span, pat.local_id) }
+    }
+    for e in hir.exprs {
+        if e.kind == HIR_EXPR_LOCAL { proof_binding(hir, stream, file_id, ordinals, names, e.span, e.data0) }
+        // Only a literal message is presentation. Preserve computed arguments,
+        // the condition, and calls to user functions with the same spelling.
+        if e.kind != HIR_EXPR_CALL || (e.flags & HIR_EFLAG_BUILTIN) == 0 || e.data2 != 2 { continue }
+        let builtin_name = hir.pool.sym_text(e.data3)
+        if builtin_name != "assert_msg" && builtin_name != "builtin.assert_msg" { continue }
+        let arg = hir_i64(e.data1) + 1
+        if arg >= hir.extra_u32.len() { continue }
+        let id = hir_i64(hir.extra_u32.index_get(arg))
+        if id >= hir.exprs.len() { continue }
+        let msg = hir.exprs.index_get(id)
+        let file = builtin.to[i64](msg.span.file_id)
+        let pos = hir_i64(msg.span.tok_start)
+        if msg.kind != HIR_EXPR_STR || file != file_id || msg.span.file_id != e.span.file_id ||
+            pos < hir_i64(e.span.tok_start) || pos >= hir_i64(e.span.tok_end) || hir_i64(msg.span.tok_end) != pos + 1 { continue }
+        if pos < stream.len() && stream.kinds.index_get(pos) == TOK_STR {
+            let _ = names.insert(file * 4294967296 + pos, "$diagnostic")
+        }
+    }
+}
+
+fn proof_tokens(stream: SyntaxTokenStream, start: i64, end: i64, file: i64, names: DomainMap[i64, String]) -> String {
+    let mut out = Buf.new()
+    defer out.drop()
+    for i in start..end {
+        let text = names.get(file * 4294967296 + i) ?? stream.texts.index_get(i)
+        out.append(fmt_i64(stream.kinds.index_get(i)) + ":" + semantic_field(text))
+    }
+    return out.finish()
+}
+
+pub fn proof_expression(text: String) -> String {
+    let stream = lex_syntax_source(text, "", 0)
+    defer stream.destroy()
+    let names = DomainMap[i64, String].new()
+    return proof_tokens(stream, 0, stream.len(), 0, names)
+}
+
+// Token offsets join expressions to their enclosing declarations only.
+fn proof_interval(span: AstSpan, owners: DomainMap[i64, String], key: String) {
+    let base = builtin.to[i64](span.file_id) * 4294967296
+    for i in hir_i64(span.tok_start)..hir_i64(span.tok_end) {
+        let _ = owners.insert(base + i, key)
+    }
+}
+
+// Visit each type once per consuming declaration. Nominal definitions
+// have separate graph nodes so recursive fields terminate at an edge.
+fn proof_type_edge(hir: TypedHir, definitions: DomainMap[i64, String], seen: DomainSet[String],
+    key: String, tid: u32, edges: DomainVec[String]) {
+    if tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() { return }
+    let row = hir.pool.type_row(tid)
+    let k = row.kind
+    let nominal = k == HIR_TY_STRUCT || k == HIR_TY_ENUM
+    let list = nominal || k == HIR_TY_TRAIT || k == HIR_TY_TUPLE || k == HIR_TY_ERRUNION ||
+        k == HIR_TY_FNPTR || k == HIR_TY_CLOSURE
+    let pair = k == HIR_TY_RES || k == HIR_TY_FIELD_PROJ
+    let first = pair || k == HIR_TY_OPT || k == HIR_TY_REF || k == HIR_TY_ARRAY ||
+        k == HIR_TY_SLICE || k == HIR_TY_SLICE_MUT || k == HIR_TY_PTR || k == HIR_TY_PTR_MUT ||
+        k == HIR_TY_MAYBE_UNINIT || k == HIR_TY_FNPTR || k == HIR_TY_CLOSURE
+    if (!list && !first) || !seen.insert(f"{tid}:" + key) { return }
+    if nominal {
+        if let Some(name) = definitions.get(hir_i64(row.def_id)) { edges.push(name) }
+    }
+    if first { proof_type_edge(hir, definitions, seen, key, row.first, edges) }
+    if pair { proof_type_edge(hir, definitions, seen, key, row.second, edges) }
+    if list {
+        for i in 0..hir_i64(row.extra_len) {
+            proof_type_edge(hir, definitions, seen, key, hir.pool.extra_at(row.extra_start + hir_u32(i)), edges)
+        }
+    }
+}
+
+fn proof_signature_edges(hir: TypedHir, f: HirFunc, definitions: DomainMap[i64, String],
+    seen: DomainSet[String], key: String, edges: DomainVec[String]) {
+    proof_type_edge(hir, definitions, seen, key, f.owner_type_id, edges)
+    proof_type_edge(hir, definitions, seen, key, f.ret_type, edges)
+    for i in 0..hir_i64(f.param_len) {
+        let param = hir.params.index_get(hir_i64(f.param_start) + i)
+        proof_type_edge(hir, definitions, seen, key, param.type_id, edges)
+    }
+}
+
+// Discover edges from typed spans first. Only declarations reached from a
+// selected target need source tokens. Package IDs and token coordinates are
+// deliberately absent from the resulting fingerprints.
+pub struct ProofSlice {
+    pub key: String,
+    pub span: AstSpan,
+    pub prefix: String,
+}
+
+pub fn proof_collect_file(graph: SemanticGraph, hir: TypedHir, slices: DomainVec[ProofSlice],
+                          stream: SyntaxTokenStream, file: i64) -> Result[void, String] {
+    let names = DomainMap[i64, String].new()
+    proof_bindings(hir, stream, file, names)
+    for item in slices {
+        if builtin.to[i64](item.span.file_id) != file { continue }
+        let start = hir_i64(item.span.tok_start)
+        let end = hir_i64(item.span.tok_end)
+        if start >= end || end > stream.len() {
+            return Err("invalid proof dependency span in " + stream.file + " for " + item.key)
+        }
+        let _ = graph.add(item.key, stream.file, item.prefix + proof_tokens(stream, start, end, file, names))
+    }
+    return Ok(void)
+}
+
+// Call in consumer-before-provider order. Each round expands only new local
+// declarations. The shared set carries unresolved imports to later packages.
+pub fn proof_collect(graph: SemanticGraph, hir: TypedHir, contracts: DomainVec[HirContract],
+    loop_owners: DomainMap[i64, u32], needed: DomainSet[String]) -> DomainVec[ProofSlice] {
+    let slices = DomainVec[ProofSlice].new()
+    if needed.is_empty() { return slices }
+    let definitions = DomainMap[i64, String].new()
+    let funcs = DomainMap[i64, String].new()
+    let pending = DomainSet[String].create()
+    let wave = DomainSet[String].create()
+    let seen = DomainSet[String].create()
+    for t in hir.types {
+        let key = "type:" + hir.pool.canonical_type_key(t.type_id)
+        let _ = definitions.insert(hir_i64(t.def_id), key)
+        if !t.is_imported { let _ = pending.insert(key) }
+    }
+    let globals = DomainMap[i64, String].new()
+    for g in hir.globals {
+        let name = hir.pool.sym_text(g.name_sym)
+        let gid = hir_i64(g.def_id)
+        if g.is_imported {
+            // Cloned globals need not occupy slots in the import table.
+            if let Some(provider) = hir.attributes.get("$global_pkg$" + hir_fmt_u32(g.def_id)) {
+                let _ = globals.insert(gid, "global:" + semantic_field(provider) + name)
+            }
+            continue
+        }
+        let key = "global:" + semantic_field(hir.module.pkg_name) + name
+        let _ = globals.insert(gid, key)
+        let _ = pending.insert(key)
+    }
+    for f in hir.funcs {
+        let id = hir_i64(f.def_id)
+        if f.is_imported && !hir.mono_origin_fn.contains(id) { continue }
+        let key = proof_symbol(hir, f)
+        let _ = funcs.insert(id, key)
+        let _ = pending.insert(key)
+    }
+    while !pending.is_empty() {
+        wave.clear()
+        for key in needed {
+            if pending.remove(key) { let _ = wave.insert(key) }
+        }
+        if wave.is_empty() { break }
+        let owners = DomainMap[i64, String].new()
+        // Include field types only when their owning type is consumed.
+        for t in hir.types {
+            if t.is_imported { continue }
+            let key = definitions.get(hir_i64(t.def_id)) ?? { continue }
+            if !wave.contains(key) { continue }
+            slices.push(ProofSlice { key: key, span: t.span, prefix: "" })
+            let node = graph.ensure(key)
+            for i in 0..hir_i64(t.field_len) {
+                proof_type_edge(hir, definitions, seen, key, hir.fields.index_get(hir_i64(t.field_start) + i).type_id, node.edges)
+            }
+            for i in 0..hir_i64(t.variant_len) {
+                let v = hir.variants.index_get(hir_i64(t.variant_start) + i)
+                for j in 0..hir_i64(v.payload_len) {
+                    proof_type_edge(hir, definitions, seen, key, hir.extra_u32.index_get(hir_i64(v.payload_start) + j), node.edges)
+                }
+            }
+        }
+        for g in hir.globals {
+            if g.is_imported { continue }
+            let key = globals.get(hir_i64(g.def_id)) ?? { continue }
+            if !wave.contains(key) { continue }
+            let _ = graph.ensure(key)
+            slices.push(ProofSlice { key: key, span: g.span, prefix: "" })
+            proof_interval(g.span, owners, key)
+        }
+        for f in hir.funcs {
+            let key = funcs.get(hir_i64(f.def_id)) ?? { continue }
+            if !wave.contains(key) { continue }
+            // An instantiated template has the provider's span, which must never
+            // be interpreted as an interval in the importing source file.
+            if let Some(origin) = hir.mono_origin_fn.get(hir_i64(f.def_id)) {
+                if origin != f.def_id && hir_i64(origin) < hir.funcs.len() {
+                    let template = hir.funcs.index_get(hir_i64(origin))
+                    let instance = graph.add(key, "", f"instance:{f.effect_flags}")
+                    proof_signature_edges(hir, f, definitions, seen, key, instance.edges)
+                    let provider = hir.generic_providers.get(hir_i64(origin)) ?? ""
+                    if provider == "std.contracts.axioms" {
+                        instance.edges.push("tcb:std.contracts.axioms")
+                    } else {
+                        instance.edges.push(proof_symbol(hir, template))
+                    }
+                    continue
+                }
+            }
+            if f.is_imported { continue }
+            let node = graph.ensure(key)
+            slices.push(ProofSlice { key: key, span: f.span, prefix: f"fn:{f.effect_flags}:" })
+            proof_interval(f.span, owners, key)
+            proof_signature_edges(hir, f, definitions, seen, key, node.edges)
+        }
+        for c in contracts {
+            let key = if c.kind == HIR_CONTRACT_INVARIANT {
+                definitions.get(hir_i64(c.owner_id)) ?? { continue }
+            } else {
+                let fid = if c.kind == HIR_CONTRACT_LOOP_INVARIANT {
+                    loop_owners.get(hir_i64(c.owner_id)) ?? { continue }
+                } else { c.owner_id }
+                if hir_i64(fid) >= hir.funcs.len() { continue }
+                proof_symbol(hir, hir.funcs.index_get(hir_i64(fid)))
+            }
+            if wave.contains(key) {
+                let _ = graph.add(key, "", f"contract:{c.kind}:" + proof_expression(c.source_text))
+                proof_interval(c.span, owners, key)
+            }
+        }
+        for call in hir.call_edges {
+            if hir_i64(call.caller_fn_id) >= hir.funcs.len() || hir_i64(call.callee_fn_id) >= hir.funcs.len() { continue }
+            let caller = funcs.get(hir_i64(call.caller_fn_id)) ?? { continue }
+            if !wave.contains(caller) { continue }
+            if let Some(node) = graph.nodes.get(caller) {
+                node.edges.push(proof_symbol(hir, hir.funcs.index_get(hir_i64(call.callee_fn_id))))
+            }
+        }
+        // Function references and contract calls aren't necessarily runtime calls.
+        for expr in hir.exprs {
+            let off = builtin.to[i64](expr.span.file_id) * 4294967296 + hir_i64(expr.span.tok_start)
+            let key = owners.get(off) ?? { continue }
+            let node = graph.nodes.get(key) ?? { continue }
+            proof_type_edge(hir, definitions, seen, key, expr.type_id, node.edges)
+            if expr.kind == HIR_EXPR_GLOBAL && hir_i64(expr.data0) < hir.globals.len() {
+                let g = hir.globals.index_get(hir_i64(expr.data0))
+                // An unresolved edge makes digest construction fail for consumers.
+                node.edges.push(globals.get(hir_i64(expr.data0)) ?? "unresolved-global:" + hir.pool.sym_text(g.name_sym))
+                let value = if g.const_str_sym == HIR_NONE { "" } else { hir.pool.sym_text(g.const_str_sym) }
+                let identity = semantic_field(hir.pool.sym_text(g.name_sym)) + semantic_field(hir.pool.canonical_type_key(g.type_id))
+                let _ = graph.add(key, "", "global:" + identity + f"{g.const_int}:{g.is_unsigned_hi}:{g.wide_mag}:{g.wide_neg}:" + value)
+            } else if (expr.kind == HIR_EXPR_FN_REF || expr.kind == HIR_EXPR_CALL || expr.kind == HIR_EXPR_METHOD_CALL) &&
+                (expr.flags & HIR_EFLAG_BUILTIN) == 0 && hir_i64(expr.data0) < hir.funcs.len() {
+                node.edges.push(proof_symbol(hir, hir.funcs.index_get(hir_i64(expr.data0))))
+            }
+        }
+        for key in wave {
+            let _ = needed.remove(key)
+            if let Some(node) = graph.nodes.get(key) {
+                for edge in node.edges {
+                    if !graph.nodes.contains(edge) { let _ = needed.insert(edge) }
+                }
+            }
+        }
+    }
+    return slices
+}
+
+// Expensive terms can occur in the path assumptions, not just the goal.
+// Show candidate source expressions, never claim to have a solver profile.
+pub fn theory_diagnostic(hir: TypedHir, f: HirFunc, streams: DomainVec[SyntaxTokenStream],
+                         goal: VerifyVcGoal) -> String {
+    let smt = goal.semantic_smt
+    let mul = contains(smt, "(bvmul ")
+    let div = contains(smt, "(bvsdiv ") || contains(smt, "(bvudiv ") ||
+        contains(smt, "(bvsrem ") || contains(smt, "(bvurem ") || contains(goal.goal_name, "by_zero")
+    let arrays = contains(smt, "(select ") || contains(smt, "(store ")
+    let quant = contains(smt, "(forall ") || contains(smt, "(exists ")
+    let file = builtin.to[i64](f.span.file_id)
+    if file >= streams.len() || (!mul && !div && !arrays && !quant) { return "" }
+    let stream = streams.index_get(file)
+    let mut out = Buf.new()
+    defer out.drop()
+    if quant { out.append(" quantified VC") }
+    if arrays { out.append(" array access") }
+    for e in hir.exprs {
+        let span = e.span
+        if span.file_id != f.span.file_id || span.tok_start < f.span.tok_start ||
+           span.tok_end > f.span.tok_end || hir_i64(span.tok_end) > stream.len() { continue }
+        let mut label = ""
+        let mut tid = e.type_id
+        if e.kind == HIR_EXPR_BINARY && hir_i64(e.data2) < hir.exprs.len() && hir_i64(e.data1) < hir.exprs.len() {
+            let left = hir.exprs.index_get(hir_i64(e.data1))
+            let right = hir.exprs.index_get(hir_i64(e.data2))
+            if right.kind == HIR_EXPR_INT { continue }
+            if mul && e.data0 == 42 && left.kind != HIR_EXPR_INT { label = "symbolic multiplication" }
+            if div && (e.data0 == 47 || e.data0 == 37) { label = "symbolic divisor" }
+        } else if arrays && e.kind == HIR_EXPR_INDEX {
+            label = "array index"
+            if hir_i64(e.data1) < hir.exprs.len() { tid = hir.exprs.index_get(hir_i64(e.data1)).type_id }
+        }
+        if label == "" { continue }
+        let ty = smt_type_from_hir(hir, tid)
+        out.append(f" {label} ({ty.bits}-bit) at {stream.file}:{span.line}:{span.col} `")
+        for i in hir_i64(span.tok_start)..hir_i64(span.tok_end) {
+            if i > hir_i64(span.tok_start) { out.append(" ") }
+            out.append(stream.texts.index_get(i))
+        }
+        out.append("`")
+    }
+    let detail = out.finish()
+    if detail == "" { return "" }
+    return ". Possible cost:" + detail + ". Strengthen operand bounds or split the obligation."
+}
+
+// Indexed by the S1 condensation order, never by a source location. Internal
+// calls do not become logical dependencies of their own induction hypothesis.
+pub struct ComponentPlan {
+    pub identity: LogicalDependency,
+    pub subject: String,
+    pub clauses: DomainVec[HirContract],
+    pub kind: SummaryKind,
+    pub members: DomainVec[u32],
+    pub dependencies: DomainVec[LogicalDependency],
+    pub implementation: String,
+    pub expanded: String,
+    pub body: String,
+    pub frame: String,
+    pub measure: String,
+    pub assumptions: String,
+    pub inline_cost: i64,
+    pub normal_return: bool,
+    pub imported_contract: bool,
+    pub needs_summary: bool,
+    pub complete: bool,
+}
+
+fn descriptor(pkg: String, module_id: String, t: ProofTarget) -> AbstractContractDescriptor {
+    let mut layout = Vec[String].new()
+    layout.push(t.abi_digest)
+    layout.push(t.data_layout_digest)
+    layout.push(f"{t.triple}/{t.byte_order}/{t.pointer_bits}/{t.pointer_align}")
+    let mut memory = Vec[String].new()
+    memory.push("kova.memory.v1")
+    return AbstractContractDescriptor {
+        package_id: pkg, module_id: module_id, preconditions: Vec[String].new(), postconditions: Vec[String].new(),
+        abstract_invariants: Vec[String].new(), transition_guarantees: Vec[String].new(),
+        framing_effects: Vec[String].new(), abstract_types: Vec[AbstractTypeIdentity].new(),
+        ghost_defs: Vec[GhostDefinition].new(), concurrency_assumptions: Vec[String].new(),
+        memory_model_assumptions: move memory, layout_assumptions: move layout,
+        arithmetic_semantics: t.arithmetic_semantics, verification_semantics: "smt.v3-fv053/" + t.assertion_profile,
+        imported_dependencies: Vec[LogicalDependency].new(),
+    }
+}
+
+fn predicate_digest(hir: TypedHir, index: ModuleProofIndex, c: HirContract, owner: u32,
+                    mut desc: AbstractContractDescriptor) -> Result[String, String] {
+    let f = hir.funcs.index_get(hir_i64(owner))
+    // Use the formal/result namespace for declarations without a local body.
+    let base = if c.kind != HIR_CONTRACT_LOOP_INVARIANT && f.param_len > 0 {
+        hir.params.index_get(hir_i64(f.param_start)).local_id
+    } else if c.kind != HIR_CONTRACT_LOOP_INVARIANT && c.result_local != HIR_NONE {
+        c.result_local
+    } else if let Some(body) = hir.bodies.get(hir_i64(f.body_id)) {
+        body.local_start
+    } else { 0 }
+    let mut walk = effect_walk()
+    walk.direct_only = true
+    let mut effects = empty_write_set()
+    walk_hir_effects(hir, owner, walk, HirVisit { kind: 0, id: c.expr_id },
+        DomainVec[WriteSetSummary].new(), mut effects)
+    let mut encoded = Buf.new()
+    defer encoded.drop()
+    if !effects.complete || !encode_hir_trace(hir, walk, hir_i64(base), mut encoded) {
+        return Err("incomplete typed predicate")
+    }
+    if c.result_local != HIR_NONE {
+        encoded.append("result/" + fmt_i64(hir_i64(c.result_local) - hir_i64(base)))
+    }
+    for id in walk.callees {
+        let dep = index.functions.get(hir_i64(id)) ?? { return Err("unresolved contract dependency") }
+        let component = index.components.index_get(hir_i64(dep.scc_id))
+        if !component.complete { return Err("incomplete transparent definition") }
+        if c.kind == HIR_CONTRACT_LOOP_INVARIANT {
+            encoded.append(semantic_field(component.component_key))
+            continue
+        }
+        desc.ghost_defs.push(GhostDefinition { name: dep.instance.concrete_fn_id,
+            signature: dep.instance.signature_digest, is_transparent: true, body: component.component_key })
+    }
+    return Ok(blake3_hex(encoded.finish()))
+}
+
+// Planning and certificate verification must commit to the same unordered
+// multiset of RFC-0064 dependencies, including each dependency's bounds.
+pub fn assumption_digest(deps: []LogicalDependency) -> String {
+    let digests = DomainVec[String].with_capacity(deps.len())
+    for i in 0..deps.len() { digests.push(deps[i].digest()) }
+    digests.sort_by(build_less)
+    let mut inputs = Buf.new()
+    defer inputs.drop()
+    for digest in digests { inputs.append(semantic_field(digest)) }
+    return blake3_hex(inputs.finish())
+}
+
+fn plan_component(hir: TypedHir, index: ModuleProofIndex, scc: SccSummary,
+                  annotations: DomainMap[i64, DomainVec[HirContract]],
+                  loops: DomainMap[i64, DomainVec[HirContract]], plans: DomainVec[ComponentPlan]) -> ComponentPlan {
+    let first = index.functions.index_get(hir_i64(scc.members.index_get(0))).instance
+    let mut names = Buf.new()
+    defer names.drop()
+    for id in scc.members { names.append(semantic_field(index.functions.index_get(hir_i64(id)).instance.concrete_fn_id)) }
+    let subject = if scc.recursive { blake3_hex(names.finish()) } else { first.concrete_fn_id }
+    let module_id = first.module_id + "/fv/" + subject
+    let mut desc = descriptor(first.package_id, module_id, index.target)
+    let mut bodies = Buf.new()
+    defer bodies.drop()
+    let mut frames = Buf.new()
+    defer frames.drop()
+    let mut measures = Buf.new()
+    defer measures.drop()
+    let head = hir.funcs.index_get(hir_i64(scc.members.index_get(0)))
+    let imported = !scc.recursive && head.is_imported && head.body_id == HIR_NONE
+    let mut needs_summary = imported
+    for other in scc.outgoing {
+        if plans.index_get(hir_i64(other)).needs_summary { needs_summary = true }
+    }
+    // The body index propagates missing imports to every ancestor. Recover
+    // only for the restricted scalar translation, never for body expansion.
+    let mut complete = scc.complete || (needs_summary && !scc.recursive)
+    let clauses = DomainVec[HirContract].new()
+    let mut normal = true
+    let mut opaque = true
+    let mut cost: i64 = 0
+    for id in scc.members {
+        let row = index.functions.index_get(hir_i64(id))
+        let key = row.instance.concrete_fn_id
+        let f = hir.funcs.index_get(hir_i64(id))
+        cost += row.expressions.len()
+        // S1 conservatively marks every checked arithmetic expression as
+        // potentially aborting. Its safety VCs are required for discharge.
+        // Never consume an explicit abort, indexing or opaque builtin as
+        // evidence that a normal successor exists.
+        if row.effects.may_abort {
+            for eid in row.expressions {
+                let e = hir.exprs.index_get(hir_i64(eid))
+                if e.kind == HIR_EXPR_INDEX || (e.flags & HIR_EFLAG_BUILTIN) != 0 { normal = false }
+            }
+        }
+        let conditional = needs_summary && (imported || (row.body_digest != "" &&
+            (row.effects.incomplete_reason == "missing summary" || row.effects.incomplete_reason == "incomplete component")))
+        complete = complete && ((row.complete && row.effects.complete) || conditional) && row.instance.complete &&
+            row.instance.package_id == first.package_id && row.instance.module_id == first.module_id
+        bodies.append(key + semantic_field(row.body_digest))
+        // Invariants belong to statements, not functions. Use the structural
+        // position within this member, never the arena-global statement ID.
+        for pos in 0..row.statements.len() {
+            let items = loops.get(hir_i64(row.statements.index_get(pos))) ?? { continue }
+            for inv in items {
+                let digest = predicate_digest(hir, index, inv, id, mut desc) catch { complete = false; continue }
+                bodies.append(semantic_field(f"loop/{pos}") + digest)
+            }
+        }
+        // The index propagates may_abort through every call, including
+        // checked operations whose safety is proved inside a provider.
+        let mut frame_effects = row.effects
+        if normal && frame_effects.may_abort {
+            frame_effects.may_abort = false
+            finalize_effect_digest(hir, id, mut frame_effects)
+        }
+        frames.append(key + semantic_field(frame_effects.digest))
+        desc.abstract_types.push(AbstractTypeIdentity { name: key, noncopyable: false, linear_token: false,
+            ownership_flags: row.instance.signature_digest + f"/{f.cbpir_flags}/{f.effect_flags}" })
+        for inv in row.invariant_dependencies { desc.abstract_invariants.push(key + inv) }
+        let mut public_effects = row.effects
+        if conditional {
+            public_effects.complete = true
+            public_effects.incomplete_reason = ""
+        }
+        // Checked arithmetic is discharged by the provider's safety goals.
+        if normal { public_effects.may_abort = false }
+        public_effects.effects = empty_write_set().effects
+        for effect in row.effects.effects {
+            if let RegionRootKind.Local = effect.root_kind { continue }
+            if let RegionAccess.Read = effect.access { continue }
+            public_effects.effects.push(effect)
+        }
+        finalize_effect_digest(hir, id, mut public_effects)
+        desc.framing_effects.push(key + public_effects.digest)
+        desc.concurrency_assumptions.push(key + f"/suspend={row.effects.may_suspend}/escape={row.effects.may_escape}")
+        desc.transition_guarantees.push(key + f"/normal/abort={public_effects.may_abort}")
+        let mut post = false
+        let mut decreases = false
+        if let Some(items) = annotations.get(hir_i64(id)) {
+            for i in 0..items.len() {
+                let c = items.index_get(i)
+                clauses.push(c)
+                let predicate = predicate_digest(hir, index, c, id, mut desc) catch { complete = false; continue }
+                let ordered = key + semantic_field(fmt_i64(i)) + predicate
+                if c.kind == HIR_CONTRACT_REQUIRES { desc.preconditions.push(ordered) }
+                else if c.kind == HIR_CONTRACT_ENSURES { desc.postconditions.push(ordered); post = true }
+                else if c.kind == HIR_CONTRACT_DECREASES {
+                    desc.transition_guarantees.push(ordered)
+                    measures.append(ordered)
+                    decreases = true
+                } else { complete = false }
+            }
+        }
+        if scc.recursive && (!post || !decreases) { complete = false }
+        opaque = opaque && post
+    }
+    let mut expanded = Buf.new()
+    defer expanded.drop()
+    expanded.append(scc.component_key)
+    if imported && !opaque { complete = false }
+    let own_cost = cost
+    let deps = DomainVec[LogicalDependency].new()
+    for other in scc.outgoing {
+        let child = plans.index_get(hir_i64(other))
+        expanded.append(child.expanded)
+        complete = complete && child.complete
+        normal = normal && child.normal_return
+        let dep = child.identity
+        deps.push(dep)
+        desc.imported_dependencies.push(dep)
+        if let SummaryKind.ExactBody = child.kind {
+            cost += child.inline_cost
+            if child.inline_cost > 256 || cost - own_cost > 2048 { complete = false }
+        }
+    }
+    let assumptions = assumption_digest(desc.imported_dependencies.as_slice())
+    let frame = blake3_hex(frames.finish())
+    let body = blake3_hex(bodies.finish())
+    let implementation = implementation_digest(subject, body, assumptions,
+        index.target.data_layout_digest, frame)
+    // Exact summaries expose their bodies. Never treat an inlined dependency
+    // as opaque just because a provider certificate happens to be present.
+    if !opaque {
+        desc.ghost_defs.push(GhostDefinition { name: subject, signature: first.signature_digest,
+            is_transparent: true, body: implementation })
+    }
+    let identity = LogicalDependency { package_id: first.package_id, module_id: module_id,
+        contract_digest: compute_contract_digest(desc), required_bounds: VerificationBounds.unrestricted() }
+    return ComponentPlan { identity: identity, subject: subject, clauses: clauses, members: scc.members, dependencies: deps,
+        kind: if !complete { SummaryKind.Unsupported } else if scc.recursive { SummaryKind.RecursiveComponent }
+              else if opaque { SummaryKind.AbstractContract } else { SummaryKind.ExactBody },
+        imported_contract: imported, needs_summary: needs_summary,
+        implementation: if imported { "" } else { implementation }, expanded: blake3_hex(expanded.finish() + implementation), body: body, frame: frame, measure: blake3_hex(measures.finish()),
+        assumptions: assumptions, inline_cost: cost, normal_return: normal, complete: complete }
+}
+
+pub fn component_plans(hir: TypedHir, contracts: DomainVec[HirContract],
+                       index: ModuleProofIndex) -> DomainVec[ComponentPlan] {
+    let annotations = DomainMap[i64, DomainVec[HirContract]].new()
+    let loops = DomainMap[i64, DomainVec[HirContract]].new()
+    for c in contracts {
+        if c.kind == HIR_CONTRACT_INVARIANT { continue }
+        if c.kind == HIR_CONTRACT_LOOP_INVARIANT {
+            let stmt = hir_i64(c.owner_id)
+            if !loops.contains(stmt) { let _ = loops.insert(stmt, DomainVec[HirContract].new()) }
+            loops.index_get(stmt).push(c)
+            continue
+        }
+        let id = hir_i64(c.owner_id)
+        if !annotations.contains(id) { let _ = annotations.insert(id, DomainVec[HirContract].new()) }
+        annotations.index_get(id).push(c)
+    }
+    let plans = DomainVec[ComponentPlan].with_capacity(index.components.len())
+    for scc in index.components { plans.push(plan_component(hir, index, scc, annotations, loops, plans)) }
+    return plans
+}

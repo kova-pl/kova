@@ -1,0 +1,47 @@
+//! LZ4 uses limits.max_window_bytes and the remaining destination.
+//! Deflate uses MAX_WINDOW (32768) and max_output. Both allow overlap.
+package fv_matches
+
+@requires(written >= 0 && written <= out_cap && match_len > 0)
+@ensures(end => (end != -1) == (offset >= 1 && offset <= written && offset <= window &&
+    match_len <= out_cap - written))
+@ensures(end => end == -1 || (end > written && end <= out_cap && end - written == match_len))
+pub fn match_end(written: i64, offset: i64, match_len: i64, out_cap: i64, window: i64) -> i64 {
+    if offset <= 0 || offset > written || offset > window { return -1 }
+    if match_len > out_cap - written { return -1 }
+    return written + match_len
+}
+
+// For any byte of an accepted match, output.len() is written + copied.
+// The source may belong to the match itself but must already be initialized.
+@requires(written >= 0 && written <= out_cap && copied >= 0 && copied < match_len)
+@ensures(src => src == -1 || (src >= 0 && src < written + copied && written + copied < out_cap &&
+    src == written + copied - offset && offset >= 1 && offset <= written))
+pub fn match_source(written: i64, offset: i64, match_len: i64, out_cap: i64, window: i64, copied: i64) -> i64 {
+    if match_end(written, offset, match_len, out_cap, window) < 0 { return -1 }
+    return written - offset + copied
+}
+
+// LZ4 seeds short matches bytewise until the repeat distance covers a
+// vector. A match shorter than the seed never enters the vector loop.
+@requires(offset >= 2 && offset < 16)
+@ensures(period => period >= 16 && period < 16 + offset)
+pub fn seed_period(offset: i64) -> i64 {
+    let mut period = offset
+    @loop_invariant(period >= offset && period < 16 + offset)
+    @decreases(31 - period)
+    while period < 16 {
+        period = period + offset
+    }
+    return period
+}
+
+// A full vector remains. Direct loads use offset >= 16, seeded loads
+// use period <= copied. Offset one only splats the first source byte.
+@requires(written >= 0 && written <= out_cap && match_len <= out_cap - written)
+@requires(copied >= 0 && copied <= match_len && match_len - copied >= 16)
+@requires(distance >= 16 && (distance <= written || distance <= copied))
+@ensures(src => src >= 0 && src + 16 <= written + copied && copied + 16 <= out_cap - written)
+pub fn vector_source(written: i64, match_len: i64, out_cap: i64, copied: i64, distance: i64) -> i64 {
+    return written + copied - distance
+}

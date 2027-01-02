@@ -1,0 +1,59 @@
+package std.obs.clock_calibration
+
+import std.task.{monotonic_now_ns}
+
+// S1 samples the same monotonic domain as the producer. The native sampler
+// chooses the least uncertain of five brackets and detects wall-clock steps.
+@no_suspend
+extern "C" fn kova_obs_export_clock_refresh(address: usize)
+
+pub struct ClockCalibration {
+    // anchor ticks, Unix ns, uncertainty, generation, first trusted tick
+    history: [64][5]u64,
+    current: i64,
+    replay: bool,
+    pub max_extrapolation_ns: u64,
+    pub drift_divisor: u64,
+}
+
+impl ClockCalibration {
+    pub fn new() -> ClockCalibration {
+        let zero: [5]u64 = [0; 5]
+        return ClockCalibration { history: [zero; 64], current: 0, replay: false,
+            max_extrapolation_ns: 10000000000, drift_divisor: 10000 }
+    }
+
+    pub fn refresh(mut self) {
+        if self.replay { return }
+        let now = builtin.lossy_to[u64](monotonic_now_ns())
+        let mut sample = self.history[self.current]
+        if sample[0] != 0 && now >= sample[0] && now - sample[0] < 1000000000 { return }
+        unsafe { kova_obs_export_clock_refresh(builtin.addr(sample[..].as_mut_ptr())) }
+        self.current = (self.current + 1) % 64
+        self.history[self.current] = sample
+    }
+
+    pub fn pin(mut self, sample: [5]u64) {
+        self.replay = true
+        self.current = (self.current + 1) % 64
+        self.history[self.current] = sample
+    }
+
+    /// Never extrapolate across the first trusted tick of this generation.
+    /// Zero denotes an unavailable mandatory OTLP timestamp.
+    pub fn convert(self, tick: u64) -> (u64,u64) {
+        let c = self.history[self.current]
+        if c[0] == 0 || c[1] == 0 || c[3] == 0 || tick < c[4] || self.drift_divisor == 0 { return (0,0) }
+        let distance = if tick >= c[0] { tick-c[0] } else { c[0]-tick }
+        if distance > self.max_extrapolation_ns { return (0,0) }
+        let mut drift = distance / self.drift_divisor
+        if distance % self.drift_divisor != 0 { drift += 1 }
+        let Some(error) = c[2].checked_add(drift) else { return (0,0) }
+        if tick >= c[0] {
+            let Some(epoch) = c[1].checked_add(distance) else { return (0,0) }
+            return (epoch,error)
+        }
+        if distance >= c[1] { return (0,0) }
+        return (c[1]-distance,error)
+    }
+}

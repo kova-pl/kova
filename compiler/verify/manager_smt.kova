@@ -1,0 +1,51 @@
+//! Guarded transitions for the ambient binding. Storage and model fields
+//! live in the ordinary SSA place map and survive a pop unchanged.
+package stage1.verify.manager_smt
+
+import stage1.kova_hir_model.{TypedHir, ManagerContract}
+import stage1.kova_hir_pool.{hir_i64}
+import std.text.{starts_with, byte_len, byte_slice, find_byte_offset}
+import stage1.verify.manager_boundary.{ManagerFrame, ManagerState, PendingExit}
+import stage1.verify.smt_emit.{smt_and, smt_implies, smt_ite, smt_not}
+
+pub fn manager_merge(cond: String, a: ManagerState, b: ManagerState) -> ManagerState {
+    return ManagerState {
+        ambient: smt_ite(cond, a.ambient, b.ambient),
+        call_base: a.call_base, loop_base: a.loop_base,
+        exit_tag: smt_ite(cond, a.exit_tag, b.exit_tag)
+    }
+}
+
+pub fn manager_return_tag(previous: String, active: String, error: String, crossing: bool) -> String {
+    let success = if crossing { "(_ bv2 64)" } else { "(_ bv0 64)" }
+    return smt_ite(active, smt_ite(error, "(_ bv1 64)", success), previous)
+}
+
+pub fn manager_pop_goal(frame: ManagerFrame, pending: PendingExit, current: String, restored: String) -> String {
+    if (frame.plan.exit_mask & pending.kind) == 0 { return smt_not(pending.guard) }
+    let top = "(= " + current + " " + frame.bound + ")"
+    let post = "(= " + restored + " " + frame.saved + ")"
+    return smt_implies(pending.guard, smt_and(frame.live, smt_and(top, post)))
+}
+
+pub fn manager_remaining(frame: ManagerFrame, pending: PendingExit) -> String {
+    return smt_and(frame.live, smt_not(pending.guard))
+}
+
+// Match entire place segments. A write to x.a cannot authorize x.ab.
+pub fn manager_writable(hir: TypedHir, contract: ManagerContract, param: u32, local: String, key: String) -> bool {
+    for i in 0..hir_i64(contract.footprint_len) {
+        let root = hir.manager_roots.index_get(hir_i64(contract.footprint_start) + i)
+        if root.param != param { continue }
+        let mut place = local
+        let n = byte_len(root.path)
+        let mut pos = find_byte_offset(root.path, ".", 0) ?? n
+        while pos < n {
+            let start = pos + 1
+            pos = find_byte_offset(root.path, ".", start) ?? n
+            place = place + ".f." + byte_slice(root.path, start, pos)
+        }
+        if key == place || starts_with(key, place + ".") { return true }
+    }
+    return false
+}

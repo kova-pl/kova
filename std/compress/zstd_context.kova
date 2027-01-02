@@ -1,0 +1,152 @@
+// One-shot calls never suspend or call back into user code while using a
+// native context. Keep one of each per OS thread. Explicit ZstdEncoder and
+// ZstdDecoder owners remain independent and release their handles in Drop.
+package std.compress
+
+// TLS registration is suppressed for cells already drained on this thread.
+// Native handles are malloc-aligned. Reserve 1 for a permanently closed cache.
+const ZSTD_CACHE_DESTROYED: usize = 1
+
+// Register explicitly on first allocation. Imported TLS cells can lose their
+// destructor metadata, and cache hits need no further registration.
+type ZstdDestructor = extern "C" fn(*mut usize)
+@no_suspend
+extern "C" fn keel_tls_tearing_down() -> bool
+@no_suspend
+extern "C" fn keel_tls_register(cell: *const usize, destroy: ZstdDestructor)
+
+@thread_local
+let mut thread_encoder: usize = 0
+@thread_local
+let mut thread_decoder: usize = 0
+
+@no_suspend
+fn free_zstd_encoder(cell: *mut usize) {
+    unsafe {
+        let handle = *cell
+        *cell = ZSTD_CACHE_DESTROYED
+        if handle > ZSTD_CACHE_DESTROYED { kova_zstd_encoder_free(ptr.from_addr[*mut u8](handle)) }
+    }
+}
+
+@no_suspend
+fn free_zstd_decoder(cell: *mut usize) {
+    unsafe {
+        let handle = *cell
+        *cell = ZSTD_CACHE_DESTROYED
+        if handle > ZSTD_CACHE_DESTROYED { kova_zstd_decoder_free(ptr.from_addr[*mut u8](handle)) }
+    }
+}
+
+// A null handle selects the native one-shot API, which frees its context
+// before returning, including on errors.
+@no_suspend
+fn cached_encoder(level: i32) -> Result[*mut u8, i32] {
+    unsafe {
+        let cached = thread_encoder
+        if cached == ZSTD_CACHE_DESTROYED { return Ok(kova_null_handle()) }
+        if cached == 0 {
+            if keel_tls_tearing_down() { return Ok(kova_null_handle()) }
+            let mut error: i32 = 0
+            let status = builtin.stack_addr(error)
+            let handle = kova_zstd_encoder_new(level, status)
+            if builtin.addr(handle) == 0 { return Err(*status) }
+            keel_tls_register(&thread_encoder, free_zstd_encoder)
+            thread_encoder = builtin.addr(handle)
+            return Ok(handle)
+        }
+        let handle = ptr.from_addr[*mut u8](cached)
+        // set_level resets the session and reapplies the checksum setting.
+        let rc = kova_zstd_encoder_set_level(handle, level)
+        if rc != KOVA_COMPRESS_RC_OK { return Err(rc) }
+        return Ok(handle)
+    }
+}
+
+@no_suspend
+fn cached_decoder() -> Result[*mut u8, i32] {
+    unsafe {
+        let cached = thread_decoder
+        if cached == ZSTD_CACHE_DESTROYED { return Ok(kova_null_handle()) }
+        if cached == 0 {
+            if keel_tls_tearing_down() { return Ok(kova_null_handle()) }
+            let mut error: i32 = 0
+            let status = builtin.stack_addr(error)
+            let handle = kova_zstd_decoder_new(status)
+            if builtin.addr(handle) == 0 { return Err(*status) }
+            keel_tls_register(&thread_decoder, free_zstd_decoder)
+            thread_decoder = builtin.addr(handle)
+            return Ok(handle)
+        }
+        let handle = ptr.from_addr[*mut u8](cached)
+        kova_zstd_decoder_reset(handle)
+        return Ok(handle)
+    }
+}
+
+@no_suspend
+extern "C" fn kova_compress_zstd_into(src: *const u8, len: usize, level: i32,
+                                    dst: *mut u8, capacity: usize, written: *mut usize) -> i32
+@no_suspend
+extern "C" fn kova_decompress_zstd_into(src: *const u8, len: usize,
+                                      dst: *mut u8, capacity: usize, written: *mut usize) -> i32
+@no_suspend
+extern "C" fn kova_compress_zstd_alloc(src: *const u8, len: usize, level: i32,
+                                     dst: *mut *mut u8, written: *mut usize) -> i32
+@no_suspend
+extern "C" fn kova_decompress_zstd_alloc(src: *const u8, len: usize, limit: usize,
+                                       dst: *mut *mut u8, written: *mut usize) -> i32
+
+@no_suspend
+fn cached_zstd_compress_into(src: *const u8, len: usize, level: i32, dst: *mut u8,
+                           capacity: usize, written: *mut usize) -> i32 {
+    let handle = cached_encoder(level) catch rc { return rc }
+    if builtin.addr(handle) == 0 {
+        return unsafe { kova_compress_zstd_into(src, len, level, dst, capacity, written) }
+    }
+    return unsafe { kova_zstd_encoder_compress_into(handle, src, len, dst, capacity, written) }
+}
+
+@no_suspend
+fn cached_zstd_decompress_into(src: *const u8, len: usize, dst: *mut u8,
+                             capacity: usize, written: *mut usize) -> i32 {
+    let handle = cached_decoder() catch rc { return rc }
+    if builtin.addr(handle) == 0 {
+        return unsafe { kova_decompress_zstd_into(src, len, dst, capacity, written) }
+    }
+    return unsafe { kova_zstd_decoder_decompress_into(handle, src, len, dst, capacity, written) }
+}
+
+@no_suspend
+fn cached_zstd_compress_alloc(src: *const u8, len: usize, level: i32,
+                            dst: *mut *mut u8, written: *mut usize) -> i32 {
+    let handle = cached_encoder(level) catch rc { return rc }
+    if builtin.addr(handle) == 0 {
+        return unsafe { kova_compress_zstd_alloc(src, len, level, dst, written) }
+    }
+    return unsafe { kova_zstd_encoder_compress_alloc(handle, src, len, dst, written) }
+}
+
+@no_suspend
+fn cached_zstd_decompress_alloc(src: *const u8, len: usize, limit: usize,
+                              dst: *mut *mut u8, written: *mut usize) -> i32 {
+    let handle = cached_decoder() catch rc { return rc }
+    if builtin.addr(handle) == 0 {
+        return unsafe { kova_decompress_zstd_alloc(src, len, limit, dst, written) }
+    }
+    return unsafe { kova_zstd_decoder_decompress_alloc(handle, src, len, limit, dst, written) }
+}
+
+@test("one-shot Zstd retains both native contexts across errors and level changes")
+fn zstd_reuses_native_contexts() {
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) == 0 { return }
+    let input = "reusable frame".as_bytes()
+    let encoded = zstd_compress(input, 1) catch { assert(false); return }
+    assert(zstd_decompress(encoded.as_slice(), 1).is_err())
+    let encoder = thread_encoder
+    let decoder = thread_decoder
+    assert(encoder > ZSTD_CACHE_DESTROYED && decoder > ZSTD_CACHE_DESTROYED)
+    let next = zstd_compress(input, 5) catch { assert(false); return }
+    let plain = zstd_decompress(next.as_slice(), 64) catch { assert(false); return }
+    assert(plain.eq(input) && thread_encoder == encoder && thread_decoder == decoder)
+}

@@ -2,10 +2,14 @@
 
 package std.obs
 
+import std.task.progress_types.{ProgressSnapshotV1 as CanonicalProgress, CONSTRAINT_NONE, CONSTRAINT_DEBT, UNIT_ITEMS,
+    PROGRESS_TIMESTAMP, PROGRESS_OLDEST_ACTIVE_AGE, PROGRESS_NET_COMPLETED, PROGRESS_PENDING_DEBT}
 import rt.obs.incident_sink.{PreReservedIncidentSink, admit_incident_bundle_sink}
 
+pub type ProgressSnapshotV1 = CanonicalProgress
 pub const PROGRESS_INCIDENT_STALLED: u64 = 1
 
+// Legacy incident transition result. Only ProgressSnapshotV1 crosses the publication boundary.
 pub struct ProgressSnapshot {
     pub oldest_active_age_ns: u64,
     pub pending_work: i64,
@@ -77,6 +81,33 @@ impl ProgressProvider {
             stall_streak: self.stall_streak,
             circuit_tripped: tripped,
             tripped_now: tripped && !was_tripped,
+        }
+    }
+
+    /// Observe a cumulative item count in the registered monotonic clock domain.
+    /// Start a fresh provider and generation when the counter resets.
+    pub fn observe_v1(mut self, generation: u64, revision: u64, timestamp_ns: u64,
+        completed_seq: u64, pending_work: i64, oldest_age_ns: u64) -> ProgressSnapshotV1 {
+        let mut unknown: u32 = 0
+        if completed_seq < self.last_completed_seq || completed_seq > 9223372036854775807 {
+            unknown |= PROGRESS_NET_COMPLETED
+        }
+        if pending_work <= 0 { unknown |= PROGRESS_OLDEST_ACTIVE_AGE }
+        if pending_work < 0 { unknown |= PROGRESS_PENDING_DEBT }
+        if timestamp_ns < builtin.lossy_to[u64](self.last_observed_mono_ns) || timestamp_ns > 9223372036854775807 {
+            unknown |= PROGRESS_TIMESTAMP
+        } else {
+            self.last_observed_mono_ns = builtin.lossy_to[i64](timestamp_ns)
+        }
+        let transition = self.observe(completed_seq, pending_work, oldest_age_ns)
+        return ProgressSnapshotV1 {
+            generation: generation, revision: revision, timestamp_ns: timestamp_ns,
+            coverage_flags: 31, unknown_flags: unknown,
+            oldest_active_age_ns: transition.oldest_active_age_ns,
+            net_completed: if (unknown & PROGRESS_NET_COMPLETED) == 0 { builtin.lossy_to[i64](completed_seq) } else { 0 },
+            pending_debt: builtin.lossy_to[u64](transition.pending_work),
+            constraint_kind: if transition.circuit_tripped { CONSTRAINT_DEBT } else { CONSTRAINT_NONE },
+            debt_unit: UNIT_ITEMS, completion_unit: UNIT_ITEMS, reserved_zero: 0,
         }
     }
 

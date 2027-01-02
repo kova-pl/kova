@@ -1,7 +1,7 @@
 //! Windows path spellings must converge before discovery uses them as map keys.
 package kova_r18_windows_path_dedup
 
-import stage1.kova_query_scan.{scan_normalize_path, scan_path_dirname, scan_path_basename}
+import stage1.kova_query_scan.{scan_normalize_path, scan_path_dirname, scan_path_basename, scan_trust_path, scan_trust_relative}
 
 @test("normalizes Windows separators and lexical segments")
 fn test_windows_path_normalization() {
@@ -20,4 +20,28 @@ fn test_windows_path_components() {
     assert_msg(scan_path_dirname(path) == "D:/a/kova/kova/compiler", "dirname")
     assert_msg(scan_path_basename(path) == "build_dag_json.kova", "basename")
     assert_msg(scan_normalize_path("compiler\\diagnostics/registry.kova") == "compiler/diagnostics/registry.kova", "relative spelling")
+}
+
+@test("reserved package trust compares canonical Windows roots and sources")
+fn test_windows_trust_paths() {
+    let file = scan_trust_path("C:/foo/std/mem/mem.kova")
+    assert_msg(file == "c:/foo/std/mem/mem.kova", "lowercase drive")
+    for dir in ["C:\\foo\\std", "c:\\foo\\std", "C:/foo/std/", "\\\\?\\C:\\foo\\std\\"] {
+        let root = scan_trust_path(dir)
+        assert_msg(root == "c:/foo/std", "canonical std root")
+        assert_msg(scan_trust_relative(root, file) == "mem/mem.kova", "std descendant")
+    }
+    let runtime = scan_trust_path("\\\\?\\D:\\runtime\\abi\\types.kova")
+    assert_msg(scan_trust_relative(scan_trust_path("d:/runtime"), runtime) == "abi/types.kova", "runtime descendant")
+    assert_msg(scan_trust_path("\\\\?\\UNC\\server\\share\\std\\") == "//server/share/std", "UNC root")
+    assert_msg(scan_trust_path("Z:\\") == "z:/", "drive root")
+}
+
+@test("reserved package trust requires a strict descendant on the same drive")
+fn test_windows_trust_boundaries() {
+    let root = scan_trust_path("c:\\foo\\std")
+    for path in ["C:/foo/std", "C:/foo/std-other/mem.kova", "D:/foo/std/mem.kova",
+                 "C:/foo/std/../app/main.kova", "C:/Foo/std/mem.kova"] {
+        assert_msg(scan_trust_relative(root, scan_trust_path(path)) == "", "outside trusted root")
+    }
 }

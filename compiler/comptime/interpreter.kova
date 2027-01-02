@@ -1,0 +1,63 @@
+//! Authoritative HIR interpreter execution provider adapter enforcing shared
+//! `CtFuelSchedule` accounting, depth limits, cooperative cancellation checks,
+//! and read-set recording.
+package comptime
+
+import contract.{
+    CtInvocation,
+    CtExecutionResult,
+    CtFuelSchedule,
+    CtTerminalStatus,
+    CtEngineKind,
+    ct_failure_result,
+}
+import read_set.{CtReadSetRecorder}
+import std.task.{should_yield}
+
+/// Deterministic interpreter step callback supplied by existing HIR const-eval /
+/// `@comptime_check` / `@derive` evaluators.
+pub type CtInterpreterStepFn = fn(CtInvocation, CtFuelSchedule, CtReadSetRecorder) -> CtExecutionResult
+
+/// Execute an invocation via the authoritative interpreter provider with shared
+/// fuel, depth, and cancellation guards.
+pub fn ct_run_interpreter_invocation(
+    invocation: CtInvocation,
+    schedule: CtFuelSchedule,
+    recorder: CtReadSetRecorder,
+    handler: CtInterpreterStepFn,
+) -> CtExecutionResult {
+    if should_yield() {
+        return ct_failure_result(
+            invocation,
+            CtEngineKind.Interpreter,
+            CtTerminalStatus.Cancelled,
+            "compile-time invocation cancelled before interpreter start",
+            0,
+            0,
+        )
+    }
+    let max_fuel = if invocation.fuel_budget > 0 { invocation.fuel_budget } else { schedule.default_max_fuel }
+    let max_depth = if invocation.depth_budget > 0 { invocation.depth_budget } else { schedule.default_max_depth }
+    let res = handler(invocation, schedule, recorder)
+    if res.fuel_used > max_fuel {
+        return ct_failure_result(
+            invocation,
+            CtEngineKind.Interpreter,
+            CtTerminalStatus.FuelExhausted,
+            "compile-time fuel exhausted",
+            max_fuel,
+            res.depth_peak,
+        )
+    }
+    if res.depth_peak > max_depth {
+        return ct_failure_result(
+            invocation,
+            CtEngineKind.Interpreter,
+            CtTerminalStatus.DepthExceeded,
+            "compile-time recursion depth exceeded",
+            res.fuel_used,
+            max_depth,
+        )
+    }
+    return res
+}

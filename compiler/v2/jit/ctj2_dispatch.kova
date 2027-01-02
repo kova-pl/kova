@@ -1,0 +1,607 @@
+//! Five-tier CT dispatch policy, break-even cost model, unified semantic fuel
+//! schedule v2, and fuel-parity evaluator (SDD-06 §4.9–§4.10).
+package v2_jit
+
+import std.collections.{Vec}
+import ctj2_types.{
+    CtSourceSpan,
+    CtTerminalStatus,
+    CtTier,
+    digest256_zero,
+}
+
+pub const CT_FUEL_SCHEDULE_VERSION_V2: u32 = 2
+pub const CT_DEFAULT_MAX_FUEL: u64 = 1000000
+pub const CT_DEFAULT_MAX_DEPTH: u32 = 128
+
+pub enum CtDispatchMode {
+    Off,
+    Auto,
+    Require,
+}
+
+pub struct CtEvalPlan {
+    pub is_pure_const_foldable: bool,
+    pub semantic_op_count: u64,
+    pub estimated_dynamic_ops: u64,
+    pub estimated_loop_iterations: u64,
+    pub max_static_call_depth: u32,
+    pub aggregate_bytes: u64,
+    pub image_bytes: u64,
+    pub calls_in_last_32_revs: u64,
+    pub has_recursion: bool,
+    pub has_host_queries: bool,
+    pub emits_tokens: bool,
+    pub is_macro_or_derive: bool,
+    pub native_supported: bool,
+    pub is_workspace_plugin: bool,
+    pub plugin_trusted: bool,
+    pub installed_in_worker: bool,
+}
+
+pub struct CtDispatchEnv {
+    pub mode: CtDispatchMode,
+    pub is_authorized: bool,
+    pub semantic_cache_hit: bool,
+    pub confinement_verified: bool,
+    pub t4_plugin_confinement_verified: bool,
+    pub is_bootstrap: bool,
+    pub is_wasm_host: bool,
+    pub sanitize_mem: bool,
+}
+
+pub struct CtDispatchDecision {
+    pub ok: bool,
+    pub tier: CtTier,
+    pub failure_status: CtTerminalStatus,
+    pub reason: String,
+}
+
+/// Break-even cost estimate in microseconds (SDD-06 §4.9).
+pub struct CtCostEstimate {
+    pub interp_us: u64,
+    pub native_us: u64,
+    pub ipc_us: u64,
+    pub compile_us: u64,
+    pub remaining_calls: u64,
+}
+
+fn ceil_div_u64(num: u64, den: u64) -> u64 {
+    if num == 0 {
+        return 0
+    }
+    return (num - 1) / den + 1
+}
+
+pub fn ct_cold_cost_estimate(plan: CtEvalPlan) -> CtCostEstimate {
+    let w = if plan.estimated_dynamic_ops > plan.semantic_op_count {
+        plan.estimated_dynamic_ops
+    } else {
+        plan.semantic_op_count
+    }
+    let interp: u64 = if w <= 32 { 1 } else { ceil_div_u64(w, 32) }
+    let native: u64 = if w <= 512 { 1 } else { ceil_div_u64(w, 512) }
+    let ipc: u64 = 12
+    let compile: u64 = if plan.installed_in_worker {
+        0
+    } else {
+        250 + ceil_div_u64(plan.image_bytes, 1024)
+    }
+    let raw_r = 1 + plan.calls_in_last_32_revs
+    let r: u64 = if raw_r < 1 { 1 } else if raw_r > 16 { 16 } else { raw_r }
+    return CtCostEstimate {
+        interp_us: interp,
+        native_us: native,
+        ipc_us: ipc,
+        compile_us: compile,
+        remaining_calls: r,
+    }
+}
+
+/// Profitable when R * (I - N - P) >= 1.25 * C  &&  I > N + P.
+/// Integer exact form: 4 * R * (I - N - P) >= 5 * C.
+pub fn ct_is_native_profitable(est: CtCostEstimate) -> bool {
+    let overhead = est.native_us + est.ipc_us
+    if est.interp_us <= overhead {
+        return false
+    }
+    let saving = est.interp_us - overhead
+    return 4 * est.remaining_calls * saving >= 5 * est.compile_us
+}
+
+/// EWMA update with weight 1/8 and factor-of-2 clamp per update (SDD-06 §4.9).
+pub fn ct_ewma_update_clamped(prev: u64, sample: u64) -> u64 {
+    if prev == 0 {
+        return if sample == 0 { 1 } else { sample }
+    }
+    let blended = (prev * 7 + sample + 4) / 8
+    let lo: u64 = if prev / 2 == 0 { 1 } else { prev / 2 }
+    let hi = prev * 2
+    if blended < lo { return lo }
+    if blended > hi { return hi }
+    return blended
+}
+
+pub fn ct_is_native_candidate(plan: CtEvalPlan) -> bool {
+    if !plan.native_supported {
+        return false
+    }
+    return plan.estimated_dynamic_ops >= 4096 ||
+        plan.semantic_op_count >= 4096 ||
+        plan.calls_in_last_32_revs >= 1 ||
+        plan.has_recursion ||
+        plan.estimated_loop_iterations > 0 ||
+        plan.is_macro_or_derive
+}
+
+pub fn ct_is_t1_scalar_fast(plan: CtEvalPlan) -> bool {
+    return plan.semantic_op_count <= 64 &&
+        plan.estimated_loop_iterations == 0 &&
+        !plan.has_recursion &&
+        !plan.has_host_queries &&
+        !plan.emits_tokens &&
+        !plan.is_workspace_plugin
+}
+
+/// Normalize fuel/depth budgets so `0` always resolves to the default schedule
+/// cap (never treated as unlimited).
+pub fn normalize_fuel_budget(fuel_budget: u64) -> u64 {
+    return if fuel_budget == 0 { CT_DEFAULT_MAX_FUEL } else { fuel_budget }
+}
+
+pub fn normalize_depth_budget(depth_budget: u32) -> u32 {
+    return if depth_budget == 0 { CT_DEFAULT_MAX_DEPTH } else { depth_budget }
+}
+
+/// Five-tier dispatch policy strictly matching SDD-06 §4.9 precedence:
+///   T0_SemanticCache         - authorized validated semantic cache hit
+///   T1_InlineInterpreter     - pure scalar <= 64 ops, no loops/recursion/queries/tokens
+///   T2_Interpreter           - ordinary CT evaluation below native break-even
+///   T3_SandboxedCtJit        - heavy/repeated/loop/macro/derive (or mode=Require)
+///   T4_ExplicitTrustedPlugin - explicitly trusted confined workspace plugin
+///
+/// In `Require` mode, mandatory native confinement & target eligibility are
+/// evaluated BEFORE any scalar/inline shortcut.
+pub fn select_ct_tier(env: CtDispatchEnv, plan: CtEvalPlan) -> CtDispatchDecision {
+    if !env.is_authorized {
+        return CtDispatchDecision {
+            ok: false,
+            tier: CtTier.T1_InlineInterpreter,
+            failure_status: CtTerminalStatus.SandboxViolation,
+            reason: "unauthorized CT invocation",
+        }
+    }
+
+    if env.semantic_cache_hit {
+        return CtDispatchDecision {
+            ok: true,
+            tier: CtTier.T0_SemanticCache,
+            failure_status: CtTerminalStatus.Success,
+            reason: "authorized validated semantic cache hit",
+        }
+    }
+
+    if plan.is_workspace_plugin {
+        if !plan.plugin_trusted || !env.t4_plugin_confinement_verified {
+            return CtDispatchDecision {
+                ok: false,
+                tier: CtTier.T4_ExplicitTrustedPlugin,
+                failure_status: CtTerminalStatus.SandboxViolation,
+                reason: "T4 workspace plugin requires explicit trust and verified confinement",
+            }
+        }
+        return CtDispatchDecision {
+            ok: true,
+            tier: CtTier.T4_ExplicitTrustedPlugin,
+            failure_status: CtTerminalStatus.Success,
+            reason: "explicitly trusted confined workspace plugin",
+        }
+    }
+
+    match env.mode {
+        CtDispatchMode.Off => {
+            return CtDispatchDecision {
+                ok: true,
+                tier: if ct_is_t1_scalar_fast(plan) { CtTier.T1_InlineInterpreter } else { CtTier.T2_Interpreter },
+                failure_status: CtTerminalStatus.Success,
+                reason: "native CT-JIT mode off",
+            }
+        },
+        _ => {},
+    }
+
+    // Check disqualifying host/build/confinement conditions BEFORE any scalar
+    // fast-path shortcut so `mode == Require` always fails closed!
+    let mut disq_reason = ""
+    let mut disq_status = CtTerminalStatus.RuntimeUnavailable
+    if env.is_bootstrap {
+        disq_reason = "disabled during bootstrap"
+    } else if env.is_wasm_host {
+        disq_reason = "unavailable on wasm host"
+    } else if env.sanitize_mem {
+        disq_reason = "disabled under sanitize=mem"
+    } else if !env.confinement_verified {
+        disq_reason = "OS confinement not verified (fail-closed)"
+        disq_status = CtTerminalStatus.SandboxViolation
+    } else if !plan.native_supported {
+        disq_reason = "target not supported by native CT-JIT"
+        disq_status = CtTerminalStatus.Unsupported
+    }
+
+    if disq_reason != "" {
+        return match env.mode {
+            CtDispatchMode.Require => CtDispatchDecision {
+                ok: false,
+                tier: CtTier.T3_SandboxedCtJit,
+                failure_status: disq_status,
+                reason: disq_reason,
+            },
+            _ => CtDispatchDecision {
+                ok: true,
+                tier: if ct_is_t1_scalar_fast(plan) { CtTier.T1_InlineInterpreter } else { CtTier.T2_Interpreter },
+                failure_status: CtTerminalStatus.Success,
+                reason: disq_reason,
+            },
+        }
+    }
+
+    match env.mode {
+        CtDispatchMode.Require => {
+            return CtDispatchDecision {
+                ok: true,
+                tier: CtTier.T3_SandboxedCtJit,
+                failure_status: CtTerminalStatus.Success,
+                reason: "native CT-JIT required",
+            }
+        },
+        _ => {},
+    }
+
+    if ct_is_t1_scalar_fast(plan) {
+        return CtDispatchDecision {
+            ok: true,
+            tier: CtTier.T1_InlineInterpreter,
+            failure_status: CtTerminalStatus.Success,
+            reason: "pure scalar inline fast-path",
+        }
+    }
+
+    let est = ct_cold_cost_estimate(plan)
+    if ct_is_native_candidate(plan) && ct_is_native_profitable(est) {
+        return CtDispatchDecision {
+            ok: true,
+            tier: CtTier.T3_SandboxedCtJit,
+            failure_status: CtTerminalStatus.Success,
+            reason: "break-even satisfied for sandboxed CT-JIT",
+        }
+    }
+
+    return CtDispatchDecision {
+        ok: true,
+        tier: CtTier.T2_Interpreter,
+        failure_status: CtTerminalStatus.Success,
+        reason: "ordinary interpreter below native break-even threshold",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified semantic fuel schedule v2 (SDD-06 §4.10)
+// ---------------------------------------------------------------------------
+pub enum CtFuelEvent {
+    Arith,
+    Branch,
+    Call,
+    LoopBackedge,
+    MemRead,
+    MemWrite,
+    HostQuery,
+    EmitToken,
+    AggregateRead,
+    AggregateWrite,
+    ZeroInit,
+    Diagnostic,
+}
+
+pub struct CtFuelSchedule {
+    pub version: u32,
+    pub cost_arith: u64,
+    pub cost_branch: u64,
+    pub cost_call: u64,
+    pub cost_loop_backedge: u64,
+    pub cost_mem_read: u64,
+    pub cost_mem_write: u64,
+    pub cost_host_query: u64,
+    pub cost_emit_token: u64,
+    pub default_max_fuel: u64,
+    pub default_max_depth: u32,
+}
+
+impl CtFuelSchedule {
+    pub fn v2() -> CtFuelSchedule {
+        return CtFuelSchedule {
+            version: CT_FUEL_SCHEDULE_VERSION_V2,
+            cost_arith: 1,
+            cost_branch: 1,
+            cost_call: 4,
+            cost_loop_backedge: 1,
+            cost_mem_read: 1,
+            cost_mem_write: 2,
+            cost_host_query: 8,
+            cost_emit_token: 2,
+            default_max_fuel: CT_DEFAULT_MAX_FUEL,
+            default_max_depth: CT_DEFAULT_MAX_DEPTH,
+        }
+    }
+
+    pub fn event_cost(self, ev: CtFuelEvent, units: u64) -> u64 {
+        return match ev {
+            CtFuelEvent.Arith => self.cost_arith,
+            CtFuelEvent.Branch => self.cost_branch,
+            CtFuelEvent.Call => self.cost_call,
+            CtFuelEvent.LoopBackedge => self.cost_loop_backedge,
+            CtFuelEvent.MemRead => self.cost_mem_read,
+            CtFuelEvent.MemWrite => self.cost_mem_write,
+            CtFuelEvent.HostQuery => self.cost_host_query,
+            CtFuelEvent.EmitToken => self.cost_emit_token,
+            CtFuelEvent.AggregateRead => ceil_div_u64(units, 8),
+            CtFuelEvent.AggregateWrite => 2 * ceil_div_u64(units, 8),
+            CtFuelEvent.ZeroInit => ceil_div_u64(units, 8),
+            CtFuelEvent.Diagnostic => 8 + ceil_div_u64(units, 32),
+        }
+    }
+}
+
+pub struct CtMeter {
+    pub schedule: CtFuelSchedule,
+    pub fuel_limit: u64,
+    pub fuel_used: u64,
+    pub depth_limit: u32,
+    pub depth: u32,
+    pub peak_depth: u32,
+    pub event_ordinal: u64,
+    pub failing_ordinal: u64,
+    pub failing_span: CtSourceSpan,
+    pub cancelled: bool,
+}
+
+impl CtMeter {
+    pub fn new(fuel_limit: u64, depth_limit: u32) -> CtMeter {
+        let sched = CtFuelSchedule.v2()
+        let eff_fuel = if fuel_limit == 0 { sched.default_max_fuel } else { fuel_limit }
+        let eff_depth = if depth_limit == 0 { sched.default_max_depth } else { depth_limit }
+        return CtMeter {
+            schedule: sched,
+            fuel_limit: eff_fuel,
+            fuel_used: 0,
+            depth_limit: eff_depth,
+            depth: 1, // root frame has depth 1
+            peak_depth: 1,
+            event_ordinal: 0,
+            failing_ordinal: 0,
+            failing_span: CtSourceSpan.empty(),
+            cancelled: false,
+        }
+    }
+
+    pub fn remaining_fuel(self) -> u64 {
+        return self.fuel_limit - self.fuel_used
+    }
+
+    pub fn cancel(mut self) -> void {
+        self.cancelled = true
+    }
+
+    pub fn enter_frame(mut self, span: CtSourceSpan) -> Result[void, CtTerminalStatus] {
+        if self.cancelled {
+            self.failing_ordinal = self.event_ordinal
+            self.failing_span = span
+            return Err(CtTerminalStatus.Cancelled)
+        }
+        if self.depth >= self.depth_limit {
+            self.failing_ordinal = self.event_ordinal
+            self.failing_span = span
+            return Err(CtTerminalStatus.DepthExceeded)
+        }
+        self.depth += 1
+        if self.depth > self.peak_depth {
+            self.peak_depth = self.depth
+        }
+        return Ok(())
+    }
+
+    pub fn exit_frame(mut self) -> void {
+        if self.depth > 1 {
+            self.depth -= 1
+        }
+    }
+}
+
+/// Charge one semantic event BEFORE any observable operation.
+pub fn ct_charge(
+    mut meter: CtMeter,
+    ev: CtFuelEvent,
+    units: u64,
+    span: CtSourceSpan,
+) -> Result[void, CtTerminalStatus] {
+    if meter.cancelled {
+        meter.failing_ordinal = meter.event_ordinal
+        meter.failing_span = span
+        return Err(CtTerminalStatus.Cancelled)
+    }
+    let cost = meter.schedule.event_cost(ev, units)
+    let rem = meter.fuel_limit - meter.fuel_used
+    if cost > rem {
+        meter.failing_ordinal = meter.event_ordinal
+        meter.failing_span = span
+        return Err(CtTerminalStatus.FuelExhausted)
+    }
+    meter.fuel_used += cost
+    meter.event_ordinal += 1
+    return Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Parity simulation: interpreter vs fused native CT-JIT straight-line replay
+// ---------------------------------------------------------------------------
+pub struct CtTraceOp {
+    pub event: CtFuelEvent,
+    pub units: u64,
+    pub delta_val: i64,
+    pub span_start: u32,
+    pub is_enter_frame: bool,
+    pub is_exit_frame: bool,
+}
+
+pub struct CtParityOutcome {
+    pub status: CtTerminalStatus,
+    pub value: i64,
+    pub fuel_used: u64,
+    pub peak_depth: u32,
+    pub failing_ordinal: u64,
+    pub failing_span_start: u32,
+}
+
+fn make_span(start: u32) -> CtSourceSpan {
+    return CtSourceSpan { source_digest: digest256_zero(), byte_start: start, byte_length: 4 }
+}
+
+/// Authoritative event-by-event interpreter execution.
+pub fn ct_eval_trace_interp(ops: Vec[CtTraceOp], fuel_limit: u64, depth_limit: u32, cancel_at: i64) -> CtParityOutcome {
+    let mut meter = CtMeter.new(fuel_limit, depth_limit)
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < ops.len() {
+        if cancel_at >= 0 && i == cancel_at {
+            meter.cancel()
+        }
+        let op = ops[i]
+        let sp = make_span(op.span_start)
+        if op.is_enter_frame {
+            match meter.enter_frame(sp) {
+                Ok(_) => {},
+                Err(st) => {
+                    return CtParityOutcome {
+                        status: st,
+                        value: acc,
+                        fuel_used: meter.fuel_used,
+                        peak_depth: meter.peak_depth,
+                        failing_ordinal: meter.failing_ordinal,
+                        failing_span_start: meter.failing_span.byte_start,
+                    }
+                },
+            }
+        }
+        match ct_charge(meter, op.event, op.units, sp) {
+            Ok(_) => {},
+            Err(st) => {
+                return CtParityOutcome {
+                    status: st,
+                    value: acc,
+                    fuel_used: meter.fuel_used,
+                    peak_depth: meter.peak_depth,
+                    failing_ordinal: meter.failing_ordinal,
+                    failing_span_start: meter.failing_span.byte_start,
+                }
+            },
+        }
+        acc += op.delta_val
+        if op.is_exit_frame {
+            meter.exit_frame()
+        }
+        i += 1
+    }
+    return CtParityOutcome {
+        status: CtTerminalStatus.Success,
+        value: acc,
+        fuel_used: meter.fuel_used,
+        peak_depth: meter.peak_depth,
+        failing_ordinal: 0,
+        failing_span_start: 0,
+    }
+}
+
+/// Native CT-JIT fused-region executor with slow prefix replay on exhaustion.
+/// Guarantees 100% parity with `ct_eval_trace_interp` on status, fuel_used,
+/// peak_depth, failing_ordinal, failing_span_start, and value.
+pub fn ct_eval_trace_native_fused(ops: Vec[CtTraceOp], fuel_limit: u64, depth_limit: u32, cancel_at: i64) -> CtParityOutcome {
+    let mut meter = CtMeter.new(fuel_limit, depth_limit)
+    let mut acc: i64 = 0
+    let mut idx: i64 = 0
+    let n = ops.len()
+    // Process in fused chunks of up to 16 ops; if chunk fuel check fails or contains
+    // a cancellation point / frame change, fall back to exact prefix replay.
+    while idx < n {
+        let mut end = idx + 16
+        if end > n { end = n }
+        let mut fast_ok = true
+        let mut chunk_cost: u64 = 0
+        let mut j = idx
+        while j < end {
+            let op = ops[j]
+            if op.is_enter_frame || op.is_exit_frame || (cancel_at >= 0 && j == cancel_at) {
+                fast_ok = false
+                break
+            }
+            chunk_cost += meter.schedule.event_cost(op.event, op.units)
+            j += 1
+        }
+        if fast_ok && chunk_cost <= meter.remaining_fuel() {
+            let mut k = idx
+            while k < end {
+                acc += ops[k].delta_val
+                meter.event_ordinal += 1
+                k += 1
+            }
+            meter.fuel_used += chunk_cost
+            idx = end
+        } else {
+            // Exact single-event prefix replay preserving first failing event & span.
+            if cancel_at >= 0 && idx == cancel_at {
+                meter.cancel()
+            }
+            let op = ops[idx]
+            let sp = make_span(op.span_start)
+            if op.is_enter_frame {
+                match meter.enter_frame(sp) {
+                    Ok(_) => {},
+                    Err(st) => {
+                        return CtParityOutcome {
+                            status: st,
+                            value: acc,
+                            fuel_used: meter.fuel_used,
+                            peak_depth: meter.peak_depth,
+                            failing_ordinal: meter.failing_ordinal,
+                            failing_span_start: meter.failing_span.byte_start,
+                        }
+                    },
+                }
+            }
+            match ct_charge(meter, op.event, op.units, sp) {
+                Ok(_) => {},
+                Err(st) => {
+                    return CtParityOutcome {
+                        status: st,
+                        value: acc,
+                        fuel_used: meter.fuel_used,
+                        peak_depth: meter.peak_depth,
+                        failing_ordinal: meter.failing_ordinal,
+                        failing_span_start: meter.failing_span.byte_start,
+                    }
+                },
+            }
+            acc += op.delta_val
+            if op.is_exit_frame {
+                meter.exit_frame()
+            }
+            idx += 1
+        }
+    }
+    return CtParityOutcome {
+        status: CtTerminalStatus.Success,
+        value: acc,
+        fuel_used: meter.fuel_used,
+        peak_depth: meter.peak_depth,
+        failing_ordinal: 0,
+        failing_span_start: 0,
+    }
+}

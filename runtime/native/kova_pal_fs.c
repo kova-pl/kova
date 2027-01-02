@@ -44,6 +44,21 @@ void keel_pal_fs_registry_unlock(void) { keel_wait_gate_unlock(&registry_gate); 
 #include <sys/clonefile.h>
 #endif
 
+/* POSIX exchanges names. Windows also needs the exclusive staging handle. */
+int keel_pal_fs_exchange_held(int64_t parent, int64_t held, char *stage, const char *target) {
+    (void)held;
+#if defined(__APPLE__)
+    return renameatx_np((int)parent, stage, (int)parent, target, RENAME_SWAP)
+        ? keel_pal_fs_errno() : KEEL_IO_OK;
+#elif defined(__linux__) && defined(SYS_renameat2)
+    return syscall(SYS_renameat2, (int)parent, stage, (int)parent, target, 2u /* RENAME_EXCHANGE */)
+        ? keel_pal_fs_errno() : KEEL_IO_OK;
+#else
+    (void)parent; (void)stage; (void)target;
+    return PAL_FS_UNSUPPORTED;
+#endif
+}
+
 int keel_pal_fs_errno(void) {
     switch (errno) {
         case ENOENT: return KEEL_IO_NOT_FOUND;
@@ -357,7 +372,8 @@ int keel_pal_fs_stat(int64_t fd, const char *name, keel_pal_fs_info *out) {
     *out = (keel_pal_fs_info){info.dwVolumeSerialNumber,
         ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow,
         ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow,
-        (int64_t)(modified - UINT64_C(116444736000000000)) * 100, 0, 0,
+        (int64_t)(modified - UINT64_C(116444736000000000)) * 100, 0,
+        info.dwFileAttributes & FILE_ATTRIBUTE_READONLY ? 0444u : 0644u,
         info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ? 3 :
         type != FILE_TYPE_DISK ? 0 : (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1};
     return 0;
@@ -385,14 +401,14 @@ int keel_pal_fs_unlink(int64_t opened, int64_t parent, const char *name, bool di
     return error ? win_error(error) : 0;
 }
 
-int keel_pal_fs_rename(int64_t file, int64_t source, const char *from, int64_t parent, const char *to, bool readonly) {
+static int rename_child(int64_t file, int64_t source, const char *from, int64_t parent, const char *to, bool readonly, bool replace) {
     struct { ULONG mode; HANDLE parent; ULONG bytes; wchar_t name[256]; } info = {0};
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, to, -1, info.name, 256);
     if (!n) return KEEL_IO_INVALID_PATH;
     int64_t opened = file < 0 ? nt_child(source, from, PAL_FS_DELETE, 1) : file;
     if (opened < 0) return (int)-opened;
     info.bytes = (ULONG)((n - 1) * sizeof(*info.name));
-    info.mode = 1 | 2 | (readonly ? 64 : 0);
+    info.mode = replace ? 1 | 2 | (readonly ? 64 : 0) : 0;
     info.parent = file >= 0 && source == parent ? NULL : HANDLE_OF(parent);
     DWORD error = set_info(HANDLE_OF(opened), &info, sizeof(info), 65);
     if (!info.parent && (error == ERROR_BAD_PATHNAME || unsupported(error))) {
@@ -400,11 +416,94 @@ int keel_pal_fs_rename(int64_t file, int64_t source, const char *from, int64_t p
         error = set_info(HANDLE_OF(opened), &info, sizeof(info), 65);
     }
     if (unsupported(error)) {
-        info.mode = 1;
+        info.mode = replace ? 1 : 0;
         error = set_info(HANDLE_OF(opened), &info, sizeof(info), 10);
     }
     if (file < 0) CloseHandle(HANDLE_OF(opened));
     return error ? win_error(error) : 0;
+}
+
+int keel_pal_fs_rename(int64_t file, int64_t source, const char *from, int64_t parent, const char *to, bool readonly) {
+    return rename_child(file, source, from, parent, to, readonly, true);
+}
+
+int keel_pal_fs_restore_missing(int64_t parent, const char *backup, const char *target,
+                                uint64_t device, uint64_t inode) {
+    int64_t file = nt_child(parent, backup, PAL_FS_DELETE, 1);
+    if (file < 0) return (int)-file;
+    keel_pal_fs_info entry;
+    int status = keel_pal_fs_stat(file, NULL, &entry);
+    if (!status && (entry.device != device || entry.inode != inode)) status = KEEL_IO_WOULD_BLOCK;
+    if (!status) status = rename_child(file, parent, backup, parent, target, false, false);
+    CloseHandle(HANDLE_OF(file));
+    return status;
+}
+
+/* ReplaceFileW needs absolute names. Resolve the pinned parent once and
+ * keep the extended-length prefix, including for UNC directories. */
+static int child_path(wchar_t *path, const wchar_t *parent, DWORD length, const char *name) {
+    memcpy(path, parent, length * sizeof(*path));
+    if (path[length - 1] != L'\\') path[length++] = L'\\';
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, path + length, 256)
+        ? KEEL_IO_OK : KEEL_IO_INVALID_PATH;
+}
+
+int keel_pal_fs_exchange_held(int64_t parent, int64_t held, char *stage, const char *target) {
+    uint64_t nonce[2];
+    char backup[39];
+    if (!keel_pal_fs_entropy(nonce, sizeof(nonce))) return KEEL_IO_OTHER;
+    snprintf(backup, sizeof(backup), ".kfix-%016llx%016llx",
+        (unsigned long long)nonce[0], (unsigned long long)nonce[1]);
+    keel_pal_fs_info entry;
+    int status = keel_pal_fs_stat(parent, backup, &entry);
+    if (status != KEEL_IO_NOT_FOUND) return status ? status : KEEL_IO_WOULD_BLOCK;
+    DWORD size = GetFinalPathNameByHandleW(HANDLE_OF(parent), NULL, 0, 0);
+    if (!size) return keel_pal_fs_errno();
+    size_t stride = (size_t)size + 256;
+    wchar_t *dir = calloc(4 * stride, sizeof(*dir));
+    if (!dir) return KEEL_IO_OTHER;
+    wchar_t *live = dir + stride, *source = live + stride, *saved = source + stride;
+    DWORD length = GetFinalPathNameByHandleW(HANDLE_OF(parent), dir, size, 0);
+    status = !length || length >= size ? KEEL_IO_INVALID_PATH : KEEL_IO_OK;
+    if (!status) status = child_path(live, dir, length, target);
+    if (!status) status = child_path(source, dir, length, stage);
+    if (!status) status = child_path(saved, dir, length, backup);
+    if (!status) status = keel_pal_fs_stat(parent, target, &entry);
+    if (!status && entry.kind != 1) status = KEEL_IO_INVALID_PATH;
+    if (!status) status = keel_pal_fs_stat(parent, stage, &entry);
+    if (!status && entry.kind != 1) status = KEEL_IO_INVALID_PATH;
+    if (!status && held >= 0) {
+        keel_pal_fs_info pinned;
+        status = keel_pal_fs_stat(held, NULL, &pinned);
+        if (!status && (entry.device != pinned.device || entry.inode != pinned.inode))
+            status = KEEL_IO_WOULD_BLOCK;
+    }
+    if (!status) {
+        if (held >= 0 && !CloseHandle(HANDLE_OF(held))) status = keel_pal_fs_errno();
+        else if (!ReplaceFileW(live, source, saved, 0, NULL, NULL)) {
+            DWORD error = GetLastError();
+            /* With a backup name only error 1177 moves the original.
+             * A failed immediate restore needs guarded rollback. */
+            bool missing = error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 &&
+                           !MoveFileExW(saved, live, 0);
+            if (held >= 0) {
+                /* held was consumed. Remove only the same staging inode. */
+                int64_t fd = nt_child(parent, stage, PAL_FS_DELETE, 1);
+                if (fd >= 0) {
+                    keel_pal_fs_info current;
+                    if (!keel_pal_fs_stat(fd, NULL, &current) &&
+                        current.device == entry.device && current.inode == entry.inode)
+                        (void)keel_pal_fs_unlink(fd, parent, stage, false);
+                    CloseHandle(HANDLE_OF(fd));
+                }
+                stage[0] = 0;
+            }
+            if (missing) memcpy(stage, backup, sizeof(backup));
+            status = missing ? -win_error(error) : win_error(error);
+        } else memcpy(stage, backup, sizeof(backup));
+    }
+    free(dir);
+    return status;
 }
 
 int keel_pal_fs_sync(int64_t fd, int kind) {
@@ -417,14 +516,16 @@ int keel_pal_fs_sync(int64_t fd, int kind) {
 int keel_pal_fs_append_mode(int64_t fd, bool append) { (void)fd; (void)append; return 0; }
 int64_t keel_pal_fs_transfer(int64_t fd, int64_t offset, void *data, size_t size, int kind) {
     HANDLE file = HANDLE_OF(fd);
-    LARGE_INTEGER pos;
-    pos.QuadPart = offset;
-    if (kind != 2 && !SetFilePointerEx(file, pos, NULL, FILE_BEGIN)) return -keel_pal_fs_errno();
-    OVERLAPPED tail = {0};
-    tail.Offset = tail.OffsetHigh = MAXDWORD;
+    // Synchronous handles still advance the shared file pointer. Supply the
+    // offset in each request so no transfer depends on a preceding seek.
+    if (kind != 2 && offset < 0) return -KEEL_IO_OTHER;
+    uint64_t position = kind == 2 ? UINT64_MAX : (uint64_t)offset;
+    OVERLAPPED ov = {0};
+    ov.Offset = (DWORD)(position & UINT32_MAX);
+    ov.OffsetHigh = (DWORD)(position >> 32);
     DWORD n;
-    BOOL ok = kind == 0 ? ReadFile(file, data, (DWORD)size, &n, NULL)
-        : WriteFile(file, data, (DWORD)size, &n, kind == 2 ? &tail : NULL);
+    BOOL ok = kind == 0 ? ReadFile(file, data, (DWORD)size, &n, &ov)
+        : WriteFile(file, data, (DWORD)size, &n, &ov);
     if (!ok) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -keel_pal_fs_errno();
     return n;
 }

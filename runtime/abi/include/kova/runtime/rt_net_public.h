@@ -30,6 +30,24 @@ bool keel_net_egress_check(const char* host, int64_t port);
  * Returns a Keel-runtime string, or "" on failure or cancellation. */
 const char* keel_net_resolve_host(const char* host, int64_t port);
 
+/* KOV-2179: Async DNS mode and testable resolver APIs.
+ * Mode values: 0 = auto, 1 = kova, 2 = system (controlled via KOVA_DNS_MODE). */
+int32_t kova_dns_mode(void);
+const char* kova_dns_resolve_with_server(const char* host, const char* server_ip,
+                                         int64_t server_port, int64_t timeout_ms,
+                                         int64_t attempts);
+const char* kova_dns_resolve_with_servers(const char* host, const char* server_list,
+                                          int64_t timeout_ms, int64_t attempts);
+const char* kova_dns_resolve_srv(const char* name);
+const char* kova_dns_resolve_srv_with_server(const char* name, const char* server_ip,
+                                             int64_t server_port, int64_t timeout_ms,
+                                             int64_t attempts);
+const char* kova_dns_resolve_srv_with_servers(const char* name, const char* server_list,
+                                              int64_t timeout_ms, int64_t attempts);
+bool kova_dns_parse_resolv_options_for_test(const char* text, int32_t* out_ndots,
+                                            int32_t* out_timeout_ms, int32_t* out_attempts);
+bool kova_dns_nsswitch_allows_async_for_test(const char* text);
+
 /* Bind accepts port zero and creates an IPv6-only socket for IPv6 addresses.
  * Numeric binds need listen authority. Hostname lookup also needs egress
  * authority for the name and port.

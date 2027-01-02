@@ -1,0 +1,67 @@
+package fv_s1_effects_test
+
+import stage1.kova_hir_model
+import stage1.kova_hir_pool
+import stage1.kova_hir_region_effect
+import stage1.kova_syntax_arena.{AstSpan}
+import stage1.storage.vec.{DomainVec}
+
+@test("reference modes and both subslice bounds")
+fn effects() {
+    let h = TypedHir.new("pkg")
+    let s = AstSpan { file_id: 0, line: 1, col: 1, tok_start: 0, tok_end: 1 }
+    let base = h.alloc_expr(HIR_EXPR_LOCAL, 0, HIR_TID_I32, s, 0, 0, 0, 0)
+    let arg = h.exprs.index_get(0)
+    let mut pm = HirParam { name_sym: HIR_NONE, type_id: h.pool.intern_ref(HIR_TID_I32, HIR_REF_SHARED),
+        is_mut: false, is_move: false, is_self: false, is_callback: false, local_id: 0 }
+    assert(!parameter_may_write(h, pm, arg))
+    pm.type_id = h.pool.intern_ref(HIR_TID_I32, HIR_REF_MUT)
+    assert(parameter_may_write(h, pm, arg))
+    pm.type_id = h.pool.intern_ref(HIR_TID_I32, HIR_REF_SCOPED_MUT)
+    assert(parameter_may_write(h, pm, arg))
+    let bounds = DomainVec[u32].new()
+    for i in 0..3 {
+        h.locals.push(HirLocal { local_id: hir_u32(i), name_sym: HIR_NONE, type_id: HIR_TID_I32,
+            is_mut: true, is_param: false, is_unique: false, is_tls_ref: false, is_effects_of_cb: false,
+            closure_id: HIR_NONE, field_proj_id: HIR_NONE, loan_owner_local: HIR_NONE, span: s })
+        if i == 0 { continue }
+        let dest = h.alloc_expr(HIR_EXPR_LOCAL, 0, HIR_TID_I32, s, hir_u32(i), 0, 0, 0)
+        let sid = h.alloc_stmt(HIR_STMT_ASSIGN, 0, HIR_TID_I32, s, 0, dest, base, 0)
+        let bid = hir_u32(h.blocks.len())
+        h.extra_u32.push(sid)
+        h.blocks.push(HirBlock { block_id: bid, stmt_start: bid, stmt_len: 1, tail_expr: base, scope_depth: 0, span: s })
+        bounds.push(h.alloc_expr(HIR_EXPR_BLOCK, 0, HIR_TID_I32, s, bid, 0, 0, 0))
+    }
+    let slice = h.alloc_expr(HIR_EXPR_INDEX, HIR_EFLAG_SUBSLICE, HIR_TID_I32, s, base,
+        bounds.index_get(0), bounds.index_get(1), 0)
+    let mut out = empty_write_set()
+    summarize_expr_effects(h, 0, slice, DomainVec[WriteSetSummary].new(), mut out)
+    assert(out.complete && out.written_roots.len() == 2)
+    assert(out.written_roots.index_get(0) == 1 && out.written_roots.index_get(1) == 2)
+}
+
+fn write_digest(field: String, lo: String, hi: String) -> String {
+    let h = TypedHir.new("pkg")
+    let s = AstSpan { file_id: 0, line: 1, col: 1, tok_start: 0, tok_end: 1 }
+    h.locals.push(HirLocal { local_id: 0, name_sym: h.pool.intern_sym("root"), type_id: HIR_TID_I32,
+        is_mut: true, is_param: false, is_unique: false, is_tls_ref: false, is_effects_of_cb: false,
+        closure_id: HIR_NONE, field_proj_id: HIR_NONE, loan_owner_local: HIR_NONE, span: s })
+    let root = h.alloc_expr(HIR_EXPR_LOCAL, 0, HIR_TID_I32, s, 0, 0, 0, 0)
+    let base = h.alloc_expr(HIR_EXPR_FIELD, 0, HIR_TID_I32, s, root, h.pool.intern_sym(field), 0, 0)
+    let a = h.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I32, s, h.pool.intern_sym(lo), 0, 0, 0)
+    let b = h.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I32, s, h.pool.intern_sym(hi), 0, 0, 0)
+    let dest = h.alloc_expr(HIR_EXPR_INDEX, if hi == "" { 0 } else { HIR_EFLAG_SUBSLICE },
+        HIR_TID_I32, s, base, a, b, 0)
+    let sid = h.alloc_stmt(HIR_STMT_ASSIGN, 0, HIR_TID_I32, s, 0, dest, root, 0)
+    return summarize_loop_effects(h, 0, sid, DomainVec[WriteSetSummary].new()).digest
+}
+
+@test("write identity includes field symbols, indexes and both slice bounds")
+fn projections() {
+    let a = write_digest("a", "0", "")
+    assert(a != write_digest("b", "0", ""))
+    assert(a != write_digest("a", "1", ""))
+    let slice = write_digest("a", "0", "2")
+    assert(slice != write_digest("a", "1", "2"))
+    assert(slice != write_digest("a", "0", "3"))
+}

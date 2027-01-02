@@ -1,0 +1,178 @@
+//! Owner-driven task groups. Each shard keeps one physical carrier for its lifetime.
+package std.task
+
+import std.time.{Deadline}
+
+@no_suspend
+extern "C" fn kova_tpc_current_id() -> i64
+@no_suspend
+extern "C" fn kova_tpc_local_manager() -> i64
+@no_suspend
+extern "C" fn kova_tpc_local_capacity() -> u32
+extern "C" fn kova_tpc_start(count: u32, capacity: u32, strict: bool) -> usize
+extern "C" fn kova_tpc_shutdown(group: usize)
+extern "C" fn kova_tpc_cancel_pending(group: usize)
+extern "C" fn kova_tpc_admission_failures(group: usize) -> u64
+extern "C" fn kova_tpc_join(group: usize) -> bool
+extern "C" fn kova_tpc_destroy(group: usize)
+extern "C" fn kova_tpc_affinity(group: usize, id: u32) -> i32
+extern "C" fn kova_tpc_cpu(group: usize, id: u32) -> i32
+
+pub struct ShardConfig {
+    pub shards: u32,
+    pub capacity: u32,
+    pub strict_affinity: bool,
+}
+
+pub enum ShardAffinity { Unavailable, Advisory, Pinned }
+
+@thread_bound
+@unique
+pub struct ShardGroup { handle: usize }
+
+// Bounded, non-owning view of the current shard's manager. Children run on
+// the shard carrier; destruction drains through the carrier and never creates
+// another reactor or worker thread.
+@unique
+pub struct ShardScope {
+    limiter: LimitMgr,
+    scope: TaskScopeWord,
+}
+
+impl ShardGroup {
+    // Strict mode requires hard CPU binding on every requested processor.
+    pub fn start(config: ShardConfig) -> Option[ShardGroup] {
+        let group = unsafe { kova_tpc_start(config.shards, config.capacity, config.strict_affinity) }
+        if group == 0 { return None }
+        return Some(ShardGroup { handle: group })
+    }
+
+    // Returns -1 off a shard carrier.
+    pub fn current_id() -> i64 { return unsafe { kova_tpc_current_id() } }
+
+    // Non-owning handle to the local manager. Valid only while bound.
+    pub fn local_manager_handle() -> i64 {
+        return unsafe { kova_tpc_local_manager() }
+    }
+
+    // Uses the group's configured mailbox capacity as the scope bound.
+    pub fn local_scope(deadline: Deadline) -> Option[ShardScope] {
+        return ShardGroup.local_scope_with(unsafe { kova_tpc_local_capacity() }, deadline)
+    }
+
+    pub fn local_scope_with(capacity: u32, deadline: Deadline) -> Option[ShardScope] {
+        let manager = unsafe { kova_tpc_local_manager() }
+        if manager == 0 || capacity == 0 { return None }
+        let bound = scope_deadline_ns(deadline)
+        if bound != 0 && monotonic_now_ns() >= bound { return None }
+        let handle = unsafe { keel_vthread_scope_create(manager, bound) }
+        if handle == 0 { return None }
+        let children = TaskScope { handle: handle, manager: manager, guarded: false, completion: false }
+        return Some(ShardScope {
+            limiter: LimitMgr.from_scope(move children, capacity as i64),
+            scope: handle,
+        })
+    }
+
+    pub fn affinity(self, id: u32) -> Option[ShardAffinity] {
+        return match unsafe { kova_tpc_affinity(self.handle, id) } {
+            0 => Some(ShardAffinity.Unavailable),
+            1 => Some(ShardAffinity.Advisory),
+            2 => Some(ShardAffinity.Pinned),
+            _ => None,
+        }
+    }
+
+    pub fn cpu(self, id: u32) -> i32 { return unsafe { kova_tpc_cpu(self.handle, id) } }
+
+    pub fn spawn_local(move body: once fn() -> void) -> Result[void, SpawnErr] {
+        let manager = unsafe { kova_tpc_local_manager() }
+        if manager == 0 { return Err(SpawnErr.ShuttingDown) }
+        return spawn_owned(manager, false, 0, move body)
+    }
+
+    // Success transfers ownership to the mailbox. A subsequent scheduler
+    // rejection drops the capture on its destination and fails join().
+    pub fn try_send(self, shard: i64, move message: ShardMessage) -> Result[void, ShardRejected] {
+        return publish_shard(self.handle, shard, move message)
+    }
+
+    pub fn submit_to(self, shard: i64, move job: send once fn() -> void) -> Result[void, ShardRejected] {
+        return self.try_send(shard, ShardMessage.new(move job))
+    }
+
+    // Send from a shard without moving the group owner into the job.
+    pub fn send_from_current(shard: i64, move message: ShardMessage) -> Result[void, ShardRejected] {
+        return publish_shard(0, shard, move message)
+    }
+
+    // Shutdown drains accepted messages. Cancellation drops queued jobs on
+    // their destination and allows already admitted tasks to finish.
+    pub fn shutdown(self) { unsafe { kova_tpc_shutdown(self.handle) } }
+    pub fn cancel_pending(self) { unsafe { kova_tpc_cancel_pending(self.handle) } }
+    // Final after join. Explicit cancellation is excluded.
+    pub fn admission_failures(self) -> u64 { return unsafe { kova_tpc_admission_failures(self.handle) } }
+    pub fn join(self) -> bool { return unsafe { kova_tpc_join(self.handle) } }
+}
+
+impl Drop for ShardGroup {
+    fn drop(move self) {
+        let ShardGroup { handle: group } = move self
+        unsafe { kova_tpc_destroy(group) }
+    }
+}
+
+impl ShardScope {
+    pub fn capacity(self) -> i64 { return self.limiter.max_concurrent() }
+    pub fn active(self) -> i64 { return self.limiter.active_count() }
+    pub fn admitted(self) -> i64 { return self.limiter.admitted_count() }
+    pub fn rejected(self) -> i64 { return self.limiter.rejected_count() }
+
+    // Rejects admission permanently. Pending children continue until join or
+    // cancellation; use join for the cooperative drain barrier.
+    pub fn close(self) -> void {
+        let _ = unsafe { keel_vthread_scope_poll(self.scope) }
+    }
+
+    // Propagates cancellation to every admitted child and descendant scope.
+    pub fn cancel(self) -> void {
+        unsafe { keel_vthread_scope_cancel(self.scope) }
+    }
+
+    pub fn spawn(self, move body: send once fn() -> void) -> Result[void, SpawnErr] {
+        return self.limiter.spawn(move body)
+    }
+
+    pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
+        return self.limiter.try_spawn_permit[Payload]()
+    }
+
+    // Closes admission and parks the caller until the shard-local scheduler
+    // has drained every admitted child.
+    pub fn join(self) -> Result[void, SpawnErr] {
+        let status = unsafe { keel_vthread_scope_join(self.scope) }
+        // Unresolved explicit permits belong to the caller; retry after
+        // committing or dropping them instead of spinning on their slot.
+        if status != -3 {
+            while self.limiter.active_count() != 0 {
+                unsafe { keel_coro_yield() }
+            }
+        }
+        if status == 0 { return Ok(void) }
+        if status == -3 { return Err(SpawnErr.UnresolvedPermit) }
+        if status == -2 { return Err(SpawnErr.TimedOut) }
+        if status == -1 { return Err(SpawnErr.Canceled) }
+        return Err(SpawnErr.Other)
+    }
+
+    pub fn destroy(move self) -> void { self.drop() }
+}
+
+impl Drop for ShardScope {
+    fn drop(move self) {
+        // LimitMgr owns this scope. Its synchronous teardown cancels and
+        // pumps local children to completion without suspending in Drop.
+        let ShardScope { limiter: limiter, scope: _ } = move self
+        let _ = limiter.inner()
+    }
+}

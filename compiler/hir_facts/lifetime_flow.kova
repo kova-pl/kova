@@ -6,8 +6,17 @@ import stage1.storage.vec.{DomainVec}
 import stage1.hir_facts.function_snapshot.{HirSourceBlock}
 
 pub struct HirLifetimeEvent {
+    // Zero overlaps the whole root. Otherwise this is the first field symbol plus one.
+    pub projection: i64 = 0,
+    // A zero field covers the entire owner. Only two statically distinct
+    // immediate fields of the same local prove disjoint storage.
+    pub owner_field: i64 = 0,
+    pub field_root: i64 = -1,
+    pub line: u32 = 0,
+    pub col: u16 = 0,
     pub binding: i64 = -1,
     pub defines: bool = false,
+    pub partial: bool = false,
     pub reads: bool = false,
     pub invalidates: bool = false,
 }
@@ -86,7 +95,12 @@ pub struct HirResourceResult {
     pub steps: i64 = 0,
     pub peak_states: i64 = 0,
     pub peak_bytes: i64 = 0,
-    pub failure: HirResourceWitness = HirResourceWitness {},
+    pub failure: HirResourceWitness = HirResourceWitness {
+        block: 0, creation: -1, invalidation: -1, reuse: -1, reservation: -1, reader: -1,
+        active_readers: 0, persistent: false, moved_field: -1, moved_mask: 0, read_end: -1,
+        activation: -1, conflict: -1, abnormal_exit: -1, exit_kind: 0, guard_fallthrough: -1,
+        unknown_write: -1, rebound: false, owner_live: false,
+    },
 }
 
 fn overlaps_field(left: i64, right: i64) -> bool {
@@ -137,8 +151,13 @@ pub fn resource_flow(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
         creation: -1, invalidation: -1, reuse: -1, reservation: -1, reader: -1,
         moved_field: -1, read_end: -1, activation: -1, conflict: -1,
         abnormal_exit: -1, guard_fallthrough: -1, unknown_write: -1,
+        block: 0, active_readers: 0, persistent: false, moved_mask: 0, exit_kind: 0, rebound: false,
+        owner_live: false,
     }
-    let mut result = HirResourceResult { must_origin: -1, failure: initial }
+    let mut result = HirResourceResult { must_origin: -1, failure: initial,
+        complete: false, must_valid: false, budget_exhausted: false, unknown_reason: 0, steps: 0,
+        peak_states: 0, peak_bytes: 0,
+    }
     let count = blocks.len()
     if query.slot < 0 || query.target < 0 || query.target >= count || events.len() != count || query.budget < 1 {
         result.unknown_reason = HIR_FLOW_INVALID_CFG
@@ -361,12 +380,20 @@ pub fn resource_flow(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
 }
 
 pub struct HirLoan {
+    // Zero overlaps the whole root. Otherwise this is the first field symbol plus one.
+    pub projection: i64 = 0,
     pub owner: i64,
     pub holder: i64,
     pub issued: i64,
+    // Zero means this holder itself created the loan (entry is synthetic).
+    pub origin: i64 = 0,
+    // A representative creation site cannot prove field disjointness.
+    pub merged_origin: bool = false,
 }
 
 pub struct HirLifetimeResult {
+    pub created: i64 = -1,
+    pub issued: i64 = -1,
     pub complete: bool = false,
     pub checked: i64 = 0,
     pub conflict: i64 = -1,
@@ -381,7 +408,7 @@ pub struct HirLifetimeResult {
 pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
                         events: DomainVec[HirLifetimeEvent], loans: DomainVec[HirLoan]) -> HirLifetimeResult {
     let n = blocks.len()
-    let incomplete = HirLifetimeResult { conflict: -1, witness: -1 }
+    let incomplete = HirLifetimeResult { conflict: -1, witness: -1, created: -1, issued: -1, complete: false, checked: 0 }
     if n == 0 || n != events.len() { return incomplete }
     let head = DomainVec[i64].with_capacity(n)
     let previous = DomainVec[i64].with_capacity(edges.len())
@@ -436,12 +463,18 @@ pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]
         }
     }
     let mut checked = 0
+    let mut saw_incomplete = false
     for k in 0..loans.len() {
         let loan = loans.index_get(k)
         if loan.owner < 0 || loan.holder < 0 || loan.owner == loan.holder ||
             loan.issued < 0 || loan.issued >= n { return incomplete }
         let event = events.index_get(loan.issued)
-        if !event.defines || event.binding != loan.holder { return incomplete }
+        if loan.origin < 0 || loan.origin > loan.issued { return incomplete }
+        let origin = if loan.origin > 0 { events.index_get(loan.origin) } else { event }
+        if !event.defines || event.binding != loan.holder {
+            saw_incomplete = true
+            continue
+        }
         if !reachable.index_get(loan.issued) { continue }
         checked += 1
         queue.clear()
@@ -456,7 +489,7 @@ pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]
                 let target = edges.index_get(e)
                 if active.index_get(target) == k { continue }
                 let next = events.index_get(target)
-                if next.binding == loan.holder && next.defines {
+                if next.binding == loan.holder && next.defines && !next.partial {
                     if next.reads && target != loan.issued {
                         let _rr = redef_read.set(target, k)
                     }
@@ -486,8 +519,17 @@ pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]
             cursor += 1
             if i == loan.issued { continue }
             let access = events.index_get(i)
-            if access.binding == loan.owner && access.invalidates {
-                return HirLifetimeResult { checked: checked, conflict: i, witness: witness.index_get(i) }
+            let disjoint_projection = loan.projection > 0 && access.projection > 0 &&
+                loan.projection != access.projection
+            let disjoint_field = !loan.merged_origin && origin.field_root == loan.owner && origin.owner_field > 0 &&
+                access.owner_field > 0 && access.owner_field != origin.owner_field
+            if access.binding == loan.owner && access.invalidates && !disjoint_projection && !disjoint_field {
+                return HirLifetimeResult {
+                    checked: checked, issued: loan.issued,
+                    created: if loan.origin > 0 { loan.origin } else { loan.issued },
+                    conflict: i, witness: witness.index_get(i),
+                    complete: false,
+                }
             }
             let mut edge = head.index_get(i)
             while edge >= 0 {
@@ -500,5 +542,5 @@ pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]
             }
         }
     }
-    return HirLifetimeResult { complete: true, checked: checked, conflict: -1, witness: -1 }
+    return HirLifetimeResult { complete: !saw_incomplete, checked: checked, conflict: -1, witness: -1, created: -1, issued: -1 }
 }

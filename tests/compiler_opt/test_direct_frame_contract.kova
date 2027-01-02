@@ -1,0 +1,372 @@
+package compiler_opt_direct_frame_contract_tests
+
+import stage1.direct_common.direct_frame.{
+    ARM64_CU_MODE_FRAME, ARM64_FP_CFA_OFFSET, ARM64_FRAME_CFA_FP_OFFSET, ARM64_LR_CFA_OFFSET,
+    DWARF_ARM64_FP, DWARF_ARM64_LR, DWARF_ARM64_SP,
+    DWARF_ARM64_V8, DWARF_ARM64_V9, DWARF_ARM64_V10, DWARF_ARM64_V11,
+    DWARF_ARM64_V12, DWARF_ARM64_V13, DWARF_ARM64_V14, DWARF_ARM64_V15,
+    DWARF_ARM64_X19, DWARF_ARM64_X20, DWARF_ARM64_X21, DWARF_ARM64_X22, DWARF_ARM64_X23,
+    DWARF_ARM64_X24, DWARF_ARM64_X25, DWARF_ARM64_X26, DWARF_ARM64_X27, DWARF_ARM64_X28,
+    DWARF_X64_R12, DWARF_X64_R13, DWARF_X64_R14, DWARF_X64_R15,
+    DWARF_X64_RBP, DWARF_X64_RBX, DWARF_X64_RIP, DWARF_X64_RSP,
+    ObjFrameEvent, ObjFrameEventKind,
+    X64_ENTRY_CFA_RSP_OFFSET, X64_FRAME_CFA_RBP_OFFSET, X64_RBP_CFA_OFFSET, X64_RIP_CFA_OFFSET,
+    arm64_compact_unwind_encoding, arm64_frame_pairs_valid, arm64_frame_save_area_bytes,
+    arm64_saved_pair_cfa_offsets, arm64_saved_pair_fp_offsets,
+    arm64_try_compact_unwind_encoding,
+    x64_saved_gpr_cfa_offset, x64_saved_gpr_rbp_offset,
+}
+import stage1.direct_common.direct_obj.{
+    ObjDebugLoc, ObjDebugLocal, ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymDef,
+    ObjSymKind, ObjSymVisibility, ObjUnit, ObjUnwindInfo, ObjUnwindOp,
+    R_AARCH64_ADR_GOT_PAGE, R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC, R_AARCH64_PREL32,
+    R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX,
+}
+import stage1.direct_common.direct_types.{
+    DirectTarget, direct_target_is_elf, direct_target_is_macho, direct_target_supports_dwarf,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+fn reloc_tag(kind: ObjRelocKind) -> i32 {
+    return match kind {
+        ObjRelocKind.Arm64Branch26 => 1,
+        ObjRelocKind.Arm64Page21 => 2,
+        ObjRelocKind.Arm64PageOff12 => 3,
+        ObjRelocKind.X64Pc32 => 4,
+        ObjRelocKind.X64Plt32 => 5,
+        ObjRelocKind.X64Rel32 => 6,
+        ObjRelocKind.X64Addr32Nb => 7,
+        ObjRelocKind.Abs64 => 8,
+        ObjRelocKind.X64GotPcRel => 9,
+        ObjRelocKind.X64GotPcRelX => 10,
+        ObjRelocKind.X64RexGotPcRelX => 11,
+        ObjRelocKind.Arm64Jump26 => 12,
+        ObjRelocKind.Arm64Prel32 => 13,
+        ObjRelocKind.Arm64AdrGotPage => 14,
+        ObjRelocKind.Arm64Ld64GotLo12Nc => 15,
+    }
+}
+
+fn vis_tag(vis: ObjSymVisibility) -> i32 {
+    return match vis {
+        ObjSymVisibility.Default => 0,
+        ObjSymVisibility.Hidden => 1,
+        ObjSymVisibility.Internal => 2,
+        ObjSymVisibility.Protected => 3,
+    }
+}
+
+@test("ARM64 compact unwind encodings and bounds invariants match contract")
+fn test_arm64_compact_unwind() {
+    assert_eq(ARM64_CU_MODE_FRAME, 0x04000000 as u32)
+    assert_eq(arm64_compact_unwind_encoding(0, 0), 0x04000000 as u32)
+    assert_eq(arm64_compact_unwind_encoding(1, 0), 0x04000001 as u32)
+    assert_eq(arm64_compact_unwind_encoding(2, 1), 0x04000103 as u32)
+    assert_eq(arm64_compact_unwind_encoding(5, 4), 0x04000F1F as u32)
+
+    // Exhaustively check all valid (gpr_pairs, fp_pairs) combinations.
+    for gi in 0..6 {
+        let g: i32 = builtin.truncate[i32](gi)
+        for fi in 0..5 {
+            let f: i32 = builtin.truncate[i32](fi)
+            assert_msg(arm64_frame_pairs_valid(g, f), "valid pair count")
+            let expected: u32 = (0x04000000 as u32) |
+                (((1 as u32) << builtin.truncate[u32](gi)) - (1 as u32)) |
+                ((((1 as u32) << builtin.truncate[u32](fi)) - (1 as u32)) << (8 as u32))
+            assert_eq(arm64_compact_unwind_encoding(g, f), expected)
+            assert_eq(arm64_try_compact_unwind_encoding(g, f), Some(expected))
+            assert_eq(arm64_frame_save_area_bytes(g, f), (16 as i32) * ((1 as i32) + g + f))
+        }
+    }
+
+    // Bounds rejection on strict API.
+    assert_msg(!arm64_frame_pairs_valid(-1, 0), "negative gpr_pairs rejected")
+    assert_msg(!arm64_frame_pairs_valid(6, 0), "gpr_pairs > 5 rejected")
+    assert_msg(!arm64_frame_pairs_valid(0, -1), "negative fp_pairs rejected")
+    assert_msg(!arm64_frame_pairs_valid(0, 5), "fp_pairs > 4 rejected")
+    assert_eq(arm64_try_compact_unwind_encoding(-1, 0), None)
+    assert_eq(arm64_try_compact_unwind_encoding(6, 0), None)
+    assert_eq(arm64_try_compact_unwind_encoding(0, -1), None)
+    assert_eq(arm64_try_compact_unwind_encoding(0, 5), None)
+
+    // Clamping invariants on total API.
+    assert_eq(arm64_compact_unwind_encoding(-3, -2), 0x04000000 as u32)
+    assert_eq(arm64_compact_unwind_encoding(9, 9), 0x04000F1F as u32)
+    assert_eq(arm64_frame_save_area_bytes(-2, -1), 16)
+    assert_eq(arm64_frame_save_area_bytes(9, 9), 160)
+}
+
+@test("ARM64 pair offsets, x86_64 CFA helpers, and DWARF register constants match spec")
+fn test_pair_offsets_and_dwarf_regs() {
+    assert_eq(ARM64_FRAME_CFA_FP_OFFSET, 16)
+    assert_eq(ARM64_LR_CFA_OFFSET, -8)
+    assert_eq(ARM64_FP_CFA_OFFSET, -16)
+
+    for ji in 0..9 {
+        let j: i32 = builtin.truncate[i32](ji)
+        let (fp0, fp1) = arm64_saved_pair_fp_offsets(j)
+        let (cfa0, cfa1) = arm64_saved_pair_cfa_offsets(j)
+        assert_eq(fp0, -((16 as i32) * j + (8 as i32)))
+        assert_eq(fp1, -((16 as i32) * j + (16 as i32)))
+        assert_eq(cfa0, -((24 as i32) + (16 as i32) * j))
+        assert_eq(cfa1, -((32 as i32) + (16 as i32) * j))
+        assert_eq(cfa0, fp0 - ARM64_FRAME_CFA_FP_OFFSET)
+        assert_eq(cfa1, fp1 - ARM64_FRAME_CFA_FP_OFFSET)
+    }
+
+    // Clamping at boundaries.
+    assert_eq(arm64_saved_pair_fp_offsets(-1), (-8, -16))
+    assert_eq(arm64_saved_pair_fp_offsets(9), (-136, -144))
+    assert_eq(arm64_saved_pair_cfa_offsets(-1), (-24, -32))
+    assert_eq(arm64_saved_pair_cfa_offsets(9), (-152, -160))
+
+    // ARM64 DWARF register numbers.
+    assert_eq(DWARF_ARM64_X19, 19)
+    assert_eq(DWARF_ARM64_X20, 20)
+    assert_eq(DWARF_ARM64_X21, 21)
+    assert_eq(DWARF_ARM64_X22, 22)
+    assert_eq(DWARF_ARM64_X23, 23)
+    assert_eq(DWARF_ARM64_X24, 24)
+    assert_eq(DWARF_ARM64_X25, 25)
+    assert_eq(DWARF_ARM64_X26, 26)
+    assert_eq(DWARF_ARM64_X27, 27)
+    assert_eq(DWARF_ARM64_X28, 28)
+    assert_eq(DWARF_ARM64_FP, 29)
+    assert_eq(DWARF_ARM64_LR, 30)
+    assert_eq(DWARF_ARM64_SP, 31)
+    assert_eq(DWARF_ARM64_V8, 72)
+    assert_eq(DWARF_ARM64_V9, 73)
+    assert_eq(DWARF_ARM64_V10, 74)
+    assert_eq(DWARF_ARM64_V11, 75)
+    assert_eq(DWARF_ARM64_V12, 76)
+    assert_eq(DWARF_ARM64_V13, 77)
+    assert_eq(DWARF_ARM64_V14, 78)
+    assert_eq(DWARF_ARM64_V15, 79)
+
+    // x86_64 DWARF register numbers and CFA invariants.
+    assert_eq(DWARF_X64_RBX, 3)
+    assert_eq(DWARF_X64_RBP, 6)
+    assert_eq(DWARF_X64_RSP, 7)
+    assert_eq(DWARF_X64_R12, 12)
+    assert_eq(DWARF_X64_R13, 13)
+    assert_eq(DWARF_X64_R14, 14)
+    assert_eq(DWARF_X64_R15, 15)
+    assert_eq(DWARF_X64_RIP, 16)
+    assert_eq(X64_ENTRY_CFA_RSP_OFFSET, 8)
+    assert_eq(X64_RIP_CFA_OFFSET, -8)
+    assert_eq(X64_RBP_CFA_OFFSET, -16)
+    assert_eq(X64_FRAME_CFA_RBP_OFFSET, 16)
+
+    for ki in 0..5 {
+        let k: i32 = builtin.truncate[i32](ki)
+        let rbp_off = x64_saved_gpr_rbp_offset(k)
+        let cfa_off = x64_saved_gpr_cfa_offset(k)
+        assert_eq(rbp_off, -((8 as i32) * (k + (1 as i32))))
+        assert_eq(cfa_off, -((24 as i32) + (8 as i32) * k))
+        assert_eq(cfa_off, rbp_off - X64_FRAME_CFA_RBP_OFFSET)
+    }
+    assert_eq(x64_saved_gpr_rbp_offset(-1), -8)
+    assert_eq(x64_saved_gpr_rbp_offset(9), -40)
+    assert_eq(x64_saved_gpr_cfa_offset(-1), -24)
+    assert_eq(x64_saved_gpr_cfa_offset(9), -56)
+}
+
+@test("DirectTarget capability helpers classify Mach-O, ELF, and DWARF targets")
+fn test_target_capabilities() {
+    assert_msg(direct_target_is_macho(DirectTarget.MacOsArm64), "macOS is Mach-O")
+    assert_msg(!direct_target_is_elf(DirectTarget.MacOsArm64), "macOS is not ELF")
+    assert_msg(direct_target_supports_dwarf(DirectTarget.MacOsArm64), "macOS supports DWARF")
+
+    assert_msg(!direct_target_is_macho(DirectTarget.LinuxAarch64), "Linux ARM64 is not Mach-O")
+    assert_msg(direct_target_is_elf(DirectTarget.LinuxAarch64), "Linux ARM64 is ELF")
+    assert_msg(direct_target_supports_dwarf(DirectTarget.LinuxAarch64), "Linux ARM64 supports DWARF")
+
+    assert_msg(!direct_target_is_macho(DirectTarget.LinuxX86_64), "Linux x86_64 is not Mach-O")
+    assert_msg(direct_target_is_elf(DirectTarget.LinuxX86_64), "Linux x86_64 is ELF")
+    assert_msg(direct_target_supports_dwarf(DirectTarget.LinuxX86_64), "Linux x86_64 supports DWARF")
+
+    assert_msg(!direct_target_is_macho(DirectTarget.WindowsX86_64), "Windows is not Mach-O")
+    assert_msg(!direct_target_is_elf(DirectTarget.WindowsX86_64), "Windows is not ELF")
+    assert_msg(!direct_target_supports_dwarf(DirectTarget.WindowsX86_64), "Windows uses SEH not DWARF")
+}
+
+@test("ObjUnit, ObjSymDef, ObjRelocKind, ObjDebugLocal, and ObjUnwindInfo stay backwards-compatible")
+fn test_obj_contracts_backwards_compat() {
+    let unit = ObjUnit.create() catch err { assert_msg(false, err.message()); return }
+    defer unit.destroy()
+
+    // Default visibility on legacy struct literal.
+    let legacy_sym = ObjSymDef {
+        name: "legacy", kind: ObjSymKind.GlobalFunc, section: ObjSection.Text, offset: 0, size: 16,
+    }
+    assert_eq(vis_tag(legacy_sym.visibility), 0)
+
+    // Visibility survives forward-declaration upgrade across func/data/ptr_table.
+    let f_id = unit.intern_sym("helper")
+    unit.set_sym_visibility(f_id, ObjSymVisibility.Hidden)
+    let f_def = unit.define_func("helper", true, 0, 12)
+    assert_eq(f_def, f_id)
+    assert_eq(vis_tag(unit.syms.index_get(builtin.to[i64](f_id)).visibility), 1)
+
+    let d_id = unit.intern_sym("table_data")
+    unit.set_sym_visibility(d_id, ObjSymVisibility.Protected)
+    let blob = DomainBytes.owned_with_capacity(8) catch { assert_msg(false, "oom"); return }
+    defer blob.drop()
+    let d_def = unit.define_data("table_data", true, false, 8, blob) catch err { assert_msg(false, err.message()); return }
+    assert_eq(d_def, d_id)
+    assert_eq(vis_tag(unit.syms.index_get(builtin.to[i64](d_id)).visibility), 3)
+
+    let p_id = unit.intern_sym("vt_tbl")
+    unit.set_sym_visibility(p_id, ObjSymVisibility.Internal)
+    let targets = DomainVec[u32].new()
+    defer targets.drop()
+    targets.push(f_id)
+    let p_def = unit.define_ptr_table("vt_tbl", true, targets) catch err { assert_msg(false, err.message()); return }
+    assert_eq(p_def, p_id)
+    assert_eq(vis_tag(unit.syms.index_get(builtin.to[i64](p_id)).visibility), 2)
+
+    // Extended relocation kinds & ELF64 relocation numbers.
+    assert_eq(R_X86_64_GOTPCREL, 9 as u32)
+    assert_eq(R_X86_64_GOTPCRELX, 41 as u32)
+    assert_eq(R_X86_64_REX_GOTPCRELX, 42 as u32)
+    assert_eq(R_AARCH64_PREL32, 261 as u32)
+    assert_eq(R_AARCH64_JUMP26, 282 as u32)
+    assert_eq(R_AARCH64_ADR_GOT_PAGE, 311 as u32)
+    assert_eq(R_AARCH64_LD64_GOT_LO12_NC, 312 as u32)
+    assert_eq(reloc_tag(ObjRelocKind.X64GotPcRel), 9)
+    assert_eq(reloc_tag(ObjRelocKind.X64GotPcRelX), 10)
+    assert_eq(reloc_tag(ObjRelocKind.X64RexGotPcRelX), 11)
+    assert_eq(reloc_tag(ObjRelocKind.Arm64Jump26), 12)
+    assert_eq(reloc_tag(ObjRelocKind.Arm64Prel32), 13)
+    assert_eq(reloc_tag(ObjRelocKind.Arm64AdrGotPage), 14)
+    assert_eq(reloc_tag(ObjRelocKind.Arm64Ld64GotLo12Nc), 15)
+    unit.text_relocs.push(ObjRelocEntry { offset: 0, sym_id: f_id, kind: ObjRelocKind.Arm64AdrGotPage, addend: 0 })
+    assert_eq(unit.text_relocs.len(), 1)
+
+    // Multi-file debug directories & legacy vs register ObjDebugLocal.
+    assert_eq(unit.debug_dirs.len(), 0)
+    unit.debug_dirs.push("compiler/direct_common")
+    assert_eq(unit.debug_dirs.len(), 1)
+
+    let stack_local = ObjDebugLocal {
+        function_pc: 0, name: "acc", frame_offset: -24, parameter: false,
+    }
+    assert_eq(stack_local.file, -1)
+    assert_eq(stack_local.line, 0)
+    match stack_local.resolved_loc() {
+        ObjDebugLoc.FbReg(off) => assert_eq(off, -24),
+        ObjDebugLoc.DwarfReg(_) => assert_msg(false, "expected FbReg fallback"),
+    }
+
+    let reg_local = ObjDebugLocal {
+        function_pc: 4, name: "x", frame_offset: 0, parameter: true,
+        loc: Some(ObjDebugLoc.DwarfReg(DWARF_ARM64_X19)), file: 2, line: 42,
+    }
+    assert_eq(reg_local.file, 2)
+    assert_eq(reg_local.line, 42)
+    match reg_local.resolved_loc() {
+        ObjDebugLoc.DwarfReg(r) => assert_eq(r, DWARF_ARM64_X19),
+        ObjDebugLoc.FbReg(_) => assert_msg(false, "expected DwarfReg"),
+    }
+
+    // Legacy ObjUnwindInfo literal defaults frame event slice to empty.
+    let info0 = ObjUnwindInfo {
+        func_sym_id: f_id, begin_offset: 0, end_offset: 12, prolog_size: 8, frame_bytes: 32,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29,
+        frame_offset: 0, uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }
+    assert_eq(info0.frame_events_start, 0 as u32)
+    assert_eq(info0.frame_events_len, 0 as u32)
+
+    let empty_ops = DomainVec[ObjUnwindOp].new()
+    defer empty_ops.drop()
+    unit.add_unwind_info(info0, empty_ops)
+    assert_eq(unit.unwind_infos.len(), 1)
+    assert_eq(unit.frame_events.len(), 0)
+
+    // Ordered PC-indexed frame events attached cleanly via add_unwind_with_events.
+    let evs = DomainVec[ObjFrameEvent].new()
+    defer evs.drop()
+    evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.DefCfaOffset(16) })
+    evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_FP, -16) })
+    evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_LR, -8) })
+    evs.push(ObjFrameEvent { code_off: 8, kind: ObjFrameEventKind.DefCfa(DWARF_ARM64_FP, 16) })
+    evs.push(ObjFrameEvent { code_off: 12, kind: ObjFrameEventKind.RememberState })
+    evs.push(ObjFrameEvent { code_off: 16, kind: ObjFrameEventKind.RestoreReg(DWARF_ARM64_LR) })
+    evs.push(ObjFrameEvent { code_off: 20, kind: ObjFrameEventKind.RestoreState })
+
+    let info1 = ObjUnwindInfo {
+        func_sym_id: f_id, begin_offset: 16, end_offset: 40, prolog_size: 8, frame_bytes: 32,
+        saved_gpr_mask: 1, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29,
+        frame_offset: 0, uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }
+    unit.add_unwind_with_events(info1, empty_ops, evs)
+    assert_eq(unit.unwind_infos.len(), 2)
+    let recorded = unit.unwind_infos.index_get(1)
+    assert_eq(recorded.frame_events_start, 0 as u32)
+    assert_eq(recorded.frame_events_len, 7 as u32)
+    assert_eq(unit.frame_events.len(), 7)
+    match unit.frame_events.index_get(0).kind {
+        ObjFrameEventKind.DefCfaOffset(off) => assert_eq(off, 16),
+        _ => assert_msg(false, "expected DefCfaOffset"),
+    }
+    match unit.frame_events.index_get(3).kind {
+        ObjFrameEventKind.DefCfa(reg, off) => {
+            assert_eq(reg, DWARF_ARM64_FP)
+            assert_eq(off, 16)
+        },
+        _ => assert_msg(false, "expected DefCfa"),
+    }
+
+    // Unified Win64 SEH + ELF DWARF prologue event variants on ObjFrameEventKind.
+    let seh_evs = DomainVec[ObjFrameEvent].new()
+    defer seh_evs.drop()
+    seh_evs.push(ObjFrameEvent { code_off: 1, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_RBP) })
+    seh_evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SetFpReg(DWARF_X64_RBP, 0) })
+    seh_evs.push(ObjFrameEvent { code_off: 8, kind: ObjFrameEventKind.AllocStack(48) })
+    seh_evs.push(ObjFrameEvent { code_off: 12, kind: ObjFrameEventKind.SaveNonVol(DWARF_X64_RBX, 32) })
+    seh_evs.push(ObjFrameEvent { code_off: 20, kind: ObjFrameEventKind.SaveXmm128(6, 16) })
+
+    let seh_info = ObjUnwindInfo {
+        func_sym_id: f_id, begin_offset: 64, end_offset: 128, prolog_size: 20, frame_bytes: 48,
+        saved_gpr_mask: 0x08, saved_xmm_mask: 0x40, uses_frame_ptr: true, frame_reg: 5,
+        frame_offset: 0, uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }
+    unit.add_unwind_with_events(seh_info, empty_ops, seh_evs)
+    let seh_rec = unit.unwind_infos.index_get(2)
+    assert_eq(seh_rec.prolog_size, 20 as u8)
+    assert_eq(seh_rec.frame_events_start, 7 as u32)
+    assert_eq(seh_rec.frame_events_len, 5 as u32)
+    assert_eq(unit.frame_events.index_get(7).code_off, 1 as i32)
+    assert_eq(unit.frame_events.index_get(11).code_off, 20 as i32)
+    match unit.frame_events.index_get(7).kind {
+        ObjFrameEventKind.PushNonVol(reg) => assert_eq(reg, DWARF_X64_RBP),
+        _ => assert_msg(false, "expected PushNonVol"),
+    }
+    match unit.frame_events.index_get(8).kind {
+        ObjFrameEventKind.SetFpReg(reg, off) => {
+            assert_eq(reg, DWARF_X64_RBP)
+            assert_eq(off, 0)
+        },
+        _ => assert_msg(false, "expected SetFpReg"),
+    }
+    match unit.frame_events.index_get(9).kind {
+        ObjFrameEventKind.AllocStack(sz) => assert_eq(sz, 48),
+        _ => assert_msg(false, "expected AllocStack"),
+    }
+    match unit.frame_events.index_get(10).kind {
+        ObjFrameEventKind.SaveNonVol(reg, off) => {
+            assert_eq(reg, DWARF_X64_RBX)
+            assert_eq(off, 32)
+        },
+        _ => assert_msg(false, "expected SaveNonVol"),
+    }
+    match unit.frame_events.index_get(11).kind {
+        ObjFrameEventKind.SaveXmm128(xmm, off) => {
+            assert_eq(xmm, 6)
+            assert_eq(off, 16)
+        },
+        _ => assert_msg(false, "expected SaveXmm128"),
+    }
+}

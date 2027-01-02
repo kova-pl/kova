@@ -1,0 +1,1107 @@
+//! SDD-01 §8.2–§8.6: ProgressBudget & AdmissionGovernor.
+//! Atomic multi-resource admission (memory bytes, concurrent workers, active child
+//! processes, open snapshot leases, CPU, queue, cleanup reserve, timer, group)
+//! with exact reverse-order rollback on any partial admission failure.
+
+package kova.host
+
+import std.collections.{Vec}
+
+@derive(PartialEq, Eq)
+pub enum GrantState {
+    Provisional,
+    Active,
+    Parking,
+    Parked,
+    Draining,
+    Quarantined,
+    Released,
+}
+
+@derive(PartialEq, Eq)
+pub enum AdmissionStep {
+    AcquireMemory,
+    AcquireWorkers,
+    AcquireChildProcesses,
+    AcquireSnapshotLeases,
+    AcquireCpu,
+    AcquireQueueItems,
+    AcquireQueueBytes,
+    AcquireCleanupBytes,
+    AcquireCleanupRecords,
+    AcquireTimer,
+    AcquireGroup,
+}
+
+@derive(PartialEq, Eq)
+pub enum AdmissionFaultPoint {
+    None,
+    FailMemory,
+    FailWorkers,
+    FailChildProcesses,
+    FailSnapshotLeases,
+    FailCpu,
+    FailQueueItems,
+    FailQueueBytes,
+    FailCleanupBytes,
+    FailCleanupRecords,
+    FailTimer,
+    FailGroup,
+    FailPreCommitCancel,
+    FailStaleEpoch,
+    FailDeadlineExpired,
+}
+
+@derive(PartialEq, Eq)
+pub enum AdmissionError {
+    HostClosed,
+    GovernorUnhealthy,
+    InvalidProfile,
+    InvalidDeadline,
+    DeadlineExpired,
+    MemoryUnavailable,
+    WorkerUnavailable,
+    ChildProcessUnavailable,
+    SnapshotLeaseUnavailable,
+    CpuUnavailable,
+    QueueItemsExhausted,
+    QueueBytesExhausted,
+    CleanupBytesExhausted,
+    CleanupRecordsExhausted,
+    TimerUnavailable,
+    GroupBusy,
+    StaleGovernorEpoch,
+    ArithmeticOverflow,
+    Cancelled,
+    FaultInjected(AdmissionFaultPoint),
+    UnknownGrant,
+    StaleGrantGeneration,
+    WrongGrantOwner,
+    GrantStateMismatch,
+    RollbackFailed,
+}
+
+/// Ordered audit trail proving exact reverse-order rollback on partial failure.
+pub struct AdmissionAuditLog {
+    pub acquired: Vec[AdmissionStep],
+    pub rolled_back: Vec[AdmissionStep],
+    pub released: Vec[AdmissionStep],
+    pub committed: bool,
+}
+
+impl AdmissionAuditLog {
+    pub fn new() -> AdmissionAuditLog {
+        return AdmissionAuditLog {
+            acquired: Vec[AdmissionStep].new(),
+            rolled_back: Vec[AdmissionStep].new(),
+            released: Vec[AdmissionStep].new(),
+            committed: false,
+        }
+    }
+
+    pub fn clear(mut self) -> void {
+        self.acquired = Vec[AdmissionStep].new()
+        self.rolled_back = Vec[AdmissionStep].new()
+        self.released = Vec[AdmissionStep].new()
+        self.committed = false
+    }
+
+    pub fn is_exact_reverse_rollback(self) -> bool {
+        if self.committed {
+            return false
+        }
+        let n = self.acquired.len()
+        if self.rolled_back.len() != n {
+            return false
+        }
+        for i in 0..n {
+            if self.acquired[i] != self.rolled_back[n - 1 - i] {
+                return false
+            }
+        }
+        return true
+    }
+
+    pub fn is_exact_reverse_release(self) -> bool {
+        let n = self.acquired.len()
+        if self.released.len() != n {
+            return false
+        }
+        for i in 0..n {
+            if self.acquired[i] != self.released[n - 1 - i] {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+pub struct BudgetSpec {
+    pub lane: Lane,
+    pub memory_bytes: u64,
+    pub workers: u32,
+    pub child_processes: u32,
+    pub snapshot_leases: u32,
+    pub cpu_milli: u64,
+    pub queue_items: u32,
+    pub queue_bytes: u64,
+    pub cleanup_bytes: u64,
+    pub cleanup_records: u32,
+    pub absolute_deadline_ns: i64,
+    pub group_id: i64,
+}
+
+impl BudgetSpec {
+    pub fn standard(memory_bytes: u64, workers: u32, child_processes: u32, snapshot_leases: u32) -> BudgetSpec {
+        return BudgetSpec {
+            lane: Lane.Build,
+            memory_bytes: memory_bytes,
+            workers: workers,
+            child_processes: child_processes,
+            snapshot_leases: snapshot_leases,
+            cpu_milli: builtin.to[u64](workers) * 1000,
+            queue_items: 1,
+            queue_bytes: 4096,
+            cleanup_bytes: 65536,
+            cleanup_records: 1,
+            absolute_deadline_ns: 0,
+            group_id: 0,
+        }
+    }
+
+    pub fn validate(self, max_workers: u32) -> Result[void, AdmissionError] {
+        if self.memory_bytes == 0 || self.workers == 0 || self.workers > max_workers {
+            return Err(AdmissionError.InvalidProfile)
+        }
+        if self.cpu_milli == 0 || self.queue_items == 0 || self.queue_bytes == 0 {
+            return Err(AdmissionError.InvalidProfile)
+        }
+        if self.cleanup_bytes == 0 || self.cleanup_records == 0 {
+            return Err(AdmissionError.InvalidProfile)
+        }
+        if self.absolute_deadline_ns < 0 {
+            return Err(AdmissionError.InvalidDeadline)
+        }
+        return Ok(void)
+    }
+}
+
+pub struct ProgressBudget {
+    pub grant_id: u64,
+    pub generation: u64,
+    pub request: RequestId,
+    pub epoch: i64,
+    pub revision: i64,
+    pub lane: Lane,
+    pub state: GrantState,
+    pub memory_bytes: u64,
+    pub workers: u32,
+    pub child_processes: u32,
+    pub snapshot_leases: u32,
+    pub cpu_milli: u64,
+    pub queue_items: u32,
+    pub queue_bytes: u64,
+    pub cleanup_bytes: u64,
+    pub cleanup_records: u32,
+    pub timer_reserved: bool,
+    pub group_id: i64,
+    pub deadline_ns: i64,
+}
+
+/// Authoritative governor-side grant record (Astra R1 #1).
+/// Every accounting transition validates against this table so duplicate or stale
+/// `ProgressBudget` copies can never double-release or corrupt another grant.
+pub struct GrantRecord {
+    pub grant_id: u64,
+    pub generation: u64,
+    pub request: RequestId,
+    pub state: GrantState,
+    pub memory_bytes: u64,
+    pub workers: u32,
+    pub child_processes: u32,
+    pub snapshot_leases: u32,
+    pub cpu_milli: u64,
+    pub queue_items: u32,
+    pub queue_bytes: u64,
+    pub cleanup_bytes: u64,
+    pub cleanup_records: u32,
+    pub timer_reserved: bool,
+    pub group_id: i64,
+}
+
+pub struct GroupOwnership {
+    pub group_id: i64,
+    pub owner: RequestId,
+    pub grant_id: u64,
+}
+
+pub struct AdmissionWaiter {
+    pub request: RequestId,
+    pub lane: Lane,
+    pub arrival_ns: i64,
+    pub deadline_ns: i64,
+    pub priority: u16,
+    pub sequence: u64,
+}
+
+/// Complete counter snapshot for pre/post rollback invariance assertions (SDD-01 §18.3).
+@derive(PartialEq, Eq)
+pub struct GovernorSnapshot {
+    pub memory_committed: u64,
+    pub memory_draining: u64,
+    pub memory_quarantined: u64,
+    pub workers_committed: u32,
+    pub workers_draining: u32,
+    pub workers_quarantined: u32,
+    pub child_processes_committed: u32,
+    pub child_processes_draining: u32,
+    pub child_processes_quarantined: u32,
+    pub snapshot_leases_committed: u32,
+    pub snapshot_leases_draining: u32,
+    pub snapshot_leases_quarantined: u32,
+    pub cpu_committed: u64,
+    pub cpu_draining: u64,
+    pub cpu_quarantined: u64,
+    pub queue_items_committed: u32,
+    pub queue_bytes_committed: u64,
+    pub cleanup_bytes_committed: u64,
+    pub cleanup_records_committed: u32,
+    pub timers_active: u32,
+    pub live_groups: i64,
+    pub waiting_requests: i64,
+}
+
+pub struct AdmissionGovernor {
+    pub state: ModuleState,
+    pub epoch: i64,
+    pub revision: i64,
+    pub healthy: bool,
+    pub accepting: bool,
+
+    pub memory_limit: u64,
+    pub memory_committed: u64,
+    pub memory_draining: u64,
+    pub memory_quarantined: u64,
+
+    pub workers_limit: u32,
+    pub workers_committed: u32,
+    pub workers_draining: u32,
+    pub workers_quarantined: u32,
+
+    pub child_processes_limit: u32,
+    pub child_processes_committed: u32,
+    pub child_processes_draining: u32,
+    pub child_processes_quarantined: u32,
+
+    pub snapshot_leases_limit: u32,
+    pub snapshot_leases_committed: u32,
+    pub snapshot_leases_draining: u32,
+    pub snapshot_leases_quarantined: u32,
+
+    pub cpu_limit: u64,
+    pub cpu_committed: u64,
+    pub cpu_draining: u64,
+    pub cpu_quarantined: u64,
+
+    pub queue_items_limit: u32,
+    pub queue_items_committed: u32,
+
+    pub queue_bytes_limit: u64,
+    pub queue_bytes_committed: u64,
+
+    pub cleanup_bytes_limit: u64,
+    pub cleanup_bytes_committed: u64,
+
+    pub cleanup_records_limit: u32,
+    pub cleanup_records_committed: u32,
+
+    pub timers_limit: u32,
+    pub timers_active: u32,
+
+    pub grants: Vec[GrantRecord],
+    pub held_groups: Vec[GroupOwnership],
+    pub waiters: Vec[AdmissionWaiter],
+    pub next_grant_id: u64,
+    pub next_grant_generation: u64,
+    pub next_waiter_seq: u64,
+    pub rollback_count: u64,
+}
+
+fn lane_priority(lane: Lane) -> u16 {
+    match lane {
+        .Interactive => { return 100 },
+        .Diagnostics => { return 80 },
+        .Build => { return 50 },
+        .Verify => { return 40 },
+        .Test => { return 30 },
+        .Maintenance => { return 10 },
+    }
+}
+
+impl AdmissionGovernor {
+    pub fn try_from_limits(limits: HostLimits) -> Result[AdmissionGovernor, HostError] {
+        limits.validate()?
+        let Some(cpu_total) = checked_mul_u64(builtin.to[u64](limits.max_workers), 1000) else {
+            return Err(HostError.InvalidConfiguration)
+        }
+        let Some(cleanup_bytes_total) = checked_mul_u64(limits.cleanup_bytes_per_request, builtin.to[u64](limits.max_requests)) else {
+            return Err(HostError.InvalidConfiguration)
+        }
+        let Some(cleanup_records_total) = checked_mul_u32(limits.cleanup_records_per_request, limits.max_requests) else {
+            return Err(HostError.InvalidConfiguration)
+        }
+        return Ok(AdmissionGovernor {
+            state: ModuleState.Ready,
+            epoch: 1,
+            revision: 0,
+            healthy: true,
+            accepting: true,
+            memory_limit: limits.root_hard_bytes,
+            memory_committed: 0,
+            memory_draining: 0,
+            memory_quarantined: 0,
+            workers_limit: limits.max_workers,
+            workers_committed: 0,
+            workers_draining: 0,
+            workers_quarantined: 0,
+            child_processes_limit: limits.max_external_processes,
+            child_processes_committed: 0,
+            child_processes_draining: 0,
+            child_processes_quarantined: 0,
+            snapshot_leases_limit: limits.max_snapshot_leases,
+            snapshot_leases_committed: 0,
+            snapshot_leases_draining: 0,
+            snapshot_leases_quarantined: 0,
+            cpu_limit: cpu_total,
+            cpu_committed: 0,
+            cpu_draining: 0,
+            cpu_quarantined: 0,
+            queue_items_limit: limits.max_queue_items,
+            queue_items_committed: 0,
+            queue_bytes_limit: limits.max_queue_bytes,
+            queue_bytes_committed: 0,
+            cleanup_bytes_limit: cleanup_bytes_total,
+            cleanup_bytes_committed: 0,
+            cleanup_records_limit: cleanup_records_total,
+            cleanup_records_committed: 0,
+            timers_limit: limits.max_requests,
+            timers_active: 0,
+            grants: Vec[GrantRecord].new(),
+            held_groups: Vec[GroupOwnership].new(),
+            waiters: Vec[AdmissionWaiter].new(),
+            next_grant_id: 1,
+            next_grant_generation: 1,
+            next_waiter_seq: 1,
+            rollback_count: 0,
+        })
+    }
+
+    pub fn from_limits(limits: HostLimits) -> AdmissionGovernor {
+        let res = AdmissionGovernor.try_from_limits(limits)
+        match move res {
+            Ok(move g) => { return move g },
+            Err(_) => {
+                assert(false)
+                return AdmissionGovernor.from_limits(limits)
+            },
+        }
+    }
+
+    pub fn active_grant_count(self) -> i64 {
+        return self.grants.len()
+    }
+
+    fn find_grant_idx(self, grant_id: u64) -> Option[i64] {
+        for i in 0..self.grants.len() {
+            if self.grants[i].grant_id == grant_id {
+                return Some(i)
+            }
+        }
+        return None
+    }
+
+    pub fn snapshot(self) -> GovernorSnapshot {
+        return GovernorSnapshot {
+            memory_committed: self.memory_committed,
+            memory_draining: self.memory_draining,
+            memory_quarantined: self.memory_quarantined,
+            workers_committed: self.workers_committed,
+            workers_draining: self.workers_draining,
+            workers_quarantined: self.workers_quarantined,
+            child_processes_committed: self.child_processes_committed,
+            child_processes_draining: self.child_processes_draining,
+            child_processes_quarantined: self.child_processes_quarantined,
+            snapshot_leases_committed: self.snapshot_leases_committed,
+            snapshot_leases_draining: self.snapshot_leases_draining,
+            snapshot_leases_quarantined: self.snapshot_leases_quarantined,
+            cpu_committed: self.cpu_committed,
+            cpu_draining: self.cpu_draining,
+            cpu_quarantined: self.cpu_quarantined,
+            queue_items_committed: self.queue_items_committed,
+            queue_bytes_committed: self.queue_bytes_committed,
+            cleanup_bytes_committed: self.cleanup_bytes_committed,
+            cleanup_records_committed: self.cleanup_records_committed,
+            timers_active: self.timers_active,
+            live_groups: self.held_groups.len(),
+            waiting_requests: self.waiters.len(),
+        }
+    }
+
+    pub fn free_memory(self) -> u64 {
+        let used = self.memory_committed + self.memory_draining + self.memory_quarantined
+        if used >= self.memory_limit { return 0 }
+        return self.memory_limit - used
+    }
+
+    pub fn free_workers(self) -> u32 {
+        let used = self.workers_committed + self.workers_draining + self.workers_quarantined
+        if used >= self.workers_limit { return 0 }
+        return self.workers_limit - used
+    }
+
+    pub fn free_child_processes(self) -> u32 {
+        let used = self.child_processes_committed + self.child_processes_draining + self.child_processes_quarantined
+        if used >= self.child_processes_limit { return 0 }
+        return self.child_processes_limit - used
+    }
+
+    pub fn free_snapshot_leases(self) -> u32 {
+        let used = self.snapshot_leases_committed + self.snapshot_leases_draining + self.snapshot_leases_quarantined
+        if used >= self.snapshot_leases_limit { return 0 }
+        return self.snapshot_leases_limit - used
+    }
+
+    pub fn free_cpu(self) -> u64 {
+        let used = self.cpu_committed + self.cpu_draining + self.cpu_quarantined
+        if used >= self.cpu_limit { return 0 }
+        return self.cpu_limit - used
+    }
+
+    pub fn is_group_held(self, group_id: i64) -> bool {
+        if group_id == 0 { return false }
+        for i in 0..self.held_groups.len() {
+            if self.held_groups[i].group_id == group_id {
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn total_outstanding_grants(self) -> u64 {
+        return self.memory_committed + self.memory_draining + self.memory_quarantined +
+               builtin.to[u64](self.workers_committed + self.workers_draining + self.workers_quarantined) +
+               builtin.to[u64](self.child_processes_committed + self.child_processes_draining + self.child_processes_quarantined) +
+               builtin.to[u64](self.snapshot_leases_committed + self.snapshot_leases_draining + self.snapshot_leases_quarantined) +
+               self.cpu_committed + self.cpu_draining + self.cpu_quarantined +
+               builtin.to[u64](self.queue_items_committed) + self.queue_bytes_committed +
+               self.cleanup_bytes_committed + builtin.to[u64](self.cleanup_records_committed) +
+               builtin.to[u64](self.timers_active) + builtin.lossy_to[u64](self.held_groups.len())
+    }
+
+    pub fn is_quiescent(self) -> bool {
+        return self.total_outstanding_grants() == 0 && self.grants.len() == 0 && self.waiters.len() == 0
+    }
+
+    pub fn bump_epoch(mut self) -> void {
+        self.epoch += 1
+    }
+
+    pub fn close_admission(mut self) -> void {
+        self.accepting = false
+        self.state = ModuleState.Quiesce
+    }
+
+    /// Exact reverse-order rollback of every provisionally acquired dimension.
+    /// Executes steps 11 -> 1 matching SDD-01 §8.5.
+    fn rollback_provisional(
+        mut self,
+        spec: BudgetSpec,
+        grant_id: u64,
+        has_memory: bool,
+        has_workers: bool,
+        has_child_processes: bool,
+        has_snapshot_leases: bool,
+        has_cpu: bool,
+        has_queue_items: bool,
+        has_queue_bytes: bool,
+        has_cleanup_bytes: bool,
+        has_cleanup_records: bool,
+        has_timer: bool,
+        has_group: bool,
+        mut log: AdmissionAuditLog
+    ) -> void {
+        self.rollback_count += 1
+        // 11. Group
+        if has_group {
+            for i in 0..self.held_groups.len() {
+                if self.held_groups[i].grant_id == grant_id && self.held_groups[i].group_id == spec.group_id {
+                    let _ = self.held_groups.swap_remove(i)
+                    break
+                }
+            }
+            log.rolled_back.push(AdmissionStep.AcquireGroup)
+        }
+        // 10. Timer
+        if has_timer {
+            assert(self.timers_active >= 1)
+            self.timers_active -= 1
+            log.rolled_back.push(AdmissionStep.AcquireTimer)
+        }
+        // 9. Cleanup records
+        if has_cleanup_records {
+            assert(self.cleanup_records_committed >= spec.cleanup_records)
+            self.cleanup_records_committed -= spec.cleanup_records
+            log.rolled_back.push(AdmissionStep.AcquireCleanupRecords)
+        }
+        // 8. Cleanup bytes
+        if has_cleanup_bytes {
+            assert(self.cleanup_bytes_committed >= spec.cleanup_bytes)
+            self.cleanup_bytes_committed -= spec.cleanup_bytes
+            log.rolled_back.push(AdmissionStep.AcquireCleanupBytes)
+        }
+        // 7. Queue bytes
+        if has_queue_bytes {
+            assert(self.queue_bytes_committed >= spec.queue_bytes)
+            self.queue_bytes_committed -= spec.queue_bytes
+            log.rolled_back.push(AdmissionStep.AcquireQueueBytes)
+        }
+        // 6. Queue items
+        if has_queue_items {
+            assert(self.queue_items_committed >= spec.queue_items)
+            self.queue_items_committed -= spec.queue_items
+            log.rolled_back.push(AdmissionStep.AcquireQueueItems)
+        }
+        // 5. CPU
+        if has_cpu {
+            assert(self.cpu_committed >= spec.cpu_milli)
+            self.cpu_committed -= spec.cpu_milli
+            log.rolled_back.push(AdmissionStep.AcquireCpu)
+        }
+        // 4. Snapshot leases
+        if has_snapshot_leases {
+            assert(self.snapshot_leases_committed >= spec.snapshot_leases)
+            self.snapshot_leases_committed -= spec.snapshot_leases
+            log.rolled_back.push(AdmissionStep.AcquireSnapshotLeases)
+        }
+        // 3. Child processes
+        if has_child_processes {
+            assert(self.child_processes_committed >= spec.child_processes)
+            self.child_processes_committed -= spec.child_processes
+            log.rolled_back.push(AdmissionStep.AcquireChildProcesses)
+        }
+        // 2. Workers
+        if has_workers {
+            assert(self.workers_committed >= spec.workers)
+            self.workers_committed -= spec.workers
+            log.rolled_back.push(AdmissionStep.AcquireWorkers)
+        }
+        // 1. Memory
+        if has_memory {
+            assert(self.memory_committed >= spec.memory_bytes)
+            self.memory_committed -= spec.memory_bytes
+            log.rolled_back.push(AdmissionStep.AcquireMemory)
+        }
+    }
+
+    /// Atomic multi-resource admission with exact reverse-order rollback on any error.
+    pub fn try_admit(
+        mut self,
+        request: RequestId,
+        spec: BudgetSpec,
+        expected_epoch: i64,
+        now_ns: i64,
+        fault: AdmissionFaultPoint,
+        mut log: AdmissionAuditLog
+    ) -> Result[ProgressBudget, AdmissionError] {
+        log.clear()
+        if !self.accepting {
+            return Err(AdmissionError.HostClosed)
+        }
+        if !self.healthy {
+            return Err(AdmissionError.GovernorUnhealthy)
+        }
+        if expected_epoch != self.epoch {
+            return Err(AdmissionError.StaleGovernorEpoch)
+        }
+        spec.validate(self.workers_limit)?
+        if spec.absolute_deadline_ns != 0 && now_ns >= spec.absolute_deadline_ns {
+            return Err(AdmissionError.DeadlineExpired)
+        }
+
+        let grant_id = self.next_grant_id
+        let mut has_memory = false
+        let mut has_workers = false
+        let mut has_child_processes = false
+        let mut has_snapshot_leases = false
+        let mut has_cpu = false
+        let mut has_queue_items = false
+        let mut has_queue_bytes = false
+        let mut has_cleanup_bytes = false
+        let mut has_cleanup_records = false
+        let mut has_timer = false
+        let mut has_group = false
+
+        // Step 1: Memory bytes
+        if fault == AdmissionFaultPoint.FailMemory || self.free_memory() < spec.memory_bytes {
+            let err = if fault == AdmissionFaultPoint.FailMemory {
+                AdmissionError.FaultInjected(fault)
+            } else {
+                AdmissionError.MemoryUnavailable
+            }
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(err)
+        }
+        self.memory_committed += spec.memory_bytes
+        has_memory = true
+        log.acquired.push(AdmissionStep.AcquireMemory)
+
+        // Step 2: Concurrent workers
+        if fault == AdmissionFaultPoint.FailWorkers || self.free_workers() < spec.workers {
+            let err = if fault == AdmissionFaultPoint.FailWorkers {
+                AdmissionError.FaultInjected(fault)
+            } else {
+                AdmissionError.WorkerUnavailable
+            }
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(err)
+        }
+        self.workers_committed += spec.workers
+        has_workers = true
+        log.acquired.push(AdmissionStep.AcquireWorkers)
+
+        // Step 3: Active child processes
+        if fault == AdmissionFaultPoint.FailChildProcesses || self.free_child_processes() < spec.child_processes {
+            let err = if fault == AdmissionFaultPoint.FailChildProcesses {
+                AdmissionError.FaultInjected(fault)
+            } else {
+                AdmissionError.ChildProcessUnavailable
+            }
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(err)
+        }
+        if spec.child_processes > 0 {
+            self.child_processes_committed += spec.child_processes
+            has_child_processes = true
+            log.acquired.push(AdmissionStep.AcquireChildProcesses)
+        }
+
+        // Step 4: Open snapshot leases
+        if fault == AdmissionFaultPoint.FailSnapshotLeases || self.free_snapshot_leases() < spec.snapshot_leases {
+            let err = if fault == AdmissionFaultPoint.FailSnapshotLeases {
+                AdmissionError.FaultInjected(fault)
+            } else {
+                AdmissionError.SnapshotLeaseUnavailable
+            }
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(err)
+        }
+        if spec.snapshot_leases > 0 {
+            self.snapshot_leases_committed += spec.snapshot_leases
+            has_snapshot_leases = true
+            log.acquired.push(AdmissionStep.AcquireSnapshotLeases)
+        }
+
+        // Step 5: CPU milliunits
+        if fault == AdmissionFaultPoint.FailCpu || self.free_cpu() < spec.cpu_milli {
+            let err = if fault == AdmissionFaultPoint.FailCpu {
+                AdmissionError.FaultInjected(fault)
+            } else {
+                AdmissionError.CpuUnavailable
+            }
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(err)
+        }
+        self.cpu_committed += spec.cpu_milli
+        has_cpu = true
+        log.acquired.push(AdmissionStep.AcquireCpu)
+
+        // Step 6: Queue items
+        if fault == AdmissionFaultPoint.FailQueueItems || self.queue_items_limit - self.queue_items_committed < spec.queue_items {
+            let err = if fault == AdmissionFaultPoint.FailQueueItems {
+                AdmissionError.FaultInjected(fault)
+            } else {
+                AdmissionError.QueueItemsExhausted
+            }
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(err)
+        }
+        self.queue_items_committed += spec.queue_items
+        has_queue_items = true
+        log.acquired.push(AdmissionStep.AcquireQueueItems)
+
+        // Step 7: Queue bytes
+        if fault == AdmissionFaultPoint.FailQueueBytes || self.queue_bytes_limit - self.queue_bytes_committed < spec.queue_bytes {
+            let err = if fault == AdmissionFaultPoint.FailQueueBytes {
+                AdmissionError.FaultInjected(fault)
+            } else {
+                AdmissionError.QueueBytesExhausted
+            }
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(err)
+        }
+        self.queue_bytes_committed += spec.queue_bytes
+        has_queue_bytes = true
+        log.acquired.push(AdmissionStep.AcquireQueueBytes)
+
+        // Step 8: Cleanup bytes reserve
+        if fault == AdmissionFaultPoint.FailCleanupBytes || self.cleanup_bytes_limit - self.cleanup_bytes_committed < spec.cleanup_bytes {
+            let err = if fault == AdmissionFaultPoint.FailCleanupBytes {
+                AdmissionError.FaultInjected(fault)
+            } else {
+                AdmissionError.CleanupBytesExhausted
+            }
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(err)
+        }
+        self.cleanup_bytes_committed += spec.cleanup_bytes
+        has_cleanup_bytes = true
+        log.acquired.push(AdmissionStep.AcquireCleanupBytes)
+
+        // Step 9: Cleanup records reserve
+        if fault == AdmissionFaultPoint.FailCleanupRecords || self.cleanup_records_limit - self.cleanup_records_committed < spec.cleanup_records {
+            let err = if fault == AdmissionFaultPoint.FailCleanupRecords {
+                AdmissionError.FaultInjected(fault)
+            } else {
+                AdmissionError.CleanupRecordsExhausted
+            }
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(err)
+        }
+        self.cleanup_records_committed += spec.cleanup_records
+        has_cleanup_records = true
+        log.acquired.push(AdmissionStep.AcquireCleanupRecords)
+
+        // Step 10: Timer descriptor (when deadline is set)
+        if spec.absolute_deadline_ns != 0 || fault == AdmissionFaultPoint.FailTimer {
+            if fault == AdmissionFaultPoint.FailTimer || self.timers_active >= self.timers_limit {
+                let err = if fault == AdmissionFaultPoint.FailTimer {
+                    AdmissionError.FaultInjected(fault)
+                } else {
+                    AdmissionError.TimerUnavailable
+                }
+                self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                    has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                    has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+                return Err(err)
+            }
+            self.timers_active += 1
+            has_timer = true
+            log.acquired.push(AdmissionStep.AcquireTimer)
+        }
+
+        // Step 11: Exclusive group ownership
+        if spec.group_id != 0 || fault == AdmissionFaultPoint.FailGroup {
+            if fault == AdmissionFaultPoint.FailGroup || self.is_group_held(spec.group_id) {
+                let err = if fault == AdmissionFaultPoint.FailGroup {
+                    AdmissionError.FaultInjected(fault)
+                } else {
+                    AdmissionError.GroupBusy
+                }
+                self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                    has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                    has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+                return Err(err)
+            }
+            self.held_groups.push(GroupOwnership {
+                group_id: spec.group_id,
+                owner: request,
+                grant_id: grant_id,
+            })
+            has_group = true
+            log.acquired.push(AdmissionStep.AcquireGroup)
+        }
+
+        // Final pre-commit revalidation fence (SDD-01 §8.4 Phase D step 6)
+        if fault == AdmissionFaultPoint.FailPreCommitCancel {
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(AdmissionError.Cancelled)
+        }
+        if fault == AdmissionFaultPoint.FailStaleEpoch {
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(AdmissionError.StaleGovernorEpoch)
+        }
+        if fault == AdmissionFaultPoint.FailDeadlineExpired {
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(AdmissionError.DeadlineExpired)
+        }
+
+        // Linearization point: Provisional -> Active
+        let Some(next_id) = checked_next_seq(self.next_grant_id) else {
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(AdmissionError.ArithmeticOverflow)
+        }
+        let Some(next_gen) = checked_next_seq(self.next_grant_generation) else {
+            self.rollback_provisional(spec, grant_id, has_memory, has_workers, has_child_processes,
+                has_snapshot_leases, has_cpu, has_queue_items, has_queue_bytes,
+                has_cleanup_bytes, has_cleanup_records, has_timer, has_group, mut log)
+            return Err(AdmissionError.ArithmeticOverflow)
+        }
+        let grant_gen = self.next_grant_generation
+        self.next_grant_id = next_id
+        self.next_grant_generation = next_gen
+        self.revision += 1
+        log.committed = true
+
+        self.grants.push(GrantRecord {
+            grant_id: grant_id,
+            generation: grant_gen,
+            request: request,
+            state: GrantState.Active,
+            memory_bytes: spec.memory_bytes,
+            workers: spec.workers,
+            child_processes: spec.child_processes,
+            snapshot_leases: spec.snapshot_leases,
+            cpu_milli: spec.cpu_milli,
+            queue_items: spec.queue_items,
+            queue_bytes: spec.queue_bytes,
+            cleanup_bytes: spec.cleanup_bytes,
+            cleanup_records: spec.cleanup_records,
+            timer_reserved: has_timer,
+            group_id: if has_group { spec.group_id } else { 0 },
+        })
+
+        return Ok(ProgressBudget {
+            grant_id: grant_id,
+            generation: grant_gen,
+            request: request,
+            epoch: self.epoch,
+            revision: self.revision,
+            lane: spec.lane,
+            state: GrantState.Active,
+            memory_bytes: spec.memory_bytes,
+            workers: spec.workers,
+            child_processes: spec.child_processes,
+            snapshot_leases: spec.snapshot_leases,
+            cpu_milli: spec.cpu_milli,
+            queue_items: spec.queue_items,
+            queue_bytes: spec.queue_bytes,
+            cleanup_bytes: spec.cleanup_bytes,
+            cleanup_records: spec.cleanup_records,
+            timer_reserved: has_timer,
+            group_id: if has_group { spec.group_id } else { 0 },
+            deadline_ns: spec.absolute_deadline_ns,
+        })
+    }
+
+    /// Move committed accounting into draining (never straight to free; SDD-01 §13.3).
+    /// Validated strictly against the authoritative governor-side grant registry.
+    pub fn move_to_draining(mut self, mut budget: ProgressBudget) -> bool {
+        let Some(idx) = self.find_grant_idx(budget.grant_id) else {
+            return false
+        }
+        let rec = self.grants[idx]
+        if rec.generation != budget.generation || rec.request != budget.request {
+            return false
+        }
+        if rec.state != GrantState.Active {
+            return false
+        }
+        self.memory_committed -= rec.memory_bytes
+        self.memory_draining += rec.memory_bytes
+        self.workers_committed -= rec.workers
+        self.workers_draining += rec.workers
+        self.child_processes_committed -= rec.child_processes
+        self.child_processes_draining += rec.child_processes
+        self.snapshot_leases_committed -= rec.snapshot_leases
+        self.snapshot_leases_draining += rec.snapshot_leases
+        self.cpu_committed -= rec.cpu_milli
+        self.cpu_draining += rec.cpu_milli
+        self.grants.as_mut_slice()[idx].state = GrantState.Draining
+        budget.state = GrantState.Draining
+        return true
+    }
+
+    /// Escalate active or draining accounting into quarantined (remains visible to admission).
+    /// Validated strictly against the authoritative governor-side grant registry.
+    pub fn move_to_quarantined(mut self, mut budget: ProgressBudget) -> bool {
+        let Some(idx) = self.find_grant_idx(budget.grant_id) else {
+            return false
+        }
+        let rec = self.grants[idx]
+        if rec.generation != budget.generation || rec.request != budget.request {
+            return false
+        }
+        if rec.state == GrantState.Active {
+            self.memory_committed -= rec.memory_bytes
+            self.workers_committed -= rec.workers
+            self.child_processes_committed -= rec.child_processes
+            self.snapshot_leases_committed -= rec.snapshot_leases
+            self.cpu_committed -= rec.cpu_milli
+        } else if rec.state == GrantState.Draining {
+            self.memory_draining -= rec.memory_bytes
+            self.workers_draining -= rec.workers
+            self.child_processes_draining -= rec.child_processes
+            self.snapshot_leases_draining -= rec.snapshot_leases
+            self.cpu_draining -= rec.cpu_milli
+        } else {
+            return false
+        }
+        self.memory_quarantined += rec.memory_bytes
+        self.workers_quarantined += rec.workers
+        self.child_processes_quarantined += rec.child_processes
+        self.snapshot_leases_quarantined += rec.snapshot_leases
+        self.cpu_quarantined += rec.cpu_milli
+        self.grants.as_mut_slice()[idx].state = GrantState.Quarantined
+        budget.state = GrantState.Quarantined
+        return true
+    }
+
+    /// Release a grant in exact reverse acquisition order using the authoritative
+    /// governor-side `GrantRecord`. Rejects unknown, stale-generation, wrong-owner,
+    /// or duplicate-copy releases without touching live resources.
+    pub fn release_budget(mut self, mut budget: ProgressBudget, mut log: AdmissionAuditLog) -> bool {
+        let Some(idx) = self.find_grant_idx(budget.grant_id) else {
+            return false
+        }
+        let rec = self.grants[idx]
+        if rec.generation != budget.generation || rec.request != budget.request {
+            return false
+        }
+        let was_active = rec.state == GrantState.Active
+        let was_draining = rec.state == GrantState.Draining
+        let was_quarantined = rec.state == GrantState.Quarantined
+        if !was_active && !was_draining && !was_quarantined {
+            return false
+        }
+
+        // Reverse order: group -> timer -> cleanup_records -> cleanup_bytes -> queue_bytes
+        // -> queue_items -> cpu -> snapshot_leases -> child_processes -> workers -> memory.
+        if rec.group_id != 0 {
+            for i in 0..self.held_groups.len() {
+                if self.held_groups[i].grant_id == rec.grant_id && self.held_groups[i].group_id == rec.group_id {
+                    let _ = self.held_groups.swap_remove(i)
+                    break
+                }
+            }
+            log.released.push(AdmissionStep.AcquireGroup)
+        }
+        if rec.timer_reserved {
+            assert(self.timers_active >= 1)
+            self.timers_active -= 1
+            log.released.push(AdmissionStep.AcquireTimer)
+        }
+        if rec.cleanup_records > 0 {
+            assert(self.cleanup_records_committed >= rec.cleanup_records)
+            self.cleanup_records_committed -= rec.cleanup_records
+            log.released.push(AdmissionStep.AcquireCleanupRecords)
+        }
+        if rec.cleanup_bytes > 0 {
+            assert(self.cleanup_bytes_committed >= rec.cleanup_bytes)
+            self.cleanup_bytes_committed -= rec.cleanup_bytes
+            log.released.push(AdmissionStep.AcquireCleanupBytes)
+        }
+        if rec.queue_bytes > 0 {
+            assert(self.queue_bytes_committed >= rec.queue_bytes)
+            self.queue_bytes_committed -= rec.queue_bytes
+            log.released.push(AdmissionStep.AcquireQueueBytes)
+        }
+        if rec.queue_items > 0 {
+            assert(self.queue_items_committed >= rec.queue_items)
+            self.queue_items_committed -= rec.queue_items
+            log.released.push(AdmissionStep.AcquireQueueItems)
+        }
+        if was_active {
+            self.cpu_committed -= rec.cpu_milli
+            self.snapshot_leases_committed -= rec.snapshot_leases
+            self.child_processes_committed -= rec.child_processes
+            self.workers_committed -= rec.workers
+            self.memory_committed -= rec.memory_bytes
+        } else if was_draining {
+            self.cpu_draining -= rec.cpu_milli
+            self.snapshot_leases_draining -= rec.snapshot_leases
+            self.child_processes_draining -= rec.child_processes
+            self.workers_draining -= rec.workers
+            self.memory_draining -= rec.memory_bytes
+        } else {
+            self.cpu_quarantined -= rec.cpu_milli
+            self.snapshot_leases_quarantined -= rec.snapshot_leases
+            self.child_processes_quarantined -= rec.child_processes
+            self.workers_quarantined -= rec.workers
+            self.memory_quarantined -= rec.memory_bytes
+        }
+        log.released.push(AdmissionStep.AcquireCpu)
+        if rec.snapshot_leases > 0 {
+            log.released.push(AdmissionStep.AcquireSnapshotLeases)
+        }
+        if rec.child_processes > 0 {
+            log.released.push(AdmissionStep.AcquireChildProcesses)
+        }
+        log.released.push(AdmissionStep.AcquireWorkers)
+        log.released.push(AdmissionStep.AcquireMemory)
+
+        // Remove from authoritative table so memory stays O(active) and any replay fails lookup.
+        let _ = self.grants.swap_remove(idx)
+        budget.state = GrantState.Released
+        self.revision += 1
+        return true
+    }
+
+    pub fn enqueue_waiter(mut self, request: RequestId, lane: Lane, arrival_ns: i64, deadline_ns: i64) -> bool {
+        let Some(next_seq) = checked_next_seq(self.next_waiter_seq) else {
+            return false
+        }
+        let seq = self.next_waiter_seq
+        self.next_waiter_seq = next_seq
+        self.waiters.push(AdmissionWaiter {
+            request: request,
+            lane: lane,
+            arrival_ns: arrival_ns,
+            deadline_ns: deadline_ns,
+            priority: lane_priority(lane),
+            sequence: seq,
+        })
+        return true
+    }
+
+    pub fn cancel_waiter(mut self, request: RequestId) -> bool {
+        for i in 0..self.waiters.len() {
+            if self.waiters[i].request == request {
+                let _ = self.waiters.swap_remove(i)
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Pop highest-priority waiter, breaking ties by earliest arrival sequence.
+    pub fn pop_next_waiter(mut self) -> Option[AdmissionWaiter] {
+        if self.waiters.len() == 0 {
+            return None
+        }
+        let mut best: i64 = 0
+        for i in 1..self.waiters.len() {
+            let cur = self.waiters[i]
+            let prev = self.waiters[best]
+            if cur.priority > prev.priority || (cur.priority == prev.priority && cur.sequence < prev.sequence) {
+                best = i
+            }
+        }
+        return self.waiters.remove(best)
+    }
+}

@@ -1,0 +1,87 @@
+import stage1.llvm_pgo_plan.{PgoImage, llvm_pgo_shard}
+import stage1.pir.cbpir_format.{CBPIR_FN_SL_ENTRY, CBPIR_FN_ALWAYSINLINE}
+import stage1.pir.cbpir_pgo.{CbpirPgoSite, PgoCatalog, PgoFunction}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoEvidence, PgoIndirectTarget}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.text.{byte_slice}
+
+fn word(bytes: DomainBytes, pos: i64) -> u64 {
+    let mut value: u64 = 0
+    for j in 0..8 {
+        let b = bytes.at(pos + j) ?? { assert(false); return 0 }
+        value = value | (builtin.to[u64](b) << builtin.bitcast[u64](j * 8))
+    }
+    return value
+}
+
+fn check() -> Result[void, String] {
+    let cat = PgoCatalog { functions: DomainVec[PgoFunction].new(), sites: DomainVec[CbpirPgoSite].new(),
+        permutation: DomainVec[u32].new(), digest: "package", counters: 0 }
+    defer cat.destroy()
+    let plan = CbpirPgoPlan.create(cat.digest)
+    defer plan.destroy()
+    let image = PgoImage { mode: 2, offsets: DomainMap[String, i64].new(), indices: DomainMap[String, i64].new(),
+        symbols: DomainMap[String, String].new(), tiers: DomainMap[String, i64].new(),
+        counters: 0, caches: 0, path: "", catalog: "", summary: "" }
+    defer image.offsets.drop()
+    defer image.indices.drop()
+    defer image.symbols.drop()
+    defer image.tiers.drop()
+    for i in 0..9 {
+        let idx = builtin.lossy_to[u32](i)
+        let local = f"local{i}"
+        let remote = f"remote{i}"
+        let _ = image.indices.insert(local, 20 + i)
+        let _ = image.indices.insert(remote, i)
+        let _ = image.symbols.insert(remote, remote)
+        let _ = image.symbols.insert(local, local)
+        cat.functions.push(PgoFunction { id: 100 - idx, pkg: "app", symbol: local, signature: "", cfg: "",
+            sym_hash: local, first: i, count: 1, text_bytes: 1, flags: 0 })
+        let site = CbpirPgoSite { function_index: idx, ordinal: 0, kind: 4, pod_local_inst: 3,
+            subsite: 0, edge_count: 2, shape_hash: "", key: "", counter_offset: 0, permutation_start: 0 }
+        cat.sites.push(site)
+        plan.evidence.push(PgoEvidence { site: site, source: 1, quality: 0, observations: 1, lost: 0,
+            first: plan.counts.len(), count: 2, target_offset: plan.targets.len(), target_count: 2, absent: false })
+        plan.counts.push(if i == 8 { 900 } else { 1500 })
+        plan.counts.push(0)
+        plan.targets.push(PgoIndirectTarget { sym_hash: remote, calls: 1400 })
+        plan.targets.push(PgoIndirectTarget { sym_hash: "local7", calls: 100 })
+    }
+    let ids = DomainVec[u32].new()
+    defer ids.drop()
+    for i in 0..8 {
+        ids.clear()
+        ids.push(builtin.lossy_to[u32](100 - i))
+        ids.push(92) // Below the promotion threshold.
+        let shard = llvm_pgo_shard(image, cat, plan, Some(ids), false)?
+        defer shard.bytes.drop()
+        let data = shard.bytes.to_str_raw() catch { return Err("invalid table") }
+        assert(word(shard.bytes, 24) == 7 && data.len() == 127)
+        assert(byte_slice(data, 120, 127) == f"remote{i}")
+        assert(word(shard.bytes, 88) == (7 as u64) << 32)
+        assert(word(shard.bytes, 104) == 93)
+    }
+    // Sparse evidence, reverse partition order, and implicit members.
+    let _ = plan.evidence.remove(2)
+    for i in 0..2 {
+        let mut f = cat.functions.index_get(i)
+        f.flags = if i == 0 { CBPIR_FN_SL_ENTRY } else { CBPIR_FN_ALWAYSINLINE }
+        let _ = cat.functions.set(i, f)
+    }
+    ids.push(100)
+    let expanded = llvm_pgo_shard(image, cat, plan, Some(ids), false)?
+    defer expanded.bytes.drop()
+    let data = expanded.bytes.to_str_raw() catch { return Err("invalid expanded table") }
+    assert(word(expanded.bytes, 24) == 21)
+    assert(byte_slice(data, 280, data.len()) == "remote0remote1remote7")
+    assert(word(expanded.bytes, 168) == ((7 as u64) << 32) + 7)
+    assert(word(expanded.bytes, 248) == ((7 as u64) << 32) + 14)
+    return Ok(void)
+}
+
+fn main() -> i32 {
+    check() catch { return 1 }
+    return 0
+}

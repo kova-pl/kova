@@ -565,7 +565,76 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 runtime = self.work / name
                 shutil.copyfile(legacy, runtime)
                 rsp.write_text(f'"{runtime.as_posix()}"\n', encoding="utf-8")
-                self.configure(self.work / f"split-{name}", *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}")
+                build_dir = self.work / f"split-{name}"
+                self.configure(build_dir, *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}")
+                stage1 = self.command(
+                    "ninja", "-C", build_dir, "-t", "commands", f"stage1-bin/kova{'.exe' if os.name == 'nt' else ''}",
+                ).stdout
+                self.assertNotIn("keel_seed_context_compat", stage1.splitlines()[-1])
+                self.assertNotIn("keel_seed_rt_core_compat", stage1.splitlines()[-1])
+
+    def test_compiler_only_stage1_omits_seed_compat_with_rt_core(self):
+        legacy, current = self.build_host_shim_archives()
+        suffix = ".exe" if os.name == "nt" else ""
+        stage1_target = f"stage1-bin/kova{suffix}"
+        # Use a native-named (non-.py) bootstrap fixture so KovaBootstrapSources.cmake
+        # actually builds keel_seed_context_compat / keel_seed_rt_core_compat.
+        native_boot = self.work / f"kova-native-boot{suffix}"
+        if os.name == "nt":
+            native_boot.touch()
+        else:
+            native_boot.write_text("#!/bin/sh\necho 'kova 0.5.2'\n", encoding="utf-8")
+            native_boot.chmod(0o755)
+        options = (
+            f"-DKOVA_BOOTSTRAP={native_boot.as_posix()}",
+            "-DKEEL_BOOTSTRAP_FROM_SEED=OFF",
+        )
+
+        # (a) WITHOUT libkova_rt_core.a in backend inputs or sibling dir:
+        # both compat archives MUST be passed to stage1-bin/kova.
+        no_core_dir = self.work / "no-core"
+        no_core_dir.mkdir()
+        no_core_rt = no_core_dir / "libkova_rt.a"
+        shutil.copyfile(current, no_core_rt)
+        no_core_rsp = no_core_dir / "keel_backend_libs.rsp"
+        no_core_rsp.write_text(f'"{no_core_rt.as_posix()}"\n', encoding="utf-8")
+        build_no_core = self.work / "build-no-core"
+        self.configure(build_no_core, *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={no_core_rsp}")
+        cmd_no_core = self.command(
+            "ninja", "-C", build_no_core, "-t", "commands", stage1_target,
+        ).stdout.splitlines()[-1]
+        self.assertIn("keel_seed_context_compat", cmd_no_core)
+        self.assertIn("keel_seed_rt_core_compat", cmd_no_core)
+
+        # (b) WITH sibling libkova_rt_core.a (implicit discovery):
+        # both compat archives MUST be omitted from stage1-bin/kova.
+        sibling_dir = self.work / "sibling-core"
+        sibling_dir.mkdir()
+        sibling_rt = sibling_dir / "libkova_rt.a"
+        sibling_core = sibling_dir / "libkova_rt_core.a"
+        shutil.copyfile(legacy, sibling_rt)
+        shutil.copyfile(current, sibling_core)
+        sibling_rsp = sibling_dir / "keel_backend_libs.rsp"
+        sibling_rsp.write_text(f'"{sibling_rt.as_posix()}"\n', encoding="utf-8")
+        build_sibling = self.work / "build-sibling-core"
+        self.configure(build_sibling, *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={sibling_rsp}")
+        cmd_sibling = self.command(
+            "ninja", "-C", build_sibling, "-t", "commands", stage1_target,
+        ).stdout.splitlines()[-1]
+        self.assertNotIn("keel_seed_context_compat", cmd_sibling)
+        self.assertNotIn("keel_seed_rt_core_compat", cmd_sibling)
+
+        # (c) WITH explicit libkova_rt_core.a in backend RSP:
+        # both compat archives MUST be omitted from stage1-bin/kova.
+        explicit_rsp = sibling_dir / "keel_backend_libs_explicit.rsp"
+        explicit_rsp.write_text(f'"{sibling_rt.as_posix()}"\n"{sibling_core.as_posix()}"\n', encoding="utf-8")
+        build_explicit = self.work / "build-explicit-core"
+        self.configure(build_explicit, *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={explicit_rsp}")
+        cmd_explicit = self.command(
+            "ninja", "-C", build_explicit, "-t", "commands", stage1_target,
+        ).stdout.splitlines()[-1]
+        self.assertNotIn("keel_seed_context_compat", cmd_explicit)
+        self.assertNotIn("keel_seed_rt_core_compat", cmd_explicit)
 
     def test_prebuilt_backend_shim_archive_formats(self):
         shims = (

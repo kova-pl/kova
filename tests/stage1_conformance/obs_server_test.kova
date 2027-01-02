@@ -21,17 +21,20 @@ import std.text.{contains, byte_len}
 extern "C" fn keel_tcp_connect_addr(host: String, port: i64) -> i64
 extern "C" fn keel_tls_connect_fd_ex(fd: i64, hostname: String, ca: String, cert: String, key: String, minimum: i32, deadline: u64) -> i64
 extern "C" fn keel_tls_connect_fd(fd: i64, hostname: String, ca: String, deadline: u64) -> i64
-extern "C" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
-extern "C" fn keel_vthread_join(manager: i64, deadline: i64) -> i64
-
-struct ServerTestJob { server: ObsServer, deadline: u64, outcomes: Vec[ObsServerResult], }
-fn keel_vthread_entry(entry: i64, arg: i64) {
-    let mut job = unsafe { ptr_load[ServerTestJob](arg, 0) }
-    job.outcomes.push(obs_server_serve_once(mut job.server, job.deadline))
+struct ServerCounts { address: i64, }
+impl ServerCounts {
+    fn new() -> ServerCounts {
+        let address = __alloc_state(48)
+        for i in 0..6 { unsafe { ptr_store[i64](address, i, 0) } }
+        return ServerCounts { address: address }
+    }
+    fn index_get(self, i: i64) -> i64 { return unsafe { ptr_load[i64](self.address, i) } }
+    fn set(self, i: i64, value: i64) -> bool { unsafe { ptr_store[i64](self.address, i, value) }; return true }
+    fn destroy(self) { __free_state(self.address) }
 }
 
 fn server_test_bytes(size: i64) -> Bytes {
-    let bytes = Bytes.owned_with_capacity(size) catch { assert_msg(false, "allocate fixture"); return server_test_bytes(0) }
+    let mut bytes = Bytes.try_with_capacity(size) catch { assert_msg(false, "allocate fixture"); return server_test_bytes(0) }
     bytes.set_len(size); return bytes
 }
 fn server_test_put(mut bytes: Bytes, at: i64, width: i64, value: u64) {
@@ -52,9 +55,9 @@ fn server_test_authorize(peer: String) -> Option[ObsServerPermission] {
     if peer == "operator" { return Some(ObsServerPermission.Probe) }
     return None
 }
-fn server_test_config(state: Vec[i64]) -> ObsServerConfig {
+fn server_test_config(state: ServerCounts) -> ObsServerConfig {
     let mut build = server_test_bytes(32); server_test_put(mut build, 0, 1, 98)
-    let targets = Vec[ObsServerTarget].new(); targets.push(ObsServerTarget { instance: "app.sock", build_id: build })
+    let mut targets = Vec[ObsServerTarget].new(); targets.push(ObsServerTarget { instance: "app.sock", build_id: build })
     let exchange: fn(String, ObsFrame) -> Option[ObsFrame] = move |instance: String, request: ObsFrame| -> Option[ObsFrame] {
         assert_msg(instance == "app.sock", "only configured target")
         let _count = state.set(1, state.index_get(1) + 1)
@@ -80,7 +83,7 @@ fn server_test_config(state: Vec[i64]) -> ObsServerConfig {
     let audit: fn(String) -> bool = move |record: String| -> bool {
         assert_msg(!contains(record, "SECRET") && !contains(record, "token") && !contains(record, "predicate"), "audit excludes credentials and predicates")
         let mode = state.index_get(5)
-        if contains(record, "\"opcode\":3") {
+        if contains(record, "\"opcode\":\"OpenLease\"") {
             if mode == 1 && contains(record, "pending") { return false }
             if mode == 2 && contains(record, "\"status\":\"ok\"") { return false }
         }
@@ -88,25 +91,17 @@ fn server_test_config(state: Vec[i64]) -> ObsServerConfig {
     }
     return ObsServerConfig { targets: targets, authorize: server_test_authorize, exchange: exchange, audit: audit }
 }
-fn server_test_config_destroy(config: ObsServerConfig) {
-    let targets = config.targets
-    for target in targets { target.build_id.drop() }
-    targets.drop()
-}
-fn server_test_state() -> Vec[i64] {
-    let state = Vec[i64].new(); for _ in 0..6 { state.push(0) }; return state
-}
 fn server_test_request(opcode: i64, instance: String) -> ObsFrame {
     let mut bytes = server_test_bytes(1); server_test_put(mut bytes, 0, 1, builtin.lossy_to[u64](byte_len(instance)))
     bytes.append_str(instance) catch { assert_msg(false, "instance") }
     if opcode != 1 {
-        let mut auth = server_test_bytes(if opcode == 3 { 112 } else if opcode == 6 { 72 } else { 64 })
+        let mut auth = server_test_bytes(if opcode == 3 { 128 } else if opcode == 6 { 72 } else { 64 })
         defer auth.drop()
         server_test_put(mut auth, 0, 1, 98)
         for i in 32..64 { server_test_put(mut auth, i, 1, 83) }
         if opcode == 6 { server_test_put(mut auth, 64, 8, 37) }
-        if opcode == 3 { server_test_put(mut auth, 80, 8, 1000000); server_test_put(mut auth, 88, 4, 1); server_test_put(mut auth, 92, 4, 1) }
-        bytes.append_bytes(auth) catch { assert_msg(false, "auth") }
+        if opcode == 3 { server_test_put(mut auth, 80, 8, 1000000); server_test_put(mut auth, 88, 4, 1); server_test_put(mut auth, 92, 4, 2); server_test_put(mut auth, 96, 1, 2); server_test_put(mut auth, 112, 1, 13) }
+        bytes.append_bytes(auth.as_slice()) catch { assert_msg(false, "auth") }
     }
     return ObsFrame { opcode: opcode, flags: 1, request_id: 19, status: OBS_OK, payload: bytes }
 }
@@ -118,7 +113,7 @@ fn server_test_status(mut server: ObsServer, peer: String, mut request: ObsFrame
 fn server_test_policy() {
     let missing_ca = ObsMtlsConfig { cert: "server.pem", key: "server.key", client_ca: "" }
     assert_msg(obs_mtls_listen("127.0.0.1", 0, missing_ca).is_err(), "never downgrade to server-only TLS")
-    let state = server_test_state(); defer state.drop()
+    let state = ServerCounts.new(); defer state.destroy()
     let mut config = server_test_config(state)
     let mut server = obs_server_create(move config) catch { assert_msg(false, "create policy"); return }; defer obs_server_destroy(move server)
     let good_manifest = server_test_manifest(); defer good_manifest.drop()
@@ -126,11 +121,11 @@ fn server_test_policy() {
     build.set(0, 98) catch { assert_msg(false, "build pin"); return }
     assert_msg(obs_server_manifest_valid(good_manifest.as_slice(), build.as_slice()), "v1 manifest")
     for at in [0, 32, 36, 38, 39] {
-        let mut corrupt = good_manifest.slice_owned(0, 256) catch { assert_msg(false, "manifest copy"); return }
+        let mut corrupt = good_manifest.slice_copy(0, 256) catch { assert_msg(false, "manifest copy"); return }
         server_test_put(mut corrupt, at, 1, 0)
         assert_msg(!obs_server_manifest_valid(corrupt.as_slice(), build.as_slice()), "build, anchor and mask checks"); corrupt.drop()
     }
-    let short_manifest = good_manifest.slice_owned(0, 255) catch { assert_msg(false, "short manifest"); return }
+    let short_manifest = good_manifest.slice_copy(0, 255) catch { assert_msg(false, "short manifest"); return }
     assert_msg(!obs_server_manifest_valid(short_manifest.as_slice(), build.as_slice()), "fixed manifest size"); short_manifest.drop()
     let mut manifest = server_test_request(1, "app.sock"); defer manifest.payload.drop()
     let mut overview = server_test_request(2, "app.sock"); defer overview.payload.drop()
@@ -167,10 +162,10 @@ fn server_test_policy() {
     server_test_status(mut server, "reader", mut traversal, OBS_BAD_REQUEST)
     let mut missing = server_test_request(1, "other.sock"); defer missing.payload.drop()
     server_test_status(mut server, "reader", mut missing, OBS_UNAVAILABLE)
-    let mut bad = manifest; bad.flags = 0; server_test_status(mut server, "reader", mut bad, OBS_BAD_REQUEST)
-    bad = manifest; bad.status = OBS_PARTIAL; server_test_status(mut server, "reader", mut bad, OBS_BAD_REQUEST)
+    let mut bad = server_test_request(1, "app.sock"); bad.flags = 0; server_test_status(mut server, "reader", mut bad, OBS_BAD_REQUEST)
+    bad.flags = 1; bad.status = OBS_PARTIAL; server_test_status(mut server, "reader", mut bad, OBS_BAD_REQUEST)
     let mut short = server_test_request(1, "app.sock"); defer short.payload.drop()
-    let mut short_auth = short; short_auth.opcode = 2; server_test_status(mut server, "reader", mut short_auth, OBS_BAD_REQUEST)
+    short.opcode = 2; server_test_status(mut server, "reader", mut short, OBS_BAD_REQUEST)
     let mut invalid_config = server_test_config(state)
     let duplicate_build = server_test_bytes(32)
     invalid_config.targets.push(ObsServerTarget { instance: "app.sock", build_id: move duplicate_build })
@@ -182,7 +177,7 @@ fn server_test_policy() {
     server_test_status(mut server, "reader", mut manifest, OBS_UNAVAILABLE); assert_eq(obs_server_active_sessions(mut server), 0)
 }
 
-fn server_test_command(args: Vec[String]) {
+fn server_test_command(move args: Vec[String]) {
     defer args.drop()
     let configured = unsafe { keel_env_get("OPENSSL") }; let executable = if configured == "" { "openssl" } else { configured }
     let command = Cmd.new(executable) catch { assert_msg(false, "openssl command"); return }
@@ -192,7 +187,7 @@ fn server_test_command(args: Vec[String]) {
 fn server_test_args() -> Vec[String] { return Vec[String].new() }
 fn server_test_certificates(dir: String) {
     for name in ["ca", "other"] {
-        let args = server_test_args()
+        let mut args = server_test_args()
         for arg in ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=obs-test-ca", "-keyout", dir + "/" + name + ".key", "-out", dir + "/" + name + ".pem"] { args.push(arg) }
         server_test_command(args)
     }
@@ -201,11 +196,11 @@ fn server_test_certificates(dir: String) {
     for name in ["server", "client", "untrusted", "unknown", "nocn"] {
         let cn = if name == "server" { "localhost" } else if name == "unknown" { "stranger" } else { "reader" }
         let subject = if name == "nocn" { "/O=obs-test" } else { "/CN=" + cn }
-        let args = server_test_args()
+        let mut args = server_test_args()
         for arg in ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", subject, "-keyout", dir + "/" + name + ".key", "-out", dir + "/" + name + ".csr"] { args.push(arg) }
         server_test_command(args)
         let ca = if name == "untrusted" { "other" } else { "ca" }
-        let ext = if name == "server" { "server" } else { "client" }; let sign = server_test_args()
+        let ext = if name == "server" { "server" } else { "client" }; let mut sign = server_test_args()
         for arg in ["x509", "-req", "-in", dir + "/" + name + ".csr", "-CA", dir + "/" + ca + ".pem", "-CAkey", dir + "/" + ca + ".key", "-set_serial", "2", "-days", "1", "-extfile", dir + "/" + ext + ".ext", "-out", dir + "/" + name + ".pem"] { sign.push(arg) }
         server_test_command(sign)
     }
@@ -218,20 +213,16 @@ fn server_test_remove_certificates(dir: String) {
     let _removed = unsafe { keel_remove_dir(dir) }
 }
 fn server_test_deadline() -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 5000000000 }
-fn server_test_tls_case(mut server: ObsServer, dir: String, credential: String, valid: bool, expected: i64, malformed: i64) {
-    let outcomes = Vec[ObsServerResult].new(); defer outcomes.drop()
-    let until = server_test_deadline()
-    let job = __alloc_state(builtin.size_of[ServerTestJob]()); assert_msg(job != 0, "allocate server job"); defer __free_state(job)
-    unsafe { ptr_store[ServerTestJob](job, 0, ServerTestJob { server: server, deadline: until, outcomes: outcomes }) }
-    let tasks = unsafe { keel_vthread_isolated_create(1, 1) }; assert_msg(tasks != 0, "server manager")
-    defer { unsafe { keel_vthread_destroy(tasks) } }
-    assert_eq(unsafe { keel_vthread_spawn_dispatch(tasks, 0, job) }, 0)
-    let fd = unsafe { keel_tcp_connect_addr("127.0.0.1", obs_server_port(mut server)) }
+struct ServerTestClient { port: i64, dir: String, credential: String, valid: bool, expected: i64, malformed: i64, until: u64, }
+fn server_test_client(job: ServerTestClient) {
+    let dir = job.dir; let credential = job.credential; let valid = job.valid
+    let malformed = job.malformed; let expected = job.expected; let until = job.until
+    let fd = unsafe { keel_tcp_connect_addr("127.0.0.1", job.port) }
     assert_msg(fd >= 0, "connect client")
     let handle = if credential == "none" { unsafe { keel_tls_connect_fd(fd, "localhost", dir + "/ca.pem", until) } }
         else { unsafe { keel_tls_connect_fd_ex(fd, "localhost", dir + "/ca.pem", dir + "/" + credential + ".pem", dir + "/" + credential + ".key", 772, until) } }
     if handle > 0 {
-        let state = Vec[i64].new(); state.push(handle)
+        let mut state = Vec[i64].new(); state.push(handle)
         let mut client = ObsMtlsSession { handle: state, peer_cn: "localhost" }; defer obs_mtls_session_destroy(mut client)
         if valid {
             let mut request = server_test_request(1, "app.sock"); defer request.payload.drop()
@@ -260,16 +251,30 @@ fn server_test_tls_case(mut server: ObsServer, dir: String, credential: String, 
     } else {
         unsafe { keel_tcp_close(fd) }; assert_msg(!valid, "valid TLS client")
     }
-    assert_eq(unsafe { keel_vthread_join(tasks, builtin.lossy_to[i64](until)) }, 1)
-    assert_eq(outcomes.len(), 1)
-    assert_msg(outcomes.index_get(0) == if valid && malformed < 2 { ObsServerResult.Served } else { ObsServerResult.Rejected }, "server handshake outcome")
+}
+fn server_test_tls_case(mut server: ObsServer, dir: String, credential: String, valid: bool, expected: i64, malformed: i64) {
+    let until = server_test_deadline()
+    let job = __alloc_state(builtin.size_of[ServerTestClient]()); defer __free_state(job)
+    unsafe { ptr_store[ServerTestClient](job, 0, ServerTestClient { port: obs_server_port(mut server), dir: dir,
+        credential: credential, valid: valid, expected: expected, malformed: malformed, until: until }) }
+    let tasks = unsafe { keel_vthread_isolated_create(1, 1) }; defer { unsafe { keel_vthread_destroy(tasks) } }
+    let scope = unsafe { keel_vthread_scope_create(tasks, builtin.lossy_to[i64](until)) }
+    defer { unsafe { keel_vthread_scope_destroy(scope) } }
+    let client: extern "C" fn(*mut void, i64, *mut i64) -> i32 = |_cancel: *mut void, address: i64, _result: *mut i64| {
+        server_test_client(unsafe { ptr_load[ServerTestClient](address, 0) })
+        return 0
+    }
+    assert_eq(unsafe { keel_vscope_spawn(scope, client, job) }, builtin.truncate[i32](0))
+    let outcome = obs_server_serve_once(mut server, until)
+    let _joined = unsafe { keel_vthread_scope_join(scope) }
+    assert_msg(outcome == if valid && malformed < 2 { ObsServerResult.Served } else { ObsServerResult.Rejected }, "server handshake outcome")
     assert_eq(obs_server_active_sessions(mut server), 0)
 }
 fn server_test_tls() {
     let dir = unsafe { keel_make_temp_dir("keel-obs-server-") }
     assert_msg(dir != "", "private certificate directory"); defer server_test_remove_certificates(dir)
     server_test_certificates(dir)
-    let state = server_test_state(); defer state.drop()
+    let state = ServerCounts.new(); defer state.destroy()
     let config = server_test_config(state)
     let tls = ObsMtlsConfig { cert: dir + "/server.pem", key: dir + "/server.key", client_ca: dir + "/ca.pem" }
     let mut server = obs_server_listen("127.0.0.1", 0, tls, move config) catch { assert_msg(false, "listen"); return }

@@ -17,11 +17,9 @@ import std.text.{ends_with}
 
 // Existing C ABI (rt_keel_abi.h / rt_fs.c). read_dir is a newline-delimited,
 // sorted snapshot in the current memory scope; no ownership shim is needed.
-extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_read_dir(fs: i64, path: String) -> String
-extern "C" fn keel_fs_os_destroy(fs: i64)
 
 pub struct DriverSources { files: DomainVec[String], project_root: String, }
 pub struct DriverModule { path: String, package_name: String, imports: DomainVec[String], }
@@ -93,8 +91,32 @@ pub fn driver_find_project_root(start: String) -> String {
     return ""
 }
 
+fn driver_is_ascii_alpha(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn driver_split_recursive_target_for_os(input: String, windows: bool) -> (String, bool) {
+    if input == "..." || input == "./..." || (windows && input == ".\\...") {
+        return (".", true)
+    }
+    if ends_with(input, "/...") || (windows && ends_with(input, "\\...")) {
+        let base = str_slice(input, 0, str_len(input) - 4)
+        if base == "" { return ("/", true) }
+        if windows && str_len(base) == 2 && driver_is_ascii_alpha(str_at(base, 0)) && str_at(base, 1) == 58 {
+            return (base + "/", true)
+        }
+        return (base, true)
+    }
+    return (input, false)
+}
+
+fn driver_split_recursive_target(input: String) -> (String, bool) {
+    return driver_split_recursive_target_for_os(input, host_os() == "windows")
+}
+
 pub fn driver_check_is_collection(input: String) -> bool {
-    if input == "..." || ends_with(input, "/...") { return true }
+    let (_, recursive) = driver_split_recursive_target(input)
+    if recursive { return true }
     let absolute = hps_real(input)
     if absolute == "" || (unsafe { keel_file_exists(host_path_join(absolute, ".")) }) == 0 { return false }
     return !driver_project_directory(absolute)
@@ -103,21 +125,20 @@ pub fn driver_check_is_collection(input: String) -> bool {
 fn driver_add_source_input(input: String, files: DomainVec[String]) -> Result[void, String] {
     if input == "" { return Err("empty target path") }
     if standard_input_path(input) { driver_unique_push(files, "<stdin>"); return Ok(void) }
-    let mut base = input; let mut recursive = false
-    if input == "..." || input == "./..." { base = "."; recursive = true }
-    else if ends_with(input, "/...") { base = str_slice(input, 0, str_len(input) - 4); recursive = true
-        if base == "" { base = "." }
-    }
+    let (base, recursive) = driver_split_recursive_target(input)
     let full = hps_real(base)
     if full != "" {
         let parent = host_path_dirname(full)
         // read_dir requires a named child, not the capability root (".").
         if parent == full { return Err("cannot enumerate filesystem root with the current directory ABI") }
-        let fs = unsafe { keel_fs_os_open(parent) }
-        if fs != 0 {
-            defer { unsafe { keel_fs_os_destroy(fs) } }
+        if let Some(fs_guard) = HostFile.open(parent) {
+            let fs = fs_guard.raw_handle()
             let name = host_path_basename(full)
             if unsafe { keel_fs_os_is_dir(fs, name) } != 0 {
+                if !recursive {
+                    let entry = hpb_explicit_entry(full)?
+                    if entry != "" { driver_unique_push(files, entry); return Ok(void) }
+                }
                 driver_walk_sources(fs, parent, name, files); return Ok(void)
             }
         }
@@ -152,9 +173,8 @@ pub fn driver_discover_sources(inputs: DomainVec[String]) -> Result[DriverSource
 }
 
 fn driver_walk_project_sources(root: String, files: DomainVec[String]) -> Result[void, String] {
-    let fs = unsafe { keel_fs_os_open(root) }
-    if fs == 0 { return Err("cannot open project root: " + root) }
-    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let Some(fs_guard) = HostFile.open(root) else { return Err("cannot open project root: " + root) }
+    let fs = fs_guard.raw_handle()
     for directory in ["src", "tests", "examples"] {
         if unsafe { keel_fs_os_is_dir(fs, directory) } != 0 { driver_walk_sources(fs, root, directory, files) }
     }
@@ -335,14 +355,27 @@ pub struct DriverCheckDiagnostic {
     trace: String = "",
     reason: String = "", origin_code: String = "",
 }
+pub struct DriverCheckTypedHole {
+    kind: String,
+    symbol: String,
+    qualified_symbol: String,
+    file: String,
+    line: i64,
+    col: i64,
+    message: String,
+    expected_type: String,
+    local_bindings: DomainVec[String],
+}
 pub struct DriverCheckOutcome {
     target: String, passed: bool, diagnostics: DomainVec[DriverCheckDiagnostic], lints: DomainVec[String],
+    typed_holes: DomainVec[DriverCheckTypedHole],
 }
 pub struct DriverCheckReport { outcomes: DomainVec[DriverCheckOutcome], status: i64, }
 
 pub fn driver_check_outcome_destroy(outcome: DriverCheckOutcome) {
-    let diagnostics = outcome.diagnostics; let lints = outcome.lints
-    diagnostics.drop(); lints.drop()
+    let diagnostics = outcome.diagnostics; let lints = outcome.lints; let typed_holes = outcome.typed_holes
+    for hole in typed_holes { hole.local_bindings.drop() }
+    diagnostics.drop(); lints.drop(); typed_holes.drop()
 }
 pub fn driver_check_report_destroy(report: DriverCheckReport) {
     let outcomes = report.outcomes
@@ -351,6 +384,61 @@ pub fn driver_check_report_destroy(report: DriverCheckReport) {
 fn driver_check_error(path: String, message: String) -> DriverCheckDiagnostic {
     return DriverCheckDiagnostic { code: "E0000", severity: "error", message: message, hint: "", file: path,
         offset: 0, length: 0, line: 1, col: 1, end_line: 1, end_col: 1 }
+}
+fn driver_check_read_typed_hole_fields(cursor: JsonCursor, mut item: DriverCheckTypedHole) -> Result[DriverCheckTypedHole, JsonDecodeErr] {
+    while true { let Some(field) = (cursor.next_object_field()?) else { break }
+        if field == "kind" { item.kind = cursor.read_string()? }
+        else if field == "symbol" { item.symbol = cursor.read_string()? }
+        else if field == "qualified_symbol" { item.qualified_symbol = cursor.read_string()? }
+        else if field == "file" { item.file = cursor.read_string()? }
+        else if field == "line" { item.line = cursor.read_i64()? }
+        else if field == "col" { item.col = cursor.read_i64()? }
+        else if field == "message" { item.message = cursor.read_string()? }
+        else if field == "expected_type" { item.expected_type = cursor.read_string()? }
+        else if field == "local_bindings" {
+            cursor.expect_array_start()?
+            while cursor.next_array_elem()? { item.local_bindings.push(cursor.read_string()?) }
+        } else if field == "local_bindings_nl" {
+            let bindings = cursor.read_string()?
+            let mut start = 0
+            let mut i = 0
+            let n = str_len(bindings)
+            while i <= n {
+                if i == n || str_at(bindings, i) == 10 {
+                    if i > start { item.local_bindings.push(str_slice(bindings, start, i)) }
+                    start = i + 1
+                }
+                i += 1
+            }
+        } else { cursor.skip_value()? }
+    }
+    return Ok(item)
+}
+fn driver_check_read_typed_hole(cursor: JsonCursor, target: String) -> Result[DriverCheckTypedHole, JsonDecodeErr] {
+    cursor.expect_object_start()?
+    let mut item = DriverCheckTypedHole {
+        kind: "typed_hole", symbol: "", qualified_symbol: "", file: target,
+        line: 1, col: 1, message: "", expected_type: "UNKNOWN",
+        local_bindings: DomainVec[String].new(),
+    }
+    let result = driver_check_read_typed_hole_fields(cursor, item)
+    match result {
+        Ok(value) => {
+            let mut out = value
+            if out.file == "" { out.file = target }
+            else if out.file != target { out.file = driver_graph_path(host_path_dirname(target), out.file) }
+            if out.line <= 0 { out.line = 1 }
+            if out.col <= 0 { out.col = 1 }
+            if out.expected_type == "" { out.expected_type = "UNKNOWN" }
+            if out.qualified_symbol == "" { out.qualified_symbol = out.symbol }
+            if out.symbol == "" { out.symbol = out.qualified_symbol }
+            return Ok(out)
+        }
+        Err(error) => {
+            item.local_bindings.drop()
+            return Err(error)
+        }
+    }
 }
 fn driver_check_read_diagnostic(cursor: JsonCursor, target: String) -> Result[DriverCheckDiagnostic, JsonDecodeErr] {
     cursor.expect_object_start()?
@@ -378,6 +466,13 @@ fn driver_check_read_diagnostic(cursor: JsonCursor, target: String) -> Result[Dr
 }
 // Lint fix payloads are frontend-owned JSON. Preserve all fields while resolving
 // locations, and retain only the entry target's lints, as check_target does.
+fn driver_std_warning(file: String) -> bool {
+    if host_env_get("KOVA_LINT_STD") == "1" { return false }
+    if str_starts_with(file, "<sysroot>:") { return true }
+    let root = host_std_root()
+    return root != "" && str_starts_with(hps_real(file), root + "/")
+}
+
 fn driver_check_read_lint(cursor: JsonCursor, target: String) -> Result[String, JsonDecodeErr] {
     cursor.expect_object_start()?; let mut json = JsonBuilder.create(); defer json.close()
     json.begin_object(); let mut file = target; let mut has_file = false
@@ -389,21 +484,32 @@ fn driver_check_read_lint(cursor: JsonCursor, target: String) -> Result[String, 
         } else { json.field_raw(field, cursor.read_raw_value()?) }
     }
     if !has_file { json.field_str("file", target) }; json.end_object()
-    return Ok(if file == target { json.finish() } else { "" })
+    return Ok(if file == target && !driver_std_warning(file) { json.finish() } else { "" })
 }
 fn driver_check_read_snapshot(snapshot: String, outcome: DriverCheckOutcome) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(snapshot); cursor.expect_object_start()?
-    let mut found = false; let mut found_lints = false
+    let mut found = false; let mut found_lints = false; let mut found_holes = false
     while true { let Some(field) = (cursor.next_object_field()?) else { break }
         if field == "diagnostics" {
             if found { return Err(JsonDecodeErr.InvalidSyntax) }; found = true
             cursor.expect_array_start()?
-            while cursor.next_array_elem()? { outcome.diagnostics.push(driver_check_read_diagnostic(cursor, outcome.target)?) }
+            while cursor.next_array_elem()? {
+                let item = driver_check_read_diagnostic(cursor, outcome.target)?
+                if item.severity != "warning" || !driver_std_warning(item.file) {
+                    outcome.diagnostics.push(item)
+                }
+            }
         } else if field == "lints" {
             if found_lints { return Err(JsonDecodeErr.InvalidSyntax) }; found_lints = true
             cursor.expect_array_start()?
             while cursor.next_array_elem()? { let lint = driver_check_read_lint(cursor, outcome.target)?
                 if lint != "" { outcome.lints.push(lint) }
+            }
+        } else if field == "typed_holes" {
+            if found_holes { return Err(JsonDecodeErr.InvalidSyntax) }; found_holes = true
+            cursor.expect_array_start()?
+            while cursor.next_array_elem()? {
+                outcome.typed_holes.push(driver_check_read_typed_hole(cursor, outcome.target)?)
             }
         } else { cursor.skip_value()? }
     }
@@ -412,7 +518,8 @@ fn driver_check_read_snapshot(snapshot: String, outcome: DriverCheckOutcome) -> 
 }
 pub fn driver_check_snapshot(snapshot: String, target: String) -> Result[DriverCheckOutcome, String] {
     let mut outcome = DriverCheckOutcome { target: target, passed: true,
-        diagnostics: DomainVec[DriverCheckDiagnostic].new(), lints: DomainVec[String].new() }
+        diagnostics: DomainVec[DriverCheckDiagnostic].new(), lints: DomainVec[String].new(),
+        typed_holes: DomainVec[DriverCheckTypedHole].new() }
     driver_check_read_snapshot(snapshot, outcome) catch {
         driver_check_outcome_destroy(outcome); return Err("invalid check snapshot")
     }
@@ -445,7 +552,8 @@ pub fn driver_check_sources(inputs: DomainVec[String], all_targets: bool) -> Res
 
 fn driver_check_failure(target: String, message: String) -> DriverCheckOutcome {
     let outcome = DriverCheckOutcome { target: target, passed: false,
-        diagnostics: DomainVec[DriverCheckDiagnostic].new(), lints: DomainVec[String].new() }
+        diagnostics: DomainVec[DriverCheckDiagnostic].new(), lints: DomainVec[String].new(),
+        typed_holes: DomainVec[DriverCheckTypedHole].new() }
     outcome.diagnostics.push(driver_check_error(target, message))
     return outcome
 }
@@ -501,7 +609,12 @@ pub fn driver_check_json(report: DriverCheckReport) -> String {
     let mut json = JsonBuilder.create(); defer json.close(); let passed = driver_check_passed(report)
     json.begin_object(); json.field_i64("schema_version", 1); json.field_str("command", "check")
     json.field_i64("checked", report.outcomes.len()); json.field_i64("passed", passed)
-    json.field_i64("failed", report.outcomes.len() - passed); json.begin_field_array("targets")
+    json.field_i64("failed", report.outcomes.len() - passed)
+    json.begin_field_array("typed_holes")
+    for outcome in report.outcomes {
+        for hole in outcome.typed_holes { driver_check_hole_json(mut json, hole) }
+    }
+    json.end_array(); json.begin_field_array("targets")
     for outcome in report.outcomes {
         json.begin_object(); json.field_str("path", outcome.target)
         json.field_str("status", if outcome.passed { "pass" } else { "fail" }); json.begin_field_array("diagnostics")
@@ -517,9 +630,29 @@ pub fn driver_check_json(report: DriverCheckReport) -> String {
             json.end_object()
         }
         json.end_array(); json.begin_field_array("lints")
-        for lint in outcome.lints { json.elem_raw(lint) }; json.end_array(); json.end_object()
+        for lint in outcome.lints { json.elem_raw(lint) }; json.end_array()
+        json.begin_field_array("typed_holes")
+        for hole in outcome.typed_holes { driver_check_hole_json(mut json, hole) }
+        json.end_array(); json.end_object()
     }
     json.end_array(); json.end_object(); return json.finish()
+}
+
+fn driver_check_hole_json(mut json: JsonBuilder, hole: DriverCheckTypedHole) {
+    json.begin_object()
+    json.field_str("kind", hole.kind)
+    json.field_str("symbol", hole.symbol)
+    json.field_str("qualified_symbol", hole.qualified_symbol)
+    json.field_str("file", hole.file)
+    json.field_i64("line", hole.line)
+    json.field_i64("col", hole.col)
+    json.field_str("location", hole.file + ":" + i64_text(hole.line) + ":" + i64_text(hole.col))
+    json.field_str("message", hole.message)
+    json.field_str("expected_type", hole.expected_type)
+    json.begin_field_array("local_bindings")
+    for binding in hole.local_bindings { json.elem_str(binding) }
+    json.end_array()
+    json.end_object()
 }
 
 struct DriverWatchFile {
@@ -575,10 +708,11 @@ fn driver_watch_directories(plan: DriverCommandPlan, project: String, roots: Dom
         return
     }
     for input in plan.inputs {
-        if input == "." || input == "..." || input == "./..." {
+        let (base, recursive) = driver_split_recursive_target(input)
+        if input == "." || (recursive && base == ".") {
             driver_unique_push(roots, root)
-        } else if ends_with(input, "/...") {
-            driver_unique_push(roots, str_slice(input, 0, str_len(input) - 4))
+        } else if recursive {
+            driver_unique_push(roots, base)
         } else {
             let absolute = hps_real(input)
             driver_unique_push(roots, if canonical_file(absolute) == "" { absolute } else { host_path_dirname(absolute) })

@@ -1,8 +1,10 @@
 //! KOVSYM01. Decoded views own a validated snapshot of the input bytes.
 package kova_stage1
 
+import std.crypto.{blake3_hex}
+import stage1.pir.cbpir_probe_cost.{PROBE_PREFIX, probe_payload_valid}
 import std.bytes.{Bytes}
-import runtime_abi.{host_path_dirname, host_path_basename}
+import runtime_abi.{host_path_dirname, host_path_basename, keel_remove_file, keel_rt_host_realpath}
 import std.collections.{HashMap, Vec}
 import std.text.{byte_at, byte_len, byte_slice, replace_all, ends_with, starts_with}
 
@@ -534,8 +536,15 @@ extern "C" fn keel_fs_os_destroy(fs: i64)
 extern "C" fn keel_osfs_read_at_bytes(fs: i64, path: String, path_len: usize, offset: u64,
     data: *mut u8, len: usize, count: *mut usize) -> i32
 
+fn kova_obs_real_dir(path: String) -> String {
+    let dir = host_path_dirname(path)
+    let raw = if dir == "" { "." } else { dir }
+    let real = unsafe { keel_rt_host_realpath(raw) }
+    return if real != "" { real } else { raw }
+}
+
 fn kova_obs_read_image(path: String) -> Result[Bytes, String] {
-    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
+    let fs = unsafe { keel_fs_os_open(kova_obs_real_dir(path)) }
     if fs == 0 { return Err("cannot open image directory") }
     defer { unsafe { keel_fs_os_destroy(fs) } }
     let name = host_path_basename(path)
@@ -559,6 +568,7 @@ pub fn kova_obs_extract_exe_sym_doc(exe_path: String, workspace_root: String) ->
     let image = kova_obs_read_image(exe_path)?
     defer image.drop()
     let doc = kova_obs_extract_image(image.as_slice(), workspace_root)?
+    kova_obs_write_probe_table(exe_path,doc)?
     return Ok(move doc)
 }
 
@@ -580,11 +590,18 @@ pub fn kova_obs_extract_image(d: []u8, workspace_root: String) -> Result[KovaObs
     while i < rows.len() {
         let r = rows[i]
         i += 1
-        while i < rows.len() && rows[i].start == r.start { i += 1 }
+        // Repeated entries for one symbol (e.g. dynsym and symtab) are
+        // harmless. Distinct aliases cannot identify a unique owner. Keep
+        // the range with an empty name, which native readers never emit.
+        let mut ambiguous = false
+        while i < rows.len() && rows[i].start == r.start {
+            if rows[i].name != r.name { ambiguous = true }
+            i += 1
+        }
         let end = if i < rows.len() && rows[i].start < r.end { rows[i].start } else { r.end }
         if end <= r.start || end > 4294967295 { continue }
         let mut file_idx: u32 = 0
-        if r.source.file != "" {
+        if !ambiguous && r.source.file != "" {
             if !paths.contains(r.source.file) {
                 let _ = paths.insert(r.source.file, builtin.lossy_to[u32](doc.files.len()))
                 doc.files.push(kova_obs_sidecar_sanitize_path(r.source.file, workspace_root))
@@ -592,8 +609,8 @@ pub fn kova_obs_extract_image(d: []u8, workspace_root: String) -> Result[KovaObs
             file_idx = paths.index_get(r.source.file)
         }
         doc.rvas.push(KovaObsSymRva { rva_start: builtin.lossy_to[u32](r.start), rva_end: builtin.lossy_to[u32](end),
-            fn_idx: builtin.lossy_to[u32](doc.functions.len()), file_idx: file_idx, line: r.source.line })
-        doc.functions.push(kova_obs_sidecar_sanitize_path(r.name, workspace_root))
+            fn_idx: builtin.lossy_to[u32](doc.functions.len()), file_idx: file_idx, line: if ambiguous { 0 } else { r.source.line } })
+        doc.functions.push(if ambiguous { "" } else { kova_obs_sidecar_sanitize_path(r.name, workspace_root) })
     }
     return Ok(move doc)
 }
@@ -764,4 +781,95 @@ fn kova_obs_apply_lines(d: []u8, sections: KovaObsLineSections, base: i64, mut r
         row.source = source[0]
         rows[i] = row
     }
+}
+
+extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+
+// KOVPRB01, build-id kind/length, machine, record count, padded build ID,
+// BLAKE3 hex digest and the complete table of canonical hex descriptors.
+fn kova_obs_write_probe_table(path: String, doc: KovaObsSymDoc) -> Result[void,String] {
+    let prefix = PROBE_PREFIX
+    let mut table = ""
+    for name in doc.functions.as_slice() {
+        if !starts_with(name,prefix) { continue }
+        let payload = byte_slice(name,byte_len(prefix),byte_len(name))
+        if !probe_payload_valid(payload) { return Err("invalid linked probe") }
+        table = table + payload
+    }
+    if table == "" {
+        let _ = unsafe { keel_remove_file(path + ".kprb") }
+        return Ok(void)
+    }
+    let h = doc.hdr
+    if h.build_id_len == 0 { return Err("missing probe build identity") }
+    let mut b = Bytes.try_with_capacity(112+byte_len(table)) catch { return Err("probe allocation failed") }
+    defer b.drop()
+    b.append_str("KOVPRB01") catch { return Err("probe header") }
+    kova_obs_put(mut b,builtin.to[i64](h.build_id_kind),1)
+    kova_obs_put(mut b,builtin.to[i64](h.build_id_len),1)
+    kova_obs_put(mut b,builtin.to[i64](h.machine),2)
+    kova_obs_put(mut b,byte_len(table)/128,4)
+    for x in h.build_id { kova_obs_put(mut b,builtin.to[i64](x),1) }
+    b.append_str(blake3_hex(table)) catch { return Err("probe digest") }
+    b.append_str(table) catch { return Err("probe table") }
+    let fs = unsafe { keel_fs_os_open(kova_obs_real_dir(path)) }
+    if fs == 0 { return Err("probe directory") }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    if unsafe { keel_fs_os_write_bytes_atomic(fs,host_path_basename(path)+".kprb",b.runtime_handle()) } != 0 {
+        return Err("probe sidecar write failed")
+    }
+    return Ok(void)
+}
+
+// Cached release executables may have been stripped. The validated KOVSYM01
+// function table retains the original marker names and build identity.
+pub fn kova_obs_restore_probes(path: String) -> Result[void,String] {
+    let data = kova_obs_read_image(path + ".kova_sym")?
+    defer data.drop()
+    let d = data.as_slice()
+    let layout = kova_obs_sidecar_layout(d)?
+    let mut doc = kova_obs_sym_doc()
+    defer kova_obs_sym_drop(move doc)
+    doc.hdr = layout.hdr
+    for i in 0..kova_obs_word(d,56,4) {
+        let at = layout.functions + i*8
+        if kova_obs_word(d,at+4,4) == byte_len(PROBE_PREFIX)+128 {
+            doc.functions.push(kova_obs_name(d,layout.strings,at))
+        }
+    }
+    return kova_obs_write_probe_table(path,doc)
+}
+
+// Match the recorder's first executable PT_LOAD / PE code section / __TEXT.
+pub fn kova_obs_text_rva(d: []u8) -> Result[i64, String] {
+    let magic = kova_obs_word(d, 0, 4)
+    if magic == 0xfeedfacf { return Ok(0) }
+    if magic == 0x464c457f {
+        let ph = kova_obs_word(d, 32, 8)
+        let count = kova_obs_word(d, 56, 2)
+        if ph < 0 || ph > d.len() - count * 56 { return Err("bad ELF program headers") }
+        let mut base = 9223372036854775807
+        let mut text = -1
+        for i in 0..count {
+            let at = ph + i * 56
+            if kova_obs_word(d, at, 4) != 1 { continue }
+            let addr = kova_obs_word(d, at + 16, 8)
+            if addr < 0 { return Err("bad ELF load address") }
+            if addr < base { base = addr }
+            if text < 0 && (kova_obs_word(d, at + 4, 4) & 1) != 0 { text = addr }
+        }
+        if text >= base && text - base <= 4294967295 { return Ok(text - base) }
+    } else if (magic & 65535) == 0x5a4d {
+        let pe = kova_obs_word(d, 60, 4)
+        let sections = pe + 24 + kova_obs_word(d, pe + 20, 2)
+        for i in 0..kova_obs_word(d, pe + 6, 2) {
+            let at = sections + 40 * i
+            if (kova_obs_word(d, at + 36, 4) & 0x20000000) != 0 { return Ok(kova_obs_word(d, at + 12, 4)) }
+        }
+    }
+    return Err("kpgo: missing executable text")
+}
+
+pub fn kova_obs_sidecar_function(d: []u8, layout: KovaObsSymLayout, at: i64) -> String {
+    return kova_obs_name(d, layout.strings, layout.functions + 8 * kova_obs_word(d, at, 4))
 }

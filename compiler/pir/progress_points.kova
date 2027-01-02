@@ -1,0 +1,52 @@
+// Derived metadata for a verified, immutable CBPIR pool. Entry points use
+// CBPIR_NONE. All other positions are absolute InstTab indices, before the
+// instruction executes. Rebuild after rewriting or splitting the pool.
+package stage1.pir.progress_points
+
+import stage1.pir.cbpir_format.{
+    CbpirInternPool, CBPIR_NONE, CBPIR_OP_FOR, CBPIR_OP_WHILE, CBPIR_OP_SELECT_WAIT,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SUSPEND_CHUNK,
+}
+import stage1.storage.vec.{DomainVec}
+
+pub struct ProgressPoint {
+    pub function: i64,
+    pub instruction: u32,
+    pub effects: u32,
+    pub caps: u32,
+    pub bounded: bool,
+    pub constant: i64,
+    pub linear: i64,
+}
+
+pub fn emit_progress_points(pool: CbpirInternPool, points: DomainVec[ProgressPoint], entry: ProgressPoint) {
+    let fd = pool.funcs.index_get(entry.function)
+    if fd.pod_index == CBPIR_NONE { return }
+    let pod = pool.pods.index_get(builtin.to[i64](fd.pod_index))
+    points.push(entry)
+    for j in 0..builtin.to[i64](pod.insts_len) {
+        let index = pod.insts_start + builtin.truncate[u32](j)
+        let op = pool.insts.index_get(builtin.to[i64](index)).opcode
+        if op == CBPIR_OP_FOR || op == CBPIR_OP_WHILE || op == CBPIR_OP_SELECT_WAIT ||
+           (op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_SUSPEND_CHUNK) {
+            let mut point = entry
+            point.instruction = index
+            points.push(point)
+        }
+    }
+}
+
+// Require canonical order, full coverage and exact evidence. In particular
+// a consumer cannot substitute a stronger mask or a cheaper bound.
+pub fn verify_progress_points(actual: DomainVec[ProgressPoint], expected: DomainVec[ProgressPoint]) -> bool {
+    if actual.len() != expected.len() { return false }
+    for i in 0..actual.len() {
+        let a = actual.index_get(i)
+        let b = expected.index_get(i)
+        if a.function != b.function || a.instruction != b.instruction || a.effects != b.effects ||
+           a.caps != b.caps || a.bounded != b.bounded || a.constant != b.constant || a.linear != b.linear {
+            return false
+        }
+    }
+    return true
+}

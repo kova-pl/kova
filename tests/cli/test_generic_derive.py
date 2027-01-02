@@ -21,7 +21,7 @@ class GenericDeriveTests(unittest.TestCase):
         compiler = Path((env or os.environ)["KOVA_BIN"]).resolve()
         return subprocess.run(
             [compiler, *command, source], cwd=source.parent, env=env,
-            capture_output=True, text=True, timeout=90,
+            capture_output=True, text=True, timeout=90, encoding="utf-8",
         )
 
     def test_concrete_instances_run(self):
@@ -39,9 +39,9 @@ class GenericDeriveTests(unittest.TestCase):
             result = self.invoke(["check", "--format=agent"], source)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             records = [json.loads(line) for line in result.stdout.splitlines()]
-            diagnostics = [entry["msg"] for entry in records if entry.get("code") == "E0724"]
+            diagnostics = [entry["msg"] for entry in records if entry.get("code") == "E0210"]
             self.assertTrue(
-                any("Wrapper" in msg and "Opaque" in msg and "Display" in msg for msg in diagnostics),
+                any("Opaque" in msg and "PartialEq" in msg for msg in diagnostics),
                 records,
             )
             self.assertFalse(any(entry.get("code") == "E0827" for entry in records), records)
@@ -72,13 +72,14 @@ fn main() {
             root = Path(directory)
             (root / "wrapper.kova").write_text('''\
 package wrapper
-@derive(Debug, Display, Eq, Hash, Clone, Json)
+@derive(Debug, Display, PartialEq, Eq, Hash, Clone, Json)
 pub struct Wrapper[T] { pub value: T }
 ''', encoding="utf-8")
             source = root / "main.kova"
             source.write_text('''\
 import wrapper.{Wrapper}
-@derive(Debug, Display, Eq, Hash, Clone, Json)
+import std.derive.{derive_hash}
+@derive(Debug, Display, PartialEq, Eq, Hash, Clone, Json)
 struct Local { value: i64 }
 fn main() -> i64 {
     let item = Wrapper[Local] { value: Local { value: 7 } }
@@ -86,7 +87,7 @@ fn main() -> i64 {
     assert_eq(item.to_string(), "Wrapper { value: Local { value: 7 } }")
     let copy = item.clone()
     assert_eq(item.eq(copy), true)
-    assert_eq(item.hash(), copy.hash())
+    assert_eq(derive_hash(item), derive_hash(copy))
     let raw = item.to_json()
     assert_eq(raw, "{\\"value\\":{\\"value\\":7}}")
     let decoded = Wrapper[Local].from_json(raw) catch { return 1 }
@@ -103,6 +104,17 @@ fn main() -> i64 {
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "display.kova"
             source.write_text('''\
+import std.derive.{comptime_derive}
+import std.meta
+trait Display { fn to_string(self) -> String }
+@comptime_derive
+fn derive_display[T](wrapper: T) -> String {
+    comptime for f in meta.fields[T]() {
+        return "Wrapper { value: " + show[f.Type](meta.field_get(wrapper, f)) + " }"
+    }
+    return ""
+}
+fn show[T: Display](item: T) -> String { return item.to_string() }
 struct Item { value: i64 }
 impl Display for Item {
     pub fn to_string(self) -> String { return "trait display" }
@@ -130,6 +142,7 @@ fn main() {
             example.parent.mkdir(exist_ok=True)
             example.write_text(
                 "package std.example\n"
+                "import std.derive.{derive_debug}\n"
                 "@derive(Debug)\n"
                 "pub struct Record[T] { secret: T }\n"
                 "pub fn sample() -> Record[i64] { return Record[i64] { secret: 7 } }\n"
@@ -146,6 +159,7 @@ fn main() {
             source = root / "consumer.kova"
             source.write_text(
                 "import std.example.{sample, wrap}\n"
+                "import std.derive.{derive_debug}\n"
                 "@derive(Debug)\nstruct Local { value: i64 }\n"
                 "fn main() { let _ = sample().debug_str()\n"
                 "let _ = wrap(Local { value: 7 }).debug_str() }\n",
@@ -155,7 +169,7 @@ fn main() {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
             source.write_text(
-                "package std.example\n"
+                "package consumer\n"
                 "import std.example.{Record}\n"
                 "fn probe(value: Record[i64]) -> i64 { return value.secret }\n",
                 encoding="utf-8",
@@ -164,7 +178,7 @@ fn main() {
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             records = [json.loads(line) for line in result.stdout.splitlines()]
             self.assertTrue(
-                any(entry.get("code") == "E0212" and "secret" in entry["msg"] for entry in records),
+                any(entry.get("code") == "E0961" and "secret" in entry["msg"] for entry in records),
                 records,
             )
 

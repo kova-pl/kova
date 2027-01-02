@@ -1,0 +1,126 @@
+//! Signature policy. Shard membership and body availability are deliberately
+//! absent from the inputs. A function pointer has the same ABI as its target.
+package stage1.pir.abi_table
+
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_WEAK_ODR,
+    CBPIR_FN_ALWAYSINLINE, CBPIR_FN_IMPORTED, CBPIR_TY_STRUCT, CBPIR_TY_ARRAY,
+    CBPIR_TY_ENUM, CBPIR_TY_RES, CBPIR_TY_OPT
+}
+import std.text.{contains, starts_with}
+
+pub enum AbiTarget {
+    Aarch64Darwin, Aarch64Linux, X86_64SysV, X86_64Win64, Wasm32
+}
+
+pub enum AbiCallConv { Kova, C, Stackless }
+
+pub enum AbiPassKind {
+    DirectScalar, DirectRegs(i64), IndirectByRef, IndirectSret, Zst
+}
+
+pub struct AbiFnSig {
+    pub target: AbiTarget,
+    pub convention: AbiCallConv,
+    pub result: AbiPassKind,
+    pub parameter_count: u32
+}
+
+pub fn abi_target(triple: String) -> AbiTarget {
+    if starts_with(triple, "wasm") { return AbiTarget.Wasm32 }
+    if starts_with(triple, "aarch64") || starts_with(triple, "arm64") {
+        if contains(triple, "apple") || contains(triple, "darwin") { return AbiTarget.Aarch64Darwin }
+        return AbiTarget.Aarch64Linux
+    }
+    if contains(triple, "windows") || contains(triple, "mingw") { return AbiTarget.X86_64Win64 }
+    return AbiTarget.X86_64SysV
+}
+
+pub fn abi_call_conv(flags: u32) -> AbiCallConv {
+    // An imported stackless entry can carry EXTERN. Its frame protocol wins.
+    if (flags & CBPIR_FN_SL_ENTRY) != 0 { return AbiCallConv.Stackless }
+    if (flags & CBPIR_FN_EXTERN) != 0 { return AbiCallConv.C }
+    return AbiCallConv.Kova
+}
+
+// Freeze the LLVM bridge's signature before partitioning. PACKAGE_ABI disables
+// both the unsharded-only destination-passing optimization and borrow promotion
+// based on access to a body. Replicated inline imports still need weak linkage.
+pub fn abi_wire_flags(flags: u32, ret_kind: u8, borrow_candidate: bool) -> u32 {
+    if abi_call_conv(flags) != AbiCallConv.Kova { return flags }
+    if !borrow_candidate && ret_kind != CBPIR_TY_STRUCT && ret_kind != CBPIR_TY_ARRAY &&
+       ret_kind != CBPIR_TY_ENUM && ret_kind != CBPIR_TY_RES && ret_kind != CBPIR_TY_OPT {
+        return flags
+    }
+    if (flags & (CBPIR_FN_ALWAYSINLINE | CBPIR_FN_IMPORTED | CBPIR_FN_PACKAGE_ABI)) == CBPIR_FN_ALWAYSINLINE {
+        return flags | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_WEAK_ODR
+    }
+    return flags | CBPIR_FN_PACKAGE_ABI
+}
+
+// The Kova wire convention keeps first-class aggregate values up to 64B.
+// DirectRegs counts word lanes before target register assignment / spilling.
+// C homogeneous FP aggregates and unaligned SysV fields require leaf layout.
+fn abi_large_copy(size: i64) -> bool { return size > 64 }
+
+pub fn abi_native_memory(target: AbiTarget, size: i64) -> bool {
+    if target == AbiTarget.X86_64Win64 {
+        return size != 1 && size != 2 && size != 4 && size != 8
+    }
+    return size > 16 || target == AbiTarget.Wasm32
+}
+
+fn abi_value_kind(target: AbiTarget, convention: AbiCallConv, size: i64,
+                  scalar: bool, result: bool) -> AbiPassKind {
+    if size == 0 { return AbiPassKind.Zst }
+    if scalar { return AbiPassKind.DirectScalar }
+    let word: i64 = if target == AbiTarget.Wasm32 { 4 } else { 8 }
+    if abi_large_copy(size) || (convention == AbiCallConv.C && abi_native_memory(target, size)) {
+        if result { return AbiPassKind.IndirectSret }
+        return AbiPassKind.IndirectByRef
+    }
+    return AbiPassKind.DirectRegs((size + word - 1) / word)
+}
+
+pub fn abi_classify_fn(target: AbiTarget, flags: u32, count: u32,
+                       size: i64, scalar: bool) -> AbiFnSig {
+    let cc = abi_call_conv(flags)
+    let result = abi_value_kind(target, cc, size, scalar, true)
+    return AbiFnSig { target: target, convention: cc, result: result, parameter_count: count }
+}
+
+// Classify parameter layouts lazily so the declaration pass need not allocate
+// a second vector or retain a view of the source pool.
+pub fn abi_parameter(sig: AbiFnSig, size: i64, scalar: bool, scoped_mut: bool) -> AbiPassKind {
+    if scoped_mut { return AbiPassKind.IndirectByRef }
+    return abi_value_kind(sig.target, sig.convention, size, scalar, false)
+}
+
+// The frame carries a pointer to caller-owned storage even when the sync
+// wrapper itself returns in registers. Void has no output storage.
+pub fn abi_frame_slot(payload: AbiPassKind) -> AbiPassKind {
+    return match payload {
+        AbiPassKind.Zst => AbiPassKind.Zst,
+        _ => AbiPassKind.IndirectByRef
+    }
+}
+
+// Both direct emitters select a caller copy before assigning physical
+// registers. Native ABI spill rules apply to the remaining lanes.
+pub fn abi_indirect(kind: AbiPassKind) -> bool {
+    return match kind {
+        AbiPassKind.IndirectByRef => true,
+        AbiPassKind.IndirectSret => true,
+        _ => false
+    }
+}
+
+pub fn abi_kova_copy(target: AbiTarget, size: i64, scalar: bool, is_ret: bool) -> bool {
+    let sig = abi_classify_fn(target, 0, 1, size, scalar)
+    if is_ret { return abi_indirect(sig.result) }
+    return abi_indirect(abi_parameter(sig, size, scalar, false))
+}
+
+pub fn abi_windows(target: AbiTarget) -> bool {
+    return target == AbiTarget.X86_64Win64
+}

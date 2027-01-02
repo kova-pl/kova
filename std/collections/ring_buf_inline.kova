@@ -2,6 +2,7 @@
 package std.collections
 
 import std.mem.buffer
+import std.collections.ring_core
 
 @unique
 pub struct RingBuf[T, const N: usize] {
@@ -13,14 +14,7 @@ pub struct RingBuf[T, const N: usize] {
 impl[T, const N: usize] RingBuf[T, N] {
     @no_alloc
     pub fn new() -> RingBuf[T, N] {
-        // As in ArrayVec, None supplies aligned storage without constructing T.
-        let empty: [1]Option[[N]MaybeUninit[T]] = [None]
-        let bytes = empty[0..1]
-        let address = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())) }
-        return RingBuf[T, N] {
-            slots: unsafe { ptr_load[[N]MaybeUninit[T]](address, 0) },
-            head: 0, length: 0,
-        }
+        return RingBuf[T, N] { slots: empty_slots[T, N](), head: 0, length: 0 }
     }
 
     @no_alloc
@@ -32,7 +26,7 @@ impl[T, const N: usize] RingBuf[T, N] {
     @no_alloc
     pub fn is_full(self) -> bool { return self.length == self.capacity() }
     @no_alloc
-    pub fn remaining(self) -> i64 { return self.capacity() - self.length }
+    pub fn remaining(self) -> i64 { return ring_core.remaining(self.length, self.capacity()) }
 
     @no_alloc
     fn storage(mut self) -> RawSlots[T] {
@@ -50,9 +44,9 @@ impl[T, const N: usize] RingBuf[T, N] {
 
     @no_alloc
     fn append_reserved(mut self, move value: T) -> void {
-        let tail = (self.head + self.length) % self.capacity()
+        let tail = ring_core.physical(self.head, self.length, self.capacity())
         self.storage().write(tail, move value)
-        self.length += 1
+        self.length = ring_core.pushed(self.length, self.capacity())
     }
 
     @no_alloc
@@ -67,8 +61,8 @@ impl[T, const N: usize] RingBuf[T, N] {
     pub fn pop(mut self) -> Option[T] {
         if self.is_empty() { return None }
         let old = self.storage().read(self.head)
-        self.head = (self.head + 1) % self.capacity()
-        self.length -= 1
+        self.head = ring_core.advance(self.head, self.capacity())
+        self.length = ring_core.popped(self.length)
         return Some(move old)
     }
 
@@ -93,8 +87,10 @@ impl[T, const N: usize] Drop for RingBuf[T, N] {
         let RingBuf { slots: storage, head: start, length: count } = move self
         let mut data = storage
         let slots = RawSlots[T] { address: inline_address[T, N](mut data) }
+        let cap = inline_cap_to_i64(N)
         for i in 0..count {
-            builtin.drop_in_place[T](slots.read((start + i) % inline_cap_to_i64(N)))
+            let index = ring_core.physical(start, i, cap)
+            builtin.drop_in_place[T](slots.read(index))
         }
     }
 }

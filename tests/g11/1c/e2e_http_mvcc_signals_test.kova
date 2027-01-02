@@ -1,0 +1,279 @@
+package tests.g11.signals
+
+import std.http.{HttpServer, HttpClientConn, HttpConn, HttpResponse, HttpStatus}
+import std.collections.{Vec}
+import std.fs.{OsFs}
+import std.mem.{ByteSize}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+import std.task.admission.{AdmissionMgr, AdaptiveConfig, AdmissionMode, LocalPermit}
+import std.task.progress_cell.{ProgressPublisher, ProgressCell}
+import std.task.progress_types.{ProgressSnapshotV1, UNIT_REQUESTS, UNIT_BYTES}
+import std.task.debt_ticket.{DebtLedger, UnitV1}
+import std.task.combined_budget.{CombinedBudget, CombinedLease}
+import std.obs.progress_adapters.{bounded_progress, http_queue_progress, http_byte_debt_progress, mvcc_compaction_progress}
+
+fn now() -> u64 { return builtin.lossy_to[u64](monotonic_now_ns()) }
+
+// One manager per source. Each permit covers one request or fixed-size record.
+@unique
+struct Source {
+    publisher: ProgressPublisher,
+    cell: ProgressCell,
+    manager: AdmissionMgr,
+    quantum: u64,
+}
+
+impl Source {
+    fn new(quantum: u64) -> Source {
+        let publisher = ProgressPublisher.new()
+        let cell = publisher.reader()
+        let manager = AdmissionMgr.new_with_adaptive(AdaptiveConfig {
+            mode: AdmissionMode.Adaptive, min_limit: 1, max_limit: 2, initial_limit: 2,
+            target_rtt_us: 100, backoff_num: 1, backoff_den: 2, sample_window: 1,
+        })
+        return Source { publisher: move publisher, cell: move cell, manager: move manager, quantum: quantum }
+    }
+}
+
+// Publish the adapter output unchanged. Only the manager chooses a limit.
+fn publish_and_check(mut source: Source, sample: ProgressSnapshotV1, ledger: DebtLedger) {
+    let version = ledger.snapshot()
+    let key = source.manager.authority()
+    assert_eq(sample.debt_unit, ledger.unit().code)
+    assert_eq(sample.pending_debt, version.outstanding)
+    assert_eq(sample.generation, version.generation)
+    assert(source.publisher.publish(sample))
+    // A stale controller must not consume fresh recovery evidence.
+    if key.revision > 0 {
+        assert(!source.manager.refresh_from_cells(key.generation, key.revision - 1,
+            source.cell, now(), 10000000000))
+    }
+    let applied = source.manager.refresh_from_cells(key.generation, key.revision,
+        source.cell, now(), 10000000000)
+    assert_eq(applied, sample.pending_debt > 0)
+    if !applied {
+        assert_eq(source.manager.authority().revision, key.revision)
+        return
+    }
+    assert_eq(source.manager.authority().revision, key.revision + 1)
+    let limit = builtin.lossy_to[u64](source.manager.adaptive_state().current_limit)
+    assert(ledger.set_target(version.generation, version.revision, limit * source.quantum))
+    assert(!ledger.set_target(version.generation, version.revision, version.target))
+    assert_eq(ledger.snapshot().outstanding, version.outstanding)
+}
+
+@unique
+struct Pending {
+    conn: HttpConn,
+    permit: LocalPermit,
+    lease: CombinedLease,
+    since: u64,
+}
+
+fn post(tasks: TaskMgr, port: u16, expected: i64) {
+    assert(tasks.spawn(move || {
+        let client = HttpClientConn.connect_loopback(port) catch { assert(false); return }
+        defer client.close()
+        let response = client.post("/item", "text/plain", "data") catch { assert(false); return }
+        assert_eq(response.status, expected)
+    }).is_ok())
+}
+
+fn enqueue(server: HttpServer, mut queue: Vec[Pending], mut feed: Source,
+    requests: DebtLedger, bytes: DebtLedger) -> bool {
+    let conn = server.accept_request() catch { assert(false); return false }
+    let size = builtin.lossy_to[u64](conn.request.body.len())
+    assert_eq(size, 4)
+    let mut plan = CombinedBudget.new()
+    assert(plan.add(requests, 1))
+    assert(plan.add(bytes, size))
+    let permit = feed.manager.try_acquire() catch {
+        assert(plan.try_reserve().is_none())
+        let mut busy = HttpResponse.text(HttpStatus.custom(503), "busy")
+        assert(conn.respond(mut busy).is_ok())
+        return false
+    }
+    let Some(move lease) = plan.try_reserve() else { assert(false); return false }
+    queue.push(Pending { conn: move conn, permit: move permit, lease: move lease, since: now() })
+    return true
+}
+
+fn finish(mut queue: Vec[Pending]) -> i64 {
+    let Some(move job) = queue.remove(0) else { assert(false); return 0 }
+    let size = job.conn.request.body.len()
+    let mut ok = HttpResponse.ok("stored")
+    assert(job.conn.respond(mut ok).is_ok())
+    job.lease.release()
+    job.permit.complete()
+    return size
+}
+
+fn report_http(queue: Vec[Pending], revision: u64, completed: i64, sent: i64,
+    mut count: Source, mut data: Source, requests: DebtLedger, bytes: DebtLedger) {
+    let timestamp = now()
+    let jobs = queue.as_slice()
+    let age = if queue.len() > 0 { timestamp - jobs[0].since } else { 0 }
+    let mut debt: u64 = 0
+    for i in 0..queue.len() { debt += builtin.lossy_to[u64](jobs[i].conn.request.body.len()) }
+    let queued = http_queue_progress(1, revision, timestamp, builtin.lossy_to[u64](queue.len()),
+        completed, age, queue.len() > 0)
+    let body = http_byte_debt_progress(1, revision, timestamp, debt, sent, age, debt > 0)
+    publish_and_check(mut count, bounded_progress(queued, requests.snapshot().hard_limit), requests)
+    publish_and_check(mut data, bounded_progress(body, bytes.snapshot().hard_limit), bytes)
+}
+
+@test("opt-in loopback HTTP queue and body byte pressure produce 503 then recover")
+fn http_cycle() {
+    let server = HttpServer.bind_loopback() catch { assert(false); return }
+    let tasks = TaskMgr.isolated(4, 8)
+    defer tasks.destroy()
+    let requests = DebtLedger.new(1, UnitV1 { code: UNIT_REQUESTS }, 2, 2, 0, 2)
+    let bytes = DebtLedger.new(2, UnitV1 { code: UNIT_BYTES }, 8, 8, 0, 8)
+    defer requests.destroy()
+    defer bytes.destroy()
+    let mut count = Source.new(1)
+    let mut data = Source.new(4)
+    let mut queue = Vec[Pending].new()
+    for i in 0..2 {
+        post(tasks, server.port(), 200)
+        assert(enqueue(server, mut queue, mut count, requests, bytes))
+    }
+    report_http(queue, 1, 0, 0, mut count, mut data, requests, bytes)
+    assert_eq(requests.snapshot().target, 1)
+    assert_eq(bytes.snapshot().target, 4)
+    post(tasks, server.port(), 503)
+    assert(!enqueue(server, mut queue, mut count, requests, bytes))
+    let mut completed = finish(mut queue)
+    assert_eq(requests.snapshot().outstanding, 1)
+    assert_eq(bytes.snapshot().outstanding, 4)
+    assert(requests.try_reserve(1).is_none())
+    assert(bytes.try_reserve(1).is_none())
+    report_http(queue, 2, 1, completed, mut count, mut data, requests, bytes)
+    assert_eq(requests.snapshot().target, 2)
+    assert_eq(bytes.snapshot().target, 8)
+    post(tasks, server.port(), 200)
+    assert(enqueue(server, mut queue, mut count, requests, bytes))
+    completed += finish(mut queue)
+    completed += finish(mut queue)
+    report_http(queue, 3, 3, completed, mut count, mut data, requests, bytes)
+    assert_eq(requests.snapshot().outstanding, 0)
+    assert_eq(bytes.snapshot().outstanding, 0)
+    assert_eq(completed, 12)
+    assert_eq(count.manager.snapshot().inflight, 0)
+    assert(tasks.join(Deadline.none()))
+}
+
+// Single-key MVCC. Each version is an immutable file. Publishing HEAD
+// supersedes the old version, whose bytes remain charged until unlink.
+@unique
+struct Obsolete {
+    path: String,
+    since: u64,
+    lease: CombinedLease,
+    permit: LocalPermit,
+}
+
+fn read_version(fs: OsFs, path: String) -> String {
+    return fs.read_to_string(path, ByteSize.b(1024)) catch { assert(false); return "" }
+}
+
+fn commit_version(fs: OsFs, head: String, path: String, value: String,
+    mut pending: Vec[Obsolete], mut feed: Source, writer: DebtLedger, debt: DebtLedger) -> bool {
+    let previous = read_version(fs, head)
+    let size = byte_len(read_version(fs, previous))
+    let mut plan = CombinedBudget.new()
+    assert(plan.add(writer, 1))
+    assert(plan.add(debt, builtin.lossy_to[u64](size)))
+    let permit = feed.manager.try_acquire() catch {
+        assert(plan.try_reserve().is_none())
+        assert_eq(writer.snapshot().outstanding, 0)
+        return false
+    }
+    let Some(mut lease) = plan.try_reserve() else { assert(false); return false }
+    assert(fs.write_atomic(path, value).is_ok())
+    assert(fs.write_atomic(head, path).is_ok())
+    assert(lease.settle(writer.resource_id()))
+    pending.push(Obsolete { path: previous, since: now(), lease: move lease, permit: move permit })
+    return true
+}
+
+fn compact(fs: OsFs, mut pending: Vec[Obsolete], pinned: String, readers: DebtLedger) -> i64 {
+    for i in 0..pending.len() {
+        let path = pending.as_slice()[i].path
+        if path == pinned && readers.snapshot().outstanding > 0 { continue }
+        let size = byte_len(read_version(fs, path))
+        assert(fs.remove(path).is_ok())
+        assert(!fs.exists(path))
+        let Some(move old) = pending.remove(i) else { assert(false); return 0 }
+        old.lease.release()
+        old.permit.complete()
+        return size
+    }
+    return 0
+}
+
+fn report_storage(fs: OsFs, pending: Vec[Obsolete], mut feed: Source, debt: DebtLedger,
+    revision: u64, reclaimed: i64) {
+    let versions = pending.as_slice()
+    let mut total: u64 = 0
+    for i in 0..pending.len() {
+        total += builtin.lossy_to[u64](byte_len(read_version(fs, versions[i].path)))
+    }
+    let timestamp = now()
+    let age = if total > 0 { timestamp - versions[0].since } else { 0 }
+    let storage = mvcc_compaction_progress(1, revision, timestamp, total, reclaimed, age, total > 0)
+    publish_and_check(mut feed, bounded_progress(storage, debt.snapshot().hard_limit), debt)
+}
+
+fn cleanup(fs: OsFs, dir: String) { assert(fs.remove_all(dir).is_ok()) }
+
+@test("MVCC snapshot pins survive shrink and on-disk compaction restores writer admission")
+fn storage_cycle() {
+    let fs = OsFs.open(".") catch { assert(false); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert(false); return }
+    defer cleanup(fs, dir)
+    let head = dir + "/HEAD"
+    let first = dir + "/v1"
+    assert(fs.write_atomic(first, "aaaa").is_ok())
+    assert(fs.write_atomic(head, first).is_ok())
+    let readers = DebtLedger.new(1, UnitV1 { code: UNIT_REQUESTS }, 1, 1, 0, 1)
+    let writer = DebtLedger.new(2, UnitV1 { code: UNIT_REQUESTS }, 1, 1, 0, 1)
+    let debt = DebtLedger.new(3, UnitV1 { code: UNIT_BYTES }, 8, 8, 0, 8)
+    defer readers.destroy()
+    defer writer.destroy()
+    defer debt.destroy()
+    let Some(mut pin) = readers.try_reserve(1) else { assert(false); return }
+    let snapshot = read_version(fs, head)
+    let mut feed = Source.new(4)
+    let mut pending = Vec[Obsolete].new()
+    assert(commit_version(fs, head, dir + "/v2", "bbbb", mut pending, mut feed, writer, debt))
+    assert(commit_version(fs, head, dir + "/v3", "cccc", mut pending, mut feed, writer, debt))
+    assert_eq(read_version(fs, snapshot), "aaaa")
+    assert_eq(read_version(fs, read_version(fs, head)), "cccc")
+    report_storage(fs, pending, mut feed, debt, 1, 0)
+    assert_eq(debt.snapshot().target, 4)
+    assert_eq(debt.snapshot().outstanding, 8)
+    let fourth = dir + "/v4"
+    assert(!commit_version(fs, head, fourth, "dddd", mut pending, mut feed, writer, debt))
+    assert(!fs.exists(fourth))
+    let mut reclaimed = compact(fs, mut pending, snapshot, readers)
+    assert_eq(reclaimed, 4)
+    assert_eq(compact(fs, mut pending, snapshot, readers), 0)
+    assert_eq(read_version(fs, snapshot), "aaaa")
+    assert(!commit_version(fs, head, fourth, "dddd", mut pending, mut feed, writer, debt))
+    report_storage(fs, pending, mut feed, debt, 2, reclaimed)
+    assert_eq(debt.snapshot().target, 8)
+    assert(commit_version(fs, head, fourth, "dddd", mut pending, mut feed, writer, debt))
+    assert(readers.settle(mut pin))
+    reclaimed += compact(fs, mut pending, snapshot, readers)
+    reclaimed += compact(fs, mut pending, snapshot, readers)
+    report_storage(fs, pending, mut feed, debt, 3, reclaimed)
+    assert_eq(reclaimed, 12)
+    assert_eq(debt.snapshot().outstanding, 0)
+    assert_eq(feed.manager.snapshot().inflight, 0)
+    assert_eq(feed.manager.adaptive_state().current_limit, 2)
+    assert_eq(read_version(fs, read_version(fs, head)), "dddd")
+    assert(!fs.exists(snapshot))
+}

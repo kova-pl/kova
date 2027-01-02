@@ -505,7 +505,7 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_workflows_enforce_concurrency_cancellation_and_publish_boundaries(self):
-        for wf_name in ("ci.yml", "cpp-loc-guard.yml", "release-smoke.yml", "release.yml"):
+        for wf_name in ("ci.yml", "release-smoke.yml", "release.yml"):
             wf_text = (ROOT / ".github/workflows" / wf_name).read_text()
             self.assertIn("concurrency:", wf_text, wf_name)
             self.assertIn("cancel-in-progress:", wf_text, wf_name)
@@ -729,6 +729,9 @@ set -eu
 case "$1" in
     api)
         case "$2" in
+            --paginate)
+                printf '%s' "${EXISTING_RELEASES_JSON:-[[]]}"
+                exit 0 ;;
             "repos/$GH_REPO/git/matching-refs/tags/"*)
                 tag=${2#"repos/$GH_REPO/git/matching-refs/tags/"}
                 if [ "$tag" = "$REF_TAG" ]; then
@@ -776,13 +779,19 @@ esac
         fake.chmod(0o755)
 
     def publish(self, *, semver="404", dated="404", rolling="200", fail_create="",
-                ref_tag="", ref_mode="", annotated_commit=COMMIT):
+                ref_tag="", ref_mode="", annotated_commit=COMMIT, bootstrap_checkpoint=False,
+                existing_releases_json="[[]]"):
         calls = self.root / "gh-calls"
         calls.unlink(missing_ok=True)
         script = extract_step("Publish the dated, semver, and rolling nightly releases", NIGHTLY_WORKFLOW)
         env = dict(self.env, SEMVER_LOOKUP=semver, DATED_LOOKUP=dated,
                    ROLLING_LOOKUP=rolling, FAIL_CREATE=fail_create, REF_TAG=ref_tag,
-                   REF_MODE=ref_mode, ANNOTATED_COMMIT=annotated_commit)
+                   REF_MODE=ref_mode, ANNOTATED_COMMIT=annotated_commit,
+                   EXISTING_RELEASES_JSON=existing_releases_json,
+                   BOOTSTRAP_CHECKPOINT="true" if bootstrap_checkpoint else "false")
+        if bootstrap_checkpoint:
+            env["ROLLING_TAG"] = ""
+            env["DATED_TAG"] = ""
         result = subprocess.run(["bash", "-eo", "pipefail", "-c", script],
                                 cwd=self.root, env=env, capture_output=True, text=True)
         return result, calls.read_text().splitlines() if calls.exists() else []
@@ -847,6 +856,67 @@ esac
                 if tag == self.dated:
                     expected.append(f"create {self.dated}")
                 self.assertEqual(calls, expected)
+
+    def _write_checkpoint_receipt(self, tag=None):
+        tag = tag or self.version
+        meta_dir = self.root / "nightly-metadata" / tag
+        manifest_path = meta_dir / "manifest.json"
+        bundle = self.root / "release"
+        artifacts = {}
+        for line in (bundle / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines():
+            digest_hex, name = line.split("  ", 1)
+            artifacts[name] = {"sha256": digest_hex, "size": (bundle / name).stat().st_size}
+        receipt = {
+            "schema_version": 1,
+            "kind": "bootstrap-053-checkpoint",
+            "branch": "feat/0.5.3-integration",
+            "version": self.version,
+            "release_tag": tag,
+            "source_commit": COMMIT,
+            "date_stamp": self.stamp,
+            "source_date_epoch": EPOCH,
+            "native_abi_version": 1,
+            "toolchain_sdk": {"tag": "sdk", "llvm_version": "23.1.6", "targets": {"linux-x86_64": "0" * 64}},
+            "toolchain_host_tools": {"tag": "host", "targets": {"linux-x86_64": "1" * 64}},
+            "artifacts": artifacts,
+            "manifest_sha256": digest(manifest_path.read_bytes()),
+        }
+        (meta_dir / "checkpoint-receipt.json").write_text(
+            json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+
+    def test_bootstrap_checkpoint_publishes_only_single_immutable_release(self):
+        self._write_checkpoint_receipt()
+        result, calls = self.publish(bootstrap_checkpoint=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [f"lookup {self.version}", f"create {self.version}"])
+
+        # Idempotent retry for exact same (source_commit, date_stamp) succeeds with no writes.
+        same = json.dumps([[{"tag_name": self.version, "target_commitish": COMMIT}]])
+        result, calls = self.publish(semver="200", bootstrap_checkpoint=True, existing_releases_json=same)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("idempotent retry", result.stdout)
+        self.assertEqual(calls, [f"lookup {self.version}"])
+
+        # Different commit for same tag is rejected.
+        wrong_sha = json.dumps([[{"tag_name": self.version, "target_commitish": "f" * 40}]])
+        result, calls = self.publish(semver="200", bootstrap_checkpoint=True, existing_releases_json=wrong_sha)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already exists for commit", result.stdout)
+        self.assertEqual(calls, [f"lookup {self.version}"])
+
+        # A second checkpoint tag on 20270101 is rejected.
+        other_tag = json.dumps([[{"tag_name": "v0.0.0-nightly.202701010100", "target_commitish": COMMIT}]])
+        result, calls = self.publish(bootstrap_checkpoint=True, existing_releases_json=other_tag)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Another bootstrap checkpoint release already exists", result.stdout)
+        self.assertEqual(calls, [])
+
+        # Missing/tampered checkpoint-receipt.json is rejected.
+        (self.root / "nightly-metadata" / self.version / "checkpoint-receipt.json").unlink()
+        result, calls = self.publish(bootstrap_checkpoint=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [])
 
 
 FAKE_GH = r'''#!/usr/bin/env python3

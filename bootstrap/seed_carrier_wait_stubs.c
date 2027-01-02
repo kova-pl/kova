@@ -15,3 +15,4 @@ SEED_WAIT_STUB(keel_carrier_waker_t, keel_wait_op_claim_locked, keel_wait_op_t* 
                keel_wait_outcome_t outcome, size_t arm, uintptr_t result)
 SEED_WAIT_STUB(bool, keel_wait_op_try_complete, keel_wait_op_t* op,
                keel_wait_outcome_t outcome, size_t arm, uintptr_t result)
+SEED_WAIT_STUB(struct keel_cancel_owner*, kova_task_inherit_cancel, const struct keel_cancel_state* state)

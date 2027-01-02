@@ -1,0 +1,176 @@
+//! Revision-local dependency graph. No borrowed syntax or HIR survives extraction.
+package stage1.verify.semantic_closure
+
+import stage1.build_dag_json.{build_canonical_json, build_less}
+import stage1.storage.map.{DomainMap, DomainSet}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf}
+import std.text.{byte_len, ends_with}
+
+pub fn semantic_field(s: String) -> String {
+    return f"{byte_len(s)}:{s}"
+}
+
+pub struct SemanticPart {
+    pub path: String,
+    pub digest: String,
+}
+
+pub struct SemanticNode {
+    pub parts: DomainVec[SemanticPart],
+    pub edges: DomainVec[String],
+}
+
+pub struct SemanticGraph {
+    pub nodes: DomainMap[String, SemanticNode],
+    pub roots: DomainVec[String],
+}
+
+struct Frame { key: String, next: i64, }
+
+fn merkle(tag: String, entries: DomainVec[String]) -> String {
+    entries.sort_by(build_less)
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append("kova.proof.v2/" + tag)
+    for entry in entries { out.append(semantic_field(entry)) }
+    return blake3_hex(out.finish())
+}
+
+impl SemanticGraph {
+    pub fn new() -> SemanticGraph {
+        return SemanticGraph {
+            nodes: DomainMap[String, SemanticNode].new(),
+            roots: DomainVec[String].new(),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        for entry in self.nodes {
+        }
+    }
+
+    pub fn add(self, key: String, path: String, payload: String) -> SemanticNode {
+        let node = self.ensure(key)
+        node.parts.push(SemanticPart { path: path,
+            digest: blake3_hex("kova.proof.v2/part" + semantic_field(key) + semantic_field(payload)) })
+        return node
+    }
+
+    pub fn ensure(self, key: String) -> SemanticNode {
+        if let Some(node) = self.nodes.get(key) { return node }
+        let node = SemanticNode { parts: DomainVec[SemanticPart].new(), edges: DomainVec[String].new() }
+        let _ = self.nodes.insert(key, node)
+        return node
+    }
+
+    pub fn reachable(self) -> DomainSet[String] {
+        return self.reachable_from(self.roots)
+    }
+
+    pub fn reachable_from(self, roots: DomainVec[String]) -> DomainSet[String] {
+        let seen = DomainSet[String].create()
+        let work = DomainVec[String].new()
+        for root in roots { work.push(root) }
+        while work.len() > 0 {
+            let key = work.pop() ?? { break }
+            if !seen.insert(key) { continue }
+            if let Some(node) = self.nodes.get(key) {
+                for edge in node.edges { work.push(edge) }
+            }
+        }
+        return seen
+    }
+
+    // Iterative Tarjan. Components finish in dependency order. Hash internal
+    // edges by endpoint and external edges by endpoint plus completed digest.
+    // The caller owns a single completion table per frozen graph. Shared
+    // callees need only one walk even when many selected targets use them.
+    pub fn digest(self, root: String, done: DomainMap[String, String]) -> Result[String, String] {
+        let index = DomainMap[String, i64].new()
+        let low = DomainMap[String, i64].new()
+        let active = DomainVec[String].new()
+        let stack = DomainVec[Frame].new()
+        defer {
+        }
+        if !done.contains(root) { stack.push(Frame { key: root, next: 0 }) }
+        while stack.len() > 0 {
+            let frame = stack.pop() ?? { break }
+            let key = frame.key
+            let node = self.nodes.get(key) ?? { return Err("missing proof dependency " + key) }
+            if frame.next == 0 {
+                let n = index.len()
+                let _ = index.insert(key, n)
+                let _ = low.insert(key, n)
+                active.push(key)
+            } else {
+                let child = node.edges.index_get(frame.next - 1)
+                if !done.contains(child) && (low.get(child) ?? 0) < (low.get(key) ?? 0) {
+                    let _ = low.insert(key, low.get(child) ?? 0)
+                }
+            }
+            let mut i = frame.next
+            let mut descend = false
+            while i < node.edges.len() {
+                let edge = node.edges.index_get(i)
+                i += 1
+                if done.contains(edge) { continue }
+                if !index.contains(edge) {
+                    stack.push(Frame { key: key, next: i })
+                    stack.push(Frame { key: edge, next: 0 })
+                    descend = true
+                    break
+                }
+                if (index.get(edge) ?? 0) < (low.get(key) ?? 0) {
+                    let _ = low.insert(key, index.get(edge) ?? 0)
+                }
+            }
+            if descend || (low.get(key) ?? 0) != (index.get(key) ?? 0) { continue }
+            let members = DomainVec[String].new()
+            let entries = DomainVec[String].new()
+            defer {  }
+            while active.len() > 0 {
+                let id = active.pop() ?? { break }
+                members.push(id)
+                let item = self.nodes.get(id) ?? { return Err("incomplete proof graph") }
+                for part in item.parts { entries.push("n" + semantic_field(id) + part.digest) }
+                for edge in item.edges {
+                    entries.push("e" + semantic_field(id) + semantic_field(edge) + (done.get(edge) ?? "internal"))
+                }
+                if id == key { break }
+            }
+            let hash = merkle("component", entries)
+            for id in members { let _ = done.insert(id, hash) }
+        }
+        let result = done.get(root) ?? { return Err("missing proof root " + root) }
+        return Ok(blake3_hex("kova.proof.v2/root" + semantic_field(root) + result))
+    }
+}
+
+// No lock grammar is defined. Bind every byte, including an empty lock.
+pub fn semantic_external(path: String, present: bool, text: String) -> Result[String, String] {
+    if !present { return Ok("absent") }
+    let body = if ends_with(path, ".verify.json") { build_canonical_json(text)? } else { text }
+    return Ok("present:" + blake3_hex("kova.proof.v2/input" + semantic_field(body)))
+}
+
+// For a single VC the canonical script supplies the local computation.
+// Retain every outgoing dependency, including complete recursive components.
+pub fn proof_dependencies(graph: SemanticGraph, root: String, done: DomainMap[String, String]) -> String {
+    let entries = DomainVec[String].new()
+    if let Some(node) = graph.nodes.get(root) {
+        for edge in node.edges {
+            entries.push(semantic_field(edge) + (done.get(edge) ?? "missing"))
+        }
+    }
+    return merkle("dependencies", entries)
+}
+
+// A component's namespace survives private edits. Its implementation key
+// changes for every body, frame or transparent dependency change.
+pub fn implementation_digest(instance: String, body: String, dependencies: String,
+                              layout: String, frame: String) -> String {
+    return blake3_hex(semantic_field(instance) + semantic_field(body) + semantic_field(dependencies) +
+        semantic_field(layout) + semantic_field(frame))
+}

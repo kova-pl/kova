@@ -1,6 +1,7 @@
 //! Source verification monotonicity for `check --ci-governance`.
 package kova_stage1
 
+import stage1.verify.semantic_closure.{SemanticGraph, semantic_external, semantic_field}
 import diagnostics.registry.{diagnostic_reason}
 import build_fetch
 import host_platform
@@ -106,7 +107,10 @@ fn hps_trim_newlines(text: String) -> String {
 }
 
 fn hps_gov_finding(findings: DomainVec[HpsGovFinding], code: String, scope: String, message: String) {
-    findings.push(HpsGovFinding { code: code, reason: diagnostic_reason(code, message), scope: scope, message: message })
+    findings.push(HpsGovFinding {
+        code: code, reason: diagnostic_reason(code, message), scope: scope, message: message,
+        origin_code: "",
+    })
 }
 
 struct GovernanceBase { root: String, revision: String, }
@@ -141,12 +145,18 @@ struct GovPublicEffect {
 struct GovEscapes { unsafe_count: i64, allow_count: i64, }
 struct GovTest { todo: bool, targets: DomainSet[String], }
 struct GovRevision {
+    graph: SemanticGraph,
+    bindings: DomainMap[String, String],
     functions: DomainSet[String],
     contracts: DomainVec[GovContract],
     public_effects: DomainVec[GovPublicEffect],
     approved: DomainSet[String],
 }
 struct GovSource {
+    imports: DomainMap[String, String],
+    receiver: String,
+    signature: i64,
+    pkg: String,
     path: String,
     revision: GovRevision,
     tests: DomainMap[String, DomainVec[GovTest]],
@@ -154,8 +164,10 @@ struct GovSource {
     escapes: GovEscapes,
 }
 
-fn gov_revision() -> GovRevision {
+fn gov_revision(graph: SemanticGraph) -> GovRevision {
     return GovRevision {
+        graph: graph,
+        bindings: DomainMap[String, String].new(),
         functions: DomainSet[String].create(),
         contracts: DomainVec[GovContract].new(),
         public_effects: DomainVec[GovPublicEffect].new(),
@@ -266,7 +278,12 @@ fn gov_contract_terms(stream: SyntaxTokenStream, source: GovSource, subject: Str
         gov_contract_terms(stream, source, subject, annotation, first, split)
         gov_contract_terms(stream, source, subject, annotation, split + 1, end)
     } else {
-        source.revision.contracts.push(GovContract { path: source.path, subject: subject, annotation: annotation, predicate: gov_token_key(stream, first, end), legacy: false })
+        let predicate = gov_token_key(stream, first, end)
+        let id = gov_term_key(subject, annotation, predicate)
+        let term = source.revision.graph.ensure("term:" + id)
+        let refs = gov_references(stream, source, first, end, term.edges)
+        let _ = source.revision.bindings.insert(id, refs)
+        source.revision.contracts.push(GovContract { path: source.path, subject: subject, annotation: annotation, predicate: predicate, legacy: false })
     }
 }
 
@@ -535,6 +552,190 @@ fn gov_fn_abi_sig(stream: SyntaxTokenStream, start_pos: i64, extern_abi: String)
     return out.finish()
 }
 
+// Resolve selective imports and package aliases in the source's own namespace.
+// Keep governance syntax-only so an unrelated negative fixture need not typecheck.
+fn gov_import(stream: SyntaxTokenStream, start: i64, source: GovSource) -> i64 {
+    let mut i = start
+    let mut pkg = ""
+    let mut alias = ""
+    while gov_token(stream, i) == TOK_IDENT {
+        alias = gov_text(stream, i)
+        pkg = pkg + alias
+        i += 1
+        if gov_token(stream, i) != TOK_DOT { break }
+        i += 1
+        if gov_token(stream, i) == TOK_LBRACE { break }
+        pkg = pkg + "."
+    }
+    if gov_token(stream, i) == TOK_LBRACE {
+        i += 1
+        while gov_token(stream, i) == TOK_IDENT {
+            let sym = gov_text(stream, i)
+            i += 1
+            alias = sym
+            if gov_text(stream, i) == "as" { alias = gov_text(stream, i + 1); i += 2 }
+            let _ = source.imports.insert(alias, pkg + "::" + sym)
+            if gov_token(stream, i) != TOK_COMMA { break }
+            i += 1
+        }
+        if gov_token(stream, i) == TOK_RBRACE { i += 1 }
+    } else {
+        if gov_text(stream, i) == "as" { alias = gov_text(stream, i + 1); i += 2 }
+        let _ = source.imports.insert("." + alias, pkg + "::")
+    }
+    return i
+}
+
+fn gov_method_owner(stream: SyntaxTokenStream, source: GovSource, receiver: String) -> String {
+    if receiver == "self" { return source.receiver }
+    let mut i = source.signature
+    while i > 0 && gov_token(stream, i) != TOK_EOF && gov_token(stream, i) != TOK_LBRACE &&
+        gov_token(stream, i) != TOK_RPAREN && gov_token(stream, i) != TOK_SEMI {
+        if gov_text(stream, i) == receiver && gov_token(stream, i + 1) == TOK_COLON {
+            let name = gov_text(stream, i + 2)
+            return source.imports.get(name) ?? (source.pkg + name)
+        }
+        i += 1
+    }
+    if let Some(imported) = source.imports.get(receiver) { return imported }
+    if str_len(receiver) > 0 && str_at(receiver, 0) >= 65 && str_at(receiver, 0) <= 90 {
+        return source.pkg + receiver
+    }
+    return ""
+}
+
+fn gov_references(stream: SyntaxTokenStream, source: GovSource, start: i64, end: i64,
+    edges: DomainVec[String]) -> String {
+    let mut resolved = Buf.new()
+    defer resolved.drop()
+    let mut i = start
+    while i < end {
+        let name = gov_text(stream, i)
+        if gov_token(stream, i) == TOK_IDENT {
+            let mut key = source.pkg + name
+            if gov_token(stream, i - 1) == TOK_DOT {
+                let receiver = gov_text(stream, i - 2)
+                if let Some(pkg) = source.imports.get("." + receiver) {
+                    key = pkg + name
+                } else {
+                    let owner = gov_method_owner(stream, source, receiver)
+                    key = (if owner == "" { source.pkg } else { owner }) + "." + name
+                }
+            } else if let Some(sym) = source.imports.get(name) { key = sym }
+            edges.push(key)
+            resolved.append(semantic_field(key))
+        }
+        i += 1
+    }
+    return resolved.finish()
+}
+
+fn gov_definition_end(stream: SyntaxTokenStream, start: i64, constant: bool) -> i64 {
+    let mut i = start
+    let mut depth = 0
+    while gov_token(stream, i) != TOK_EOF {
+        let k = gov_token(stream, i)
+        if depth == 0 {
+            if !constant && k == TOK_LBRACE { return gov_skip_braced(stream, i) }
+            if k == TOK_SEMI || k == TOK_RBRACE || k == TOK_AT { break }
+            let word = gov_text(stream, i)
+            if k == TOK_IDENT && (word == "fn" || word == "pub" || word == "const" ||
+                word == "impl" || word == "struct" || word == "enum" || word == "test") { break }
+        }
+        if gov_group_open(k) { depth += 1 }
+        if gov_group_close(k) { depth -= 1 }
+        i += 1
+    }
+    return i
+}
+
+fn gov_record_dependency(stream: SyntaxTokenStream, source: GovSource, key: String,
+    identity: String, start: i64, end: i64) {
+    let edges = DomainVec[String].new()
+    let refs = gov_references(stream, source, start, end, edges)
+    let node = source.revision.graph.add(key, source.path,
+        semantic_field(identity) + semantic_field(gov_token_key(stream, start, end)) + refs)
+    for edge in edges { node.edges.push(edge) }
+}
+
+fn gov_unchanged_specs(base: GovernanceBase, files: DomainVec[GovFile],
+    before: GovRevision, after: GovRevision) -> Result[void, String] {
+    let changed = DomainSet[String].create()
+    for file in files { if ends_with(file.path, ".kova") { let _ = changed.insert(file.path) } }
+    if changed.len() == 0 { return Ok(void) }
+    // Unchanged tracked blobs are shared by the two snapshots. Never use the
+    // worktree copy for a deletion or a replacement outside the reviewed diff.
+    let list = hps_gov_git(base.root, hps_args(["grep", "-l", "-E",
+        "(requires|ensures|invariant|pure|ghost|const)", base.revision, "--", "*.kova"]))?
+    if list.status == 1 { return Ok(void) }
+    if list.status != 0 { return Err("cannot enumerate specification dependencies") }
+    let lines = domain_split(list.text, "\n")
+    defer lines.drop()
+    for raw in lines {
+        if raw == "" { continue }
+        let path = hps_git_name(str_slice(raw, str_len(base.revision) + 1, str_len(raw)))?
+        if changed.contains(path) { continue }
+        let text = hps_gov_evidence(host_path_join(base.root, path))?
+        let stream = lex_syntax_source(text, path, 0)
+        defer stream.destroy()
+        gov_add_unchanged(stream, path, before.graph)
+        gov_add_unchanged(stream, path, after.graph)
+    }
+    return Ok(void)
+}
+
+fn gov_add_unchanged(stream: SyntaxTokenStream, path: String, graph: SemanticGraph) {
+    let temp = gov_revision(graph)
+    let source = gov_source("", path, temp)
+    defer gov_source_destroy(source)
+    let _ = gov_collect_declarations(stream, 0, source, "", 0, 0, false)
+    // These terms are present in both snapshots by construction.
+    for entry in temp.bindings { graph.roots.push("term:" + entry.key) }
+    gov_revision_destroy(temp)
+}
+
+fn gov_check_parts(side: GovRevision, opposite: GovRevision, keys: DomainSet[String],
+    reported: DomainSet[String], findings: DomainVec[HpsGovFinding]) {
+    for key in keys {
+        if let Some(node) = side.graph.nodes.get(key) {
+            for part in node.parts {
+                if side.approved.contains(part.path) || reported.contains(part.path) { continue }
+                let mut same = false
+                if let Some(other) = opposite.graph.nodes.get(key) {
+                    for candidate in other.parts {
+                        if candidate.path == part.path && candidate.digest == part.digest { same = true; break }
+                    }
+                }
+                if !same {
+                    let _ = reported.insert(part.path)
+                    hps_gov_finding(findings, "E1905", part.path, "changed contract dependency " + key)
+                }
+            }
+        }
+    }
+}
+
+fn gov_check_dependencies(before: GovRevision, after: GovRevision, findings: DomainVec[HpsGovFinding]) {
+    let reported = DomainSet[String].create()
+    // Monotonicity handles removed guarantees and added requirements.
+    // Only retained terms protect helpers across the two revisions.
+    for term in after.contracts {
+        let id = gov_term_key(term.subject, term.annotation, term.predicate)
+        let old = before.bindings.get(id) ?? { continue }
+        let current = after.bindings.get(id) ?? { continue }
+        before.graph.roots.push("term:" + id)
+        after.graph.roots.push("term:" + id)
+        if old != current && !after.approved.contains(term.path) && reported.insert(term.path) {
+            hps_gov_finding(findings, "E1905", term.path, "changed contract binding " + term.subject)
+        }
+    }
+    let reachable = before.graph.reachable()
+    let next = after.graph.reachable()
+    for key in next { let _ = reachable.insert(key) }
+    gov_check_parts(before, after, reachable, reported, findings)
+    gov_check_parts(after, before, reachable, reported, findings)
+}
+
 fn gov_record_declaration(stream: SyntaxTokenStream, source: GovSource, subject: String, fn_decl: bool,
     is_pub: bool, parent_g_mask: i64, parent_p_mask: i64, sig_start_pos: i64, abi_sig: String, records: DomainVec[GovAnnRecord]) {
     let variant = subject + gov_cfg_suffix(stream, records)
@@ -603,6 +804,7 @@ fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: G
     parent_g_mask: i64, parent_p_mask: i64, owner_is_pub_trait: bool) -> i64 {
     let records = DomainVec[GovAnnRecord].new()
     defer records.drop()
+    let mut source = source
     let mut scope = owner
     let mut pos = start_pos
     let mut decl_pub = false
@@ -616,7 +818,7 @@ fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: G
             continue
         }
         let kind_tok = gov_token(stream, pos)
-        let word = gov_text(stream, pos)
+        let mut word = gov_text(stream, pos)
         if kind_tok == TOK_IDENT && word == "pub" { decl_pub = true; pos += 1; continue }
         if kind_tok == TOK_IDENT && word == "comptime" { pos += 1; continue }
         if kind_tok == TOK_IDENT && word == "extern" {
@@ -630,6 +832,12 @@ fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: G
             continue
         }
         let decl_start = pos
+        let const_fn = kind_tok == TOK_IDENT && word == "const" &&
+            gov_token(stream, pos + 1) == TOK_IDENT && gov_text(stream, pos + 1) == "fn"
+        if const_fn {
+            pos += 1
+            word = "fn"
+        }
         if owner == "" && kind_tok == TOK_IDENT && word == "package" {
             pos += 1
             scope = ""
@@ -641,14 +849,41 @@ fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: G
                 scope = scope + "."
             }
             scope = scope + "::"
+            source.pkg = scope
+        } else if owner == "" && kind_tok == TOK_IDENT && word == "import" {
+            pos = gov_import(stream, pos + 1, source)
+        } else if kind_tok == TOK_IDENT && word == "const" && gov_token(stream, pos + 1) == TOK_IDENT {
+            let end = gov_definition_end(stream, pos + 2, true)
+            gov_record_dependency(stream, source, source.pkg + gov_text(stream, pos + 1),
+                scope + gov_cfg_suffix(stream, records), pos, end)
+            pos = end
         } else if kind_tok == TOK_IDENT && (word == "fn" || word == "struct" || word == "enum" || word == "trait" || word == "type") &&
             gov_token(stream, pos + 1) == TOK_IDENT {
             pos += 1
             let subject = (if word == "fn" { "fn " } else { "type " }) + scope + gov_text(stream, pos)
             pos += 1
+            source.signature = if word == "fn" { pos } else { 0 }
             let abi_sig = if word == "fn" { gov_fn_abi_sig(stream, pos, decl_extern) } else { "" }
             let is_pub_decl = decl_pub || owner_is_pub_trait
             gov_record_declaration(stream, source, subject, word == "fn", is_pub_decl, parent_g_mask, parent_p_mask, pos, abi_sig, records)
+            if word == "fn" {
+                let mut helper = const_fn
+                for rec in records {
+                    if rec.name == "pure" || rec.name == "ghost" { helper = true }
+                }
+                if helper {
+                    let name = gov_text(stream, pos - 1)
+                    let key = if owner == "" { source.pkg + name } else { source.receiver + "." + name }
+                    if owner != "" {
+                        // Inferred receiver: conservatively follow all package
+                        // candidates. Explicitly typed receivers use the owner.
+                        let bucket = source.revision.graph.ensure(source.pkg + "." + name)
+                        bucket.edges.push(key)
+                    }
+                    gov_record_dependency(stream, source, key, subject + gov_cfg_suffix(stream, records),
+                        decl_start, gov_definition_end(stream, pos, false))
+                }
+            }
             if word == "trait" {
                 let (bg, bp, _, _) = gov_extract_effect_masks(stream, records)
                 pos = gov_collect_members(stream, pos, source, scope + gov_cfg_suffix(stream, records), decl_start,
@@ -691,7 +926,22 @@ fn gov_collect_members(stream: SyntaxTokenStream, start_pos: i64, source: GovSou
             let mut p = start + 1
             while p < pos { scope = scope + " " + gov_text(stream, p); p += 1 }
             pos += 1
-            pos = gov_collect_declarations(stream, pos, source, scope + "]::", parent_g_mask, parent_p_mask, owner_is_pub_trait)
+            let mut member = source
+            // Only top-level identifiers can name the target in
+            // impl[T] Box[T] or impl[T] Trait[T] for Box[T].
+            let mut target = ""
+            let mut nesting = 0
+            for j in (start + 1)..(pos - 1) {
+                let token = gov_token(stream, j)
+                if gov_group_open(token) { nesting += 1 }
+                else if gov_group_close(token) { nesting -= 1 }
+                else if nesting == 0 && token == TOK_IDENT {
+                    if gov_text(stream, j) == "for" { target = "" }
+                    else if target == "" { target = gov_text(stream, j) }
+                }
+            }
+            member.receiver = source.imports.get(target) ?? (source.pkg + target)
+            pos = gov_collect_declarations(stream, pos, member, scope + "]::", parent_g_mask, parent_p_mask, owner_is_pub_trait)
             if gov_token(stream, pos) == TOK_RBRACE { pos += 1 }
             return pos
         }
@@ -703,7 +953,7 @@ fn gov_collect_members(stream: SyntaxTokenStream, start_pos: i64, source: GovSou
 }
 
 fn gov_source(text: String, path: String, revision: GovRevision) -> GovSource {
-    let mut source = GovSource { path: path, revision: revision, tests: DomainMap[String, DomainVec[GovTest]].new(),
+    let mut source = GovSource { path: path, pkg: "", receiver: "", signature: 0, imports: DomainMap[String, String].new(), revision: revision, tests: DomainMap[String, DomainVec[GovTest]].new(),
         legacy_contract: false, escapes: GovEscapes { unsafe_count: 0, allow_count: 0 } }
     if text == "" { return source }
     let stream = lex_syntax_source(text, path, 0)
@@ -994,8 +1244,8 @@ struct GovFile { path: String, in_base: bool, in_tree: bool, in_reviewed_diff: b
 
 fn gov_source_changes(base: GovernanceBase, files: DomainVec[GovFile]) -> Result[void, String] {
     let tracked = hps_gov_git(base.root, hps_args(["diff", "--no-ext-diff", "--name-status", "--no-renames",
-        base.revision, "--", "*.kova", "*.kova"]))?
-    let untracked = hps_gov_git(base.root, hps_args(["ls-files", "--others", "--exclude-standard", "--", "*.kova", "*.kova"]))?
+        base.revision, "--", "*.kova", "*.verify.json", "contract.lock", "**/contract.lock"]))?
+    let untracked = hps_gov_git(base.root, hps_args(["ls-files", "--others", "--exclude-standard", "--", "*.kova", "*.verify.json", "contract.lock", "**/contract.lock"]))?
     if tracked.status != 0 || untracked.status != 0 { return Err("cannot list reviewed Kova sources") }
     let pending = DomainSet[String].create()
     defer pending.drop()
@@ -1035,8 +1285,10 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
     let mut ack_ffi_count: i64 = 0
     let added_ffi_syms = DomainVec[String].new()
     defer added_ffi_syms.drop()
-    let baseline = gov_revision()
-    let reviewed = gov_revision()
+    let baseline = gov_revision(SemanticGraph.new())
+    let reviewed = gov_revision(SemanticGraph.new())
+    defer baseline.graph.destroy()
+    defer reviewed.graph.destroy()
     defer gov_revision_destroy(baseline)
     defer gov_revision_destroy(reviewed)
     let mut all_reviewed = true
@@ -1047,6 +1299,17 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
             blob.text
         } else { "" }
         let new_text = if file.in_tree { hps_gov_evidence(host_path_join(base.root, file.path))? } else { "" }
+        if !ends_with(file.path, ".kova") {
+            let old_key = semantic_external(file.path, file.in_base, old_text) catch { "invalid baseline" }
+            let new_key = semantic_external(file.path, file.in_tree, new_text) catch {
+                hps_gov_finding(findings, "E1905", file.path, "invalid verification manifest")
+                continue
+            }
+            if old_key != new_key && !(file.in_reviewed_diff && acknowledge(file.path)) {
+                hps_gov_finding(findings, "E1905", file.path, "changed verification input")
+            }
+            continue
+        }
         if file.path == "mod.kova" || ends_with(file.path, "/mod.kova") {
             let old_ffi = gov_parse_mod_trusted_ffi(old_text)
             let new_ffi = gov_parse_mod_trusted_ffi(new_text)
@@ -1091,6 +1354,8 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
             gov_compare(file.path, before, after, findings)
         }
     }
+    gov_unchanged_specs(base, files, baseline, reviewed)?
+    gov_check_dependencies(baseline, reviewed, findings)
     gov_compare_contracts(baseline, reviewed, findings)
     gov_compare_public_effects(baseline, reviewed, findings)
     if !all_reviewed || !acknowledge("verification:escape-hatches") {

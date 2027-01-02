@@ -561,14 +561,12 @@ fn test_hex_and_base64_as_text_chunked_flush() {
     assert_eq(text_300.len(), 300)
 
     let cases: [3]String = [base_256, text_257, text_300]
-    let mut ci: i64 = 0
-    while ci < 3 {
-        let expected = cases[ci]
+    for expected in cases.as_slice() {
         let hex_encoded = hex_encode(expected)
         match hex_decode(hex_encoded) {
             Ok(bs_hex) => {
                 assert_eq(bs_hex.len(), expected.len())
-                assert_eq(bs_hex.as_text(), Some(expected))
+                assert_eq(bs_hex.as_text() ?? { assert(false); "" }, expected)
             },
             Err(_) => { assert_msg(false, "hex_decode failed on >=256B payload") },
         }
@@ -577,11 +575,10 @@ fn test_hex_and_base64_as_text_chunked_flush() {
         match base64_decode(b64_encoded) {
             Ok(bs_b64) => {
                 assert_eq(bs_b64.len(), expected.len())
-                assert_eq(bs_b64.as_text(), Some(expected))
+                assert_eq(bs_b64.as_text() ?? { assert(false); "" }, expected)
             },
             Err(_) => { assert_msg(false, "base64_decode failed on >=256B payload") },
         }
-        ci += 1
     }
 }
 
@@ -719,4 +716,82 @@ fn test_scoped_arena_large_encoding_and_url_codecs() {
         return 1
     })
     assert_eq(checked, 1)
+}
+
+
+@test("W31-F2: percent_decode, query_unescape, and QueryParams.parse reject literal NUL in SSO and heap paths")
+fn test_w31_url_literal_nul_rejected() {
+    // SSO <= 23B (base == 0) across all three decode paths: fast path, prefix copy, main loop else.
+    let sso_fast = "abc\0def"
+    let sso_prefix = "abc\0%20def"
+    let sso_tail = "%20abc\0def"
+    assert(sso_fast.len() <= 23)
+    assert(sso_prefix.len() <= 23)
+    assert(sso_tail.len() <= 23)
+
+    match percent_decode(sso_fast) {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for SSO fast-path literal NUL") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+    match percent_decode(sso_prefix) {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for SSO prefix literal NUL") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+    match percent_decode(sso_tail) {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for SSO tail literal NUL") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+    match query_unescape(sso_fast) {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for query_unescape SSO fast-path literal NUL") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+    match query_unescape("abc\0+def") {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for query_unescape SSO prefix literal NUL") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+    match query_unescape("+abc\0def") {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for query_unescape SSO tail literal NUL") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+
+    // Heap > 23B (base != 0) across all three decode paths.
+    let heap_fast = "0123456789abcdef\0ghijklmnop"
+    let heap_prefix = "0123456789abcdef\0%20ghijklmnop"
+    let heap_tail = "%200123456789abcdef\0ghijklmnop"
+    assert(heap_fast.len() > 23)
+    assert(heap_prefix.len() > 23)
+    assert(heap_tail.len() > 23)
+
+    match percent_decode(heap_fast) {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for heap fast-path literal NUL") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+    match percent_decode(heap_prefix) {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for heap prefix literal NUL") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+    match percent_decode(heap_tail) {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for heap tail literal NUL") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+
+    // QueryParams.parse must reject literal NUL in both value and key.
+    match QueryParams.parse("k=a\0b") {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for QueryParams literal NUL in value") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+    match QueryParams.parse("a\0b=1") {
+        Ok(_) => { assert_msg(false, "expected InvalidPercentEncoding for QueryParams literal NUL in key") },
+        Err(e) => { assert_eq(e, UrlErr.InvalidPercentEncoding) },
+    }
+
+    // Control: valid unescaped and escaped inputs still decode cleanly.
+    match percent_decode("hello-world-0123456789abcdef") {
+        Ok(v) => { assert_eq(v, "hello-world-0123456789abcdef") },
+        Err(_) => { assert_msg(false, "expected valid heap fast-path decode") },
+    }
+    match query_unescape("hello+world+%E7%8C%AB") {
+        Ok(v) => { assert_eq(v, "hello world 猫") },
+        Err(_) => { assert_msg(false, "expected valid query_unescape decode") },
+    }
 }

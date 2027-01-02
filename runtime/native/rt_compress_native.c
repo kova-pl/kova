@@ -1,4 +1,5 @@
 #include "rt_compress_native.h"
+#include "rt_memops_simd.h"
 #if !defined(__wasm__) && defined(KOVA_HAS_NATIVE_COMPRESS) && KOVA_HAS_NATIVE_COMPRESS
 #include "kova_compress_abi.h"
 #endif
@@ -182,7 +183,7 @@ static int32_t keel_cbuf_append(keel_cbuf_t* buf, const uint8_t* src, size_t n) 
         buf->data = grown;
         buf->cap = next_cap;
     }
-    memcpy(buf->data + buf->len, src, n);
+    keel_rt_memcpy_fast(buf->data + buf->len, src, n);
     buf->len = needed;
     return KEEL_COMPRESS_OK;
 }
@@ -220,7 +221,7 @@ void keel_rt_compress_free(uint8_t* ptr) {
 void keel_rt_compress_copy_to_offset(
     uint8_t* dst, size_t dst_offset, const uint8_t* src, size_t len) {
     if (len == 0 || !dst || !src) return;
-    memcpy(dst + dst_offset, src, len);
+    keel_rt_memcpy_fast(dst + dst_offset, src, len);
 }
 
 #if defined(KOVA_HAS_NATIVE_COMPRESS) && KOVA_HAS_NATIVE_COMPRESS

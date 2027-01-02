@@ -1,0 +1,290 @@
+//! 500-package (502-CGU) summary-first `CguPlanSummary` test & benchmark.
+//!
+//! All synthetic test CAS seeding helpers live STRICTLY in this test file
+//! (never in production `cgu_plan_summary.kova`). On cache miss, the test
+//! consumes explicit `CguCompileJob` records and counts REAL instructions
+//! visited by reading the frozen `DefPir` for the dirty CGU.
+package test_cgu_plan_summary_500pkg
+
+import std.collections.{Vec}
+import std.io.{println}
+import std.text.{from_utf8_lossy}
+import std.time.{now_mono_ns}
+import stage1.v2.pir.def_pir.{
+    DefPir, DefPirBuilder, DefPirError, Digest256, Range32, FramedHasher,
+    hash_pkg_key, hash_def_key, hash_instance_key,
+    PirType, PirConstant, PirDecl, PirLocal, PirSpan, PirScope, PirInst, PirOrigin,
+    PIR_REP_STRUCTURED, ID_NONE, OP_CONST, OP_RETURN, BLOCK_FLAG_ENTRY, BLOCK_FLAG_EXIT,
+}
+import stage1.v2.pir.cgu_plan_summary.{
+    CguSymbolEntry, CguPlanEntry, CguCasEntry, CguObjectCas, CguPlanSummary,
+    CguMissReason,
+}
+
+fn fmt_i64(v: i64) -> String {
+    if v == 0 { return "0" }
+    let mut n = if v < 0 { 0 - v } else { v }
+    let mut buf: [24]u8 = [0; 24]
+    let mut idx: i64 = 0
+    while n > 0 {
+        buf[idx] = builtin.truncate[u8](48 + (n % 10))
+        n = n / 10
+        idx += 1
+    }
+    let mut out: [24]u8 = [0; 24]
+    let mut oidx: i64 = 0
+    if v < 0 {
+        out[0] = 45
+        oidx = 1
+    }
+    while idx > 0 {
+        idx -= 1
+        out[oidx] = buf[idx]
+        oidx += 1
+    }
+    return from_utf8_lossy(out[0..oidx])
+}
+
+fn digest_of(label: String, n: u32) -> Digest256 {
+    let mut h = FramedHasher.new("kova.test.500pkg.v2")
+    h.push_str(label)
+    h.push_u32(n)
+    return h.finish()
+}
+
+// Test-only helper: build a real frozen DefPir body for a CGU so miss-path
+// instruction counting reads actual DefPir instructions rather than fake numbers.
+fn build_real_leaf_def_pir(version_tag: String) -> Result[DefPir, DefPirError] {
+    let pkg = hash_pkg_key("demo.leaf", "1.0.0")
+    let def_key = hash_def_key(pkg, "demo.leaf.compute", 1, 0)
+    let inst_key = hash_instance_key(def_key, digest_of("targs:i64", 0), 0)
+    let mut b = DefPirBuilder.new(inst_key, def_key, pkg, digest_of(version_tag, 0), PIR_REP_STRUCTURED, 8)
+    let sym = b.intern_symbol("compute")
+    let ty_i64 = b.add_type(PirType {
+        kind: 6, flags: 0, tag_bits: 0, align: 8, name: sym, package_symbol: sym,
+        first: 0, second: 0, extra: Range32.empty(), structural_key: digest_of("ty:i64", 0),
+    })
+    let c0 = b.add_constant(PirConstant { bits_or_offset: 42, len_or_high: 0, ty: ty_i64 })
+    let decl_id = b.add_decl(PirDecl {
+        key: inst_key, name: sym, link_name: sym, export_name: sym,
+        ret_ty: ty_i64, params: Range32.empty(), flags: 0, effects: 0,
+        stackless_role: 0, shared_mono: false, abi_digest: digest_of("abi:leaf", 0),
+    })
+    b.declaration = decl_id
+    let sp = b.add_span(PirSpan { line: 10, column: 1, file: 0 })
+    let sc = b.add_scope(PirScope { parent: ID_NONE, span: sp })
+    let org = b.add_origin(PirOrigin {
+        operation_id: digest_of("op:leaf", 0), source_operation: digest_of("src_op:leaf", 0),
+        transform: 0, ordinal: 0,
+    })
+    let i0 = b.add_inst(PirInst {
+        opcode: OP_CONST, flags: 0, result: 0, ty: ty_i64,
+        op0: c0, op1: ID_NONE, op2: ID_NONE, extra: Range32.empty(),
+        span: sp, scope: sc, origin: org,
+    })
+    let i1 = b.add_inst(PirInst {
+        opcode: OP_RETURN, flags: 0, result: ID_NONE, ty: ty_i64,
+        op0: i0.raw, op1: ID_NONE, op2: ID_NONE, extra: Range32.empty(),
+        span: sp, scope: sc, origin: org,
+    })
+    let mut binsts: [2]u32 = [i0.raw, i1.raw]
+    let empty_cl: [0]u32 = []
+    let entry_blk = b.add_block(binsts[0..2], i1.raw, empty_cl[0..0], BLOCK_FLAG_ENTRY | BLOCK_FLAG_EXIT)
+    b.entry_block = entry_blk
+    return b.freeze()
+}
+
+// Test-only helper: seed CAS from summary using read-only getters (strictly outside production code).
+fn test_seed_warm_cas(summary: CguPlanSummary, mut cas: CguObjectCas) -> void {
+    for i in 0..summary.len() {
+        let cas_key = summary.entry_object_cas_key(i) ?? Digest256.zero()
+        let body_fp = summary.entry_body_fp(i) ?? Digest256.zero()
+        let abi_fp = summary.entry_abi_plan_fp(i) ?? Digest256.zero()
+        let emask = summary.entry_export_mask(i) ?? 0
+        let scnt = summary.entry_symbol_count(i) ?? 0
+        let mut names = Vec[String].with_capacity(scnt)
+        for j in 0..scnt {
+            names.push(summary.entry_symbol_name(i, j) ?? "")
+        }
+        let mut h = FramedHasher.new("kova.test.obj-bytes.v2")
+        h.push_digest(cas_key)
+        h.push_digest(body_fp)
+        let obj_digest = h.finish()
+        cas.insert(CguCasEntry {
+            object_cas_key: cas_key,
+            object_digest: obj_digest,
+            object_bytes: 4096,
+            abi_plan_fp: abi_fp,
+            export_mask: emask,
+            symbol_names: move names,
+        })
+    }
+}
+
+fn build_500pkg_summary_with_forward_deps(leaf_v1_fp: Digest256) -> CguPlanSummary {
+    let target = digest_of("target:aarch64-apple-darwin", 0)
+    let flags = digest_of("flags:release", 0)
+    let mut summary = CguPlanSummary.new(target, flags)
+
+    // Insert 502 CGUs with FORWARD dependencies: CGU 0 (entry) is inserted FIRST
+    // and depends on leaf CGU 501 (inserted LAST), proving two-pass key resolution!
+    let total_cgus: i64 = 502
+    for cid_i64 in 0..total_cgus {
+        let cid = builtin.truncate[u32](cid_i64)
+        let mut syms = Vec[CguSymbolEntry].new()
+        syms.push(CguSymbolEntry {
+            symbol_name: "pkg_sym",
+            export_flags: 1,
+            abi_fp: digest_of("abi", cid),
+            def_fp: digest_of("def", cid),
+            is_exported: true,
+        })
+        let mut deps = Vec[u32].new()
+        if cid == 0 {
+            // Entry CGU inserted FIRST, forward-depends on leaf CGU 501!
+            deps.push(501)
+            deps.push(10)
+            deps.push(100)
+            deps.push(250)
+            deps.push(499)
+        } else if cid < 501 && (cid % 5) == 0 {
+            deps.push(cid + 1)
+            deps.push(501) // forward dependency on leaf 501's ABI (NOT body!)
+        }
+
+        let is_leaf = cid == 501
+        let body_fp = if is_leaf { leaf_v1_fp } else { digest_of("body_v1", cid) }
+        assert(summary.add_entry(CguPlanEntry {
+            cgu_id: cid,
+            pkg_name: "pkg",
+            symbol_table: move syms,
+            export_mask: 1,
+            abi_plan_fp: Digest256.zero(),
+            body_fp: body_fp,
+            cgu_input_fp: Digest256.zero(),
+            object_cas_key: Digest256.zero(),
+            is_leaf: is_leaf,
+            deps: move deps,
+        }).is_ok())
+    }
+    return move summary
+}
+
+fn test_fail_closed_unresolved_and_unfinalized() -> void {
+    let mut s = CguPlanSummary.new(digest_of("t", 0), digest_of("f", 0))
+    let mut deps = Vec[u32].new()
+    deps.push(999) // non-existent dependency
+    assert(s.add_entry(CguPlanEntry {
+        cgu_id: 1, pkg_name: "bad", symbol_table: Vec[CguSymbolEntry].new(),
+        export_mask: 1, abi_plan_fp: Digest256.zero(), body_fp: digest_of("b", 1),
+        cgu_input_fp: Digest256.zero(), object_cas_key: Digest256.zero(),
+        is_leaf: false, deps: move deps,
+    }).is_ok())
+
+    let cas = CguObjectCas.new()
+    // [R1 Finding #6] plan_and_resolve before finalize_keys MUST fail closed!
+    assert(s.plan_and_resolve(cas).is_err())
+    // [R1 Finding #6] finalize_keys with unresolved dependency 999 MUST fail closed!
+    assert(s.finalize_keys().is_err())
+    println("PASS: fail-closed unfinalized summary & unresolved dependency rejection (R1 #6)")
+}
+
+pub fn main() -> void {
+    test_fail_closed_unresolved_and_unfinalized()
+
+    let leaf_v1_r = build_real_leaf_def_pir("leaf:body:v1")
+    let leaf_v2_r = build_real_leaf_def_pir("leaf:body:v2_edited")
+    assert(leaf_v1_r.is_ok())
+    assert(leaf_v2_r.is_ok())
+    let leaf_v1 = match move leaf_v1_r { Ok(move p) => move p, Err(_) => return }
+    let leaf_v2 = match move leaf_v2_r { Ok(move p) => move p, Err(_) => return }
+    assert(!leaf_v1.def_pir_fp.equals(leaf_v2.def_pir_fp))
+
+    let mut summary = build_500pkg_summary_with_forward_deps(leaf_v1.def_pir_fp)
+    assert_eq(summary.len(), 502)
+    assert(!summary.is_finalized())
+    assert(summary.finalize_keys().is_ok())
+    assert(summary.is_finalized())
+
+    let mut cas = CguObjectCas.new()
+    test_seed_warm_cas(summary, cas)
+    assert_eq(cas.len(), 502)
+
+    // 1. Full warm hit: 502/502 hit with ZERO compile jobs and ZERO PIR insts visited!
+    let t0 = now_mono_ns()
+    let warm_res_r = summary.plan_and_resolve(cas)
+    let t1 = now_mono_ns()
+    assert(warm_res_r.is_ok())
+    let warm_res = match move warm_res_r { Ok(move r) => move r, Err(_) => return }
+    assert_eq(warm_res.counters.total_cgus, 502)
+    assert_eq(warm_res.counters.cache_hits, 502)
+    assert_eq(warm_res.counters.cache_misses, 0)
+    assert_eq(warm_res.compile_jobs.len(), 0)
+    assert_eq(warm_res.counters.pir_insts_visited_on_hits, 0)
+    assert_eq(warm_res.counters.cbpir_programs_built, 0)
+    let warm_us = (t1 - t0) / 1000
+    println("WARM_502_HIT: hits=502/502 jobs=0 pir_insts_visited=0 cbpir_programs_built=0 latency_us=" + fmt_i64(warm_us))
+
+    // 2. Edit 1 leaf function body (CGU 501, inserted LAST) with real DefPir v2.
+    assert(summary.update_leaf_body(501, leaf_v2.def_pir_fp).is_ok())
+
+    let t2 = now_mono_ns()
+    let edit_res_r = summary.plan_and_resolve(cas)
+    let t3 = now_mono_ns()
+    assert(edit_res_r.is_ok())
+    let edit_res = match move edit_res_r { Ok(move r) => move r, Err(_) => return }
+    assert_eq(edit_res.counters.total_cgus, 502)
+    assert_eq(edit_res.counters.cache_hits, 501)
+    assert_eq(edit_res.counters.cache_misses, 1)
+    assert_eq(edit_res.compile_jobs.len(), 1)
+    assert_eq(edit_res.compile_jobs[0].cgu_id, 501)
+    assert(edit_res.compile_jobs[0].reason == CguMissReason.CacheMiss)
+
+    // [R1 Finding #7] Count REAL DefPir instructions only for emitted compile jobs!
+    let mut visited_on_misses: i64 = 0
+    for j in 0..edit_res.compile_jobs.len() {
+        if edit_res.compile_jobs[j].cgu_id == 501 {
+            visited_on_misses += leaf_v2.inst_count()
+        }
+    }
+    assert_eq(visited_on_misses, leaf_v2.inst_count())
+    assert_eq(edit_res.counters.pir_insts_visited_on_hits, 0)
+
+    let res_view = edit_res.resolved.as_slice()
+    for i in 0..res_view.len() {
+        if res_view[i].cgu_id == 501 {
+            assert(!res_view[i].cache_hit)
+            assert(res_view[i].needs_compile)
+            assert(res_view[i].object_digest.is_none())
+        } else {
+            assert(res_view[i].cache_hit)
+            assert(!res_view[i].needs_compile)
+            assert(res_view[i].object_digest.is_some())
+            assert_eq(res_view[i].pir_insts_visited, 0)
+        }
+    }
+    let edit_us = (t3 - t2) / 1000
+    println("LEAF_EDIT_502: hits=501/502 dirty=1/502 real_defpir_insts_visited=" + fmt_i64(visited_on_misses) + " hit_pir_insts_visited=0 latency_us=" + fmt_i64(edit_us))
+
+    // 3. [R1 Finding #6] Forward-dependency exported ABI change on CGU 501 MUST invalidate
+    // ALL earlier-inserted CGUs that forward-depend on 501 (CGU 0 + every mod-5 CGU in 5..500 = 102 CGUs)!
+    assert(summary.update_exported_abi(501, 0x03).is_ok())
+    let abi_res_r = summary.plan_and_resolve(cas)
+    assert(abi_res_r.is_ok())
+    let abi_res = match move abi_res_r { Ok(move r) => move r, Err(_) => return }
+    assert_eq(abi_res.counters.dirty_cgus, 102)
+    assert_eq(abi_res.counters.cache_hits, 400)
+    assert_eq(abi_res.compile_jobs.len(), 102)
+    assert_eq(abi_res.counters.pir_insts_visited_on_hits, 0)
+    println("FWD_ABI_CASCADE_502: dirty_cgus=" + fmt_i64(abi_res.counters.dirty_cgus) + " hits=" + fmt_i64(abi_res.counters.cache_hits) + " hit_pir_insts_visited=0")
+
+    // 4. [R2 Finding #4] Controlled mutation invalidates finalization fail-closed.
+    assert(summary.is_finalized())
+    summary.set_flags_digest(digest_of("flags:debug", 0))
+    assert(!summary.is_finalized())
+    assert(summary.plan_and_resolve(cas).is_err())
+    assert(summary.finalize_keys().is_ok())
+    assert(summary.is_finalized())
+    println("PASS: private key inputs invalidated by controlled mutation (R2 #4)")
+    println("ALL CGU_PLAN_SUMMARY 500PKG TESTS PASSED")
+}

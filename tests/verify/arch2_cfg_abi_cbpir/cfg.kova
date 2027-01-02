@@ -1,0 +1,36 @@
+package arch2_cfg
+
+import stage1.hir.cfg_place_state.{
+    LIVE, MOVED, DEAD, PARTIAL, OWN_ALIVE, OWN_MOVED, OWN_MAYBE_MOVED,
+    PlaceFlow, Transfer, Terminator, flow_join, flow_exit, loop_header, loop_exit,
+    loop_edge, own_join, place_join, place_transfer, place_can_apply
+}
+
+@test("loop exits preserve the zero-trip edge and exclude breaks from backedges")
+fn test_edges() {
+    let initial = PlaceFlow { next: LIVE }
+    let a = flow_exit(initial, Terminator.Continue)
+    let b = flow_exit(PlaceFlow { next: MOVED }, Terminator.Break)
+    let both = flow_join(a, b)
+    assert_eq(loop_header(LIVE, both), LIVE)
+    assert_eq(loop_exit(LIVE, both), LIVE | MOVED)
+    assert_eq(loop_edge(1, Terminator.Break, 2, 3).target, 3)
+    assert_eq(loop_edge(1, Terminator.Continue, 2, 3).target, 2)
+    assert_eq(flow_exit(initial, Terminator.Return).exits, LIVE)
+    assert_eq(flow_exit(initial, Terminator.Unwind).errors, LIVE)
+    assert_eq(own_join(OWN_ALIVE, OWN_MOVED), OWN_MAYBE_MOVED)
+}
+
+@test("loans, moves, dead storage and guard generations")
+fn test_transfers() {
+    let loan = place_transfer(LIVE, Transfer.Share)
+    assert(!place_can_apply(loan, Transfer.Move))
+    assert(!place_can_apply(place_join(loan, LIVE), Transfer.BorrowMut))
+    assert_eq(place_transfer(loan, Transfer.Release), LIVE)
+    assert_eq(place_transfer(LIVE, Transfer.MoveField), PARTIAL)
+    let dead = place_transfer(MOVED, Transfer.EndStorage)
+    assert(!place_can_apply(dead, Transfer.EndStorage))
+    let cleared = place_transfer(dead, Transfer.Disarm)
+    assert_eq(place_transfer(cleared, Transfer.Arm), DEAD)
+    assert_eq(place_transfer(place_transfer(cleared, Transfer.Replace), Transfer.Arm), LIVE)
+}

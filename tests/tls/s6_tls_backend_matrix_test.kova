@@ -1,0 +1,420 @@
+//! S6 Verification Gate: `std.tls` & `std.tls.sansio` backend availability matrix.
+//!
+//! Verified end-to-end trace (std/tls -> runtime/native/rt_tls*.c):
+//!
+//! | Platform / Build Mode                    | `std.tls` (transport, `rt_tls_dyn.c`)                               | `std.tls.sansio` (`rt_tls_sansio.c`)                                  | Native OS TLS? |
+//! |------------------------------------------|----------------------------------------------------------------------|-----------------------------------------------------------------------|----------------|
+//! | macOS (default dynamic)                  | OpenSSL 3 (`libcrypto.3.dylib`/`libssl.3.dylib` then unversioned)   | OpenSSL 3, then OpenSSL 4 (`openssl@4`), then unversioned `.dylib`    | NO (note: `Security.framework` in `rt_tls_os_roots.c` loads root anchors only, Sans-I/O only) |
+//! | Linux / POSIX (default dynamic)          | OpenSSL 3 (`libcrypto.so.3`/`libssl.so.3`)                          | OpenSSL 3 (`libcrypto.so.3`/`libssl.so.3`)                            | NO |
+//! | Windows (default dynamic, non-static)    | **Schannel** by default (client-only, NO mTLS, NO server TLS);       | **Schannel** by default (`backend_name() == "schannel"`, client-only, | YES (client-only, no mTLS, no server) |
+//! |                                          | `KEEL_TLS_PROVIDER=openssl` forces dynamic OpenSSL 3 (no fallback)   | NO mTLS, NO server TLS); `KEEL_TLS_PROVIDER=openssl` forces OpenSSL 3 | |
+//! | Static OpenSSL (`KEEL_TLS_STATIC_OPENSSL`)| Static OpenSSL 3+ (no Schannel)                                     | Static OpenSSL 3+ (`backend_name() == "openssl3"`, no Schannel)       | NO |
+//! | Static AWS-LC (`KEEL_TLS_STATIC_AWS_LC`) | Static AWS-LC (no Schannel)                                          | Static AWS-LC (`backend_name() == "aws-lc"`, no Schannel)             | NO |
+//! | `KEEL_TLS_DISABLE=1` (any platform)      | Unavailable (`backend_available() == false`, err `-1`)              | Unavailable (`backend_available() == false`, `backend_name() == "none"`) | NO |
+//! | `rustls`                                 | Not implemented (comments only in `rt_tls_sansio.h`)                 | Not implemented (comments only in `rt_tls_sansio.h`)                  | NO |
+//!
+//! Additional verified gaps (do not overclaim in 0.5.2 release notes):
+//! - `rt_tls_schannel.c` IS compiled in CMake (`KovaRuntimeTargets.cmake:331`,
+//!   `KovaBootstrapSources.cmake:275`) and IS reachable on Windows non-static builds,
+//!   but server contexts and client-cert mTLS return `KEEL_TLS_SANSIO_ERR_CONFIG`
+//!   (`BadConfig`). On non-Windows hosts `rt_tls_schannel.c` compiles as stubs
+//!   returning `0` / `"none"` / `KEEL_TLS_SANSIO_ERR_UNAVAILABLE`.
+//! - `rt_tls_os_roots.c` (`Security.framework` on macOS, `crypt32.dll` on Windows)
+//!   is called ONLY by `rt_tls_sansio.c:574`; `rt_tls_dyn.c` has its own Windows
+//!   ROOT loader and uses OpenSSL default paths on macOS/Linux.
+//! - `std.tls.sansio.backend_name()` doc comment omits `"schannel"` as a possible
+//!   Windows return value.
+//!
+//! Strict gate env controls:
+//! - `KEEL_TLS_DISABLE=1`: asserts both backends report unavailable (`BackendUnavailable`).
+//! - `KEEL_TLS_EXPECT_BACKEND=openssl|openssl3|aws-lc|schannel|none`: fails loudly on mismatch.
+//! - `KEEL_TLS_PROVIDER=openssl`: fails loudly if OpenSSL fails to load (no silent skip).
+//! - On Windows Schannel (client-only): pass `KEEL_TLS_TEST_INVALID_HOST` +
+//!   `KEEL_TLS_TEST_INVALID_PORT` (and optionally `KEEL_TLS_TEST_VALID_HOST`,
+//!   `KEEL_TLS_TEST_VALID_PORT`, `KEEL_TLS_TEST_VALID_CA`) to exercise real
+//!   loopback peer-certificate verification (see `tests/tls/test_s6_schannel_loopback.py`).
+//!   Without those env vars, the test fails loudly rather than silently skipping
+//!   Schannel cert rejection (opt out only with `KEEL_TLS_SKIP_SCHANNEL_LOOPBACK=1`).
+
+package s6_tls_backend_matrix_test
+
+import std.net.{TcpStream}
+import std.process.{env_or}
+import std.text.{parse_i64}
+import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream}
+import std.tls
+import std.tls.sansio.{
+    SansIoTlsClientConfig,
+    SansIoTlsErr,
+    SansIoTlsServerConfig,
+    SansIoTlsSession,
+    SansIoTlsVersion,
+}
+import std.tls.sansio
+
+fn ca_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBNjCB3aADAgECAhRNNXhd8G0GjH0Hr7XopbMP/dLpgzAKBggqhkjOPQQDAjAQ\n" +
+        "MQ4wDAYDVQQDDAVNMzBDQTAgFw0wMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAw\n" +
+        "MFowEDEOMAwGA1UEAwwFTTMwQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARq\n" +
+        "KlkErryHxXLQQwVewyBXsSV0f5QFrIREUfaQTbCNtda+/dI2maYuCmidjP+knivS\n" +
+        "bkEwG/VqvxPEK7a4h2mJoxMwETAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMC\n" +
+        "A0gAMEUCIGGFk8RpQwPbbNH3IpnRQvabHaQqTx6P8I32ItNZ5ZJoAiEA0gSYPnas\n" +
+        "E9Y1wj8yKsqYTQ30x/8tBALXQ1vQqZZMW/k=\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn valid_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBczCCARmgAwIBAgIUEAWdTL6ca8SZeOs5/YZqZsnTRXwwCgYIKoZIzj0EAwIw\n" +
+        "EDEOMAwGA1UEAwwFTTMwQ0EwIBcNMDEwMTAxMDAwMDAwWhgPMjExOTAxMDEwMDAw\n" +
+        "MDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEH\n" +
+        "A0IABDXM8xpARkdwEfeFOmHnOM/MxYf68KYnblfmvga9s6kSUpegCTbi4pvcHsCx\n" +
+        "6TRgY9p13lBQWqRRYm8V4zXYAHSjSzBJMAwGA1UdEwEB/wQCMAAwGgYDVR0RBBMw\n" +
+        "EYIJbG9jYWxob3N0hwR/AAABMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcD\n" +
+        "AjAKBggqhkjOPQQDAgNIADBFAiEAigN1pX58eLfSFRxrIO17UP1ACvB4qJW20/UG\n" +
+        "/GnmfF8CIHO4JmysS6GYJmSl/5EXr/ahwKuobwpoZVzZIr60/HQi\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn expired_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBcjCCARegAwIBAgIUfXOL2aLyrt984VMSpNN+Hfwo5NAwCgYIKoZIzj0EAwIw\n" +
+        "EDEOMAwGA1UEAwwFTTMwQ0EwHhcNMDEwMTAxMDAwMDAwWhcNMDIwMTAxMDAwMDAw\n" +
+        "WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\n" +
+        "AAQ1zPMaQEZHcBH3hTph5zjPzMWH+vCmJ25X5r4GvbOpElKXoAk24uKb3B7Asek0\n" +
+        "YGPadd5QUFqkUWJvFeM12AB0o0swSTAMBgNVHRMBAf8EAjAAMBoGA1UdEQQTMBGC\n" +
+        "CWxvY2FsaG9zdIcEfwAAATAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIw\n" +
+        "CgYIKoZIzj0EAwIDSQAwRgIhAPKArnnoKRJiCsTC1g3/67YXVU+sd2W0f/h3RMXH\n" +
+        "hCVSAiEAo+dJaU+LJiJXGc5HakwvgRgQbiL28wH83RTWZg+z9Ik=\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn peer_key() -> String {
+    return "-----BEGIN PRIVATE KEY-----\n" +
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgsMPvujVCtu4U4Oc0\n" +
+        "T7pl7pORNd9oRN/1tQVGrewdVSmhRANCAAQ1zPMaQEZHcBH3hTph5zjPzMWH+vCm\n" +
+        "J25X5r4GvbOpElKXoAk24uKb3B7Asek0YGPadd5QUFqkUWJvFeM12AB0\n" +
+        "-----END PRIVATE KEY-----\n"
+}
+
+fn pump_bytes(mut from: SansIoTlsSession, mut to: SansIoTlsSession) -> Result[i64, SansIoTlsErr] {
+    let wire = from.drain_ciphertext()?
+    defer wire.drop()
+    if wire.is_empty() { return Ok(0) }
+    return to.feed_ciphertext(wire.as_slice())
+}
+
+fn drive_handshake(mut client: SansIoTlsSession, mut server: SansIoTlsSession) -> Result[void, SansIoTlsErr] {
+    let mut rounds = 0
+    while rounds < 32 {
+        if !client.is_handshake_complete() {
+            let _ = client.step_handshake()?
+        }
+        let _ = pump_bytes(mut client, mut server)?
+        if !server.is_handshake_complete() {
+            let _ = server.step_handshake()?
+        }
+        let _ = pump_bytes(mut server, mut client)?
+        if client.is_handshake_complete() && server.is_handshake_complete() {
+            return Ok(void)
+        }
+        rounds += 1
+    }
+    return Err(SansIoTlsErr.HandshakeFailed)
+}
+
+fn tls_disabled_by_env() -> bool {
+    return env_or("KEEL_TLS_DISABLE", "") == "1"
+}
+
+fn is_tls_unavailable(err: TlsErr) -> bool {
+    return match err { TlsErr.BackendUnavailable => true, _ => false }
+}
+
+fn is_tls_bad_config(err: TlsErr) -> bool {
+    return match err { TlsErr.BadConfig => true, _ => false }
+}
+
+fn is_tls_verification_failed(err: TlsErr) -> bool {
+    return match err { TlsErr.VerificationFailed => true, _ => false }
+}
+
+fn is_sansio_unavailable(err: SansIoTlsErr) -> bool {
+    return match err { SansIoTlsErr.BackendUnavailable => true, _ => false }
+}
+
+fn is_sansio_bad_config(err: SansIoTlsErr) -> bool {
+    return match err { SansIoTlsErr.BadConfig => true, _ => false }
+}
+
+fn is_sansio_verification_failed(err: SansIoTlsErr) -> bool {
+    return match err { SansIoTlsErr.VerificationFailed => true, _ => false }
+}
+
+fn expect_unavailable(transport_ok: bool, sansio_ok: bool, bname: String) {
+    assert_msg(!transport_ok, "expected transport TLS backend unavailable")
+    assert_msg(!sansio_ok, "expected Sans-IO TLS backend unavailable")
+    assert_eq(bname, "none")
+    match TlsServerConfig.new("/nonexistent-cert.pem", "/nonexistent-key.pem").prepare() {
+        Ok(cfg) => { cfg.destroy(); assert(false) },
+        Err(err) => assert(is_tls_unavailable(err)),
+    }
+    match TlsClientConfig.new("localhost").with_ca("/nonexistent-ca.pem").prepare() {
+        Ok(cfg) => { cfg.destroy(); assert(false) },
+        Err(err) => assert(is_tls_unavailable(err)),
+    }
+    let empty = ""
+    match SansIoTlsClientConfig.from_pem(empty.as_bytes(), SansIoTlsVersion.Tls13, empty.as_bytes(), true) {
+        Ok(_) => assert(false),
+        Err(err) => assert(is_sansio_unavailable(err)),
+    }
+}
+
+fn parse_port(raw: String) -> Option[u16] {
+    let Some(val) = parse_i64(raw) else { return None }
+    if val <= 0 || val > 65535 { return None }
+    return Some(builtin.truncate[u16](val))
+}
+
+fn assert_expected_backend(transport_ok: bool, sansio_ok: bool, bname: String) {
+    assert(bname == "openssl3" || bname == "aws-lc" || bname == "schannel" || bname == "none")
+
+    let expect = env_or("KEEL_TLS_EXPECT_BACKEND", "")
+    let requested = env_or("KEEL_TLS_PROVIDER", "")
+
+    if tls_disabled_by_env() {
+        expect_unavailable(transport_ok, sansio_ok, bname)
+        return
+    }
+
+    // Never silently pass when a live backend was expected to initialize.
+    assert_msg(transport_ok, "transport TLS backend failed to initialize without KEEL_TLS_DISABLE=1")
+    assert_msg(sansio_ok, "Sans-IO TLS backend failed to initialize without KEEL_TLS_DISABLE=1")
+    assert_msg(bname != "none", "TLS backend reported \"none\" without KEEL_TLS_DISABLE=1")
+
+    // Validate KEEL_TLS_PROVIDER and KEEL_TLS_EXPECT_BACKEND independently so
+    // neither shadows a conflicting expectation.
+    if requested == "openssl" {
+        assert_msg(
+            bname == "openssl3" || bname == "aws-lc",
+            "KEEL_TLS_PROVIDER=openssl expected OpenSSL/AWS-LC TLS backend, got: " + bname,
+        )
+    }
+    if expect == "openssl" {
+        assert_msg(
+            bname == "openssl3" || bname == "aws-lc",
+            "expected OpenSSL/AWS-LC TLS backend, got: " + bname,
+        )
+    } else if expect != "" {
+        assert_msg(bname == expect, "expected TLS backend \"" + expect + "\", got: " + bname)
+    }
+}
+
+fn verify_loopback_peer_cert(label: String, require_env: bool) -> bool {
+    let invalid_host = env_or("KEEL_TLS_TEST_INVALID_HOST", "")
+    let invalid_port_raw = env_or("KEEL_TLS_TEST_INVALID_PORT", "")
+    let valid_host = env_or("KEEL_TLS_TEST_VALID_HOST", "")
+    let valid_port_raw = env_or("KEEL_TLS_TEST_VALID_PORT", "")
+    let valid_ca = env_or("KEEL_TLS_TEST_VALID_CA", "")
+
+    let any_set = invalid_host != "" || invalid_port_raw != "" ||
+        valid_host != "" || valid_port_raw != "" || valid_ca != ""
+    let all_set = invalid_host != "" && invalid_port_raw != "" &&
+        valid_host != "" && valid_port_raw != "" && valid_ca != ""
+
+    if !any_set {
+        if !require_env || env_or("KEEL_TLS_SKIP_SCHANNEL_LOOPBACK", "") == "1" {
+            return false
+        }
+        assert_msg(
+            false,
+            label + " peer-certificate verification requires KEEL_TLS_TEST_INVALID_HOST, KEEL_TLS_TEST_INVALID_PORT, KEEL_TLS_TEST_VALID_HOST, KEEL_TLS_TEST_VALID_PORT, and KEEL_TLS_TEST_VALID_CA (run via tests/tls/test_s6_schannel_loopback.py or set KEEL_TLS_SKIP_SCHANNEL_LOOPBACK=1)",
+        )
+        return false
+    }
+    if !all_set {
+        assert_msg(
+            false,
+            "partial loopback TLS env vars set; provide all of KEEL_TLS_TEST_INVALID_HOST, KEEL_TLS_TEST_INVALID_PORT, KEEL_TLS_TEST_VALID_HOST, KEEL_TLS_TEST_VALID_PORT, and KEEL_TLS_TEST_VALID_CA",
+        )
+        return false
+    }
+
+    let Some(invalid_port) = parse_port(invalid_port_raw) else {
+        assert_msg(false, "invalid KEEL_TLS_TEST_INVALID_PORT value: " + invalid_port_raw)
+        return false
+    }
+    let Some(valid_port) = parse_port(valid_port_raw) else {
+        assert_msg(false, "invalid KEEL_TLS_TEST_VALID_PORT value: " + valid_port_raw)
+        return false
+    }
+
+    let mut bad_sock = TcpStream.connect(invalid_host, invalid_port) catch {
+        assert_msg(false, "failed to connect to " + label + " invalid-cert loopback server")
+        return false
+    }
+    match TlsStream.connect(bad_sock, TlsClientConfig.new(invalid_host)) {
+        Ok(stream) => {
+            stream.abort()
+            assert_msg(false, label + " accepted untrusted loopback server certificate")
+        },
+        Err(err) => {
+            bad_sock.close()
+            assert_msg(is_tls_verification_failed(err), "expected VerificationFailed from " + label + " for untrusted loopback cert")
+        },
+    }
+
+    let mut ok_sock = TcpStream.connect(valid_host, valid_port) catch {
+        assert_msg(false, "failed to connect to " + label + " valid-cert loopback server")
+        return false
+    }
+    match TlsStream.connect(ok_sock, TlsClientConfig.new(valid_host).with_ca(valid_ca)) {
+        Ok(stream) => {
+            stream.abort()
+        },
+        Err(_) => {
+            ok_sock.close()
+            assert_msg(false, label + " rejected valid trusted loopback server certificate")
+        },
+    }
+    return true
+}
+
+fn verify_schannel_client_handshake() {
+    let empty = ""
+    let version = SansIoTlsVersion.Tls12
+
+    // Schannel is client-only: server context creation must fail deterministically with BadConfig.
+    match SansIoTlsServerConfig.from_pem(valid_pem().as_bytes(), peer_key().as_bytes(), version, empty.as_bytes()) {
+        Ok(_) => assert(false),
+        Err(err) => assert(is_sansio_bad_config(err)),
+    }
+
+    // Confirm real Schannel client session initialization and ClientHello emission.
+    let cli_cfg = SansIoTlsClientConfig.from_pem(ca_pem().as_bytes(), version, empty.as_bytes(), true) catch {
+        assert_msg(false, "Schannel client config creation failed with valid CA PEM")
+        return
+    }
+    let mut cli = cli_cfg.create_session("localhost") catch {
+        assert_msg(false, "Schannel client session creation failed")
+        return
+    }
+    let _ = cli.step_handshake() catch {
+        assert_msg(false, "Schannel ClientHello step failed")
+        return
+    }
+    let pending = cli.pending_ciphertext() catch {
+        assert_msg(false, "Schannel pending_ciphertext failed")
+        return
+    }
+    assert_msg(pending > 0, "expected non-empty Schannel ClientHello ciphertext")
+
+    // Exercise real peer-certificate rejection against an independent loopback TLS server.
+    let _ = verify_loopback_peer_cert("Schannel", true)
+}
+
+@test("S6: host probe reports consistent transport and Sans-IO backend availability")
+fn test_host_backend_probe() {
+    let transport_ok = tls.backend_available()
+    let sansio_ok = sansio.backend_available()
+    let bname = sansio.backend_name()
+    assert_expected_backend(transport_ok, sansio_ok, bname)
+}
+
+@test("S6: backend reports deterministic config errors and rejects invalid certificates")
+fn test_invalid_config_and_cert_rejection() {
+    let transport_ok = tls.backend_available()
+    let sansio_ok = sansio.backend_available()
+    let bname = sansio.backend_name()
+    assert_expected_backend(transport_ok, sansio_ok, bname)
+
+    let bad_pem = "not-a-valid-pem"
+    let empty = ""
+    let version = SansIoTlsVersion.Tls13
+
+    if tls_disabled_by_env() {
+        match SansIoTlsClientConfig.from_pem(bad_pem.as_bytes(), version, empty.as_bytes(), true) {
+            Ok(_) => assert(false),
+            Err(err) => assert(is_sansio_unavailable(err)),
+        }
+        match SansIoTlsServerConfig.from_pem(bad_pem.as_bytes(), bad_pem.as_bytes(), version, empty.as_bytes()) {
+            Ok(_) => assert(false),
+            Err(err) => assert(is_sansio_unavailable(err)),
+        }
+        return
+    }
+
+    // Invalid CA PEM must fail deterministically with BadConfig on all live backends.
+    match SansIoTlsClientConfig.from_pem(bad_pem.as_bytes(), version, empty.as_bytes(), true) {
+        Ok(_) => assert(false),
+        Err(err) => assert(is_sansio_bad_config(err)),
+    }
+
+    // Missing server cert/key must fail with BadConfig (OpenSSL, AWS-LC, or Windows Schannel).
+    match TlsServerConfig.new("/nonexistent-cert.pem", "/nonexistent-key.pem").prepare() {
+        Ok(cfg) => { cfg.destroy(); assert(false) },
+        Err(err) => assert(is_tls_bad_config(err)),
+    }
+
+    if bname == "schannel" {
+        verify_schannel_client_handshake()
+        return
+    }
+
+    // OpenSSL 3 / AWS-LC path: exercise full in-memory trust verification.
+    let ca = ca_pem()
+    let leaf = valid_pem()
+    let expired = expired_pem()
+    let key = peer_key()
+
+    let valid_server_cfg = SansIoTlsServerConfig.from_pem(leaf.as_bytes(), key.as_bytes(), version, empty.as_bytes()) catch {
+        assert(false)
+        return
+    }
+    let expired_server_cfg = SansIoTlsServerConfig.from_pem(expired.as_bytes(), key.as_bytes(), version, empty.as_bytes()) catch {
+        assert(false)
+        return
+    }
+    let trusted_client_cfg = SansIoTlsClientConfig.from_pem(ca.as_bytes(), version, empty.as_bytes(), true) catch {
+        assert(false)
+        return
+    }
+    let empty_trust_cfg = SansIoTlsClientConfig.from_pem(empty.as_bytes(), version, empty.as_bytes(), true) catch {
+        assert(false)
+        return
+    }
+
+    // 1. Wrong hostname / SNI rejected.
+    let mut s1 = valid_server_cfg.create_session() catch { assert(false); return }
+    let mut c1 = trusted_client_cfg.create_session("wrong-host.invalid") catch { assert(false); return }
+    match drive_handshake(mut c1, mut s1) {
+        Ok(_) => assert(false),
+        Err(err) => assert(is_sansio_verification_failed(err)),
+    }
+
+    // 2. Expired certificate rejected.
+    let mut s2 = expired_server_cfg.create_session() catch { assert(false); return }
+    let mut c2 = trusted_client_cfg.create_session("localhost") catch { assert(false); return }
+    match drive_handshake(mut c2, mut s2) {
+        Ok(_) => assert(false),
+        Err(err) => assert(is_sansio_verification_failed(err)),
+    }
+
+    // 3. Untrusted self-signed chain rejected when custom CA is omitted.
+    let mut s3 = valid_server_cfg.create_session() catch { assert(false); return }
+    let mut c3 = empty_trust_cfg.create_session("localhost") catch { assert(false); return }
+    match drive_handshake(mut c3, mut s3) {
+        Ok(_) => assert(false),
+        Err(err) => assert(is_sansio_verification_failed(err)),
+    }
+
+    // 4. Positive control: valid cert + trusted CA + matching SNI succeeds.
+    let mut s4 = valid_server_cfg.create_session() catch { assert(false); return }
+    let mut c4 = trusted_client_cfg.create_session("localhost") catch { assert(false); return }
+    assert(drive_handshake(mut c4, mut s4).is_ok())
+
+    // 5. When invoked via tests/tls/test_s6_schannel_loopback.py, also exercise
+    // the loopback TLS transport path live on OpenSSL/AWS-LC hosts.
+    let _ = verify_loopback_peer_cert(bname, false)
+}

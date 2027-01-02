@@ -1,0 +1,234 @@
+//! CTJIT-2: Engine-independent two-stage Read-Set semantic result cache
+//! preserving ALL semantic result fields and validating effective fuel/depth
+//! budgets before reuse.
+package comptime
+
+import contract.{
+    CT_DEFAULT_ARENA_BUDGET_BYTES,
+    CtInvocation,
+    CtExecutionResult,
+    CtFuelSchedule,
+    ct_invocation_kind_id,
+    ct_terminal_status_code,
+}
+import read_set.{ct_world_lookup_opt}
+import dev_cache.shm_zero_copy_comptime.{
+    ComptimeReadDep,
+    ComptimeWorldEntry,
+    ComptimeMemoRecord,
+    ComptimeEvalOutcome,
+    comptime_eval_with_read_set_memo,
+}
+import stage1.storage.vec.{DomainVec}
+
+/// Complete semantic outcome persisted alongside each `ComptimeMemoRecord` so
+/// cache hits match cold executions field-for-field.
+pub struct CtCachedOutcome {
+    pub status_code: u32,
+    pub value_digest: i64,
+    pub value_tag: u32,
+    pub value_hi: u64,
+    pub fuel_used: u64,
+    pub depth_peak: u32,
+    pub arena_peak_bytes: i64,
+    pub primary_span_start: u32,
+    pub primary_span_len: u32,
+    pub diag_count: u32,
+    pub diag_message: String,
+    pub diag_records: String,
+    pub emitted_token_count: u32,
+    pub emitted_token_payload: String,
+    pub emitted_hygiene_scopes: String,
+    pub read_set_digest: i64,
+    pub budget_fuel_limit: u64,
+    pub budget_depth_limit: u32,
+    pub budget_arena_limit: i64,
+}
+
+/// Compute an engine-independent cache key combining logic digest, arguments,
+/// target semantics, invocation kind, and fuel schedule version.
+/// Deliberately excludes engine identity so Interpreter & CT-JIT share entries.
+pub fn ct_compute_cache_key_digest(invocation: CtInvocation, schedule: CtFuelSchedule) -> i64 {
+    let p: i64 = 1099511628211
+    let mut h: i64 = 0x43545F4B45595631
+    h = (h ^ invocation.fn_logic_digest).wrapping_mul(p)
+    h = (h ^ invocation.canonical_args_digest).wrapping_mul(p)
+    h = (h ^ invocation.target.target_digest).wrapping_mul(p)
+    h = (h ^ builtin.to[i64](invocation.target.ptr_bits)).wrapping_mul(p)
+    h = (h ^ (if invocation.target.is_little_endian { 1 } else { 0 })).wrapping_mul(p)
+    h = (h ^ builtin.to[i64](ct_invocation_kind_id(invocation.kind))).wrapping_mul(p)
+    h = (h ^ builtin.to[i64](schedule.version)).wrapping_mul(p)
+    return h & 0x7FFFFFFFFFFFFFFF
+}
+
+fn ct_effective_arena_budget(raw_arena_budget: i64) -> i64 {
+    return if raw_arena_budget > 0 { raw_arena_budget } else { CT_DEFAULT_ARENA_BUDGET_BYTES }
+}
+
+fn cached_budget_compatible(outcome: CtCachedOutcome, max_fuel: u64, max_depth: u32, raw_arena: i64) -> bool {
+    let max_arena = ct_effective_arena_budget(raw_arena)
+    let arena_ok = outcome.arena_peak_bytes <= max_arena
+    // Success (0): reusable only when effective fuel, depth, AND arena budgets
+    // cover the recorded consumption.
+    if outcome.status_code == 0 {
+        return outcome.fuel_used <= max_fuel && outcome.depth_peak <= max_depth && arena_ok
+    }
+    // FuelExhausted (2): reusable only when the new fuel budget is no larger than
+    // the exhausted limit and depth/arena wouldn't trip first.
+    if outcome.status_code == 2 {
+        return max_fuel <= outcome.budget_fuel_limit && outcome.depth_peak <= max_depth && arena_ok
+    }
+    // DepthExceeded (3): reusable only when the new depth budget is no larger than
+    // the exceeded limit and fuel/arena wouldn't trip first.
+    if outcome.status_code == 3 {
+        return max_depth <= outcome.budget_depth_limit && outcome.fuel_used <= max_fuel && arena_ok
+    }
+    // ResourceLimit (4): reusable only when new arena limit is no larger than the
+    // limit that triggered ResourceLimit and fuel/depth wouldn't trip first.
+    if outcome.status_code == 4 {
+        return max_arena <= outcome.budget_arena_limit &&
+            outcome.fuel_used <= max_fuel &&
+            outcome.depth_peak <= max_depth
+    }
+    // SemanticTrap (1) and other deterministic terminal errors are valid only
+    // when budgets are at least as large as needed to reach the failure site.
+    return outcome.fuel_used <= max_fuel && outcome.depth_peak <= max_depth && arena_ok
+}
+
+pub struct CtResultCache {
+    pub records: DomainVec[ComptimeMemoRecord],
+    pub outcomes: DomainVec[CtCachedOutcome],
+    pub dep_pool: DomainVec[ComptimeReadDep],
+    pub hit_count: u64,
+    pub miss_count: u64,
+    pub invalidated_count: u64,
+    pub budget_mismatch_count: u64,
+}
+
+impl CtResultCache {
+    pub fn new() -> CtResultCache {
+        return CtResultCache {
+            records: DomainVec[ComptimeMemoRecord].new(),
+            outcomes: DomainVec[CtCachedOutcome].new(),
+            dep_pool: DomainVec[ComptimeReadDep].new(),
+            hit_count: 0,
+            miss_count: 0,
+            invalidated_count: 0,
+            budget_mismatch_count: 0,
+        }
+    }
+
+    /// Stage 1: Probe memo table, verify all positive & negative dependencies
+    /// against `world`, and confirm effective fuel/depth budgets allow reuse.
+    pub fn try_lookup(
+        mut self,
+        invocation: CtInvocation,
+        schedule: CtFuelSchedule,
+        world: DomainVec[ComptimeWorldEntry],
+        max_fuel: u64,
+        max_depth: u32,
+    ) -> Option[CtCachedOutcome] {
+        if invocation.bypass_cache {
+            self.miss_count += 1
+            return None
+        }
+        let args_key = ct_compute_cache_key_digest(invocation, schedule)
+        let mut saw_stale = false
+        let mut saw_budget_mismatch = false
+        let mut i: i64 = self.records.len()
+        while i > 0 {
+            i -= 1
+            let rec = self.records.index_get(i)
+            if rec.fn_logic_digest == invocation.fn_logic_digest && rec.canonical_args_digest == args_key {
+                let outcome = self.outcomes.index_get(i)
+                if !cached_budget_compatible(outcome, max_fuel, max_depth, invocation.arena_budget_bytes) {
+                    saw_budget_mismatch = true
+                    continue
+                }
+                let mut valid = true
+                let mut k: i64 = 0
+                while k < rec.deps_len && valid {
+                    let dep = self.dep_pool.index_get(rec.deps_start + k)
+                    let observed = ct_world_lookup_opt(world, dep.dep_kind, dep.sub_kind, dep.target_id)
+                    let matches = match observed {
+                        Some(cur_val) => dep.is_present && cur_val == dep.value_digest,
+                        None => !dep.is_present,
+                    }
+                    if !matches {
+                        valid = false
+                    }
+                    k += 1
+                }
+                if valid {
+                    self.hit_count += 1
+                    return Some(outcome)
+                }
+                saw_stale = true
+            }
+        }
+        if saw_stale {
+            self.invalidated_count += 1
+        }
+        if saw_budget_mismatch {
+            self.budget_mismatch_count += 1
+        }
+        self.miss_count += 1
+        return None
+    }
+
+    /// Stage 2: Atomically commit a completed evaluation result with all semantic
+    /// fields and its fine-grained positive & negative read trace.
+    pub fn commit(
+        mut self,
+        invocation: CtInvocation,
+        schedule: CtFuelSchedule,
+        world: DomainVec[ComptimeWorldEntry],
+        read_trace: DomainVec[ComptimeReadDep],
+        res: CtExecutionResult,
+        max_fuel: u64,
+        max_depth: u32,
+    ) -> ComptimeEvalOutcome {
+        let args_key = ct_compute_cache_key_digest(invocation, schedule)
+        let prev_len = self.records.len()
+        let ev = comptime_eval_with_read_set_memo(
+            self.records,
+            self.dep_pool,
+            world,
+            invocation.fn_logic_digest,
+            args_key,
+            read_trace,
+            res.value_digest,
+            builtin.lossy_to[i64](res.fuel_used),
+        )
+        if self.records.len() > prev_len {
+            self.outcomes.push(CtCachedOutcome {
+                status_code: ct_terminal_status_code(res.status),
+                value_digest: res.value_digest,
+                value_tag: res.value_tag,
+                value_hi: res.value_hi,
+                fuel_used: res.fuel_used,
+                depth_peak: res.depth_peak,
+                arena_peak_bytes: res.arena_peak_bytes,
+                primary_span_start: res.primary_span_start,
+                primary_span_len: res.primary_span_len,
+                diag_count: res.diag_count,
+                diag_message: res.diag_message,
+                diag_records: res.diag_records,
+                emitted_token_count: res.emitted_token_count,
+                emitted_token_payload: res.emitted_token_payload,
+                emitted_hygiene_scopes: res.emitted_hygiene_scopes,
+                read_set_digest: res.read_set_digest,
+                budget_fuel_limit: max_fuel,
+                budget_depth_limit: max_depth,
+                budget_arena_limit: ct_effective_arena_budget(invocation.arena_budget_bytes),
+            })
+        }
+        return ev
+    }
+
+    pub fn drop(mut self) -> void {
+        self.records.drop()
+        self.outcomes.drop()
+        self.dep_pool.drop()
+    }
+}

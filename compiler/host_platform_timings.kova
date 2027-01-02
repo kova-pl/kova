@@ -22,7 +22,7 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
 import std.json.{JsonCursor, JsonDecodeErr}
-import std.mem.{ArenaMgr}
+import stage1.storage.region.{ScopeArena}
 import std.process.{Cmd}
 import stage1.storage.text.{domain_split}
 import std.text.{replace_all, trim, ends_with}
@@ -34,7 +34,7 @@ pub struct HostBuildTimings { spans: DomainVec[HpsTimingSpan], metrics: DomainVe
 pub fn host_begin_build_timings() -> HostBuildTimings {
     let mut metrics = DomainVec[i64].new()
     let mut i: i64 = 0
-    while i < 16 { metrics.push(0); i += 1 }
+    while i < 17 { metrics.push(0); i += 1 }
     return HostBuildTimings { spans: DomainVec[HpsTimingSpan].new(), metrics: metrics }
 }
 
@@ -93,9 +93,11 @@ pub fn host_finish_build_timings(timings: HostBuildTimings, chrome: String, form
     let frontend_patch_hits = host_get_build_timing_metric(timings, 13)
     let frontend_total_pkgs = host_get_build_timing_metric(timings, 14)
     let no_cache = host_get_build_timing_metric(timings, 15) != 0
+    let noop_restored = host_get_build_timing_metric(timings, 16) != 0
     let frontend_whole_hit = whole_build_hit || (!no_cache && frontend_total_pkgs > 0 && frontend_package_misses == 0)
     let whole_hit_count = if frontend_whole_hit { 1 } else { 0 }
     let whole_hit_json = if whole_build_hit { "true" } else { "false" }
+    let noop_restored_json = if noop_restored { "true" } else { "false" }
     let cache_hit_rate = if total == 0 { 0 } else { (hits * 1000000) / total }
     let peak_rss_tenths = if peak_rss_bytes > 0 { (peak_rss_bytes * 10) / 1048576 } else { 0 }
     // Convert the exact ratio with integer arithmetic so formatting is
@@ -127,7 +129,7 @@ pub fn host_finish_build_timings(timings: HostBuildTimings, chrome: String, form
             i += 1
         }
         buf_push_str(report, f",\"typecheck_us\":{typecheck},\"borrowcheck_us\":{borrowcheck},\"pir_lower_us\":{pir_lower},\"cgu_lower_us\":{cgu_lower},\"llvm_opt_us\":0,\"link_us\":{link_time}")
-        buf_push_str(report, f",\"total_wall_us\":{wall},\"cgu_total\":{total},\"cgu_hits\":{hits},\"cgu_misses\":{misses},\"cache_hit_pct\":{pct},\"cache_hit_rate\":{hps_ratio_thousandths(cache_hit_rate)},\"rechecked_fns\":{rechecked_fns},\"recompiled_cgus\":{misses},\"peak_rss_mib\":{i64_text(peak_rss_tenths / 10)}.{i64_text(peak_rss_tenths % 10)},\"project_resolve_us\":0,\"load_lex_us\":0,\"parse_collect_us\":{parse},\"comptime_us\":0,\"sema_emit_kir_us\":{typecheck},\"frontend_whole_hits\":{whole_hit_count},\"frontend_patch_hits\":{frontend_patch_hits},\"frontend_package_hits\":{frontend_package_hits},\"frontend_package_misses\":{frontend_package_misses},\"frontend_invalidations\":{frontend_invalidations},\"noop_fastpath\":{whole_hit_json},\"noop_restored\":false,\"spans\":[")
+        buf_push_str(report, f",\"total_wall_us\":{wall},\"cgu_total\":{total},\"cgu_hits\":{hits},\"cgu_misses\":{misses},\"cache_hit_pct\":{pct},\"cache_hit_rate\":{hps_ratio_thousandths(cache_hit_rate)},\"rechecked_fns\":{rechecked_fns},\"recompiled_cgus\":{misses},\"peak_rss_mib\":{i64_text(peak_rss_tenths / 10)}.{i64_text(peak_rss_tenths % 10)},\"project_resolve_us\":0,\"load_lex_us\":0,\"parse_collect_us\":{parse},\"comptime_us\":0,\"sema_emit_kir_us\":{typecheck},\"frontend_whole_hits\":{whole_hit_count},\"frontend_patch_hits\":{frontend_patch_hits},\"frontend_package_hits\":{frontend_package_hits},\"frontend_package_misses\":{frontend_package_misses},\"frontend_invalidations\":{frontend_invalidations},\"noop_fastpath\":{whole_hit_json},\"noop_restored\":{noop_restored_json},\"spans\":[")
         i = 0
         while i < spans.len() {
             let span = spans.index_get(i)
@@ -397,9 +399,8 @@ fn hps_worker_line(line: String, analyze: fn(HostAnalysisRequest) -> Result[Host
 
 @allow(W1210, reason: "Response storage scales with one analysis result and is freed after emission")
 fn hps_worker_emit(line: DomainBytes, analyze: fn(HostAnalysisRequest) -> Result[HostAnalysisResult, String]) -> i64 {
-    let arena = ArenaMgr.unbounded()
-    defer arena.destroy()
-    return with (mem: arena) {
+    let region = ScopeArena.new_request("host.analysis.emit")
+    return with (mem: region.mgr()) {
         let text = line.to_str() catch { "" }
         hps_worker_line(text, analyze)
     }
@@ -414,7 +415,7 @@ fn hps_worker_append(line: DomainBytes, chunk: DomainBytes, start: i64, end: i64
 }
 
 fn hps_worker_chunk(line: DomainBytes, analyze: fn(HostAnalysisRequest) -> Result[HostAnalysisResult, String]) -> i64 {
-    let mut chunk = DomainBytes.try_with_capacity(4096) catch { return 1 }
+    let mut chunk = DomainBytes.owned_with_capacity(4096) catch { return 1 }
     defer chunk.drop()
     let count = stage1_read_bytes(chunk.as_mut_ptr(), 4096)
     if count < 0 { return 1 }
@@ -443,12 +444,12 @@ fn hps_worker_chunk(line: DomainBytes, analyze: fn(HostAnalysisRequest) -> Resul
 @allow(W1210, reason: "Each input chunk gets fresh storage released before the next read")
 pub fn host_run_analysis_worker(analyze: fn(HostAnalysisRequest) -> Result[HostAnalysisResult, String]) -> i64 {
     stage1_init_streams()
-    let mut line = DomainBytes.try_with_capacity(4096) catch { return 1 }
+    let mut line = DomainBytes.owned_with_capacity(4096) catch { return 1 }
     defer line.drop()
     while true {
-        let arena = ArenaMgr.unbounded()
-        let status = with (mem: arena) { hps_worker_chunk(line, analyze) }
-        arena.destroy()
+        let region = ScopeArena.new_request("host.analysis.chunk")
+        let status = with (mem: region.mgr()) { hps_worker_chunk(line, analyze) }
+        region.close()
         if status != 0 { return if status == 2 { 0 } else { status } }
     }
     return 0

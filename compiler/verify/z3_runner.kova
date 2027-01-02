@@ -9,10 +9,11 @@ import runtime_abi.{canonical_file, host_path_join}
 import stage1.storage.text.{domain_split}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.smt_emit.{SmtParamInfo, smt_append_model_query}
+import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.process.{Cmd, ProcessErr, env_get}
-import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, starts_with, trim}
-import std.time.{Duration, unix_now_ms}
+import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, starts_with, ends_with, trim, parse_i64}
+import std.time.{Duration, Instant}
 
 pub const VERIFY_STATUS_PROVED: i64 = 0
 pub const VERIFY_STATUS_FAILED: i64 = 1
@@ -32,7 +33,29 @@ pub struct CounterexampleBinding {
     pub col: i64,
 }
 
+pub struct WitnessBudget {
+    pub extraction_ms: i64 = 2000,
+    pub minimization_ms: i64 = 2000,
+    pub replay_ms: i64 = 10000,
+    pub max_shrink_queries: i64 = 32,
+}
+
+pub struct WitnessEvidence {
+    pub status: String = "unavailable",
+    pub minimization: String = "not_requested",
+    pub replay: String = "not_requested",
+    pub original: DomainVec[CounterexampleBinding],
+    pub original_model_digest: String = "",
+    pub selected_model_digest: String = "",
+    pub extraction_ms: i64 = 0,
+    pub shrink_ms: i64 = 0,
+    pub replay_ms: i64 = 0,
+    pub shrink_queries: i64 = 0,
+    pub minimally_proven: bool = false,
+}
+
 pub struct Z3RunResult {
+    pub witness: Option[WitnessEvidence] = None,
     pub status: i64,
     pub raw_verdict: String,
     pub raw_output: String,
@@ -43,7 +66,8 @@ pub struct Z3RunResult {
 
 impl Z3RunResult {
     pub fn destroy(self) -> void {
-        self.counterexample.destroy()
+        if let Some(evidence) = self.witness { evidence.original.drop() }
+        self.counterexample.drop()
     }
 }
 
@@ -64,6 +88,7 @@ pub fn z3_probe_solver_version(solver: String) -> String {
     cmd.set_timeout(Duration.from_millis(2000))
     cmd.set_max_output_bytes(4096)
     let out = (move cmd).output() catch { return "unknown" }
+    if out.exit_code != 0 || out.timed_out { return "unknown" }
     let stdout_s = out.stdout_str() catch { "" }
     let first = z3_first_verdict_token(stdout_s)
     if first != "" { return first }
@@ -84,7 +109,9 @@ fn z3_reason_indicates_timeout(text: String) -> bool {
 fn z3_truncate_raw(text: String) -> String {
     let t = trim(text)
     if byte_len(t) <= 512 { return t }
-    return byte_slice(t, 0, 512) + "..."
+    let mut end = 512
+    while end > 0 && (byte_at(t, end) & 192) == 128 { end -= 1 }
+    return byte_slice(t, 0, end) + "..."
 }
 
 fn z3_has_error_expr(text: String) -> bool {
@@ -216,29 +243,60 @@ pub fn z3_missing_solver_hint() -> String {
         "pass `--solver <path>`, set `Z3_BIN`, or use `--emit-smt2 <dir>` to emit .smt2 files without running z3."
 }
 
-fn z3_exec_stdin(solver: String, smt2: String, timeout_ms: i64) -> Result[(i64, String, String, bool), String] {
+// Subtract elapsed time rather than adding an untrusted CLI budget to a clock.
+pub struct VcDeadline {
+    start_ns: i64,
+    budget_ms: i64,
+    pub memory_mib: i64,
+}
+
+impl VcDeadline {
+    pub fn new(ms: i64) -> VcDeadline {
+        return VcDeadline { start_ns: Instant.now().as_ns(), budget_ms: ms, memory_mib: 512 }
+    }
+
+    pub fn capped(self, ms: i64) -> VcDeadline {
+        return VcDeadline { start_ns: self.start_ns, memory_mib: self.memory_mib,
+            budget_ms: if ms < self.budget_ms { ms } else { self.budget_ms } }
+    }
+
+    pub fn elapsed_ms(self) -> i64 { return (Instant.now().as_ns() - self.start_ns) / 1000000 }
+
+    pub fn remaining_ms(self) -> i64 {
+        let elapsed = self.elapsed_ms()
+        if elapsed >= self.budget_ms { return 0 }
+        return self.budget_ms - elapsed
+    }
+
+    pub fn get_budget_ms(self) -> i64 {
+        return self.budget_ms
+    }
+}
+
+fn z3_exec_stdin(solver: String, smt2: String, deadline: VcDeadline) -> Result[(i64, String, String, bool), String] {
     let mut cmd = Cmd.new(solver) catch {
         return Err("failed to create command for solver: " + solver)
     }
     cmd.push_arg("-smt2")
     cmd.push_arg("-in")
-    if timeout_ms > 0 {
-        cmd.push_arg("-t:" + fmt_i64(timeout_ms))
-        let hard_ms = timeout_ms + 5000
-        cmd.set_timeout(Duration.from_millis(hard_ms))
-    }
     cmd.set_max_output_bytes(4194304)
     cmd.stdin_str(smt2)
+    let remaining = deadline.remaining_ms()
+    if remaining <= 0 { return Ok((124, "", "timeout", true)) }
+    cmd.push_arg("-memory:" + fmt_i64(deadline.memory_mib))
+    cmd.push_arg("-t:" + fmt_i64(remaining))
+    cmd.set_timeout(Duration.from_millis(remaining))
     let out = (move cmd).output() catch err {
-        if err == ProcessErr.TimedOut {
+        if let ProcessErr.TimedOut = err {
             return Ok((124, "", "timeout", true))
         }
         return Err("failed to execute z3 solver `" + solver + "`")
     }
-    let stdout_s = out.stdout_str() catch { "" }
-    let stderr_s = out.stderr_str() catch { "" }
+    let stdout_s = out.stdout_str() catch { return Err("invalid solver stdout") }
+    let stderr_s = out.stderr_str() catch { return Err("invalid solver stderr") }
+    if byte_len(stdout_s) + byte_len(stderr_s) >= 4194304 { return Err("solver output limit exceeded") }
     let code = out.exit_code
-    let timed = out.timed_out
+    let timed = out.timed_out || deadline.remaining_ms() == 0
     return Ok((code, stdout_s, stderr_s, timed))
 }
 
@@ -255,169 +313,112 @@ fn z3_first_verdict_token(stdout_s: String) -> String {
     return ""
 }
 
-fn z3_parse_hex_u64(hex: String) -> Option[u64] {
-    let n = byte_len(hex)
-    if n == 0 { return None }
-    let mut acc: u64 = 0
-    let mut i: i64 = 0
-    while i < n {
-        let c = byte_at(hex, i)
-        let mut d: i64 = -1
-        if c >= 48 && c <= 57 { d = c - 48 }
-        else if c >= 97 && c <= 102 { d = 10 + (c - 97) }
-        else if c >= 65 && c <= 70 { d = 10 + (c - 65) }
-        else { return None }
-        acc = (acc << 4) | builtin.lossy_to[u64](d)
-        i += 1
-    }
-    return Some(acc)
+fn width_mask(bits: i64) -> u128 {
+    let high = (1 as u128) << builtin.lossy_to[u128](bits - 1)
+    return high | (high - 1)
 }
 
-fn z3_parse_bin_u64(bin: String) -> Option[u64] {
-    let n = byte_len(bin)
-    if n == 0 { return None }
-    let mut acc: u64 = 0
-    let mut i: i64 = 0
-    while i < n {
-        let c = byte_at(bin, i)
-        if c == 48 { acc = acc << 1 }
-        else if c == 49 { acc = (acc << 1) | 1 }
-        else { return None }
-        i += 1
-    }
-    return Some(acc)
-}
-
-fn z3_parse_dec_u64(dec: String) -> Option[u64] {
-    let n = byte_len(dec)
-    if n == 0 { return None }
-    let max_u64: u64 = 18446744073709551615
-    let mut acc: u64 = 0
-    let mut i: i64 = 0
-    while i < n {
-        let c = byte_at(dec, i)
-        if c < 48 || c > 57 { return None }
-        let ud: u64 = builtin.lossy_to[u64](c - 48)
-        if acc > (max_u64 - ud) / 10 { return None }
-        acc = acc * 10 + ud
-        i += 1
-    }
-    return Some(acc)
-}
-
-fn z3_parse_bv_indexed_u64(t: String) -> Option[u64] {
+fn parse_literal(t: String, bits: i64) -> Option[u128] {
+    if bits < 1 || bits > 128 { return None }
     let n = byte_len(t)
-    if n < 9 || !starts_with(t, "(_ bv") || byte_at(t, n - 1) != 41 {
-        return None
+    let mut start: i64 = 2
+    let mut end = n
+    let mut radix: u128 = 16
+    if starts_with(t, "#x") {
+        if (n - 2) * 4 != bits { return None }
+    } else if starts_with(t, "#b") {
+        if n - 2 != bits { return None }
+        radix = 2
+    } else if starts_with(t, "(_ bv") {
+        let suffix = " " + fmt_i64(bits) + ")"
+        if !ends_with(t, suffix) { return None }
+        start = 5
+        end -= byte_len(suffix)
+        if end <= start || (end > start + 1 && byte_at(t, start) == 48) { return None }
+        radix = 10
+    } else { return None }
+    let limit = width_mask(bits)
+    let mut value: u128 = 0
+    for i in start..end {
+        let c = byte_at(t, i)
+        let mut digit: i64 = 0
+        if c >= 48 && c <= 57 { digit = c - 48 }
+        else if c >= 97 && c <= 102 { digit = c - 87 }
+        else if c >= 65 && c <= 70 { digit = c - 55 }
+        else { return None }
+        let d = digit as u128
+        if d >= radix || d > limit || value > (limit - d) / radix { return None }
+        value = value * radix + d
     }
-    let mut i: i64 = 5
-    let val_start = i
-    while i < n - 1 && byte_at(t, i) >= 48 && byte_at(t, i) <= 57 {
-        i += 1
+    return Some(value)
+}
+
+fn decimal(number: u128) -> String {
+    let mut value = number
+    let mut text = ""
+    while value >= 10 {
+        text = fmt_u64(builtin.truncate[u64](value % 10)) + text
+        value = value / 10
     }
-    if i == val_start { return None }
-    let val_str = byte_slice(t, val_start, i)
-    if i >= n - 1 || !z3_is_ws(byte_at(t, i)) { return None }
-    while i < n - 1 && z3_is_ws(byte_at(t, i)) {
-        i += 1
+    return fmt_u64(builtin.truncate[u64](value)) + text
+}
+
+fn magnitude(value: u128, bits: i64, signed: bool) -> u128 {
+    if signed && value >= (1 as u128) << builtin.lossy_to[u128](bits - 1) {
+        return (width_mask(bits) - value) + 1
     }
-    let w_start = i
-    while i < n - 1 && byte_at(t, i) >= 48 && byte_at(t, i) <= 57 {
-        i += 1
-    }
-    if i == w_start { return None }
-    while i < n - 1 && z3_is_ws(byte_at(t, i)) {
-        i += 1
-    }
-    if i != n - 1 { return None }
-    return z3_parse_dec_u64(val_str)
+    return value
+}
+
+fn decoded_literal(value: u128, bits: i64, signed: bool) -> String {
+    let sign = if signed && value >= (1 as u128) << builtin.lossy_to[u128](bits - 1) { "-" } else { "" }
+    let mag = magnitude(value, bits, signed)
+    return sign + decimal(mag)
 }
 
 pub fn z3_decode_bv_value(raw_val: String, bits: i64, signed: bool, is_bool: bool) -> String {
     let t = trim(raw_val)
-    if is_bool {
-        if t == "true" || t == "false" { return t }
-        return t
-    }
-    let mut uval: u64 = 0
-    let mut parsed = false
-    if starts_with(t, "#x") {
-        if let Some(v) = z3_parse_hex_u64(byte_slice(t, 2, byte_len(t))) {
-            uval = v
-            parsed = true
-        }
-    } else if starts_with(t, "#b") {
-        if let Some(v) = z3_parse_bin_u64(byte_slice(t, 2, byte_len(t))) {
-            uval = v
-            parsed = true
-        }
-    } else if starts_with(t, "(_ bv") {
-        if let Some(v) = z3_parse_bv_indexed_u64(t) {
-            uval = v
-            parsed = true
-        }
-    }
-    if !parsed { return t }
-    if !signed {
-        if bits == 8 { return fmt_u64(uval & 255) }
-        if bits == 16 { return fmt_u64(uval & 65535) }
-        if bits == 32 { return fmt_u64(uval & 4294967295) }
-        return fmt_u64(uval)
-    }
-    if bits == 8 {
-        if uval >= 128 {
-            return "-" + fmt_u64(256 - (uval & 255))
-        }
-        return fmt_u64(uval & 255)
-    }
-    if bits == 16 {
-        if uval >= 32768 {
-            return "-" + fmt_u64(65536 - (uval & 65535))
-        }
-        return fmt_u64(uval & 65535)
-    }
-    if bits == 32 {
-        if uval >= 2147483648 {
-            return "-" + fmt_u64(4294967296 - (uval & 4294967295))
-        }
-        return fmt_u64(uval & 4294967295)
-    }
-    let sval: i64 = builtin.bitcast[i64](uval)
-    return fmt_i64(sval)
+    if is_bool { return t }
+    let Some(value) = parse_literal(t, bits) else { return t }
+    return decoded_literal(value, bits, signed)
 }
 
 fn z3_is_ws(c: i64) -> bool {
     return c == 32 || c == 10 || c == 13 || c == 9
 }
 
-fn z3_extract_value_for_symbol(model_text: String, sym: String) -> Option[String] {
-    // `(get-value (...))` emits pairs like `(sym #x0000000000000001)` or `(sym\n  #x...)`
-    let needle = "(" + sym
-    let nlen = byte_len(needle)
-    let mlen = byte_len(model_text)
-    let mut i: i64 = 0
-    while i + nlen < mlen {
-        if byte_slice(model_text, i, i + nlen) == needle && z3_is_ws(byte_at(model_text, i + nlen)) {
-            let mut j = i + nlen + 1
-            while j < mlen && z3_is_ws(byte_at(model_text, j)) {
-                j += 1
+fn skip_space(text: String, mut pos: i64) -> void {
+    while pos < byte_len(text) && z3_is_ws(byte_at(text, pos)) { pos += 1 }
+}
+
+fn consume(text: String, mut pos: i64, token: String) -> bool {
+    skip_space(text, mut pos)
+    let end = pos + byte_len(token)
+    if end > byte_len(text) || byte_slice(text, pos, end) != token { return false }
+    pos = end
+    return true
+}
+
+// get-value returns pairs in request order. Consume the entire response so
+// duplicate bindings, trailing verdicts and incomplete lists cannot be evidence.
+fn next_value(text: String, mut pos: i64, sym: String) -> Option[String] {
+    if !consume(text, mut pos, "(") || !consume(text, mut pos, sym) ||
+        pos >= byte_len(text) || !z3_is_ws(byte_at(text, pos)) { return None }
+    skip_space(text, mut pos)
+    let start = pos
+    let mut depth: i64 = 0
+    while pos < byte_len(text) {
+        let c = byte_at(text, pos)
+        if c == 40 { depth += 1 }
+        if c == 41 {
+            if depth == 0 {
+                let value = trim(byte_slice(text, start, pos))
+                pos += 1
+                return Some(value)
             }
-            let val_start = j
-            let mut depth: i64 = 0
-            while j < mlen {
-                let c = byte_at(model_text, j)
-                if c == 40 { depth += 1 }
-                else if c == 41 {
-                    if depth == 0 { break }
-                    depth -= 1
-                }
-                j += 1
-            }
-            if j > val_start {
-                return Some(trim(byte_slice(model_text, val_start, j)))
-            }
+            depth -= 1
         }
-        i += 1
+        pos += 1
     }
     return None
 }
@@ -430,7 +431,7 @@ fn z3_parse_dec_i64(raw: String) -> i64 {
     let mut i: i64 = 0
     while i < n {
         let c = byte_at(s, i)
-        if c < 48 || c > 57 { return -1 }
+        if c < 48 || c > 57 || acc > 1000000 { return -1 }
         acc = acc * 10 + (c - 48)
         i += 1
     }
@@ -451,308 +452,727 @@ fn z3_parse_minimize_directive(smt2: String) -> (String, i64) {
     let sym = trim(byte_slice(line, 0, sp))
     let bound = z3_parse_dec_i64(byte_slice(line, sp + 1, byte_len(line)))
     if sym == "" || bound < 0 { return ("", -1) }
+    for i in 0..byte_len(sym) {
+        let c = byte_at(sym, i)
+        if c <= 32 || c == 40 || c == 41 || c == 59 || c == 34 || c == 124 { return ("", -1) }
+    }
     let clamped = if bound > 64 { 64 } else { bound }
     return (sym, clamped)
 }
 
-fn z3_find_shortest_step_k(solver: String, smt2: String, step_sym: String, max_k: i64, timeout_ms: i64) -> i64 {
-    let Some(cs_pos) = find_byte_offset(smt2, "(check-sat)", 0) else { return -1 }
-    let prefix = byte_slice(smt2, 0, cs_pos)
-    let mut probe = prefix
-    let mut k: i64 = 0
-    while k <= max_k {
-        probe = probe + "(push 1)\n(assert (= " + step_sym + " (_ bv" + fmt_i64(k) + " 64)))\n(check-sat)\n(pop 1)\n"
-        k += 1
-    }
-    let Ok((_c, stdout_s, _e, to)) = z3_exec_stdin(solver, probe, timeout_ms) else { return -1 }
-    if to { return -1 }
-    let lines = domain_split(stdout_s, "\n")
-    defer lines.drop()
-    let mut idx: i64 = 0
-    let mut li: i64 = 0
-    while li < lines.len() && idx <= max_k {
-        let ln = trim(lines.index_get(li))
-        li += 1
-        if ln == "" || starts_with(ln, ";") { continue }
-        if ln == "sat" { return idx }
-        idx += 1
-    }
-    return -1
-}
-
-fn z3_inject_step_constraint(value_smt2: String, step_sym: String, k: i64) -> String {
-    let Some(cs_pos) = find_byte_offset(value_smt2, "(check-sat)", 0) else { return value_smt2 }
-    let head = byte_slice(value_smt2, 0, cs_pos)
-    let tail = byte_slice(value_smt2, cs_pos, byte_len(value_smt2))
-    return head + "(assert (= " + step_sym + " (_ bv" + fmt_i64(k) + " 64)))\n" + tail
-}
-
 pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                    params: DomainVec[SmtParamInfo], timeout_ms: i64) -> Z3RunResult {
-    let t0 = unix_now_ms()
+    return z3_run_with_witness(solver, smt2, need_model, params, timeout_ms, "", false)
+}
+
+pub fn z3_run_with_witness(solver: String, smt2: String, need_model: bool,
+                           params: DomainVec[SmtParamInfo], timeout_ms: i64,
+                           definitions: String, shrink: bool) -> Z3RunResult {
+    let deadline = VcDeadline.new(timeout_ms)
+    return z3_run_with_deadline(solver, smt2, need_model, params, deadline, definitions, shrink)
+}
+
+pub fn z3_run_with_deadline(solver: String, smt2: String, need_model: bool,
+                            params: DomainVec[SmtParamInfo], deadline: VcDeadline,
+                            definitions: String, shrink: bool) -> Z3RunResult {
+    return z3_run_with_budgets(solver, smt2, need_model, params, deadline, WitnessBudget {},
+        definitions, shrink, deadline.memory_mib)
+}
+
+pub fn z3_run_with_budgets(solver: String, smt2: String, need_model: bool,
+    params: DomainVec[SmtParamInfo], solve_deadline: VcDeadline, witness_budget: WitnessBudget,
+    definitions: String, shrink: bool, memory_mib: i64) -> Z3RunResult {
+    let mut deadline = solve_deadline
+    deadline.memory_mib = memory_mib
+    let timeout_ms = deadline.get_budget_ms()
     let ce = DomainVec[CounterexampleBinding].with_capacity(4)
-    let (code, stdout_s, stderr_s, timed_out) = z3_exec_stdin(solver, smt2, timeout_ms) catch err {
+    let (code, stdout_s, stderr_s, timed_out) = z3_exec_stdin(solver, smt2, deadline) catch err {
         return Z3RunResult {
+            witness: None,
             status: VERIFY_STATUS_SOLVER_ERROR,
             raw_verdict: "solver_error",
             raw_output: "",
             error_msg: err,
-            elapsed_ms: unix_now_ms() - t0,
-            counterexample: ce,
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: ce
         }
     }
-    let elapsed = unix_now_ms() - t0
     let raw_trimmed = z3_truncate_raw(stdout_s)
     if timed_out {
         return Z3RunResult {
+            witness: None,
             status: VERIFY_STATUS_TIMEOUT,
             raw_verdict: "timeout",
             raw_output: raw_trimmed,
             error_msg: "solver timed out after " + fmt_i64(timeout_ms) + " ms",
-            elapsed_ms: elapsed,
-            counterexample: ce,
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: ce
         }
+    }
+    if stderr_s != "" {
+        return Z3RunResult { witness: None, status: VERIFY_STATUS_SOLVER_ERROR, raw_verdict: "malformed",
+            raw_output: raw_trimmed, error_msg: "unsolicited solver stderr: " + z3_truncate_raw(stderr_s),
+            elapsed_ms: deadline.elapsed_ms(), counterexample: ce }
     }
     let verdict = z3_first_verdict_token(stdout_s)
     if verdict == "unsat" {
         if code != 0 {
             return Z3RunResult {
+                witness: None,
                 status: VERIFY_STATUS_SOLVER_ERROR,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: "solver exited with non-zero status " + fmt_i64(code) + " despite unsat output",
-                elapsed_ms: elapsed,
-                counterexample: ce,
-            }
-        }
-        if z3_has_error_expr(stderr_s) {
-            return Z3RunResult {
-                status: VERIFY_STATUS_SOLVER_ERROR,
-                raw_verdict: "malformed",
-                raw_output: raw_trimmed,
-                error_msg: "solver emitted error on stderr despite unsat output: " + z3_truncate_raw(stderr_s),
-                elapsed_ms: elapsed,
-                counterexample: ce,
+                elapsed_ms: deadline.elapsed_ms(),
+                counterexample: ce
             }
         }
         if let Some(bad) = z3_validate_stdout_lines(stdout_s, "unsat", false) {
             return Z3RunResult {
+                witness: None,
                 status: VERIFY_STATUS_SOLVER_ERROR,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: bad,
-                elapsed_ms: elapsed,
-                counterexample: ce,
+                elapsed_ms: deadline.elapsed_ms(),
+                counterexample: ce
             }
         }
         return Z3RunResult {
+            witness: None,
             status: VERIFY_STATUS_PROVED,
             raw_verdict: "unsat",
             raw_output: raw_trimmed,
             error_msg: "",
-            elapsed_ms: elapsed,
-            counterexample: ce,
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: ce
         }
     }
     if verdict == "sat" {
         if code != 0 {
             return Z3RunResult {
+                witness: None,
                 status: VERIFY_STATUS_SOLVER_ERROR,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: "solver exited with non-zero status " + fmt_i64(code) + " despite sat output",
-                elapsed_ms: elapsed,
-                counterexample: ce,
-            }
-        }
-        if z3_has_error_expr(stderr_s) {
-            return Z3RunResult {
-                status: VERIFY_STATUS_SOLVER_ERROR,
-                raw_verdict: "malformed",
-                raw_output: raw_trimmed,
-                error_msg: "solver emitted error on stderr despite sat output: " + z3_truncate_raw(stderr_s),
-                elapsed_ms: elapsed,
-                counterexample: ce,
+                elapsed_ms: deadline.elapsed_ms(),
+                counterexample: ce
             }
         }
         if let Some(bad) = z3_validate_stdout_lines(stdout_s, "sat", false) {
             return Z3RunResult {
+                witness: None,
                 status: VERIFY_STATUS_SOLVER_ERROR,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: bad,
-                elapsed_ms: elapsed,
-                counterexample: ce,
+                elapsed_ms: deadline.elapsed_ms(),
+                counterexample: ce
             }
         }
-        // Run concrete counterexample extraction via `(get-value (...))`.
-        // For bounded loops with `; minimize_steps_sym: <sym> <bound>`, pin to the
-        // provably shortest failing step length `min_k` before model extraction.
-        let mut min_k: i64 = -1
-        let mut query_base = smt2
+        // Freeze the primary result before starting any optional work.
+        let mut sat = Z3RunResult { witness: None, status: VERIFY_STATUS_FAILED, raw_verdict: "sat",
+            raw_output: raw_trimmed, error_msg: "", elapsed_ms: deadline.elapsed_ms(), counterexample: ce }
         if need_model {
-            let (step_sym, max_k) = z3_parse_minimize_directive(smt2)
-            if step_sym != "" && max_k >= 0 {
-                min_k = z3_find_shortest_step_k(solver, smt2, step_sym, max_k, timeout_ms)
-                if min_k >= 0 && params.len() > 0 {
-                    query_base = z3_inject_step_constraint(smt2, step_sym, min_k)
-                }
-            }
+            collect_witness(solver, smt2, params, definitions, shrink, witness_budget, memory_mib, mut sat)
         }
-        let mut model_err = ""
-        if need_model && params.len() > 0 {
-            let query_smt2 = smt_append_model_query(query_base, params)
-            if let Ok((c2, model_out, e2, to2)) = z3_exec_stdin(solver, query_smt2, timeout_ms) {
-                if to2 {
-                    model_err = "counterexample model extraction timed out"
-                } else if c2 != 0 || z3_has_error_expr(model_out) || z3_has_error_expr(e2) {
-                    let mdetail = if trim(e2) != "" { trim(e2) } else { z3_truncate_raw(model_out) }
-                    model_err = "counterexample model extraction failed: " + mdetail
-                } else {
-                    let mut pi: i64 = 0
-                    while pi < params.len() {
-                        let p = params.index_get(pi)
-                        pi += 1
-                        if let Some(raw_val) = z3_extract_value_for_symbol(model_out, p.smt_name) {
-                            let decoded = z3_decode_bv_value(raw_val, p.bits, p.signed, p.is_bool)
-                            ce.push(CounterexampleBinding {
-                                name: p.kova_name,
-                                kova_type: p.kova_type,
-                                value: decoded,
-                                kind: p.kind,
-                                file: p.file,
-                                line: p.line,
-                                col: p.col,
-                            })
-                        }
-                    }
-                }
-            }
-        }
-        if min_k >= 0 {
-            ce.push(CounterexampleBinding {
-                name: "trace_steps",
-                kova_type: "i64",
-                value: fmt_i64(min_k),
-                kind: "trace",
-                file: "",
-                line: 0,
-                col: 0,
-            })
-        }
-        return Z3RunResult {
-            status: VERIFY_STATUS_FAILED,
-            raw_verdict: "sat",
-            raw_output: raw_trimmed,
-            error_msg: model_err,
-            elapsed_ms: unix_now_ms() - t0,
-            counterexample: ce,
-        }
+        return sat
     }
     if verdict == "timeout" {
-        let is_rlim = z3_reason_indicates_rlimit(stdout_s) || z3_reason_indicates_rlimit(stderr_s)
+        let is_rlim = z3_reason_indicates_rlimit(stdout_s)
         return Z3RunResult {
+            witness: None,
             status: VERIFY_STATUS_TIMEOUT,
             raw_verdict: if is_rlim { "rlimit" } else { "timeout" },
             raw_output: raw_trimmed,
-            error_msg: if stderr_s != "" { trim(stderr_s) } else if is_rlim { "solver resource limit (rlimit) exceeded" } else { "solver timed out after " + fmt_i64(timeout_ms) + " ms" },
-            elapsed_ms: elapsed,
-            counterexample: ce,
+            error_msg: if is_rlim { "solver resource limit (rlimit) exceeded" } else { "solver timed out after " + fmt_i64(timeout_ms) + " ms" },
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: ce
         }
     }
     if verdict == "unknown" {
         if code != 0 {
             return Z3RunResult {
+                witness: None,
                 status: VERIFY_STATUS_SOLVER_ERROR,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: "solver exited with non-zero status " + fmt_i64(code) + " despite unknown output",
-                elapsed_ms: elapsed,
-                counterexample: ce,
-            }
-        }
-        if z3_has_error_expr(stderr_s) {
-            return Z3RunResult {
-                status: VERIFY_STATUS_SOLVER_ERROR,
-                raw_verdict: "malformed",
-                raw_output: raw_trimmed,
-                error_msg: "solver emitted error on stderr despite unknown output: " + z3_truncate_raw(stderr_s),
-                elapsed_ms: elapsed,
-                counterexample: ce,
+                elapsed_ms: deadline.elapsed_ms(),
+                counterexample: ce
             }
         }
         if let Some(bad) = z3_validate_stdout_lines(stdout_s, "unknown", true) {
             return Z3RunResult {
+                witness: None,
                 status: VERIFY_STATUS_SOLVER_ERROR,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: bad,
-                elapsed_ms: elapsed,
-                counterexample: ce,
+                elapsed_ms: deadline.elapsed_ms(),
+                counterexample: ce
             }
         }
-        if z3_reason_indicates_timeout(stdout_s) || z3_reason_indicates_timeout(stderr_s) {
-            let is_rlim = z3_reason_indicates_rlimit(stdout_s) || z3_reason_indicates_rlimit(stderr_s)
+        if z3_reason_indicates_timeout(stdout_s) {
+            let is_rlim = z3_reason_indicates_rlimit(stdout_s)
             return Z3RunResult {
+                witness: None,
                 status: VERIFY_STATUS_TIMEOUT,
                 raw_verdict: if is_rlim { "rlimit" } else { "timeout" },
                 raw_output: raw_trimmed,
                 error_msg: if is_rlim { "solver resource limit (rlimit) exceeded" } else { "solver timed out after " + fmt_i64(timeout_ms) + " ms" },
-                elapsed_ms: elapsed,
-                counterexample: ce,
+                elapsed_ms: deadline.elapsed_ms(),
+                counterexample: ce
             }
         }
-        if let Ok((c2, out2, err2, to2)) = z3_exec_stdin(solver, smt2 + "\n(get-info :reason-unknown)\n", timeout_ms) {
-            if !to2 && (c2 != 0 || z3_has_error_expr(out2) || z3_has_error_expr(err2)) {
+        if let Ok((c2, out2, err2, to2)) = z3_exec_stdin(solver, smt2 + "\n(get-info :reason-unknown)\n", deadline) {
+            if !to2 && (c2 != 0 || z3_has_error_expr(out2) || err2 != "") {
                 let edet = if trim(err2) != "" { z3_truncate_raw(err2) } else { z3_truncate_raw(out2) }
                 return Z3RunResult {
+                    witness: None,
                     status: VERIFY_STATUS_SOLVER_ERROR,
                     raw_verdict: "malformed",
                     raw_output: z3_truncate_raw(out2),
                     error_msg: "solver emitted error during :reason-unknown query: " + edet,
-                    elapsed_ms: unix_now_ms() - t0,
-                    counterexample: ce,
+                    elapsed_ms: deadline.elapsed_ms(),
+                    counterexample: ce
                 }
             }
             if to2 || z3_reason_indicates_timeout(out2) || z3_reason_indicates_timeout(err2) {
                 let is_rlim = !to2 && (z3_reason_indicates_rlimit(out2) || z3_reason_indicates_rlimit(err2))
                 return Z3RunResult {
+                    witness: None,
                     status: VERIFY_STATUS_TIMEOUT,
                     raw_verdict: if is_rlim { "rlimit" } else { "timeout" },
                     raw_output: z3_truncate_raw(out2),
                     error_msg: if is_rlim { "solver resource limit (rlimit) exceeded" } else { "solver timed out after " + fmt_i64(timeout_ms) + " ms" },
-                    elapsed_ms: unix_now_ms() - t0,
-                    counterexample: ce,
+                    elapsed_ms: deadline.elapsed_ms(),
+                    counterexample: ce
                 }
             }
             let reason = z3_extract_reason_unknown(out2)
             if reason != "" {
                 return Z3RunResult {
+                    witness: None,
                     status: VERIFY_STATUS_UNKNOWN,
                     raw_verdict: "unknown",
                     raw_output: z3_truncate_raw(out2),
                     error_msg: "solver returned unknown (" + reason + ")",
-                    elapsed_ms: unix_now_ms() - t0,
-                    counterexample: ce,
+                    elapsed_ms: deadline.elapsed_ms(),
+                    counterexample: ce
                 }
             }
         }
         return Z3RunResult {
+            witness: None,
             status: VERIFY_STATUS_UNKNOWN,
             raw_verdict: "unknown",
             raw_output: raw_trimmed,
-            error_msg: if stderr_s != "" { trim(stderr_s) } else { "solver returned unknown" },
-            elapsed_ms: elapsed,
-            counterexample: ce,
+            error_msg: "solver returned unknown",
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: ce
         }
     }
-    let detail = if stderr_s != "" { trim(stderr_s) } else if stdout_s != "" { raw_trimmed } else { "empty solver output" }
+    let detail = if stdout_s != "" { raw_trimmed } else { "empty solver output" }
     return Z3RunResult {
+        witness: None,
         status: VERIFY_STATUS_SOLVER_ERROR,
         raw_verdict: "malformed",
         raw_output: raw_trimmed,
         error_msg: "malformed solver response: " + detail,
-        elapsed_ms: elapsed,
-        counterexample: ce,
+        elapsed_ms: deadline.elapsed_ms(),
+        counterexample: ce
     }
+}
+
+// A model query is a separate one-shot solve. Never copy solver text into a
+// replay assertion until its literal and exact width have been validated.
+fn model_literal(raw: String, p: SmtParamInfo) -> Option[u128] {
+    if p.is_bool {
+        if raw == "true" { return Some(1) }
+        if raw == "false" { return Some(0) }
+        return None
+    }
+    return parse_literal(raw, p.bits)
+}
+
+struct ModelScore {
+    trace: u128 = 0,
+    carry: i64 = 0,
+    sum: u128 = 0,
+    nonzero: i64 = 0,
+    tuple: DomainVec[u128],
+    fixed: String = "",
+}
+
+fn improves(candidate: ModelScore, original: ModelScore) -> bool {
+    if candidate.trace != original.trace { return candidate.trace < original.trace }
+    if candidate.carry != original.carry { return candidate.carry < original.carry }
+    if candidate.sum != original.sum { return candidate.sum < original.sum }
+    if candidate.nonzero != original.nonzero { return candidate.nonzero < original.nonzero }
+    for i in 0..original.tuple.len() {
+        let a = candidate.tuple.index_get(i)
+        let b = original.tuple.index_get(i)
+        if a != b { return a < b }
+    }
+    return false
+}
+
+fn read_model(solver: String, query: String, params: DomainVec[SmtParamInfo], deadline: VcDeadline,
+    bindings: DomainVec[CounterexampleBinding], mut score: ModelScore) -> String {
+    let (code, output, errors, timed) = z3_exec_stdin(solver, smt_append_model_query(query, params), deadline)
+        catch { return "unavailable" }
+    if timed { return "timeout" }
+    if code != 0 || z3_has_error_expr(output) || errors != "" { return "malformed" }
+    if z3_first_verdict_token(output) != "sat" { return "unavailable" }
+    let mut pos: i64 = 0
+    if !consume(output, mut pos, "sat") || !consume(output, mut pos, "(") { return "malformed" }
+    let mut partial = false
+    for p in params {
+        if deadline.remaining_ms() == 0 { return "timeout" }
+        let raw = next_value(output, mut pos, p.smt_name) ?? { return "malformed" }
+        if raw == "" { return "malformed" }
+        let Some(value) = model_literal(raw, p) else {
+            if !p.is_bool && (p.bits < 1 || p.bits > 128 ||
+                (starts_with(raw, "(") && !starts_with(raw, "(_ bv"))) {
+                partial = true
+                continue
+            }
+            return "malformed"
+        }
+        let decoded = if p.is_bool { raw } else { decoded_literal(value, p.bits, p.signed) }
+        bindings.push(CounterexampleBinding { name: p.kova_name, kova_type: p.kova_type,
+            value: decoded, kind: p.kind, file: p.file, line: p.line, col: p.col })
+        if p.kind == "result" { continue }
+        score.fixed = score.fixed + "(assert (= " + p.smt_name + " " + raw + "))\n"
+        if p.kind == "trace" { score.trace = value; continue }
+        score.tuple.push(value)
+        if value != 0 { score.nonzero += 1 }
+        let mag = if p.is_bool { value } else { magnitude(value, p.bits, p.signed) }
+        let space = width_mask(128) - score.sum
+        if mag > space {
+            score.carry += 1
+            score.sum = mag - space - 1
+        } else { score.sum += mag }
+    }
+    if !consume(output, mut pos, ")") { return "malformed" }
+    skip_space(output, mut pos)
+    if pos != byte_len(output) { return "malformed" }
+    if partial { return "partial" }
+    return "available"
+}
+
+// Use a single optimization query, including the trace objective. An optimizer
+// model is only a candidate, never evidence of global minimality.
+fn objectives(params: DomainVec[SmtParamInfo], numeric: bool) -> String {
+    let mut trace = ""
+    let mut tuple = ""
+    let mut sum = ""
+    let mut nonzero = ""
+    for p in params {
+        if p.kind == "trace" { trace = "(minimize " + p.smt_name + ")\n"; continue }
+        if !numeric || p.kind == "result" { continue }
+        let sym = p.smt_name
+        let bits = if p.is_bool { 1 } else { p.bits }
+        let zero = "(_ bv0 " + fmt_i64(bits) + ")"
+        let encoded = if p.is_bool { "(ite " + sym + " #b1 #b0)" } else { sym }
+        let mag = if p.signed { "(ite (bvslt " + sym + " " + zero + ") (bvneg " + sym + ") " + sym + ")" } else { encoded }
+        sum = sum + " ((_ zero_extend " + fmt_i64(192 - bits) + ") " + mag + ")"
+        nonzero = nonzero + " (ite (= " + encoded + " " + zero + ") (_ bv0 64) (_ bv1 64))"
+        tuple = tuple + "(minimize " + encoded + ")\n"
+    }
+    if sum == "" { return trace }
+    return trace + "(minimize (bvadd (_ bv0 192)" + sum + "))\n(minimize (bvadd (_ bv0 64)" + nonzero + "))\n" + tuple
+}
+
+// Large aggregate objectives can exhaust Z3's resource limit. Try a
+// concrete small input under the same formula and remaining shrink budget.
+// A one-element slice exercises its first select without requiring an
+// unbounded search for an array model.
+fn small_inputs(params: DomainVec[SmtParamInfo]) -> String {
+    let mut constraints = ""
+    for p in params {
+        if p.kind == "result" || p.kind == "trace" { continue }
+        let n = if ends_with(p.kova_name, ".len") { "1" } else { "0" }
+        let value = if p.is_bool { "false" } else { "(_ bv" + n + " " + fmt_i64(p.bits) + ")" }
+        constraints = constraints + "(assert (= " + p.smt_name + " " + value + "))\n"
+    }
+    return constraints
+}
+
+fn minimize_witness(solver: String, prefix: String, params: DomainVec[SmtParamInfo], numeric: bool,
+    original: ModelScore, budget: WitnessBudget, memory: i64, selected: DomainVec[CounterexampleBinding],
+    mut evidence: WitnessEvidence) -> void {
+    if budget.max_shrink_queries < 1 { return }
+    let mut shrink = VcDeadline.new(budget.minimization_ms)
+    shrink.memory_mib = memory
+    let opts = objectives(params, numeric)
+    if opts == "" { return }
+    let candidate = DomainVec[CounterexampleBinding].new()
+    defer candidate.drop()
+    let mut score = ModelScore { trace: 0, sum: 0, tuple: DomainVec[u128].new() }
+    defer score.tuple.drop()
+    evidence.shrink_queries = 1
+    let mut state = read_model(solver, prefix + opts + "(check-sat)\n", params, shrink, candidate, mut score)
+    if state == "unavailable" && numeric && params.len() > 8 &&
+        budget.max_shrink_queries > 1 && shrink.remaining_ms() > 0 {
+        evidence.shrink_queries += 1
+        state = read_model(solver, prefix + small_inputs(params) + "(check-sat)\n", params, shrink, candidate, mut score)
+    }
+    evidence.shrink_ms = shrink.elapsed_ms()
+    if state == "timeout" || shrink.remaining_ms() == 0 { evidence.minimization = "timeout"; return }
+    if state != "available" { evidence.minimization = "unknown"; return }
+    if !improves(score, original) { evidence.minimization = "unchanged"; return }
+
+    let mut replay = VcDeadline.new(budget.replay_ms)
+    replay.memory_mib = memory
+    evidence.minimization = "invalid_candidate"
+    evidence.replay = "error"
+    let (code, output, errors, timed) = z3_exec_stdin(solver, prefix + score.fixed + "(check-sat)\n", replay)
+        catch { return }
+    evidence.replay_ms = replay.elapsed_ms()
+    if timed { evidence.replay = "timeout"; return }
+    if code != 0 || errors != "" { return }
+    if trim(output) != "sat" {
+        if trim(output) == "unsat" { evidence.replay = "model_divergence" }
+        return
+    }
+    evidence.replay = "matched"
+    evidence.minimization = "improved"
+    evidence.selected_model_digest = blake3_hex(score.fixed)
+    selected.clear()
+    selected.extend(candidate)
+}
+
+fn collect_witness(solver: String, smt2: String, params: DomainVec[SmtParamInfo], definitions: String,
+    numeric: bool, budget: WitnessBudget, memory: i64, mut result: Z3RunResult) -> void {
+    let mut extraction = VcDeadline.new(budget.extraction_ms)
+    extraction.memory_mib = memory
+    let inputs = params.clone()
+    defer inputs.drop()
+    let (step, bound) = z3_parse_minimize_directive(smt2)
+    if step != "" && bound >= 0 {
+        inputs.push(SmtParamInfo { smt_name: step, kova_name: "trace_steps", kova_type: "i64",
+            bits: 64, signed: false, is_bool: false, kind: "trace", file: "", line: 0, col: 0 })
+    }
+    if inputs.len() == 0 { return }
+    let mut edits = ScriptEdits { check_offset: -1 }
+    let (mode, _) = scan_script(smt2, 0, mut edits)
+    if mode == "reject" { return }
+    let pos = edits.check_offset
+    let prefix = byte_slice(smt2, 0, pos) + definitions
+    let mut evidence = WitnessEvidence { original: DomainVec[CounterexampleBinding].new() }
+    let mut score = ModelScore { trace: 0, sum: 0, tuple: DomainVec[u128].new() }
+    defer score.tuple.drop()
+    evidence.status = read_model(solver, prefix + "(check-sat)\n", inputs,
+        extraction, evidence.original, mut score)
+    evidence.extraction_ms = extraction.elapsed_ms()
+    if evidence.status == "available" {
+        evidence.original_model_digest = blake3_hex(score.fixed)
+        evidence.selected_model_digest = evidence.original_model_digest
+        result.counterexample.extend(evidence.original)
+        if numeric || step != "" {
+            minimize_witness(solver, prefix, inputs, numeric, score, budget, memory, result.counterexample, mut evidence)
+            if evidence.replay == "model_divergence" { result.error_msg = "model_divergence: original witness retained" }
+        }
+    } else if evidence.status == "partial" {
+        result.counterexample.extend(evidence.original)
+        result.error_msg = "counterexample model extraction: partial"
+    } else {
+        evidence.original.clear()
+        result.error_msg = "counterexample model extraction: " + evidence.status
+    }
+    result.witness = Some(evidence)
+}
+
+// Both pooled and one-shot paths use the same SMT command grammar.
+struct ScriptEdits {
+    prefix: String = "",
+    cursor: i64 = 0,
+    has_limit: bool = false,
+    check_offset: i64 = -1,
+}
+
+pub fn classify_script(script: String) -> (String, String) {
+    let mut edits = ScriptEdits { check_offset: -1 }
+    return scan_script(script, 0, mut edits)
+}
+
+pub fn bounded_script(script: String, limit: i64) -> Result[String, String] {
+    let mut edits = ScriptEdits { check_offset: -1 }
+    let (mode, reason) = scan_script(script, limit, mut edits)
+    if mode == "reject" { return Err(reason) }
+    if !edits.has_limit { edits.prefix = "(set-option :rlimit " + fmt_i64(limit) + ")\n" }
+    if edits.has_limit && edits.cursor == 0 { return Ok(script) }
+    let rewritten = edits.prefix + byte_slice(script, edits.cursor, byte_len(script))
+    let (checked, error) = classify_script(rewritten)
+    if checked == "reject" { return Err(error) }
+    return Ok(rewritten)
+}
+
+fn z3_pool_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 13 || c == 10
+}
+
+fn z3_pool_is_delim(c: i64) -> bool {
+    return c == 40 || c == 41 || c == 59 || c == 34 || c == 124 || z3_pool_is_ws(c)
+}
+
+fn z3_pool_is_digits(s: String) -> bool {
+    let n = byte_len(s)
+    if n == 0 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn z3_pool_is_fallback_only_cmd(head: String) -> bool {
+    return head == "exit" || head == "reset" || head == "reset-assertions"
+}
+
+fn z3_pool_is_forbidden_cmd(head: String) -> bool {
+    return head == "echo" || head == "include" || head == "get-info" ||
+        head == "get-option" || head == "set-info" || head == "simplify" ||
+        head == "apply" || head == "eval" || head == "check-sat-using" ||
+        head == "help" || starts_with(head, "dbg-")
+}
+
+fn z3_pool_is_forbidden_nested(head: String) -> bool {
+    return head == "exit" || head == "reset" || head == "reset-assertions" ||
+        head == "echo" || head == "include" || head == "set-option"
+}
+
+fn z3_pool_is_allowed_cmd(head: String) -> bool {
+    return head == "set-logic" || head == "set-option" || head == "declare-sort" ||
+        head == "define-sort" || head == "declare-const" || head == "declare-fun" ||
+        head == "define-fun" || head == "define-fun-rec" || head == "define-funs-rec" ||
+        head == "declare-datatype" || head == "declare-datatypes" || head == "assert" ||
+        head == "push" || head == "pop" || head == "check-sat" ||
+        head == "get-value" || head == "get-model" || head == "minimize" ||
+        head == "maximize" || head == "get-assertions" || head == "get-unsat-core"
+}
+
+fn z3_pool_is_approved_option(opt: String) -> bool {
+    return opt == ":produce-models" || opt == ":smt.relevancy" ||
+        opt == ":rlimit" || opt == ":timeout" ||
+        opt == ":smt.random_seed" || opt == ":random-seed"
+}
+
+fn z3_pool_validate_set_option(tok_count: i64, opt: String, val: String) -> (String, String) {
+    if tok_count != 3 { return ("reject", "malformed set-option arity") }
+    if opt == ":global-declarations" {
+        if val != "true" && val != "false" {
+            return ("reject", "invalid boolean value for :global-declarations")
+        }
+        return ("oneshot_fallback", "fallback option: :global-declarations")
+    }
+    if !z3_pool_is_approved_option(opt) {
+        return ("reject", "unapproved option: " + opt)
+    }
+    if opt == ":produce-models" {
+        if val != "true" && val != "false" {
+            return ("reject", "invalid boolean value for :produce-models")
+        }
+        return ("pool", "")
+    }
+    if !z3_pool_is_digits(val) {
+        return ("reject", "invalid integer value for " + opt)
+    }
+    return ("pool", "")
+}
+
+/// Classify an SMT-LIB2 script as:
+/// - `"pool"`: safe for persistent reset-isolated worker execution
+/// - `"oneshot_fallback"`: uses reset/exit/:global-declarations with no verdict spoofing
+/// - `"reject"`: contains `(echo ...)`, channel redirection, unapproved commands,
+///   malformed syntax, or missing `(check-sat)`; MUST NOT execute even on one-shot fallback.
+fn scan_script(smt2: String, limit: i64, mut edits: ScriptEdits) -> (String, String) {
+    let n = byte_len(smt2)
+    if n == 0 { return ("reject", "empty SMT script") }
+    let mut i: i64 = 0
+    let mut cmd_count: i64 = 0
+    let mut check_sat_count: i64 = 0
+    let mut fallback_reason = ""
+    while i < n {
+        let c = byte_at(smt2, i)
+        if c == 0 { return ("reject", "NUL byte in SMT script") }
+        if z3_pool_is_ws(c) {
+            i += 1
+            continue
+        }
+        if c == 59 {
+            while i < n && byte_at(smt2, i) != 10 {
+                if byte_at(smt2, i) == 0 { return ("reject", "NUL byte in SMT script") }
+                i += 1
+            }
+            continue
+        }
+        if c != 40 {
+            return ("reject", "unexpected token outside command")
+        }
+        let command_start = i
+        let mut value_start: i64 = 0
+        let mut nested = false
+        let mut depth: i64 = 0
+        let mut top_tok_count: i64 = 0
+        let mut top_head = ""
+        let mut top_opt = ""
+        let mut top_val = ""
+        let mut expect_head_depth: i64 = -1
+        let mut head_seen_stack = DomainVec[i64].with_capacity(8)
+        defer head_seen_stack.drop()
+        while i < n {
+            let ch = byte_at(smt2, i)
+            if ch == 0 {
+                return ("reject", "NUL byte in SMT script")
+            }
+            if z3_pool_is_ws(ch) {
+                i += 1
+                continue
+            }
+            if ch == 59 {
+                while i < n && byte_at(smt2, i) != 10 {
+                    if byte_at(smt2, i) == 0 {
+                        return ("reject", "NUL byte in SMT script")
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if ch == 40 {
+                if depth == 1 { nested = true }
+                depth += 1
+                head_seen_stack.push(depth)
+                expect_head_depth = depth
+                i += 1
+                continue
+            }
+            if ch == 41 {
+                if head_seen_stack.len() > 0 && head_seen_stack.index_get(head_seen_stack.len() - 1) == depth {
+                    let _ = head_seen_stack.pop()
+                }
+                expect_head_depth = if head_seen_stack.len() > 0 { head_seen_stack.index_get(head_seen_stack.len() - 1) } else { -1 }
+                depth -= 1
+                i += 1
+                if depth == 0 { break }
+                continue
+            }
+            let mut tok = ""
+            if ch == 34 {
+                let start = i
+                i += 1
+                let mut closed = false
+                while i < n {
+                    let sc = byte_at(smt2, i)
+                    if sc == 0 {
+                        return ("reject", "NUL byte in SMT string")
+                    }
+                    if sc == 34 {
+                        if i + 1 < n && byte_at(smt2, i + 1) == 34 {
+                            i += 2
+                            continue
+                        }
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed {
+                    return ("reject", "unclosed string literal")
+                }
+                tok = byte_slice(smt2, start, i)
+            } else if ch == 124 {
+                let start = i
+                i += 1
+                let mut closed = false
+                while i < n {
+                    let qc = byte_at(smt2, i)
+                    if qc == 0 {
+                        return ("reject", "NUL byte in SMT symbol")
+                    }
+                    if qc == 124 {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed {
+                    return ("reject", "unclosed quoted symbol")
+                }
+                tok = byte_slice(smt2, start, i)
+            } else {
+                let start = i
+                while i < n && !z3_pool_is_delim(byte_at(smt2, i)) {
+                    if byte_at(smt2, i) == 0 {
+                        return ("reject", "NUL byte in SMT token")
+                    }
+                    i += 1
+                }
+                tok = byte_slice(smt2, start, i)
+            }
+            if expect_head_depth == depth {
+                if head_seen_stack.len() > 0 && head_seen_stack.index_get(head_seen_stack.len() - 1) == depth {
+                    let _ = head_seen_stack.pop()
+                }
+                expect_head_depth = if head_seen_stack.len() > 0 { head_seen_stack.index_get(head_seen_stack.len() - 1) } else { -1 }
+                if depth > 1 && z3_pool_is_forbidden_nested(tok) {
+                    return ("reject", "forbidden nested command: " + tok)
+                }
+            }
+            if depth == 1 {
+                if top_tok_count == 0 { top_head = tok }
+                else if top_tok_count == 1 { top_opt = tok }
+                else if top_tok_count == 2 { top_val = tok; value_start = i - byte_len(tok) }
+                top_tok_count += 1
+            }
+        }
+        if depth != 0 { return ("reject", "unbalanced parentheses") }
+        if top_tok_count == 0 { return ("reject", "empty command form") }
+        if z3_pool_is_forbidden_cmd(top_head) {
+            return ("reject", "forbidden command: " + top_head)
+        }
+        if z3_pool_is_fallback_only_cmd(top_head) {
+            if fallback_reason == "" { fallback_reason = "fallback command: " + top_head }
+            cmd_count += 1
+            continue
+        }
+        if !z3_pool_is_allowed_cmd(top_head) {
+            return ("reject", "unapproved command: " + top_head)
+        }
+        if top_head == "check-sat" {
+            if nested || top_tok_count != 1 { return ("reject", "malformed check-sat") }
+            edits.check_offset = command_start
+            check_sat_count += 1
+        }
+        if top_head == "set-option" {
+            if nested { return ("reject", "nested set-option argument") }
+            let (opt_mode, opt_reason) = z3_pool_validate_set_option(top_tok_count, top_opt, top_val)
+            if opt_mode == "reject" { return ("reject", opt_reason) }
+            if limit > 0 && top_opt == ":rlimit" {
+                edits.has_limit = true
+                let requested = parse_i64(top_val) ?? 0
+                if requested <= 0 || requested > limit {
+                    edits.prefix = edits.prefix + byte_slice(smt2, edits.cursor, value_start) + fmt_i64(limit)
+                    edits.cursor = value_start + byte_len(top_val)
+                }
+            }
+            if opt_mode == "oneshot_fallback" && fallback_reason == "" {
+                fallback_reason = opt_reason
+            }
+        }
+        cmd_count += 1
+    }
+    if cmd_count == 0 { return ("reject", "empty SMT script") }
+    if check_sat_count != 1 {
+        return ("reject", "expected exactly one check-sat command")
+    }
+    if fallback_reason != "" { return ("oneshot_fallback", fallback_reason) }
+    return ("pool", "")
 }

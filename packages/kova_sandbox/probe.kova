@@ -1,0 +1,120 @@
+//! Host confinement capability probe and fail-closed backend selection.
+package kova_sandbox
+
+import std.os.{host_os}
+
+@cfg(target_os: "macos")
+extern "C" fn access(path: String, mode: i32) -> i32
+
+@cfg(target_os: "macos")
+fn macos_seatbelt_available() -> bool {
+    // X_OK = 1
+    let rc = unsafe { access("/usr/bin/sandbox-exec", 1) }
+    return rc == 0
+}
+
+@cfg(target_os: "linux")
+fn macos_seatbelt_available() -> bool {
+    return false
+}
+
+@cfg(target_os: "windows")
+fn macos_seatbelt_available() -> bool {
+    return false
+}
+
+/// Probe the current OS host for supported process-confinement mechanisms.
+pub fn sandbox_probe_host() -> SandboxCapabilities {
+    let os_name = host_os()
+    if os_name == "macos" {
+        let sb = macos_seatbelt_available()
+        return SandboxCapabilities {
+            host_os: os_name,
+            supports_rlimit: true,
+            supports_seatbelt: sb,
+            supports_no_new_privs: false,
+            supports_seccomp_bpf: false,
+            supports_job_object: false,
+            confinement_denied_by_host: !sb,
+            detail: if sb { "macOS Seatbelt (/usr/bin/sandbox-exec) + setrlimit available" } else { "macOS sandbox-exec unavailable" },
+        }
+    }
+    if os_name == "linux" {
+        return SandboxCapabilities {
+            host_os: os_name,
+            supports_rlimit: true,
+            supports_seatbelt: false,
+            supports_no_new_privs: true,
+            supports_seccomp_bpf: true,
+            supports_job_object: false,
+            confinement_denied_by_host: false,
+            detail: "Linux setrlimit + PR_SET_NO_NEW_PRIVS + seccomp-bpf filter available",
+        }
+    }
+    if os_name == "windows" {
+        return SandboxCapabilities {
+            host_os: os_name,
+            supports_rlimit: false,
+            supports_seatbelt: false,
+            supports_no_new_privs: false,
+            supports_seccomp_bpf: false,
+            supports_job_object: false,
+            confinement_denied_by_host: true,
+            detail: "Windows JobObject backend stubbed (not yet linked on this host)",
+        }
+    }
+    return SandboxCapabilities {
+        host_os: os_name,
+        supports_rlimit: false,
+        supports_seatbelt: false,
+        supports_no_new_privs: false,
+        supports_seccomp_bpf: false,
+        supports_job_object: false,
+        confinement_denied_by_host: true,
+        detail: "unsupported host OS for process confinement",
+    }
+}
+
+/// Select the strongest available confinement backend, failing closed when
+/// `require_confinement` is true (or `policy.require_os_confinement` is true)
+/// and the host cannot enforce OS-level isolation.
+pub fn sandbox_select_backend(
+    policy: SandboxPolicy,
+    caps: SandboxCapabilities,
+    require_confinement: bool,
+) -> Result[SandboxBackend, SandboxError] {
+    policy_validate(policy)?
+    let strict = require_confinement || policy.require_os_confinement
+    if caps.supports_seatbelt && !caps.confinement_denied_by_host {
+        return Ok(SandboxBackend.MacosSeatbelt)
+    }
+    if caps.supports_seccomp_bpf && !caps.confinement_denied_by_host {
+        return Ok(SandboxBackend.LinuxSeccomp)
+    }
+    if caps.supports_job_object && !caps.confinement_denied_by_host {
+        return Ok(SandboxBackend.WindowsJobObject)
+    }
+    // SDD-06 §4.11: `LinuxPrctlRlimit` is ineligible for strict / T3 / T4 confinement.
+    if strict {
+        return Err(SandboxError.ConfinementUnavailable(caps.detail))
+    }
+    if caps.supports_no_new_privs && !caps.confinement_denied_by_host {
+        return Ok(SandboxBackend.LinuxPrctlRlimit)
+    }
+    return Ok(SandboxBackend.None)
+}
+
+/// Strict backend selector for T3 CT-JIT and T4 plugin workers.
+/// Always fails closed if `policy.require_os_confinement` is false or no strong
+/// OS confinement backend (Seatbelt / seccomp-bpf / Windows JobObject+AppContainer)
+/// is available. `LinuxPrctlRlimit` and `None` are rejected unconditionally.
+pub fn sandbox_select_ct_backend(
+    policy: SandboxPolicy,
+    caps: SandboxCapabilities,
+) -> Result[SandboxBackend, SandboxError] {
+    policy_validate(policy)?
+    if !policy.require_os_confinement {
+        return Err(SandboxError.InvalidPolicy("CT-JIT worker requires require_os_confinement == true"))
+    }
+    return sandbox_select_backend(policy, caps, true)
+}

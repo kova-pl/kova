@@ -26,7 +26,7 @@ class EvidenceTests(unittest.TestCase):
                      "--emit-receipt", self.receipt, self.source]
 
     def invoke(self, *args, code=0):
-        result = subprocess.run([os.environ["KOVA_BIN"], *args], capture_output=True, text=True)
+        result = subprocess.run([os.environ["KOVA_BIN"], *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertEqual(result.returncode, code, (result.stderr + result.stdout)[:600])
         return result.stdout
 
@@ -43,7 +43,7 @@ class EvidenceTests(unittest.TestCase):
                 self.obs.write_text(json.dumps(self.base | changes))
                 ok = state == "WithPremises"
                 text = self.invoke(*self.args, code=0 if ok else 1)
-                receipt = json.loads(self.receipt.read_text())
+                receipt = json.loads(self.receipt.read_text(encoding="utf-8", errors="replace"))
                 self.assertEqual(receipt["evidence_state"], state)
                 self.assertEqual(receipt["framework_gate_passed"], ok)
                 self.assertIn("not_universal_proof", text)
@@ -60,7 +60,7 @@ class EvidenceTests(unittest.TestCase):
         self.obs.write_text(json.dumps(self.base))
         report = json.loads(self.invoke(*self.args, "--json"))
         self.assertEqual(report["evidence_state"], "WithPremises")
-        receipt = json.loads(self.receipt.read_text())
+        receipt = json.loads(self.receipt.read_text(encoding="utf-8", errors="replace"))
         receipt["caller_coverage"]["hit_callsites"] = 0
         self.receipt.write_text(json.dumps(receipt))
         self.invoke("query", "--framework-receipt", self.receipt, "--json", code=2)

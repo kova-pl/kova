@@ -3,7 +3,7 @@
 
 Covers:
   - KOV-1867: G1 scalar bounds (i64::MIN/MAX, MIN/-1, div/mod by zero), slice bounds
-              (negative/end OOB), uninitialized read (MaybeUninit), Option/Result
+              (negative/end OOB), uninitialized slot read, Option/Result
               invalid unwrap, execution vs proof semantics parity, explicit uncovered
               status, and runtime-check non-removal guarantee.
   - KOV-1869: Tagged payload enums, nested patterns, inactive-variant payload isolation,
@@ -130,6 +130,7 @@ class TestVerifyCoreCorpus(unittest.TestCase):
             "safe_i64_abs_bounds",
             "safe_i64_div",
             "safe_i64_rem",
+            "safe_i64_min_rem_neg_one",
             "safe_slice_read",
             "safe_slice_write_and_read",
             "safe_maybe_uninit_write_then_read",
@@ -150,7 +151,6 @@ class TestVerifyCoreCorpus(unittest.TestCase):
             self.skipTest("z3 not installed in environment")
         negative_cases = [
             ("bug_i64_min_div_neg_one", {"a": "-9223372036854775808", "d": "-1"}),
-            ("bug_i64_min_rem_neg_one", {"a": "-9223372036854775808", "d": "-1"}),
             ("bug_i64_max_add_overflow", {}),
             ("bug_i64_min_neg_overflow", {"x": "-9223372036854775808"}),
             ("bug_div_by_zero", {"b": "0"}),
@@ -607,7 +607,7 @@ class TestVerifyCoreCorpus(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
 
-            # 1. KOV-1867: MaybeUninit.write() inside inductive @loop_invariant loop MUST be havoced.
+            # A raw slot is rejected before SMT lowering, even inside a proof target.
             mu_loop = tdir / "mu_loop_havoc.kova"
             mu_loop.write_text(
                 "package mu_loop_havoc\n"
@@ -627,14 +627,36 @@ class TestVerifyCoreCorpus(unittest.TestCase):
                 encoding="utf-8",
             )
             r1, p1 = self.verify_fn(mu_loop, "bug_mu_write_in_loop")
-            self.assertEqual(r1.returncode, 10, f"MaybeUninit write in loop MUST NOT prove: {r1.stdout}\n{r1.stderr}")
+            self.assertEqual(r1.returncode, 2, r1.stdout)
+            self.assertIn("E0223", r1.stdout)
+            self.assertNotEqual(p1["status"], "proved")
+
+            # Exercise loop havoc independently with a legal initialized slot.
+            model = mu_loop.read_text(encoding="utf-8").replace(
+                "let mut slot: MaybeUninit[i64] = builtin.uninit[MaybeUninit[i64]]()", "let mut slot = 0"
+            ).replace("let _ = slot.write(1)", "slot = 1").replace(
+                "let _ = slot.write(999)", "slot = 999"
+            ).replace("unsafe { slot.assume_init() }", "slot")
+            mu_loop.write_text(model, encoding="utf-8")
+            r1, p1 = self.verify_fn(mu_loop, "bug_mu_write_in_loop")
+            self.assertEqual(r1.returncode, 10, r1.stdout)
             self.assertEqual(p1["status"], "failed")
 
             # 2. KOV-1869: Arrays/slices of payload enums MUST fail-closed with NOT_CHECKED (never drop payloads).
             enum_arr = tdir / "enum_array_not_checked.kova"
             enum_arr.write_text(
                 "package enum_array_not_checked\n"
+                "import std.cmp.{PartialEq}\n"
                 "pub enum Frame { Empty, Data(i64, i64) }\n"
+                "impl PartialEq for Frame {\n"
+                "    @no_suspend\n"
+                "    pub fn eq(self, other: Frame) -> bool {\n"
+                "        match self {\n"
+                "            Frame.Empty => match other { Frame.Empty => true, Frame.Data(_, _) => false },\n"
+                "            Frame.Data(a, b) => match other { Frame.Data(c, d) => a == c && b == d, Frame.Empty => false },\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
                 "@ensures(res => res == true)\n"
                 "pub fn bug_payload_enum_array_eq() -> bool {\n"
                 "    let arr: [2]Frame = [Frame.Data(1, 2), Frame.Data(999, 888)]\n"

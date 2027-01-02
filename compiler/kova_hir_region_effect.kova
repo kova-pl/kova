@@ -1,0 +1,534 @@
+package stage1.kova_hir_region_effect
+
+import kova_hir_model
+import kova_hir_pool
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf}
+import stage1.verify.proof_api.{key_field}
+import stage1.abi_flags.{CBPIR_FN_BORROW_MUT_SELF}
+import stage1.storage.vec.{DomainVec}
+import kova_syntax_arena.{AstSpan, AST_FLAG_INCLUSIVE}
+
+pub enum RegionAccess {
+    Read,
+    Write,
+    ReadWrite,
+    Rebind,
+    Invalidate,
+    Escape,
+    Unknown,
+}
+
+pub enum RegionRootKind {
+    Local,
+    Parameter,
+    Global,
+    Captured,
+    Resource,
+    Unknown,
+}
+
+pub struct RegionProjection {
+    pub kind: u8,
+    pub field_sym: u32,
+    pub field_ordinal: u32,
+    pub index_expr: ExprId,
+    pub lo_expr: ExprId,
+    pub hi_expr: ExprId,
+    pub inclusive: bool,
+    pub static_step: HirPlaceStep,
+}
+
+pub struct RegionEffect {
+    pub root_kind: RegionRootKind,
+    pub root_id: u32,
+    pub owner_local: u32,
+    pub parameter_ordinal: i64,
+    pub generation: i64,
+    pub access: RegionAccess,
+    pub projection_start: u32,
+    pub projection_len: u32,
+    pub permission: String,
+    pub live_start: i64,
+    pub live_end: i64,
+    pub site_expr: ExprId,
+    pub span: AstSpan,
+    pub complete: bool,
+}
+
+pub struct WriteSetSummary {
+    pub effects: DomainVec[RegionEffect],
+    pub projections: DomainVec[RegionProjection],
+    pub written_roots: DomainVec[u32],
+    pub read_roots: DomainVec[u32],
+    pub invalidated_roots: DomainVec[u32],
+    pub may_abort: bool,
+    pub may_suspend: bool,
+    pub may_escape: bool,
+    pub complete: bool,
+    pub incomplete_reason: String,
+    pub digest: String,
+}
+
+pub fn parameter_may_write(hir: TypedHir, pm: HirParam, arg: HirExpr) -> bool {
+    let r = hir.pool.type_row(pm.type_id)
+    return pm.is_mut || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_PTR_MUT ||
+        (r.kind == HIR_TY_REF && (r.tag_bits == HIR_REF_MUT || r.tag_bits == HIR_REF_SCOPED_MUT)) ||
+        (arg.flags & HIR_EFLAG_MUT_ARG) != 0
+}
+
+pub fn empty_write_set() -> WriteSetSummary {
+    return WriteSetSummary { effects: DomainVec[RegionEffect].new(), projections: DomainVec[RegionProjection].new(),
+        written_roots: DomainVec[u32].new(), read_roots: DomainVec[u32].new(), invalidated_roots: DomainVec[u32].new(),
+        may_abort: false, may_suspend: false, may_escape: false, complete: true, incomplete_reason: "", digest: "" }
+}
+
+fn incomplete(mut out: WriteSetSummary, reason: String) {
+    if out.complete { out.incomplete_reason = reason }
+    out.complete = false
+}
+
+pub fn record_place(hir: TypedHir, owner: u32, site: u32, access: RegionAccess, mut out: WriteSetSummary) {
+    let first = out.projections.len()
+    let mut id = site
+    while true {
+        let e = hir.exprs.get(hir_i64(id)) ?? { incomplete(mut out, "missing place"); return }
+        if e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL {
+            let mut kind = if e.kind == HIR_EXPR_LOCAL { RegionRootKind.Local } else { RegionRootKind.Global }
+            let mut ordinal: i64 = -1
+            let mut root = e.data0
+            if e.kind == HIR_EXPR_LOCAL {
+                if let Some(local) = hir.locals.get(hir_i64(root)) {
+                    if local.loan_owner_local != HIR_NONE {
+                        root = local.loan_owner_local
+                        incomplete(mut out, "unresolved loan projection")
+                    }
+                    if local.is_param {
+                        kind = RegionRootKind.Parameter
+                        if let Some(f) = hir.funcs.get(hir_i64(owner)) {
+                            for j in 0..hir_i64(f.param_len) {
+                                if hir.params.index_get(hir_i64(f.param_start) + j).local_id == root { ordinal = j; break }
+                            }
+                        }
+                        if ordinal < 0 { incomplete(mut out, "missing parameter") }
+                    }
+                } else { incomplete(mut out, "missing local") }
+            }
+            if access == RegionAccess.Read { out.read_roots.push(root) }
+            else if access == RegionAccess.Invalidate { out.invalidated_roots.push(root) }
+            else { out.written_roots.push(root) }
+            let n = out.projections.len() - first
+            for j in 0..(n / 2) {
+                let last = first + n - 1 - j
+                let tmp = out.projections.index_get(first + j)
+                let _ = out.projections.set(first + j, out.projections.index_get(last))
+                let _ = out.projections.set(last, tmp)
+            }
+            out.effects.push(RegionEffect { root_kind: kind, root_id: root, owner_local: e.data0,
+                parameter_ordinal: ordinal, generation: 0, access: access, projection_start: hir_u32(first),
+                projection_len: hir_u32(n), permission: if access == RegionAccess.Read { "shared" } else { "exclusive" },
+                live_start: out.effects.len(), live_end: out.effects.len() + 1, site_expr: site,
+                span: hir.exprs.index_get(hir_i64(site)).span, complete: out.complete })
+            return
+        }
+        if (e.kind != HIR_EXPR_FIELD && e.kind != HIR_EXPR_INDEX) || out.projections.len() - first >= hir.exprs.len() {
+            incomplete(mut out, "unknown place")
+            return
+        }
+        let field = e.kind == HIR_EXPR_FIELD
+        let slice = !field && (e.flags & HIR_EFLAG_SUBSLICE) != 0
+        let k = if field { PROJ_FIELD } else if slice { PROJ_SUBSLICE } else { PROJ_INDEX_DYNAMIC }
+        let sym = if field { e.data1 } else { HIR_NONE }
+        out.projections.push(RegionProjection { kind: k, field_sym: sym, field_ordinal: if field { e.data2 } else { HIR_NONE },
+            index_expr: if field || slice { HIR_NONE } else { e.data1 },
+            lo_expr: if slice { e.data1 } else { HIR_NONE }, hi_expr: if slice { e.data2 } else { HIR_NONE },
+            inclusive: slice && (e.data3 & builtin.to[u32](AST_FLAG_INCLUSIVE)) != 0,
+            static_step: HirPlaceStep { kind: k, sym_or_local: sym, const_idx: 0,
+                has_start: false, start_idx: 0, has_end: false, end_idx: 0 } })
+        id = e.data0
+    }
+}
+
+pub struct HirVisit {
+    pub kind: u8,
+    pub id: u32,
+}
+
+const EXPR: u8 = 0
+const BLOCK: u8 = 1
+const STMT: u8 = 2
+const WRITE: u8 = 3
+const CALL: u8 = 4
+pub const VISIT_PATTERN: u8 = 5
+pub const VISIT_FIELD: u8 = 6
+pub const VISIT_ARM: u8 = 7
+pub const VISIT_ARM_BODY: u8 = 8
+pub const VISIT_MATCH_END: u8 = 9
+
+// Reuse the traversal stack and trace storage for every body in a module.
+pub struct EffectWalk {
+    pub direct_only: bool,
+    stack: DomainVec[HirVisit],
+    pub trace: DomainVec[HirVisit],
+    pub callees: DomainVec[u32],
+}
+
+pub fn effect_walk() -> EffectWalk {
+    return EffectWalk { direct_only: false, stack: DomainVec[HirVisit].new(), trace: DomainVec[HirVisit].new(),
+        callees: DomainVec[u32].new() }
+}
+
+fn schedule(w: EffectWalk, kind: u8, id: u32) {
+    w.stack.push(HirVisit { kind: kind, id: id })
+}
+
+fn schedule_list(hir: TypedHir, w: EffectWalk, kind: u8, start: u32, count: u32, mut out: WriteSetSummary) {
+    let mut i = hir_i64(count)
+    if i > 0 && hir_i64(start) + i > hir.extra_u32.len() { incomplete(mut out, "missing list"); return }
+    while i > 0 {
+        i -= 1
+        schedule(w, kind, hir.extra_u32.index_get(hir_i64(start) + i))
+    }
+}
+
+fn call_effects(hir: TypedHir, w: EffectWalk, owner: u32, e: HirExpr,
+                summaries: DomainVec[WriteSetSummary], mut out: WriteSetSummary) {
+    let mut fid = e.data0
+    if e.kind == HIR_EXPR_INDIRECT_CALL {
+        let callee = hir.exprs.get(hir_i64(fid)) ?? { incomplete(mut out, "missing target"); return }
+        if callee.kind != HIR_EXPR_FN_REF { incomplete(mut out, "unvalidated_dispatch"); return }
+        fid = callee.data0
+    } else if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        let name = hir.pool.sym_text(e.data3)
+        if name == "panic" || name == "assert" { out.may_abort = true }
+        else if name == "drop" || name == "ptr_store" || name == "builtin.drop_in_place" {
+            let arg = hir.extra_u32.get(hir_i64(e.data1)) ?? { incomplete(mut out, "missing argument"); return }
+            record_place(hir, owner, arg, if name == "ptr_store" { RegionAccess.Write } else { RegionAccess.Invalidate }, mut out)
+            if name == "ptr_store" { incomplete(mut out, "unknown pointer alias") }
+        } else if name != "len" && name != "size_of" && name != "align_of" {
+            incomplete(mut out, "unknown builtin")
+        }
+        return
+    } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+        incomplete(mut out, "unvalidated_dispatch")
+        return
+    }
+    let f = hir.funcs.get(hir_i64(fid)) ?? { incomplete(mut out, "missing callee"); return }
+    w.callees.push(fid)
+    if e.data2 != f.param_len { incomplete(mut out, "call arity"); return }
+    if (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 { out.may_suspend = true }
+    for i in 0..hir_i64(f.param_len) {
+        let pm = hir.params.get(hir_i64(f.param_start) + i) ?? { incomplete(mut out, "missing formal"); return }
+        let arg = hir.extra_u32.get(hir_i64(e.data1) + i) ?? { incomplete(mut out, "missing argument"); return }
+        let actual = hir.exprs.get(hir_i64(arg)) ?? { incomplete(mut out, "missing actual"); return }
+        if parameter_may_write(hir, pm, actual) || (i == 0 && (f.cbpir_flags & CBPIR_FN_BORROW_MUT_SELF) != 0) {
+            record_place(hir, owner, arg, RegionAccess.Write, mut out)
+            if hir.pool.type_row(pm.type_id).kind == HIR_TY_PTR_MUT { incomplete(mut out, "unknown pointer alias") }
+        }
+        if pm.is_move && actual.kind == HIR_EXPR_LOCAL { record_place(hir, owner, arg, RegionAccess.Invalidate, mut out) }
+    }
+    if let Some(child) = summaries.get(hir_i64(fid)) {
+        out.may_abort = out.may_abort || child.may_abort
+        out.may_suspend = out.may_suspend || child.may_suspend
+        out.may_escape = out.may_escape || child.may_escape
+        if !child.complete { incomplete(mut out, "incomplete callee") }
+        for j in 0..child.effects.len() {
+            let effect = child.effects.index_get(j)
+            if effect.root_kind == RegionRootKind.Global { record_place(hir, owner, effect.site_expr, effect.access, mut out) }
+        }
+    } else if !w.direct_only || f.is_imported || f.is_extern || f.body_id == HIR_NONE { incomplete(mut out, "missing summary") }
+}
+
+fn walk_stmt(hir: TypedHir, w: EffectWalk, s: HirStmt, mut out: WriteSetSummary) {
+    if s.kind == HIR_STMT_ASSIGN {
+        schedule(w, WRITE, s.data1)
+        schedule(w, EXPR, s.data2)
+        schedule(w, EXPR, s.data1)
+    } else if s.kind == HIR_STMT_LET {
+        if s.data3 != HIR_NONE { schedule(w, BLOCK, s.data3) }
+        schedule(w, EXPR, s.data1)
+    } else if s.kind == HIR_STMT_FOR || s.kind == HIR_STMT_WHILE {
+        schedule(w, BLOCK, s.data1)
+        if s.kind == HIR_STMT_FOR && s.data2 != HIR_NONE { schedule(w, EXPR, s.data2) }
+        schedule(w, EXPR, s.data0)
+    } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER ||
+              s.kind == HIR_STMT_TRUSTED_PREMISE || s.kind == HIR_STMT_RETURN {
+        if s.kind != HIR_STMT_RETURN || s.data0 != HIR_NONE { schedule(w, EXPR, s.data0) }
+    } else if s.kind != HIR_STMT_EMPTY && s.kind != HIR_STMT_BREAK && s.kind != HIR_STMT_CONTINUE {
+        incomplete(mut out, "unsupported statement")
+    }
+}
+
+fn walk_expr(hir: TypedHir, w: EffectWalk, owner: u32, id: u32, e: HirExpr, mut out: WriteSetSummary) {
+    let k = e.kind
+    if k == HIR_EXPR_LOCAL || k == HIR_EXPR_GLOBAL {
+        record_place(hir, owner, id, RegionAccess.Read, mut out)
+    } else if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL || k == HIR_EXPR_INDIRECT_CALL {
+        schedule(w, CALL, id)
+        schedule_list(hir, w, EXPR, e.data1, e.data2, mut out)
+        if k == HIR_EXPR_INDIRECT_CALL { schedule(w, EXPR, e.data0) }
+    } else if k == HIR_EXPR_INDEX {
+        out.may_abort = true
+        let slice = (e.flags & HIR_EFLAG_SUBSLICE) != 0
+        if slice && e.data2 != HIR_NONE { schedule(w, EXPR, e.data2) }
+        if !slice || e.data1 != HIR_NONE { schedule(w, EXPR, e.data1) }
+        schedule(w, EXPR, e.data0)
+    } else if k == HIR_EXPR_BINARY || k == HIR_EXPR_UNARY {
+        out.may_abort = true
+        if k == HIR_EXPR_BINARY { schedule(w, EXPR, e.data2) }
+        schedule(w, EXPR, e.data1)
+    } else if k == HIR_EXPR_FIELD || k == HIR_EXPR_CAST || k == HIR_EXPR_TRY {
+        schedule(w, EXPR, e.data0)
+    } else if k == HIR_EXPR_NEW || k == HIR_EXPR_ORELSE || k == HIR_EXPR_CATCH || k == HIR_EXPR_FIELD_COMPOSE || k == HIR_EXPR_FIELD_OP {
+        if k == HIR_EXPR_FIELD_OP && e.data2 != HIR_NONE { schedule(w, EXPR, e.data2); incomplete(mut out, "field mutation") }
+        if k != HIR_EXPR_NEW || e.data1 != HIR_NONE { schedule(w, EXPR, e.data1) }
+        schedule(w, EXPR, e.data0)
+    } else if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_GHOST || k == HIR_EXPR_WITH {
+        schedule(w, BLOCK, e.data0)
+        if k == HIR_EXPR_WITH && e.data1 != 0 { schedule(w, EXPR, e.data2) }
+    } else if k == HIR_EXPR_IF {
+        if e.data2 != HIR_NONE { schedule(w, EXPR, e.data2) }
+        schedule(w, BLOCK, e.data1)
+        schedule(w, EXPR, e.data0)
+    } else if k == HIR_EXPR_MATCH {
+        let mut i = hir_i64(e.data2)
+        if hir_i64(e.data1) + i * 3 > hir.extra_u32.len() { incomplete(mut out, "missing arms"); return }
+        schedule(w, VISIT_MATCH_END, 0)
+        while i > 0 {
+            i -= 1
+            let start = hir_i64(e.data1) + i * 3
+            schedule(w, EXPR, hir.extra_u32.index_get(start + 2))
+            schedule(w, VISIT_ARM_BODY, 0)
+            let guard = hir.extra_u32.index_get(start + 1)
+            if guard != HIR_NONE { schedule(w, EXPR, guard) }
+            schedule(w, VISIT_PATTERN, hir.extra_u32.index_get(start))
+            schedule(w, VISIT_ARM, hir_u32(i))
+        }
+        schedule(w, EXPR, e.data0)
+    } else if k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_TUPLE_LIT || k == HIR_EXPR_TEMPLATE {
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 { schedule(w, EXPR, e.data2) }
+        else { schedule_list(hir, w, EXPR, e.data0, e.data1, mut out) }
+    } else if k == HIR_EXPR_STRUCT_LIT || k == HIR_EXPR_ENUM_CTOR || k == HIR_EXPR_SUSPEND {
+        if k == HIR_EXPR_SUSPEND { out.may_suspend = true }
+        if k == HIR_EXPR_ENUM_CTOR && e.data2 == 1 { schedule(w, EXPR, e.data1) }
+        else { schedule_list(hir, w, EXPR, e.data1, e.data2, mut out) }
+    } else if k == HIR_EXPR_CLOSURE {
+        let cl = hir.closures.get(hir_i64(e.data0)) ?? { incomplete(mut out, "missing closure"); return }
+        for i in 0..hir_i64(cl.capture_len) {
+            let cap = hir.captures.get(hir_i64(cl.capture_start) + i) ?? { incomplete(mut out, "missing capture"); return }
+            out.read_roots.push(cap.local_id)
+            if cap.by_move { out.invalidated_roots.push(cap.local_id) }
+            if cap.by_mut {
+                out.written_roots.push(cap.local_id)
+                out.may_escape = true
+                incomplete(mut out, "mutable capture")
+            }
+        }
+    } else if k == HIR_EXPR_SELECT {
+        out.may_suspend = true
+        incomplete(mut out, "select targets")
+    } else if k == HIR_EXPR_ERROR || (k > HIR_EXPR_FN_REF && k != HIR_EXPR_FIELD_PROJ) {
+        incomplete(mut out, "unsupported expression")
+    }
+}
+
+pub fn walk_hir_effects(hir: TypedHir, owner: u32, w: EffectWalk, start: HirVisit,
+                        summaries: DomainVec[WriteSetSummary], mut out: WriteSetSummary) {
+    w.trace.clear()
+    w.callees.clear()
+    w.stack.clear()
+    w.stack.push(start)
+    let mut fuel = 4 * (hir.pats.len() + hir.exprs.len() + hir.stmts.len() + hir.blocks.len() + hir.extra_u32.len() + 1)
+    while w.stack.len() > 0 {
+        fuel -= 1
+        if fuel < 0 { incomplete(mut out, "cyclic or exhausted traversal"); break }
+        let item = w.stack.pop() ?? { break }
+        let id = hir_i64(item.id)
+        if item.kind == WRITE { record_place(hir, owner, item.id, RegionAccess.Write, mut out) }
+        else if item.kind == CALL { call_effects(hir, w, owner, hir.exprs.index_get(id), summaries, mut out) }
+        else if item.kind == VISIT_PATTERN {
+            let p = hir.pats.get(id) ?? { incomplete(mut out, "missing pattern"); continue }
+            w.trace.push(item)
+            if p.kind == HIR_PAT_VARIANT {
+                schedule_list(hir, w, VISIT_PATTERN, p.data1, builtin.to[u32](p.flags), mut out)
+            } else if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_SLICE || p.kind == HIR_PAT_OR {
+                schedule_list(hir, w, VISIT_PATTERN, p.data0, p.data1, mut out)
+            } else if p.kind == HIR_PAT_STRUCT {
+                let mut n = builtin.to[i64](p.flags)
+                if hir_i64(p.data0) + n * 2 > hir.extra_u32.len() { incomplete(mut out, "missing fields"); continue }
+                while n > 0 {
+                    n -= 1
+                    let pos = hir_i64(p.data0) + n * 2
+                    schedule(w, VISIT_PATTERN, hir.extra_u32.index_get(pos + 1))
+                    schedule(w, VISIT_FIELD, hir.extra_u32.index_get(pos))
+                }
+            } else if p.kind >= HIR_PAT_ERROR { incomplete(mut out, "unsupported pattern") }
+        } else if item.kind > VISIT_PATTERN { w.trace.push(item) }
+        else if item.kind == BLOCK {
+            let b = hir.blocks.get(id) ?? { incomplete(mut out, "missing block"); continue }
+            w.trace.push(item)
+            if b.tail_expr != HIR_NONE { schedule(w, EXPR, b.tail_expr) }
+            schedule_list(hir, w, STMT, b.stmt_start, b.stmt_len, mut out)
+        } else if item.kind == STMT {
+            let s = hir.stmts.get(id) ?? { incomplete(mut out, "missing statement"); continue }
+            w.trace.push(item)
+            walk_stmt(hir, w, s, mut out)
+        } else {
+            let e = hir.exprs.get(id) ?? { incomplete(mut out, "missing expression"); continue }
+            w.trace.push(item)
+            walk_expr(hir, w, owner, item.id, e, mut out)
+        }
+    }
+    if !w.direct_only { finalize_effect_digest(hir, owner, mut out) }
+}
+
+// Use the same typed, arena-independent encoding for bodies and place bounds.
+pub fn encode_hir_trace(hir: TypedHir, w: EffectWalk, base: i64, mut buf: Buf) -> bool {
+    let mut valid = true
+    for j in 0..w.trace.len() {
+        let visit = w.trace.index_get(j)
+        let id = hir_i64(visit.id)
+        if visit.kind == VISIT_PATTERN {
+            let p = hir.pats.index_get(id)
+            buf.append(f"P{p.kind}/{p.flags}/" + key_field(hir.pool.canonical_type_key(p.type_id)))
+            if p.kind == HIR_PAT_LIT {
+                buf.append(f"{p.data0}/" + key_field(hir.pool.sym_text(p.data1)))
+            } else if p.kind == HIR_PAT_VARIANT {
+                buf.append(key_field(hir.pool.sym_text(p.data0)))
+            } else if p.kind == HIR_PAT_BIND {
+                let ordinal = hir_i64(p.local_id) - base
+                buf.append(f"{ordinal}/{p.data0}/{p.data1}/")
+                if let Some(local) = hir.locals.get(hir_i64(p.local_id)) {
+                    buf.append(key_field(hir.pool.sym_text(local.name_sym)))
+                } else { valid = false }
+            } else if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_SLICE || p.kind == HIR_PAT_OR {
+                buf.append(key_field(hir_fmt_u32(p.data1)))
+            }
+        } else if visit.kind == VISIT_FIELD {
+            buf.append("F" + key_field(hir.pool.sym_text(visit.id)))
+        } else if visit.kind >= VISIT_ARM {
+            buf.append(f"A{visit.kind}/{visit.id}/")
+        } else if visit.kind == 1 {
+            let b = hir.blocks.index_get(id)
+            buf.append(f"B{b.stmt_len}/{b.scope_depth}/")
+        } else if visit.kind == 2 {
+            let s = hir.stmts.index_get(id)
+            buf.append(f"S{s.kind}/{s.flags}/" + key_field(hir.pool.canonical_type_key(s.type_id)))
+            if s.kind == HIR_STMT_ASSIGN { buf.append(key_field(hir_fmt_u32(s.data0))) }
+        } else {
+            let e = hir.exprs.index_get(id)
+            buf.append(f"E{e.kind}/{e.flags}/" + key_field(hir.pool.canonical_type_key(e.type_id)))
+            if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL {
+                buf.append(key_field(hir_fmt_u32(e.data2)))
+            }
+            if e.kind == HIR_EXPR_LOCAL {
+                buf.append(key_field(hir_fmt_i64(hir_i64(e.data0) - base)))
+            } else if e.kind == HIR_EXPR_FIELD {
+                buf.append(key_field(hir.pool.sym_text(e.data1)) + key_field(hir_fmt_u32(e.data2)))
+            } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_FN_REF {
+                if (e.flags & HIR_EFLAG_BUILTIN) != 0 { buf.append(key_field(hir.pool.sym_text(e.data3))) }
+                else if let Some(callee) = hir.funcs.get(hir_i64(e.data0)) { buf.append(key_field(hir.pool.sym_text(callee.link_sym))) }
+            } else if e.kind == HIR_EXPR_ENUM_CTOR || e.kind == HIR_EXPR_STR || e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_FLOAT || e.kind == HIR_EXPR_CHAR {
+                buf.append(key_field(hir.pool.sym_text(e.data0)))
+            } else if e.kind == HIR_EXPR_GLOBAL {
+                if let Some(g) = hir.globals.get(hir_i64(e.data0)) {
+                    buf.append(key_field(hir.pool.sym_text(g.name_sym)) + key_field(hir_fmt_i64(g.const_int)))
+                    buf.append(key_field(hir.pool.sym_text(g.const_str_sym)))
+                    if !g.is_const || g.init_expr != HIR_NONE { valid = false }
+                } else { valid = false }
+            } else if e.kind <= HIR_EXPR_BOOL {
+                buf.append(f"{e.data0}/{e.data1}/{e.data2}/{e.data3}/")
+            } else if e.kind == HIR_EXPR_BINARY || e.kind == HIR_EXPR_UNARY {
+                buf.append(key_field(hir_fmt_u32(e.data0)))
+            } else if e.kind == HIR_EXPR_INDEX {
+                buf.append(f"{e.data3}/{e.data1 == HIR_NONE}/{e.data2 == HIR_NONE}/")
+            }
+        }
+    }
+    return valid
+}
+
+fn local_base(hir: TypedHir, owner: u32) -> i64 {
+    let f = hir.funcs.get(hir_i64(owner)) ?? { return 0 }
+    let body = hir.bodies.get(hir_i64(f.body_id)) ?? { return 0 }
+    return hir_i64(body.local_start)
+}
+
+fn bound_key(hir: TypedHir, owner: u32, id: u32) -> String {
+    if id == HIR_NONE { return "" }
+    let mut w = effect_walk()
+    w.direct_only = true
+    let mut scratch = empty_write_set()
+    walk_hir_effects(hir, owner, w, HirVisit { kind: EXPR, id: id }, DomainVec[WriteSetSummary].new(), mut scratch)
+    let mut buf = Buf.new()
+    defer buf.drop()
+    let _ = encode_hir_trace(hir, w, local_base(hir, owner), mut buf)
+    return blake3_hex(buf.finish())
+}
+
+fn access_key(access: RegionAccess) -> String {
+    match access {
+        RegionAccess.Read => { return "read" },
+        RegionAccess.Write => { return "write" },
+        RegionAccess.ReadWrite => { return "read-write" },
+        RegionAccess.Rebind => { return "rebind" },
+        RegionAccess.Invalidate => { return "invalidate" },
+        RegionAccess.Escape => { return "escape" },
+        RegionAccess.Unknown => { return "unknown" },
+    }
+}
+
+fn root_key(hir: TypedHir, owner: u32, e: RegionEffect) -> String {
+    if e.root_kind == RegionRootKind.Global {
+        let g = hir.globals.get(hir_i64(e.root_id)) ?? { return "missing global" }
+        return "global" + key_field(hir.module.pkg_name) + key_field(hir.pool.sym_text(g.name_sym))
+    }
+    if e.root_kind == RegionRootKind.Parameter { return "param" + hir_fmt_i64(e.parameter_ordinal) }
+    let local = hir.locals.get(hir_i64(e.root_id)) ?? { return "missing local" }
+    let name = key_field(hir.pool.sym_text(local.name_sym))
+    return "local" + name + key_field(hir.pool.canonical_type_key(local.type_id)) +
+        key_field(hir_fmt_i64(hir_i64(e.root_id) - local_base(hir, owner)))
+}
+
+pub fn finalize_effect_digest(hir: TypedHir, owner: u32, mut out: WriteSetSummary) {
+    let mut buf = Buf.new()
+    defer buf.drop()
+    buf.append(if out.complete { "1" } else { "0" })
+    buf.append(key_field(out.incomplete_reason))
+    buf.append(if out.may_abort { "1" } else { "0" })
+    buf.append(if out.may_escape { "1" } else { "0" })
+    buf.append(if out.may_suspend { "1" } else { "0" })
+    for i in 0..out.effects.len() {
+        let effect = out.effects.index_get(i)
+        buf.append(key_field(effect.permission) + key_field(hir_fmt_i64(effect.parameter_ordinal)))
+        buf.append(key_field(root_key(hir, owner, effect)) + key_field(access_key(effect.access)))
+        buf.append(f"{effect.generation}/{effect.complete}/{effect.projection_len}/")
+        for j in 0..hir_i64(effect.projection_len) {
+            let p = out.projections.index_get(hir_i64(effect.projection_start) + j)
+            buf.append(key_field(hir_fmt_u32(builtin.to[u32](p.kind))) + key_field(hir_fmt_u32(p.field_ordinal)))
+            buf.append(key_field(hir.pool.sym_text(p.field_sym)))
+            buf.append(key_field(bound_key(hir, owner, p.index_expr)))
+            buf.append(key_field(bound_key(hir, owner, p.lo_expr)))
+            buf.append(key_field(bound_key(hir, owner, p.hi_expr)))
+            buf.append(if p.inclusive { "1" } else { "0" })
+        }
+    }
+    out.digest = blake3_hex(buf.finish())
+}
+
+pub fn summarize_expr_effects(hir: TypedHir, owner: u32, expr_id: ExprId,
+                               summaries: DomainVec[WriteSetSummary], mut out: WriteSetSummary) {
+    walk_hir_effects(hir, owner, effect_walk(), HirVisit { kind: EXPR, id: expr_id }, summaries, mut out)
+}
+
+pub fn summarize_block_effects(hir: TypedHir, owner: u32, block_id: u32,
+                                summaries: DomainVec[WriteSetSummary], mut out: WriteSetSummary) {
+    walk_hir_effects(hir, owner, effect_walk(), HirVisit { kind: BLOCK, id: block_id }, summaries, mut out)
+}
+
+pub fn summarize_loop_effects(hir: TypedHir, owner: u32, stmt_id: u32,
+                               summaries: DomainVec[WriteSetSummary]) -> WriteSetSummary {
+    let mut out = empty_write_set()
+    walk_hir_effects(hir, owner, effect_walk(), HirVisit { kind: STMT, id: stmt_id }, summaries, mut out)
+    return out
+}

@@ -1,0 +1,196 @@
+//! Bounded length-prefixed wire framing for parent <-> sandbox worker IPC.
+//! Header layout (12 bytes):
+//!   [0..4]  magic = exact ASCII bytes "KSBX" ([0x4B, 0x53, 0x42, 0x58])
+//!   [4..8]  kind  (u32 little-endian message tag)
+//!   [8..12] payload_len (u32 little-endian, bounded by `max_frame_bytes`)
+package kova_sandbox
+
+import std.collections.{Vec}
+
+pub const SANDBOX_FRAME_MAGIC: u32 = 0x4B534258
+pub const SANDBOX_FRAME_HEADER_BYTES: i64 = 12
+const SANDBOX_COMPACT_THRESHOLD: i64 = 4096
+
+pub struct SandboxFrame {
+    pub kind: u32,
+    pub payload: Vec[u8],
+}
+
+fn push_magic_ascii(mut out: Vec[u8]) -> void {
+    // Exact ASCII bytes "KSBX"
+    out.push(0x4B)
+    out.push(0x53)
+    out.push(0x42)
+    out.push(0x58)
+}
+
+fn has_magic_ascii(buf: Vec[u8], offset: i64) -> bool {
+    return buf[offset] == 0x4B
+        && buf[offset + 1] == 0x53
+        && buf[offset + 2] == 0x42
+        && buf[offset + 3] == 0x58
+}
+
+fn push_u32_le(mut out: Vec[u8], val: u32) -> void {
+    out.push(builtin.lossy_to[u8](val & 0xFF))
+    out.push(builtin.lossy_to[u8]((val >> 8) & 0xFF))
+    out.push(builtin.lossy_to[u8]((val >> 16) & 0xFF))
+    out.push(builtin.lossy_to[u8]((val >> 24) & 0xFF))
+}
+
+fn read_u32_le(buf: Vec[u8], offset: i64) -> u32 {
+    let b0 = builtin.to[u32](buf[offset])
+    let b1 = builtin.to[u32](buf[offset + 1])
+    let b2 = builtin.to[u32](buf[offset + 2])
+    let b3 = builtin.to[u32](buf[offset + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn encode_frame(kind: u32, payload: Vec[u8], max_frame_bytes: i64) -> Result[Vec[u8], SandboxError] {
+    let plen = payload.len()
+    if max_frame_bytes <= 0 || plen > max_frame_bytes {
+        return Err(SandboxError.FrameTooLarge)
+    }
+    let mut out = Vec[u8].with_capacity(SANDBOX_FRAME_HEADER_BYTES + plen)
+    push_magic_ascii(out)
+    push_u32_le(out, kind)
+    push_u32_le(out, builtin.lossy_to[u32](plen))
+    let mut i: i64 = 0
+    while i < plen {
+        out.push(payload[i])
+        i += 1
+    }
+    return Ok(out)
+}
+
+pub fn decode_frame(buf: Vec[u8], max_frame_bytes: i64) -> Result[SandboxFrame, SandboxError] {
+    if buf.len() < SANDBOX_FRAME_HEADER_BYTES {
+        return Err(SandboxError.TruncatedFrame)
+    }
+    if !has_magic_ascii(buf, 0) {
+        return Err(SandboxError.CorruptHeader)
+    }
+    let kind = read_u32_le(buf, 4)
+    let plen = builtin.to[i64](read_u32_le(buf, 8))
+    if max_frame_bytes <= 0 || plen > max_frame_bytes {
+        return Err(SandboxError.FrameTooLarge)
+    }
+    let need = SANDBOX_FRAME_HEADER_BYTES + plen
+    if buf.len() < need {
+        return Err(SandboxError.TruncatedFrame)
+    }
+    let mut payload = Vec[u8].with_capacity(plen)
+    let mut i: i64 = 0
+    while i < plen {
+        payload.push(buf[SANDBOX_FRAME_HEADER_BYTES + i])
+        i += 1
+    }
+    return Ok(SandboxFrame { kind: kind, payload: payload })
+}
+
+/// Stateful bounded IPC framing channel with automatic prefix compaction so
+/// interleaved complete + partial frames stay bounded in memory.
+pub struct SandboxChannel {
+    pub max_frame_bytes: i64,
+    buffer: Vec[u8],
+    cursor: i64,
+}
+
+impl SandboxChannel {
+    pub fn new(max_frame_bytes: i64) -> Result[SandboxChannel, SandboxError] {
+        if max_frame_bytes <= 0 || max_frame_bytes > 67108864 {
+            return Err(SandboxError.InvalidPolicy("channel max_frame_bytes must be in 1..=67108864"))
+        }
+        return Ok(SandboxChannel {
+            max_frame_bytes: max_frame_bytes,
+            buffer: Vec[u8].new(),
+            cursor: 0,
+        })
+    }
+
+    fn compact_if_needed(mut self) -> void {
+        let total = self.buffer.len()
+        if self.cursor == 0 {
+            return
+        }
+        if self.cursor >= total {
+            self.buffer.clear()
+            self.cursor = 0
+            return
+        }
+        if self.cursor >= SANDBOX_COMPACT_THRESHOLD || self.cursor * 2 >= total {
+            let rem = total - self.cursor
+            let mut i: i64 = 0
+            while i < rem {
+                self.buffer.set(i, self.buffer[self.cursor + i])
+                i += 1
+            }
+            self.buffer.truncate(rem)
+            self.cursor = 0
+        }
+    }
+
+    pub fn push_bytes(mut self, bytes: Vec[u8]) -> Result[void, SandboxError] {
+        self.compact_if_needed()
+        let mut i: i64 = 0
+        while i < bytes.len() {
+            self.buffer.push(bytes[i])
+            i += 1
+        }
+        return Ok(())
+    }
+
+    pub fn send_frame(mut self, kind: u32, payload: Vec[u8]) -> Result[void, SandboxError] {
+        let encoded = encode_frame(kind, payload, self.max_frame_bytes)?
+        self.push_bytes(encoded)?;
+        return Ok(())
+    }
+
+    pub fn buffered_bytes(self) -> i64 {
+        return self.buffer.len() - self.cursor
+    }
+
+    pub fn raw_buffer_len(self) -> i64 {
+        return self.buffer.len()
+    }
+
+    pub fn cursor_offset(self) -> i64 {
+        return self.cursor
+    }
+
+    pub fn try_pop_frame(mut self) -> Result[Option[SandboxFrame], SandboxError] {
+        let avail = self.buffer.len() - self.cursor
+        if avail < SANDBOX_FRAME_HEADER_BYTES {
+            self.compact_if_needed()
+            return Ok(None)
+        }
+        if !has_magic_ascii(self.buffer, self.cursor) {
+            return Err(SandboxError.CorruptHeader)
+        }
+        let kind = read_u32_le(self.buffer, self.cursor + 4)
+        let plen = builtin.to[i64](read_u32_le(self.buffer, self.cursor + 8))
+        if plen > self.max_frame_bytes {
+            return Err(SandboxError.FrameTooLarge)
+        }
+        let need = SANDBOX_FRAME_HEADER_BYTES + plen
+        if avail < need {
+            self.compact_if_needed()
+            return Ok(None)
+        }
+        let mut payload = Vec[u8].with_capacity(plen)
+        let start = self.cursor + SANDBOX_FRAME_HEADER_BYTES
+        let mut i: i64 = 0
+        while i < plen {
+            payload.push(self.buffer[start + i])
+            i += 1
+        }
+        self.cursor += need
+        self.compact_if_needed()
+        return Ok(Some(SandboxFrame { kind: kind, payload: payload }))
+    }
+
+    pub fn drop(move self) -> void {
+        let SandboxChannel { buffer: move buf, .. } = move self
+        buf.drop()
+    }
+}

@@ -12,6 +12,7 @@ struct KovaCancelOwner { prefix: KovaCancelOwnerPrefix, refs: usize }
 extern "C" fn memset(address: usize, byte: i32, length: usize) -> usize
 extern "C" fn malloc(size: usize) -> usize
 extern "C" fn free(address: usize)
+extern "C" fn abort()
 
 pub fn kova_cancel_init(state: usize, parent: usize, deadline: i64, shielded: bool) {
     unsafe {
@@ -62,10 +63,30 @@ pub fn kova_cancel_owner_release(owner: usize) {
 // Heap-owned descendants keep their parent's token alive. Standalone tokens
 // still borrow their parent for the lifetime specified by the C ABI.
 pub fn kova_cancel_create_owned(parent: usize, deadline: i64) -> usize {
+    return create_owner(parent, deadline, true)
+}
+
+// Ordinary tasks share cancellation lineage, but only an explicit scope
+// installs a deadline. A bounded parent needs a separate, owned header
+// so that descendants can safely outlive the task that spawned them.
+pub fn inherit_task_cancel(state: usize) -> usize {
+    let parent = kova_cancel_owner_retain(state)
+    if parent == 0 || kova_cancel_deadline(parent) <= 0 { return parent }
+    let child = create_owner(parent, 0, false)
+    kova_cancel_owner_release(parent)
+    if child == 0 { unsafe { abort() } }
+    return child
+}
+
+fn create_owner(parent: usize, deadline: i64, inherit_deadline: bool) -> usize {
     unsafe {
         let owner = malloc(builtin.size_of[KovaCancelOwner]() as usize)
         if owner == 0 { return 0 }
         kova_cancel_init(owner, parent, deadline, false)
+        if !inherit_deadline {
+            let header = ptr.from_addr[*mut KovaCancelHeader](owner)
+            (*header).deadline = 0
+        }
         let owner_slot = kova_cancel_owner_slot(owner)
         *owner_slot = owner
         let parent_slot = kova_cancel_parent_slot(owner)

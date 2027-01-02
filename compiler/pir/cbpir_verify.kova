@@ -1,4 +1,4 @@
-//! Fast, zero-copy binary verifier directly over CBPIR v1 tables.
+//! Zero-copy structural checks followed by typed verification of valid CBPIR v1 tables.
 //! Standalone binary table verifier with zero legacy text-IR dependency.
 //! Verifies:
 //! 1. Header, section directory, alignment, and optional BLAKE3 digest (`cbpir_validate_blob`)
@@ -7,13 +7,17 @@
 //! 4. Closure env ABI (`CBPIR_OP_CLOSURE` -> lifted fn with `$env` pointer first param)
 //! 5. Cleanup / defer balance (`CBPIR_OP_DEFER`, block cleanups, `CBPIR_FN_HAS_DEFER`, no entry self-defer)
 //! 6. Suspend-effect consistency (`CBPIR_OP_SUSPEND_*`, `SELECT_WAIT`, `MAY_SUSPEND` vs `NO_SUSPEND`, direct call graph, `CBPIR_MOD_HAS_CORO`)
+//! 7. Instruction, binding, and frame field types in the decoded pool
 package stage1.pir.cbpir_verify
 
+import stage1.pir.cbpir_places.{cbpir_verify_cleanup}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_SL_ENTRY,
+    CBPIR_SL_ROLE_DESTROY, CBPIR_SL_ROLE_INIT_IN_PLACE, CBPIR_SL_ROLE_NONE, CBPIR_SL_ROLE_RESUME,
+    cbpir_fn_sl_role, cbpir_sl_role_from_name,
     CBPIR_GLOBALF_SUSPEND_VTABLE, CBPIR_GLOBAL_RODATA, CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
-    CBPIR_IF_AGG_PARTIAL, CBPIR_IF_AUX_A, CBPIR_IF_HAS_CLEANUPS,
+    CBPIR_IF_AGG_PARTIAL, CBPIR_IF_AUX_A, CBPIR_IF_HAS_CLEANUPS, CBPIR_IF_SCOPED,
     CBPIR_OP_NOP, CBPIR_OP_BOX_OP, CBPIR_BOX_FREE,
     CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
     CBPIR_NONE,
@@ -29,11 +33,12 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_SLICE_MUT, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT, CBPIR_TY_VOID,
     CBPIR_OP_STRUCT_SPREAD,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
-    cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_file,
+    cbpir_decode_to_pool, cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_file,
     cbpir_read_field, cbpir_read_func, cbpir_read_global, cbpir_read_inst, cbpir_read_pod,
     cbpir_read_section_dir, cbpir_read_sym_str, cbpir_read_type, cbpir_validate_blob,
     CbpirInst, CbpirType,
 }
+import stage1.pir.verify_types.{verify_types}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainSet}
 import stage1.storage.vec.{DomainVec}
@@ -664,12 +669,20 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
             any_suspend_fn = true
             rep.suspend_fn_count += 1
         }
+        let explicit_role = cbpir_fn_sl_role(fd.effect_mask)
+        if explicit_role != CBPIR_SL_ROLE_NONE && (fd.flags & CBPIR_FN_SL_ENTRY) == 0 {
+            rep = ver_add_err(rep, "cbpir_verify: func " + fmt_i64(i) + " carries CBPIR_SL_ROLE without CBPIR_FN_SL_ENTRY")
+        }
         if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 {
             if (fd.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT)) != 0 {
                 rep = ver_add_err(rep, "cbpir_verify: SL_ENTRY func " + fmt_i64(i) + " must not set DPS_SRET/COMPACT_RESULT")
             }
             let fname = cbpir_read_sym_str(blob, fd.name_sym) catch { "" }
-            if ver_ends_with(fname, "$sl_resume") || ver_ends_with(fname, "$sl_destroy") {
+            let role = if explicit_role != CBPIR_SL_ROLE_NONE { explicit_role } else { cbpir_sl_role_from_name(fname) }
+            if role == CBPIR_SL_ROLE_INIT_IN_PLACE && fd.params_len < 3 {
+                rep = ver_add_err(rep, "cbpir_verify: " + fname + " ($sl_init_in_place) must take at least 3 params (ctx, out, storage)")
+            }
+            if role == CBPIR_SL_ROLE_RESUME || role == CBPIR_SL_ROLE_DESTROY {
                 if fd.params_len != 2 {
                     rep = ver_add_err(rep, "cbpir_verify: " + fname + " must take 2 params (frame, ctx)")
                 } else {
@@ -721,6 +734,9 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
             rep = ver_add_err(rep, err)
             pi += 1
             continue
+        }
+        if pod.reserved != 0 {
+            cbpir_verify_cleanup(blob, pod) catch err { rep = ver_add_err(rep, err) }
         }
         let owner_fn_id = ver_i64(pod.fn_id)
         let owner_flags = if owner_fn_id >= 0 && owner_fn_id < fn_flags_cache.len() {
@@ -857,19 +873,42 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
                 } else if ins.op0 == pod.entry_block {
                     rep = ver_add_err(rep, "cbpir_verify: DEFER target block cannot be pod entry_block")
                 }
-            } else if ins.opcode == CBPIR_OP_BRANCH || ins.opcode == CBPIR_OP_IF_EXPR {
+            } else if ins.opcode == CBPIR_OP_BRANCH {
                 if ins.op1 != CBPIR_NONE && ver_i64(ins.op1) >= p_blocks_len {
                     rep = ver_add_err(rep, "cbpir_verify: BRANCH/IF_EXPR then-block out of pod bounds")
                 }
                 if ins.op2 != CBPIR_NONE && ver_i64(ins.op2) >= p_blocks_len {
                     rep = ver_add_err(rep, "cbpir_verify: BRANCH/IF_EXPR else-block out of pod bounds")
                 }
+            } else if ins.opcode == CBPIR_OP_IF_EXPR {
+                if ins.op1 != CBPIR_NONE {
+                    if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                        if !pod_val_idx.has_value_id(blob, ins.op1) {
+                            rep = ver_add_err(rep, "cbpir_verify: IF_EXPR then-value out of pod bounds")
+                        }
+                    } else if ver_i64(ins.op1) >= p_blocks_len {
+                        rep = ver_add_err(rep, "cbpir_verify: BRANCH/IF_EXPR then-block out of pod bounds")
+                    }
+                }
+                if ins.op2 != CBPIR_NONE {
+                    if (ins.flags & CBPIR_IF_SCOPED) != 0 {
+                        if !pod_val_idx.has_value_id(blob, ins.op2) {
+                            rep = ver_add_err(rep, "cbpir_verify: IF_EXPR else-value out of pod bounds")
+                        }
+                    } else if ver_i64(ins.op2) >= p_blocks_len {
+                        rep = ver_add_err(rep, "cbpir_verify: BRANCH/IF_EXPR else-block out of pod bounds")
+                    }
+                }
             } else if ins.opcode == CBPIR_OP_MATCH {
                 if ver_i64(ins.op1) + ver_i64(ins.op2) > ext_count {
                     rep = ver_add_err(rep, "cbpir_verify: MATCH arms slice out of ExtraU32Tab bounds")
                 }
             } else if ins.opcode == CBPIR_OP_MATCH_ARM {
-                if ver_i64(ins.op0) >= p_blocks_len {
+                if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                    if ins.op0 == CBPIR_NONE || !pod_val_idx.has_value_id(blob, ins.op0) {
+                        rep = ver_add_err(rep, "cbpir_verify: MATCH_ARM inline value out of pod bounds")
+                    }
+                } else if ver_i64(ins.op0) >= p_blocks_len {
                     rep = ver_add_err(rep, "cbpir_verify: MATCH_ARM block out of pod bounds")
                 }
             } else if ins.opcode == CBPIR_OP_SWITCH {
@@ -976,6 +1015,15 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
         pi += 1
     }
 
+    // The compiler verifies its live pool directly on both sides of the
+    // split. Standalone blob consumers must enforce the same contracts.
+    if rep.ok {
+        let decoded = cbpir_decode_to_pool(blob) catch msg {
+            return (ver_add_err(rep, msg), val_idx_stats)
+        }
+        defer decoded.0.destroy()
+        verify_types(decoded.0) catch msg { rep = ver_add_err(rep, msg) }
+    }
     return (rep, val_idx_stats)
 }
 

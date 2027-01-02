@@ -2,50 +2,228 @@
 package kova_stage1
 
 import driver_cli
+import driver_msvc_discovery.{driver_msvc_apply_env, driver_msvc_append_libpaths}
+import host_platform.{host_os}
 import llvm_lower_link
+import runtime_abi
 import stage1.storage.vec.{DomainVec}
+import std.fmt.{Buf}
 import std.json.{JsonBuilder}
-import std.text.{byte_at, byte_len, replace_all}
+import std.text.{byte_at, byte_len, ends_with, find_byte_offset, replace_all, starts_with}
 
-fn driver_link_arg_quote(arg: String) -> String {
-    let mut safe = byte_len(arg) > 0
-    for i in 0..byte_len(arg) {
+fn driver_link_arg_quote_windows(arg: String) -> String {
+    let mut out = Buf.new()
+    out.push_str("\"")
+    let mut slashes: i64 = 0
+    let mut start: i64 = 0
+    let n = byte_len(arg)
+    for i in 0..n {
         let c = byte_at(arg, i)
-        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
-            c == 95 || c == 46 || c == 47 || c == 58 || c == 64 || c == 37 || c == 43 || c == 61 || c == 44 || c == 45) {
-            safe = false
+        if c == 92 {
+            if slashes == 0 && i > start { out.push_str(str_slice(arg, start, i)) }
+            slashes += 1
+        } else if c == 34 {
+            if slashes == 0 && i > start { out.push_str(str_slice(arg, start, i)) }
+            let mut count = slashes * 2 + 1
+            while count > 0 { out.push_str("\\"); count -= 1 }
+            slashes = 0
+            out.push_str("\"")
+            start = i + 1
+        } else if slashes > 0 {
+            let mut count = slashes
+            while count > 0 { out.push_str("\\"); count -= 1 }
+            slashes = 0
+            start = i
         }
     }
-    return if safe { arg } else { "'" + replace_all(arg, "'", "'\\''") + "'" }
+    if slashes == 0 && n > start { out.push_str(str_slice(arg, start, n)) }
+    let mut tail = slashes * 2
+    while tail > 0 { out.push_str("\\"); tail -= 1 }
+    out.push_str("\"")
+    return out.into_string()
+}
+
+pub fn driver_link_arg_quote_for(arg: String, windows: bool) -> String {
+    let n = byte_len(arg)
+    let mut safe = n > 0
+    for i in 0..n {
+        let c = byte_at(arg, i)
+        let common = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+            c == 95 || c == 46 || c == 47 || c == 58 || c == 64 || c == 43 || c == 61 || c == 44 || c == 45
+        let allowed = if windows { common || c == 92 } else { common || c == 37 }
+        if !allowed { safe = false }
+    }
+    if safe { return arg }
+    if windows { return driver_link_arg_quote_windows(arg) }
+    return "'" + replace_all(arg, "'", "'\\''") + "'"
+}
+
+fn driver_link_arg_quote(arg: String) -> String {
+    return driver_link_arg_quote_for(arg, false)
+}
+
+fn driver_link_arg_search_path(arg: String) -> String {
+    if starts_with(arg, "-L") && str_len(arg) > 2 {
+        return str_slice(arg, 2, str_len(arg))
+    }
+    if starts_with(arg, "/LIBPATH:") && str_len(arg) > 9 {
+        return str_slice(arg, 9, str_len(arg))
+    }
+    if starts_with(arg, "-LIBPATH:") && str_len(arg) > 9 {
+        return str_slice(arg, 9, str_len(arg))
+    }
+    if starts_with(arg, "/libpath:") && str_len(arg) > 9 {
+        return str_slice(arg, 9, str_len(arg))
+    }
+    if starts_with(arg, "-libpath:") && str_len(arg) > 9 {
+        return str_slice(arg, 9, str_len(arg))
+    }
+    return ""
+}
+
+fn driver_link_arg_is_archive(arg: String) -> bool {
+    if str_len(arg) == 0 || starts_with(arg, "-") { return false }
+    if !(ends_with(arg, ".a") || ends_with(arg, ".A") ||
+        ends_with(arg, ".lib") || ends_with(arg, ".LIB")) { return false }
+    return lil_file_exists(arg)
+}
+
+fn driver_link_arg_is_object(arg: String) -> bool {
+    if str_len(arg) == 0 || starts_with(arg, "-") { return false }
+    if !(ends_with(arg, ".o") || ends_with(arg, ".obj") ||
+        ends_with(arg, ".O") || ends_with(arg, ".OBJ")) { return false }
+    return lil_file_exists(arg)
+}
+
+fn driver_link_arg_is_syslib(arg: String) -> bool {
+    if driver_link_arg_is_archive(arg) || driver_link_arg_is_object(arg) { return false }
+    if driver_link_arg_search_path(arg) != "" { return false }
+    if starts_with(arg, "-l") { return true }
+    if arg == "-pthread" || arg == "-pthreads" { return true }
+    if ends_with(arg, ".lib") || ends_with(arg, ".LIB") { return true }
+    if starts_with(arg, "/DEFAULTLIB:") || starts_with(arg, "-DEFAULTLIB:") { return true }
+    return false
 }
 
 pub fn driver_link_args_usage() -> String {
-    return "Usage: kova print-link-args [--target=<triple>] [--emit-obj-runtime] [--json]\n" +
+    return "Usage: kova print-link-args [--target=<triple>] [--pgo-order-file=<path>] [--emit-obj-runtime] [--size] [--strip-diagnostics] [--compact-rt] [--crt=static|system-ucrt] [--allocator=auto|system|mimalloc] [--link-lib=<arg>] [--json]\n" +
         "Append these arguments after your objects with cc/c++ on Unix, link.exe on Windows, or wasm-ld for Wasm.\n" +
         "--emit-obj-runtime explicitly requests the native runtime for build --emit-obj (the native default).\n" +
+        "--size adds linker dead-strip/ICF flags and prefers libkova_rt_compact.a when present.\n" +
+        "--strip-diagnostics adds linker debug-strip flags.\n" +
+        "--compact-rt requires libkova_rt_compact.a.\n" +
+        "--crt=static|system-ucrt selects the Windows CRT linkage (system-ucrt links built-in ucrtbase.dll).\n" +
+        "--allocator=auto|system|mimalloc selects the system allocator PAL (auto uses mimalloc on Linux static-musl non-size builds when present).\n" +
         "Use --json to pass the args array directly to a linker or handle paths that contain spaces.\n"
 }
 
 pub fn driver_link_args(plan: DriverCommandPlan) -> Result[String, String] {
     let args = DomainVec[String].new()
     defer args.drop()
-    let target = lil_external_link_args(args, driver_option(plan, "--target") ?? "",
-        driver_has_option(plan, "--emit-obj-runtime"))?
+    let mut libraries = Buf.new()
+    for opt in plan.options {
+        if opt.name == "--link-lib" && opt.value != "" {
+            libraries.push_str(opt.value)
+            libraries.push_str("\n")
+        }
+    }
+    let order = driver_option(plan, "--pgo-order-file") ?? ""
+    if order != "" {
+        if starts_with(driver_option(plan, "--target") ?? "", "wasm") {
+            return Err("--pgo-order-file requires a native target")
+        }
+        if !lil_file_exists(order) { return Err("cannot find --pgo-order-file: " + order) }
+    }
+    let opts = LilExternalLinkOptions {
+        order_file: order,
+        size_opt: driver_has_option(plan, "--size"),
+        strip_diagnostics: driver_has_option(plan, "--strip-diagnostics"),
+        compact_rt: driver_has_option(plan, "--compact-rt"),
+        crt_mode: driver_option(plan, "--crt") ?? "",
+        allocator_mode: driver_option(plan, "--allocator") ?? "",
+        libraries: libraries.into_string(),
+    }
+    let target = lil_external_link_args_with_options(args, driver_option(plan, "--target") ?? "",
+        driver_has_option(plan, "--emit-obj-runtime"), opts)?
+    let msvc = driver_msvc_apply_env()
+    defer msvc.destroy()
+    driver_msvc_append_libpaths(args, msvc, target)
     if driver_has_option(plan, "--json") {
+        let wasm = starts_with(target, "wasm32") || starts_with(target, "wasm64")
+        let windows = host_os() == "windows"
+        let linker = if wasm { "wasm-ld" } else if windows { "link.exe" } else { "cc" }
+        let mut has_compact = false
+        let mut has_mimalloc = false
+        for arg in args {
+            if ends_with(arg, "libkova_rt_compact.a") || ends_with(arg, "kova_rt_compact.lib") {
+                has_compact = true
+            }
+            if ends_with(arg, "libkova_rt_alloc_mimalloc.a") || ends_with(arg, "kova_rt_alloc_mimalloc.lib") {
+                has_mimalloc = true
+            }
+        }
+        let runtime_profile = if wasm { "wasm" } else if has_compact { "compact" } else { "full" }
+        let allocator = if wasm { "none" } else if has_mimalloc { "mimalloc" } else { "system" }
+        let crt = if wasm { "none" }
+            else if windows {
+                if opts.crt_mode != "" { opts.crt_mode } else { unsafe { keel_rt_host_win_crt() } }
+            }
+            else { "system" }
         let mut json = JsonBuilder.create()
         defer json.close()
         json.begin_object()
+        json.field_i64("schema_version", 1)
         json.field_str("target", target)
+        json.field_str("linker", linker)
+        json.begin_field_array("objects")
+        for arg in args {
+            if driver_link_arg_is_object(arg) { json.elem_str(arg) }
+        }
+        json.end_array()
+        json.begin_field_array("archives")
+        for arg in args {
+            if driver_link_arg_is_archive(arg) {
+                let blake3 = lil_file_blake3(arg)?
+                json.begin_object()
+                json.field_str("path", arg)
+                json.field_str("blake3", blake3)
+                json.end_object()
+            }
+        }
+        json.end_array()
+        json.begin_field_array("syslibs")
+        for arg in args {
+            if driver_link_arg_is_syslib(arg) { json.elem_str(arg) }
+        }
+        json.end_array()
+        json.begin_field_array("search_paths")
+        for i in 0..args.len() {
+            let arg = args.index_get(i)
+            if arg == "-L" || arg == "/LIBPATH:" || arg == "-LIBPATH:" {
+                if i + 1 < args.len() {
+                    let path = args.index_get(i + 1)
+                    if path != "" { json.elem_str(path) }
+                }
+            } else {
+                let path = driver_link_arg_search_path(arg)
+                if path != "" { json.elem_str(path) }
+            }
+        }
+        json.end_array()
         json.begin_field_array("args")
         for arg in args { json.elem_str(arg) }
         json.end_array()
+        json.field_str("runtime_profile", runtime_profile)
+        json.field_str("allocator", allocator)
+        json.field_str("crt", crt)
         json.end_object()
         return Ok(json.finish() + "\n")
     }
+    let windows = host_os() == "windows" || find_byte_offset(target, "windows", 0).is_some()
     let mut output = ""
     for arg in args {
         if output != "" { output = output + " " }
-        output = output + driver_link_arg_quote(arg)
+        output = output + driver_link_arg_quote_for(arg, windows)
     }
     return Ok(output + "\n")
 }

@@ -104,6 +104,7 @@ static bool flight_watchdog_wait(void) {
     struct pollfd wake = {.fd = flight_watchdog_wake, .events = POLLIN};
     while (!atomic_load_explicit(&flight_watchdog_stopping, memory_order_acquire)) {
         const int ready = poll(&wake, 1, 8);
+        if (ready == 0) flight_collect_edges();
         if (ready == 0) return !atomic_load_explicit(&flight_watchdog_stopping, memory_order_acquire);
         if (ready >= 0 || errno != EINTR) break;
     }
@@ -184,4 +185,8 @@ keel_carrier_heartbeat_128b_t* keel_obs_flight_attach(keel_flight_carrier_state_
 
 void keel_obs_flight_detach(keel_flight_carrier_state_t* state) {
     atomic_store_explicit(&state->registered, 0u, memory_order_release);
+    if (flight_binding.lease) {
+        pthread_setspecific(flight_key, NULL);
+        flight_unregister(&flight_binding);
+    }
 }

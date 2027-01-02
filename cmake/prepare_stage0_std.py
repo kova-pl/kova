@@ -243,10 +243,6 @@ def seed_compiler_source(name, text):
             first = text.index(start)
             last = text.index(end, first) + len(end)
             text = text[:first] + body + text[last:]
-    # The pinned TCP framing API also uses an integer byte limit.
-    if name == "persistent_test_host.kova":
-        text = text.replace("let limit = ByteSize.b(builtin.bitcast[u64](TEST_HOST_MAX_FRAME))",
-                            "let limit = TEST_HOST_MAX_FRAME")
     if name == "host_platform_governance.kova":
         text = text.replace('cmd.env("CI", "true")', "cmd")
     # The seed cannot track evacuation of nested diagnostic snapshots.
@@ -262,6 +258,7 @@ def seed_compiler_source(name, text):
     # The handle-based constructors are fallible. Keep each caller's error type.
     if "Bytes.new()" in text:
         constructor = {
+            "autofix.kova": "Bytes.create() catch { continue }",
             "build_dag.kova": 'Bytes.create() catch { assert_msg(false, "out of memory"); return build_bytes() }',
             "direct_wasm32.kova": 'Bytes.create() catch { return Err("cannot allocate Wasm function") }',
             "doc_tags.kova": "Bytes.owned_with_capacity(0) catch { unreachable() }",
@@ -331,7 +328,8 @@ def seed_compiler_source(name, text):
         text = text.replace(".as_slice()", "")
     if name == "obs_mtls.kova":
         text = text.replace(".as_slice()", "")
-        text = text.replace("wire.try_reserve(length)", "wire.reserve(length)")
+        text = re.sub(r"wire\.try_reserve\((?:builtin\.lossy_to\[usize\]\()?(length)\)?\)",
+                      r"wire.reserve(\1)", text)
     if name == "engine.kova":
         text = text.replace("item.value[0]", "item.value")
         text = text.replace("driver_lint_policy_rules(rules: []String,", "driver_lint_policy_rules(rules: Vec[String],")
@@ -355,36 +353,154 @@ def rewrite_seed_key_adapters(path):
     source = path.read_text(encoding="utf-8")
     source = source.replace("import std.cmp.{Eq}", "import std.cmp.{Eq, PartialEq}")
     source = source.replace("Eq + Hash", "PartialEq + Eq + Hash")
-    path.write_text(source, encoding="utf-8", newline="\n")
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
 
 
 def apply_seed_manifest_default(destination):
     workspace = destination / "std/sys/workspace/workspace.kova"
     source = workspace.read_text(encoding="utf-8")
+    if "lint: None" in source:
+        return
     ctor = "return BuildManifest {"
     if source.count(ctor) != 1:
         raise ValueError("expected one BuildManifest constructor in Tier 0")
     workspace.write_text(source.replace(ctor, ctor + " lint: None,"), encoding="utf-8")
 
 
+def adapt_seed_tasks(directory):
+    tasks = directory / "task.kova"
+    source = tasks.read_text(encoding="utf-8")
+    # The seed knows once and @no_suspend, but not send or scoped callable
+    # types. Keep @scoped parameters and the scoped dispatch flag intact.
+    source = source.replace("send @no_suspend once fn()", "@no_suspend once fn()")
+    source = source.replace("scoped send once fn()", "once fn()")
+    source = source.replace("send once fn()", "once fn()")
+    source = source.replace("let start: send fn(i64)", "let start: fn(i64)")
+
+    # 0.5.0 requires an explicit move on every exit. Discard the owner on
+    # rejection without running the job. Do not touch the raw frame paths.
+    def discard_rejected_body(match):
+        return match.group().replace("return Err(SpawnErr.", "let _ = move body; return Err(SpawnErr.")
+
+    source = re.sub(r"(?ms)^(?:fn spawn_owned(?:_always)?\(|    pub fn spawn\(self, move body:).*?^ *\}",
+                    discard_rejected_body, source)
+    if source.count("let _ = move body; return Err(SpawnErr.") < 4:
+        raise ValueError("expected at least four rejected once jobs in std.task")
+
+    # The 0.5.0 seed PIR lowering rewrites `TaskMgr.spawn` / `TaskScope.spawn`
+    # into `__spawn_native`. Restore the pre-stackless native spawn helper in
+    # the Stage-0 staging copy only; Stage-1+ uses `__spawn_stackless`.
+    native_helper_anchor = "type TaskInit = extern \"C\" fn(i64, *mut void, *mut void) -> *mut void"
+    native_helper_code = (
+        "type NativeEntry = extern \"C\" fn(i64) -> void\n"
+        "extern \"C\" fn keel_vthread_spawn_native(manager: i64, run: NativeEntry, arg: i64) -> i64\n"
+        "extern \"C\" fn keel_vscope_spawn(scope: i64, run: extern \"C\" fn(*mut void, i64, *mut i64) -> i32, arg: i64) -> i32\n"
+        "struct NativeTask {\n"
+        "    run: NativeEntry,\n"
+        "    env: i64,\n"
+        "}\n"
+        "fn run_native_task(address: i64) -> void {\n"
+        "    defer __free_state(address)\n"
+        "    let task = unsafe { ptr_load[NativeTask](address, 0) }\n"
+        "    unsafe { task.run(task.env) }\n"
+        "}\n"
+        "fn spawn_native_task(handle: i64, scoped: bool, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {\n"
+        "    let mask = alignment - 1\n"
+        "    let address = __alloc_state(builtin.size_of[NativeTask]() + mask + size)\n"
+        "    if address == 0 { return Err(SpawnErr.Overloaded) }\n"
+        "    let data = (address + builtin.size_of[NativeTask]() + mask) & ~mask\n"
+        "    buffer_copy(data, env, size)\n"
+        "    unsafe { ptr_store[NativeTask](address, 0, NativeTask { run: run, env: data }) }\n"
+        "    let status = if scoped {\n"
+        "        let child: extern \"C\" fn(*mut void, i64, *mut i64) -> i32 = |_cancel: *mut void, arg: i64, _result: *mut i64| {\n"
+        "            run_native_task(arg)\n"
+        "            return 0\n"
+        "        }\n"
+        "        unsafe { keel_vscope_spawn(handle, child, address) } as i64\n"
+        "    } else {\n"
+        "        let child: NativeEntry = |arg: i64| { run_native_task(arg) }\n"
+        "        unsafe { keel_vthread_spawn_native(handle, child, address) }\n"
+        "    }\n"
+        "    if status != 0 { __free_state(address) }\n"
+        "    return spawn_result(status)\n"
+        "}\n\n"
+    )
+    if source.count(native_helper_anchor) != 1:
+        raise ValueError("expected one TaskInit declaration in std.task")
+    source = source.replace(native_helper_anchor, native_helper_code + native_helper_anchor, 1)
+
+    task_mgr_anchor = "    pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {\n        return spawn_task(self.handle, false, 0, init, env, size, alignment)\n    }"
+    task_mgr_native = (
+        "    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {\n"
+        "        return spawn_native_task(self.handle, false, run, env, size, alignment)\n"
+        "    }\n\n"
+    )
+    if source.count(task_mgr_anchor) != 1:
+        raise ValueError("expected one TaskMgr.__spawn_stackless in std.task")
+    source = source.replace(task_mgr_anchor, task_mgr_native + task_mgr_anchor, 1)
+
+    task_scope_anchor = "    pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {\n        if self.completion {"
+    task_scope_native = (
+        "    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {\n"
+        "        return spawn_native_task(self.handle, true, run, env, size, alignment)\n"
+        "    }\n\n"
+    )
+    if source.count(task_scope_anchor) != 1:
+        raise ValueError("expected one TaskScope.__spawn_stackless in std.task")
+    source = source.replace(task_scope_anchor, task_scope_native + task_scope_anchor, 1)
+
+    with tasks.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
+
+    # A leading && on the next line terminates the seed's if condition.
+    admission = directory / "admission.kova"
+    source = admission.read_text(encoding="utf-8")
+    source = source.replace("if pressure > 0\n        && state.policy.max_reclaim_backlog > 0\n        &&",
+                            "if pressure > 0 && state.policy.max_reclaim_backlog > 0 &&")
+    with admission.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
+
+    # KOV-2183B structured concurrency modules use 0.5.2 send/scoped callable
+    # syntax and are not imported by Stage-0 compiler sources.
+    for extra in ("join.kova", "join_set.kova", "race.kova", "supervisor.kova"):
+        extra_path = directory / extra
+        if extra_path.exists():
+            extra_path.unlink()
+
+    # The 0.5.0 seed predates `send once fn()` and requires explicit `move` on
+    # rejected `once fn()` paths in newer std.task modules.
+    for name in ("policy.kova", "shard.kova", "shard_message.kova"):
+        path = directory / name
+        if path.is_file():
+            src = path.read_text(encoding="utf-8")
+            src = src.replace("send once fn()", "once fn()")
+            if name == "shard.kova":
+                src = src.replace(
+                    "if manager == 0 { return Err(SpawnErr.ShuttingDown) }",
+                    "if manager == 0 { let _ = move body; return Err(SpawnErr.ShuttingDown) }",
+                )
+            with path.open("w", encoding="utf-8", newline="\n") as stream:
+                stream.write(src)
+
+
 def apply_seed_key_adapters(destination):
     keys = destination / "std/collections/key.kova"
     source = keys.read_text(encoding="utf-8")
-    # The pinned seed cannot validate bounded marker impls against their
-    # supertraits. The compiler itself uses neither of these adapters.
-    # Stage-1 checks the real implementations in the installed std.
-    for name in ("StableKey", "PairKey"):
-        source, count = re.subn(rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n", "", source)
+    # The seed cannot validate conditional supertraits. Omit the unused
+    # marker and ordering impls only in staging, keeping PartialEq bounded.
+    for name in ("StableKey", "OrderedStableKey", "PairKey"):
+        for trait in ("PartialOrd", "Ord"):
+            pattern = rf"(?ms)^impl\[[^\n]+\] {trait} for {name}\[.*?^\}}\n"
+            source, count = re.subn(pattern, "", source)
+            if count != 1:
+                raise ValueError(f"expected one {trait} implementation for {name}")
+        marker = rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n"
+        source, count = re.subn(marker, "", source)
         if count != 1:
             raise ValueError(f"expected one conditional Eq implementation for {name}")
-    # Ordered adapters also depend on bounded supertrait proofs. The
-    # bootstrap compiler only needs the hash adapters in Tier 0.
-    source, count = re.subn(
-        r"(?ms)^impl\[[^\n]+\] (?:PartialOrd|Ord) for (?:StableKey|PairKey)\[[^\n]+\] \{.*?^\}\n",
-        "", source)
-    if count != 4:
-        raise ValueError("expected four conditional ordered key implementations")
-    keys.write_text(source, encoding="utf-8", newline="\n")
+    with keys.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
 
     # The seed also predates the scoped callable spelling used by sort.
     maps = destination / "std/collections/map.kova"
@@ -393,7 +509,84 @@ def apply_seed_key_adapters(destination):
                             "@no_suspend fn(i64, i64, i64)", source)
     if count not in (0, 2) or source.count("@no_suspend fn(i64, i64, i64)") < 2:
         raise ValueError("expected two @no_suspend fn(i64, i64, i64) sort callbacks in std.collections.map")
-    maps.write_text(source, encoding="utf-8", newline="\n")
+    with maps.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
+
+    # Pre-KOV-2057 0.5.0 compilers loop monomorphizing Option/Result PartialOrd in
+    # std.cmp.relations and fail conditional supertrait checks (E0723) on Vec/Hash
+    # in std.collections.relations / std.hash.relations during Stage-0 staging.
+    for rel in ("std/cmp/relations.kova", "std/collections/relations.kova", "std/hash/relations.kova"):
+        rel_path = destination / rel
+        if rel_path.is_file():
+            rel_path.unlink()
+
+    # The 0.5.0 parser cannot spell Send on a stored callback. Keep the
+    # constructor's @callback_send check and adapt only the staged field.
+    locks = destination / "std/sync/locks.kova"
+    if locks.is_file():
+        source = locks.read_text(encoding="utf-8")
+        field = "    init: send fn() -> T,"
+        if source.count(field) != 1:
+            raise ValueError("expected one LazyLock initializer field")
+        locks.write_text(source.replace(field, "    init: fn() -> T,"), encoding="utf-8")
+
+    adapt_seed_tasks(destination / "std/task")
+
+    # The 0.5.0 seed predates `builtin.offset_of[T](field)`. ExportLogText is
+    # `@repr(.c) { len: u32, truncated: u32, bytes: [128]u8 }` (offset 8).
+    obs_path = destination / "std/obs/obs.kova"
+    if obs_path.is_file():
+        obs_src = obs_path.read_text(encoding="utf-8")
+        obs_src = obs_src.replace(
+            "builtin.offset_of[ExportLogText](bytes) as usize",
+            "8 as usize",
+        )
+        with obs_path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(obs_src)
+
+    # The 0.5.0 seed rejects calls to non-generic `fn(mut T)` callables with
+    # `[E0202] expects mut T, got T`. Neither `IsolatedObsHub.with_control` nor
+    # `CtNativeIrFn` is invoked with a live callback during Stage-0 bootstrap.
+    exporter_path = destination / "std/obs/exporter.kova"
+    if exporter_path.is_file():
+        exp_src = exporter_path.read_text(encoding="utf-8")
+        exp_src = exp_src.replace(
+            "pub fn with_control[R](self, f: fn(mut ObsControlPlane) -> R) -> R {\n"
+            "        return self.collector.with_lock(|mut c| -> R { return f(mut c.control) })",
+            "pub fn with_control[R](self, f: fn(ObsControlPlane) -> R) -> R {\n"
+            "        return self.collector.with_lock(|mut c| -> R { return f(c.control) })",
+        )
+        with exporter_path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(exp_src)
+
+    ct_engine_path = destination / "compiler/ct_jit/ct_engine.kova"
+    if ct_engine_path.is_file():
+        ct_src = ct_engine_path.read_text(encoding="utf-8")
+        ct_src = ct_src.replace(
+            "fn(CtIrProgram, Vec[i64], mut CtHostState,",
+            "fn(CtIrProgram, Vec[i64], CtHostState,",
+        )
+        with ct_engine_path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(ct_src)
+
+    # In v0.5.0, multiple `let _ = <expr>` bindings in the same function share a
+    # single `_` local slot and emit invalid LLVM casts when their types differ.
+    # Give each discard binding in staged `compiler/` sources a distinct name.
+    discard_re = re.compile(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|\blet _ = ')
+    for path in sorted((destination / "compiler").rglob("*.kova")):
+        src = path.read_text(encoding="utf-8")
+        if "let _ = " not in src:
+            continue
+        counter = [0]
+        def _rename_discard(match):
+            if match.group(0) != "let _ = ":
+                return match.group(0)
+            counter[0] += 1
+            return f"let _s0_d{counter[0]} = "
+        updated = discard_re.sub(_rename_discard, src)
+        if updated != src:
+            with path.open("w", encoding="utf-8", newline="\n") as stream:
+                stream.write(updated)
 
     # The seed dispatches the inherited eq method only with an explicit
     # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.
@@ -401,29 +594,146 @@ def apply_seed_key_adapters(destination):
         rewrite_seed_key_adapters(destination / name)
 
 
-def rewrite_seed_0_5_0_probe_equality(destination):
+def rewrite_seed_bytes_equality(destination):
+    # Pre-0.5.1 compilers (both the 0.5.0 bitcode seed and the 2026-12-24
+    # nightly in bootstrap.lock) give inherent Bytes.eq([]u8) and
+    # PartialEq.eq(Bytes) the same canonical CBPIR name_sym ("Bytes.eq"),
+    # causing CGU orphan detection to drop Bytes.$tr$PartialEq$eq$sl_sync_thunk.
+    # Rename the slice overload and its staged callers in both staging modes.
+    for name, call, replacement, count in (
+        ("std/bytes/bytes.kova", "fn eq(self, other: []u8)", "fn eq_slice(self, other: []u8)", 1),
+        ("std/fs/mem/mem.kova", ".name.eq(name.as_bytes())", ".name.eq_slice(name.as_bytes())", 1),
+        ("std/compress/lz4.kova", "out.eq(expected)", "out.eq_slice(expected)", 2),
+    ):
+        path = destination / name
+        source = path.read_text(encoding="utf-8")
+        if source.count(call) != count:
+            raise ValueError(f"expected {count} occurrences of {call} in {name}")
+        with path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(source.replace(call, replacement))
+
+
+def rewrite_seed_0_5_0_equality(destination):
     # The 0.5.0 seed type-checks PartialEq.eq but emits a pointer-valued
     # $unresolved_call for primitive keys in both generic probe methods.
     # Use the equality operator (also the body of their PartialEq impls)
     # inside the existing short circuit so hash misses never compare keys.
-    for name, call, comparison in (
-        ("compiler/storage/map.kova", "key.eq(entry.key)", "key == entry.key"),
-        ("std/collections/map.kova", "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key"),
+    for name, call, replacement, count in (
+        ("compiler/storage/map.kova", "key.eq(entry.key)", "key == entry.key", 1),
+        ("std/collections/map.kova", "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key", 2),
     ):
         path = destination / name
         source = path.read_text(encoding="utf-8")
-        if source.count(comparison) == 1 and source.count(call) == 0:
-            continue
-        if source.count(call) != 1:
-            raise ValueError(f"expected one probe equality call in {name}")
-        path.write_text(source.replace(call, comparison), encoding="utf-8", newline="\n")
+        if source.count(call) != count:
+            raise ValueError(f"expected {count} occurrences of {call} in {name}")
+        with path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(source.replace(call, replacement))
+
+    # The 0.5.0 seed lexer does not parse Rust-style suffixed integer literals
+    # (e.g. `0u64`, `8u64`, `18446744073709551615u64`): it splits them into an
+    # int token plus a type identifier, which lowers to `CBPIR_OP_VOID_VAL` and
+    # crashes LLVM lowering. Rewrite suffixed integer literals only in staged
+    # `compiler/` sources so SHA-256-bound `verify_cores/` files stay untouched.
+    int_suffix_re = re.compile(
+        r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|(?<![A-Za-z0-9_])([0-9][0-9_]*)([iu](?:8|16|32|64|128|size))\b'
+    )
+    def _rewrite_int_suffix(match):
+        digits = match.group(1)
+        if digits is None:
+            return match.group(0)
+        ty = match.group(2)
+        if ty == "u64" and digits.replace("_", "") == "18446744073709551615":
+            return "builtin.bitcast[u64](-1)"
+        return f"({digits} as {ty})"
+    for path in sorted((destination / "compiler").rglob("*.kova")):
+        src = path.read_text(encoding="utf-8")
+        updated = int_suffix_re.sub(_rewrite_int_suffix, src)
+        if updated != src:
+            with path.open("w", encoding="utf-8", newline="\n") as stream:
+                stream.write(updated)
+
+    # The 0.5.0 seed predates KOV-2139 (`@derive(Clone)` synthesis): it accepts
+    # `.clone()` during typecheck but emits `$unresolved_call` in CBPIR. In
+    # these four `compiler/v2/pir` modules every `.clone()` receiver is a value
+    # struct with `@derive(Clone)`, so Stage-0 can copy them directly by value.
+    for rel in (
+        "compiler/v2/pir/def_pir.kova",
+        "compiler/v2/pir/pass_contract.kova",
+        "compiler/v2/pir/cgu_plan_summary.kova",
+        "compiler/v2/pir/cbpir_schema_gen.kova",
+    ):
+        path = destination / rel
+        if path.is_file():
+            src = path.read_text(encoding="utf-8")
+            updated = src.replace(".clone()", "")
+            if updated != src:
+                with path.open("w", encoding="utf-8", newline="\n") as stream:
+                    stream.write(updated)
+
+    # In v0.5.0 (prior to CBPIR_IF_INVOKE_STACKLESS), a coro package like
+    # `kova_stage1` wraps closures passed to non-`@no_suspend` `fn(...)` params
+    # in suspend-ABI `$sl_sync_thunk` wrappers, while non-coro split packages
+    # (`stage1.session_config`, `stage1.build_cas`, etc.) lower calls to those
+    # parameters using the sync ABI. Mark synchronous cross-package callback
+    # parameters/fields in non-`kova_stage1` compiler packages `@no_suspend` in
+    # Stage-0 staging so both sides agree on the sync closure ABI.
+    sync_cb_rewrites = (
+        ("compiler/session_config.kova", "lookup: fn(String) -> String", "lookup: @no_suspend fn(String) -> String"),
+        ("compiler/runtime_abi.kova", "lookup: fn(String) -> String", "lookup: @no_suspend fn(String) -> String"),
+        ("compiler/build_cas.kova", "execute: fn() -> Result[BuildActionOutput, String]", "execute: @no_suspend fn() -> Result[BuildActionOutput, String]"),
+        ("compiler/host_test_runner.kova", "run: fn(String) -> i64", "run: @no_suspend fn(String) -> i64"),
+        ("compiler/host_test_runner.kova", "out: fn(String) -> bool", "out: @no_suspend fn(String) -> bool"),
+        ("compiler/host_test_runner.kova", "err: fn(String) -> bool", "err: @no_suspend fn(String) -> bool"),
+        ("compiler/opt/input_discovery_index.kova", "pub list: fn(String, String, DomainVec[InputDirectoryEntry]) -> Result[bool, String]", "pub list: @no_suspend fn(String, String, DomainVec[InputDirectoryEntry]) -> Result[bool, String]"),
+        ("compiler/opt/input_discovery_index.kova", "pub observe: fn(String, String) -> Result[InputFileStamp, String]", "pub observe: @no_suspend fn(String, String) -> Result[InputFileStamp, String]"),
+        ("compiler/opt/input_discovery_index.kova", "pub read: fn(String, String, i64) -> Result[DomainBytes, String]", "pub read: @no_suspend fn(String, String, i64) -> Result[DomainBytes, String]"),
+        ("compiler/opt/hotpatch_uds_protocol.kova", "transfer: fn(DomainBytes, bool) -> bool", "transfer: @no_suspend fn(DomainBytes, bool) -> bool"),
+        ("compiler/opt/table_derive_json.kova", "field_at: fn(i64) -> JsonField", "field_at: @no_suspend fn(i64) -> JsonField"),
+        ("compiler/pgo/kpgo_inspect.kova", "quote: fn(String) -> String", "quote: @no_suspend fn(String) -> String"),
+        ("compiler/verify/verify_driver.kova", "file_digest: fn(String) -> String", "file_digest: @no_suspend fn(String) -> String"),
+        ("compiler/verify/verify_driver.kova", "write_file: fn(String, String) -> Result[void, String]", "write_file: @no_suspend fn(String, String) -> Result[void, String]"),
+        ("compiler/verify/verify_driver.kova", "read_file: fn(String) -> Result[String, String]", "read_file: @no_suspend fn(String) -> Result[String, String]"),
+        ("compiler/comptime/execution.kova", "interp_fn: fn(CtInvocation, CtFuelSchedule, CtReadSetRecorder) -> CtExecutionResult", "interp_fn: @no_suspend fn(CtInvocation, CtFuelSchedule, CtReadSetRecorder) -> CtExecutionResult"),
+        ("compiler/dev_cache/macho_adhoc_codesign.kova", "write_range: fn(i64, i64) -> bool", "write_range: @no_suspend fn(i64, i64) -> bool"),
+        ("compiler/dev_cache/macho_adhoc_codesign.kova", "hash_range: fn(i64, i64, i64) -> bool", "hash_range: @no_suspend fn(i64, i64, i64) -> bool"),
+        ("compiler/pir/hir_to_cbpir_agg.kova", "Option[fn(H2cCtx, PodBuilder, u32, TypeId) -> Result[(u32, PodBuilder), String]]", "Option[@no_suspend fn(H2cCtx, PodBuilder, u32, TypeId) -> Result[(u32, PodBuilder), String]]"),
+    )
+    for rel, old, new in sync_cb_rewrites:
+        path = destination / rel
+        if path.is_file():
+            src = path.read_text(encoding="utf-8")
+            if old in src:
+                with path.open("w", encoding="utf-8", newline="\n") as stream:
+                    stream.write(src.replace(old, new))
+
+
+def stage_kova_isa_l1(source, destination):
+    # Stage ONLY the closed 7-file L1 allowlist from cmake/KovaIsaBootstrapSources.cmake
+    # into <destination>/x/isa so Stage-0 bootstrap compilers resolve `import x.isa.{...}`
+    # without pulling L2 buffers or L3 exec_mem/linker into the compiler closure.
+    allowlist_path = source / "cmake/KovaIsaBootstrapSources.cmake"
+    if not allowlist_path.is_file():
+        return
+    names = re.findall(r'"\$\{KOVA_ISA_L1_DIR\}/([A-Za-z0-9_]+\.kova)"',
+                       allowlist_path.read_text(encoding="utf-8"))
+    if not names:
+        raise ValueError("expected closed KOVA_ISA_L1_SOURCES entries in cmake/KovaIsaBootstrapSources.cmake")
+    isa_src_dir = source / "packages/kova_isa/x/isa"
+    isa_dst_dir = destination / "x/isa"
+    isa_dst_dir.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        shutil.copy2(isa_src_dir / name, isa_dst_dir / name)
 
 
 def stage_seed_distribution(source, destination):
     for name in ("compiler", "runtime"):
         shutil.copytree(source / name, destination / name)
+    stage_kova_isa_l1(source, destination)
+    if (source / "CMakeLists.txt").is_file():
+        shutil.copy2(source / "CMakeLists.txt", destination / "CMakeLists.txt")
     apply_seed_manifest_default(destination)
     apply_seed_key_adapters(destination)
+    rewrite_seed_bytes_equality(destination)
     # The seed resolves stage1 and rt relative to the selected std root.
     link_source((destination / "compiler").resolve(), destination / "stage1")
     link_source((destination / "runtime").resolve(), destination / "rt")
@@ -440,16 +750,30 @@ def main():
                         help="apply compatibility transformations for the portable seed")
     parser.add_argument("--seed-key-adapters", action="store_true",
                         help="apply the KOV-2058 key-adapter transforms to the staged sources")
+    parser.add_argument("--stage-direct-l1", action="store_true",
+                        help="stage unmodified sources plus the closed 7-file kova_isa L1 allowlist for direct KOVA_BOOTSTRAP")
     args = parser.parse_args()
-    if args.portable_seed and (args.seed_0_5_0 or args.seed_key_adapters):
-        parser.error("--portable-seed cannot be combined with 0.5.0 seed modes")
+    if args.portable_seed and (args.seed_0_5_0 or args.seed_key_adapters or args.stage_direct_l1):
+        parser.error("--portable-seed cannot be combined with 0.5.0 seed or direct-l1 modes")
     mem = Path("mem") / args.mem_source
     if args.destination.exists():
         shutil.rmtree(args.destination)
+    if args.stage_direct_l1:
+        for name in ("std", "compiler", "runtime"):
+            shutil.copytree(args.source / name, args.destination / name)
+        if (args.source / "x").is_dir():
+            shutil.copytree(args.source / "x", args.destination / "x")
+        if (args.source / "contracts" / "std_core_manifest.json").is_file():
+            (args.destination / "contracts").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(args.source / "contracts" / "std_core_manifest.json",
+                         args.destination / "contracts" / "std_core_manifest.json")
+        if (args.source / "CMakeLists.txt").is_file():
+            shutil.copy2(args.source / "CMakeLists.txt", args.destination / "CMakeLists.txt")
+        stage_kova_isa_l1(args.source, args.destination)
+        return
     if args.seed_key_adapters:
         shutil.copytree(args.source / "std", args.destination / "std")
         stage_seed_distribution(args.source, args.destination)
-        rewrite_seed_0_5_0_probe_equality(args.destination)
         return
     tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
     for entry in tier0.read_text(encoding="utf-8").splitlines():
@@ -475,7 +799,7 @@ def main():
                 shutil.copy2(path, destination)
     if args.seed_0_5_0:
         stage_seed_distribution(args.source, args.destination)
-        rewrite_seed_0_5_0_probe_equality(args.destination)
+        rewrite_seed_0_5_0_equality(args.destination)
         return
     if args.portable_seed:
         # The compiler still relies on shared, handle-backed Vec/Bytes and map
@@ -542,6 +866,7 @@ def main():
             if compatible != source:
                 path.write_text(compatible, encoding="utf-8")
     link_source(staged_rt, args.destination / "rt")
+    stage_kova_isa_l1(args.source, args.destination)
     compiler = args.destination / "compiler"
     shutil.copytree(args.source / "compiler", compiler)
     for path in compiler.rglob("*.kova"):

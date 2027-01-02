@@ -206,6 +206,28 @@ typedef struct {
     keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX];
 } keel_obs_open_req_t;
 
+/* Extended scalar leases use the same 96-byte prefix. Flags and function_id
+ * are zero. FNV-1a-64 covers build_id[32], cost[0..56) and count instructions.
+ * The instance token authenticates the request separately. */
+#define KOVA_PROBE_COST_MAGIC UINT32_C(0x4252504b)
+typedef struct {
+    uint32_t magic;
+    uint16_t version, bytes;
+    uint32_t site_id, function_id;
+    uint32_t max_instructions, max_field_reads, max_traversal_nodes, max_bytes_read;
+    uint16_t max_call_depth, max_stack_bytes, vm_instruction_count, flags;
+    uint64_t allowed_fields, sensitive_fields, plan_fingerprint;
+} kova_probe_cost_v1_t;
+
+typedef struct {
+    keel_obs_auth_t auth;
+    uint8_t idempotency_key[16];
+    uint64_t ttl_ns;
+    uint32_t site_id, count;
+    kova_probe_cost_v1_t cost;
+    keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX];
+} keel_obs_open_v1_t;
+
 typedef struct {
     uint64_t lease_id;
     uint64_t expires_mono_ns;
@@ -300,9 +322,43 @@ typedef struct {
     uint32_t generation;
 } keel_obs_snapshot_req_t;
 
+/* Authenticated Overview extension. Start with COV3, a new nonzero epoch,
+ * first_worker=cursor=0. Continue with PAG3 and the exact next cursor.
+ * Each cursor is consumed once. A final zero cursor ends this generation.
+ * This describes native lease rings only, independently of legacy SHM. */
+#define KEEL_OBS_COV3 UINT32_C(0x33564f43)
+#define KEEL_OBS_PAG3 UINT32_C(0x33474150)
+typedef struct {
+    keel_obs_auth_t auth;
+    uint32_t magic;
+    uint16_t version, flags;
+    uint64_t capture_epoch;
+    uint32_t first_worker, requested_workers;
+    uint64_t cursor;
+} keel_obs_coverage_req_t;
+
+typedef struct {
+    uint32_t worker_id, lease_generation;
+    uint64_t first_seq, end_seq;
+    uint32_t dropped, flags;
+} keel_obs_ring_coverage_t;
+
+enum { KEEL_OBS_COVERAGE_ACTIVE = 1u, KEEL_OBS_COVERAGE_EXHAUSTED = 2u };
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version, partial;
+    uint64_t capture_epoch, page_generation, next_cursor;
+    uint32_t expected_workers, count;
+    keel_obs_ring_coverage_t rows[KEEL_OBS_PAGE_MAX];
+} keel_obs_coverage_page_t;
+
 typedef union {
+    keel_obs_coverage_req_t coverage;
+    keel_obs_coverage_page_t coverage_page;
     keel_obs_auth_t auth;
     keel_obs_open_req_t open;
+    keel_obs_open_v1_t open_v1;
     keel_obs_poll_req_t poll;
     keel_obs_close_req_t close;
     keel_obs_lease_t lease;
@@ -359,8 +415,8 @@ void keel_obs_destroy(keel_obs_stub_t *stub);
 void keel_obs_worker_tick(keel_obs_stub_t *stub, uint32_t worker_id);
 keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker_id,
                                      keel_obs_event_rec_t event);
-/* Tick and emit a generation-1 event with {tag, worker, 1} fields. Map the
- * worker to a ring only when a lease is active. */
+/* Tick and emit a generation-1 event with {tag, worker, 1} fields. Reject
+ * out-of-range worker IDs instead of aliasing another producer. */
 keel_obs_emit_result_t keel_obs_emit_tagged(keel_obs_stub_t *stub, int64_t worker,
                                            int64_t tag, uint32_t site_id);
 
@@ -554,6 +610,7 @@ typedef struct keel_obs_shm_lock_edge {
     uint32_t lock_edge_count; \
     keel_obs_shm_fatal_v1_t fatal_packet; \
     keel_obs_shm_lock_edge_t lock_edges[KEEL_OBS_MAX_LOCK_EDGES]; \
+    KEEL_OBS_ATOMIC(uint64_t) edge_sequence; /* previously alignment padding */ \
     alignas(128) keel_carrier_heartbeat_128b_t carriers[KEEL_OBS_MAX_CARRIERS]; \
     keel_obs_shm_event64_t ring[KEEL_OBS_SHM_EVENT_SLOTS];
 
@@ -573,6 +630,7 @@ typedef struct keel_obs_shm_header {
 #endif
 } keel_obs_shm_header_t;
 #undef KEEL_OBS_SHM_PAYLOAD_FIELDS
+KEEL_OBS_STATIC_ASSERT(offsetof(keel_obs_shm_payload_t, carriers) == 1408, "SHM carrier offset");
 
 KEEL_OBS_STATIC_ASSERT(offsetof(keel_obs_shm_header_t, payload) == 512, "SHM v2 payload offset");
 KEEL_OBS_STATIC_ASSERT(sizeof(keel_obs_shm_header_t) == 512 + sizeof(keel_obs_shm_payload_t),

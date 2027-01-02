@@ -121,8 +121,8 @@ class Kov1796SyncHofAndAbiTests(unittest.TestCase):
             'fn dispatch(cb: fn(Request) -> i64, r: Request) -> i64 { return cb(r) }\n'
             'fn main() -> i32 {\n'
             '    let bias: i64 = 2\n'
-            '    let mut cb: fn(Request) -> i64 = |item: Request| -> i64 { return item.words[0] }\n'
-            '    cb = |item: Request| -> i64 {\n'
+            '    let mut cb: send fn(Request) -> i64 = |item: Request| -> i64 { return item.words[0] }\n'
+            '    cb = move |item: Request| -> i64 {\n'
             '        unsafe { keel_coro_yield() }\n'
             '        return item.words[0] + item.words[8] + bias\n'
             '    }\n'
@@ -180,8 +180,10 @@ class Kov1796SyncHofAndAbiTests(unittest.TestCase):
             '}\n'
             'fn main() -> i32 {\n'
             '    let b = Big { a: [10, 0, 0, 0, 0, 0, 0, 0, 30] }\n'
-            '    assert_eq(hof_direct(sync_fn, b), 140)\n'
-            '    assert_eq(hof_helper(sync_fn, b), 140)\n'
+            '    let mut direct: fn(Big) -> i64 = sync_fn\n'
+            '    assert_eq(hof_direct(mut direct, b), 140)\n'
+            '    let mut helper: fn(Big) -> i64 = sync_fn\n'
+            '    assert_eq(hof_helper(mut helper, b), 140)\n'
             '    return 0\n'
             '}\n',
             encoding="utf-8",
@@ -296,7 +298,7 @@ fn main() -> i32 {
     def test_cross_package_unannotated_sync_hof_zero_coro_frames_and_preserves_async_and_e0971(self):
         proj = self.tmp / "xpkg_sync_hof"
         (proj / "libpkg").mkdir(parents=True)
-        (proj / "mod.kova").write_text('module "xpkg_sync_hof"\n', encoding="utf-8")
+        (proj / "mod.kova").write_text('Mod { name: "xpkg_sync_hof", version: "0.1.0" }\n', encoding="utf-8")
         (proj / "libpkg" / "expr.kova").write_text(
             "package libpkg\n" + SYNC_REC_LIBRARY_BODY,
             encoding="utf-8",

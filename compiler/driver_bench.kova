@@ -9,7 +9,7 @@ import stage1.storage.map.{DomainSet}
 import stage1.storage.vec.{DomainVec}
 import std.json.{JsonBuilder, JsonCursor}
 import std.process.{Cmd}
-import std.text.{byte_len, contains, ends_with, parse_i64, split, split_once, starts_with, trim}
+import std.text.{byte_len, contains, ends_with, parse_i64, replace_all, split, split_once, starts_with, to_lower, trim}
 
 pub fn driver_bench_usage() -> String {
     return "Usage: kova bench [file|package] [options]\n" +
@@ -496,36 +496,32 @@ fn bench_report(data: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) 
     return json.finish() + "\n"
 }
 
-extern "C" fn rename(source: String, destination: String) -> i32
+fn bench_norm_path_win(path: String) -> String {
+    return to_lower(replace_all(path, "\\", "/"))
+}
 
 fn bench_write_report(opts: BenchOptions, content: String) -> Result[void, String] {
     let path = opts.path
-    let tmp = path + ".tmp"
-    let buffer = buf_new()
-    defer { unsafe { keel_buf_free(buffer) } }
-    buf_push_str(buffer, content)
-    // Exclusive creation prevents following a pre-existing link to the baseline.
-    let file = unsafe { fopen(tmp, "wbx") }
-    if file == 0 { return Err("cannot write " + path) }
-    let mut published = false
-    defer { if !published { unsafe { keel_remove_file(tmp) } } }
-    let size = byte_len(content)
-    let written = unsafe { fwrite(keel_buf_data_address(buffer), 1, size, file) }
-    let flushed = unsafe { fflush(file) }
-    let closed = unsafe { fclose(file) }
-    if written != size || flushed != 0 || closed != 0 { return Err("cannot write " + path) }
     bench_check_output(opts)?
     // Avoid replacing a device such as /dev/full when running with elevated privileges.
     if unsafe { keel_file_exists(path) } != 0 && !hps_regular(path) { return Err("cannot write " + path) }
-    if unsafe { rename(tmp, path) } != 0 { return Err("cannot write " + path) }
-    published = true
+    driver_tool_write(path, content) catch { return Err("cannot write " + path) }
     return Ok(void)
 }
 
 fn bench_same_file(baseline: String, path: String) -> Result[bool, String] {
     if baseline == path { return Ok(true) }
     if unsafe { keel_file_exists(path) } == 0 { return Ok(false) }
-    // Canonical paths can differ for hard links. Pass both names as literal arguments.
+    let real_base = hps_real(baseline)
+    let real_path = hps_real(path)
+    if host_os() == "windows" {
+        if real_base != "" && real_path != "" {
+            return Ok(bench_norm_path_win(real_base) == bench_norm_path_win(real_path))
+        }
+        return Ok(bench_norm_path_win(baseline) == bench_norm_path_win(path))
+    }
+    if real_base != "" && real_path != "" && real_base == real_path { return Ok(true) }
+    // Canonical paths can differ for hard links on POSIX. Pass both names as literal arguments.
     let cmd = Cmd.new("/bin/sh") catch { return Err("cannot check benchmark file identity") }
     let result = bench_child(cmd, "", false).arg("-c").arg("test \"$1\" -ef \"$2\"").arg("sh").arg(baseline).arg(path).output() catch {
         return Err("cannot check benchmark file identity")

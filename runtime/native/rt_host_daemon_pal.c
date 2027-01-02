@@ -1,3 +1,4 @@
+// verify_cmd: cc -std=c11 -Wall -Wextra -O2 -pthread -Iruntime/abi/include -Iruntime/native runtime/native/rt_core_pal.c runtime/native/rt_host_daemon_pal.c tests/rt_c99/test_rt_lazy_tls.c -o /tmp/f1a_test_rt_lazy_tls && /tmp/f1a_test_rt_lazy_tls && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 // POSIX primitives for the compiler coordinator. Policy lives in compiler/daemon_*.kova.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -54,8 +55,10 @@ void *kd_bridge_symbol(const char *name) {
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/file.h>
 #include <sys/socket.h>
@@ -197,20 +200,124 @@ int kd_peer(int fd) {
 }
 
 // Each process has one reactor thread. Reset the interest set after every wait.
-static _Thread_local struct pollfd interests[4096];
-static _Thread_local nfds_t count;
+enum { KD_INTEREST_CAP = 4096 };
+typedef struct {
+    struct pollfd entries[KD_INTEREST_CAP];
+    nfds_t count;
+} kd_interests_t;
+#ifndef PTHREAD_DESTRUCTOR_ITERATIONS
+#define PTHREAD_DESTRUCTOR_ITERATIONS 4
+#endif
+static _Thread_local kd_interests_t* kd_interests;
+static pthread_once_t kd_interests_once = PTHREAD_ONCE_INIT;
+static pthread_key_t kd_interests_key;
+static unsigned char kd_interests_tombstones[PTHREAD_DESTRUCTOR_ITERATIONS + 1];
+static _Atomic size_t kd_interests_live_storages;
+
+static int kd_interests_is_tombstone(const void* value) {
+    uintptr_t addr = (uintptr_t)value;
+    uintptr_t base = (uintptr_t)kd_interests_tombstones;
+    return addr >= base && addr < base + sizeof(kd_interests_tombstones);
+}
+
+size_t kd_interests_live_storage_count(void) {
+    return atomic_load_explicit(&kd_interests_live_storages, memory_order_acquire);
+}
+
+static void kd_interests_free(kd_interests_t* interests) {
+    free(interests);
+    atomic_fetch_sub_explicit(&kd_interests_live_storages, 1, memory_order_relaxed);
+}
+
+static void kd_interests_release(void* value) {
+    if (kd_interests_is_tombstone(value)) {
+        size_t index = (size_t)((const unsigned char*)value - kd_interests_tombstones);
+        if (index + 1 < sizeof(kd_interests_tombstones) &&
+            pthread_setspecific(kd_interests_key, &kd_interests_tombstones[index + 1]) != 0) {
+            abort();
+        }
+        return;
+    }
+    kd_interests_t* interests = value;
+    if (interests == NULL) return;
+#if !defined(__APPLE__)
+    if (kd_interests == interests) kd_interests = NULL;
+#endif
+    if (pthread_setspecific(kd_interests_key, &kd_interests_tombstones[0]) != 0) abort();
+    kd_interests_free(interests);
+}
+
+static void kd_interests_init(void) {
+    if (pthread_key_create(&kd_interests_key, kd_interests_release) != 0) abort();
+}
+
+static kd_interests_t* kd_interests_lookup(void) {
+#if !defined(__APPLE__)
+    kd_interests_t* interests = kd_interests;
+    if (interests != NULL) return interests;
+#endif
+    if (pthread_once(&kd_interests_once, kd_interests_init) != 0) abort();
+    void* keyed = pthread_getspecific(kd_interests_key);
+    if (kd_interests_is_tombstone(keyed)) return NULL;
+    if (keyed != NULL) {
+#if !defined(__APPLE__)
+        kd_interests = (kd_interests_t*)keyed;
+#endif
+        return (kd_interests_t*)keyed;
+    }
+    return NULL;
+}
+
+static kd_interests_t* kd_interests_get(void) {
+    kd_interests_t* interests = kd_interests_lookup();
+    if (interests != NULL) return interests;
+    if (kd_interests_is_tombstone(pthread_getspecific(kd_interests_key))) return NULL;
+    interests = calloc(1, sizeof(*interests));
+    if (interests == NULL) abort();
+    atomic_fetch_add_explicit(&kd_interests_live_storages, 1, memory_order_relaxed);
+    if (pthread_setspecific(kd_interests_key, interests) != 0) {
+        kd_interests_free(interests);
+        abort();
+    }
+#if !defined(__APPLE__)
+    kd_interests = interests;
+#endif
+    return interests;
+}
+
+void kd_interests_teardown(void) {
+    if (pthread_once(&kd_interests_once, kd_interests_init) != 0) abort();
+    void* keyed = pthread_getspecific(kd_interests_key);
+    kd_interests_t* local = kd_interests;
+    kd_interests = NULL;
+    if (keyed == NULL && local != NULL) keyed = local;
+    if (pthread_setspecific(kd_interests_key, NULL) != 0) {
+        kd_interests = local;
+        return;
+    }
+    if (keyed == NULL || kd_interests_is_tombstone(keyed)) return;
+    kd_interests_free((kd_interests_t*)keyed);
+}
+
 int kd_add(int fd) {
-    if (fd < 0 || count == 4096) return -1;
-    interests[count] = (struct pollfd){fd, POLLIN, 0};
-    return (int)count++;
+    if (fd < 0) return -1;
+    kd_interests_t* interests = kd_interests_get();
+    if (interests == NULL) return -1;
+    if (interests->count == KD_INTEREST_CAP) return -1;
+    interests->entries[interests->count] = (struct pollfd){fd, POLLIN, 0};
+    return (int)interests->count++;
 }
 int kd_poll(int timeout) {
-    int rc = poll(interests, count, timeout);
-    count = 0;
+    kd_interests_t* interests = kd_interests_lookup();
+    if (interests == NULL) return poll(NULL, 0, timeout);
+    int rc = poll(interests->entries, interests->count, timeout);
+    interests->count = 0;
     return rc;
 }
 int kd_ready(int i) {
-    return i >= 0 && i < 4096 && interests[i].revents != 0;
+    kd_interests_t* interests = kd_interests_lookup();
+    return interests != NULL && i >= 0 && i < KD_INTEREST_CAP &&
+           interests->entries[i].revents != 0;
 }
 
 int64_t kd_cores(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
@@ -404,6 +511,7 @@ int kd_peer(int fd) { return 0; }
 int kd_add(int fd) { return -1; }
 int kd_poll(int t) { return -1; }
 int kd_ready(int i) { return 0; }
+size_t kd_interests_live_storage_count(void) { return 0; }
 int64_t kd_cores(void) { return 1; }
 int64_t kd_rss_bytes(int64_t pid) { return 0; }
 void kd_kill_pgroup(int64_t pid, int sig) {}

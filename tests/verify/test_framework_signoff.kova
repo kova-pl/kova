@@ -11,27 +11,28 @@ fn cache_test() -> bool {
     let mut key = DepKey { rule_fp: 1, proof_fp: 2, codegen_fp: 3, abi_fp: 4 }
     let mut runs = 0
     let mut count = mut |mask: InvalidationMask| -> bool { runs += 1; return true }
-    let cold = apply_delta(cache, 0, key, count)
-    let warm = apply_delta(cache, 0, key, count)
+    let cold = apply_delta(cache, 0, key, mut count)
+    let warm = apply_delta(cache, 0, key, mut count)
     if !cold.rerun_rules || !cold.rerun_proofs || !cold.rerun_codegen ||
         warm.rerun_rules || warm.rerun_proofs || warm.rerun_codegen { return false }
     key.proof_fp += 1
-    let proof = apply_delta(cache, 0, key, count)
+    let proof = apply_delta(cache, 0, key, mut count)
     if proof.rerun_rules || !proof.rerun_proofs || proof.rerun_codegen { return false }
     key.codegen_fp += 1
-    let gen = apply_delta(cache, 0, key, count)
+    let gen = apply_delta(cache, 0, key, mut count)
     if gen.rerun_rules || gen.rerun_proofs || !gen.rerun_codegen { return false }
     key.abi_fp += 1
-    let abi = apply_delta(cache, 0, key, count)
+    let abi = apply_delta(cache, 0, key, mut count)
     if !abi.rerun_rules || !abi.rerun_proofs || !abi.rerun_codegen { return false }
     for _ in 0..66 {
         key.rule_fp += 1
-        let rule = apply_delta(cache, 0, key, count)
+        let rule = apply_delta(cache, 0, key, mut count)
         if !rule.rerun_rules || !rule.rerun_proofs || rule.rerun_codegen { return false }
     }
     key.proof_fp += 1
-    apply_delta(cache, 0, key, |mask: InvalidationMask| -> bool { return false })
-    let retry = apply_delta(cache, 0, key, count)
+    let mut reject = mut |mask: InvalidationMask| -> bool { return false }
+    apply_delta(cache, 0, key, mut reject)
+    let retry = apply_delta(cache, 0, key, mut count)
     return retry.rerun_proofs && !retry.rerun_codegen && cache.retired == 71 && runs == 71
 }
 
@@ -42,13 +43,15 @@ fn cursor_test() -> bool {
     let v = check_cursor_rule(s, true)
     if v.diag_code != 4102 || !v.requires_reconcile || v.ok { return false }
     let mut probes = 0
-    let resolved = reconcile_commit_unknown(s, mut || -> CommitOutcome {
+    let mut commit_probe = mut || -> CommitOutcome {
         probes += 1
         return CommitOutcome.Committed
-    })
+    }
+    let resolved = reconcile_commit_unknown(s, mut commit_probe)
     if !resolved.ok || probes != 1 || s.epoch != 5 || check_cursor_rule(s, false).ok { return false }
     s.commit_state = CommitOutcome.Unknown
-    let aborted = reconcile_commit_unknown(s, || -> CommitOutcome { return CommitOutcome.Aborted })
+    let mut abort_probe = mut || -> CommitOutcome { return CommitOutcome.Aborted }
+    let aborted = reconcile_commit_unknown(s, mut abort_probe)
     return !aborted.ok && !aborted.requires_reconcile
 }
 
@@ -56,15 +59,15 @@ fn callback_test() -> bool {
     let mut g = CallbackGuard { generation: 2, alive: true, reentrant_depth: 0 }
     if verify_callback_rule(1, g).static_ok || !verify_callback_rule(2, g).static_ok { return false }
     let mut hits = 0
-    let mut callback = mut || { hits += 1 }
+    let mut callback: @no_suspend mut fn() -> void = mut || { hits += 1 }
     g.generation = 3
-    if dispatch_guarded(g, 2, callback) { return false }
+    if dispatch_guarded(g, 2, mut callback) { return false }
     g.reentrant_depth = 1
-    if dispatch_guarded(g, 3, callback) { return false }
+    if dispatch_guarded(g, 3, mut callback) { return false }
     g.reentrant_depth = 0
-    if !dispatch_guarded(g, 3, callback) || g.reentrant_depth != 0 { return false }
+    if !dispatch_guarded(g, 3, mut callback) || g.reentrant_depth != 0 { return false }
     g.alive = false
-    return !dispatch_guarded(g, 3, callback) && hits == 1
+    return !dispatch_guarded(g, 3, mut callback) && hits == 1
 }
 
 fn audit_test() -> bool {

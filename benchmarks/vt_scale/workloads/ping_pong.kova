@@ -1,0 +1,56 @@
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.{parse_i64}
+import std.time.{Deadline}
+
+extern "C" fn getenv(name: String) -> String
+
+fn ping(count: i64, request: Channel[i64], reply: Channel[i64]) {
+    let mut samples = Vec[i64].with_capacity(count)
+    let mut checksum = 0
+    let start = monotonic_now_ns()
+    for i in 0..count {
+        let before = monotonic_now_ns()
+        assert(request.send(i + 1).is_ok())
+        let value = reply.recv() catch { return }
+        samples.push(monotonic_now_ns() - before)
+        assert_eq(value, i + 1)
+        checksum += value
+    }
+    let elapsed = monotonic_now_ns() - start
+    println("result " + fmt_i64(elapsed) + " " + fmt_i64(samples.len()) + " " + fmt_i64(checksum))
+    for i in 0..samples.len() { println(fmt_i64(samples[i])) }
+}
+
+fn exchange(count: i64, a: TaskMgr, b: TaskMgr) -> i64 {
+    let request = Channel[i64].new(1)
+    defer request.destroy()
+    let reply = Channel[i64].new(1)
+    defer reply.destroy()
+    let limit = Deadline.at_ns(monotonic_now_ns() + 230000000000)
+    assert(b.spawn(move || {
+        for _ in 0..count {
+            let value = request.recv() catch { return }
+            assert(reply.send(value).is_ok())
+        }
+    }).is_ok())
+    assert(a.spawn(move || { ping(count, request, reply) }).is_ok())
+    assert(a.join(limit))
+    assert(b.join(limit))
+    return 0
+}
+
+fn main() -> i64 {
+    let count = parse_i64(unsafe { getenv("VT_N") }) ?? 0
+    let workers = parse_i64(unsafe { getenv("VT_WORKERS") }) ?? 0
+    if count <= 0 || workers < 1 || workers > 2 { return 1 }
+    let a = TaskMgr.isolated(1, 0)
+    defer a.destroy()
+    if workers == 1 { return exchange(count, a, a) }
+    // Separate pools guarantee distinct carriers without relying on a steal.
+    let b = TaskMgr.isolated(1, 0)
+    defer b.destroy()
+    return exchange(count, a, b)
+}

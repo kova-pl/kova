@@ -1,6 +1,4 @@
-// verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova && KOVA_BIN="$PWD/build/local-dev/kova" python3 -m pytest -q tests/cli/test_pubgrub_supply_chain_caps.py && git diff --check
 //! Static package and workspace declarations.
-//! verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova >/tmp/kova-update-build.log 2>&1 && KOVA_BIN=build/local-dev/kova python3 -B -m unittest tests/cli/test_kova_update_toolchain.py && git diff --check
 
 package std.sys.workspace
 
@@ -106,6 +104,11 @@ fn manifest_text_slice(text: String, start: i64, end: i64) -> String {
 }
 
 pub struct ManifestOption { pub name: String, pub value: BuildOptionValue, }
+impl Clone for ManifestOption {
+    fn clone(self) -> ManifestOption {
+        return ManifestOption { name: self.name, value: self.value }
+    }
+}
 pub struct ManifestDependency {
     pub alias: String, pub package: String, pub version: String, pub fingerprint: u64,
     pub path: String, pub url: String, pub git: String, pub rev: String, pub git_tag: String, pub git_branch: String, pub subdir: String, pub hash: String, pub lazy: bool,
@@ -118,12 +121,43 @@ pub struct ManifestLint {
     pub allow: Vec[String],
 }
 pub struct ManifestGrant { pub via: Vec[String], }
+pub const MANIFEST_CAP_FS: u64 = 1
+pub const MANIFEST_CAP_NET: u64 = 2
+pub const MANIFEST_CAP_ENV: u64 = 4
+pub const MANIFEST_CAP_PROC: u64 = 8
+pub const MANIFEST_CAP_FFI: u64 = 16
+pub const MANIFEST_CAP_UNSAFE: u64 = 32
+pub const MANIFEST_CAP_ALL: u64 = 63
+
+pub fn manifest_capability_bit(name: String) -> u64 {
+    if name == "fs" { return MANIFEST_CAP_FS }
+    if name == "net" { return MANIFEST_CAP_NET }
+    if name == "env" { return MANIFEST_CAP_ENV }
+    if name == "proc" { return MANIFEST_CAP_PROC }
+    if name == "ffi" { return MANIFEST_CAP_FFI }
+    if name == "unsafe" { return MANIFEST_CAP_UNSAFE }
+    return 0
+}
+
+pub fn manifest_capability_label(mask: u64) -> String {
+    let mut out = ""
+    if (mask & MANIFEST_CAP_FS) != 0 { out = out + (if out == "" { "fs" } else { ", fs" }) }
+    if (mask & MANIFEST_CAP_NET) != 0 { out = out + (if out == "" { "net" } else { ", net" }) }
+    if (mask & MANIFEST_CAP_ENV) != 0 { out = out + (if out == "" { "env" } else { ", env" }) }
+    if (mask & MANIFEST_CAP_PROC) != 0 { out = out + (if out == "" { "proc" } else { ", proc" }) }
+    if (mask & MANIFEST_CAP_FFI) != 0 { out = out + (if out == "" { "ffi" } else { ", ffi" }) }
+    if (mask & MANIFEST_CAP_UNSAFE) != 0 { out = out + (if out == "" { "unsafe" } else { ", unsafe" }) }
+    return out
+}
+
 pub struct BuildManifest {
     pub name: String, pub version: String, pub fingerprint: u64, pub min_keel_version: String,
     pub toolchain: String = "",
     pub paths: Vec[String], pub capabilities: Vec[String], pub dependencies: Vec[String], pub links_native: String,
     pub deps: Vec[ManifestDependency], pub build_deps: Vec[ManifestDependency], pub dev_deps: Vec[ManifestDependency],
     pub capability_record: String = "",
+    pub has_capability_ceiling: bool = false,
+    pub capability_ceiling: u64 = 0,
     pub edition: String = "",
     pub allow_experimental: Vec[String],
     pub has_allow_unsafe: bool = false,
@@ -266,7 +300,7 @@ pub fn manifest_value(mut r: ManifestReader, depth: i64) -> Result[i64, String] 
             if record {
                 let key = manifest_word(mut r)?; let mut i = 0
                 while i < keys.len() {
-                    if keys.index_get(i) == key { return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "duplicate field `" + key + "`")) }
+                    if keys.as_slice()[i] == key { return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "duplicate field `" + key + "`")) }
                     i += 1
                 }
                 keys.push(key)
@@ -305,9 +339,14 @@ pub fn manifest_value(mut r: ManifestReader, depth: i64) -> Result[i64, String] 
 // Return an independent record. A caller can append nodes to the reader
 // while inspecting this snapshot without invalidating its edges.
 fn manifest_snapshot(nodes: []ManifestNode, id: i64) -> ManifestNode {
+    // Stage-0 cannot resolve generic Clone on String or integer elements.
+    let mut keys = Vec[String].with_capacity(nodes[id].keys.len())
+    for key in nodes[id].keys.as_slice() { keys.push(key) }
+    let mut children = Vec[i64].with_capacity(nodes[id].children.len())
+    children.extend(nodes[id].children)
     return ManifestNode {
         kind: nodes[id].kind, text: nodes[id].text, offset: nodes[id].offset, end: nodes[id].end,
-        keys: nodes[id].keys.clone(), children: nodes[id].children.clone(),
+        keys: move keys, children: move children,
     }
 }
 pub fn manifest_require(mut r: ManifestReader, id: i64, kind: i64, expected: String) -> Result[ManifestNode, String] {
@@ -426,7 +465,7 @@ fn manifest_strings(mut r: ManifestReader, id: i64, paths: bool, glob: bool, ext
         let child = n.children.index_get(i); let text = manifest_text(mut r, child)?
         if text == "" || (paths && !manifest_valid_path(text, false, glob, extended_glob)) { return Err(manifest_error(r.source, r.file, r.nodes.as_slice()[child].offset, "invalid list entry `" + text + "`")) }
         let key = if paths { manifest_normal_path(text) } else { text }; let mut j = 0
-        while j < seen.len() { if seen.index_get(j) == key { return Err(manifest_error(r.source, r.file, r.nodes.as_slice()[child].offset, "duplicate list entry `" + text + "`")) }; j += 1 }
+        while j < seen.len() { if seen.as_slice()[j] == key { return Err(manifest_error(r.source, r.file, r.nodes.as_slice()[child].offset, "duplicate list entry `" + text + "`")) }; j += 1 }
         seen.push(key); out.push(text); i += 1
     }
     return Ok(move out)
@@ -436,7 +475,7 @@ fn manifest_grant(mut r: ManifestReader, id: i64) -> Result[ManifestGrant, Strin
     let mut via = Vec[String].new()
     let mut found = false
     for i in 0..n.keys.len() {
-        let key = n.keys.index_get(i)
+        let key = n.keys.as_slice()[i]
         if key != "via" { return Err(manifest_error(r.source, r.file, n.offset, "unknown Grant field `" + key + "`")) }
         if found { return Err(manifest_error(r.source, r.file, n.offset, "duplicate Grant via field")) }
         via = manifest_strings(mut r, n.children.index_get(i), false, false, false)?
@@ -464,7 +503,7 @@ fn manifest_options(mut r: ManifestReader, id: i64) -> Result[Vec[ManifestOption
     let n = manifest_require(mut r, id, 0, "options record")?; let mut out = Vec[ManifestOption].new()
     let mut i = 0
     while i < n.keys.len() { let value = manifest_scalar(mut r, n.children.index_get(i))?
-        out.push(ManifestOption { name: n.keys.index_get(i), value: value }); i += 1 }
+        out.push(ManifestOption { name: n.keys.as_slice()[i], value: value }); i += 1 }
     return Ok(move out)
 }
 pub fn manifest_lower_hex(text: String) -> bool {
@@ -540,7 +579,7 @@ fn manifest_dependency(mut r: ManifestReader, alias: String, id: i64, refs: i64)
     } else {
         let record = manifest_require(mut r, id, 0, "dependency record")?; let mut i = 0
         while i < record.keys.len() {
-            let key = record.keys.index_get(i); let child = record.children.index_get(i)
+            let key = record.keys.as_slice()[i]; let child = record.children.index_get(i)
             if key == "workspace" && refs != 0 {
                 let value = manifest_snapshot(r.nodes.as_slice(), child)
                 if value.kind == 4 {
@@ -613,13 +652,13 @@ fn manifest_dependency(mut r: ManifestReader, alias: String, id: i64, refs: i64)
 fn manifest_dependencies(mut r: ManifestReader, id: i64, refs: i64) -> Result[Vec[ManifestDependency], String] {
     let n = manifest_require(mut r, id, 0, "dependency map")?; let mut out = Vec[ManifestDependency].new()
     let mut i = 0
-    while i < n.keys.len() { let dep = manifest_dependency(mut r, n.keys.index_get(i), n.children.index_get(i), refs)?; out.push(move dep); i += 1 }
+    while i < n.keys.len() { let dep = manifest_dependency(mut r, n.keys.as_slice()[i], n.children.index_get(i), refs)?; out.push(move dep); i += 1 }
     return Ok(move out)
 }
 pub fn manifest_new() -> BuildManifest {
     return BuildManifest { name: "", version: "0.1.0", fingerprint: 0, min_keel_version: "0.1.0", paths: Vec[String].new(),
         allow_experimental: Vec[String].new(), has_allow_unsafe: false, allow_unsafe: Vec[String].new(), trusted_pure_ffi: Vec[String].new(), grants: Vec[ManifestGrant].new(), capabilities: Vec[String].new(), dependencies: Vec[String].new(), links_native: "", deps: Vec[ManifestDependency].new(),
-        build_deps: Vec[ManifestDependency].new(), dev_deps: Vec[ManifestDependency].new() }
+        build_deps: Vec[ManifestDependency].new(), dev_deps: Vec[ManifestDependency].new(), lint: None }
 }
 pub fn build_manifest_destroy(move _manifest: BuildManifest) -> void {}
 
@@ -639,7 +678,7 @@ fn manifest_lint(mut r: ManifestReader, id: i64) -> Result[ManifestLint, String]
     let node = manifest_require(mut r, id, 0, "lint record")?
     let mut lint = ManifestLint { preset: "", deny: Vec[String].new(), warn: Vec[String].new(), allow: Vec[String].new() }
     for i in 0..node.keys.len() {
-        let field = node.keys.index_get(i)
+        let field = node.keys.as_slice()[i]
         let child = node.children.index_get(i)
         if field == "preset" {
             let tag = manifest_require(mut r, child, 5, "lint preset tag")?
@@ -669,27 +708,33 @@ fn manifest_experimental_module(text: String) -> bool {
     return true
 }
 
-fn manifest_capability_block(mut r: ManifestReader, id: i64) -> Result[String, String] {
+fn manifest_capability_block(mut r: ManifestReader, id: i64) -> Result[(String, u64), String] {
     let node = manifest_snapshot(r.nodes.as_slice(), id)
     let mut record = "{"
+    let mut ceiling: u64 = 0
     let mut i = 0
     while i < node.keys.len() {
-        let key = node.keys.index_get(i)
+        let key = node.keys.as_slice()[i]
         let child = node.children.index_get(i)
         let value = manifest_snapshot(r.nodes.as_slice(), child)
-        if !build_text_contains("|net|fs|env|proc|ffi|unsafe|", "|" + key + "|") {
+        let bit = manifest_capability_bit(key)
+        if bit == 0 {
             return Err(manifest_error(r.source, r.file, value.offset, "unknown capability " + key))
         }
         record = record + key + ": "
         if value.kind != 4 {
             let scopes = manifest_strings(mut r, child, false, false, false)?
+            if scopes.len() > 0 { ceiling = ceiling | bit }
             scopes.drop()
             record = record + manifest_text_slice(r.source, value.offset, value.end)
-        } else { record = record + value.text }
+        } else {
+            if value.text == "true" { ceiling = ceiling | bit }
+            record = record + value.text
+        }
         record = record + ","
         i += 1
     }
-    return Ok(record + "}")
+    return Ok((record + "}", ceiling))
 }
 
 // Additional assignments and the reserved table belong to the preceding Mod.
@@ -711,7 +756,7 @@ fn manifest_settings(mut r: ManifestReader, id: i64) -> Result[void, String] {
             break
         }
         for i in 0..r.nodes.as_slice()[current].keys.len() {
-            if r.nodes.as_slice()[current].keys.index_get(i) == key {
+            if r.nodes.as_slice()[current].keys.as_slice()[i] == key {
                 return Err(manifest_error(r.source, r.file, start, "duplicate field " + key))
             }
         }
@@ -755,7 +800,7 @@ pub fn manifest_package(mut r: ManifestReader, id: i64, refs: i64) -> Result[Bui
     let mut i = 0
     let mut has_kova_version = false
     while i < n.keys.len() {
-        let key = n.keys.index_get(i); let child = n.children.index_get(i)
+        let key = n.keys.as_slice()[i]; let child = n.children.index_get(i)
         let child_kind = r.nodes.as_slice()[child].kind
         if key == "name" { m.name = manifest_text(mut r, child)? }
         else if key == "version" { m.version = manifest_version(mut r, child)?; m.has_explicit_version = true }
@@ -790,7 +835,7 @@ pub fn manifest_package(mut r: ManifestReader, id: i64, refs: i64) -> Result[Bui
                 }
                 let mut k = 0
                 while k < m.trusted_pure_ffi.len() {
-                    if m.trusted_pure_ffi.index_get(k) == item.text {
+                    if m.trusted_pure_ffi.as_slice()[k] == item.text {
                         return Err(manifest_error(r.source, r.file, item.offset, "duplicate trusted_pure_ffi symbol `" + item.text + "`"))
                     }
                     k += 1
@@ -810,7 +855,7 @@ pub fn manifest_package(mut r: ManifestReader, id: i64, refs: i64) -> Result[Bui
                 }
                 let mut k = 0
                 while k < m.allow_unsafe.len() {
-                    if m.allow_unsafe.index_get(k) == item.text {
+                    if m.allow_unsafe.as_slice()[k] == item.text {
                         return Err(manifest_error(r.source, r.file, item.offset, "duplicate allow_unsafe category `" + item.text + "`"))
                     }
                     k += 1
@@ -836,14 +881,17 @@ pub fn manifest_package(mut r: ManifestReader, id: i64, refs: i64) -> Result[Bui
             let v = manifest_snapshot(r.nodes.as_slice(), child)
             if v.kind == 7 { m.links_native = "" } else if v.kind == 8 { m.links_native = v.text } else { m.links_native = manifest_text(mut r, child)? }
         } else if key == "capabilities" && child_kind == 0 {
-            m.capability_record = manifest_capability_block(mut r, child)?
+            let parsed = manifest_capability_block(mut r, child)?
+            m.capability_record = parsed.0
+            m.capability_ceiling = parsed.1
+            m.has_capability_ceiling = true
         } else if key == "capabilities" {
             let list = manifest_require(mut r, child, 1, "capabilities array")?; let mut j = 0
             while j < list.children.len() {
                 let tag = manifest_require(mut r, list.children.index_get(j), 5, "capability tag")?
                 if !build_text_contains("|net|fs|env|proc|ffi|unsafe|", "|" + tag.text + "|") { return Err(manifest_error(r.source, r.file, tag.offset, "invalid capability")) }
                 let mut k = 0
-                while k < m.capabilities.len() { if m.capabilities.index_get(k) == tag.text { return Err(manifest_error(r.source, r.file, tag.offset, "duplicate capability")) }; k += 1 }
+                while k < m.capabilities.len() { if m.capabilities.as_slice()[k] == tag.text { return Err(manifest_error(r.source, r.file, tag.offset, "duplicate capability")) }; k += 1 }
                 m.capabilities.push(tag.text); j += 1
             }
         } else { return Err(manifest_error(r.source, r.file, r.nodes.as_slice()[child].offset, "unknown field `" + key + "`")) }
@@ -864,7 +912,7 @@ fn manifest_workspace(mut r: ManifestReader, id: i64, pool: bool) -> Result[Work
     let mut i = 0
     let mut has_kova_version = false
     while i < n.keys.len() {
-        let key = n.keys.index_get(i); let child = n.children.index_get(i)
+        let key = n.keys.as_slice()[i]; let child = n.children.index_get(i)
         if key == "members" { w.members = manifest_strings(mut r, child, true, true, pool)?; members = true }
         else if key == "default_members" && pool { w.default_members = manifest_strings(mut r, child, true, true, true)? }
         else if key == "exclude" && pool { w.exclude = manifest_strings(mut r, child, true, true, true)? }
@@ -872,7 +920,7 @@ fn manifest_workspace(mut r: ManifestReader, id: i64, pool: bool) -> Result[Work
             let aliases = manifest_strings(mut r, child, false, false, false)?
             w.only_host_build_deps = move aliases
             for j in 0..w.only_host_build_deps.len() {
-                if !manifest_name_valid(w.only_host_build_deps.index_get(j)) {
+                if !manifest_name_valid(w.only_host_build_deps.as_slice()[j]) {
                     return Err(manifest_error(r.source, r.file, r.nodes.as_slice()[child].offset, "invalid host build dependency name"))
                 }
             }
@@ -887,12 +935,12 @@ fn manifest_workspace(mut r: ManifestReader, id: i64, pool: bool) -> Result[Work
                 let value_id = entries.children.index_get(j)
                 let node = manifest_snapshot(r.nodes.as_slice(), value_id)
                 let value = if pool && key == "overrides" && node.kind == 0 {
-                    if node.keys.len() != 1 || node.keys.index_get(0) != "path" {
+                    if node.keys.len() != 1 || node.keys.as_slice()[0] != "path" {
                         return Err(manifest_error(r.source, r.file, node.offset, "workspace override requires a path"))
                     }
                     manifest_text(mut r, node.children.index_get(0))?
                 } else { manifest_text(mut r, value_id)? }
-                let entry = ManifestEntry { name: entries.keys.index_get(j), value: value }
+                let entry = ManifestEntry { name: entries.keys.as_slice()[j], value: value }
                 if key == "overrides" {
                     if !manifest_path_valid(value, true, false) { return Err(manifest_error(r.source, r.file, entries.offset, "invalid workspace override")) }
                     w.overrides.push(entry)
@@ -906,7 +954,7 @@ fn manifest_workspace(mut r: ManifestReader, id: i64, pool: bool) -> Result[Work
         } else if key == "remote_cache" {
             let remote = manifest_require(mut r, child, 0, "remote cache record")?; let mut j = 0
             while j < remote.keys.len() {
-                let property = remote.keys.index_get(j); let value_id = remote.children.index_get(j)
+                let property = remote.keys.as_slice()[j]; let value_id = remote.children.index_get(j)
                 if property == "url" { w.remote_cache_url = manifest_text(mut r, value_id)? }
                 else if property == "mode" { let tag = manifest_require(mut r, value_id, 5, "cache mode tag")?; w.remote_cache_mode = tag.text }
                 else { return Err(manifest_error(r.source, r.file, remote.offset, "unknown remote cache field `" + property + "`")) }
@@ -1104,6 +1152,87 @@ pub fn parse_mod_kova(source: String) -> Result[ModKovaManifest, String] {
     if has_build { out.build_fn_source = prelude + code }
     return Ok(move out)
 }
+
+// Canonical offset of the opening `{` of the root Mod record literal,
+// supporting direct `Mod { ... }` as well as typed/inferred `const` bindings.
+pub fn manifest_package_record_offset(source: String, file: String) -> Result[i64, String] {
+    let mut r = manifest_reader(source, file)
+    defer manifest_reader_destroy(move r)
+    defer { while !r.nodes.is_empty() { let _node = r.nodes.pop() } }
+    manifest_skip(mut r)?
+    let first = manifest_pos(mut r)
+    while manifest_at(mut r, 0) != -1 {
+        let start = manifest_pos(mut r)
+        let mut word = manifest_word(mut r)?
+        let public = word == "pub"
+        if public { word = manifest_word(mut r)? }
+        if !public && word == "lazy" {
+            word = manifest_word(mut r)?
+            if word != "import" { return Err(manifest_error(r.source, r.file, start, "expected lazy import")) }
+        }
+        if !public && ((word == "package" && start == first) || word == "import") {
+            manifest_code_path(mut r, word == "import")?
+            let _semi = manifest_take(mut r, 59)?
+            manifest_skip(mut r)?
+            continue
+        }
+        if word == "comptime" { word = manifest_word(mut r)? }
+        if word == "fn" || word == "enum" {
+            let function = word == "fn"
+            let _name = manifest_word(mut r)?
+            manifest_build_body(mut r, function)?
+            let _semi = manifest_take(mut r, 59)?
+            manifest_skip(mut r)?
+            continue
+        }
+        if public && word != "const" { return Err(manifest_error(r.source, r.file, start, "expected const or build declaration")) }
+        let mut binding = ""
+        let mut typed = false
+        if word == "const" {
+            binding = manifest_word(mut r)?
+            if binding != "mod" && binding != "workspace" && binding != "mod_info" {
+                return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "expected mod_info, mod or workspace declaration"))
+            }
+            typed = manifest_take(mut r, 58)?
+            if typed { word = manifest_word(mut r)? }
+            else {
+                manifest_expect(mut r, 61, "=")?
+                manifest_skip(mut r)?
+                word = if manifest_letter(manifest_at(mut r, 0)) { manifest_word(mut r)? }
+                    else { if binding == "workspace" { "Workspace" } else { "Mod" } }
+            }
+        }
+        if word == "Grant" {
+            let _id = manifest_value(mut r, 0)?
+            let _semi = manifest_take(mut r, 59)?
+            manifest_skip(mut r)?
+            continue
+        }
+        if word != "Mod" && word != "Workspace" { return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "expected Mod, Grant or Workspace literal")) }
+        let is_mod = word == "Mod"
+        if binding != "" && (if is_mod { binding != "mod" && binding != "mod_info" } else { binding != "workspace" }) {
+            return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "manifest type does not match its declaration"))
+        }
+        if typed {
+            manifest_expect(mut r, 61, "=")?
+            manifest_skip(mut r)?
+            if manifest_letter(manifest_at(mut r, 0)) {
+                let literal_type = manifest_word(mut r)?
+                if literal_type != word { return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "manifest type does not match its declaration")) }
+            }
+        }
+        manifest_skip(mut r)?
+        let open = manifest_pos(mut r)
+        let id = manifest_value(mut r, 0)?
+        if is_mod {
+            let _node = manifest_require(mut r, id, 0, "Mod record")?
+            return Ok(open)
+        }
+        let _semi = manifest_take(mut r, 59)?
+        manifest_skip(mut r)?
+    }
+    return Err(manifest_error(r.source, r.file, 0, "missing Mod declaration"))
+}
 // Paths remain relative to the workspace root. Returned option storage is
 // independent, and member keys replace pool defaults without mutating the pool.
 pub fn inherit_workspace_dependency(member: []ManifestDependency, pool: []ManifestDependency) -> Result[ManifestDependency, String] {
@@ -1124,13 +1253,14 @@ pub fn inherit_workspace_dependency(member: []ManifestDependency, pool: []Manife
         alias: member[0].alias, package: pool[base].package, version: pool[base].version,
         fingerprint: pool[base].fingerprint, path: pool[base].path, url: pool[base].url,
         git: pool[base].git, rev: pool[base].rev, git_tag: pool[base].git_tag, git_branch: pool[base].git_branch, subdir: pool[base].subdir, hash: pool[base].hash,
-        lazy: pool[base].lazy || member[0].lazy, workspace_alias: None, options: pool[base].options.clone(),
+        lazy: pool[base].lazy || member[0].lazy, workspace_alias: None, options: Vec[ManifestOption].with_capacity(pool[base].options.len()),
     }
+    for option in pool[base].options.as_slice() { resolved.options.push(option.clone()) }
     for i in 0..member[0].options.len() {
-        let value = member[0].options.index_get(i)
+        let value = member[0].options.as_slice()[i]
         let mut found = false
         for j in 0..resolved.options.len() {
-            let inherited = resolved.options.index_get(j)
+            let inherited = resolved.options.as_slice()[j]
             if inherited.name == value.name {
                 if manifest_option_kind(inherited.value) != manifest_option_kind(value.value) {
                     return Err("workspace dependency `" + alias + "` option `" + value.name + "` type conflicts with workspace.deps")
@@ -1140,7 +1270,7 @@ pub fn inherit_workspace_dependency(member: []ManifestDependency, pool: []Manife
                 break
             }
         }
-        if !found { resolved.options.push(member[0].options.index_get(i)) }
+        if !found { resolved.options.push(member[0].options.as_slice()[i].clone()) }
     }
     return Ok(move resolved)
 }

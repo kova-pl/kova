@@ -1,0 +1,1511 @@
+//! Canonical `AtomGraph` (AG2) wire and in-memory model for Kova Compiler v2.
+//!
+//! Matches SDD-05 §3.3 and SDD-06 §5.4–§5.6:
+//! - Magic `"KAG2"`, version `2`, 160-byte header, 64-byte atom records,
+//!   96-byte symbol records, 32-byte relocation records.
+//! - Section order: `Header[160]`, `Atom[64]*N`, `Symbol[96]*M`, `Reloc[32]*R`,
+//!   `payload:B`, `pc_metadata:B`, `unwind_metadata:B` (plus optional canonical
+//!   `sym_names:B` trailer gated strictly by `AG2_FLAG_HAS_SYM_NAMES`).
+//! - Canonical wire integrity digest at header bytes `[112..144)`: SHA-256 over
+//!   the entire canonical buffer with `[112..144)` zeroed (SDD-06 §5.4).
+//! - Relocation wire IDs 1..15 match SDD-06 §5.6 verbatim (e.g. 8 = `PcRel32` /
+//!   `X64Pc32`, 10 = `Rel32` / `X64Rel32`, 14 = `Abs64`, 15 = `Addr32Nb`).
+//! - Aligns cleanly with Stage-1 `x.isa` L1 types (`Target`, `RelocationKind`)
+//!   without importing any L2/L3 executable-memory modules.
+
+package stage1.v2.backend.atom_graph
+
+import stage1.v2.verify_cores.ag2_reloc_bounds.{patch_fits}
+import stage1.v2.verify_cores.alloc_sizing.{round_up_checked}
+import stage1.v2.verify_cores.cursor_bounds.{Cursor, cursor_new, subslice, take, take_bytes}
+import std.bytes.{from_utf8}
+import std.collections.{Vec}
+import std.crypto.sha256.{sha256_slice}
+import std.hash.blake3.{blake3}
+import x.isa.{RelocationKind, Target}
+
+// ---------------------------------------------------------------------------
+// Wire Constants (SDD-06 §5.4)
+// ---------------------------------------------------------------------------
+
+pub const AG2_MAGIC: u32 = 0x3247414b // "KAG2" little-endian
+pub const AG2_VERSION: u16 = 2
+pub const AG2_HEADER_BYTES: u16 = 160
+pub const AG2_HEADER_LEN: i64 = 160
+pub const AG2_ATOM_RECORD_BYTES: i64 = 64
+pub const AG2_SYMBOL_RECORD_BYTES: i64 = 96
+pub const AG2_RELOC_RECORD_BYTES: i64 = 32
+pub const AG2_DIGEST_OFFSET: i64 = 112
+pub const AG2_DIGEST_LEN: i64 = 32
+
+pub const ID_NONE: u32 = 0xffffffff
+
+pub const AG2_TARGET_MACOS_ARM64: u32 = 1
+pub const AG2_TARGET_LINUX_ARM64: u32 = 2
+pub const AG2_TARGET_LINUX_X86_64: u32 = 3
+pub const AG2_TARGET_WINDOWS_X86_64: u32 = 4
+
+pub const AG2_MAX_BYTES: i64 = 67108864 // 64 MiB
+pub const AG2_MAX_ATOMS: i64 = 262144
+pub const AG2_MAX_SYMBOLS: i64 = 262144
+pub const AG2_MAX_RELOCS: i64 = 1048576
+pub const AG2_MAX_ALIGN_LOG2: u8 = 16 // 64 KiB
+pub const AG2_MAX_NAME_BYTES: i64 = 65536
+
+pub const AG2_FLAG_HAS_GOT: u32 = 1
+pub const AG2_FLAG_HAS_STUBS: u32 = 2
+pub const AG2_FLAG_HAS_TLS: u32 = 4
+pub const AG2_FLAG_POSITION_INDEPENDENT: u32 = 8
+pub const AG2_FLAG_HAS_SYM_NAMES: u32 = 16
+pub const AG2_KNOWN_FLAGS: u32 = 31
+
+// ---------------------------------------------------------------------------
+// Digest256
+// ---------------------------------------------------------------------------
+
+@derive(BitwiseCopy)
+pub struct Digest256 {
+    pub bytes: [32]u8,
+}
+
+impl Digest256 {
+    pub fn zero() -> Digest256 {
+        return Digest256 { bytes: [0; 32] }
+    }
+
+    pub fn from_bytes(b: [32]u8) -> Digest256 {
+        return Digest256 { bytes: b }
+    }
+
+    pub fn is_zero(self) -> bool {
+        let mut acc: u8 = 0
+        for i in 0..32 {
+            acc = acc | self.bytes[i]
+        }
+        return acc == 0
+    }
+
+    pub fn eq_ct(self, other: Digest256) -> bool {
+        let mut diff: u8 = 0
+        for i in 0..32 {
+            diff = diff | (self.bytes[i] ^ other.bytes[i])
+        }
+        return diff == 0
+    }
+
+    pub fn cmp(self, other: Digest256) -> i32 {
+        for i in 0..32 {
+            let a = self.bytes[i]
+            let b = other.bytes[i]
+            if a < b { return -1 }
+            if a > b { return 1 }
+        }
+        return 0
+    }
+}
+
+/// Canonical SHA-256 digest used by the AG2 wire header (SDD-06 §5.4).
+pub fn sha256_digest(data: []u8) -> Digest256 {
+    return Digest256 { bytes: sha256_slice(data) }
+}
+
+/// BLAKE3 digest helper for fast internal content hashing.
+pub fn blake3_digest(data: []u8) -> Digest256 {
+    return Digest256 { bytes: blake3(data) }
+}
+
+pub fn sha256_domain_str(domain: String, text: String) -> Digest256 {
+    let mut buf: Vec[u8] = Vec.new()
+    let db = domain.as_bytes()
+    for i in 0..db.len() { buf.push(db[i]) }
+    buf.push(0)
+    let tb = text.as_bytes()
+    for i in 0..tb.len() { buf.push(tb[i]) }
+    return sha256_digest(buf.as_slice())
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum Ag2Error {
+    Truncated,
+    BadMagic,
+    UnsupportedVersion,
+    InvalidHeader,
+    UnsupportedTarget,
+    TrailingBytes,
+    LengthOverflow,
+    DigestMismatch,
+    InvalidAtom,
+    InvalidSymbol,
+    InvalidReloc,
+    DuplicateAtom,
+    DuplicateSymbol,
+    OverlappingReloc,
+    InvalidAlignment,
+    OutOfBounds,
+    LimitExceeded,
+    NonCanonicalOrder,
+    InvalidMetadata,
+    InvalidUtf8,
+}
+
+impl Ag2Error {
+    pub fn message(self) -> String {
+        return match self {
+            Ag2Error.Truncated => "AG2 buffer truncated",
+            Ag2Error.BadMagic => "AG2 invalid magic (expected KAG2)",
+            Ag2Error.UnsupportedVersion => "AG2 unsupported format version",
+            Ag2Error.InvalidHeader => "AG2 invalid header size or flags",
+            Ag2Error.UnsupportedTarget => "AG2 unsupported target id",
+            Ag2Error.TrailingBytes => "AG2 unexpected trailing bytes",
+            Ag2Error.LengthOverflow => "AG2 checked integer overflow",
+            Ag2Error.DigestMismatch => "AG2 SHA-256 integrity digest mismatch",
+            Ag2Error.InvalidAtom => "AG2 invalid atom record",
+            Ag2Error.InvalidSymbol => "AG2 invalid symbol record",
+            Ag2Error.InvalidReloc => "AG2 invalid relocation record",
+            Ag2Error.DuplicateAtom => "AG2 duplicate atom id",
+            Ag2Error.DuplicateSymbol => "AG2 duplicate symbol id",
+            Ag2Error.OverlappingReloc => "AG2 overlapping relocation field",
+            Ag2Error.InvalidAlignment => "AG2 invalid alignment (must be power of 2)",
+            Ag2Error.OutOfBounds => "AG2 offset or length out of bounds",
+            Ag2Error.LimitExceeded => "AG2 resource limit exceeded",
+            Ag2Error.NonCanonicalOrder => "AG2 table is not in canonical sorted order",
+            Ag2Error.InvalidMetadata => "AG2 invalid metadata section",
+            Ag2Error.InvalidUtf8 => "AG2 invalid UTF-8 symbol name",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Target Conversions
+// ---------------------------------------------------------------------------
+
+pub fn ag2_target_id_from_isa(t: Target) -> u32 {
+    return match t {
+        Target.AArch64Darwin => AG2_TARGET_MACOS_ARM64,
+        Target.AArch64Linux => AG2_TARGET_LINUX_ARM64,
+        Target.X86_64Linux => AG2_TARGET_LINUX_X86_64,
+        Target.X86_64Windows => AG2_TARGET_WINDOWS_X86_64,
+    }
+}
+
+pub fn ag2_target_id_to_isa(id: u32) -> Result[Target, Ag2Error] {
+    return match id {
+        1 => Ok(Target.AArch64Darwin),
+        2 => Ok(Target.AArch64Linux),
+        3 => Ok(Target.X86_64Linux),
+        4 => Ok(Target.X86_64Windows),
+        _ => Err(Ag2Error.UnsupportedTarget),
+    }
+}
+
+pub fn ag2_target_is_aarch64(target_id: u32) -> bool {
+    return target_id == AG2_TARGET_MACOS_ARM64 || target_id == AG2_TARGET_LINUX_ARM64
+}
+
+pub fn ag2_target_is_x86_64(target_id: u32) -> bool {
+    return target_id == AG2_TARGET_LINUX_X86_64 || target_id == AG2_TARGET_WINDOWS_X86_64
+}
+
+// ---------------------------------------------------------------------------
+// Core Graph Types
+// ---------------------------------------------------------------------------
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct AtomId {
+    pub raw: u32,
+}
+
+impl AtomId {
+    pub fn none() -> AtomId {
+        return AtomId { raw: ID_NONE }
+    }
+
+    pub fn is_none(self) -> bool {
+        return self.raw == ID_NONE
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum AtomKind {
+    Code,
+    Rodata,
+    Data,
+    Bss,
+    GotSlot,
+    StubIsland,
+}
+
+impl AtomKind {
+    pub fn to_u8(self) -> u8 {
+        return match self {
+            AtomKind.Code => 0,
+            AtomKind.Rodata => 1,
+            AtomKind.Data => 2,
+            AtomKind.Bss => 3,
+            AtomKind.GotSlot => 4,
+            AtomKind.StubIsland => 5,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Result[AtomKind, Ag2Error] {
+        return match v {
+            0 => Ok(AtomKind.Code),
+            1 => Ok(AtomKind.Rodata),
+            2 => Ok(AtomKind.Data),
+            3 => Ok(AtomKind.Bss),
+            4 => Ok(AtomKind.GotSlot),
+            5 => Ok(AtomKind.StubIsland),
+            _ => Err(Ag2Error.InvalidAtom),
+        }
+    }
+
+    pub fn section_order(self) -> u8 {
+        return match self {
+            AtomKind.Code => 0,
+            AtomKind.StubIsland => 1,
+            AtomKind.Rodata => 2,
+            AtomKind.GotSlot => 3,
+            AtomKind.Data => 4,
+            AtomKind.Bss => 5,
+        }
+    }
+
+    pub fn is_executable(self) -> bool {
+        return match self {
+            AtomKind.Code => true,
+            AtomKind.StubIsland => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_writable(self) -> bool {
+        return match self {
+            AtomKind.Data => true,
+            AtomKind.Bss => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_zerofill(self) -> bool {
+        return match self {
+            AtomKind.Bss => true,
+            _ => false,
+        }
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum SymbolBinding {
+    Local,
+    Global,
+    Weak,
+    External,
+}
+
+impl SymbolBinding {
+    pub fn to_u8(self) -> u8 {
+        return match self {
+            SymbolBinding.Local => 0,
+            SymbolBinding.Global => 1,
+            SymbolBinding.Weak => 2,
+            SymbolBinding.External => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Result[SymbolBinding, Ag2Error] {
+        return match v {
+            0 => Ok(SymbolBinding.Local),
+            1 => Ok(SymbolBinding.Global),
+            2 => Ok(SymbolBinding.Weak),
+            3 => Ok(SymbolBinding.External),
+            _ => Err(Ag2Error.InvalidSymbol),
+        }
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum SymbolVisibility {
+    Default,
+    Hidden,
+    Internal,
+    Protected,
+}
+
+impl SymbolVisibility {
+    pub fn to_u8(self) -> u8 {
+        return match self {
+            SymbolVisibility.Default => 0,
+            SymbolVisibility.Hidden => 1,
+            SymbolVisibility.Internal => 2,
+            SymbolVisibility.Protected => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Result[SymbolVisibility, Ag2Error] {
+        return match v {
+            0 => Ok(SymbolVisibility.Default),
+            1 => Ok(SymbolVisibility.Hidden),
+            2 => Ok(SymbolVisibility.Internal),
+            3 => Ok(SymbolVisibility.Protected),
+            _ => Err(Ag2Error.InvalidSymbol),
+        }
+    }
+}
+
+/// Relocation kinds with wire IDs 1..15 matching SDD-06 §5.6 verbatim.
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum RelocKind {
+    // ARM64 relocations (IDs 1..7)
+    Call26,          // 1: Arm64Branch26 (BL / B)
+    Jump26,          // 2: Arm64Jump26 (B tail call)
+    AdrpPage21,      // 3: Arm64Page21 (ADRP ±4 GiB)
+    AddPageOff12,    // 4: Arm64PageOff12 (ADD / LDR / STR scaled imm12)
+    Arm64Prel32,     // 5: Arm64Prel32 (signed 32-bit S+A-P)
+    GotLoad,         // 6: Arm64AdrGotPage (ADRP to GOT slot)
+    GotLo12,         // 7: Arm64Ld64GotLo12Nc (LDR X from GOT slot)
+    // x86-64 relocations (IDs 8..13)
+    PcRel32,         // 8: X64Pc32 (ELF field-relative S+A-P)
+    X64Plt32,        // 9: X64Plt32 (PLT / thunk-relative)
+    Rel32,           // 10: X64Rel32 (next-IP relative S+A-(P+4))
+    GotPcRel,        // 11: X64GotPcRel (GOT PC-relative)
+    X64GotPcRelX,    // 12: X64GotPcRelX
+    X64RexGotPcRelX, // 13: X64RexGotPcRelX
+    // Shared / PE-COFF relocations (IDs 14..15)
+    Abs64,           // 14: Abs64 (S+A)
+    Addr32Nb,        // 15: X64Addr32Nb (32-bit image-relative RVA)
+}
+
+impl RelocKind {
+    pub fn to_u16(self) -> u16 {
+        return match self {
+            RelocKind.Call26 => 1,
+            RelocKind.Jump26 => 2,
+            RelocKind.AdrpPage21 => 3,
+            RelocKind.AddPageOff12 => 4,
+            RelocKind.Arm64Prel32 => 5,
+            RelocKind.GotLoad => 6,
+            RelocKind.GotLo12 => 7,
+            RelocKind.PcRel32 => 8,
+            RelocKind.X64Plt32 => 9,
+            RelocKind.Rel32 => 10,
+            RelocKind.GotPcRel => 11,
+            RelocKind.X64GotPcRelX => 12,
+            RelocKind.X64RexGotPcRelX => 13,
+            RelocKind.Abs64 => 14,
+            RelocKind.Addr32Nb => 15,
+        }
+    }
+
+    pub fn from_u16(v: u16) -> Result[RelocKind, Ag2Error] {
+        return match v {
+            1 => Ok(RelocKind.Call26),
+            2 => Ok(RelocKind.Jump26),
+            3 => Ok(RelocKind.AdrpPage21),
+            4 => Ok(RelocKind.AddPageOff12),
+            5 => Ok(RelocKind.Arm64Prel32),
+            6 => Ok(RelocKind.GotLoad),
+            7 => Ok(RelocKind.GotLo12),
+            8 => Ok(RelocKind.PcRel32),
+            9 => Ok(RelocKind.X64Plt32),
+            10 => Ok(RelocKind.Rel32),
+            11 => Ok(RelocKind.GotPcRel),
+            12 => Ok(RelocKind.X64GotPcRelX),
+            13 => Ok(RelocKind.X64RexGotPcRelX),
+            14 => Ok(RelocKind.Abs64),
+            15 => Ok(RelocKind.Addr32Nb),
+            _ => Err(Ag2Error.InvalidReloc),
+        }
+    }
+
+    pub fn width_bytes(self) -> u8 {
+        return match self {
+            RelocKind.Abs64 => 8,
+            _ => 4,
+        }
+    }
+
+    pub fn is_aarch64(self) -> bool {
+        return match self {
+            RelocKind.Call26 => true,
+            RelocKind.Jump26 => true,
+            RelocKind.AdrpPage21 => true,
+            RelocKind.AddPageOff12 => true,
+            RelocKind.Arm64Prel32 => true,
+            RelocKind.GotLoad => true,
+            RelocKind.GotLo12 => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_x86_64(self) -> bool {
+        return match self {
+            RelocKind.PcRel32 => true,
+            RelocKind.X64Plt32 => true,
+            RelocKind.Rel32 => true,
+            RelocKind.GotPcRel => true,
+            RelocKind.X64GotPcRelX => true,
+            RelocKind.X64RexGotPcRelX => true,
+            RelocKind.Addr32Nb => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_got(self) -> bool {
+        return match self {
+            RelocKind.GotLoad => true,
+            RelocKind.GotLo12 => true,
+            RelocKind.GotPcRel => true,
+            RelocKind.X64GotPcRelX => true,
+            RelocKind.X64RexGotPcRelX => true,
+            _ => false,
+        }
+    }
+
+    pub fn to_isa_reloc_kind(self) -> Result[RelocationKind, Ag2Error] {
+        return match self {
+            RelocKind.Call26 => Ok(RelocationKind.B26),
+            RelocKind.Jump26 => Ok(RelocationKind.B26),
+            RelocKind.AdrpPage21 => Ok(RelocationKind.ADRP21),
+            RelocKind.AddPageOff12 => Ok(RelocationKind.PageOff12),
+            RelocKind.Arm64Prel32 => Ok(RelocationKind.Abs32),
+            RelocKind.GotLoad => Ok(RelocationKind.ADRP21),
+            RelocKind.GotLo12 => Ok(RelocationKind.PageOff12),
+            RelocKind.PcRel32 => Ok(RelocationKind.RipRel32),
+            RelocKind.X64Plt32 => Ok(RelocationKind.Rel32),
+            RelocKind.Rel32 => Ok(RelocationKind.Rel32),
+            RelocKind.GotPcRel => Ok(RelocationKind.RipRel32),
+            RelocKind.X64GotPcRelX => Ok(RelocationKind.RipRel32),
+            RelocKind.X64RexGotPcRelX => Ok(RelocationKind.RipRel32),
+            RelocKind.Abs64 => Ok(RelocationKind.Abs64),
+            RelocKind.Addr32Nb => Ok(RelocationKind.Abs32),
+        }
+    }
+}
+
+@derive(BitwiseCopy)
+pub struct Atom {
+    pub id: AtomId,
+    pub kind: AtomKind,
+    pub alignment: u32,
+    pub flags: u16,
+    pub data_offset: u64,
+    pub file_size: u64,
+    pub memory_size: u64,
+    pub content_digest: Digest256,
+}
+
+pub struct SymbolDef {
+    pub id: u32,
+    pub name: String,
+    pub binding: SymbolBinding,
+    pub visibility: SymbolVisibility,
+    pub atom_id: AtomId,
+    pub offset: u64,
+    pub size: u64,
+    pub stable_key: Digest256,
+    pub abi_digest: Digest256,
+    pub flags: u8,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct Relocation {
+    pub atom_id: AtomId,
+    pub target_symbol: u32,
+    pub offset: u64,
+    pub addend: i64,
+    pub kind: RelocKind,
+    pub width: u8,
+    pub flags: u8,
+    pub pair_id: u32,
+}
+
+pub struct AtomGraph {
+    pub target_id: u32,
+    pub flags: u32,
+    pub target_digest: Digest256,
+    pub runtime_abi_digest: Digest256,
+    pub cgu_key: Digest256,
+    pub graph_digest: Digest256,
+    pub entry_symbol_id: u32,
+    pub atoms: Vec[Atom],
+    pub symbols: Vec[SymbolDef],
+    pub relocations: Vec[Relocation],
+    pub payload: Vec[u8],
+    pub pc_metadata: Vec[u8],
+    pub unwind_metadata: Vec[u8],
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Alignment Helpers
+// ---------------------------------------------------------------------------
+
+pub fn checked_add_u64(a: u64, b: u64) -> Result[u64, Ag2Error] {
+    if a > 18446744073709551615 - b {
+        return Err(Ag2Error.LengthOverflow)
+    }
+    return Ok(a + b)
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Result[u64, Ag2Error] {
+    if a != 0 && b > 18446744073709551615 / a {
+        return Err(Ag2Error.LengthOverflow)
+    }
+    return Ok(a * b)
+}
+
+pub fn align_up_u64(value: u64, alignment: u64) -> Result[u64, Ag2Error] {
+    if alignment == 0 || (alignment & (alignment - 1)) != 0 {
+        return Err(Ag2Error.InvalidAlignment)
+    }
+    let step = round_up_checked(value, alignment, 18446744073709551615)
+    if !step.ok {
+        return Err(Ag2Error.LengthOverflow)
+    }
+    return Ok(step.next_offset)
+}
+
+pub fn align_to_log2(alignment: u32) -> Result[u8, Ag2Error] {
+    if alignment == 0 || (alignment & (alignment - 1)) != 0 {
+        return Err(Ag2Error.InvalidAlignment)
+    }
+    let mut v = alignment
+    let mut log2: u8 = 0
+    while v > 1 {
+        v = v >> 1
+        log2 = log2 + 1
+    }
+    if log2 > AG2_MAX_ALIGN_LOG2 {
+        return Err(Ag2Error.InvalidAlignment)
+    }
+    return Ok(log2)
+}
+
+pub fn log2_to_align(log2: u8) -> Result[u32, Ag2Error] {
+    if log2 > AG2_MAX_ALIGN_LOG2 {
+        return Err(Ag2Error.InvalidAlignment)
+    }
+    return Ok((1 as u32) << (log2 as u32))
+}
+
+// ---------------------------------------------------------------------------
+// Little-Endian & Big-Endian Binary Helpers
+// ---------------------------------------------------------------------------
+
+pub fn push_u16_le(mut out: Vec[u8], v: u16) -> void {
+    out.push((v & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+}
+
+pub fn push_u32_le(mut out: Vec[u8], v: u32) -> void {
+    out.push((v & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push(((v >> 16) & 0xff) as u8)
+    out.push(((v >> 24) & 0xff) as u8)
+}
+
+pub fn push_u32_be(mut out: Vec[u8], v: u32) -> void {
+    out.push(((v >> 24) & 0xff) as u8)
+    out.push(((v >> 16) & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push((v & 0xff) as u8)
+}
+
+pub fn push_u64_le(mut out: Vec[u8], v: u64) -> void {
+    out.push((v & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push(((v >> 16) & 0xff) as u8)
+    out.push(((v >> 24) & 0xff) as u8)
+    out.push(((v >> 32) & 0xff) as u8)
+    out.push(((v >> 40) & 0xff) as u8)
+    out.push(((v >> 48) & 0xff) as u8)
+    out.push(((v >> 56) & 0xff) as u8)
+}
+
+pub fn push_i64_le(mut out: Vec[u8], v: i64) -> void {
+    push_u64_le(out, builtin.bitcast[u64](v))
+}
+
+pub fn push_digest(mut out: Vec[u8], d: Digest256) -> void {
+    for i in 0..32 {
+        out.push(d.bytes[i])
+    }
+}
+
+pub fn write_u32_le(mut buf: []mut u8, off: i64, v: u32) -> void {
+    buf[off] = (v & 0xff) as u8
+    buf[off + 1] = ((v >> 8) & 0xff) as u8
+    buf[off + 2] = ((v >> 16) & 0xff) as u8
+    buf[off + 3] = ((v >> 24) & 0xff) as u8
+}
+
+pub fn write_u64_le(mut buf: []mut u8, off: i64, v: u64) -> void {
+    buf[off] = (v & 0xff) as u8
+    buf[off + 1] = ((v >> 8) & 0xff) as u8
+    buf[off + 2] = ((v >> 16) & 0xff) as u8
+    buf[off + 3] = ((v >> 24) & 0xff) as u8
+    buf[off + 4] = ((v >> 32) & 0xff) as u8
+    buf[off + 5] = ((v >> 40) & 0xff) as u8
+    buf[off + 6] = ((v >> 48) & 0xff) as u8
+    buf[off + 7] = ((v >> 56) & 0xff) as u8
+}
+
+pub fn read_u16_le(buf: []u8, off: i64) -> Result[u16, Ag2Error] {
+    if off < 0 || buf.len() - off < 2 {
+        return Err(Ag2Error.Truncated)
+    }
+    let lo = buf[off] as u16
+    let hi = (buf[off + 1] as u16) << 8
+    return Ok(lo | hi)
+}
+
+pub fn read_u32_le(buf: []u8, off: i64) -> Result[u32, Ag2Error] {
+    if off < 0 || buf.len() - off < 4 {
+        return Err(Ag2Error.Truncated)
+    }
+    let b0 = buf[off] as u32
+    let b1 = (buf[off + 1] as u32) << 8
+    let b2 = (buf[off + 2] as u32) << 16
+    let b3 = (buf[off + 3] as u32) << 24
+    return Ok(b0 | b1 | b2 | b3)
+}
+
+pub fn read_u32_be(buf: []u8, off: i64) -> Result[u32, Ag2Error] {
+    if off < 0 || buf.len() - off < 4 {
+        return Err(Ag2Error.Truncated)
+    }
+    let b0 = (buf[off] as u32) << 24
+    let b1 = (buf[off + 1] as u32) << 16
+    let b2 = (buf[off + 2] as u32) << 8
+    let b3 = buf[off + 3] as u32
+    return Ok(b0 | b1 | b2 | b3)
+}
+
+pub fn read_u64_le(buf: []u8, off: i64) -> Result[u64, Ag2Error] {
+    if off < 0 || buf.len() - off < 8 {
+        return Err(Ag2Error.Truncated)
+    }
+    let mut v: u64 = 0
+    for i in 0..8 {
+        v = v | ((buf[off + i] as u64) << ((i * 8) as u64))
+    }
+    return Ok(v)
+}
+
+pub fn read_i64_le(buf: []u8, off: i64) -> Result[i64, Ag2Error] {
+    let u = read_u64_le(buf, off)?
+    return Ok(builtin.bitcast[i64](u))
+}
+
+pub fn read_digest(buf: []u8, off: i64) -> Result[Digest256, Ag2Error] {
+    if off < 0 || buf.len() - off < 32 {
+        return Err(Ag2Error.Truncated)
+    }
+    let mut bytes: [32]u8 = [0; 32]
+    for i in 0..32 {
+        bytes[i] = buf[off + i]
+    }
+    return Ok(Digest256 { bytes: bytes })
+}
+
+// ---------------------------------------------------------------------------
+// AtomGraph Construction Helpers
+// ---------------------------------------------------------------------------
+
+impl AtomGraph {
+    pub fn new(
+        target_id: u32,
+        target_digest: Digest256,
+        runtime_abi_digest: Digest256,
+        cgu_key: Digest256,
+    ) -> AtomGraph {
+        return AtomGraph {
+            target_id: target_id,
+            flags: 0,
+            target_digest: target_digest,
+            runtime_abi_digest: runtime_abi_digest,
+            cgu_key: cgu_key,
+            graph_digest: Digest256.zero(),
+            entry_symbol_id: ID_NONE,
+            atoms: Vec.new(),
+            symbols: Vec.new(),
+            relocations: Vec.new(),
+            payload: Vec.new(),
+            pc_metadata: Vec.new(),
+            unwind_metadata: Vec.new(),
+        }
+    }
+
+    pub fn add_atom_bytes(
+        mut self,
+        id: AtomId,
+        kind: AtomKind,
+        alignment: u32,
+        flags: u16,
+        data: []u8,
+    ) -> Result[AtomId, Ag2Error] {
+        if id.is_none() { return Err(Ag2Error.InvalidAtom) }
+        if kind.is_zerofill() && data.len() != 0 { return Err(Ag2Error.InvalidAtom) }
+        let _ = align_to_log2(alignment)?
+        let data_off = self.payload.len() as u64
+        for i in 0..data.len() {
+            self.payload.push(data[i])
+        }
+        let digest = sha256_digest(data)
+        self.atoms.push(Atom {
+            id: id,
+            kind: kind,
+            alignment: alignment,
+            flags: flags,
+            data_offset: data_off,
+            file_size: data.len() as u64,
+            memory_size: data.len() as u64,
+            content_digest: digest,
+        })
+        return Ok(id)
+    }
+
+    pub fn add_bss_atom(
+        mut self,
+        id: AtomId,
+        alignment: u32,
+        flags: u16,
+        memory_size: u64,
+    ) -> Result[AtomId, Ag2Error] {
+        if id.is_none() { return Err(Ag2Error.InvalidAtom) }
+        let _ = align_to_log2(alignment)?
+        let mut sz_buf: Vec[u8] = Vec.new()
+        push_u64_le(sz_buf, memory_size)
+        let digest = sha256_digest(sz_buf.as_slice())
+        self.atoms.push(Atom {
+            id: id,
+            kind: AtomKind.Bss,
+            alignment: alignment,
+            flags: flags,
+            data_offset: self.payload.len() as u64,
+            file_size: 0,
+            memory_size: memory_size,
+            content_digest: digest,
+        })
+        return Ok(id)
+    }
+
+    pub fn add_symbol(
+        mut self,
+        id: u32,
+        name: String,
+        binding: SymbolBinding,
+        visibility: SymbolVisibility,
+        atom_id: AtomId,
+        offset: u64,
+        size: u64,
+        abi_digest: Digest256,
+        flags: u8,
+    ) -> Result[u32, Ag2Error] {
+        if id == ID_NONE { return Err(Ag2Error.InvalidSymbol) }
+        if name.as_bytes().len() > AG2_MAX_NAME_BYTES { return Err(Ag2Error.LimitExceeded) }
+        let skey = sha256_domain_str("kova.sym.v2", name)
+        self.symbols.push(SymbolDef {
+            id: id,
+            name: name,
+            binding: binding,
+            visibility: visibility,
+            atom_id: atom_id,
+            offset: offset,
+            size: size,
+            stable_key: skey,
+            abi_digest: abi_digest,
+            flags: flags,
+        })
+        return Ok(id)
+    }
+
+    pub fn add_relocation(
+        mut self,
+        atom_id: AtomId,
+        offset: u64,
+        target_symbol: u32,
+        kind: RelocKind,
+        addend: i64,
+        pair_id: u32,
+    ) -> Result[void, Ag2Error] {
+        if atom_id.is_none() || target_symbol == ID_NONE {
+            return Err(Ag2Error.InvalidReloc)
+        }
+        self.relocations.push(Relocation {
+            atom_id: atom_id,
+            target_symbol: target_symbol,
+            offset: offset,
+            addend: addend,
+            kind: kind,
+            width: kind.width_bytes(),
+            flags: 0,
+            pair_id: pair_id,
+        })
+        return Ok(void)
+    }
+
+    pub fn find_atom_index(self, id: AtomId) -> i64 {
+        for i in 0..self.atoms.len() {
+            if self.atoms[i].id.raw == id.raw {
+                return i
+            }
+        }
+        return -1
+    }
+
+    pub fn find_symbol_index(self, id: u32) -> i64 {
+        for i in 0..self.symbols.len() {
+            if self.symbols[i].id == id {
+                return i
+            }
+        }
+        return -1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Ordering Comparisons
+// ---------------------------------------------------------------------------
+
+fn cmp_atom_canonical(a: Atom, b: Atom) -> i32 {
+    let ka = a.kind.section_order()
+    let kb = b.kind.section_order()
+    if ka < kb { return -1 }
+    if ka > kb { return 1 }
+    if a.id.raw < b.id.raw { return -1 }
+    if a.id.raw > b.id.raw { return 1 }
+    return 0
+}
+
+fn cmp_str_bytes(a: String, b: String) -> i32 {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..n {
+        if ab[i] < bb[i] { return -1 }
+        if ab[i] > bb[i] { return 1 }
+    }
+    if ab.len() < bb.len() { return -1 }
+    if ab.len() > bb.len() { return 1 }
+    return 0
+}
+
+fn cmp_symbol_canonical(a: SymbolDef, b: SymbolDef) -> i32 {
+    let c = a.stable_key.cmp(b.stable_key)
+    if c != 0 { return c }
+    let nc = cmp_str_bytes(a.name, b.name)
+    if nc != 0 { return nc }
+    if a.id < b.id { return -1 }
+    if a.id > b.id { return 1 }
+    return 0
+}
+
+fn cmp_reloc_canonical(a: Relocation, b: Relocation) -> i32 {
+    if a.atom_id.raw < b.atom_id.raw { return -1 }
+    if a.atom_id.raw > b.atom_id.raw { return 1 }
+    if a.offset < b.offset { return -1 }
+    if a.offset > b.offset { return 1 }
+    let ka = a.kind.to_u16()
+    let kb = b.kind.to_u16()
+    if ka < kb { return -1 }
+    if ka > kb { return 1 }
+    if a.target_symbol < b.target_symbol { return -1 }
+    if a.target_symbol > b.target_symbol { return 1 }
+    if a.addend < b.addend { return -1 }
+    if a.addend > b.addend { return 1 }
+    if a.pair_id < b.pair_id { return -1 }
+    if a.pair_id > b.pair_id { return 1 }
+    return 0
+}
+
+fn clone_symbol(s: SymbolDef) -> SymbolDef {
+    return SymbolDef {
+        id: s.id,
+        name: s.name,
+        binding: s.binding,
+        visibility: s.visibility,
+        atom_id: s.atom_id,
+        offset: s.offset,
+        size: s.size,
+        stable_key: s.stable_key,
+        abi_digest: s.abi_digest,
+        flags: s.flags,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+pub fn validate_atom_graph(g: AtomGraph) -> Result[void, Ag2Error] {
+    let _ = ag2_target_id_to_isa(g.target_id)?
+    if (g.flags & (4294967295 ^ AG2_KNOWN_FLAGS)) != 0 {
+        return Err(Ag2Error.InvalidHeader)
+    }
+    if g.atoms.len() > AG2_MAX_ATOMS { return Err(Ag2Error.LimitExceeded) }
+    if g.symbols.len() > AG2_MAX_SYMBOLS { return Err(Ag2Error.LimitExceeded) }
+    if g.relocations.len() > AG2_MAX_RELOCS { return Err(Ag2Error.LimitExceeded) }
+
+    let payload_len = g.payload.len() as u64
+
+    // Validate atoms & check unique IDs.
+    for i in 0..g.atoms.len() {
+        let a = g.atoms[i]
+        if a.id.is_none() { return Err(Ag2Error.InvalidAtom) }
+        let _ = align_to_log2(a.alignment)?
+        if a.memory_size < a.file_size { return Err(Ag2Error.InvalidAtom) }
+        if a.kind.is_zerofill() {
+            if a.file_size != 0 { return Err(Ag2Error.InvalidAtom) }
+        } else {
+            let _ = checked_add_u64(a.data_offset, a.file_size)?
+            let span = subslice(cursor_new(payload_len), a.data_offset, a.file_size)
+            if !span.ok { return Err(Ag2Error.OutOfBounds) }
+        }
+        for j in (i + 1)..g.atoms.len() {
+            if g.atoms[j].id.raw == a.id.raw {
+                return Err(Ag2Error.DuplicateAtom)
+            }
+        }
+    }
+
+    // Validate symbols & check unique IDs.
+    for i in 0..g.symbols.len() {
+        let sid = g.symbols[i].id
+        let sbinding = g.symbols[i].binding
+        let satom = g.symbols[i].atom_id
+        let soff = g.symbols[i].offset
+        let ssz = g.symbols[i].size
+        if sid == ID_NONE { return Err(Ag2Error.InvalidSymbol) }
+        if g.symbols[i].name.as_bytes().len() > AG2_MAX_NAME_BYTES { return Err(Ag2Error.LimitExceeded) }
+        for j in (i + 1)..g.symbols.len() {
+            if g.symbols[j].id == sid {
+                return Err(Ag2Error.DuplicateSymbol)
+            }
+        }
+        if sbinding == SymbolBinding.External {
+            if !satom.is_none() { return Err(Ag2Error.InvalidSymbol) }
+        } else {
+            let aidx = g.find_atom_index(satom)
+            if aidx < 0 { return Err(Ag2Error.InvalidSymbol) }
+            let a = g.atoms[aidx]
+            let _ = checked_add_u64(soff, ssz)?
+            let span = subslice(cursor_new(a.memory_size), soff, ssz)
+            if !span.ok { return Err(Ag2Error.OutOfBounds) }
+        }
+    }
+
+    // Validate entry symbol.
+    if g.entry_symbol_id != ID_NONE {
+        let eidx = g.find_symbol_index(g.entry_symbol_id)
+        if eidx < 0 { return Err(Ag2Error.InvalidSymbol) }
+        if g.symbols[eidx].binding == SymbolBinding.External {
+            return Err(Ag2Error.InvalidSymbol)
+        }
+    }
+
+    // Validate relocations & reject overlapping fields in the same atom.
+    for i in 0..g.relocations.len() {
+        let r = g.relocations[i]
+        let expected_w = r.kind.width_bytes()
+        if r.width != expected_w { return Err(Ag2Error.InvalidReloc) }
+        if r.atom_id.is_none() { return Err(Ag2Error.InvalidReloc) }
+        let aidx = g.find_atom_index(r.atom_id)
+        if aidx < 0 { return Err(Ag2Error.InvalidReloc) }
+        let a = g.atoms[aidx]
+        if a.kind.is_zerofill() { return Err(Ag2Error.InvalidReloc) }
+        let _ = checked_add_u64(r.offset, r.width as u64)?
+        if !patch_fits(a.file_size, r.offset, r.width as u64) { return Err(Ag2Error.OutOfBounds) }
+        if r.kind.is_aarch64() && r.kind != RelocKind.Arm64Prel32 && (r.offset % 4) != 0 {
+            return Err(Ag2Error.InvalidAlignment)
+        }
+        let sidx = g.find_symbol_index(r.target_symbol)
+        if sidx < 0 { return Err(Ag2Error.InvalidReloc) }
+    }
+
+    // Pairwise overlap check per atom.
+    for i in 0..g.relocations.len() {
+        let ri = g.relocations[i]
+        let ri_end = ri.offset + (ri.width as u64)
+        for j in (i + 1)..g.relocations.len() {
+            let rj = g.relocations[j]
+            if ri.atom_id.raw == rj.atom_id.raw {
+                let rj_end = rj.offset + (rj.width as u64)
+                if ri.offset < rj_end && rj.offset < ri_end {
+                    return Err(Ag2Error.OverlappingReloc)
+                }
+            }
+        }
+    }
+
+    return Ok(void)
+}
+
+fn check_canonical_order(g: AtomGraph) -> Result[void, Ag2Error] {
+    for i in 1..g.atoms.len() {
+        if cmp_atom_canonical(g.atoms[i - 1], g.atoms[i]) >= 0 {
+            return Err(Ag2Error.NonCanonicalOrder)
+        }
+    }
+    for i in 1..g.symbols.len() {
+        if cmp_symbol_canonical(g.symbols[i - 1], g.symbols[i]) >= 0 {
+            return Err(Ag2Error.NonCanonicalOrder)
+        }
+    }
+    for i in 1..g.relocations.len() {
+        if cmp_reloc_canonical(g.relocations[i - 1], g.relocations[i]) > 0 {
+            return Err(Ag2Error.NonCanonicalOrder)
+        }
+    }
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// Canonicalization (Deterministic Sorting + Payload Compaction)
+// ---------------------------------------------------------------------------
+
+pub fn canonicalize_atom_graph(g: AtomGraph) -> Result[AtomGraph, Ag2Error] {
+    validate_atom_graph(g)?
+
+    let mut out = AtomGraph {
+        target_id: g.target_id,
+        flags: g.flags,
+        target_digest: g.target_digest,
+        runtime_abi_digest: g.runtime_abi_digest,
+        cgu_key: g.cgu_key,
+        graph_digest: Digest256.zero(),
+        entry_symbol_id: g.entry_symbol_id,
+        atoms: Vec.new(),
+        symbols: Vec.new(),
+        relocations: Vec.new(),
+        payload: Vec.new(),
+        pc_metadata: Vec.new(),
+        unwind_metadata: Vec.new(),
+    }
+
+    for i in 0..g.atoms.len() {
+        let mut a = g.atoms[i]
+        if a.content_digest.is_zero() && !a.kind.is_zerofill() {
+            let start = a.data_offset as i64
+            let end = (a.data_offset + a.file_size) as i64
+            let pslice = g.payload.as_slice()
+            a.content_digest = sha256_digest(pslice[start..end])
+        }
+        out.atoms.push(a)
+    }
+    for i in 1..out.atoms.len() {
+        let key = out.atoms[i]
+        let mut j = i
+        while j > 0 && cmp_atom_canonical(out.atoms[j - 1], key) > 0 {
+            out.atoms[j] = out.atoms[j - 1]
+            j = j - 1
+        }
+        out.atoms[j] = key
+    }
+
+    let src_payload = g.payload.as_slice()
+    for i in 0..out.atoms.len() {
+        let mut a = out.atoms[i]
+        let new_off = out.payload.len() as u64
+        if !a.kind.is_zerofill() && a.file_size > 0 {
+            let start = a.data_offset as i64
+            let end = (a.data_offset + a.file_size) as i64
+            for k in start..end {
+                out.payload.push(src_payload[k])
+            }
+        }
+        a.data_offset = new_off
+        out.atoms[i] = a
+    }
+
+    for i in 0..g.symbols.len() {
+        out.symbols.push(clone_symbol(g.symbols[i]))
+    }
+    for i in 1..out.symbols.len() {
+        let key = clone_symbol(out.symbols[i])
+        let mut j = i
+        while j > 0 && cmp_symbol_canonical(out.symbols[j - 1], key) > 0 {
+            out.symbols[j] = clone_symbol(out.symbols[j - 1])
+            j = j - 1
+        }
+        out.symbols[j] = key
+    }
+
+    for i in 0..g.relocations.len() {
+        out.relocations.push(g.relocations[i])
+    }
+    for i in 1..out.relocations.len() {
+        let key = out.relocations[i]
+        let mut j = i
+        while j > 0 && cmp_reloc_canonical(out.relocations[j - 1], key) > 0 {
+            out.relocations[j] = out.relocations[j - 1]
+            j = j - 1
+        }
+        out.relocations[j] = key
+    }
+
+    for i in 0..g.pc_metadata.len() { out.pc_metadata.push(g.pc_metadata[i]) }
+    for i in 0..g.unwind_metadata.len() { out.unwind_metadata.push(g.unwind_metadata[i]) }
+
+    return Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// AG2 Binary Codec ("KAG2" + SHA-256 full-buffer digest per SDD-06 §5.4)
+// ---------------------------------------------------------------------------
+
+pub fn compute_ag2_digest(buf: []u8) -> Result[Digest256, Ag2Error] {
+    if buf.len() < AG2_HEADER_LEN {
+        return Err(Ag2Error.Truncated)
+    }
+    let mut copy: Vec[u8] = Vec.new()
+    for i in 0..buf.len() {
+        if i >= AG2_DIGEST_OFFSET && i < AG2_DIGEST_OFFSET + AG2_DIGEST_LEN {
+            copy.push(0)
+        } else {
+            copy.push(buf[i])
+        }
+    }
+    return Ok(sha256_digest(copy.as_slice()))
+}
+
+fn push_blob(mut out: Vec[u8], data: []u8) -> Result[void, Ag2Error] {
+    if data.len() > 4294967295 {
+        return Err(Ag2Error.LimitExceeded)
+    }
+    push_u32_le(out, data.len() as u32)
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    return Ok(void)
+}
+
+fn read_blob(buf: []u8, off: i64) -> Result[(i64, i64, i64), Ag2Error] {
+    let n = read_u32_le(buf, off)? as u64
+    let cur = Cursor { pos: off as u64, limit: buf.len() as u64 }
+    let hdr = take_bytes(cur, 4)
+    if !hdr.ok { return Err(Ag2Error.Truncated) }
+    let body = take_bytes(Cursor { pos: hdr.next, limit: cur.limit }, n)
+    if !body.ok {
+        return Err(Ag2Error.Truncated)
+    }
+    return Ok((hdr.next as i64, body.next as i64, body.next as i64))
+}
+
+/// Encode strictly in SDD-06 §5.4 section sequence (`payload`, `pc_metadata`,
+/// `unwind_metadata`). When `include_sym_names` is true, sets
+/// `AG2_FLAG_HAS_SYM_NAMES` and appends the optional canonical `sym_names:B`
+/// trailer for exact in-memory `SymbolDef.name` round-tripping.
+pub fn encode_ag2_with_opts(g: AtomGraph, include_sym_names: bool) -> Result[Vec[u8], Ag2Error] {
+    let canon = canonicalize_atom_graph(g)?
+
+    let atom_bytes = checked_mul_u64(canon.atoms.len() as u64, AG2_ATOM_RECORD_BYTES as u64)?
+    let sym_bytes = checked_mul_u64(canon.symbols.len() as u64, AG2_SYMBOL_RECORD_BYTES as u64)?
+    let rel_bytes = checked_mul_u64(canon.relocations.len() as u64, AG2_RELOC_RECORD_BYTES as u64)?
+    let total_est = checked_add_u64(
+        checked_add_u64(AG2_HEADER_LEN as u64, atom_bytes)?,
+        checked_add_u64(sym_bytes, rel_bytes)?,
+    )?
+    if total_est > (AG2_MAX_BYTES as u64) {
+        return Err(Ag2Error.LimitExceeded)
+    }
+
+    let wire_flags = if include_sym_names {
+        canon.flags | AG2_FLAG_HAS_SYM_NAMES
+    } else {
+        canon.flags & (4294967295 ^ AG2_FLAG_HAS_SYM_NAMES)
+    }
+
+    let mut out: Vec[u8] = Vec.new()
+
+    // 160-byte header
+    push_u32_le(out, AG2_MAGIC)
+    push_u16_le(out, AG2_VERSION)
+    push_u16_le(out, AG2_HEADER_BYTES)
+    push_u32_le(out, canon.target_id)
+    push_u32_le(out, wire_flags)
+    push_digest(out, canon.target_digest)       // [16..48)
+    push_digest(out, canon.runtime_abi_digest)  // [48..80)
+    push_digest(out, canon.cgu_key)             // [80..112)
+    push_digest(out, Digest256.zero())          // [112..144) SHA-256 placeholder
+    push_u32_le(out, canon.atoms.len() as u32)
+    push_u32_le(out, canon.symbols.len() as u32)
+    push_u32_le(out, canon.relocations.len() as u32)
+    push_u32_le(out, canon.entry_symbol_id)
+
+    // Atom[atom_count] — 64 bytes each
+    for i in 0..canon.atoms.len() {
+        let a = canon.atoms[i]
+        let align_log2 = align_to_log2(a.alignment)?
+        push_u32_le(out, a.id.raw)
+        out.push(a.kind.to_u8())
+        out.push(align_log2)
+        push_u16_le(out, a.flags)
+        push_u64_le(out, a.data_offset)
+        push_u64_le(out, a.file_size)
+        push_u64_le(out, a.memory_size)
+        push_digest(out, a.content_digest)
+    }
+
+    // Symbol[symbol_count] — 96 bytes each
+    for i in 0..canon.symbols.len() {
+        push_u32_le(out, canon.symbols[i].id)
+        out.push(canon.symbols[i].binding.to_u8())
+        let vis_flags: u8 = (canon.symbols[i].visibility.to_u8() & 0x03) | ((canon.symbols[i].flags & 0x3f) << 2)
+        out.push(vis_flags)
+        push_u16_le(out, 0) // reserved zero
+        push_u32_le(out, canon.symbols[i].atom_id.raw)
+        push_u32_le(out, 0) // reserved zero
+        push_u64_le(out, canon.symbols[i].offset)
+        push_u64_le(out, canon.symbols[i].size)
+        push_digest(out, canon.symbols[i].stable_key)
+        push_digest(out, canon.symbols[i].abi_digest)
+    }
+
+    // Reloc[reloc_count] — 32 bytes each
+    for i in 0..canon.relocations.len() {
+        let r = canon.relocations[i]
+        push_u32_le(out, r.atom_id.raw)
+        push_u32_le(out, r.target_symbol)
+        push_u64_le(out, r.offset)
+        push_i64_le(out, r.addend)
+        push_u16_le(out, r.kind.to_u16())
+        out.push(r.width)
+        out.push(r.flags)
+        push_u32_le(out, r.pair_id)
+    }
+
+    // SDD-06 §5.4 variable-length sections
+    push_blob(out, canon.payload.as_slice())?
+    push_blob(out, canon.pc_metadata.as_slice())?
+    push_blob(out, canon.unwind_metadata.as_slice())?
+
+    // Optional canonical symbol-name table gated by AG2_FLAG_HAS_SYM_NAMES
+    if include_sym_names {
+        let mut names_buf: Vec[u8] = Vec.new()
+        push_u32_le(names_buf, canon.symbols.len() as u32)
+        for i in 0..canon.symbols.len() {
+            let nb = canon.symbols[i].name.as_bytes()
+            if nb.len() > AG2_MAX_NAME_BYTES {
+                return Err(Ag2Error.LimitExceeded)
+            }
+            push_u32_le(names_buf, nb.len() as u32)
+            for k in 0..nb.len() {
+                names_buf.push(nb[k])
+            }
+        }
+        push_blob(out, names_buf.as_slice())?
+    }
+
+    if out.len() > AG2_MAX_BYTES {
+        return Err(Ag2Error.LimitExceeded)
+    }
+
+    // Compute and write full-buffer SHA-256 digest at [112..144)
+    let digest = sha256_digest(out.as_slice())
+    for i in 0..32 {
+        out[AG2_DIGEST_OFFSET + i] = digest.bytes[i]
+    }
+    return Ok(out)
+}
+
+pub fn encode_ag2(g: AtomGraph) -> Result[Vec[u8], Ag2Error] {
+    return encode_ag2_with_opts(g, true)
+}
+
+pub fn decode_ag2(buf: []u8) -> Result[AtomGraph, Ag2Error] {
+    if buf.len() > AG2_MAX_BYTES {
+        return Err(Ag2Error.LimitExceeded)
+    }
+    if buf.len() < AG2_HEADER_LEN {
+        return Err(Ag2Error.Truncated)
+    }
+    let magic = read_u32_le(buf, 0)?
+    if magic != AG2_MAGIC {
+        return Err(Ag2Error.BadMagic)
+    }
+    let version = read_u16_le(buf, 4)?
+    if version != AG2_VERSION {
+        return Err(Ag2Error.UnsupportedVersion)
+    }
+    let header_bytes = read_u16_le(buf, 6)?
+    if header_bytes != AG2_HEADER_BYTES {
+        return Err(Ag2Error.InvalidHeader)
+    }
+    let target_id = read_u32_le(buf, 8)?
+    let _ = ag2_target_id_to_isa(target_id)?
+    let flags = read_u32_le(buf, 12)?
+    if (flags & (4294967295 ^ AG2_KNOWN_FLAGS)) != 0 {
+        return Err(Ag2Error.InvalidHeader)
+    }
+    let target_digest = read_digest(buf, 16)?
+    let runtime_abi_digest = read_digest(buf, 48)?
+    let cgu_key = read_digest(buf, 80)?
+    let stored_digest = read_digest(buf, AG2_DIGEST_OFFSET)?
+    let atom_count = read_u32_le(buf, 144)? as i64
+    let symbol_count = read_u32_le(buf, 148)? as i64
+    let reloc_count = read_u32_le(buf, 152)? as i64
+    let entry_symbol_id = read_u32_le(buf, 156)?
+
+    if atom_count > AG2_MAX_ATOMS || symbol_count > AG2_MAX_SYMBOLS || reloc_count > AG2_MAX_RELOCS {
+        return Err(Ag2Error.LimitExceeded)
+    }
+
+    // Verify SHA-256 integrity digest BEFORE trusting table contents.
+    let computed_digest = compute_ag2_digest(buf)?
+    if !stored_digest.eq_ct(computed_digest) {
+        return Err(Ag2Error.DigestMismatch)
+    }
+
+    let mut tcur = Cursor { pos: AG2_HEADER_LEN as u64, limit: buf.len() as u64 }
+    let s_atoms = take(tcur, atom_count as u64, AG2_ATOM_RECORD_BYTES as u64)
+    if !s_atoms.ok { return Err(Ag2Error.Truncated) }
+    tcur.pos = s_atoms.next
+    let s_syms = take(tcur, symbol_count as u64, AG2_SYMBOL_RECORD_BYTES as u64)
+    if !s_syms.ok { return Err(Ag2Error.Truncated) }
+    tcur.pos = s_syms.next
+    let s_rels = take(tcur, reloc_count as u64, AG2_RELOC_RECORD_BYTES as u64)
+    if !s_rels.ok { return Err(Ag2Error.Truncated) }
+
+    let mut out = AtomGraph {
+        target_id: target_id,
+        flags: flags,
+        target_digest: target_digest,
+        runtime_abi_digest: runtime_abi_digest,
+        cgu_key: cgu_key,
+        graph_digest: stored_digest,
+        entry_symbol_id: entry_symbol_id,
+        atoms: Vec.new(),
+        symbols: Vec.new(),
+        relocations: Vec.new(),
+        payload: Vec.new(),
+        pc_metadata: Vec.new(),
+        unwind_metadata: Vec.new(),
+    }
+
+    let mut off: i64 = AG2_HEADER_LEN
+    for _ in 0..atom_count {
+        let aid = read_u32_le(buf, off)?
+        let kind = AtomKind.from_u8(buf[off + 4])?
+        let align = log2_to_align(buf[off + 5])?
+        let aflags = read_u16_le(buf, off + 6)?
+        let data_offset = read_u64_le(buf, off + 8)?
+        let file_size = read_u64_le(buf, off + 16)?
+        let memory_size = read_u64_le(buf, off + 24)?
+        let content_digest = read_digest(buf, off + 32)?
+        out.atoms.push(Atom {
+            id: AtomId { raw: aid },
+            kind: kind,
+            alignment: align,
+            flags: aflags,
+            data_offset: data_offset,
+            file_size: file_size,
+            memory_size: memory_size,
+            content_digest: content_digest,
+        })
+        off = off + AG2_ATOM_RECORD_BYTES
+    }
+
+    for _ in 0..symbol_count {
+        let sid = read_u32_le(buf, off)?
+        let binding = SymbolBinding.from_u8(buf[off + 4])?
+        let vis_flags = buf[off + 5]
+        let visibility = SymbolVisibility.from_u8(vis_flags & 0x03)?
+        let sflags = (vis_flags >> 2) & 0x3f
+        let res16 = read_u16_le(buf, off + 6)?
+        if res16 != 0 { return Err(Ag2Error.InvalidSymbol) }
+        let atom_raw = read_u32_le(buf, off + 8)?
+        let res32 = read_u32_le(buf, off + 12)?
+        if res32 != 0 { return Err(Ag2Error.InvalidSymbol) }
+        let sym_off = read_u64_le(buf, off + 16)?
+        let sym_sz = read_u64_le(buf, off + 24)?
+        let stable_key = read_digest(buf, off + 32)?
+        let abi_digest = read_digest(buf, off + 64)?
+        out.symbols.push(SymbolDef {
+            id: sid,
+            name: "",
+            binding: binding,
+            visibility: visibility,
+            atom_id: AtomId { raw: atom_raw },
+            offset: sym_off,
+            size: sym_sz,
+            stable_key: stable_key,
+            abi_digest: abi_digest,
+            flags: sflags,
+        })
+        off = off + AG2_SYMBOL_RECORD_BYTES
+    }
+
+    for _ in 0..reloc_count {
+        let atom_raw = read_u32_le(buf, off)?
+        let target_sym = read_u32_le(buf, off + 4)?
+        let roff = read_u64_le(buf, off + 8)?
+        let addend = read_i64_le(buf, off + 16)?
+        let kind = RelocKind.from_u16(read_u16_le(buf, off + 24)?)?
+        let width = buf[off + 26]
+        let rflags = buf[off + 27]
+        let pair_id = read_u32_le(buf, off + 28)?
+        out.relocations.push(Relocation {
+            atom_id: AtomId { raw: atom_raw },
+            target_symbol: target_sym,
+            offset: roff,
+            addend: addend,
+            kind: kind,
+            width: width,
+            flags: rflags,
+            pair_id: pair_id,
+        })
+        off = off + AG2_RELOC_RECORD_BYTES
+    }
+
+    let (p_start, p_end, after_p) = read_blob(buf, off)?
+    for i in p_start..p_end { out.payload.push(buf[i]) }
+    let (pc_start, pc_end, after_pc) = read_blob(buf, after_p)?
+    for i in pc_start..pc_end { out.pc_metadata.push(buf[i]) }
+    let (uw_start, uw_end, after_uw) = read_blob(buf, after_pc)?
+    for i in uw_start..uw_end { out.unwind_metadata.push(buf[i]) }
+
+    let mut cursor = after_uw
+    if (flags & AG2_FLAG_HAS_SYM_NAMES) != 0 {
+        let (nm_start, nm_end, after_nm) = read_blob(buf, after_uw)?
+        let name_slice = buf[nm_start..nm_end]
+        let name_count = read_u32_le(name_slice, 0)? as i64
+        if name_count != symbol_count {
+            return Err(Ag2Error.InvalidMetadata)
+        }
+        let mut noff: i64 = 4
+        for i in 0..symbol_count {
+            let nlen = read_u32_le(name_slice, noff)? as i64
+            if nlen > AG2_MAX_NAME_BYTES {
+                return Err(Ag2Error.LimitExceeded)
+            }
+            noff = noff + 4
+            if noff > name_slice.len() || name_slice.len() - noff < nlen {
+                return Err(Ag2Error.Truncated)
+            }
+            let sname = from_utf8(name_slice[noff..(noff + nlen)]) catch {
+                return Err(Ag2Error.InvalidUtf8)
+            }
+            let mut s = clone_symbol(out.symbols[i])
+            s.name = sname
+            out.symbols[i] = s
+            noff = noff + nlen
+        }
+        if noff != name_slice.len() {
+            return Err(Ag2Error.TrailingBytes)
+        }
+        cursor = after_nm
+    }
+
+    if cursor != buf.len() {
+        return Err(Ag2Error.TrailingBytes)
+    }
+
+    validate_atom_graph(out)?
+    check_canonical_order(out)?
+
+    return Ok(out)
+}

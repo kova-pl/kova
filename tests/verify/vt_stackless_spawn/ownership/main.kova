@@ -1,0 +1,129 @@
+// verify_cmd: bash tests/verify/vt_stackless_spawn/verify.sh
+import std.task.{TaskMgr, TaskScope, LimitMgr, SpawnErr}
+import std.sync.{Channel}
+import std.time.{Deadline}
+
+extern "C" fn keel_sl_current_ctx() -> *mut void
+
+@unique
+struct Probe { id: i64 }
+
+impl Drop for Probe {
+    fn drop(move self) { println(f"drop {self.id}") }
+}
+
+fn consume(move token: Probe, out: Channel[i64]) {
+    assert(unsafe { builtin.addr(keel_sl_current_ctx()) } != 0)
+    out.send(token.id) catch { assert(false) }
+    token.drop()
+}
+
+fn submit_mutable(children: TaskScope, out: Channel[i64]) {
+    let token = Probe { id: 9 }
+    let mut job: send once fn() -> void = move || { consume(move token, out) }
+    assert(children.spawn(move job).is_ok())
+}
+
+fn submit_empty(children: TaskScope) {
+    let mut job: send once fn() -> void = move || { assert(false) }
+    assert(children.spawn(move job).is_ok())
+}
+
+fn submit_named(children: TaskScope, out: Channel[i64], id: i64, submit: bool) {
+    let token = Probe { id: id }
+    let job = move || { consume(move token, out) }
+    // The unsubmitted path still owns the capture at scope exit.
+    if !submit { return }
+    if id == 10 {
+        assert(children.spawn(move job).is_ok())
+    } else {
+        assert(!children.spawn(move job).is_ok())
+        println("rejected 11")
+    }
+}
+
+fn main() {
+    let out = Channel[i64].create(8)
+    defer out.destroy()
+    let manager = TaskMgr.local(1)
+    let a = Probe { id: 1 }
+    assert(manager.spawn(move || { consume(move a, out) }).is_ok())
+    let b = Probe { id: 2 }
+    let full = manager.spawn(move || { consume(move b, out) })
+    assert(match full { Err(SpawnErr.Overloaded) => true, _ => false })
+    println("rejected 2")
+    assert(manager.join(Deadline.none()))
+    assert_eq(out.try_recv() ?? 0, 1)
+    let empty_manager_job = move || {}
+    assert(manager.spawn(move empty_manager_job).is_ok())
+    assert(manager.join(Deadline.none()))
+
+    let children = TaskScope.new(manager, Deadline.none())
+    let c = Probe { id: 3 }
+    assert(children.spawn(move || { consume(move c, out) }).is_ok())
+    // A local manager runs queued children on its owner thread.
+    assert(manager.join(Deadline.none()))
+    assert(children.join().is_ok())
+    assert_eq(out.try_recv() ?? 0, 3)
+    children.destroy()
+    let erased = TaskScope.new(manager, Deadline.none())
+    submit_mutable(erased, out)
+    assert(manager.join(Deadline.none()))
+    assert(erased.join().is_ok())
+    assert_eq(out.try_recv() ?? 0, 9)
+    erased.destroy()
+
+    let named = TaskScope.new(manager, Deadline.none())
+    submit_named(named, out, 12, false)
+    submit_named(named, out, 10, true)
+    println("queued 10")
+    assert(manager.join(Deadline.none()))
+    assert(named.join().is_ok())
+    assert_eq(out.try_recv() ?? 0, 10)
+    named.destroy()
+
+    let canceled = TaskScope.new(manager, Deadline.none())
+    canceled.cancel()
+    submit_named(canceled, out, 11, true)
+    let d = Probe { id: 4 }
+    assert(!canceled.spawn(move || { consume(move d, out) }).is_ok())
+    println("rejected 4")
+    canceled.destroy()
+
+    let empty = TaskScope.new(manager, Deadline.none())
+    submit_empty(empty)
+    empty.cancel()
+    assert(manager.join(Deadline.none()))
+    let _ = empty.join().is_ok()
+    empty.destroy()
+
+    let queued = TaskScope.new(manager, Deadline.none())
+    let pending = Probe { id: 8 }
+    assert(queued.spawn(move || { pending.drop(); assert(false) }).is_ok())
+    queued.cancel()
+    println("queued 8")
+    assert(manager.join(Deadline.none()))
+    let _ = queued.join().is_ok()
+    queued.destroy()
+
+    let limited = LimitMgr.new(manager, 1)
+    let e = Probe { id: 5 }
+    assert(limited.spawn(move || { consume(move e, out) }).is_ok())
+    let f = Probe { id: 6 }
+    assert(!limited.spawn(move || { consume(move f, out) }).is_ok())
+    println("rejected 6")
+    assert(limited.join_all(Deadline.none()))
+    assert_eq(out.try_recv() ?? 0, 5)
+    assert_eq(limited.active_count(), 0)
+    let empty_limited_job = move || {}
+    assert(limited.spawn(move empty_limited_job).is_ok())
+    assert(limited.join_all(Deadline.none()))
+    assert_eq(limited.active_count(), 0)
+    let inner = limited.inner()
+    inner.close()
+    let g = Probe { id: 7 }
+    assert(!inner.spawn(move || { g.drop(); assert(false) }).is_ok())
+    println("rejected 7")
+    inner.destroy()
+    assert(out.try_recv().is_none())
+}

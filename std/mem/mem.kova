@@ -25,6 +25,10 @@ pub fn __drain_scope_pool() -> void {
 // Current modal lowering reads ArenaMgr.handle as a runtime ABI word.
 type ArenaWord = i64
 
+@no_alloc @no_suspend
+extern "C" fn keel_cleanup_register_owned(node: usize, cleanup: extern "C" fn(usize, i32), owner: usize)
+@no_alloc @no_suspend
+extern "C" fn keel_cleanup_remove(node: usize)
 extern "C" fn keel_mem_current() -> usize
 extern "C" fn keel_arena_create(budget: i64) -> ArenaWord
 @no_suspend
@@ -110,15 +114,27 @@ impl ArenaMgr {
     /// Allocate scratch storage for one synchronous computation. Only plain
     /// results may outlive the arena. Pure callbacks cannot publish scratch
     /// values through external state. Use an explicit arena for evacuation.
+    @manager_exit_lemma(kind: "drain", owner: "$fresh", body: "action", writes: "scope")
     pub fn scoped[R](
         budget: ByteSize,
         action: @pure @no_suspend fn() -> R,
     ) -> R {
         let arena = ArenaMgr.new(budget)
-        defer arena.destroy()
+        // Registered below the ambient push so unwind restores the parent first.
+        let cleanup: extern "C" fn(usize, i32) = |handle: usize, _reason: i32| {
+            unsafe { keel_arena_destroy(builtin.lossy_to[i64](handle)) }
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        unsafe { keel_cleanup_register_owned(node, cleanup, builtin.lossy_to[usize](arena.handle)) }
+        defer {
+            unsafe { keel_cleanup_remove(node) }
+            arena.destroy()
+        }
         return with (mem: arena) { action() }
     }
 
+    @manager_exit_lemma(kind: "create", owner: "$fresh")
     pub fn new(budget: ByteSize) -> ArenaMgr {
         return ArenaMgr { handle: unsafe { keel_arena_create(budget_bytes(budget)) } }
     }
@@ -132,6 +148,7 @@ impl ArenaMgr {
     @doc(hidden)
     pub fn create(budget: ByteSize) -> ArenaMgr { return ArenaMgr.new(budget) }
 
+    @manager_exit_lemma(kind: "create", owner: "$fresh")
     pub fn try_create(budget: ByteSize) -> Option[ArenaMgr] {
         let handle = unsafe { keel_chunk_mgr_create(budget_bytes(budget)) }
         if handle == 0 { return None }
@@ -139,6 +156,7 @@ impl ArenaMgr {
     }
 
     @no_suspend
+    @manager_exit_lemma(kind: "destroy", owner: "self")
     pub fn destroy(self) -> void {
         unsafe { keel_arena_destroy(self.handle) }
     }
@@ -327,41 +345,51 @@ pub struct FrozenIsland[Root] {
     handle: *mut void,
 }
 
+/// Mutable single-owner arena-backed island.
+///
+/// Destruction reclaims the island's arena chunks in O(1) via
+/// `keel_chunk_mgr_dispose` and does not invoke `Drop` on `Root`. Non-Copy
+/// roots must hold only empty or island-allocated storage; independently
+/// heap-allocated resources must be extracted or dropped before `set_root` or
+/// island destruction.
 impl[Root] MutIsland[Root] {
     /// Creates an island with the manager's configured limit. The caller owns
     /// the manager and remains responsible for destroying it.
-    pub fn new[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
-        return MutIsland[Root].try_create_with_mgr(mgr, value) catch {
+    pub fn new[Mgr: IslandManager](mgr: Mgr, move value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].try_create_with_mgr(mgr, move value) catch {
             assert_msg(false, "island root allocation failed")
             MutIsland[Root] { handle: unsafe { ptr.from_addr[*mut void](0) }, mgr_handle: 0 }
         }
     }
 
     @doc(hidden)
-    pub fn create[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
-        return MutIsland[Root].new(mgr, value)
+    pub fn create[Mgr: IslandManager](mgr: Mgr, move value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].new(mgr, move value)
     }
 
     /// Creates an island with the manager's configured limit.
-    pub fn create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
-        return MutIsland[Root].new(mgr, value)
+    pub fn create_with_mgr[Mgr: IslandManager](mgr: Mgr, move value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].new(mgr, move value)
     }
 
     /// The caller owns the manager on both success and failure.
-    pub fn try_create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
+    pub fn try_create_with_mgr[Mgr: IslandManager](mgr: Mgr, move value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
         let budget = checked_island_budget(mgr.island_budget())?
-        return MutIsland[Root].try_create_with_budget(budget, value)
+        return MutIsland[Root].try_create_with_budget(budget, move value)
     }
 
     /// Creates an island directly from a byte budget.
-    pub fn create_with_budget(budget: ByteSize, value: Root) -> MutIsland[Root] {
-        return MutIsland[Root].try_create_with_budget(budget, value) catch {
+    pub fn create_with_budget(budget: ByteSize, move value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].try_create_with_budget(budget, move value) catch {
             assert_msg(false, "island root allocation failed")
             MutIsland[Root] { handle: unsafe { ptr.from_addr[*mut void](0) }, mgr_handle: 0 }
         }
     }
 
-    pub fn try_create_with_budget(budget: ByteSize, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
+    /// Moves `value` into the island root slot. On failure `value` is dropped
+    /// by the early return; on success the island's arena owns the slot without
+    /// running `Root::drop` when destroyed.
+    pub fn try_create_with_budget(budget: ByteSize, move value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
         let bytes = budget_bytes(budget)
         let align = builtin.lossy_to[usize](builtin.align_of[Root]())
         let size = builtin.lossy_to[usize](builtin.size_of[Root]())
@@ -381,7 +409,7 @@ impl[Root] MutIsland[Root] {
         let pointer = unsafe { builtin.ptr_cast[*mut Root](allocation) }
         unsafe {
             keel_island_set_root(handle, allocation)
-            *pointer = value
+            *pointer = move value
         }
         return Ok(MutIsland[Root] { handle: handle, mgr_handle: builtin.lossy_to[i64](builtin.addr(manager)) })
     }
@@ -390,14 +418,11 @@ impl[Root] MutIsland[Root] {
         return island_backing_stats(self.mgr_handle)
     }
 
-    pub fn root(self) -> Root {
+    /// Overwrites the island root slot directly without invoking `Drop` on the
+    /// previous root value.
+    pub fn set_root(self, move value: Root) -> void {
         let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
-        return unsafe { *pointer }
-    }
-
-    pub fn set_root(self, value: Root) -> void {
-        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
-        unsafe { *pointer = value }
+        unsafe { *pointer = move value }
     }
 
     pub fn pin_mut(self, fiber: u64) -> void {
@@ -411,6 +436,15 @@ impl[Root] MutIsland[Root] {
     pub fn freeze(move self) -> FrozenIsland[Root] {
         let MutIsland { handle: handle, mgr_handle: _mh } = move self
         return FrozenIsland[Root] { handle: unsafe { keel_island_freeze(handle) } }
+    }
+}
+
+/// By-value root reads and cross-island root snapshots require `Root: Copy` so
+/// repeated calls cannot duplicate ownership of non-Copy roots.
+impl[Root: Copy] MutIsland[Root] {
+    pub fn root(self) -> Root {
+        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
+        return unsafe { *pointer }
     }
 
     pub fn import_frozen(self, move source: FrozenIsland[Root]) -> Root {
@@ -427,6 +461,7 @@ impl[Root] MutIsland[Root] {
 }
 
 impl[Root] Drop for MutIsland[Root] {
+    /// Reclaims island arena chunks in O(1); does not invoke `Drop` on `Root`.
     fn drop(move self) -> void {
         unsafe { keel_island_destroy(self.handle) }
     }
@@ -436,11 +471,6 @@ impl[Root] FrozenIsland[Root] {
     pub fn backing_stats(self) -> IslandBackingStats {
         let manager = unsafe { keel_island_get_manager(self.handle) }
         return island_backing_stats(builtin.lossy_to[i64](builtin.addr(manager)))
-    }
-
-    pub fn root(self) -> Root {
-        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
-        return unsafe { *pointer }
     }
 
     pub fn try_thaw(move self) -> Result[MutIsland[Root], FrozenIsland[Root]] {
@@ -455,7 +485,18 @@ impl[Root] FrozenIsland[Root] {
     }
 }
 
+/// By-value snapshots of a shared frozen island require `Root: Copy` so
+/// retained handles cannot duplicate ownership of non-Copy roots.
+impl[Root: Copy] FrozenIsland[Root] {
+    pub fn root(self) -> Root {
+        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
+        return unsafe { *pointer }
+    }
+}
+
 impl[Root] Drop for FrozenIsland[Root] {
+    /// Releases one reference and reclaims arena chunks in O(1) at zero; does
+    /// not invoke `Drop` on `Root`.
     fn drop(move self) -> void {
         unsafe { keel_island_release_frozen(self.handle) }
     }
@@ -760,6 +801,7 @@ impl PoolMgr {
     pub fn create(slot_size: i64, slot_count: i64) -> PoolMgr { return PoolMgr.new(slot_size, slot_count) }
 
     @no_suspend
+    @manager_exit_lemma(kind: "acquire", owner: "self", writes: "self.state")
     pub fn alloc_slot(self) -> i64 {
         let state = pool_state(self.state.raw())
         if state.free_head < 0 { return 0 }
@@ -781,6 +823,7 @@ impl PoolMgr {
     }
 
     @no_suspend
+    @manager_exit_lemma(kind: "release", owner: "self", writes: "self.state")
     pub fn free_slot(self, pointer: i64) -> bool {
         let state = pool_state(self.state.raw())
         if state.slot_size <= 0 || pointer < state.base ||
@@ -1171,6 +1214,14 @@ fn __block_slab_initialized_len(ctrl: i64) -> i64 {
     return mem_state_load(ctrl + 16)
 }
 
+// The high bit denotes an exclusive Block. No shared retain can cross the
+// successful CAS. Freeze republishes one reader, drop consumes this marker.
+const BLOCK_EXCLUSIVE: u64 = 9223372036854775808
+
+fn __block_slab_claim(ctrl: i64) -> bool {
+    return atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](ctrl + 24), 1, BLOCK_EXCLUSIVE, 0)
+}
+
 fn __block_slab_ref_count(ctrl: i64) -> i64 {
     if ctrl == 0 { return 0 }
     return builtin.lossy_to[i64](atomic_load_u64(builtin.lossy_to[usize](ctrl + 24), .Acquire))
@@ -1181,7 +1232,7 @@ fn __block_slab_retain(ctrl: i64) -> i64 {
     let count = builtin.lossy_to[usize](ctrl + 24)
     while true {
         let refs = atomic_load_u64(count, .Relaxed)
-        if builtin.lossy_to[i64](refs) <= 0 { return 0 }
+        assert_msg(refs > 0 && refs < BLOCK_EXCLUSIVE - 1, "invalid slab retain")
         if atomic_cmpxchg_u64_raw(count, refs, refs + 1, 0) {
             return builtin.lossy_to[i64](refs + 1)
         }
@@ -1192,7 +1243,7 @@ fn __block_slab_release[T](ctrl: i64, initialized_len: i64) -> bool {
     if ctrl == 0 { return false }
     // Adding the unsigned representation of -1 performs an acq_rel decrement.
     let previous = atomic_fetch_add_u64(builtin.lossy_to[usize](ctrl + 24), 18446744073709551615)
-    if previous != 1 { return false }
+    if previous != 1 && previous != BLOCK_EXCLUSIVE { return false }
     // Only the last owner may destroy elements, including those outside its slice.
     let data = __block_slab_data_addr(ctrl)
     let mut i = initialized_len

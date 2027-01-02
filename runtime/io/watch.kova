@@ -2,7 +2,9 @@
 // protects registrations and their intrusive lists.
 package rt.io.watch
 
-import rt.mem.allocation.{calloc, free}
+import rt.atomic.{atomic_fetch_sub_usize}
+import rt.sync.obs.{kova_obs_enabled, kova_obs_owner, obs_operation, kova_obs_generation}
+import rt.mem.allocation.{calloc, free, realloc}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
 
 pub const IO_OK: i32 = 0
@@ -46,9 +48,6 @@ pub extern "C" fn keel_coro_park_with_waker(waker: Wake, deadline: u64) -> bool
 pub extern "C" fn keel_coro_disarm_waker(waker: Wake)
 pub extern "C" fn keel_waker_release(waker: Wake)
 pub extern "C" fn keel_waker_wake(waker: Wake)
-pub extern "C" fn keel_carrier_may_freeze() -> bool
-pub extern "C" fn keel_coro_pin_freeze()
-pub extern "C" fn keel_coro_unpin_freeze()
 pub extern "C" fn keel_cancel_is_canceled(cancel: usize) -> bool
 pub extern "C" fn keel_cancel_subscribe(cancel: usize, notify: Notify, ctx: usize) -> usize
 pub extern "C" fn keel_cancel_unsubscribe(subscription: usize)
@@ -59,11 +58,9 @@ pub extern "C" fn keel_os_cond_destroy(cond: *mut void)
 pub extern "C" fn keel_os_cond_broadcast(cond: *mut void)
 pub extern "C" fn abort()
 pub extern "C" fn keel_waker_retain(waker: Wake)
-extern "C" fn keel_sched_wake_batch_begin()
-extern "C" fn keel_sched_wake_batch_end()
 
 @no_suspend
-extern "C" fn kova_pal_poll_signal(handles: *mut i64) -> bool
+pub extern "C" fn kova_pal_poll_signal(handles: *mut i64) -> bool
 @no_suspend
 extern "C" fn kova_pal_poll_ctl(handles: *mut i64, fd: i64, generation: usize, events: u32, enabled: u32) -> i32
 @no_suspend
@@ -78,7 +75,7 @@ pub struct ReactorWait {
     pub shard: *mut Shard,
     pub watch: *mut Watch,
     pub watch_next: *mut ReactorWait,
-    pub timer_child: *mut ReactorWait,
+    pub timer_index: usize,
     pub timer_sibling: *mut ReactorWait,
     pub timer_prev: *mut ReactorWait,
     pub wake_next: *mut ReactorWait,
@@ -86,6 +83,9 @@ pub struct ReactorWait {
     pub events: u32,
     pub result: i32,
     pub timer_result: i32,
+    pub watch_prev: *mut ReactorWait,
+    pub ticket: u64,
+    pub submitter: u64,
 }
 
 @repr(.c)
@@ -96,6 +96,8 @@ pub struct Timer {
     pub subscription: usize,
     pub owner: *mut Shard,
     pub callback_in_flight: bool,
+    pub completion: usize,
+    pub refs: usize,
 }
 
 @repr(.c)
@@ -113,6 +115,21 @@ pub struct Watch {
     pub change_next: *mut Watch,
     pub change_prev: *mut Watch,
     pub change_queued: bool,
+    pub owner_link: [4]usize, // fd_link_t in rt_sched_tpc.c
+    pub tail: *mut ReactorWait,
+    pub read_count: u32,
+    pub write_count: u32,
+    pub drain_cursor: *mut ReactorWait,
+    pub drain_end: *mut ReactorWait,
+    pub pending_events: u32,
+    pub pending_status: i32,
+    pub drain_queued: bool,
+    pub matched: bool,
+    pub closing: bool,
+    pub drain_prev: *mut Watch,
+    pub drain_next: *mut Watch,
+    pub next_end: *mut ReactorWait,
+    pub next_events: u32,
 }
 
 @repr(.c)
@@ -121,6 +138,7 @@ pub struct CloseWait {
     pub fd: i64,
     pub result: i32,
     pub done: bool,
+    pub retire_only: bool,
 }
 
 @repr(.c)
@@ -149,6 +167,17 @@ pub struct Shard {
     pub driver_alive: bool,
     pub polling: bool,
     pub control_pending: bool,
+    pub owner: u64,
+    pub driving: bool,
+    pub drained: bool,
+    pub more_due: bool,
+    pub drain_head: *mut Watch,
+    pub drain_tail: *mut Watch,
+    pub heap: usize,
+    pub heap_capacity: usize,
+    pub heap_count: usize,
+    pub incarnation: u64,
+    pub expire_cutoff: u64, // 256-byte native stride
 }
 
 // Field offsets of the 64-bit native records above. Raw-pointer stores
@@ -167,35 +196,43 @@ pub const REACTOR_WAIT_WAKER: usize = 0
 pub const REACTOR_WAIT_WAKE_NEXT: usize = 88
 pub const REACTOR_WAIT_WATCH: usize = 48
 pub const REACTOR_WAIT_WATCH_NEXT: usize = 56
-pub const SHARD_BUCKETS: usize = 88
-pub const SHARD_BY_FD: usize = 72
-pub const SHARD_BY_GEN: usize = 80
-pub const SHARD_CANCELED: usize = 112
-pub const SHARD_CHANGES: usize = 120
-pub const SHARD_CHANGE_TAIL: usize = 128
-pub const SHARD_CLOSE_DONE: usize = 136
-pub const SHARD_CONTROL_PENDING: usize = 183
-pub const SHARD_COUNT: usize = 96
-pub const SHARD_DRAIN: usize = 32
-pub const SHARD_DRIVER_ALIVE: usize = 181
-pub const SHARD_GATE: usize = 24
-pub const SHARD_GENERATION: usize = 64
-pub const SHARD_KIND: usize = 176
-pub const SHARD_PENDING_CLOSES: usize = 144
-pub const SHARD_POLLING: usize = 182
-pub const SHARD_POLL_CAPACITY: usize = 168
-pub const SHARD_POLL_EVENTS: usize = 152
-pub const SHARD_POLL_NATIVE: usize = 160
-pub const SHARD_STOPPING: usize = 180
-pub const SHARD_THREAD: usize = 48
-pub const SHARD_TIMERS: usize = 104
-pub const SHARD_USERS: usize = 56
-pub const TIMER_CALLBACK_DONE: usize = 128
-pub const TIMER_CALLBACK_IN_FLIGHT: usize = 152
-pub const TIMER_GATE: usize = 120
-pub const TIMER_OWNER: usize = 144
-pub const TIMER_SUBSCRIPTION: usize = 136
+pub const SHARD_OWNER: usize = builtin.offset_of[Shard](owner) as usize
+pub const SHARD_DRIVING: usize = builtin.offset_of[Shard](driving) as usize
+pub const SHARD_BUCKETS: usize = builtin.offset_of[Shard](buckets) as usize
+pub const SHARD_BY_FD: usize = builtin.offset_of[Shard](by_fd) as usize
+pub const SHARD_BY_GEN: usize = builtin.offset_of[Shard](by_gen) as usize
+pub const SHARD_CANCELED: usize = builtin.offset_of[Shard](canceled) as usize
+pub const SHARD_CHANGES: usize = builtin.offset_of[Shard](changes) as usize
+pub const SHARD_CHANGE_TAIL: usize = builtin.offset_of[Shard](change_tail) as usize
+pub const SHARD_CLOSE_DONE: usize = builtin.offset_of[Shard](close_done) as usize
+pub const SHARD_CONTROL_PENDING: usize = builtin.offset_of[Shard](control_pending) as usize
+pub const SHARD_COUNT: usize = builtin.offset_of[Shard](count) as usize
+pub const SHARD_DRAIN: usize = builtin.offset_of[Shard](drain) as usize
+pub const SHARD_DRIVER_ALIVE: usize = builtin.offset_of[Shard](driver_alive) as usize
+pub const SHARD_GATE: usize = builtin.offset_of[Shard](gate) as usize
+pub const SHARD_GENERATION: usize = builtin.offset_of[Shard](generation) as usize
+pub const SHARD_KIND: usize = builtin.offset_of[Shard](kind) as usize
+pub const SHARD_PENDING_CLOSES: usize = builtin.offset_of[Shard](pending_closes) as usize
+pub const SHARD_POLLING: usize = builtin.offset_of[Shard](polling) as usize
+pub const SHARD_POLL_CAPACITY: usize = builtin.offset_of[Shard](poll_capacity) as usize
+pub const SHARD_POLL_EVENTS: usize = builtin.offset_of[Shard](poll_events) as usize
+pub const SHARD_POLL_NATIVE: usize = builtin.offset_of[Shard](poll_native) as usize
+pub const SHARD_STOPPING: usize = builtin.offset_of[Shard](stopping) as usize
+pub const SHARD_THREAD: usize = builtin.offset_of[Shard](thread) as usize
+pub const SHARD_TIMERS: usize = builtin.offset_of[Shard](timers) as usize
+pub const SHARD_USERS: usize = builtin.offset_of[Shard](users) as usize
+pub const TIMER_CALLBACK_DONE: usize = 152
+pub const TIMER_CALLBACK_IN_FLIGHT: usize = 176
+pub const TIMER_GATE: usize = 144
+pub const TIMER_OWNER: usize = 168
+pub const TIMER_SUBSCRIPTION: usize = 160
 pub const TIMER_WAIT: usize = 0
+const WATCH_OWNER_LINK: usize = 80
+@no_suspend
+extern "C" fn kova_tpc_watch_link(storage: usize, shard: *mut Shard, gate: *mut void, fd: i64)
+@no_suspend
+extern "C" fn kova_tpc_watch_unlink(storage: usize)
+
 pub const WATCH_ARMED: usize = 37
 pub const WATCH_CHANGE_NEXT: usize = 56
 pub const WATCH_CHANGE_PREV: usize = 64
@@ -224,16 +261,18 @@ pub fn wait_init(shard: *mut Shard, deadline: u64, events: u32, timeout: i32) ->
     return ReactorWait {
         waker: Wake { target: 0, ops: 0 }, callback: 0, ctx: 0, timer: 0,
         shard: shard, watch: nil[Watch](), watch_next: nil[ReactorWait](),
-        timer_child: nil[ReactorWait](), timer_sibling: nil[ReactorWait](),
+        timer_index: 0, timer_sibling: nil[ReactorWait](),
         timer_prev: nil[ReactorWait](),
         wake_next: nil[ReactorWait](), deadline: deadline, events: events,
-        result: IO_OTHER, timer_result: timeout,
+        result: IO_OTHER, timer_result: timeout, watch_prev: nil[ReactorWait](), ticket: 0, submitter: 0,
     }
 }
 
 pub fn signal(shard: *mut Shard) {
     unsafe {
-        if (*shard).kind == KQUEUE {
+        // Producers hold the gate. Only a successful wake covers later
+        // producers in this epoch. A failed write leaves the next one free to retry.
+        if (*shard).kind == KQUEUE || (*shard).kind == EPOLL {
             if !(*shard).polling || (*shard).control_pending { return }
             put[bool](builtin.addr(shard) + SHARD_CONTROL_PENDING, kova_pal_poll_signal(at[i64](builtin.addr(shard))))
         } else {
@@ -242,9 +281,24 @@ pub fn signal(shard: *mut Shard) {
     }
 }
 
+pub extern "C" fn completion_retain(c: usize)
+pub extern "C" fn completion_release(c: usize)
+pub extern "C" fn kova_completion_publish_io(c: usize, status: i32, result: i64, source: i32)
+pub extern "C" fn kova_completion_detach(c: usize)
+pub extern "C" fn kova_completion_read(c: usize, status: usize, result: usize) -> bool
+pub extern "C" fn kova_cancel_detach_owned(sub: usize, retire: Notify, arg: usize) -> i32
+
+pub fn owned_drop(address: usize) {
+    if atomic_fetch_sub_usize(address + builtin.offset_of[Timer](refs) as usize, 1) == 1 {
+        let timer = at[Timer](address)
+        unsafe { completion_release((*timer).completion) }
+        timer_free(timer)
+    }
+}
+
 pub fn timer_free(timer: *mut Timer) {
     unsafe {
-        keel_os_cond_destroy((*timer).callback_done)
+        if (*timer).completion == 0 { keel_os_cond_destroy((*timer).callback_done) }
         keel_os_mutex_destroy((*timer).gate)
         free(builtin.addr(timer))
     }
@@ -272,6 +326,16 @@ fn timer_notify(timer: *mut Timer) {
         put[*mut Shard](builtin.addr(timer) + REACTOR_WAIT_SHARD, nil[Shard]())
         let owner = (*timer).owner
         put[*mut Shard](builtin.addr(timer) + TIMER_OWNER, nil[Shard]())
+        let c = (*timer).completion
+        if c != 0 {
+            let source: i32 = if (*timer).wait.events == 0 { 4 } else { 2 }
+            let status = (*timer).wait.result
+            keel_os_mutex_unlock(gate)
+            release_timer_owner(owner)
+            kova_completion_publish_io(c, status, 0, source)
+            owned_drop(builtin.addr(timer))
+            return
+        }
         let callback = (*timer).wait.callback
         put[bool](builtin.addr(timer) + TIMER_CALLBACK_IN_FLIGHT, callback != 0)
         keel_os_mutex_unlock(gate)
@@ -292,22 +356,17 @@ fn timer_notify(timer: *mut Timer) {
 pub fn wake_waiters(head: *mut ReactorWait) {
     if builtin.addr(head) == 0 { return }
     unsafe {
-        keel_sched_wake_batch_begin()
         let mut wait = head
         while builtin.addr(wait) != 0 {
             let next = (*wait).wake_next
             if (*wait).timer != 0 {
-                keel_sched_wake_batch_end()
                 timer_notify(at[Timer]((*wait).timer))
-                keel_sched_wake_batch_begin()
             } else if (*wait).callback != 0 {
                 let cb = *at[IoCallback](builtin.addr(wait) + REACTOR_WAIT_CALLBACK)
                 let ctx = (*wait).ctx
                 let status = (*wait).result
                 free(builtin.addr(wait))
-                keel_sched_wake_batch_end()
                 cb(ctx, status)
-                keel_sched_wake_batch_begin()
             } else {
                 let waker = (*wait).waker
                 keel_waker_retain(waker)
@@ -316,134 +375,144 @@ pub fn wake_waiters(head: *mut ReactorWait) {
             }
             wait = next
         }
-        keel_sched_wake_batch_end()
     }
 }
 
-// Zero-allocation intrusive pairing min-heap keyed by deadline.
-// Invariant: (*shard).timers always points to the minimum-deadline ReactorWait (or nil).
-fn timer_heap_link(a: *mut ReactorWait, b: *mut ReactorWait) -> *mut ReactorWait {
+// Indexed binary heap. One-based indices leave zero available for "unlinked".
+// Removing even the root repairs at most one path through the tree.
+fn timer_at(shard: *mut Shard, index: usize) -> *mut ReactorWait {
+    unsafe { return *at[*mut ReactorWait]((*shard).heap + index * builtin.size_of[usize]() as usize) }
+}
+
+fn timer_set(shard: *mut Shard, index: usize, wait: *mut ReactorWait) {
     unsafe {
-        let parent = if (*a).deadline <= (*b).deadline { a } else { b }
-        let child = if (*a).deadline <= (*b).deadline { b } else { a }
-        let first = (*parent).timer_child
-        put[*mut ReactorWait](builtin.addr(child) + REACTOR_WAIT_TIMER_SIBLING, first)
-        put[*mut ReactorWait](builtin.addr(child) + REACTOR_WAIT_TIMER_PREV, parent)
-        if builtin.addr(first) != 0 {
-            put[*mut ReactorWait](builtin.addr(first) + REACTOR_WAIT_TIMER_PREV, child)
-        }
-        put[*mut ReactorWait](builtin.addr(parent) + REACTOR_WAIT_TIMER_CHILD, child)
-        return parent
+        put[*mut ReactorWait]((*shard).heap + index * builtin.size_of[usize]() as usize, wait)
+        (*wait).timer_index = index
+        if index == 1 { (*shard).timers = wait }
     }
 }
 
-fn timer_heap_merge_pairs(first: *mut ReactorWait) -> *mut ReactorWait {
+fn sift(shard: *mut Shard, start: usize, wait: *mut ReactorWait) {
     unsafe {
-        if builtin.addr(first) == 0 { return nil[ReactorWait]() }
-        if builtin.addr((*first).timer_sibling) == 0 {
-            put[*mut ReactorWait](builtin.addr(first) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
-            return first
+        let mut i = start
+        while i > 1 {
+            let parent = timer_at(shard, i / 2)
+            if (*parent).deadline <= (*wait).deadline { break }
+            timer_set(shard, i, parent)
+            i = i / 2
         }
-        let mut stack = nil[ReactorWait]()
-        let mut cur = first
-        while builtin.addr(cur) != 0 {
-            let a = cur
-            let b = (*a).timer_sibling
-            put[*mut ReactorWait](builtin.addr(a) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
-            put[*mut ReactorWait](builtin.addr(a) + REACTOR_WAIT_TIMER_SIBLING, nil[ReactorWait]())
-            if builtin.addr(b) != 0 {
-                cur = (*b).timer_sibling
-                put[*mut ReactorWait](builtin.addr(b) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
-                put[*mut ReactorWait](builtin.addr(b) + REACTOR_WAIT_TIMER_SIBLING, nil[ReactorWait]())
-                let merged = timer_heap_link(a, b)
-                put[*mut ReactorWait](builtin.addr(merged) + REACTOR_WAIT_TIMER_PREV, stack)
-                stack = merged
-            } else {
-                cur = nil[ReactorWait]()
-                put[*mut ReactorWait](builtin.addr(a) + REACTOR_WAIT_TIMER_PREV, stack)
-                stack = a
+        while i >= start {
+            let mut child = i * 2
+            if child > (*shard).heap_count { break }
+            if child < (*shard).heap_count &&
+                (*timer_at(shard, child + 1)).deadline < (*timer_at(shard, child)).deadline {
+                child += 1
             }
+            let next = timer_at(shard, child)
+            if (*next).deadline >= (*wait).deadline { break }
+            timer_set(shard, i, next)
+            i = child
         }
-        let mut acc = stack
-        let mut next = (*acc).timer_prev
-        put[*mut ReactorWait](builtin.addr(acc) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
-        while builtin.addr(next) != 0 {
-            let item = next
-            next = (*item).timer_prev
-            put[*mut ReactorWait](builtin.addr(item) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
-            acc = timer_heap_link(acc, item)
-        }
-        return acc
+        timer_set(shard, i, wait)
     }
 }
 
-pub fn add_timer(shard: *mut Shard, wait: *mut ReactorWait) {
+// Called under the shard gate before a waiter can be detached.
+pub fn observe_wait(wait: *mut ReactorWait, begin: bool, code: i32) {
     unsafe {
-        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_CHILD, nil[ReactorWait]())
-        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_SIBLING, nil[ReactorWait]())
-        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
-        let root = (*shard).timers
-        let next_root = if builtin.addr(root) == 0 { wait } else { timer_heap_link(root, wait) }
-        put[*mut ReactorWait](builtin.addr(shard) + SHARD_TIMERS, next_root)
+        let ticket_off = builtin.offset_of[ReactorWait](ticket) as usize
+        let submitter_off = builtin.offset_of[ReactorWait](submitter) as usize
+        if begin {
+            if !kova_obs_enabled() || (*wait).ticket != 0 { return }
+            put[u64](builtin.addr(wait) + ticket_off, kova_obs_generation())
+            put[u64](builtin.addr(wait) + submitter_off, kova_obs_owner())
+        }
+        let ticket = (*wait).ticket
+        if ticket == 0 { return }
+        let events = (*wait).events
+        let detail: u16 = if events == 0 { 3 } else if (events & 1) != 0 { 1 } else { 2 }
+        let outcome: u16 = if code == IO_OK { 0 } else if code == IO_CANCELED { 1 } else { 2 }
+        let shard = (*wait).shard
+        obs_operation(if begin { 0x1108 } else { 0x1109 }, (*shard).incarnation,
+            ticket, (*wait).submitter, 0, if begin { (*wait).deadline } else { builtin.lossy_to[u64](code) },
+            ticket, detail, outcome)
+        if !begin { put[u64](builtin.addr(wait) + ticket_off, 0) }
+    }
+}
+
+pub fn add_timer(shard: *mut Shard, wait: *mut ReactorWait) -> bool {
+    observe_wait(wait, true, 0)
+    unsafe {
+        let index = (*shard).heap_count + 1
+        if index >= (*shard).heap_capacity {
+            let width = builtin.size_of[usize]() as usize
+            if index > builtin.lossy_to[usize](INFINITE) / width / 2 { return false }
+            let capacity: usize = if index < 32 { 64 } else { index * 2 }
+            let storage = realloc((*shard).heap, capacity * width)
+            if storage == 0 { return false }
+            (*shard).heap = storage
+            (*shard).heap_capacity = capacity
+        }
+        (*shard).heap_count = index
+        sift(shard, index, wait)
+        return true
     }
 }
 
 pub fn has_timer(wait: *mut ReactorWait) -> bool {
-    unsafe { return builtin.addr((*wait).timer_prev) != 0 ||
-        builtin.addr((*(*wait).shard).timers) == builtin.addr(wait) }
+    return unsafe { (*wait).timer_index != 0 }
 }
 
 pub fn remove_timer(wait: *mut ReactorWait) {
     unsafe {
+        let index = (*wait).timer_index
+        if index == 0 { return }
         let shard = (*wait).shard
-        let root = (*shard).timers
-        let child = (*wait).timer_child
-        if builtin.addr(root) == builtin.addr(wait) {
-            put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_CHILD, nil[ReactorWait]())
-            put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_SIBLING, nil[ReactorWait]())
-            put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
-            let next_root = timer_heap_merge_pairs(child)
-            put[*mut ReactorWait](builtin.addr(shard) + SHARD_TIMERS, next_root)
-            return
+        let last = (*shard).heap_count
+        (*wait).timer_index = 0
+        (*shard).heap_count = last - 1
+        if index != last { sift(shard, index, timer_at(shard, last)) }
+        else if last == 1 { (*shard).timers = nil[ReactorWait]() }
+    }
+}
+
+// Both boundary pointers move backwards on removal. The active cursor
+// stops at the boundary itself, even when a new tail has since joined.
+pub fn unlink_wait(wait: *mut ReactorWait) {
+    unsafe {
+        let watch = (*wait).watch
+        if builtin.addr(watch) == 0 { return }
+        let prev = (*wait).watch_prev
+        let next = (*wait).watch_next
+        if builtin.addr(prev) == 0 { (*watch).waiters = next }
+        else { (*prev).watch_next = next }
+        if builtin.addr(next) == 0 { (*watch).tail = prev }
+        else { (*next).watch_prev = prev }
+        let last = builtin.addr((*watch).drain_end) == builtin.addr(wait)
+        if builtin.addr((*watch).drain_cursor) == builtin.addr(wait) {
+            (*watch).drain_cursor = if last { nil[ReactorWait]() } else { next }
         }
-        let prev = (*wait).timer_prev
-        if builtin.addr(prev) == 0 { return }
-        let sib = (*wait).timer_sibling
-        if builtin.addr((*prev).timer_child) == builtin.addr(wait) {
-            put[*mut ReactorWait](builtin.addr(prev) + REACTOR_WAIT_TIMER_CHILD, sib)
-        } else {
-            put[*mut ReactorWait](builtin.addr(prev) + REACTOR_WAIT_TIMER_SIBLING, sib)
-        }
-        if builtin.addr(sib) != 0 {
-            put[*mut ReactorWait](builtin.addr(sib) + REACTOR_WAIT_TIMER_PREV, prev)
-        }
-        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_CHILD, nil[ReactorWait]())
-        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_SIBLING, nil[ReactorWait]())
-        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
-        if builtin.addr(child) != 0 {
-            let merged = timer_heap_merge_pairs(child)
-            let next_root = timer_heap_link(root, merged)
-            put[*mut ReactorWait](builtin.addr(shard) + SHARD_TIMERS, next_root)
-        }
+        if last { (*watch).drain_end = prev }
+        if builtin.addr((*watch).next_end) == builtin.addr(wait) { (*watch).next_end = prev }
+        if ((*wait).events & 1) != 0 { (*watch).read_count -= 1 }
+        if ((*wait).events & 2) != 0 { (*watch).write_count -= 1 }
+        (*wait).watch = nil[Watch]()
+        (*wait).watch_prev = nil[ReactorWait]()
+        (*wait).watch_next = nil[ReactorWait]()
     }
 }
 
 pub fn complete(wait: *mut ReactorWait, result: i32, wakes: *mut *mut ReactorWait) {
     unsafe {
-        if has_timer(wait) { remove_timer(wait) }
         let watch = (*wait).watch
-        if builtin.addr(watch) != 0 {
-            let mut cursor = (*watch).waiters
-            let mut previous = nil[ReactorWait]()
-            while builtin.addr(cursor) != builtin.addr(wait) {
-                previous = cursor
-                cursor = (*cursor).watch_next
-            }
-            if builtin.addr(previous) != 0 { put[*mut ReactorWait](builtin.addr(previous) + REACTOR_WAIT_WATCH_NEXT, (*wait).watch_next) }
-            else { put[*mut ReactorWait](builtin.addr(watch) + WATCH_WAITERS, (*wait).watch_next) }
-            put[*mut Watch](builtin.addr(wait) + REACTOR_WAIT_WATCH, nil[Watch]())
-        }
-        put[i32](builtin.addr(wait) + REACTOR_WAIT_RESULT, result)
+        let status = if builtin.addr(watch) != 0 && (*watch).closing { (*watch).pending_status } else { result }
+        if has_timer(wait) { remove_timer(wait) }
+        unlink_wait(wait)
+        observe_wait(wait, false, status)
+        put[i32](builtin.addr(wait) + REACTOR_WAIT_RESULT, status)
+        // The synchronous shard driver observes detachment under the gate.
+        // Its stack record must never outlive that observation in a batch.
+        if (*wait).waker.target == 0 && (*wait).timer == 0 && (*wait).callback == 0 { return }
         put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_WAKE_NEXT, *wakes)
         *wakes = wait
     }
@@ -562,7 +631,91 @@ pub fn remove_change(shard: *mut Shard, watch: *mut Watch) {
     }
 }
 
-fn drop_watch(shard: *mut Shard, watch: *mut Watch) {
+fn queue_drain(shard: *mut Shard, watch: *mut Watch) {
+    unsafe {
+        let tail = (*shard).drain_tail
+        (*watch).drain_prev = tail
+        (*watch).drain_next = nil[Watch]()
+        (*watch).drain_queued = true
+        if builtin.addr(tail) == 0 { (*shard).drain_head = watch }
+        else { (*tail).drain_next = watch }
+        (*shard).drain_tail = watch
+    }
+}
+
+fn remove_drain(shard: *mut Shard, watch: *mut Watch) {
+    unsafe {
+        if !(*watch).drain_queued { return }
+        let prev = (*watch).drain_prev
+        let next = (*watch).drain_next
+        if builtin.addr(prev) == 0 { (*shard).drain_head = next }
+        else { (*prev).drain_next = next }
+        if builtin.addr(next) == 0 { (*shard).drain_tail = prev }
+        else { (*next).drain_prev = prev }
+        (*watch).drain_queued = false
+    }
+}
+
+fn start_drain(shard: *mut Shard, watch: *mut Watch, end: *mut ReactorWait, events: u32, status: i32) {
+    unsafe {
+        (*watch).drain_cursor = if builtin.addr(end) == 0 { nil[ReactorWait]() } else { (*watch).waiters }
+        (*watch).drain_end = end
+        (*watch).pending_events = events
+        (*watch).pending_status = status
+        (*watch).matched = false
+        queue_drain(shard, watch)
+    }
+}
+
+pub fn service_drain(shard: *mut Shard, wakes: *mut *mut ReactorWait) {
+    unsafe {
+        let watch = (*shard).drain_head
+        if builtin.addr(watch) == 0 || (*shard).drained { return }
+        (*shard).drained = true
+        remove_drain(shard, watch)
+        let start = keel_monotonic_now_ns()
+        let mut output = wakes
+        let mut visits = 0
+        while builtin.addr((*watch).drain_cursor) != 0 {
+            let wait = (*watch).drain_cursor
+            let last = builtin.addr(wait) == builtin.addr((*watch).drain_end)
+            if !(*watch).closing {
+                (*watch).drain_cursor = if last { nil[ReactorWait]() } else { (*wait).watch_next }
+            }
+            visits += 1
+            if (*watch).closing || ((*wait).events & (*watch).pending_events) != 0 {
+                (*watch).matched = true
+                complete(wait, (*watch).pending_status, output)
+                // Older parked readers must wake before newer close callbacks.
+                if (*watch).closing && builtin.addr(*output) == builtin.addr(wait) {
+                    output = at[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_WAKE_NEXT)
+                }
+            }
+            if visits == 32 || keel_monotonic_now_ns() - start >= 10000 { break }
+        }
+        if builtin.addr((*watch).drain_cursor) != 0 {
+            queue_drain(shard, watch)
+            return
+        }
+        if (*watch).closing {
+            free(builtin.addr(watch))
+            return
+        }
+        (*watch).drain_end = nil[ReactorWait]()
+        if !(*watch).matched && (*watch).pending_status == IO_OK {
+            (*watch).ready = (*watch).ready | (*watch).pending_events
+        }
+        if (*watch).next_events != 0 {
+            start_drain(shard, watch, (*watch).next_end, (*watch).next_events, IO_OK)
+            (*watch).next_events = 0
+            (*watch).next_end = nil[ReactorWait]()
+        } else { refresh(shard, watch) }
+    }
+}
+
+// Retire both lookup keys and the remote owner link before the fd can
+// be reused. Only the drain queue and remaining waiters keep the watch.
+pub fn fail_watch(shard: *mut Shard, watch: *mut Watch, status: i32) {
     unsafe {
         let handles = at[i64](builtin.addr(shard))
         if (*shard).kind == KQUEUE {
@@ -573,32 +726,34 @@ fn drop_watch(shard: *mut Shard, watch: *mut Watch) {
         } else if (*watch).registered {
             let _ = kova_pal_poll_ctl(handles, (*watch).fd, (*watch).generation, 0, 1)
         }
+        remove_drain(shard, watch)
+        kova_tpc_watch_unlink(builtin.addr(watch) + WATCH_OWNER_LINK)
         unlink_watch(shard, watch)
         put[usize](builtin.addr(shard) + SHARD_COUNT, (*shard).count - 1)
-        free(builtin.addr(watch))
+        if builtin.addr((*watch).waiters) == 0 {
+            free(builtin.addr(watch))
+            return
+        }
+        (*watch).closing = true
+        (*watch).next_end = nil[ReactorWait]()
+        (*watch).next_events = 0
+        start_drain(shard, watch, (*watch).tail, 0, status)
+        // Defer the new terminal drain until the next turn.
+        (*shard).drained = true
+        if !(*shard).stopping { signal(shard) }
     }
-}
-
-pub fn fail_watch(shard: *mut Shard, watch: *mut Watch, status: i32, wakes: *mut *mut ReactorWait) {
-    unsafe {
-        while builtin.addr((*watch).waiters) != 0 { complete((*watch).waiters, status, wakes) }
-    }
-    drop_watch(shard, watch)
 }
 
 pub fn watch_events(watch: *mut Watch) -> u32 {
     unsafe {
-        let mut events: u32 = 0
-        let mut wait = (*watch).waiters
-        while builtin.addr(wait) != 0 {
-            events = events | (*wait).events
-            wait = (*wait).watch_next
-        }
-        return events
+        let read: u32 = if (*watch).read_count != 0 { 1 } else { 0 }
+        let write: u32 = if (*watch).write_count != 0 { 2 } else { 0 }
+        return read | write
     }
 }
 
-pub fn refresh(shard: *mut Shard, watch: *mut Watch, wakes: *mut *mut ReactorWait) {
+pub fn refresh(shard: *mut Shard, watch: *mut Watch) {
+    if unsafe { (*watch).drain_queued } { return }
     let events = watch_events(watch)
     unsafe {
         let handles = at[i64](builtin.addr(shard))
@@ -611,7 +766,7 @@ pub fn refresh(shard: *mut Shard, watch: *mut Watch, wakes: *mut *mut ReactorWai
                     put[u32](builtin.addr(watch) + WATCH_INSTALLED, (*watch).installed | arm)
                     put[u32](builtin.addr(watch) + WATCH_EVENTS, (*watch).events | arm)
                 } else {
-                    fail_watch(shard, watch, status, wakes)
+                    fail_watch(shard, watch, status)
                 }
             } else {
                 queue_change(shard, watch)
@@ -630,7 +785,7 @@ pub fn refresh(shard: *mut Shard, watch: *mut Watch, wakes: *mut *mut ReactorWai
             put[bool](builtin.addr(watch) + WATCH_REGISTERED, true)
             put[bool](builtin.addr(watch) + WATCH_ARMED, true)
         } else {
-            fail_watch(shard, watch, status, wakes)
+            fail_watch(shard, watch, status)
         }
     }
 }
@@ -640,38 +795,55 @@ pub fn dispatch_ready(shard: *mut Shard, generation: usize, events: u32, status:
     let watch = find_generation(shard, generation)
     if builtin.addr(watch) == 0 { return }
     unsafe {
+        if status != IO_OK {
+            fail_watch(shard, watch, status)
+            return
+        }
         if (*shard).kind == KQUEUE {
-            if status != IO_OK {
-                fail_watch(shard, watch, status, wakes)
-                return
-            }
             put[u32](builtin.addr(watch) + WATCH_EVENTS, (*watch).events & ~events)
         } else {
             put[bool](builtin.addr(watch) + WATCH_ARMED, false)
         }
-        let mut matched = false
-        let mut wait = (*watch).waiters
-        while builtin.addr(wait) != 0 {
-            let next = (*wait).watch_next
-            if ((*wait).events & events) != 0 {
-                complete(wait, status, wakes)
-                matched = true
-            }
-            wait = next
+        if (*watch).drain_queued {
+            (*watch).next_events = (*watch).next_events | events
+            (*watch).next_end = (*watch).tail
+        } else {
+            start_drain(shard, watch, (*watch).tail, events, status)
         }
-        if !matched && status == IO_OK { put[u32](builtin.addr(watch) + WATCH_READY, (*watch).ready | events) }
-        refresh(shard, watch, wakes)
+        service_drain(shard, wakes)
     }
 }
 
+// One slice per turn, after the poll and before dispatch. A due suffix
+// freezes its cutoff across slices so replenished timers cannot starve
+// queued readiness or close delivery.
 pub fn expire(shard: *mut Shard, now: u64, wakes: *mut *mut ReactorWait) {
+    let mut count = 0
     unsafe {
-        while builtin.addr((*shard).timers) != 0 && (*(*shard).timers).deadline <= now {
+        let cutoff = if (*shard).more_due { (*shard).expire_cutoff } else { now }
+        (*shard).expire_cutoff = cutoff
+        (*shard).more_due = false
+        while builtin.addr((*shard).timers) != 0 {
             let wait = (*shard).timers
+            if (*wait).deadline > cutoff { break }
+            if count == 32 || (count != 0 && keel_monotonic_now_ns() - now >= 10000) {
+                (*shard).more_due = true
+                (*shard).drained = true
+                return
+            }
             let watch = (*wait).watch
-            complete(wait, (*wait).timer_result, wakes)
-            if builtin.addr(watch) != 0 { refresh(shard, watch, wakes) }
+            if builtin.addr(watch) != 0 && (*watch).closing {
+                // Only retire the heap link. The close drain owns the
+                // waiter, terminal status and callback order.
+                remove_timer(wait)
+            } else {
+                complete(wait, (*wait).timer_result, wakes)
+                if builtin.addr(watch) != 0 { refresh(shard, watch) }
+            }
+            count += 1
         }
+        (*shard).expire_cutoff = 0
+        service_drain(shard, wakes)
     }
 }
 
@@ -679,14 +851,14 @@ pub fn fd_bucket(shard: *mut Shard, i: usize) -> *mut Watch {
     unsafe { return *at[*mut Watch]((*shard).by_fd + i * builtin.size_of[usize]() as usize) }
 }
 
-pub fn fail_all_watches(shard: *mut Shard, wakes: *mut *mut ReactorWait) {
+pub fn fail_all_watches(shard: *mut Shard) {
     unsafe {
         let mut bucket: usize = 0
         while bucket < (*shard).buckets {
             let mut watch = fd_bucket(shard, bucket)
             while builtin.addr(watch) != 0 {
                 let next = (*watch).fd_next
-                fail_watch(shard, watch, IO_CLOSED, wakes)
+                fail_watch(shard, watch, IO_CLOSED)
                 watch = next
             }
             bucket += 1
@@ -698,9 +870,11 @@ pub fn admit(shard: *mut Shard, fd: i64, wait: *mut ReactorWait, wakes: *mut *mu
     unsafe {
         let mut watch = find_fd(shard, fd)
         if builtin.addr(watch) == 0 {
+            let max_usize = builtin.lossy_to[usize](INFINITE)
             let buckets = (*shard).buckets
-            if (*shard).generation == builtin.lossy_to[usize](INFINITE) ||
-                ((*shard).count >= buckets * 2 && !rehash(shard, buckets * 2)) {
+            if (*shard).generation == max_usize || (*shard).count == max_usize ||
+                (buckets > 0 && (*shard).count / 2 >= buckets &&
+                 (buckets > max_usize / 2 || !rehash(shard, buckets * 2))) {
                 complete(wait, IO_OTHER, wakes)
                 return
             }
@@ -713,17 +887,30 @@ pub fn admit(shard: *mut Shard, fd: i64, wait: *mut ReactorWait, wakes: *mut *mu
             put[usize](builtin.addr(watch) + WATCH_GENERATION, (*shard).generation)
             put[i64](builtin.addr(watch) + WATCH_FD, fd)
             link_watch(shard, watch)
+            kova_tpc_watch_link(builtin.addr(watch) + WATCH_OWNER_LINK, shard, (*shard).gate, fd)
             put[usize](builtin.addr(shard) + SHARD_COUNT, (*shard).count + 1)
         }
-        put[*mut Watch](builtin.addr(wait) + REACTOR_WAIT_WATCH, watch)
-        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_WATCH_NEXT, (*watch).waiters)
-        put[*mut ReactorWait](builtin.addr(watch) + WATCH_WAITERS, wait)
+        let tail = (*watch).tail
+        (*wait).watch = watch
+        (*wait).watch_prev = tail
+        (*wait).watch_next = nil[ReactorWait]()
+        if builtin.addr(tail) == 0 { (*watch).waiters = wait }
+        else { (*tail).watch_next = wait }
+        (*watch).tail = wait
+        if ((*wait).events & 1) != 0 { (*watch).read_count += 1 }
+        if ((*wait).events & 2) != 0 { (*watch).write_count += 1 }
+        observe_wait(wait, true, 0)
         if ((*watch).ready & (*wait).events) != 0 {
             put[u32](builtin.addr(watch) + WATCH_READY, (*watch).ready & ~(*wait).events)
             complete(wait, IO_OK, wakes)
         } else {
-            if (*wait).deadline != 0 { add_timer(shard, wait) }
-            refresh(shard, watch, wakes)
+            if (*wait).deadline != 0 && !add_timer(shard, wait) { complete(wait, IO_OTHER, wakes) }
+            refresh(shard, watch)
+            // A failed poll_ctl rejects the triggering admission inline.
+            // Only previously accepted registrations need deferred delivery.
+            if builtin.addr((*wait).watch) != 0 && (*watch).closing {
+                complete(wait, (*watch).pending_status, wakes)
+            }
         }
     }
 }
@@ -745,7 +932,9 @@ pub fn finish_closes(shard: *mut Shard) {
         while builtin.addr((*shard).pending_closes) != 0 {
             let wait = (*shard).pending_closes
             put[*mut CloseWait](builtin.addr(shard) + SHARD_PENDING_CLOSES, (*wait).next)
-            put[i32](builtin.addr(wait) + CLOSE_WAIT_RESULT, kova_pal_socket_close((*wait).fd))
+            if !(*wait).retire_only {
+                put[i32](builtin.addr(wait) + CLOSE_WAIT_RESULT, kova_pal_socket_close((*wait).fd))
+            }
             put[bool](builtin.addr(wait) + CLOSE_WAIT_DONE, true)
         }
         keel_os_cond_broadcast((*shard).close_done)

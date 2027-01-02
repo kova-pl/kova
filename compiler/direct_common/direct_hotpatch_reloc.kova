@@ -1,11 +1,16 @@
 //! Relocate the typed object into a target reservation. No native code runs here.
 package stage1.direct_common.direct_hotpatch_reloc
 
-import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymKind, ObjUnit}
+import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymKind, ObjUnit, obj_align_up_checked}
 import stage1.direct_common.direct_types.{DirectError, align_up, u32_to_i64}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
+import stage1.v2.backend.reloc_planner.{
+    ARM64_ISLAND_BR_X16, ARM64_ISLAND_BYTES, ARM64_ISLAND_LDR_X16_8, PAGE_SIZE_16K, PAGE_SIZE_4K,
+    check_arm64_adrp_range, check_arm64_b26_range,
+}
+import stage1.v2.verify_cores.ag2_reloc_bounds.{arm64_page_off12_fits, patch_fits}
 
 pub struct SlabLayout {
     pub ro: i64,
@@ -14,17 +19,19 @@ pub struct SlabLayout {
 }
 
 pub fn slab_layout(unit: ObjUnit, page: i64) -> Result[SlabLayout, DirectError] {
-    if (page != 4096 && page != 16384) || unit.text.len() == 0 || unit.text.len() % 4 != 0 {
+    if (page != builtin.bitcast[i64](PAGE_SIZE_4K) && page != builtin.bitcast[i64](PAGE_SIZE_16K)) ||
+        unit.text.len() == 0 || unit.text.len() % 4 != 0 {
         return Err(DirectError.Encode("invalid slab alignment"))
     }
     // Reserve the worst case before the target chooses an address.
-    let mut end = align_up(unit.text.len(), 8)
+    let mut end = obj_align_up_checked(unit.text.len(), 8)?
+    let island_sz = builtin.bitcast[i64](ARM64_ISLAND_BYTES)
     for i in 0..unit.text_relocs.len() {
-        if unit.text_relocs.index_get(i).kind == ObjRelocKind.Arm64Branch26 { end += 16 }
+        if unit.text_relocs.index_get(i).kind == ObjRelocKind.Arm64Branch26 { end += island_sz }
     }
-    let ro = align_up(end, page)
-    let data = align_up(ro + unit.rodata.len(), page)
-    let size = align_up(data + unit.data.len(), page)
+    let ro = obj_align_up_checked(end, page)?
+    let data = obj_align_up_checked(ro + unit.rodata.len(), page)?
+    let size = obj_align_up_checked(data + unit.data.len(), page)?
     if size > 67108864 { return Err(DirectError.Encode("slab budget exceeded")) }
     return Ok(SlabLayout { ro: ro, data: data, size: size })
 }
@@ -61,7 +68,9 @@ fn fix_section(unit: ObjUnit, relocs: DomainVec[ObjRelocEntry], image: DomainByt
         let r = relocs.index_get(i)
         let absolute = r.kind == ObjRelocKind.Abs64
         let width: i64 = if absolute { 8 } else { 4 }
-        if r.offset < 0 || r.offset > len - width || (!absolute && (start != 0 || r.offset % 4 != 0)) {
+        if r.offset < 0 || len < 0 ||
+            !patch_fits(builtin.bitcast[u64](len), builtin.bitcast[u64](r.offset), builtin.bitcast[u64](width)) ||
+            (!absolute && (start != 0 || r.offset % 4 != 0)) {
             return Err(DirectError.Encode("invalid slab relocation"))
         }
         let sym = unit.syms.get(u32_to_i64(r.sym_id)) ?? { return Err(DirectError.Encode("invalid symbol index")) }
@@ -87,28 +96,42 @@ fn fix_section(unit: ObjUnit, relocs: DomainVec[ObjRelocEntry], image: DomainByt
         let mut patched: u32 = 0
         match r.kind {
             ObjRelocKind.Arm64Branch26 => {
+                let pc_u = builtin.bitcast[u64](pc)
+                let target_u = builtin.bitcast[u64](target)
+                let in_range = check_arm64_b26_range(pc_u, target_u) catch {
+                    return Err(DirectError.Encode("unaligned branch"))
+                }
                 let mut delta = target - pc
-                if delta % 4 != 0 { return Err(DirectError.Encode("unaligned branch")) }
-                if delta >= 134217728 || delta <= -134217728 {
+                if !in_range {
                     // LDR X16, #8 / BR X16 / .quad target. BL already set LR.
-                    hp_store(image, island, 0xd61f020058000050, 8)?
-                    hp_store(image, island + 8, builtin.bitcast[u64](target), 8)?
+                    let stub_pair = builtin.to[u64](ARM64_ISLAND_LDR_X16_8) |
+                        (builtin.to[u64](ARM64_ISLAND_BR_X16) << 32)
+                    hp_store(image, island, stub_pair, 8)?
+                    hp_store(image, island + 8, target_u, 8)?
                     delta = island - at
-                    island += 16
+                    island += builtin.bitcast[i64](ARM64_ISLAND_BYTES)
                 }
                 patched = (word & 0xfc000000) | (builtin.lossy_to[u32](delta / 4) & 0x03ffffff)
             },
             ObjRelocKind.Arm64Page21 => {
-                // ADRP always uses architectural 4 KiB pages.
+                // ADRP always uses architectural 4 KiB pages (Z3-proved via reloc_planner -> ag2_reloc_bounds).
+                if !check_arm64_adrp_range(builtin.bitcast[u64](pc), builtin.bitcast[u64](target)) {
+                    return Err(DirectError.Encode("ADRP out of range"))
+                }
                 let pages = target / 4096 - pc / 4096
-                if pages < -1048576 || pages >= 1048576 { return Err(DirectError.Encode("ADRP out of range")) }
                 let imm = builtin.lossy_to[u32](pages) & 0x1fffff
                 patched = (word & 0x9f00001f) | ((imm & 3) << 29) | ((imm >> 2) << 5)
             },
             ObjRelocKind.Arm64PageOff12 => {
-                let scale: u32 = if (word & 0x3b000000) == 0x39000000 { word >> 30 } else { 0 }
+                // Unsigned-offset LDR/STR: GP & SIMD B/H/S/D scale by size (bits [31:30]);
+                // 128-bit SIMD Qt (size=00, V=1 bit 26, opc[1]=1 bit 23) scales by 16 (shift 4).
+                let scale: u32 = if (word & 0x3b000000) == 0x39000000 {
+                    if (word & 0x04800000) == 0x04800000 && (word >> 30) == 0 { 4 } else { word >> 30 }
+                } else { 0 }
+                if !arm64_page_off12_fits(builtin.bitcast[u64](target), builtin.to[u64](scale)) {
+                    return Err(DirectError.Encode("unaligned page offset"))
+                }
                 let low = builtin.lossy_to[u32](target) & 4095
-                if ((low >> scale) << scale) != low { return Err(DirectError.Encode("unaligned page offset")) }
                 patched = (word & 0xffc003ff) | ((low >> scale) << 10)
             },
             _ => { return Err(DirectError.Encode("unsupported slab relocation")) },
@@ -124,7 +147,7 @@ pub fn relocate_slab(unit: ObjUnit, page: i64, base: i64,
     if base <= 0 || base % page != 0 || base > 0x7fffffffffffffff - l.size {
         return Err(DirectError.Encode("invalid reservation base"))
     }
-    let out = DomainBytes.try_with_capacity(l.size) catch { return Err(DirectError.Encode("oom slab")) }
+    let out = DomainBytes.owned_with_capacity(l.size) catch { return Err(DirectError.Encode("oom slab")) }
     append_section(out, unit.text, l.ro) catch e { out.drop(); return Err(e) }
     append_section(out, unit.rodata, l.data) catch e { out.drop(); return Err(e) }
     append_section(out, unit.data, l.size) catch e { out.drop(); return Err(e) }

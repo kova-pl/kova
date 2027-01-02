@@ -1,0 +1,543 @@
+//! SW3 Test 3: Complete SDD-06 §5.7 `KRJ2` protocol + UTF-8 `cwd` round-trip,
+//! Clean Runner lifecycle + zero contamination, and Transactional `KHP2` rev-3
+//! with atomic acquire-pin generation publication, deferred reclamation,
+//! staging-overwrite rejection, unacked journal retention, and ACK-loss recovery
+//! across 1,000 simulated patch generations.
+package main
+
+import std.collections.{Vec}
+import std.sync.atomic.{SyncMemoryOrder}
+import v2_jit.ctj2_types.{digest256_from_byte, digest256_eq}
+import v2_jit.runner_krj2.{
+    KRJ2_VERSION_MAJOR,
+    KRJ2_OP_HELLO,
+    KRJ2_OP_PREPARE,
+    KRJ2_OP_NEED_GRAPH,
+    KRJ2_OP_GRAPH_CHUNK,
+    KRJ2_OP_PREPARED,
+    KRJ2_OP_EXEC_COMMIT,
+    KRJ2_OP_STARTED,
+    KRJ2_OP_OUTPUT,
+    KRJ2_OP_TEST_EVENT,
+    KRJ2_OP_EXIT,
+    KRJ2_OP_CANCEL,
+    KRJ2_OP_SHUTDOWN,
+    KRJ2_OP_STATS,
+    KRJ2_FLAG_FINAL,
+    Krj2Header,
+    Krj2Hello,
+    Krj2GraphRef,
+    Krj2Prepare,
+    Krj2GraphChunk,
+    Krj2Prepared,
+    Krj2ExecCommit,
+    Krj2Started,
+    Krj2Output,
+    Krj2TestEvent,
+    Krj2ExitStatus,
+    Krj2Cancel,
+    Krj2Shutdown,
+    Krj2Stats,
+    RunnerState,
+    CleanRunnerPool,
+    krj2_encode_frame,
+    krj2_decode_frame,
+    krj2_encode_hello,
+    krj2_decode_hello,
+    krj2_encode_prepare,
+    krj2_decode_prepare,
+    krj2_encode_need_graph,
+    krj2_decode_need_graph,
+    krj2_encode_graph_chunk,
+    krj2_decode_graph_chunk,
+    krj2_encode_prepared,
+    krj2_decode_prepared,
+    krj2_encode_exec_commit,
+    krj2_decode_exec_commit,
+    krj2_encode_started,
+    krj2_decode_started,
+    krj2_encode_output,
+    krj2_decode_output,
+    krj2_encode_test_event,
+    krj2_decode_test_event,
+    krj2_encode_exit_status,
+    krj2_decode_exit_status,
+    krj2_encode_cancel,
+    krj2_decode_cancel,
+    krj2_encode_shutdown,
+    krj2_decode_shutdown,
+    krj2_encode_stats,
+    krj2_decode_stats,
+    runner_state_id,
+}
+import v2_jit.khp2.{
+    KHP2_OP_COMMIT_BATCH,
+    KHP2_REVISION,
+    KHP2_SLOT_UPDATE_BYTES,
+    KHP2_JOURNAL_MAX_ENTRIES,
+    KHP2_MAX_HAZARD_SLOTS,
+    KHP2_MAX_GENERATIONS,
+    KHP2_MAX_PIN_TOKEN,
+    Khp2Error,
+    PatchState,
+    ReaderPin,
+    Khp2SlotUpdate,
+    Khp2CommitBatch,
+    Khp2TxUpdate,
+    Khp2HostEngine,
+    patch_state_code,
+    khp2_encode_request,
+    khp2_decode_request,
+    khp2_encode_slot_update,
+    khp2_decode_slot_update,
+    khp2_encode_commit_batch,
+    khp2_decode_commit_batch,
+}
+
+fn make_krj2_hdr(op: u8, seq: u32, gen: u64, req_id: u64) -> Krj2Header {
+    return Krj2Header {
+        major: KRJ2_VERSION_MAJOR,
+        opcode: op,
+        flags: KRJ2_FLAG_FINAL,
+        payload_len: 0,
+        sequence: seq,
+        session_id: 9001,
+        generation: gen,
+        request_id: req_id,
+    }
+}
+
+fn test_krj2_sdd06_5_7_registry_and_cwd_round_trip() -> void {
+    // Verify exact SDD-06 §5.7 opcode IDs.
+    assert_eq(KRJ2_OP_HELLO, 0x01)
+    assert_eq(KRJ2_OP_PREPARE, 0x02)
+    assert_eq(KRJ2_OP_NEED_GRAPH, 0x03)
+    assert_eq(KRJ2_OP_GRAPH_CHUNK, 0x04)
+    assert_eq(KRJ2_OP_PREPARED, 0x05)
+    assert_eq(KRJ2_OP_EXEC_COMMIT, 0x06)
+    assert_eq(KRJ2_OP_STARTED, 0x07)
+    assert_eq(KRJ2_OP_OUTPUT, 0x08)
+    assert_eq(KRJ2_OP_TEST_EVENT, 0x09)
+    assert_eq(KRJ2_OP_EXIT, 0x0A)
+    assert_eq(KRJ2_OP_CANCEL, 0x0B)
+    assert_eq(KRJ2_OP_SHUTDOWN, 0x0C)
+    assert_eq(KRJ2_OP_STATS, 0x0D)
+
+    // 0x01 HELLO
+    let mut nonce: [16]u8 = [0; 16]
+    nonce[0] = 0x55
+    nonce[15] = 0xAA
+    let hb = krj2_encode_hello(Krj2Hello {
+        nonce: nonce,
+        build: digest256_from_byte(1),
+        runtime: digest256_from_byte(2),
+        target: digest256_from_byte(3),
+        features: 0x1F,
+    })
+    let hf = krj2_encode_frame(make_krj2_hdr(KRJ2_OP_HELLO, 1, 1, 0), hb) catch { assert_msg(false, "enc HELLO"); return }
+    let hdec = krj2_decode_hello((krj2_decode_frame(hf) catch { assert_msg(false, "dec HELLO frame"); return }).payload) catch { assert_msg(false, "dec HELLO"); return }
+    assert_eq(hdec.nonce[0], 0x55)
+    assert_eq(hdec.features, 0x1F)
+
+    // 0x02 PREPARE
+    let mut graphs = Vec[Krj2GraphRef].new()
+    graphs.push(Krj2GraphRef { cgu_key: digest256_from_byte(4), graph_digest: digest256_from_byte(5), bytes: 4096, flags: 1 })
+    let pb = krj2_encode_prepare(Krj2Prepare { plan: digest256_from_byte(6), runtime: digest256_from_byte(2), mode: 1, graphs: graphs })
+    let pdec = krj2_decode_prepare(pb) catch { assert_msg(false, "dec PREPARE"); return }
+    assert_eq(pdec.graphs.len(), 1)
+    assert_eq(pdec.graphs[0].bytes, 4096)
+
+    // 0x03 NEED_GRAPH
+    let mut needs = Vec[[32]u8].new()
+    needs.push(digest256_from_byte(5))
+    let ndec = krj2_decode_need_graph(krj2_encode_need_graph(needs)) catch { assert_msg(false, "dec NEED_GRAPH"); return }
+    assert_eq(ndec.len(), 1)
+    assert(digest256_eq(ndec[0], digest256_from_byte(5)))
+
+    // 0x04 GRAPH_CHUNK
+    let mut chunk = Vec[u8].new()
+    chunk.push(0x4B); chunk.push(0x41); chunk.push(0x47); chunk.push(0x32)
+    let gcb = krj2_encode_graph_chunk(Krj2GraphChunk {
+        graph_digest: digest256_from_byte(5),
+        total_bytes: 4,
+        chunk_offset: 0,
+        chunk_bytes: chunk,
+    })
+    let gcf = krj2_encode_frame(make_krj2_hdr(KRJ2_OP_GRAPH_CHUNK, 2, 10, 1), gcb) catch { assert_msg(false, "enc GRAPH_CHUNK"); return }
+    let gcdec = krj2_decode_graph_chunk((krj2_decode_frame(gcf) catch { assert_msg(false, "dec GC frame"); return }).payload) catch { assert_msg(false, "dec GC"); return }
+    assert_eq(gcdec.total_bytes, 4)
+    assert_eq(gcdec.chunk_bytes[0], 0x4B)
+
+    // Corrupt checksum rejected
+    let mut bad = Vec[u8].new()
+    for i in 0..gcf.len() { bad.push(gcf[i]) }
+    bad.set(gcf.len() - 1, bad[gcf.len() - 1] ^ 0xFF)
+    assert(krj2_decode_frame(bad).is_err())
+
+    // 0x05 PREPARED
+    let prd = krj2_decode_prepared(krj2_encode_prepared(Krj2Prepared { status: 0, plan: digest256_from_byte(6), rx_bytes: 8192, rw_bytes: 4096 })) catch { assert_msg(false, "dec PREPARED"); return }
+    assert_eq(prd.rx_bytes, 8192)
+
+    // 0x06 EXEC_COMMIT — Finding #5 regression: MUST decode non-empty UTF-8 `cwd`!
+    let expected_cwd = "/private/tmp/kova-workspace/proj_café"
+    let mut arg_bytes = Vec[u8].new()
+    arg_bytes.push(0x2D); arg_bytes.push(0x76) // "-v"
+    let ecb = krj2_encode_exec_commit(Krj2ExecCommit {
+        request_id: 77,
+        mode: 1,
+        entry_symbol: digest256_from_byte(9),
+        seed: 42,
+        timeout_ms: 5000,
+        cwd: expected_cwd,
+        args_bytes: arg_bytes,
+    }) catch { assert_msg(false, "enc EXEC_COMMIT"); return }
+    let ecf = krj2_encode_frame(make_krj2_hdr(KRJ2_OP_EXEC_COMMIT, 3, 10, 77), ecb) catch { assert_msg(false, "enc EXEC_COMMIT frame"); return }
+    let ecdf = krj2_decode_frame(ecf) catch { assert_msg(false, "dec EXEC_COMMIT frame"); return }
+    assert_eq(ecdf.header.opcode, 0x06)
+    let ecdec = krj2_decode_exec_commit(ecdf.payload) catch { assert_msg(false, "dec EXEC_COMMIT"); return }
+    assert_eq(ecdec.request_id, 77)
+    assert_eq(ecdec.mode, 1)
+    assert_eq(ecdec.seed, 42)
+    assert_msg(ecdec.cwd == expected_cwd, "KRJ2 EXEC_COMMIT must decode non-empty UTF-8 cwd verbatim")
+    assert_eq(ecdec.args_bytes.len(), 2)
+
+    // Malformed UTF-8 in cwd MUST be rejected!
+    let mut bad_utf8 = Vec[u8].new()
+    for i in 0..ecb.len() { bad_utf8.push(ecb[i]) }
+    bad_utf8.set(60, 0xFF)
+    assert_msg(krj2_decode_exec_commit(bad_utf8).is_err(), "malformed UTF-8 cwd must be rejected")
+
+    // 0x07 STARTED, 0x08 OUTPUT, 0x09 TEST_EVENT, 0x0A EXIT, 0x0B CANCEL, 0x0C SHUTDOWN, 0x0D STATS
+    let stdec = krj2_decode_started(krj2_encode_started(Krj2Started { request_id: 77, generation: 10, entry_ns: 999 })) catch { assert_msg(false, "dec STARTED"); return }
+    assert_eq(stdec.entry_ns, 999)
+
+    let mut obytes = Vec[u8].new(); obytes.push(0x4F); obytes.push(0x4B)
+    let odec = krj2_decode_output(krj2_encode_output(Krj2Output { stream: 1, bytes: obytes })) catch { assert_msg(false, "dec OUTPUT"); return }
+    assert_eq(odec.stream, 1)
+    assert_eq(odec.bytes.len(), 2)
+
+    let tef = krj2_encode_frame(make_krj2_hdr(KRJ2_OP_TEST_EVENT, 4, 10, 77), krj2_encode_test_event(Krj2TestEvent {
+        test_id: digest256_from_byte(4), event: 1, flags: 0, duration_ns: 98765, detail: Vec[u8].new(),
+    })) catch { assert_msg(false, "enc TEST_EVENT"); return }
+    let tedf = krj2_decode_frame(tef) catch { assert_msg(false, "dec TEST_EVENT frame"); return }
+    assert_eq(tedf.header.opcode, 0x09)
+    let tedec = krj2_decode_test_event(tedf.payload) catch { assert_msg(false, "dec TEST_EVENT"); return }
+    assert_eq(tedec.duration_ns, 98765)
+
+    let exf = krj2_encode_frame(make_krj2_hdr(KRJ2_OP_EXIT, 5, 10, 77), krj2_encode_exit_status(Krj2ExitStatus {
+        exit_code: 0, signal: 0, duration_ns: 111111, summary: Vec[u8].new(),
+    })) catch { assert_msg(false, "enc EXIT"); return }
+    let exdf = krj2_decode_frame(exf) catch { assert_msg(false, "dec EXIT frame"); return }
+    assert_eq(exdf.header.opcode, 0x0A)
+    let exdec = krj2_decode_exit_status(exdf.payload) catch { assert_msg(false, "dec EXIT"); return }
+    assert_eq(exdec.duration_ns, 111111)
+
+    let cdec = krj2_decode_cancel(krj2_encode_cancel(Krj2Cancel { reason: 2, grace_ms: 50 })) catch { assert_msg(false, "dec CANCEL"); return }
+    assert_eq(cdec.grace_ms, 50)
+    let shdec = krj2_decode_shutdown(krj2_encode_shutdown(Krj2Shutdown { grace_ms: 25 })) catch { assert_msg(false, "dec SHUTDOWN"); return }
+    assert_eq(shdec.grace_ms, 25)
+    let stsdec = krj2_decode_stats(krj2_encode_stats(Krj2Stats { epoch: 5, rx_bytes: 1024, rw_bytes: 512, state: 3 })) catch { assert_msg(false, "dec STATS"); return }
+    assert_eq(stsdec.epoch, 5)
+}
+
+fn test_clean_runner_lifecycle_and_zero_contamination() -> void {
+    let mut pool = CleanRunnerPool.new()
+
+    let mut g1 = pool.claim_clean_generation() catch { assert_msg(false, "claim g1"); return }
+    assert_eq(g1.generation_id, 1)
+    assert_eq(runner_state_id(g1.state), runner_state_id(RunnerState.Ready))
+    assert(!g1.tainted)
+    assert_eq(g1.global_slot, 0)
+    assert_eq(g1.tls_slot, 0)
+    assert_eq(g1.heap_alloc_count, 0)
+
+    assert(g1.begin_load().is_ok())
+    assert(g1.load_graph().is_ok())
+    assert(g1.commit_run().is_ok())
+    assert_msg(g1.tainted, "generation must be permanently tainted after EXEC_COMMIT")
+
+    g1.global_slot = 0xCAFE
+    g1.tls_slot = 0xBABE
+    g1.heap_alloc_count = 42
+
+    assert(g1.begin_load().is_err())
+    assert(g1.mark_ready().is_err())
+    assert(g1.commit_run().is_err())
+    assert(g1.finish_run(0).is_ok())
+    assert(pool.recycle_and_reap(g1).is_ok())
+    assert_eq(pool.reaped_count, 1)
+    assert_eq(pool.reused_executed_processes, 0)
+
+    let mut g2 = pool.claim_clean_generation() catch { assert_msg(false, "claim g2"); return }
+    assert_eq(g2.generation_id, 2)
+    assert_eq(g2.global_slot, 0)
+    assert_eq(g2.tls_slot, 0)
+    assert_eq(g2.heap_alloc_count, 0)
+    assert(g2.begin_load().is_ok())
+    assert(g2.commit_run().is_ok())
+    assert(g2.finish_run(0).is_ok())
+    assert(pool.recycle_and_reap(g2).is_ok())
+    assert_eq(pool.reaped_count, 2)
+    assert_eq(pool.reused_executed_processes, 0)
+}
+
+fn make_patch_digest(tx: u64) -> [32]u8 {
+    let mut d: [32]u8 = [0; 32]
+    d[0] = builtin.lossy_to[u8](tx & 0xFF)
+    d[1] = builtin.lossy_to[u8]((tx >> 8) & 0xFF)
+    d[2] = builtin.lossy_to[u8]((tx >> 16) & 0xFF)
+    d[3] = 0x5A
+    return d
+}
+
+fn make_uniform_updates(slot_count: i64, ver: u64) -> Vec[Khp2TxUpdate] {
+    let mut updates = Vec[Khp2TxUpdate].with_capacity(slot_count)
+    let mut s: i64 = 0
+    while s < slot_count {
+        updates.push(Khp2TxUpdate { slot_idx: s, new_impl_version: ver })
+        s += 1
+    }
+    return updates
+}
+
+fn test_khp2_staging_overwrite_journal_retention_and_pins() -> void {
+    let slot_count: i64 = 4
+    let mut engine = Khp2HostEngine.new_with_journal_cap(42, 1, slot_count, 3)
+
+    // Finding #2 regression: prevent staging overwrite!
+    let d1 = make_patch_digest(1)
+    let d1_bad = make_patch_digest(999)
+    let d2 = make_patch_digest(2)
+    assert(engine.begin_and_stage(1, 0, d1, make_uniform_updates(slot_count, 1)).is_ok())
+    // Idempotent replay of identical (tx_id=1, d1) succeeds.
+    assert(engine.begin_and_stage(1, 0, d1, make_uniform_updates(slot_count, 1)).is_ok())
+    // Same tx_id=1 with different digest MUST fail with DigestConflict!
+    assert_msg(engine.begin_and_stage(1, 0, d1_bad, make_uniform_updates(slot_count, 1)).is_err(), "must reject digest conflict on staged tx")
+    // Different concurrent tx_id=2 MUST be rejected (StagingBusy) without overwriting tx_id=1!
+    assert_msg(engine.begin_and_stage(2, 0, d2, make_uniform_updates(slot_count, 2)).is_err(), "must reject overwriting staged tx with different tx_id")
+
+    // Terra R4 #2 regression: same-slot, same-generation ABA test BEFORE committing gen 1!
+    let aba_old = engine.root.acquire_pin_in_slot(0) catch { assert_msg(false, "aba old"); return }
+    assert(engine.release_reader_pin(aba_old).is_ok())
+    let aba_new = engine.root.acquire_pin_in_slot(0) catch { assert_msg(false, "aba new"); return }
+    assert_eq(aba_new.gen_idx, aba_old.gen_idx)
+    assert_msg(aba_new.token != aba_old.token, "re-acquired pin must have a unique ownership token")
+    match engine.release_reader_pin(aba_old) {
+        Err(Khp2Error.InvalidPin) => {},
+        _ => assert_msg(false, "stale ReaderPin release MUST return Err(InvalidPin) even on same slot+gen"),
+    }
+    assert_msg(engine.root.is_gen_hazard_protected(aba_new.gen_idx), "stale release must NOT clear new reader's slot")
+    assert(engine.release_reader_pin(aba_new).is_ok())
+
+    // Terra R2 #1 + R3 #1 regression: exclusive dual SeqCst hazard-slot pinning!
+    let pin0 = engine.root.acquire_pin_in_slot(0) catch { assert_msg(false, "pin slot 0"); return }
+    // Attempting to acquire the SAME already-occupied slot 0 MUST fail with SlotBusy!
+    match engine.root.acquire_pin_in_slot(0) {
+        Err(Khp2Error.SlotBusy) => {},
+        _ => assert_msg(false, "occupied hazard slot must return Err(SlotBusy)"),
+    }
+    let pin0_dup = engine.root.acquire_pin_in_slot(1) catch { assert_msg(false, "pin slot 1"); return }
+    assert_eq(pin0.epoch, 0)
+    assert_eq(pin0_dup.epoch, 0)
+    assert_msg(engine.root.is_gen_hazard_protected(pin0.gen_idx), "gen 0 must be hazard-protected")
+    assert_eq(engine.root.read_slot(pin0, 0) catch { 999 }, 0)
+
+    let ep1 = engine.commit_batch(1, 0, d1) catch { assert_msg(false, "commit tx 1"); return }
+    assert_eq(ep1, 1)
+    assert_msg(!engine.root.is_reclaimed(pin0.gen_idx), "old generation must NOT be reclaimed while hazard slots held")
+    assert_msg(engine.root.is_gen_homogeneous(pin0), "pinned reader gen 0 must stay homogeneous")
+    assert_eq(engine.root.read_slot(pin0, 3) catch { 999 }, 0)
+
+    // Releasing only slot 0 must NOT reclaim gen 0 while slot 1 still announces it!
+    assert(engine.release_reader_pin(pin0).is_ok())
+    assert_msg(engine.root.is_gen_hazard_protected(pin0_dup.gen_idx), "gen 0 must remain hazard-protected by slot 1")
+    assert_msg(!engine.root.is_reclaimed(pin0_dup.gen_idx), "gen 0 must NOT reclaim while slot 1 held")
+    // Double-releasing slot 0 MUST fail with InvalidPin!
+    assert_msg(engine.release_reader_pin(pin0).is_err(), "double release must fail")
+
+    // New reader acquires gen 1 atomically (ALL 4 slots at version 1!).
+    let pin1 = engine.acquire_reader_pin() catch { assert_msg(false, "acquire pin1"); return }
+    assert_eq(pin1.epoch, 1)
+    assert_msg(engine.root.is_gen_homogeneous(pin1), "new reader gen 1 must be homogeneous")
+    assert_eq(engine.root.read_slot(pin1, 0) catch { 999 }, 1)
+    assert_eq(engine.root.read_slot(pin1, 3) catch { 999 }, 1)
+
+    // Releasing slot 1 (last hazard slot for gen 0) triggers deferred reclamation!
+    assert(engine.release_reader_pin(pin0_dup).is_ok())
+    assert_msg(!engine.root.is_gen_hazard_protected(pin0_dup.gen_idx), "gen 0 no longer hazard-protected")
+    assert_msg(engine.root.is_reclaimed(pin0.gen_idx), "retired gen 0 should be reclaimed after last hazard slot drains")
+    assert_msg(!engine.root.is_reclaimed(pin1.gen_idx), "active gen 1 must NOT be reclaimed")
+    assert(engine.release_reader_pin(pin1).is_ok())
+
+    // Terra R3 #3 regression: acquire all 64 hazard slots -> 65th returns Err(HazardSlotsFull)!
+    let mut held_pins = Vec[ReaderPin].with_capacity(KHP2_MAX_HAZARD_SLOTS)
+    let mut hs: i64 = 0
+    while hs < KHP2_MAX_HAZARD_SLOTS {
+        let p = engine.acquire_reader_pin() catch { assert_msg(false, "expected free hazard slot"); return }
+        held_pins.push(p)
+        hs += 1
+    }
+    match engine.acquire_reader_pin() {
+        Err(Khp2Error.HazardSlotsFull) => {},
+        _ => assert_msg(false, "65th acquire_pin MUST return Err(HazardSlotsFull)"),
+    }
+    // Release one -> next acquire succeeds immediately!
+    let popped_pin = match held_pins.remove(0) {
+        Some(p) => p,
+        None => { assert_msg(false, "expected popped pin"); return },
+    }
+    assert(engine.release_reader_pin(popped_pin).is_ok())
+    let replacement = engine.acquire_reader_pin() catch { assert_msg(false, "replacement pin failed"); return }
+    assert(engine.release_reader_pin(replacement).is_ok())
+    let mut rp: i64 = 0
+    while rp < held_pins.len() {
+        assert(engine.release_reader_pin(held_pins[rp]).is_ok())
+        rp += 1
+    }
+
+    // Finding #3 regression: journal NEVER evicts unacknowledged entries!
+    // Cap is 3; tx 1 is committed & unacked. Commit tx 2 and tx 3 (both unacked).
+    assert(engine.begin_and_stage(2, 1, d2, make_uniform_updates(slot_count, 2)).is_ok())
+    assert(engine.commit_batch(2, 1, d2).is_ok())
+    let d3 = make_patch_digest(3)
+    assert(engine.begin_and_stage(3, 2, d3, make_uniform_updates(slot_count, 3)).is_ok())
+    assert(engine.commit_batch(3, 2, d3).is_ok())
+
+    // Journal is now full of 3 UNACKED entries -> tx 4 MUST be rejected (backpressure)!
+    let d4 = make_patch_digest(4)
+    assert_msg(engine.begin_and_stage(4, 3, d4, make_uniform_updates(slot_count, 4)).is_err(), "journal full of unacked records MUST reject new tx")
+
+    // STATUS(tx 1) MUST still return Committed (epoch 1)!
+    let (st1, e1) = engine.query_status(1, d1) catch { assert_msg(false, "STATUS tx 1"); return }
+    assert_eq(patch_state_code(st1), patch_state_code(PatchState.Committed))
+    assert_eq(e1, 1)
+
+    // Acknowledge tx 1 -> now tx 4 CAN reserve journal capacity by evicting acked tx 1!
+    assert(engine.ack_tx(1, d1).is_ok())
+    assert(engine.begin_and_stage(4, 3, d4, make_uniform_updates(slot_count, 4)).is_ok())
+    assert_eq(engine.commit_batch(4, 3, d4) catch { 0 }, 4)
+}
+
+fn test_khp2_wire_and_1000_patch_generations() -> void {
+    let cb = Khp2CommitBatch {
+        tx_id: 1,
+        expected_epoch: 0,
+        next_plan: digest256_from_byte(7),
+        batch_digest: make_patch_digest(1),
+    }
+    let cbb = khp2_encode_commit_batch(cb)
+    assert_eq(cbb.len(), 80)
+    let cbd = khp2_decode_commit_batch(cbb) catch { assert_msg(false, "decode commit_batch"); return }
+    assert_eq(cbd.tx_id, 1)
+
+    let req = khp2_encode_request(KHP2_OP_COMMIT_BATCH, cbb) catch { assert_msg(false, "enc KHP2"); return }
+    let (hdr, _payload) = khp2_decode_request(req) catch { assert_msg(false, "dec KHP2"); return }
+    assert_eq(hdr.revision, KHP2_REVISION)
+    assert_eq(hdr.opcode, KHP2_OP_COMMIT_BATCH)
+
+    let mut legacy = Vec[u8].new()
+    for i in 0..req.len() { legacy.push(req[i]) }
+    legacy.set(6, 0); legacy.set(7, 0)
+    assert_msg(khp2_decode_request(legacy).is_err(), "legacy KHP2 revision 0 must be rejected")
+
+    let mut sub = Vec[u8].new()
+    khp2_encode_slot_update(sub, Khp2SlotUpdate {
+        slot_id: 12,
+        flags: 1,
+        graph_digest: digest256_from_byte(11),
+        entry_symbol: digest256_from_byte(12),
+        abi_digest: digest256_from_byte(13),
+    })
+    assert_eq(sub.len(), KHP2_SLOT_UPDATE_BYTES)
+    let su = khp2_decode_slot_update(sub, 0) catch { assert_msg(false, "dec SlotUpdate"); return }
+    assert_eq(su.slot_id, 12)
+
+    // 1,000 simulated patch generations with atomic pins, ACKs, rollbacks & recovery
+    let slot_count: i64 = 4
+    let mut engine = Khp2HostEngine.new(42, 1, slot_count)
+    let mut expected_epoch: u64 = 0
+    let mut expected_committed: u64 = 0
+    let mut expected_aborted: u64 = 0
+    let mut tx: u64 = 1
+    while tx <= 1000 {
+        let dig = make_patch_digest(tx)
+        let target_ver = expected_epoch + 1
+        let updates = make_uniform_updates(slot_count, target_ver)
+
+        let reader_before = engine.acquire_reader_pin() catch { assert_msg(false, "reader_before pin"); return }
+        assert_msg(engine.root.is_gen_homogeneous(reader_before), "reader_before mixed generation!")
+        assert_eq(reader_before.epoch, expected_epoch)
+
+        assert(engine.begin_and_stage(tx, expected_epoch, dig, move updates).is_ok())
+        assert_msg(engine.root.active_is_homogeneous(), "staged mixed generation!")
+        assert_eq(engine.active_epoch(), expected_epoch)
+
+        if tx % 5 == 0 {
+            assert(engine.abort_staged(tx, dig).is_ok())
+            let (st, ep) = engine.query_status(tx, dig) catch { assert_msg(false, "STATUS abort"); return }
+            assert_eq(patch_state_code(st), patch_state_code(PatchState.Aborted))
+            assert_eq(ep, expected_epoch)
+            assert_msg(engine.root.active_is_homogeneous(), "post-rollback mixed generation!")
+            expected_aborted += 1
+            assert(engine.ack_tx(tx, dig).is_ok())
+        } else {
+            let new_ep = engine.commit_batch(tx, expected_epoch, dig) catch { assert_msg(false, "commit_batch"); return }
+            assert_eq(new_ep, expected_epoch + 1)
+            expected_epoch = new_ep
+            expected_committed += 1
+
+            let reader_after = engine.acquire_reader_pin() catch { assert_msg(false, "reader_after pin"); return }
+            assert_msg(engine.root.is_gen_homogeneous(reader_after), "reader_after mixed generation!")
+            assert_eq(reader_after.epoch, expected_epoch)
+            // Prior pinned reader remains un-reclaimed and homogeneous on old generation!
+            assert_msg(!engine.root.is_reclaimed(reader_before.gen_idx), "pinned old gen reclaimed early!")
+            assert_msg(engine.root.is_gen_homogeneous(reader_before), "pinned old gen corrupted!")
+            assert_eq(engine.root.read_slot(reader_before, 0) catch { 999999 }, expected_epoch - 1)
+            assert(engine.release_reader_pin(reader_after).is_ok())
+
+            if tx % 3 == 0 {
+                let (st, ep) = engine.query_status(tx, dig) catch { assert_msg(false, "STATUS dropped ACK"); return }
+                assert_eq(patch_state_code(st), patch_state_code(PatchState.Committed))
+                assert_eq(ep, expected_epoch)
+                let replay_ep = engine.commit_batch(tx, expected_epoch - 1, dig) catch { assert_msg(false, "replay"); return }
+                assert_eq(replay_ep, expected_epoch)
+            }
+            let conflict_dig = make_patch_digest(tx + 50000)
+            assert(engine.commit_batch(tx, expected_epoch - 1, conflict_dig).is_err())
+            assert(engine.ack_tx(tx, dig).is_ok())
+        }
+        assert(engine.release_reader_pin(reader_before).is_ok())
+        tx += 1
+    }
+
+    assert_eq(engine.committed_count, expected_committed)
+    assert_eq(engine.aborted_count, expected_aborted)
+    assert_eq(expected_committed + expected_aborted, 1000)
+    assert_eq(engine.active_epoch(), expected_committed)
+    assert_msg(engine.journal.len() <= KHP2_JOURNAL_MAX_ENTRIES, "journal exceeded 1024 bound")
+    assert_msg(engine.root.reclaimed_count > 0, "expected retired generations to be reclaimed")
+    // Fixed-capacity non-reallocating ring MUST remain strictly size 64 across all 1,000 generations!
+    assert_eq(engine.root.generations.len(), KHP2_MAX_GENERATIONS)
+
+    // Terra R5 regression: 57-bit token saturation MUST fail closed without wrapping!
+    let mut sat_engine = Khp2HostEngine.new(99, 1, 2)
+    let _ = sat_engine.root.next_pin_token.store(KHP2_MAX_PIN_TOKEN, SyncMemoryOrder.SeqCst)
+    let max_pin = sat_engine.acquire_reader_pin() catch { assert_msg(false, "pin at MAX_PIN_TOKEN should succeed"); return }
+    assert_eq(max_pin.token, KHP2_MAX_PIN_TOKEN)
+    assert(sat_engine.release_reader_pin(max_pin).is_ok())
+    match sat_engine.acquire_reader_pin() {
+        Err(Khp2Error.TokenExhausted) => {},
+        _ => assert_msg(false, "acquire past KHP2_MAX_PIN_TOKEN MUST fail closed with TokenExhausted"),
+    }
+    let after_tok = sat_engine.root.next_pin_token.load(SyncMemoryOrder.SeqCst) catch { 0 }
+    assert_eq(after_tok, KHP2_MAX_PIN_TOKEN + 1)
+}
+
+fn main() -> i32 {
+    test_krj2_sdd06_5_7_registry_and_cwd_round_trip()
+    test_clean_runner_lifecycle_and_zero_contamination()
+    test_khp2_staging_overwrite_journal_retention_and_pins()
+    test_khp2_wire_and_1000_patch_generations()
+    println("SW3 test_runner_krj2_and_khp2 PASS")
+    return 0
+}

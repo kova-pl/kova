@@ -3,8 +3,8 @@
 //!
 //! Covers:
 //! - Parameter & return classification (SysV eightbyte split <=16B + >16B stack/sret;
-//!   Win64 strictly 1/2/4/8B GPR, all others incl. 12B/16B by hidden caller-copy pointer
-//!   or RCX sret also returned in RAX; cross-backend >64B Kova parity with `pir_lower.cpp`).
+//!   Win64 native 1/2/4/8B GPR or indirect, with Kova text expansion and LLVM
+//!   fallback for other Kova aggregates over 8B through 64B).
 //! - Register assignment (SysV 6 GPR RDI..R9 + 8 XMM0..XMM7 vs Win64 4 shared positional
 //!   slots RCX/XMM0..R9/XMM3 + mandatory 32B shadow space + 16B stack alignment).
 //! - Callee-saved GPR/XMM masks and Win64 `>= 4096B` `__chkstk` probe threshold.
@@ -13,9 +13,9 @@
 
 package stage1.direct_x86_64.x64_abi
 
+import stage1.pir.abi_table.{AbiTarget, abi_kova_copy, abi_native_memory}
 import stage1.direct_common.direct_cbpir.{
     CbpirCursor, StructPhysicalField, direct_data_layout_for_abi, direct_fn_uses_large_agg_abi,
-    direct_is_large_kova_agg,
 }
 import stage1.direct_common.direct_obj.{
     ObjUnwindInfo, ObjUnwindOp, UNWIND_OP_ALLOC_LARGE, UNWIND_OP_ALLOC_SMALL,
@@ -28,7 +28,7 @@ import stage1.direct_x86_64.x64_isa.{
     xmm_3, xmm_4, xmm_5, xmm_6, xmm_7,
 }
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_EXTERN, CBPIR_NONE, CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM,
+    CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_NONE, CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM,
     CBPIR_TY_ERRUNION, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I128, CBPIR_TY_OPT, CBPIR_TY_RES,
     CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_BYTES, CBPIR_TY_STRUCT,
     CBPIR_TY_U128, CBPIR_TY_VOID, CBPIR_TYF_PACKED, CBPIR_TYF_TRANSPARENT, CbpirFuncDecl,
@@ -130,6 +130,15 @@ pub fn x64_sret_gpr(abi: DirectAbi) -> X64Reg {
     }
 }
 
+pub fn x64_uses_c_abi(fd: CbpirFuncDecl) -> bool {
+    return (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY)) == CBPIR_FN_EXTERN
+}
+
+pub fn x64_sysv_vararg_al_count(xmm_args_used: i64) -> u8 {
+    let clamped = if xmm_args_used < 0 { 0 } else if xmm_args_used > 8 { 8 } else { xmm_args_used }
+    return builtin.truncate[u8](builtin.bitcast[u64](clamped))
+}
+
 // ---------------------------------------------------------------------------
 // Eightbyte & Aggregate ABI Classification (SysV AMD64 + Win64 MSVC)
 // ---------------------------------------------------------------------------
@@ -140,12 +149,39 @@ pub enum X64EightbyteClass {
     Memory,
 }
 
+impl PartialEq for X64EightbyteClass {
+    @no_suspend
+    pub fn eq(self, other: X64EightbyteClass) -> bool {
+        return match (self, other) {
+            (X64EightbyteClass.NoClass, X64EightbyteClass.NoClass) => true,
+            (X64EightbyteClass.Integer, X64EightbyteClass.Integer) => true,
+            (X64EightbyteClass.Sse, X64EightbyteClass.Sse) => true,
+            (X64EightbyteClass.Memory, X64EightbyteClass.Memory) => true,
+            _ => false,
+        }
+    }
+}
+
 pub enum X64PassMode {
     Void,
     Direct,
     Sret,
     IndirectPtr,
     MemoryByVal,
+}
+
+impl PartialEq for X64PassMode {
+    @no_suspend
+    pub fn eq(self, other: X64PassMode) -> bool {
+        return match (self, other) {
+            (X64PassMode.Void, X64PassMode.Void) => true,
+            (X64PassMode.Direct, X64PassMode.Direct) => true,
+            (X64PassMode.Sret, X64PassMode.Sret) => true,
+            (X64PassMode.IndirectPtr, X64PassMode.IndirectPtr) => true,
+            (X64PassMode.MemoryByVal, X64PassMode.MemoryByVal) => true,
+            _ => false,
+        }
+    }
 }
 
 pub struct X64AbiClass {
@@ -278,10 +314,6 @@ fn sysv_classify_at(cur: CbpirCursor, tid: u32, base_off: i64,
     return Ok(void)
 }
 
-fn is_win64_direct_agg_size(size: i64) -> bool {
-    return size == 1 || size == 2 || size == 4 || size == 8
-}
-
 // Classify a single parameter or return type under `abi` (SysV AMD64 or Win64 MSVC).
 // `kova_large_agg_abi`: true for non-extern Kova functions eligible under `direct_fn_uses_large_agg_abi`
 // (ensuring cross-backend parity with `pir_lower.cpp` where >64B aggregates use sret / readonly ptr).
@@ -316,7 +348,8 @@ pub fn x64_classify_type(cur: CbpirCursor, abi: DirectAbi, tid: u32,
     }
 
     // Cross-backend parity with `pir_lower.cpp` for >64B Kova aggregates:
-    if kova_large_agg_abi && (direct_is_large_kova_agg(cur, tid, abi)?) {
+    let target = if abi == DirectAbi.Win64 { AbiTarget.X86_64Win64 } else { AbiTarget.X86_64SysV }
+    if kova_large_agg_abi && abi_kova_copy(target, lay.size, lay.is_scalar, is_ret) {
         if is_ret {
             return Ok(X64AbiClass {
                 pass_mode: X64PassMode.Sret,
@@ -372,10 +405,15 @@ pub fn x64_classify_type(cur: CbpirCursor, abi: DirectAbi, tid: u32,
                 returns_sret_in_rax: false,
             })
         }
+        // LLVM keeps Kova aggregates up to 64 bytes by value. Only text has
+        // a matching slot expansion here. Larger aggregates were handled above.
+        if kova_large_agg_abi && !lay.is_scalar && lay.size > 8 && !cur.is_text(tid) {
+            return Err(DirectError.Fallback("Win64 by-value Kova aggregate"))
+        }
         // Win64: aggregates strictly 1/2/4/8B pass/return in a single GPR.
         // ALL others (3B, 5B, 6B, 7B, 12B, 16B, 24B, ...) pass via hidden caller-copy pointer
         // and return via RCX sret (also returned in RAX).
-        if is_win64_direct_agg_size(lay.size) {
+        if !abi_native_memory(AbiTarget.X86_64Win64, lay.size) {
             return Ok(X64AbiClass {
                 pass_mode: X64PassMode.Direct,
                 eightbytes: 1,
@@ -415,7 +453,7 @@ pub fn x64_classify_type(cur: CbpirCursor, abi: DirectAbi, tid: u32,
     }
 
     // Linux System V AMD64 classification:
-    if lay.size > 16 {
+    if abi_native_memory(AbiTarget.X86_64SysV, lay.size) {
         if is_ret {
             return Ok(X64AbiClass {
                 pass_mode: X64PassMode.Sret,
@@ -481,7 +519,12 @@ pub fn x64_classify_type(cur: CbpirCursor, abi: DirectAbi, tid: u32,
 // ---------------------------------------------------------------------------
 // Call Signature Parameter & Return Assignment (`X64CallPlan`)
 // ---------------------------------------------------------------------------
+// LLVM lowers a by-value %keel.text parameter as ptr, ptr, i32, [4 x i8].
+// Each scalar consumes one Win64 argument slot. C calls and sret stay indirect.
+pub const WIN64_TEXT_SLOTS: i64 = 7
+
 pub enum X64ArgLoc {
+    Win64Text(i64),            // first positional slot
     Void,
     Gpr(X64Reg),
     GprPair(X64Reg, X64Reg),
@@ -548,13 +591,20 @@ fn ret_loc_from_class(abi: DirectAbi, rc: X64AbiClass) -> X64RetLoc {
 // Compute complete parameter/return register and stack assignments for a list of CBPIR type IDs.
 pub fn x64_assign_call_plan(cur: CbpirCursor, abi: DirectAbi,
                             param_tids: DomainVec[u32], ret_tid: u32,
-                            kova_large_agg_abi: bool) -> Result[X64CallPlan, DirectError] {
-    let rc = x64_classify_type(cur, abi, ret_tid, true, kova_large_agg_abi)?
+                            kova_abi: bool) -> Result[X64CallPlan, DirectError] {
+    return x64_assign_call_plan_with_env(cur, abi, param_tids, ret_tid, kova_abi, false)
+}
+
+pub fn x64_assign_call_plan_with_env(cur: CbpirCursor, abi: DirectAbi,
+                                     param_tids: DomainVec[u32], ret_tid: u32,
+                                     kova_abi: bool, win64_env: bool) -> Result[X64CallPlan, DirectError] {
+    let rc = x64_classify_type(cur, abi, ret_tid, true, kova_abi)?
     let ret_loc = ret_loc_from_class(abi, rc)
     let has_sret = match ret_loc { X64RetLoc.Sret(_) => true, _ => false }
     let sret_gpr: Option[X64Reg] = if has_sret { Some(x64_sret_gpr(abi)) } else { None }
 
-    let param_locs = DomainVec[X64ArgLoc].try_with_capacity(param_tids.len()) catch {
+    let count = param_tids.len() + (if win64_env { 1 } else { 0 })
+    let param_locs = DomainVec[X64ArgLoc].try_with_capacity(count) catch {
         return Err(DirectError.Encode("oom x64 param_locs"))
     }
 
@@ -563,9 +613,20 @@ pub fn x64_assign_call_plan(cur: CbpirCursor, abi: DirectAbi,
         // sret consumes slot 0 (RCX). Outgoing stack starts at [RSP + 32].
         let mut slot: i64 = if has_sret { 1 } else { 0 }
         let mut stack_off: i64 = X64_WIN64_SHADOW_BYTES
+        // INVOKE passes just the environment pointer, never the closure pair.
+        if win64_env {
+            param_locs.push(X64ArgLoc.Gpr(if has_sret { reg_rdx() } else { reg_rcx() }))
+            slot += 1
+        }
         for i in 0..param_tids.len() {
             let ptid = param_tids.index_get(i)
-            let pc = x64_classify_type(cur, abi, ptid, false, kova_large_agg_abi) catch err {
+            if kova_abi && cur.is_text(ptid) {
+                param_locs.push(X64ArgLoc.Win64Text(slot))
+                slot += WIN64_TEXT_SLOTS
+                stack_off = slot * 8
+                continue
+            }
+            let pc = x64_classify_type(cur, abi, ptid, false, kova_abi) catch err {
                 param_locs.drop(); return Err(err)
             }
             match pc.pass_mode {
@@ -625,7 +686,7 @@ pub fn x64_assign_call_plan(cur: CbpirCursor, abi: DirectAbi,
     let mut stack_off: i64 = 0
     for i in 0..param_tids.len() {
         let ptid = param_tids.index_get(i)
-        let pc = x64_classify_type(cur, abi, ptid, false, kova_large_agg_abi) catch err {
+        let pc = x64_classify_type(cur, abi, ptid, false, kova_abi) catch err {
             param_locs.drop(); return Err(err)
         }
         match pc.pass_mode {

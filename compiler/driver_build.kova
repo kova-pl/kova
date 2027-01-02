@@ -1,0 +1,217 @@
+//! Compiler-owned proof publication and translation validation.
+package kova_stage1
+
+import proof_environment.{build_proof_environment}
+import stage1.verify.proof_admission.{CompilerProofEnvironment}
+import driver_stdio.{bmeta_quote}
+import host_project_build_link.{hpb_native_target_matches}
+import llvm_ir_lower.{LilLowerOptions}
+import llvm_ir_tv.{PgoReplayMode, PgoReplayReceiptV1, pgo_replay_mode_name, tv_resolve_effective_target, tv_validate_artifact, tv_validate_pgo_replay}
+import stage1.storage.artifact.{ArtifactRoot}
+import stage1.storage.bytes.{DomainBytes}
+import std.fmt.{fmt_i64}
+import kova_hir_model
+import kova_hir_pool
+import kova_query_graph
+import stage1.verify.proof_api
+import stage1.verify.obs_quarantine.{
+    QuarantinePolicy, QuarantineStoreLock, quarantine_store_load,
+    quarantine_store_load_unlocked, quarantine_store_lock_shared,
+}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+
+pub struct ObsQuarantineBuildState {
+    pub active: bool,
+    pub invalid: bool,
+    pub generation: u64,
+    pub policy_digest: String,
+    pub error: String,
+    pub policy: QuarantinePolicy,
+}
+
+// Resolve one immutable quarantine generation before codegen keys or PCO
+// publication. An invalid or unreadable configured store fails closed so all
+// runtime checks are preserved.
+pub fn build_load_obs_quarantine(store_dir: String, explicit: bool) -> ObsQuarantineBuildState {
+    if store_dir == "" {
+        return ObsQuarantineBuildState {
+            active: false, invalid: false, generation: 0,
+            policy_digest: "", error: "", policy: QuarantinePolicy.empty(),
+        }
+    }
+    if !explicit {
+        if let Ok(fs) = ArtifactRoot.open(store_dir) {
+            fs.destroy()
+        } else {
+            return ObsQuarantineBuildState {
+                active: false, invalid: false, generation: 0,
+                policy_digest: "", error: "", policy: QuarantinePolicy.empty(),
+            }
+        }
+    }
+    let loaded = quarantine_store_load(store_dir) catch msg {
+        return ObsQuarantineBuildState {
+            active: true, invalid: true, generation: 0,
+            policy_digest: "invalid-" + sha256_hex(store_dir + ":" + msg),
+            error: msg, policy: QuarantinePolicy.invalid(msg),
+        }
+    }
+    return ObsQuarantineBuildState {
+        active: true, invalid: false, generation: loaded.generation,
+        policy_digest: loaded.policy_digest, error: "", policy: loaded,
+    }
+}
+
+pub fn build_lock_and_revalidate_obs_quarantine(
+    store_dir: String,
+    expected_gen: u64,
+    expected_digest: String,
+) -> Result[QuarantineStoreLock, String] {
+    let lk = quarantine_store_lock_shared(store_dir) catch msg {
+        return Err("quarantine store lock failed before artifact publication (" + msg + "); aborting publish")
+    }
+    let current = quarantine_store_load_unlocked(store_dir) catch msg {
+        lk.release()
+        return Err("quarantine store became invalid before artifact publication (" + msg + "); aborting publish")
+    }
+    let cur_gen = current.generation
+    let cur_digest = current.policy_digest
+    current.destroy()
+    if cur_gen != expected_gen || cur_digest != expected_digest {
+        lk.release()
+        return Err("quarantine policy changed during build (loaded generation=" +
+            f"{expected_gen}" + ", current generation=" + f"{cur_gen}" +
+            "); aborting publication of potentially revoked proof plan")
+    }
+    return Ok(lk)
+}
+
+pub fn build_prove_package(db: QueryDb, pid: u32, solver: String) -> Result[i64, String] {
+    let mut env = build_proof_environment(db.config().target, "", "in-process", "", solver, true) ?? {
+        db.clear_proof_facts(pid)
+        return Ok(0)
+    }
+    env.guarded = db.config().emit_contracts
+    return build_admit_package(db, pid, env, false)
+}
+
+pub fn build_admit_package(db: QueryDb, pid: u32, env: CompilerProofEnvironment, stats: bool) -> Result[i64, String] {
+    let snapshot = db.publish_admitted_proof_bundle(pid, env) ?? { return Ok(0) }
+    defer snapshot.drop()
+    let count = snapshot.len()
+    if count > 0 { let _ = db.query_pkg_artifact(pid)? }
+    if stats {
+        let _ = stage1_stderr(f"pco-solver: solved={snapshot.solved} reused={snapshot.reused} retained={snapshot.candidates - count}\n")
+        for i in 0..snapshot.len() {
+            let row = snapshot.diagnostic(i)
+            let fact = row.evidence.fact
+            let _ = stage1_stderr("pco-site: function=" + fact.function_key.format() +
+                " vc=" + fact.proof_vc_key.format() + " site=" + fact.site_key.format() + "\n")
+        }
+    }
+    return Ok(count)
+}
+
+pub fn build_prove_packages(
+    db: QueryDb,
+    pids: DomainVec[u32],
+    solver: String,
+) -> Result[(i64, String, String), String] {
+    let (count, dict_json, fail_reason) = db.publish_build_verified_proof_bundles(pids, solver, "", 1)?
+    for pid in pids {
+        let _ = db.query_pkg_artifact(pid)?
+    }
+    return Ok((count, dict_json, fail_reason))
+}
+
+// Independently lower the current HIR with only live, eligible facts. This
+// also accounts for pre-existing local range optimizations and split pods.
+// Comparing the complete blob prevents moving one flag to a sibling operation.
+pub fn tv_validate_llvm(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,
+                        ir: String) -> Result[TranslationReceiptV1, String] {
+    if hir_i64(pid) >= db.pkgs.len() { return Err("TV: missing package") }
+    let target = db.config().target
+    let (effective_triple, effective_ptr_bytes) = tv_resolve_effective_target(opts.target.triple)?
+    if !hpb_native_target_matches(effective_triple, target.triple) ||
+       effective_ptr_bytes != builtin.to[i64](target.ptr_size) {
+        return Err("TV: target differs from HIR layout")
+    }
+    let idx = hir_i64(pid)
+    let he = db.pkg_hirs.index_get(idx)
+    if !he.has_hir || he.error_count != 0 || !db.verify_pkg_deps_green(pid, he.meta.deps) {
+        return Err("TV: stale input HIR")
+    }
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    for id in db.pkgs.index_get(idx).file_ids { paths.push(db.files.index_get(hir_i64(id)).path) }
+    let plan = db.query_pco_plan(pid)
+    let expected = query_encode_with_plan(he.hir, paths, db.config().emit_contracts, plan)?
+    defer expected.drop()
+    if let Some(p) = plan {
+        return tv_validate_artifact(expected, p.receipt, p.fact_count(), blob, opts, ir)
+    }
+    return tv_validate_artifact(expected, "", 0, blob, opts, ir)
+}
+
+pub fn tv_validate_pgo_llvm(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,
+                            reference: String, pgo_plan: String, mode: PgoReplayMode,
+                            profiled: String, optimized_object: Option[DomainBytes]) -> Result[PgoReplayReceiptV1, String] {
+    if hir_i64(pid) >= db.pkgs.len() { return Err("TV: missing package") }
+    let target = db.config().target
+    let (effective_triple, effective_ptr_bytes) = tv_resolve_effective_target(opts.target.triple)?
+    if !hpb_native_target_matches(effective_triple, target.triple) ||
+       effective_ptr_bytes != builtin.to[i64](target.ptr_size) {
+        return Err("TV: target differs from HIR layout")
+    }
+    let idx = hir_i64(pid)
+    let he = db.pkg_hirs.index_get(idx)
+    if !he.has_hir || he.error_count != 0 || !db.verify_pkg_deps_green(pid, he.meta.deps) {
+        return Err("TV: stale input HIR")
+    }
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    for id in db.pkgs.index_get(idx).file_ids { paths.push(db.files.index_get(hir_i64(id)).path) }
+    let plan = db.query_pco_plan(pid)
+    let expected = query_encode_with_plan(he.hir, paths, db.config().emit_contracts, plan)?
+    defer expected.drop()
+    if let Some(p) = plan {
+        return tv_validate_pgo_replay(expected, p.receipt, p.fact_count(), blob, opts, reference,
+            pgo_plan, mode, profiled, optimized_object)
+    }
+    return tv_validate_pgo_replay(expected, "", 0, blob, opts, reference, pgo_plan, mode,
+        profiled, optimized_object)
+}
+
+pub fn build_validate_pgo_translation(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,
+                                      reference: String, pgo_plan: String, mode: PgoReplayMode,
+                                      profiled: String, optimized_object: Option[DomainBytes]) -> Result[String, String] {
+    let r = tv_validate_pgo_llvm(db, pid, blob, opts, reference, pgo_plan, mode, profiled, optimized_object)?
+    let mode_str = pgo_replay_mode_name(r.mode)
+    return Ok("{\"package\":" + bmeta_quote(db.pkgs.index_get(hir_i64(pid)).pkg_name) +
+        ",\"mode\":" + bmeta_quote(mode_str) +
+        ",\"pco_plan_digest\":" + bmeta_quote(r.pco_plan_digest) +
+        ",\"pgo_plan_digest\":" + bmeta_quote(r.pgo_plan_digest) +
+        ",\"reference_digest\":" + bmeta_quote(r.reference_digest) +
+        ",\"output_digest\":" + bmeta_quote(r.output_digest) +
+        ",\"optimized_object_digest\":" + bmeta_quote(r.optimized_object_digest) +
+        ",\"profile_bindings\":" + fmt_i64(r.profile_bindings) +
+        ",\"training_probes\":" + fmt_i64(r.training_probes) +
+        ",\"checked_ops\":" + fmt_i64(r.translation.checked_ops) +
+        ",\"uncovered_ops\":" + fmt_i64(r.translation.uncovered_ops) +
+        ",\"consumed_fact_count\":" + fmt_i64(r.translation.consumed_fact_count) +
+        ",\"passed\":" + (if r.passed { "true" } else { "false" }) + "}")
+}
+
+pub fn build_validate_translation(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,
+                                  ir: String) -> Result[String, String] {
+    let r = tv_validate_llvm(db, pid, blob, opts, ir)?
+    return Ok("{\"package\":" + bmeta_quote(db.pkgs.index_get(hir_i64(pid)).pkg_name) +
+        ",\"input_digest\":" + bmeta_quote(r.input_digest) +
+        ",\"output_digest\":" + bmeta_quote(r.output_digest) +
+        ",\"target_abi\":" + bmeta_quote(r.target_abi) +
+        ",\"checked_ops\":" + fmt_i64(r.checked_ops) +
+        ",\"uncovered_ops\":" + fmt_i64(r.uncovered_ops) +
+        ",\"consumed_fact_count\":" + fmt_i64(r.consumed_fact_count) +
+        ",\"passed\":" + (if r.passed { "true" } else { "false" }) + "}")
+}

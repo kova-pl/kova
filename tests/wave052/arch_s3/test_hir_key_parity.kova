@@ -1,0 +1,290 @@
+//! Parity & scale regression tests for 0.5.2 Arch-Perf Tier S3:
+//! linear-time DomainBytes key formatting for HIR type interning and mono keys.
+// verify_cmd: KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std" "${KOVA_BIN:-./build/kova}" test tests/wave052/arch_s3/test_hir_key_parity.kova --opt=0
+package arch_s3_hir_key_parity_tests
+
+import stage1.runtime_abi.{keel_argc, keel_argv}
+import stage1.kova_hir_pool.{
+    HIR_TID_BOOL, HIR_TID_I32, HIR_TID_I64, HIR_TID_STRING, HIR_TID_VOID,
+    HIR_TY_STRUCT, HirInternPool, TypeId,
+    hir_fmt_i64, hir_fmt_u32, hir_key_append_ids, hir_key_append_u32,
+    hir_key_append_u64_hex, hir_key_build_mono, hir_key_checked_cap, hir_u32,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+fn legacy_fmt_u64_hex(v: u64) -> String {
+    if v == 0 { return "0" }
+    let mut n = v
+    let mut out = ""
+    while n > 0 {
+        let d = n & 15
+        let ch = if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" } else if d == 3 { "3" }
+            else if d == 4 { "4" } else if d == 5 { "5" } else if d == 6 { "6" } else if d == 7 { "7" }
+            else if d == 8 { "8" } else if d == 9 { "9" } else if d == 10 { "a" } else if d == 11 { "b" }
+            else if d == 12 { "c" } else if d == 13 { "d" } else if d == 14 { "e" } else { "f" }
+        out = ch + out
+        n = n >> 4
+    }
+    return out
+}
+
+fn legacy_union_key(members: DomainVec[u32]) -> String {
+    let mut key = "union:"
+    let mut i: i64 = 0
+    while i < members.len() {
+        if i > 0 { key = key + "|" }
+        key = key + hir_fmt_u32(members.index_get(i))
+        i += 1
+    }
+    return key
+}
+
+fn legacy_tuple_key(elems: DomainVec[u32]) -> String {
+    let mut key = "tup:"
+    let mut i: i64 = 0
+    while i < elems.len() {
+        if i > 0 { key = key + "," }
+        key = key + hir_fmt_u32(elems.index_get(i))
+        i += 1
+    }
+    return key
+}
+
+fn legacy_fn_key(fn_kind: u16, params: DomainVec[u32], ret_ty: TypeId) -> String {
+    let mut key = "fn:" + hir_fmt_i64(builtin.to[i64](fn_kind)) + ":" + hir_fmt_u32(ret_ty) + ":"
+    let mut i: i64 = 0
+    while i < params.len() {
+        if i > 0 { key = key + "," }
+        key = key + hir_fmt_u32(params.index_get(i))
+        i += 1
+    }
+    return key
+}
+
+fn legacy_inst_key(base_tid: TypeId, args: DomainVec[u32]) -> String {
+    let mut key = "inst:" + hir_fmt_u32(base_tid) + "["
+    let mut i: i64 = 0
+    while i < args.len() {
+        if i > 0 { key = key + "," }
+        key = key + hir_fmt_u32(args.index_get(i))
+        i += 1
+    }
+    return key + "]"
+}
+
+fn legacy_mono_key(fn_id: u32, targs: DomainVec[u32], has_eff: bool, eff_susp_mask: u64, suffix: String) -> String {
+    let mut k = hir_fmt_u32(fn_id) + ":"
+    let mut i: i64 = 0
+    while i < targs.len() {
+        if i > 0 { k = k + "," }
+        k = k + hir_fmt_u32(targs.index_get(i))
+        i += 1
+    }
+    if has_eff {
+        k = k + ":e" + legacy_fmt_u64_hex(eff_susp_mask)
+    }
+    return k + suffix
+}
+
+fn make_ids(count: i64, include_extremes: bool) -> DomainVec[u32] {
+    let v = DomainVec[u32].with_capacity(count)
+    let mut i: i64 = 0
+    while i < count {
+        let val: u32 = if include_extremes && i == 0 {
+            0
+        } else if include_extremes && i == count - 1 {
+            4294967295
+        } else if i % 4 == 0 {
+            HIR_TID_I64
+        } else if i % 4 == 1 {
+            HIR_TID_I32
+        } else if i % 4 == 2 {
+            HIR_TID_BOOL
+        } else {
+            hir_u32(i * 10007 + 13)
+        }
+        v.push(val)
+        i += 1
+    }
+    return v
+}
+
+fn expect_lookup_eq(pool: HirInternPool, key: String, expected: TypeId) {
+    match pool.lookup_type_key(key) {
+        Some(got) => assert_eq(got, expected),
+        None => assert_msg(false, "missing expected type_index key"),
+    }
+}
+
+@test("hir_key_checked_cap validates bounds and overflow")
+fn test_checked_cap() {
+    match hir_key_checked_cap(0, 0) {
+        Ok(c) => assert_eq(c, 0),
+        Err(_) => assert(false),
+    }
+    match hir_key_checked_cap(6, 32) {
+        Ok(c) => assert_eq(c, 358),
+        Err(_) => assert(false),
+    }
+    match hir_key_checked_cap(-1, 4) {
+        Ok(_) => assert(false),
+        Err(_) => {},
+    }
+    match hir_key_checked_cap(4, -1) {
+        Ok(_) => assert(false),
+        Err(_) => {},
+    }
+    match hir_key_checked_cap(11, 838488366986797800) {
+        Ok(_) => assert(false),
+        Err(_) => {},
+    }
+}
+
+@test("hir_key_append_u32 and hir_key_append_u64_hex match legacy formatters")
+fn test_scalar_append_parity() {
+    let vals = DomainVec[u32].with_capacity(8)
+    defer vals.destroy()
+    vals.push(0)
+    vals.push(1)
+    vals.push(9)
+    vals.push(10)
+    vals.push(42)
+    vals.push(999999)
+    vals.push(1000000000)
+    vals.push(4294967295)
+
+    for i in 0..vals.len() {
+        let v = vals.index_get(i)
+        let buf = DomainBytes.owned_with_capacity(16) catch { assert(false); return }
+        hir_key_append_u32(buf, v) catch { buf.drop(); assert(false); return }
+        let got = buf.to_str_raw() catch { buf.drop(); assert(false); return }
+        buf.drop()
+        assert_eq(got, hir_fmt_u32(v))
+    }
+
+    let hex_vals = DomainVec[u64].with_capacity(6)
+    defer hex_vals.destroy()
+    hex_vals.push(0)
+    hex_vals.push(1)
+    hex_vals.push(15)
+    hex_vals.push(16)
+    hex_vals.push(16045690984833335022)
+    hex_vals.push(18446744073709551615)
+
+    for i in 0..hex_vals.len() {
+        let hv = hex_vals.index_get(i)
+        let buf = DomainBytes.owned_with_capacity(16) catch { assert(false); return }
+        hir_key_append_u64_hex(buf, hv) catch { buf.drop(); assert(false); return }
+        let got = buf.to_str_raw() catch { buf.drop(); assert(false); return }
+        buf.drop()
+        assert_eq(got, legacy_fmt_u64_hex(hv))
+    }
+}
+
+@test("hir_key_build_mono matches legacy key format for 0/1/2/32/256 components")
+fn test_mono_key_parity() {
+    let counts = DomainVec[i64].with_capacity(5)
+    defer counts.destroy()
+    counts.push(0)
+    counts.push(1)
+    counts.push(2)
+    counts.push(32)
+    counts.push(256)
+
+    for ci in 0..counts.len() {
+        let n = counts.index_get(ci)
+        let ids = make_ids(n, true)
+        let k0 = hir_key_build_mono(0, ids, false, 0, "")
+        assert_eq(k0, legacy_mono_key(0, ids, false, 0, ""))
+
+        let k1 = hir_key_build_mono(4294967295, ids, true, 0, "")
+        assert_eq(k1, legacy_mono_key(4294967295, ids, true, 0, ""))
+
+        let k2 = hir_key_build_mono(77, ids, true, 16045690984833335022, "$derive")
+        assert_eq(k2, legacy_mono_key(77, ids, true, 16045690984833335022, "$derive"))
+
+        let k3 = hir_key_build_mono(12345, ids, true, 18446744073709551615, "")
+        assert_eq(k3, legacy_mono_key(12345, ids, true, 18446744073709551615, ""))
+        ids.destroy()
+    }
+}
+
+@test("HirInternPool composite keys match legacy format for 0/1/2/32/256 components")
+fn test_pool_composite_key_parity() {
+    let pool = HirInternPool.new()
+    defer pool.destroy()
+    let base_tid = pool.intern_nominal(HIR_TY_STRUCT, "test.pkg", "Box", 42, 0, 8, 0)
+
+    let counts = DomainVec[i64].with_capacity(5)
+    defer counts.destroy()
+    counts.push(0)
+    counts.push(1)
+    counts.push(2)
+    counts.push(32)
+    counts.push(256)
+
+    for ci in 0..counts.len() {
+        let n = counts.index_get(ci)
+        let elems = DomainVec[u32].with_capacity(n)
+        let mut i: i64 = 0
+        while i < n {
+            let tid: TypeId = if i % 3 == 0 { HIR_TID_I64 } else if i % 3 == 1 { HIR_TID_BOOL } else { HIR_TID_STRING }
+            elems.push(tid)
+            i += 1
+        }
+
+        // Error union
+        let u1 = pool.intern_errunion(elems)
+        let u2 = pool.intern_errunion(elems)
+        assert_eq(u1, u2)
+        expect_lookup_eq(pool, legacy_union_key(elems), u1)
+
+        // Tuple (0 elements => HIR_TID_VOID)
+        let t1 = pool.intern_tuple(elems)
+        let t2 = pool.intern_tuple(elems)
+        assert_eq(t1, t2)
+        if n == 0 {
+            assert_eq(t1, HIR_TID_VOID)
+        } else {
+            expect_lookup_eq(pool, legacy_tuple_key(elems), t1)
+        }
+
+        // Function type
+        let fn_kind: u16 = if n % 2 == 0 { 0 } else { 19 }
+        let f1 = pool.intern_fn_type(fn_kind, elems, HIR_TID_I64)
+        let f2 = pool.intern_fn_type(fn_kind, elems, HIR_TID_I64)
+        assert_eq(f1, f2)
+        expect_lookup_eq(pool, legacy_fn_key(fn_kind, elems, HIR_TID_I64), f1)
+
+        // Generic nominal instance (0 args => base_tid)
+        let g1 = pool.intern_generic_inst(base_tid, elems)
+        let g2 = pool.intern_generic_inst(base_tid, elems)
+        assert_eq(g1, g2)
+        if n == 0 {
+            assert_eq(g1, base_tid)
+        } else {
+            expect_lookup_eq(pool, legacy_inst_key(base_tid, elems), g1)
+        }
+
+        elems.destroy()
+    }
+}
+
+@test("hir_key_append_ids handles 1024 components with max u32 values")
+fn test_scale_1024_ids() {
+    let ids = make_ids(1024, true)
+    defer ids.destroy()
+
+    let cap = hir_key_checked_cap(6, ids.len()) catch { assert(false); return }
+    let buf = DomainBytes.owned_with_capacity(cap) catch { assert(false); return }
+    buf.append_str("union:") catch { buf.drop(); assert(false); return }
+    hir_key_append_ids(buf, ids, 124) catch { buf.drop(); assert(false); return }
+    let got = buf.to_str_raw() catch { buf.drop(); assert(false); return }
+    buf.drop()
+
+    assert_eq(got, legacy_union_key(ids))
+
+    let mono_k = hir_key_build_mono(999, ids, true, 1, "$derive")
+    assert_eq(mono_k, legacy_mono_key(999, ids, true, 1, "$derive"))
+}

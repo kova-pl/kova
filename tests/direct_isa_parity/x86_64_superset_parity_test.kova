@@ -1,0 +1,173 @@
+//! Wave 9A ISA-2 exact-byte parity oracle for x86-64 L1 superset encoders
+//! (covering all 0.5.2/0.5.3 W1-A/D, W2-A/E, and P5 additions from
+//! `compiler/direct_x86_64/x64_isa.kova`) and L1 `fixup.kova` arithmetic.
+
+package tests.direct_isa_parity_x86_64
+
+import x.isa.{
+    ALU_ADD, ALU_IMUL, ALU_TEST, EncBytes, EncError, MAX_X64_INSN_BYTES, Mem,
+    R8, R9, R10, R11, R12, R13, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP,
+    X64Cond, XMM0, XMM1, XMM6, XMM7, XMM8, XMM9,
+    fixup_abs16, fixup_abs32, fixup_abs64, fixup_abs8, fixup_x64_rel32,
+    x64_enc_adc_ri64, x64_enc_adc_rr64, x64_enc_alu_rr_bits,
+    x64_enc_and_rsp_16, x64_enc_bsf_r64, x64_enc_call_mem,
+    x64_enc_call_rip_indirect_placeholder, x64_enc_cmovcc,
+    x64_enc_cmp_ri_bits, x64_enc_cvtsd2ss, x64_enc_cvtsi2ss,
+    x64_enc_cvtss2sd, x64_enc_cvttss2si, x64_enc_div_raw, x64_enc_divss,
+    x64_enc_imul_r64, x64_enc_leave, x64_enc_lfence, x64_enc_load_mem,
+    x64_enc_lock_cmpxchg, x64_enc_lock_xadd, x64_enc_mfence,
+    x64_enc_movaps_load, x64_enc_movaps_store, x64_enc_movd_r32_xmm,
+    x64_enc_movd_xmm_r32, x64_enc_movdqu_load, x64_enc_movdqu_store,
+    x64_enc_movq_r64_xmm, x64_enc_movq_xmm_r64, x64_enc_movsd_load,
+    x64_enc_movsd_rr, x64_enc_movsd_store, x64_enc_movss_load,
+    x64_enc_movss_rr, x64_enc_movss_store, x64_enc_mul_r64, x64_enc_mulss,
+    x64_enc_neg, x64_enc_not, x64_enc_pause, x64_enc_rep_movsb,
+    x64_enc_rep_stosb, x64_enc_rot_cl, x64_enc_sbb_ri64, x64_enc_sbb_rr64,
+    x64_enc_setcc, x64_enc_sfence, x64_enc_shld_cl64, x64_enc_shld_imm64,
+    x64_enc_shrd_cl64, x64_enc_shrd_imm64, x64_enc_store_mem,
+    x64_enc_subss, x64_enc_ucomiss, x64_enc_ud2, x64_enc_xchg_mem,
+    x64_enc_xorpd, x64_enc_xorps,
+}
+
+fn expect_bytes(res: Result[EncBytes, EncError], expected: []u8, label: String) -> void {
+    match res {
+        Ok(actual) => {
+            assert(actual.len_u8() <= MAX_X64_INSN_BYTES)
+            if !actual.eq_slice(expected) {
+                assert_msg(false, label)
+            }
+        },
+        Err(_) => assert_msg(false, label),
+    }
+}
+
+fn expect_raw(actual: EncBytes, expected: []u8, label: String) -> void {
+    assert(actual.len_u8() <= MAX_X64_INSN_BYTES)
+    if !actual.eq_slice(expected) {
+        assert_msg(false, label)
+    }
+}
+
+fn expect_err(res: Result[EncBytes, EncError], expected: EncError, label: String) -> void {
+    match res {
+        Ok(_) => assert_msg(false, label),
+        Err(actual) => assert(actual == expected),
+    }
+}
+
+@test("x86-64 L1 superset matches exact golden bytes from x64_isa.kova")
+fn test_x64_superset_golden() -> void {
+    // Control / misc / bulk copy
+    expect_raw(x64_enc_leave(), [0xc9], "leave")
+    expect_raw(x64_enc_ud2(), [0x0f, 0x0b], "ud2")
+    expect_bytes(x64_enc_and_rsp_16(), [0x48, 0x83, 0xe4, 0xf0], "and rsp, -16")
+    expect_bytes(x64_enc_call_mem(Mem.at(RAX, 16)), [0xff, 0x50, 0x10], "call [rax+16]")
+    expect_bytes(x64_enc_call_rip_indirect_placeholder(), [0xff, 0x15, 0, 0, 0, 0], "call [rip+0]")
+    expect_raw(x64_enc_mfence(), [0x0f, 0xae, 0xf0], "mfence")
+    expect_raw(x64_enc_lfence(), [0x0f, 0xae, 0xe8], "lfence")
+    expect_raw(x64_enc_sfence(), [0x0f, 0xae, 0xf8], "sfence")
+    expect_raw(x64_enc_pause(), [0xf3, 0x90], "pause")
+    expect_raw(x64_enc_rep_movsb(), [0xfc, 0xf3, 0xa4], "cld; rep movsb")
+    expect_raw(x64_enc_rep_stosb(), [0xfc, 0xf3, 0xaa], "cld; rep stosb")
+
+    // Multi-width load/store & ALU
+    expect_bytes(x64_enc_load_mem(RAX, Mem.at(RDI, 0), 1, false), [0x0f, 0xb6, 0x07], "movzx eax, [rdi]")
+    expect_bytes(x64_enc_load_mem(RAX, Mem.at(RDI, 0), 1, true), [0x48, 0x0f, 0xbe, 0x07], "movsx rax, [rdi]")
+    expect_bytes(x64_enc_load_mem(RAX, Mem.at(RDI, 0), 2, false), [0x0f, 0xb7, 0x07], "movzx eax, word [rdi]")
+    expect_bytes(x64_enc_load_mem(RAX, Mem.at(RDI, 0), 4, true), [0x48, 0x63, 0x07], "movsxd rax, [rdi]")
+    expect_bytes(x64_enc_store_mem(Mem.at(RDI, 0), RSI, 1), [0x40, 0x88, 0x37], "mov [rdi], sil")
+    expect_bytes(x64_enc_store_mem(Mem.at(RDI, 0), RAX, 2), [0x66, 0x89, 0x07], "mov word [rdi], ax")
+    expect_bytes(x64_enc_alu_rr_bits(ALU_ADD, RAX, RCX, 8), [0x00, 0xc8], "add al, cl")
+    expect_bytes(x64_enc_alu_rr_bits(ALU_IMUL, RAX, RCX, 16), [0x66, 0x0f, 0xaf, 0xc1], "imul ax, cx")
+    expect_bytes(x64_enc_alu_rr_bits(ALU_TEST, RAX, RSI, 8), [0x40, 0x84, 0xf0], "test al, sil")
+    expect_bytes(x64_enc_cmp_ri_bits(RSI, 7, 8), [0x40, 0x80, 0xfe, 0x07], "cmp sil, 7")
+    expect_bytes(x64_enc_neg(RAX, 64), [0x48, 0xf7, 0xd8], "neg rax")
+    expect_bytes(x64_enc_not(RCX, 32), [0xf7, 0xd1], "not ecx")
+    expect_bytes(x64_enc_bsf_r64(RAX, RDX), [0x48, 0x0f, 0xbc, 0xc2], "bsf rax, rdx")
+    expect_bytes(x64_enc_div_raw(RCX), [0x48, 0xf7, 0xf1], "div rcx")
+    expect_bytes(x64_enc_rot_cl(true, RAX), [0x48, 0xd3, 0xc0], "rol rax, cl")
+
+    // setcc / cmovcc
+    expect_bytes(x64_enc_setcc(X64Cond.E, RAX), [0x0f, 0x94, 0xc0], "sete al")
+    expect_bytes(x64_enc_setcc(X64Cond.Ne, RSI), [0x40, 0x0f, 0x95, 0xc6], "setne sil")
+    expect_bytes(x64_enc_cmovcc(X64Cond.G, RAX, RCX), [0x48, 0x0f, 0x4f, 0xc1], "cmovg rax, rcx")
+
+    // i128/u128 multi-precision
+    expect_bytes(x64_enc_adc_rr64(RAX, RDX), [0x48, 0x11, 0xd0], "adc rax, rdx")
+    expect_bytes(x64_enc_adc_ri64(RAX, 1), [0x48, 0x83, 0xd0, 0x01], "adc rax, 1")
+    expect_bytes(x64_enc_sbb_rr64(RAX, RDX), [0x48, 0x19, 0xd0], "sbb rax, rdx")
+    expect_bytes(x64_enc_sbb_ri64(R8, 1), [0x49, 0x83, 0xd8, 0x01], "sbb r8, 1")
+    expect_bytes(x64_enc_mul_r64(RCX), [0x48, 0xf7, 0xe1], "mul rcx")
+    expect_bytes(x64_enc_imul_r64(RCX), [0x48, 0xf7, 0xe9], "imul rcx")
+    expect_bytes(x64_enc_shld_cl64(RAX, RDX), [0x48, 0x0f, 0xa5, 0xd0], "shld rax, rdx, cl")
+    expect_bytes(x64_enc_shrd_cl64(RAX, RDX), [0x48, 0x0f, 0xad, 0xd0], "shrd rax, rdx, cl")
+    expect_bytes(x64_enc_shld_imm64(RAX, RDX, 4), [0x48, 0x0f, 0xa4, 0xd0, 0x04], "shld rax, rdx, 4")
+    expect_bytes(x64_enc_shrd_imm64(RAX, RDX, 4), [0x48, 0x0f, 0xac, 0xd0, 0x04], "shrd rax, rdx, 4")
+
+    // Atomics
+    expect_bytes(x64_enc_lock_cmpxchg(Mem.at(RDI, 0), RSI, 8), [0xf0, 0x48, 0x0f, 0xb1, 0x37], "lock cmpxchg [rdi], rsi")
+    expect_bytes(x64_enc_lock_xadd(Mem.at(RDI, 0), RAX, 4), [0xf0, 0x0f, 0xc1, 0x07], "lock xadd [rdi], eax")
+    expect_bytes(x64_enc_xchg_mem(Mem.at(RDI, 0), RAX, 8), [0x48, 0x87, 0x07], "xchg [rdi], rax")
+
+    // SSE2 scalar & XMM save/restore
+    expect_bytes(x64_enc_movss_rr(XMM0, XMM1), [0xf3, 0x0f, 0x10, 0xc1], "movss xmm0, xmm1")
+    expect_bytes(x64_enc_movsd_rr(XMM0, XMM1), [0xf2, 0x0f, 0x10, 0xc1], "movsd xmm0, xmm1")
+    expect_bytes(x64_enc_movss_load(XMM0, Mem.at(RDI, 0)), [0xf3, 0x0f, 0x10, 0x07], "movss xmm0, [rdi]")
+    expect_bytes(x64_enc_movss_store(Mem.at(RDI, 0), XMM0), [0xf3, 0x0f, 0x11, 0x07], "movss [rdi], xmm0")
+    expect_bytes(x64_enc_movsd_load(XMM0, Mem.at(RDI, 0)), [0xf2, 0x0f, 0x10, 0x07], "movsd xmm0, [rdi]")
+    expect_bytes(x64_enc_movsd_store(Mem.at(RDI, 0), XMM0), [0xf2, 0x0f, 0x11, 0x07], "movsd [rdi], xmm0")
+    expect_bytes(x64_enc_movaps_load(XMM6, Mem.at(RSP, 32)), [0x0f, 0x28, 0x74, 0x24, 0x20], "movaps xmm6, [rsp+32]")
+    expect_bytes(x64_enc_movaps_store(Mem.at(RSP, 32), XMM6), [0x0f, 0x29, 0x74, 0x24, 0x20], "movaps [rsp+32], xmm6")
+    expect_bytes(x64_enc_movdqu_load(XMM0, Mem.at(RDI, 0)), [0xf3, 0x0f, 0x6f, 0x07], "movdqu xmm0, [rdi]")
+    expect_bytes(x64_enc_movdqu_store(Mem.at(RDI, 0), XMM0), [0xf3, 0x0f, 0x7f, 0x07], "movdqu [rdi], xmm0")
+    expect_bytes(x64_enc_addss(XMM0, XMM1), [0xf3, 0x0f, 0x58, 0xc1], "addss")
+    expect_bytes(x64_enc_subss(XMM0, XMM1), [0xf3, 0x0f, 0x5c, 0xc1], "subss")
+    expect_bytes(x64_enc_mulss(XMM0, XMM1), [0xf3, 0x0f, 0x59, 0xc1], "mulss")
+    expect_bytes(x64_enc_divss(XMM0, XMM1), [0xf3, 0x0f, 0x5e, 0xc1], "divss")
+    expect_bytes(x64_enc_ucomiss(XMM0, XMM1), [0x0f, 0x2e, 0xc1], "ucomiss")
+    expect_bytes(x64_enc_xorps(XMM0, XMM0), [0x0f, 0x57, 0xc0], "xorps")
+    expect_bytes(x64_enc_xorpd(XMM0, XMM0), [0x66, 0x0f, 0x57, 0xc0], "xorpd")
+    expect_bytes(x64_enc_cvtss2sd(XMM0, XMM1), [0xf3, 0x0f, 0x5a, 0xc1], "cvtss2sd")
+    expect_bytes(x64_enc_cvtsd2ss(XMM0, XMM1), [0xf2, 0x0f, 0x5a, 0xc1], "cvtsd2ss")
+    expect_bytes(x64_enc_cvtsi2ss(XMM0, RAX), [0xf3, 0x48, 0x0f, 0x2a, 0xc0], "cvtsi2ss")
+    expect_bytes(x64_enc_cvttss2si(RAX, XMM1), [0xf3, 0x48, 0x0f, 0x2c, 0xc1], "cvttss2si")
+    expect_bytes(x64_enc_movq_xmm_r64(XMM0, RAX), [0x66, 0x48, 0x0f, 0x6e, 0xc0], "movq xmm0, rax")
+    expect_bytes(x64_enc_movq_r64_xmm(RAX, XMM0), [0x66, 0x48, 0x0f, 0x7e, 0xc0], "movq rax, xmm0")
+    expect_bytes(x64_enc_movd_xmm_r32(XMM0, EAX), [0x66, 0x0f, 0x6e, 0xc0], "movd xmm0, eax")
+    expect_bytes(x64_enc_movd_r32_xmm(EAX, XMM0), [0x66, 0x0f, 0x7e, 0xc0], "movd eax, xmm0")
+}
+
+@test("x86-64 L1 fixup math and negative operand rejections")
+fn test_x64_fixup_and_negatives() -> void {
+    match fixup_x64_rel32(0x1001, 0x1010) {
+        Ok(d) => assert_eq(d, 11),
+        Err(_) => assert_msg(false, "rel32 +11"),
+    }
+    match fixup_x64_rel32(0x1000, 0x200000000) {
+        Ok(_) => assert_msg(false, "rel32 overflow must fail"),
+        Err(err) => assert(err == EncError.RelocationOverflow),
+    }
+    assert(fixup_abs8(255) == Ok(255))
+    assert(fixup_abs8(256) == Err(EncError.RelocationOverflow))
+    assert(fixup_abs16(65535) == Ok(65535))
+    assert(fixup_abs16(65536) == Err(EncError.RelocationOverflow))
+    assert(fixup_abs32(4294967295) == Ok(4294967295))
+    assert(fixup_abs32(4294967296) == Err(EncError.RelocationOverflow))
+    assert_eq(fixup_abs64(0x1122334455667788), 0x1122334455667788)
+
+    // Negative operand & width/representability rejections (incl. R1 P1 #9)
+    expect_err(x64_enc_alu_rr_bits(ALU_IMUL, RAX, RCX, 8), EncError.UnsupportedWidth, "imul 8-bit invalid")
+    expect_err(x64_enc_alu_rr_bits(ALU_ADD, RAX, RCX, 128), EncError.UnsupportedWidth, "add 128-bit invalid")
+    expect_err(x64_enc_neg(RAX, 12), EncError.UnsupportedWidth, "neg 12-bit invalid")
+    expect_err(x64_enc_not(RAX, 24), EncError.UnsupportedWidth, "not 24-bit invalid")
+    expect_err(x64_enc_cmp_ri_bits(RSI, 256, 8), EncError.InvalidOperand, "cmp8 imm > 255")
+    expect_err(x64_enc_cmp_ri_bits(RSI, -129, 8), EncError.InvalidOperand, "cmp8 imm < -128")
+    expect_err(x64_enc_cmp_ri_bits(RAX, 65536, 16), EncError.InvalidOperand, "cmp16 imm > 65535")
+    expect_err(x64_enc_cmp_ri_bits(RAX, 2147483648, 64), EncError.InvalidOperand, "cmp64 imm outside i32")
+    expect_err(x64_enc_load_mem(RAX, Mem.at(RDI, 0), 3, false), EncError.InvalidOperand, "bad load width")
+    expect_err(x64_enc_store_mem(Mem.at(RDI, 0), RAX, 5), EncError.InvalidOperand, "bad store width")
+    expect_err(x64_enc_shld_imm64(RAX, RDX, 64), EncError.InvalidOperand, "shld shift >= 64")
+    expect_err(x64_enc_lock_cmpxchg(Mem.at(RDI, 0), RAX, 3), EncError.InvalidOperand, "bad cmpxchg width")
+    expect_err(x64_enc_lock_xadd(Mem.at(RDI, 0), RAX, 16), EncError.InvalidOperand, "bad xadd width")
+    expect_err(x64_enc_xchg_mem(Mem.at(RDI, 0), RAX, 0), EncError.InvalidOperand, "bad xchg width")
+}

@@ -26,7 +26,7 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
 import std.json.{JsonCursor, JsonDecodeErr}
-import std.mem.{ArenaMgr}
+import stage1.storage.region.{ScopeArena}
 import std.process.{Cmd}
 import stage1.storage.text.{domain_split}
 import std.text.{copy_string, replace_all, trim}
@@ -59,14 +59,13 @@ fn hps_tidy_scan(root: String, manifest_source: String, imports: DomainVec[Strin
     defer files.drop()
     hps_walk_tidy(root, fs, "", files)
     for file in files {
-        let arena = ArenaMgr.unbounded()
-        defer arena.destroy()
+        let region = ScopeArena.new_pass("host.tidy.file")
         // The caller's sets outlive this per-file scanner.
         let source = driver_tool_read(host_path_join(root, file))?
         let stem = str_slice(file, 0, str_len(file) - 5)
         let path = if str_starts_with(stem, "src/") { str_slice(stem, 4, str_len(stem)) } else { stem }
         hps_add(modules, replace_all(path, "/", "."))
-        let names = with (mem: arena) { hps_tidy_tokens(source, file) }
+        let names = with (mem: region.mgr()) { hps_tidy_tokens(source, file) }
         let parts = domain_split(names, "\n")
         defer parts.drop()
         for part in parts {
@@ -75,9 +74,8 @@ fn hps_tidy_scan(root: String, manifest_source: String, imports: DomainVec[Strin
         }
     }
     if manifest_source != "" {
-        let arena = ArenaMgr.unbounded()
-        defer arena.destroy()
-        let names = with (mem: arena) { hps_tidy_tokens(manifest_source, "mod.kova") }
+        let region = ScopeArena.new_pass("host.tidy.manifest")
+        let names = with (mem: region.mgr()) { hps_tidy_tokens(manifest_source, "mod.kova") }
         let parts = domain_split(names, "\n")
         defer parts.drop()
         for part in parts {
@@ -318,6 +316,7 @@ fn hps_tidy_manifest(manifest: DomainBuildManifest) -> String {
     defer { unsafe { keel_buf_free(out) } }
     buf_push_str(out, "{\n")
     hps_manifest_field(out, "    ", "name", manifest.name)
+    if manifest.entry != "" { hps_manifest_field(out, "    ", "entry", manifest.entry) }
     // A [build] section survives outside the replaced record.
     if manifest.cpu != "" && !manifest.cpu_in_section { hps_manifest_field(out, "    ", "cpu", manifest.cpu) }
     if manifest.has_explicit_version { hps_manifest_field(out, "    ", "version", manifest.version) }
@@ -430,7 +429,7 @@ fn hps_tidy_path_dep(state: HpsTidyLock, declaring: String, dep: DomainDependenc
     }
     hps_tidy_alias(state, dep.alias, package.name)
     let entry = FetchLockEntry { name: package.name, version: package.version, fingerprint: package.fingerprint, offline_missing_pin: "",
-        hash: hpb_dependency_digest(root, false)?, url: "path:" + path_relative(state.root, root),
+        hash: hpb_dependency_digest(root, false, package.name)?, url: "path:" + path_relative(state.root, root),
         lazy: dep.lazy, git_revision: "", git_object_format: "", subdir: "", links_native: package.links_native, options: fetch_options_copy(dep.options),
         capabilities: package.capabilities, dependencies: DomainVec[ManifestEntry].new() }
     for index in 0..2 {
@@ -739,7 +738,6 @@ fn hps_tidy_cli(args: DomainVec[String], fix_imports: fn(String, bool, bool) -> 
 // args excludes argv[0] and the tidy subcommand.
 @allow(W1210, reason: "Project metadata lives for one tidy invocation")
 pub fn host_run_tidy(args: DomainVec[String], fix_imports: fn(String, bool, bool) -> i64) -> i64 {
-    let arena = ArenaMgr.unbounded()
-    defer arena.destroy()
-    return with (mem: arena) { hps_tidy_cli(args, fix_imports) }
+    let region = ScopeArena.new_request("host.tidy.cli")
+    return with (mem: region.mgr()) { hps_tidy_cli(args, fix_imports) }
 }

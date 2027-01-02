@@ -1,0 +1,142 @@
+//! Kova 0.5.3 Compiler v2 — VK-04: Direct Native AtomGraph (AG2) Relocation
+//! Offset/Width & Signed Branch/PC-Relative Range Checking Kernel.
+//! Covers ARM64 B/BL (B26 ±128 MiB), B19 (±1 MiB), B14 (±32 KiB), ADR21 (±1 MiB),
+//! ADRP21 (±4 GiB), PageOff12, and x86-64 REL32 (±2 GiB).
+package kova.v2.verify_cores.ag2_reloc_bounds
+
+@invariant(self.unit > 0 && self.negative_units > 0 && self.positive_units < self.negative_units)
+pub struct RelativeRange {
+    pub unit: u64,
+    pub negative_units: u64,
+    pub positive_units: u64,
+}
+
+@spec
+fn relative_fits(base: u64, target: u64, unit: u64, negative: u64, positive: u64) -> bool {
+    if unit == 0 {
+        return false
+    }
+    if target >= base {
+        let d = target - base
+        return d % unit == 0 && d / unit <= positive
+    }
+    let d = base - target
+    return d % unit == 0 && d / unit <= negative
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == relative_fits(base, target, unit, negative_units, positive_units))
+pub fn admits_relative_spec(
+    base: u64,
+    target: u64,
+    unit: u64,
+    negative_units: u64,
+    positive_units: u64
+) -> bool {
+    if unit == 0 {
+        return false
+    }
+    if target >= base {
+        let delta = target - base
+        if delta % unit != 0 {
+            return false
+        }
+        return delta / unit <= positive_units
+    }
+    let delta = base - target
+    if delta % unit != 0 {
+        return false
+    }
+    return delta / unit <= negative_units
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(r.unit > 0)
+@ensures(result == relative_fits(base, target, r.unit, r.negative_units, r.positive_units))
+pub fn admits_relative(base: u64, target: u64, r: RelativeRange) -> bool {
+    return admits_relative_spec(base, target, r.unit, r.negative_units, r.positive_units)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == relative_fits(pc, target, 4, 33554432, 33554431))
+pub fn arm64_b26_fits(pc: u64, target: u64) -> bool {
+    return admits_relative_spec(pc, target, 4, 33554432, 33554431)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == relative_fits(pc, target, 4, 262144, 262143))
+pub fn arm64_b19_fits(pc: u64, target: u64) -> bool {
+    return admits_relative_spec(pc, target, 4, 262144, 262143)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == relative_fits(pc, target, 4, 8192, 8191))
+pub fn arm64_b14_fits(pc: u64, target: u64) -> bool {
+    return admits_relative_spec(pc, target, 4, 8192, 8191)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == relative_fits(pc, target, 1, 1048576, 1048575))
+pub fn arm64_adr21_fits(pc: u64, target: u64) -> bool {
+    return admits_relative_spec(pc, target, 1, 1048576, 1048575)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == relative_fits(pc >> 12, target >> 12, 1, 1048576, 1048575))
+pub fn arm64_adrp21_fits(pc: u64, target: u64) -> bool {
+    return admits_relative_spec(pc >> 12, target >> 12, 1, 1048576, 1048575)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (shift <= 4 && ((target & 4095) % (1u64 << shift)) == 0))
+pub fn arm64_page_off12_fits(target: u64, shift: u64) -> bool {
+    if shift > 4 {
+        return false
+    }
+    let scale: u64 = 1
+    let unit = scale << shift
+    return ((target & 4095) % unit) == 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (pc <= 18446744073709551611 && relative_fits(pc + 4, target, 1, 2147483648, 2147483647)))
+pub fn x64_rel32_fits(pc: u64, target: u64) -> bool {
+    if pc > 18446744073709551611 {
+        return false
+    }
+    return admits_relative_spec(pc + 4, target, 1, 2147483648, 2147483647)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (width > 0 && width <= length && offset <= length - width))
+pub fn patch_fits(length: u64, offset: u64, width: u64) -> bool {
+    return width > 0 && width <= length && offset <= length - width
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (target <= 4294967295))
+pub fn abs_u32_fits(target: u64) -> bool {
+    return target <= 4294967295
+}

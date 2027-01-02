@@ -181,7 +181,8 @@ extern "C" fn keel_sl_sched_wait_idle(sched: usize, deadline: i64) -> i32
 extern "C" fn keel_sl_sched_destroy(sched: usize)
 extern "C" fn kova_sl_local_step(sched: usize) -> i32
 extern "C" fn kova_sl_tls() -> usize
-extern "C" fn kova_sl_wait_wake(task: usize, status: i32)
+extern "C" fn kova_sl_wait_wake_gen(task: usize, status: i32, expected_gen: u32) -> i32
+extern "C" fn kova_sl_task_wait_gen(task: usize) -> u32
 
 @test("only the first parked to ready transition records the waker")
 fn kova_obs_wake_chain() {
@@ -215,8 +216,9 @@ fn kova_obs_wake_chain() {
         assert(kova_sl_local_step(sched) == 1)
         let task = *ptr.from_addr[*const usize](raw + 16)
         assert(task != 0)
-        kova_sl_wait_wake(task, 0)
-        kova_sl_wait_wake(task, 0)
+        let gen = kova_sl_task_wait_gen(task)
+        assert(kova_sl_wait_wake_gen(task, 0, gen) == 1)
+        let _ = kova_sl_wait_wake_gen(task, 0, gen)
         assert(keel_sl_sched_wait_idle(sched, 0) == 1)
         keel_sl_sched_destroy(sched)
     }
@@ -291,7 +293,17 @@ fn kova_obs_parent(raw: usize) {
         assert(err != 0)
         keel_cold_err_free(err)
         keel_vscope_destroy(scope)
-        assert_eq(kova_obs_count, 2)
+        // A slow parent poll can also emit a poll pair. Keep exactly the
+        // ordered drain edges for the assertions after scheduler teardown.
+        let mut drains: i64 = 0
+        for i in 0..kova_obs_count {
+            let event = kova_obs_at(i)
+            if event.event_kind == 0x1007 || event.event_kind == 0x1008 {
+                *ptr.from_addr[*mut KovaObsRecord](kova_obs_buffer + drains as usize * 32) = event
+                drains += 1
+            }
+        }
+        assert_eq(drains, 2)
         kova_obs_install(0, 0)
         kova_obs_buffer = 0
     }

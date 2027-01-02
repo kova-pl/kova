@@ -1,0 +1,124 @@
+import stage1.pgo.kpgo_recover.{read_raw}
+import stage1.pgo.kpgo_feedback.{feedback, feedback_report}
+import stage1.pgo.kpgo_codec_v2.{Slow, le, ABSENT, MAX_COUNTER, kpgo_decode_v2, kpgo_encode_v2}
+import stage1.pgo.kpgo_catalog.{kpgo_target}
+import stage1.pgo.kpgo_attribution.{Attribution, attribution_catalog}
+import stage1.pgo.kpgo_from_obs.{Capture}
+import stage1.pgo.kpgo_inspect.{profile_match_report, profile_summary, profile_diff}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_digest}
+import stage1.pir.cbpir_pgo.{PgoCatalog, PgoFunction, CbpirPgoSite}
+import stage1.pir.cbpir_feedback.{SlowHints, initial_chunk, inline_class}
+import stage1.storage.vec.{DomainVec}
+
+const COMPLETE: i64 = 767 // five event counts, three exposures and loss
+
+fn sample(values: [8]u64, known: i64, scope: i64, source: i64, lost: u64) -> Slow {
+    let f = Frame.start("")
+    defer f.drop()
+    for i in 0..8 { f.number(if (known & (1 << i)) != 0 { values[i] } else { 0u64 }, 8) }
+    for i in 8..12 { f.number(if i == 9 { lost } else { 0u64 }, 8) }
+    return Slow { scope: scope, source: source, function: if scope == 0 { ABSENT } else { 0 },
+        ordinal: if scope == 3 { 0 } else { ABSENT }, known: known, values: f.snapshot() }
+}
+
+fn none(h: SlowHints) {
+    assert(!h.evaluate_growth && !h.early_oversized && !h.cold_error)
+    assert(!h.resume_locality && !h.investigate_fallback)
+}
+
+fn thresholds(v: [8]u64) {
+    let row = sample(v, COMPLETE, 3, 1, 0)
+    let h = feedback(row, 0, "safe")
+    assert(h.evaluate_growth && h.early_oversized && h.cold_error)
+    assert(h.resume_locality && h.investigate_fallback)
+    none(feedback(sample([39, 19, 6, 499, 9, 2000, 1000, 1000], COMPLETE, 3, 1, 0), 0, "safe"))
+    none(feedback(sample([40, 20, 0, 500, 10, 1999, 999, 999], COMPLETE, 3, 1, 0), 0, "safe"))
+    none(feedback(sample([40, 20, 6, 500, 10, 2001, 1001, 1001], COMPLETE, 3, 1, 0), 0, "safe"))
+    none(feedback(sample([2000, 20, 6, 0, 0, 2000, 1000, 1000], COMPLETE, 3, 1, 0), 0, "safe"))
+    let many = sample([0, 0, 0, MAX_COUNTER, 0, 0, 1000, MAX_COUNTER], COMPLETE, 2, 1, 0)
+    assert(feedback(many, 0, "safe").resume_locality)
+    assert(feedback(many, 0, "safe").cold_error)
+    for mask in [255, 543, 736] { none(feedback(sample(v, mask, 3, 1, 0), 0, "safe")) }
+    for scope in [0, 1] { none(feedback(sample(v, COMPLETE, scope, 1, 0), 0, "safe")) }
+    for source in 2..6 { none(feedback(sample(v, COMPLETE, 3, source, 0), 0, "safe")) }
+    none(feedback(row, 0, "off"))
+    none(feedback(row, 16, "safe"))
+    none(feedback(row, 32, "safe"))
+    none(feedback(sample(v, COMPLETE, 3, 1, 1), 0, "safe"))
+    let bounds: [3]u64 = [16, 65, 512]
+    let counts: [3]u64 = [8, 1, 1]
+    assert(initial_chunk(h, true, true, 32, 256, 256, true, bounds, counts) == 80)
+    assert(initial_chunk(h, true, true, 16, 256, 256, true, bounds, counts) == 64)
+    assert(initial_chunk(h, true, true, 32, 256, 48, true, bounds, counts) == 48)
+    assert(initial_chunk(h, false, true, 32, 256, 256, true, bounds, counts) == 32)
+    assert(initial_chunk(h, true, false, 32, 256, 256, true, bounds, counts) == 32)
+    assert(initial_chunk(h, true, true, 32, 256, 256, false, bounds, counts) == 32)
+    assert(inline_class(513, 256, true, true) == Some(1024u64))
+    assert(inline_class(4097, 512, true, true).is_none())
+    assert(inline_class(256, 512, true, false).is_none())
+}
+
+fn verify() -> Result[void, String] {
+    let v: [8]u64 = [40, 20, 5, 500, 10, 2000, 1000, 1000]
+    thresholds(v)
+    let native = read_raw("counters")?
+    assert(native.len() == 64)
+    let mut counters: [8]u64 = [0; 8]
+    for i in 0..8 { counters[i] = le(native, 8 * i, 8) }
+    let digest = pgo_digest("build")
+    let target = kpgo_target("test", "1", 8, "", "", "", "", "")
+    let cat = PgoCatalog { functions: DomainVec[PgoFunction].new(), sites: DomainVec[CbpirPgoSite].new(),
+        permutation: DomainVec[u32].new(), digest: digest, counters: 1 }
+    defer cat.destroy()
+    cat.functions.push(PgoFunction { id: 0, pkg: "app", symbol: "work", signature: digest, cfg: digest,
+        sym_hash: digest, first: 0, count: 1, text_bytes: 0, flags: 0 })
+    cat.sites.push(CbpirPgoSite { function_index: 0, ordinal: 0, kind: 1, pod_local_inst: 0, subsite: 0,
+        edge_count: 1, shape_hash: "0123456789abcdef", key: digest, counter_offset: 0, permutation_start: 0 })
+    let mut p = kpgo_decode_v2(attribution_catalog(cat, target, digest)?, Some(target))?
+    defer p.destroy()
+    let map = Attribution { wire: "", catalog: p, ranges: 0, locations: 0, build: digest, text: 0 }
+    let mut capture = Capture.create(map)
+    defer capture.destroy()
+    capture.run(2, "poll")
+    capture.poll(0, 123)?
+    capture.poll(999, 42)?
+    let obs = kpgo_decode_v2(capture.encode()?, Some(target))?
+    defer obs.destroy()
+    assert((obs.flags & 16) != 0 && obs.functions.len() == 0 && obs.sites.len() == 0 && obs.slow.len() == 0)
+    println(capture.report())
+    p.slow.push(sample(v, COMPLETE, 0, 1, 0))
+    p.slow.push(sample(counters, COMPLETE, 2, 1, 0))
+    p.slow.push(sample(v, COMPLETE, 3, 1, 0))
+    p.slow.push(sample(v, 0, 3, 2, 0))
+    let wire = kpgo_encode_v2(p)?
+    println(profile_summary(p, 0, |s: String| { return "\"" + s + "\"" }))
+    println(profile_match_report(wire, target, cat, true, 100, false, "safe")?)
+    println(profile_match_report(wire, target, cat, false, 0, false, "off")?)
+    let foreign = kpgo_target("other", "1", 8, "", "", "", "", "")
+    assert(profile_match_report(wire, foreign, cat, false, 0, false, "off").is_err())
+    let mut prior = kpgo_decode_v2(wire, Some(target))?
+    defer prior.destroy()
+    let mut before = v
+    before[4] = 9
+    let _ = prior.slow.set(0, sample(before, COMPLETE, 0, 1, 0))
+    let current = kpgo_decode_v2(wire, Some(target))?
+    defer current.destroy()
+    println(profile_diff(current, kpgo_encode_v2(prior)?)?)
+    let _ = prior.slow.set(0, sample(v, COMPLETE, 0, 1, 1))
+    let _ = prior.slow.set(3, sample(v, 512, 3, 2, 0))
+    prior.flags = prior.flags | 16
+    prior.dropped = 7
+    println(profile_diff(prior, wire)?)
+    let mut site = cat.sites.index_get(0)
+    site.shape_hash = "fedcba9876543210"
+    let _ = cat.sites.set(0, site)
+    println(feedback_report(p, "safe", Some(cat)))
+    p.dropped = 1
+    println(feedback_report(p, "safe", None))
+    return Ok(void)
+}
+
+pub fn main() -> i32 {
+    verify() catch err { println(err); return 1 }
+    return 0
+}

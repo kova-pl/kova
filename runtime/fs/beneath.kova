@@ -82,6 +82,8 @@ extern "C" fn unlinkat(parent: i32, name: usize, flags: i32) -> i32
 @no_suspend
 extern "C" fn renameat(source: i32, from: usize, parent: i32, to: usize) -> i32
 @no_suspend
+extern "C" fn linkat(source: i32, from: usize, parent: i32, to: usize, flags: i32) -> i32
+@no_suspend
 extern "C" fn strncmp(first: usize, second: usize, size: usize) -> i32
 
 pub fn posix_status(status: i32) -> i32 {
@@ -135,6 +137,19 @@ pub fn keel_pal_fs_rename(_file: i64, source: i64, from: usize, parent: i64, to:
     return posix_status(unsafe { renameat(builtin.lossy_to[i32](source), from, builtin.lossy_to[i32](parent), to) })
 }
 
+@cfg(target_os: "macos")
+pub fn keel_pal_fs_link_exclusive(parent: i64, from: usize, to: usize) -> i32 {
+    return posix_status(unsafe { linkat(builtin.lossy_to[i32](parent), from, builtin.lossy_to[i32](parent), to, 0) })
+}
+@cfg(target_os: "linux")
+pub fn keel_pal_fs_link_exclusive(parent: i64, from: usize, to: usize) -> i32 {
+    return posix_status(unsafe { linkat(builtin.lossy_to[i32](parent), from, builtin.lossy_to[i32](parent), to, 0) })
+}
+@cfg(target_os: "windows")
+pub fn keel_pal_fs_link_exclusive(_parent: i64, _from: usize, _to: usize) -> i32 {
+    return UNSUPPORTED
+}
+
 pub fn path_beneath(fd: i64, root: usize) -> bool {
     let path = unsafe { malloc(1024) }
     if path == 0 { return false }
@@ -166,7 +181,9 @@ pub fn open_beneath_dir(root: Root, relative: usize, split: usize) -> i64 {
 }
 
 @cfg(target_os: "windows")
-pub fn check_parent_fallback(_root: Root, _parent: i64, _relative: usize, _split: usize) -> i32 { return OK }
+pub fn check_parent_fallback(root: Root, parent: i64, relative: usize, split: usize) -> i32 {
+    return resolve_dir_componentwise(root, parent, relative, split)
+}
 
 @cfg(target_os: "macos")
 pub fn check_parent_fallback(_root: Root, _parent: i64, _relative: usize, _split: usize) -> i32 { return OK }
@@ -176,7 +193,6 @@ pub fn check_parent_fallback(root: Root, parent: i64, relative: usize, split: us
     return resolve_dir_componentwise(root, parent, relative, split)
 }
 
-@cfg(target_os: "linux")
 pub fn resolve_dir_componentwise(root: Root, parent: i64, relative: usize, split: usize) -> i32 {
     if split <= relative { return DENIED }
     let end_sep = load[u8](split)
@@ -186,7 +202,7 @@ pub fn resolve_dir_componentwise(root: Root, parent: i64, relative: usize, split
     let mut comp = relative
     while true {
         let mut slash = comp
-        while slash < split && load[u8](slash) != 47 { slash += 1 }
+        while slash < split && load[u8](slash) != 47 && load[u8](slash) != 92 { slash += 1 }
         let sep = load[u8](slash)
         store[u8](slash, 0)
         let child = unsafe { keel_pal_fs_open_child(cur, comp, DIRECTORY) }

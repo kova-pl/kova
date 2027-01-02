@@ -1,0 +1,141 @@
+//! CTJIT-4: `KOVA_COMPTIME_JIT=off|auto|require` policy matrix covering Wasm
+//! hosts, `--sanitize=mem`, Stage-1 offline bootstrap, denied OS confinement,
+//! and compiled-out `ct_native_exec` builds.
+package comptime
+
+import contract.{CtInvocation, CtTerminalStatus}
+import capabilities.{ct_capabilities_for_kind}
+
+pub enum CtJitMode {
+    Off,
+    Auto,
+    Require,
+}
+
+pub enum CtEngineDecision {
+    UseInterpreter,
+    UseNativeWorker,
+    FailClosed,
+}
+
+pub struct CtHostEnvironment {
+    pub compile_feature_enabled: bool,
+    pub is_wasm_host: bool,
+    pub sanitize_mem: bool,
+    pub is_stage1_bootstrap: bool,
+    pub confinement_available: bool,
+    pub confinement_denied_by_host: bool,
+    pub native_backend_available: bool,
+}
+
+impl CtHostEnvironment {
+    pub fn bootstrap_offline() -> CtHostEnvironment {
+        return CtHostEnvironment {
+            compile_feature_enabled: false,
+            is_wasm_host: false,
+            sanitize_mem: false,
+            is_stage1_bootstrap: true,
+            confinement_available: false,
+            confinement_denied_by_host: false,
+            native_backend_available: false,
+        }
+    }
+}
+
+pub struct CtPolicyDecision {
+    pub decision: CtEngineDecision,
+    pub failure_status: CtTerminalStatus,
+    pub reason: String,
+    pub effective_capabilities: u64,
+}
+
+pub fn ct_parse_jit_mode(raw: String) -> Result[CtJitMode, String] {
+    if raw == "" || raw == "auto" {
+        return Ok(CtJitMode.Auto)
+    }
+    if raw == "off" || raw == "0" || raw == "false" {
+        return Ok(CtJitMode.Off)
+    }
+    if raw == "require" || raw == "on" || raw == "1" || raw == "true" {
+        return Ok(CtJitMode.Require)
+    }
+    return Err("invalid KOVA_COMPTIME_JIT value (expected off|auto|require)")
+}
+
+pub fn ct_jit_mode_name(mode: CtJitMode) -> String {
+    return match mode {
+        CtJitMode.Off => "off",
+        CtJitMode.Auto => "auto",
+        CtJitMode.Require => "require",
+    }
+}
+
+/// Evaluate whether an invocation should run in the native worker, fall back to
+/// the authoritative HIR interpreter, or fail closed under `require`.
+pub fn ct_resolve_engine_policy(
+    mode: CtJitMode,
+    env: CtHostEnvironment,
+    invocation: CtInvocation,
+) -> CtPolicyDecision {
+    let eff_caps = invocation.capabilities_mask & ct_capabilities_for_kind(invocation.kind)
+
+    match mode {
+        CtJitMode.Off => {
+            return CtPolicyDecision {
+                decision: CtEngineDecision.UseInterpreter,
+                failure_status: CtTerminalStatus.Success,
+                reason: "KOVA_COMPTIME_JIT=off",
+                effective_capabilities: eff_caps,
+            }
+        },
+        _ => {},
+    }
+
+    // Check disqualifying host/environment conditions in strict deterministic order.
+    let mut unavail_reason = ""
+    let mut fail_status = CtTerminalStatus.RuntimeUnavailable
+
+    if env.is_stage1_bootstrap {
+        unavail_reason = "ct_native_exec disabled during Stage-1 offline bootstrap"
+    } else if !env.compile_feature_enabled {
+        unavail_reason = "ct_native_exec feature is compiled out"
+    } else if env.is_wasm_host {
+        unavail_reason = "native CT-JIT unavailable on Wasm host"
+    } else if env.sanitize_mem {
+        unavail_reason = "native CT-JIT disabled under --sanitize=mem"
+    } else if env.confinement_denied_by_host {
+        unavail_reason = "OS sandbox confinement denied by host"
+        fail_status = CtTerminalStatus.SandboxViolation
+    } else if !env.confinement_available {
+        unavail_reason = "OS sandbox confinement unavailable"
+    } else if !env.native_backend_available {
+        unavail_reason = "CT-JIT native worker backend not registered"
+    } else if !invocation.allow_native {
+        unavail_reason = "invocation opted out of native execution"
+        fail_status = CtTerminalStatus.Unsupported
+    }
+
+    if unavail_reason == "" {
+        return CtPolicyDecision {
+            decision: CtEngineDecision.UseNativeWorker,
+            failure_status: CtTerminalStatus.Success,
+            reason: "eligible for confined native worker",
+            effective_capabilities: eff_caps,
+        }
+    }
+
+    return match mode {
+        CtJitMode.Require => CtPolicyDecision {
+            decision: CtEngineDecision.FailClosed,
+            failure_status: fail_status,
+            reason: unavail_reason,
+            effective_capabilities: eff_caps,
+        },
+        _ => CtPolicyDecision {
+            decision: CtEngineDecision.UseInterpreter,
+            failure_status: CtTerminalStatus.Success,
+            reason: unavail_reason,
+            effective_capabilities: eff_caps,
+        },
+    }
+}

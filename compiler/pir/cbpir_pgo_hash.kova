@@ -1,0 +1,734 @@
+//! The operand stream is shared by reachability, numbering and hashing.
+//! Block lists hold local instruction indices, not InstTab offsets.
+package stage1.pir.cbpir_pgo_hash
+
+import stage1.pir.cbpir_format.{
+    CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE, CBPIR_OP_ALIGNOF, CBPIR_OP_ALLOCA,
+    CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_RMW,
+    CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BLOCK, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CATCH, CBPIR_OP_CLOSURE, CBPIR_OP_CONST,
+    CBPIR_OP_COPY, CBPIR_OP_DEFER, CBPIR_OP_DEREF, CBPIR_OP_DYN_CALL, CBPIR_OP_ENUM_CTOR,
+    CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_FMT_SPEC, CBPIR_OP_FN_ADDR,
+    CBPIR_OP_FOR, CBPIR_OP_IF_EXPR, CBPIR_OP_INSERT, CBPIR_OP_INTOP, CBPIR_OP_INVOKE, CBPIR_OP_JUMP,
+    CBPIR_OP_LET, CBPIR_OP_STR_CONCAT, CBPIR_OP_LT, CBPIR_OP_MAKE_DYN, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM,
+    CBPIR_OP_MEM_OP, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_PHI, CBPIR_OP_REM, CBPIR_OP_RETURN,
+    CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET, CBPIR_OP_SIMD, CBPIR_OP_SIZEOF, CBPIR_OP_SPAWN_CLOSURE,
+    CBPIR_OP_STORE, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH, CBPIR_OP_TRY,
+    CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_WIDEN, CBPIR_OP_WITH_MEM, CBPIR_OP_WRAP, CBPIR_TY_ARRAY,
+    CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_FNPTR, CBPIR_TY_I128,
+    CBPIR_TY_I8, CBPIR_TY_ISIZE, CBPIR_TY_OPT, CBPIR_TY_RES, CBPIR_TY_STRING, CBPIR_TY_STRUCT,
+    CBPIR_TY_TRAIT,
+    CBPIR_PAT_INT, CBPIR_PAT_BOOL, CBPIR_PAT_DEFAULT,
+    CBPIR_NONE, CBPIR_IF_AUX_A, CBPIR_IF_SCOPED, CbpirView, CbpirPod, CbpirInst,
+    cbpir_view_block, cbpir_view_extra_u32, cbpir_view_inst, cbpir_view_type,
+    cbpir_view_global, cbpir_cleanup_count, cbpir_cleanup_row,
+}
+import stage1.pir.cbpir_format.{cbpir_view_const, cbpir_view_field, cbpir_read_variant, cbpir_view_func, cbpir_view_sym_str}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import std.hash.blake3.{blake3}
+import std.text.{byte_at}
+import stage1.storage.vec.{DomainVec}
+
+pub const LITERAL: u32 = 0
+pub const VALUE: u32 = 1
+pub const TYPE: u32 = 2
+pub const BLOCK: u32 = 3
+pub const SYMBOL: u32 = 4
+pub const CONSTANT: u32 = 5
+pub const BINDER: u32 = 6
+pub const FUNCTION: u32 = 7
+pub const PREDECESSOR: u32 = 8
+pub const INCOMING: u32 = 9
+const GLOBAL: u32 = 10
+const VARIABLE: u32 = 11
+
+pub struct Operand {
+    pub tag: u32,
+    pub word: u32,
+}
+
+pub struct PgoCfg {
+    pub order: DomainVec[u32],
+    pub blocks: DomainVec[u32],
+    pub numbers: DomainVec[u32],
+    pub definitions: DomainVec[u32],
+    pub loops: DomainVec[bool],
+    pub operands: DomainVec[Operand],
+    pub offsets: DomainVec[i64],
+    pub permutation: DomainVec[u32],
+    pub cases: DomainVec[i64],
+    pub folded: DomainVec[bool],
+}
+
+impl PgoCfg {
+    pub fn destroy(self) {
+        self.order.drop()
+        self.blocks.drop()
+        self.numbers.drop()
+        self.definitions.drop()
+        self.loops.drop()
+        self.operands.drop()
+        self.offsets.drop()
+        self.permutation.drop()
+        self.cases.drop()
+        self.folded.drop()
+    }
+}
+
+fn narrow(n: i64) -> u32 { return builtin.lossy_to[u32](n) }
+
+pub fn pgo_extra(v: CbpirView, start: u32, offset: i64) -> Result[u32, String] {
+    let n = builtin.to[i64](start) + offset
+    if n >= v.counts[10] { return Err("pgo: invalid operand offset") }
+    return cbpir_view_extra_u32(v, narrow(n))
+}
+
+fn put(xs: DomainVec[Operand], tag: u32, word: u32) {
+    xs.push(Operand { tag: tag, word: word })
+}
+
+struct Case {
+    literal: u32,
+    destination: u32,
+    original: u32,
+    rank: u64,
+}
+
+fn earlier(a: Case, b: Case) -> bool { return a.rank < b.rank }
+
+fn switch_operands(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Result[void, String] {
+    if ins.op1 % 2 == 0 || ins.op1 > 131071 || ins.op2 >= p.insts_len {
+        return Err("pgo: invalid switch")
+    }
+    let selector = cbpir_view_inst(v, p.insts_start + ins.op2)?
+    let ty = cbpir_view_type(v, selector.type_id)?
+    let signed = (ty.kind >= CBPIR_TY_I8 && ty.kind <= CBPIR_TY_I128) || ty.kind == CBPIR_TY_ISIZE
+    let sign: u64 = if signed { 0x8000000000000000 } else { 0 }
+    let rows = DomainVec[Case].new()
+    defer rows.drop()
+    put(g.operands, VALUE, ins.op2)
+    put(g.operands, TYPE, selector.type_id)
+    put(g.operands, BLOCK, pgo_extra(v, ins.op0, 0)?)
+    g.permutation.push(0)
+    for k in 0..(builtin.to[i64](ins.op1) / 2) {
+        let literal = pgo_extra(v, ins.op0, 1 + k * 2)?
+        let c = cbpir_view_const(v, literal)?
+        rows.push(Case { literal: literal, destination: pgo_extra(v, ins.op0, 2 + k * 2)?,
+            original: narrow(k + 1), rank: c.bits_or_off ^ sign })
+    }
+    rows.sort_by(earlier)
+    for k in 0..rows.len() {
+        let row = rows.index_get(k)
+        if k > 0 && rows.index_get(k - 1).rank == row.rank { return Err("pgo: repeated case") }
+        put(g.operands, CONSTANT, row.literal)
+        put(g.operands, BLOCK, row.destination)
+        g.permutation.push(row.original)
+    }
+    return Ok(void)
+}
+
+// Only disjoint, unbound literal arms with a final fallback are equivalent
+// to one switch. Preserve the original decision chain in all other cases.
+fn literal_match(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Result[bool, String] {
+    if ins.op2 < 2 || ins.op2 > 65536 || ins.op0 >= p.insts_len { return Ok(false) }
+    let selector = cbpir_view_inst(v, p.insts_start + ins.op0)?
+    let ty = cbpir_view_type(v, selector.type_id)?
+    let signed = (ty.kind >= CBPIR_TY_I8 && ty.kind <= CBPIR_TY_I128) || ty.kind == CBPIR_TY_ISIZE
+    let sign: u64 = if signed { 0x8000000000000000 } else { 0 }
+    let rows = DomainVec[Case].new()
+    defer rows.drop()
+    let count = builtin.to[i64](ins.op2)
+    let mut fallback = CBPIR_NONE
+    for i in 0..count {
+        let id = pgo_extra(v, ins.op1, i)?
+        if id >= p.insts_len { return Err("pgo: invalid arm") }
+        let arm = cbpir_view_inst(v, p.insts_start + id)?
+        if arm.opcode != CBPIR_OP_MATCH_ARM || pgo_extra(v, arm.op2, 3)? != 0 { return Ok(false) }
+        if i == count - 1 {
+            if arm.op1 != CBPIR_PAT_DEFAULT { return Ok(false) }
+            fallback = id
+        } else {
+            if arm.op1 != CBPIR_PAT_INT && arm.op1 != CBPIR_PAT_BOOL { return Ok(false) }
+            let lo = pgo_extra(v, arm.op2, 0)?
+            let hi = pgo_extra(v, arm.op2, 1)?
+            let bits = builtin.to[u64](lo) | (builtin.to[u64](hi) << 32)
+            rows.push(Case { literal: lo, destination: id, original: narrow(i), rank: bits ^ sign })
+        }
+    }
+    rows.sort_by(earlier)
+    for i in 1..rows.len() {
+        if rows.index_get(i - 1).rank == rows.index_get(i).rank { return Ok(false) }
+    }
+    put(g.operands, VALUE, fallback)
+    g.permutation.push(narrow(count - 1))
+    for i in 0..rows.len() {
+        let row = rows.index_get(i)
+        let _ = g.folded.set(builtin.to[i64](row.destination), true)
+        put(g.operands, VALUE, row.destination)
+        g.permutation.push(row.original)
+    }
+    return Ok(true)
+}
+
+// v1 tagged slices have a third type word only on binding declarations.
+fn tagged(v: CbpirView, xs: DomainVec[Operand], start: u32, count: i64, bindings: bool) -> Result[void, String] {
+    let mut k: i64 = 0
+    let mut n: i64 = 0
+    while n < count {
+        let tag = pgo_extra(v, start, k)?
+        if tag == CBPIR_NONE && !bindings {
+            while k < count {
+                put(xs, LITERAL, pgo_extra(v, start, k)?)
+                k += 1
+            }
+            break
+        }
+        if tag < VALUE || tag > BINDER { return Err("pgo: bad operand tag") }
+        put(xs, tag, pgo_extra(v, start, k + 1)?)
+        k += 2
+        if tag == BINDER {
+            put(xs, TYPE, pgo_extra(v, start, k)?)
+            k += 1
+        }
+        n = if bindings { n + 1 } else { k }
+    }
+    if !bindings && k > count { return Err("pgo: short operand slice") }
+    return Ok(void)
+}
+
+// Contiguous opcode ranges follow the fixed v1 groups in cbpir_format.
+fn unpack(v: CbpirView, p: CbpirPod, ins: CbpirInst, g: PgoCfg) -> Result[void, String] {
+    let xs = g.operands
+    let op = ins.opcode
+    let a = ins.op0
+    let b = ins.op1
+    let c = ins.op2
+    let aux = (ins.flags & CBPIR_IF_AUX_A) != 0
+    if op == CBPIR_OP_SWITCH { return switch_operands(v, p, ins, g) }
+    if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
+        put(xs, VALUE, a)
+        put(xs, if op == CBPIR_OP_IF_EXPR && aux { VALUE } else { BLOCK }, b)
+        put(xs, if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_SCOPED) != 0 { VALUE } else { BLOCK }, c)
+    } else if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_INVOKE ||
+            (op == CBPIR_OP_AGGREGATE && !aux) || op == CBPIR_OP_PHI {
+        if op == CBPIR_OP_PHI && b % 2 != 0 { return Err("pgo: short phi") }
+        for k in 0..builtin.to[i64](b) {
+            let tag = if op != CBPIR_OP_PHI { VALUE } else if k % 2 == 0 { PREDECESSOR } else { INCOMING }
+            put(xs, tag, pgo_extra(v, a, k)?)
+        }
+        let target = if op == CBPIR_OP_INVOKE { VALUE } else if op == CBPIR_OP_AGGREGATE || op == CBPIR_OP_PHI { LITERAL }
+            else if aux { SYMBOL } else { FUNCTION }
+        put(xs, target, c)
+    } else if op == CBPIR_OP_MATCH {
+        put(xs, VALUE, a)
+        let folded = literal_match(v, p, ins, g)?
+        if !folded {
+            for k in 0..builtin.to[i64](c) { put(xs, VALUE, pgo_extra(v, b, k)?) }
+        }
+    } else if op == CBPIR_OP_MATCH_ARM {
+        put(xs, if aux { VALUE } else { BLOCK }, a)
+        put(xs, LITERAL, b)
+        put(xs, LITERAL, pgo_extra(v, c, 0)?)
+        put(xs, LITERAL, pgo_extra(v, c, 1)?)
+        put(xs, LITERAL, pgo_extra(v, c, 2)?)
+        let count = pgo_extra(v, c, 3)?
+        tagged(v, xs, c + 4, builtin.to[i64](count), true)?
+    } else if op == CBPIR_OP_AGGREGATE || (op >= CBPIR_OP_SET && op <= CBPIR_OP_FOR) ||
+            (op >= CBPIR_OP_TRY && op <= CBPIR_OP_CATCH) ||
+        (op >= CBPIR_OP_WITH_MEM && op <= CBPIR_OP_MUST_TAIL_CALL) || op == CBPIR_OP_ENUM_CTOR ||
+            (op >= CBPIR_OP_STRUCT_SPREAD && op <= CBPIR_OP_SELECT_WAIT) || op == CBPIR_OP_SPAWN_CLOSURE ||
+        (op >= CBPIR_OP_DYN_CALL && op <= CBPIR_OP_ASSERT) || op == CBPIR_OP_FMT_SPEC || op == CBPIR_OP_MEM_OP ||
+            (op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_EXPR_STMT) || op == CBPIR_OP_SIMD {
+        let base = xs.len()
+        tagged(v, xs, a, builtin.to[i64](b), false)?
+        if (op == CBPIR_OP_SET || op == CBPIR_OP_UPDATE) && xs.len() > base && xs.index_get(base).tag == SYMBOL {
+            // Writes and address-taking resolve against the same declarations as reads.
+            let destination = xs.index_get(base).word
+            let _ = xs.set(base, Operand { tag: VARIABLE, word: destination })
+        }
+        put(xs, LITERAL, c)
+    } else if op == CBPIR_OP_ATOMIC_CMPXCHG {
+        for k in 0..4 { put(xs, VALUE, pgo_extra(v, a, k)?) }
+        put(xs, SYMBOL, b)
+        put(xs, LITERAL, c)
+    } else {
+        let mut x = LITERAL
+        let mut y = LITERAL
+        let mut z = LITERAL
+        if op == CBPIR_OP_CONST { x = CONSTANT }
+        if op == CBPIR_OP_JUMP || op == CBPIR_OP_DEFER || op == CBPIR_OP_BLOCK { x = BLOCK }
+        if (op >= CBPIR_OP_COPY && op <= CBPIR_OP_LT) || op == CBPIR_OP_EXTRACT || op == CBPIR_OP_INSERT ||
+            op == CBPIR_OP_RETURN || op == CBPIR_OP_CAST ||
+            (op >= CBPIR_OP_REM && op <= CBPIR_OP_DEREF) || (op >= CBPIR_OP_INTOP && op <= CBPIR_OP_WIDEN) ||
+            op == CBPIR_OP_WRAP || op == CBPIR_OP_FIELD ||
+            op == CBPIR_OP_MAKE_DYN || op == CBPIR_OP_BRANCH_HINT ||
+            (op >= CBPIR_OP_ATOMIC_LOAD && op <= CBPIR_OP_ATOMIC_RMW) { x = VALUE }
+        if (op >= CBPIR_OP_STORE && op <= CBPIR_OP_LT) || op == CBPIR_OP_INSERT ||
+            (op >= CBPIR_OP_REM && op <= CBPIR_OP_STR_CONCAT) ||
+            op == CBPIR_OP_INTOP || op == CBPIR_OP_ATOMIC_STORE || op == CBPIR_OP_ATOMIC_RMW { y = VALUE }
+        if op == CBPIR_OP_SIZEOF || op == CBPIR_OP_ALIGNOF { x = TYPE }
+        if op == CBPIR_OP_ADDR_LOCAL { x = if b == 0 { VARIABLE } else { VALUE } }
+        if op == CBPIR_OP_VAR { x = VARIABLE }
+        if op == CBPIR_OP_LET { x = BINDER; y = VALUE; z = TYPE }
+        if op == CBPIR_OP_ALLOCA && aux { x = VALUE }
+        if op == CBPIR_OP_ADDRESS_OF { x = SYMBOL }
+        if op == CBPIR_OP_MAKE_DYN { y = GLOBAL; z = TYPE }
+        if op == CBPIR_OP_ATOMIC_LOAD { y = SYMBOL }
+        if op == CBPIR_OP_ATOMIC_STORE { z = SYMBOL }
+        if op == CBPIR_OP_FIELD { z = SYMBOL }
+        if op == CBPIR_OP_CLOSURE { x = FUNCTION; y = VALUE; z = SYMBOL }
+        if op == CBPIR_OP_FN_ADDR { x = FUNCTION; y = SYMBOL }
+        put(xs, x, a)
+        put(xs, y, b)
+        put(xs, z, c)
+    }
+    return Ok(void)
+}
+
+struct Predecessor {
+    block: u32,
+    next: i64,
+}
+
+// Immediate dominators in RPO. Each defined parent precedes its child, so
+// walking the larger index upward intersects two dominator chains.
+fn mark_loops(g: PgoCfg, heads: DomainVec[i64], preds: DomainVec[Predecessor]) {
+    let parent = DomainVec[i64].new()
+    defer parent.drop()
+    parent.push(0)
+    for i in 1..g.blocks.len() { parent.push(-1) }
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 1..g.blocks.len() {
+            let mut edge = heads.index_get(builtin.to[i64](g.blocks.index_get(i)))
+            let mut common: i64 = -1
+            while edge >= 0 {
+                let pred = preds.index_get(edge)
+                edge = pred.next
+                let mut j = builtin.to[i64](g.numbers.index_get(builtin.to[i64](pred.block)))
+                if parent.index_get(j) < 0 { continue }
+                if common < 0 { common = j }
+                while common != j {
+                    if common > j { common = parent.index_get(common) }
+                    else { j = parent.index_get(j) }
+                }
+            }
+            if parent.index_get(i) != common {
+                let _ = parent.set(i, common)
+                changed = true
+            }
+        }
+    }
+    for i in 0..g.blocks.len() {
+        let id = builtin.to[i64](g.blocks.index_get(i))
+        let mut edge = heads.index_get(id)
+        while edge >= 0 {
+            let pred = preds.index_get(edge)
+            edge = pred.next
+            let mut j = builtin.to[i64](g.numbers.index_get(builtin.to[i64](pred.block)))
+            while j > i { j = parent.index_get(j) }
+            if j == i {
+                let _ = g.loops.set(id, true)
+                break
+            }
+        }
+    }
+}
+
+// Use explicit enter/leave frames for both nested expressions and CFG cycles.
+fn walk(v: CbpirView, p: CbpirPod, g: PgoCfg) -> Result[void, String] {
+    // Dense local values need no lookup. Sparse SSA result IDs refer to
+    // definitions outside the dense range and are resolved before traversal.
+    let sparse = DomainMap[i64, u32].new()
+    defer sparse.drop()
+    for i in 0..builtin.to[i64](p.insts_len) {
+        let ins = cbpir_view_inst(v, p.insts_start + narrow(i))?
+        g.folded.push(false)
+        if ins.result_id != CBPIR_NONE && ins.result_id >= p.insts_len {
+            let _ = sparse.insert(builtin.to[i64](ins.result_id), narrow(i))
+        }
+    }
+    let stack = DomainVec[Operand].new()
+    defer stack.drop()
+    let seen = DomainVec[bool].new()
+    defer seen.drop()
+    for i in 0..builtin.to[i64](p.insts_len) {
+        g.offsets.push(g.operands.len())
+        g.cases.push(g.permutation.len())
+        g.definitions.push(CBPIR_NONE)
+        seen.push(false)
+        let mut ins = cbpir_view_inst(v, p.insts_start + narrow(i))?
+        if ins.opcode == CBPIR_OP_SWITCH && ins.op2 >= p.insts_len {
+            ins.op2 = sparse.get(builtin.to[i64](ins.op2)) ?? { return Err("pgo: unresolved selector") }
+        }
+        unpack(v, p, ins, g)?
+        for j in g.offsets.index_get(i)..g.operands.len() {
+            let mut arg = g.operands.index_get(j)
+            if (arg.tag == VALUE || arg.tag == INCOMING) && arg.word != CBPIR_NONE && arg.word >= p.insts_len {
+                arg.word = sparse.get(builtin.to[i64](arg.word)) ?? { return Err("pgo: unresolved value") }
+                let _ = g.operands.set(j, arg)
+            }
+        }
+    }
+    g.offsets.push(g.operands.len())
+    g.cases.push(g.permutation.len())
+    let heads = DomainVec[i64].new()
+    defer heads.drop()
+    let preds = DomainVec[Predecessor].new()
+    defer preds.drop()
+    for i in 0..builtin.to[i64](p.blocks_len) {
+        heads.push(-1)
+        g.numbers.push(CBPIR_NONE)
+        g.loops.push(false)
+    }
+    let owners = DomainVec[u32].new()
+    defer owners.drop()
+    let nodes = DomainVec[u32].new()
+    defer nodes.drop()
+    let ends = DomainVec[i64].new()
+    defer ends.drop()
+    let mut owner = p.entry_block
+    put(stack, BLOCK, owner)
+    while !stack.is_empty() {
+        let frame = stack.pop() ?? { break }
+        let id = frame.word
+        if id == CBPIR_NONE { continue }
+        let i = builtin.to[i64](id)
+        if frame.tag == BLOCK {
+            if id >= p.blocks_len { return Err("pgo: invalid successor") }
+            // The initial entry frame has no incoming edge.
+            if !owners.is_empty() {
+                preds.push(Predecessor { block: owner, next: heads.index_get(i) })
+                let _ = heads.set(i, preds.len() - 1)
+            }
+            if g.numbers.index_get(i) != CBPIR_NONE { continue }
+            let _ = g.numbers.set(i, 1)
+            owners.push(owner)
+            owner = id
+            put(stack, PREDECESSOR, id)
+            let block = cbpir_view_block(v, p.blocks_start + id)?
+            let nc = builtin.to[i64](block.cleanups_len)
+            for k in 0..nc { put(stack, BLOCK, pgo_extra(v, block.cleanups_start, nc - k - 1)?) }
+            put(stack, VALUE, block.tail_inst)
+            let ni = builtin.to[i64](block.insts_len)
+            for k in 0..ni { put(stack, VALUE, pgo_extra(v, block.insts_start, ni - k - 1)?) }
+        } else if frame.tag == PREDECESSOR {
+            let _ = g.numbers.set(i, 2)
+            g.blocks.push(id)
+            owner = owners.pop() ?? { return Err("pgo: missing parent") }
+        } else if frame.tag == VALUE {
+            if id >= p.insts_len { return Err("pgo: invalid use") }
+            if seen.index_get(i) { continue }
+            let _ = seen.set(i, true)
+            put(stack, INCOMING, id)
+            let mut k = g.offsets.index_get(i + 1)
+            while k > g.offsets.index_get(i) {
+                k -= 1
+                let arg = g.operands.index_get(k)
+                if arg.tag == VALUE || arg.tag == BLOCK { stack.push(arg) }
+            }
+        } else {
+            let ins = cbpir_view_inst(v, p.insts_start + id)?
+            if ins.opcode != CBPIR_OP_BRANCH_HINT {
+                nodes.push(id)
+                ends.push(builtin.to[i64](owner))
+            }
+        }
+    }
+    g.blocks.reverse()
+    // Stable counting sort by RPO, retaining first-definition order per block.
+    let cursor = DomainVec[i64].new()
+    defer cursor.drop()
+    for i in 0..g.numbers.len() { cursor.push(0) }
+    for i in 0..ends.len() {
+        let b = ends.index_get(i)
+        let _ = cursor.set(b, cursor.index_get(b) + 1)
+        g.order.push(0)
+    }
+    let mut base: i64 = 0
+    for i in 0..g.blocks.len() {
+        let b = builtin.to[i64](g.blocks.index_get(i))
+        let _ = g.numbers.set(b, narrow(i))
+        let n = cursor.index_get(b)
+        let _ = cursor.set(b, base)
+        base += n
+    }
+    mark_loops(g, heads, preds)
+    for i in 0..ends.len() {
+        let b = ends.index_get(i)
+        let pos = cursor.index_get(b)
+        let id = nodes.index_get(i)
+        let _ = g.order.set(pos, id)
+        let _ = g.definitions.set(builtin.to[i64](id), narrow(pos))
+        let _ = cursor.set(b, pos + 1)
+    }
+    // Branch hints are transparent views of their condition. They neither
+    // consume definition numbers nor contribute a profile-dependent opcode.
+    for i in 0..seen.len() {
+        if !seen.index_get(i) || g.definitions.index_get(i) != CBPIR_NONE { continue }
+        let mut target = i
+        let mut depth: i64 = 0
+        while g.definitions.index_get(target) == CBPIR_NONE {
+            let arg = g.operands.index_get(g.offsets.index_get(target))
+            if arg.tag != VALUE || arg.word >= p.insts_len || depth >= seen.len() {
+                return Err("pgo: invalid branch hint")
+            }
+            target = builtin.to[i64](arg.word)
+            depth += 1
+        }
+        let _ = g.definitions.set(i, g.definitions.index_get(target))
+    }
+    return Ok(void)
+}
+
+pub fn pgo_cfg(v: CbpirView, p: CbpirPod) -> Result[PgoCfg, String] {
+    if p.entry_block >= p.blocks_len || builtin.to[i64](p.blocks_start) + builtin.to[i64](p.blocks_len) > v.counts[8] ||
+        builtin.to[i64](p.insts_start) + builtin.to[i64](p.insts_len) > v.counts[9] {
+        return Err("pgo: invalid pod")
+    }
+    let g = PgoCfg { order: DomainVec[u32].new(), blocks: DomainVec[u32].new(),
+        numbers: DomainVec[u32].new(), definitions: DomainVec[u32].new(), loops: DomainVec[bool].new(),
+        operands: DomainVec[Operand].new(), offsets: DomainVec[i64].new(),
+        permutation: DomainVec[u32].new(), cases: DomainVec[i64].new(), folded: DomainVec[bool].new() }
+    walk(v, p, g) catch err { g.destroy(); return Err(err) }
+    return Ok(g)
+}
+
+// Binary-safe frames. Only the returned snapshot escapes this buffer.
+pub struct Frame {
+    pub bytes: DomainBytes,
+}
+
+impl Frame {
+    pub fn start(domain: String) -> Frame {
+        let f = Frame { bytes: DomainBytes.new() }
+        f.raw(domain)
+        return f
+    }
+    pub fn drop(self) { self.bytes.drop() }
+    pub fn raw(self, s: String) {
+        self.bytes.append_str(s) catch { assert_msg(false, "pgo: frame allocation") }
+    }
+    pub fn number(self, value: u64, width: i64) {
+        for j in 0..width {
+            self.bytes.push_byte(builtin.truncate[u8](value >> builtin.bitcast[u64](j * 8))) catch { assert_msg(false, "pgo: frame allocation") }
+        }
+    }
+    pub fn word(self, n: u32) { self.number(builtin.to[u64](n), 4) }
+    pub fn text(self, s: String) {
+        self.word(narrow(s.len()))
+        self.raw(s)
+    }
+    pub fn snapshot(self) -> String {
+        return self.bytes.to_str_raw() catch { assert_msg(false, "pgo: frame snapshot"); "" }
+    }
+    pub fn digest(self) -> String { return pgo_digest(self.snapshot()) }
+}
+
+pub fn pgo_digest(s: String) -> String {
+    let hash = blake3(s.as_bytes())
+    let f = Frame.start("")
+    defer f.drop()
+    for i in 0..32 { f.number(builtin.to[u64](hash[i]), 1) }
+    return f.snapshot()
+}
+
+pub fn pgo_before(a: String, b: String) -> bool {
+    for i in 0..a.len() {
+        if i == b.len() { return false }
+        if byte_at(a, i) != byte_at(b, i) { return byte_at(a, i) < byte_at(b, i) }
+    }
+    return a.len() < b.len()
+}
+
+pub fn pgo_name(v: CbpirView, id: u32) -> Result[String, String] {
+    if id == CBPIR_NONE { return Ok("") }
+    return cbpir_view_sym_str(v, id)
+}
+
+pub fn pgo_link(v: CbpirView, id: u32) -> Result[String, String] {
+    let fd = cbpir_view_func(v, id)?
+    let link = pgo_name(v, fd.link_sym)?
+    if link != "" { return Ok(link) }
+    return pgo_name(v, fd.name_sym)
+}
+
+// Recursive types use first-visit backreferences within a single hash domain.
+pub struct SemanticFrame {
+    pub v: CbpirView,
+    pub out: Frame,
+    types: DomainMap[i64, u32],
+    locals: DomainMap[i64, u32],
+}
+
+impl SemanticFrame {
+    pub fn start(v: CbpirView, domain: String) -> SemanticFrame {
+        return SemanticFrame { v: v, out: Frame.start(domain),
+            types: DomainMap[i64, u32].new(), locals: DomainMap[i64, u32].new() }
+    }
+    pub fn drop(self) {
+        self.types.drop()
+        self.locals.drop()
+        self.out.drop()
+    }
+    pub fn local(self, id: u32) -> u32 {
+        return self.locals.get_or_insert(builtin.to[i64](id), narrow(self.locals.len()))
+    }
+    pub fn fields(self, start: u32, count: u32, named: bool, depth: i64) -> Result[void, String] {
+        self.out.word(count)
+        for j in 0..builtin.to[i64](count) {
+            let row = cbpir_view_field(self.v, start + narrow(j))?
+            if named { self.out.text(pgo_name(self.v, row.name_sym)?) }
+            else { let _ = self.local(row.name_sym) }
+            self.out.word(row.flags)
+            self.out.word(row.align)
+            self.ty(row.type_id, depth)?
+        }
+        return Ok(void)
+    }
+    pub fn ty(self, id: u32, depth: i64) -> Result[void, String] {
+        if id == CBPIR_NONE { self.out.word(id); return Ok(void) }
+        let key = builtin.to[i64](id)
+        if let Some(old) = self.types.get(key) { self.out.word(old); return Ok(void) }
+        if depth > 256 { return Err("pgo: type depth") }
+        let t = cbpir_view_type(self.v, id)?
+        let f = self.out
+        let k = t.kind
+        let n = narrow(self.types.len())
+        let _ = self.types.insert(key, n)
+        f.word(n)
+        f.number(builtin.to[u64](k), 1)
+        f.number(builtin.to[u64](t.flags), 1)
+        f.number(builtin.to[u64](t.tag_bits), 2)
+        f.word(t.align)
+        f.text(pgo_name(self.v, t.name_sym)?)
+        f.text(pgo_name(self.v, t.pkg_fp_sym)?)
+        if k >= CBPIR_TY_OPT && k <= CBPIR_TY_CLOSURE && k != CBPIR_TY_ERRUNION { self.ty(t.first, depth + 1)? }
+        else { f.word(t.first) }
+        if k == CBPIR_TY_RES || k == CBPIR_TY_DYN { self.ty(t.second, depth + 1)? }
+        else if k == CBPIR_TY_ARRAY && t.second != CBPIR_NONE {
+            let length = cbpir_view_const(self.v, t.second)?
+            f.number(length.bits_or_off, 8)
+            f.word(length.len_or_hi)
+        } else { f.word(t.second) }
+        f.word(t.extra_len)
+        if k == CBPIR_TY_STRUCT { self.fields(t.extra_start, t.extra_len, true, depth + 1)? }
+        if k == CBPIR_TY_ENUM || k == CBPIR_TY_TRAIT {
+            for j in 0..builtin.to[i64](t.extra_len) {
+                let row = cbpir_read_variant(self.v.blob, t.extra_start + narrow(j))?
+                f.text(pgo_name(self.v, row.name_sym)?)
+                f.word(row.tag)
+                self.fields(row.params_start, row.params_len, true, depth + 1)?
+            }
+        }
+        if k == CBPIR_TY_ERRUNION || k == CBPIR_TY_FNPTR || k == CBPIR_TY_CLOSURE {
+            for j in 0..builtin.to[i64](t.extra_len) {
+                let item = pgo_extra(self.v, t.extra_start, j)?
+                self.ty(item, depth + 1)?
+            }
+        }
+        return Ok(void)
+    }
+    fn constant(self, id: u32, aux: bool) -> Result[void, String] {
+        let c = cbpir_view_const(self.v, id)?
+        self.ty(c.type_id, 0)?
+        self.out.word(c.len_or_hi)
+        let t = cbpir_view_type(self.v, c.type_id)?
+        if t.kind == CBPIR_TY_STRING && !(aux && c.len_or_hi == 6) {
+            let off = builtin.bitcast[i64](c.bits_or_off)
+            let n = builtin.to[i64](c.len_or_hi)
+            if off < 0 || off > self.v.counts[0] - n { return Err("pgo: string constant") }
+            self.out.bytes.append_range(self.v.blob, 400 + off, 400 + off + n) catch { return Err("pgo: constant") }
+        } else { self.out.number(c.bits_or_off, 8) }
+        return Ok(void)
+    }
+    fn reference(self, ids: DomainVec[u32], id: u32) -> Result[void, String] {
+        if id == CBPIR_NONE { self.out.word(id); return Ok(void) }
+        let n = ids.get(builtin.to[i64](id)) ?? { return Err("pgo: invalid reference") }
+        if n == CBPIR_NONE { return Err("pgo: unresolved reference") }
+        self.out.word(n)
+        return Ok(void)
+    }
+    pub fn body(self, p: CbpirPod, g: PgoCfg) -> Result[String, String] {
+        let f = self.out
+        // Declare binders before resolving uses, including references from
+        // loop bodies visited before their enclosing structured statement.
+        for i in 0..g.order.len() {
+            let j = builtin.to[i64](g.order.index_get(i))
+            for k in g.offsets.index_get(j)..g.offsets.index_get(j + 1) {
+                let a = g.operands.index_get(k)
+                if a.tag == BINDER && a.word != CBPIR_NONE { let _ = self.local(a.word) }
+            }
+        }
+        f.word(narrow(g.blocks.len()))
+        for i in 0..g.blocks.len() {
+            let block = cbpir_view_block(self.v, p.blocks_start + g.blocks.index_get(i))?
+            f.word(block.flags)
+            f.word(block.insts_len)
+            for k in 0..builtin.to[i64](block.insts_len) {
+                self.reference(g.definitions, pgo_extra(self.v, block.insts_start, k)?)?
+            }
+            self.reference(g.definitions, block.tail_inst)?
+            f.word(block.cleanups_len)
+            for k in 0..builtin.to[i64](block.cleanups_len) {
+                self.reference(g.numbers, pgo_extra(self.v, block.cleanups_start, k)?)?
+            }
+        }
+        for i in 0..g.order.len() {
+            let id = g.order.index_get(i)
+            let j = builtin.to[i64](id)
+            let ins = cbpir_view_inst(self.v, p.insts_start + id)?
+            f.number(builtin.to[u64](ins.opcode), 2)
+            f.number(builtin.to[u64](ins.flags & 0xfc7f), 2) // omit likely, unlikely and verified
+            self.ty(ins.type_id, 0)?
+            f.word(narrow(g.offsets.index_get(j + 1) - g.offsets.index_get(j)))
+            for k in g.offsets.index_get(j)..g.offsets.index_get(j + 1) {
+                let a = g.operands.index_get(k)
+                let w = a.word
+                if a.tag == VARIABLE {
+                    if let Some(local_id) = self.locals.get(builtin.to[i64](w)) {
+                        f.word(BINDER)
+                        f.word(local_id)
+                    } else {
+                        f.word(SYMBOL)
+                        f.text(pgo_name(self.v, w)?)
+                    }
+                    continue
+                }
+                f.word(a.tag)
+                if w == CBPIR_NONE || a.tag == LITERAL { f.word(w) }
+                else if a.tag == BLOCK || a.tag == PREDECESSOR { self.reference(g.numbers, w)? }
+                else if a.tag == VALUE || a.tag == INCOMING { self.reference(g.definitions, w)? }
+                else if a.tag == TYPE { self.ty(w, 0)? }
+                else if a.tag == FUNCTION { f.text(pgo_link(self.v, w)?) }
+                else if a.tag == GLOBAL {
+                    let global = cbpir_view_global(self.v, w)?
+                    f.text(pgo_name(self.v, global.name_sym)?)
+                    f.text(pgo_name(self.v, global.target_sym)?)
+                    self.ty(global.type_id, 0)?
+                }
+                else if a.tag == SYMBOL { f.text(pgo_name(self.v, w)?) }
+                else if a.tag == BINDER { f.word(self.local(w)) }
+                else if a.tag == CONSTANT { self.constant(w, (ins.flags & CBPIR_IF_AUX_A) != 0)? }
+            }
+        }
+        let n = cbpir_cleanup_count(self.v.blob, p.reserved)?
+        f.word(narrow(n))
+        for i in 0..n {
+            let binding = cbpir_cleanup_row(self.v.blob, p.reserved, i)?
+            self.reference(g.definitions, binding.inst)?
+            f.word(binding.role)
+            f.word(self.local(binding.destination))
+            f.word(self.local(binding.root))
+            f.word(binding.owner)
+            f.word(binding.kind)
+            f.word(binding.path_len)
+            for j in 0..builtin.to[i64](binding.path_len) {
+                f.word(pgo_extra(self.v, binding.path_start, j)?)
+            }
+        }
+        return Ok(f.digest())
+    }
+}

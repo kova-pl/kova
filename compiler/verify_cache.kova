@@ -1,7 +1,11 @@
 // Dependency fingerprints belong to distinct phases. A proof consumes
-// rule results. Code generation consumes neither rules nor proofs.
+// rule results. Only PCO consumers depend on the published facts.
 package stage1.verify_cache
 
+import stage1.storage.artifact.{ArtifactRoot}
+import std.crypto.{blake3_hex}
+import std.text.{starts_with}
+import stage1.verify.proof_store.{proof_object, put_object, publish_graph, lookup_graph, publish_report, report_data}
 import stage1.storage.vec.{DomainVec}
 
 pub struct DepKey {
@@ -9,6 +13,8 @@ pub struct DepKey {
     pub proof_fp: u64,
     pub codegen_fp: u64,
     pub abi_fp: u64,
+    // Empty when codegen consumes no evidence, including after revocation.
+    pub consumed_fact_digest: String = "",
 }
 
 pub struct InvalidationMask {
@@ -34,7 +40,7 @@ pub fn compute_invalidation(prev: DepKey, next: DepKey) -> InvalidationMask {
     let abi = prev.abi_fp != next.abi_fp
     let rules = abi || prev.rule_fp != next.rule_fp
     return InvalidationMask { rerun_rules: rules, rerun_proofs: rules || prev.proof_fp != next.proof_fp,
-        rerun_codegen: abi || prev.codegen_fp != next.codegen_fp }
+        rerun_codegen: prev.consumed_fact_digest != next.consumed_fact_digest || abi || prev.codegen_fp != next.codegen_fp }
 }
 
 // The caller selects a dense slot. A failed run leaves the affected phases
@@ -58,4 +64,26 @@ pub fn apply_delta(mut cache: VerifyCache, idx: i64, next: DepKey,
     if idx == cache.slots.len() { cache.slots.push(slot) }
     else { cache.slots.set(idx, slot) }
     return mask
+}
+
+// Legacy report templates never supply certificate provenance. In particular,
+// a stale flat entry shadows a migrated key until the old cache is cleaned.
+fn record_kind(key: String) -> String {
+    return if starts_with(key, "vc:") { "vc-outcome" } else { "function-result" }
+}
+
+pub fn read_proved(root: String, key: String) -> String {
+    let digest = blake3_hex(key)
+    let obj = lookup_graph(root, record_kind(key), digest) ?? { return "" }
+    let fs = ArtifactRoot.open(root) catch { return "" }
+    defer fs.destroy()
+    if fs.file_size(digest + ".proof") > 0 { return "" }
+    return report_data(root, obj)
+}
+
+pub fn publish_proved(root: String, key: String, payload: String) -> bool {
+    if payload == "" { return false }
+    if record_kind(key) == "function-result" { return publish_report(root, blake3_hex(key), payload) }
+    let id = put_object(root, proof_object(record_kind(key), blake3_hex(key), payload)) ?? { return false }
+    return publish_graph(root, id)
 }

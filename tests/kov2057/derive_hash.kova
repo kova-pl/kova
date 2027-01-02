@@ -1,0 +1,101 @@
+//! Hash stream framing used by the comparison and hash derive tests.
+package main
+
+import std.hash.{Hash, Hasher}
+
+struct RecordingHasher {
+    bytes: [160]u8,
+    len: i64,
+}
+
+impl Hasher for RecordingHasher {
+    pub fn finish(self) -> u64 { return builtin.lossy_to[u64](self.len) }
+
+    pub fn write(mut self, bytes: []u8) -> void {
+        for i in 0..bytes.len() {
+            self.bytes[self.len] = bytes[i]
+            self.len += 1
+        }
+    }
+
+    pub fn write_u64(mut self, value: u64) -> void {
+        for i in 0..8 {
+            self.bytes[self.len] = builtin.truncate[u8]((value >> (i * 8)) & 255u64)
+            self.len += 1
+        }
+    }
+}
+
+@test("string hashing records lengths and preserves caller state")
+fn string_stream() -> void {
+    let mut state = RecordingHasher { bytes: [0u8; 160], len: 0 }
+    state.write_u64(42u64)
+    "ab".hash_into(mut state)
+    "c".hash_into(mut state)
+    assert_eq(state.len, 27)
+    assert_eq(state.bytes[0], 42u8)
+    assert_eq(state.bytes[8], 2u8)
+    assert_eq(state.bytes[16], 97u8)
+    assert_eq(state.bytes[17], 98u8)
+    assert_eq(state.bytes[18], 1u8)
+    assert_eq(state.bytes[26], 99u8)
+}
+
+@derive(Hash)
+struct Strings { left: String, right: String }
+
+@derive(Hash)
+enum Message { First(i64), Second(i64) }
+
+fn recorder() -> RecordingHasher {
+    return RecordingHasher { bytes: [0u8; 160], len: 0 }
+}
+
+@test("derived hash frames fields directly in the caller's stream")
+fn derived_stream() {
+    let mut a = recorder()
+    let mut b = recorder()
+    a.write_u64(42u64)
+    b.write_u64(42u64)
+    let x = Strings { left: "ab", right: "c" }
+    let y = Strings { left: "a", right: "bc" }
+    x.hash_into(mut a)
+    y.hash_into(mut b)
+    a.write_u64(99u64)
+    assert_eq(a.len, 67)
+    assert_eq(a.bytes[0], 42u8)
+    assert_eq(a.bytes[8], 1u8)
+    assert_eq(a.bytes[16], 2u8)
+    assert_eq(a.bytes[24], 0u8)
+    assert_eq(a.bytes[32], 2u8)
+    assert_eq(b.bytes[32], 1u8)
+    assert_eq(a.bytes[40], 97u8)
+    assert_eq(a.bytes[42], 1u8)
+    assert_eq(a.bytes[50], 1u8)
+    assert_eq(a.bytes[58], 99u8)
+    assert_eq(a.bytes[59], 99u8)
+    let mut empty = recorder()
+    let e = Empty {}
+    e.hash_into(mut empty)
+    assert_eq(empty.len, 16)
+    assert_eq(empty.bytes[0], 1u8)
+    assert_eq(empty.bytes[8], 0u8)
+}
+
+@test("enum streams include the semantic discriminant before payloads")
+fn enum_stream() {
+    let mut a = recorder()
+    let mut b = recorder()
+    Message.First(7).hash_into(mut a)
+    Message.Second(7).hash_into(mut b)
+    assert_eq(a.len, 40)
+    assert_eq(a.bytes[0], 2u8)
+    assert(a.bytes[8] != b.bytes[8])
+    assert_eq(a.bytes[16], 1u8)
+    assert_eq(a.bytes[24], 0u8)
+    assert_eq(a.bytes[32], 7u8)
+    let mut c = recorder()
+    Priority[i64].Next.hash_into(mut c)
+    assert_eq(c.len, 24)
+    assert_eq(c.bytes[8], 11u8)
+}

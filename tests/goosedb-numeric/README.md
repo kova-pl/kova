@@ -9,7 +9,7 @@ Reused assets: the fixture shape follows `tests/kov1990/families/generic.kova`
 schema envelope follows `tools/baselines/numeric-boundaries/schema-v1.json`
 plus the KOV-1990 `reference.json` / budget-record fields
 (`KOVA_MONO_MAX_SPECS`, `--emit-analysis` specialization counts). The FastLanes
-conversion hot loop is deliberately **out of scope** here; it belongs to KOV-284.
+conversion hot loop has a separate [KOV-2116 report and harness](fastlanes.md).
 
 ## Layout
 
@@ -80,4 +80,75 @@ python -B tests/goosedb-numeric/test_goosedb_numeric.py
 python -B tests/goosedb-numeric/test_goosedb_numeric.py --record   # accepted-change only
 ```
 
-CTest name: `kova_kov1997_goosedb_numeric_benchmark`
+
+## KOV-2043 (211) · compact batch replay
+
+The external reference is `goosedb-kova` at
+`5a9925895e51a4769bb2794a267fee3e59006c4d`,
+`x/goose/vector/batch.kova` lines 454–506. The standalone [batch fixture](batch.kova)
+models the ordered `[]u32` input of `RowVector.take`, `take_shared` and
+`gather_selected`. Physical length is `num_rows: usize`. Output length is the
+number of entries, including duplicates. The separate `SelectivityVector`
+filter API and storage engine are outside this test. No external checkout is
+needed or modified. This evidence covers the local fixed-width model only.
+
+Conversion sites and invariants
+
+- Setup checks signed row count → `usize` and selected positions → `u32`
+  with `builtin.try_to`. Only positions need to fit in 32 bits.
+- Validation checks slice lengths → `usize`, validity length, logical length →
+  `i64` for hit accounting and each widened index against physical length.
+  `checked_mul` guards physical and gathered i64 byte spans (8 bytes each)
+  and compact index storage (4 bytes each). These span guards are local
+  checks for the fixed-width fixture.
+- The loop borrows the validated buffers. Each lookup widens `u32` →
+  `usize` losslessly. A physical validity flag gates the comparison.
+  Trace output additionally widens the index to `i64`.
+- Boundary assertions cover empty input, selection on empty input, mismatched
+  masks, duplicate null and valid rows, a late index equal to length and a
+  maximum index. Synthetic counts exercise negative input, the u32 limit,
+  the next count on wide targets, signed overflow and the last safe and
+  first overflowing 8-byte spans without allocating large buffers.
+
+### Replay and observed results
+
+From the repository root with `KOVA_BIN` pointing at the stage1 executable
+
+```sh
+export KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std"
+export KEEL_FRONTEND_CACHE=0 KEEL_CGU_CACHE=0
+python3 -B tests/goosedb-numeric/test_goosedb_numeric.py
+python3 -B tests/goosedb-numeric/test_goosedb_batch.py
+```
+
+CTest names are `kova_kov1997_goosedb_numeric_perf` and
+`kova_kov2043_goosedb_batch`. The second runner prints JSON with raw timings.
+On macOS 27.0.1 arm64, Kova 0.5.0 stage1, Python 3.9.6, the original six
+tests passed. The new test compared 18,432 ordered (index, signed value,
+result) triples with zero differences across the fixture, a temporary
+instrumented copy of KOV-1997 and Python. Result codes are -1 for null,
+0 for false and 1 for true. All twelve hit totals also matched.
+
+| Selection | Rows per mask | No nulls | Dense | Sparse | All null |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| all | 4096 | 2042 | 1022 | 1917 | 0 |
+| none | 0 | 0 | 0 | 0 | 0 |
+| sparse | 512 | 252 | 252 | 127 | 0 |
+
+Both measured binaries used `--opt=2`, seed `0x5eed1234`, 4096 rows,
+all selected, no nulls, signed comparison against zero. Compile wall time
+includes linking with separate fresh global cache directories. After one
+warmup, each of three processes timed 64 batches. Throughput uses the median
+total. Peak RSS is the maximum child high-water mark across those processes
+via `wait4` on macOS/Linux (JSON null elsewhere).
+
+| Series | Compile ms | Three totals (µs) | Rows/s | Peak RSS bytes |
+| --- | ---: | --- | ---: | ---: |
+| goosedb.compare.i64 | 850.1 | 4217, 3047, 4221 | 62,163,623 | 2,146,304 |
+| goosedb.batch.i64 | 857.9 | 1508, 435, 1186 | 221,032,040 | 2,162,688 |
+
+The original kernel evaluates selection and null modes in the loop. The
+gather benchmark prepares and validates indices and flags before timing.
+RSS includes setup and all series in each executable, including the original
+unsigned and trait series. Short samples vary substantially. These numbers
+cannot isolate conversion cost or predict engine performance.

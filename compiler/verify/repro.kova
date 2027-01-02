@@ -1,0 +1,414 @@
+//! Convert model atoms to typed Kova syntax while HIR is still alive.
+//! Never splice a solver-supplied identifier, expression or raw literal.
+package stage1.verify.repro
+
+import stage1.kova_hir_model.{TypedHir, HirFunc, HIR_EXPR_BINARY}
+import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
+import stage1.storage.artifact.{ArtifactRoot}
+import std.json.{JsonBuilder}
+import std.crypto.{blake3_hex}
+import stage1.kova_hir_pool.{hir_i64}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.semantic_closure.{SemanticGraph}
+import stage1.verify.semantic_hir.{proof_symbol}
+import stage1.verify.hir_to_smt.{VerifyVcGoal}
+import stage1.verify.smt_enum.{hir_enum_payload_type}
+import stage1.verify.smt_emit.{smt_type_from_hir, smt_sanitize_ident, smt_scalar_sort, SmtParamInfo}
+import stage1.verify.z3_runner.{CounterexampleBinding, VcDeadline, WitnessBudget}
+import std.fmt.{Buf, fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, trim, ends_with, starts_with, contains}
+
+const COLLECTION_LIMIT: i64 = 16
+
+fn replay_parse_dec_u64(s: String) -> Option[u64] {
+    let n = byte_len(s)
+    if n == 0 { return None }
+    let max_u64: u64 = 18446744073709551615
+    let mut acc: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return None }
+        let ud: u64 = builtin.lossy_to[u64](c - 48)
+        if acc > (max_u64 - ud) / 10 { return None }
+        acc = acc * 10 + ud
+        i += 1
+    }
+    return Some(acc)
+}
+
+fn replay_format_literal(ty: String, raw_val: String) -> Option[String] {
+    let v = trim(raw_val)
+    if v == "" { return None }
+    if ty == "bool" {
+        if v == "true" || v == "false" { return Some(v) }
+        return None
+    }
+    if ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
+        let Some(uval) = replay_parse_dec_u64(v) else { return None }
+        if ty == "u8" && uval > 255 { return None }
+        if ty == "u16" && uval > 65535 { return None }
+        if ty == "u32" && uval > 4294967295 { return None }
+        return Some(fmt_u64(uval))
+    }
+    if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize" {
+        let neg = byte_at(v, 0) == 45
+        let mag_str = if neg { byte_slice(v, 1, byte_len(v)) } else { v }
+        let Some(mag) = replay_parse_dec_u64(mag_str) else { return None }
+        if ty == "i8" {
+            if neg {
+                if mag > 128 { return None }
+                if mag == 128 { return Some("builtin.lossy_to[i8](-128)") }
+                if mag == 0 { return Some("0") }
+                return Some("-" + fmt_u64(mag))
+            }
+            if mag > 127 { return None }
+            return Some(fmt_u64(mag))
+        }
+        if ty == "i16" {
+            if neg {
+                if mag > 32768 { return None }
+                if mag == 32768 { return Some("builtin.lossy_to[i16](-32768)") }
+                if mag == 0 { return Some("0") }
+                return Some("-" + fmt_u64(mag))
+            }
+            if mag > 32767 { return None }
+            return Some(fmt_u64(mag))
+        }
+        if ty == "i32" {
+            if neg {
+                if mag > 2147483648 { return None }
+                if mag == 2147483648 { return Some("builtin.lossy_to[i32](-2147483648)") }
+                if mag == 0 { return Some("0") }
+                return Some("-" + fmt_u64(mag))
+            }
+            if mag > 2147483647 { return None }
+            return Some(fmt_u64(mag))
+        }
+        // i64 / isize
+        if neg {
+            if mag > 9223372036854775808 { return None }
+            if mag == 9223372036854775808 {
+                if ty == "isize" { return Some("builtin.lossy_to[isize](-9223372036854775807 - 1)") }
+                return Some("(-9223372036854775807 - 1)")
+            }
+            if mag == 0 { return Some("0") }
+            return Some("-" + fmt_u64(mag))
+        }
+        if mag > 9223372036854775807 { return None }
+        return Some(fmt_u64(mag))
+    }
+    return None
+}
+
+// Array data has no scalar SmtParamInfo. Query bounded selects in the same
+// model as the length and scalar arguments, never in a second SAT model.
+pub fn collection_queries(hir: TypedHir, f: HirFunc, goal: VerifyVcGoal) -> String {
+    let mut definitions = ""
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        let ty = smt_type_from_hir(hir, p.type_id)
+        if !ty.is_array || ty.fixed_len > COLLECTION_LIMIT { continue }
+        let name = hir.pool.sym_text(p.name_sym)
+        let prefix = smt_sanitize_ident("p_" + name + "_data") + "_"
+        let decl = "(declare-const " + prefix
+        let start = find_byte_offset(goal.smt2, decl, 0) ?? { continue }
+        let end = find_byte_offset(goal.smt2, " (Array ", start) ?? { continue }
+        let suffix = byte_slice(goal.smt2, start + decl.len(), end)
+        if parse_i64(suffix).is_none() { continue }
+        let row = hir.pool.type_row(p.type_id)
+        let elem = smt_type_from_hir(hir, row.first)
+        let n = if ty.is_slice { COLLECTION_LIMIT } else { ty.fixed_len }
+        for j in 0..n {
+            let sym = f"__repro_{i}_{j}"
+            definitions = definitions + "(define-fun " + sym + " () " + smt_scalar_sort(elem.bits, elem.is_bool) +
+                " (select " + prefix + suffix + " (_ bv" + fmt_i64(j) + " 64)))\n"
+            goal.params.push(SmtParamInfo { smt_name: sym, kova_name: f"{name}[{j}]", kova_type: elem.type_name,
+                bits: elem.bits, signed: elem.signed, is_bool: elem.is_bool, kind: "element",
+                file: "", line: hir_i64(f.span.line), col: builtin.to[i64](f.span.col) })
+        }
+    }
+    return definitions
+}
+
+fn atom(model: DomainVec[CounterexampleBinding], name: String) -> String {
+    for b in model {
+        if b.name == name && (b.kind == "param" || b.kind == "field" || b.kind == "element") {
+            return b.value
+        }
+    }
+    return ""
+}
+
+fn type_name(hir: TypedHir, tid: u32, depth: i64) -> String {
+    if depth > 12 { return "" }
+    let ty = smt_type_from_hir(hir, tid)
+    if ty.is_option { return "Option[" + type_name(hir, hir.pool.type_row(tid).first, depth + 1) + "]" }
+    return ty.type_name
+}
+
+fn literal(hir: TypedHir, tid: u32, path: String, model: DomainVec[CounterexampleBinding],
+           depth: i64, deadline: VcDeadline) -> Option[String] {
+    if deadline.remaining_ms() == 0 || depth > 12 { return None }
+    let ty = smt_type_from_hir(hir, tid)
+    let row = hir.pool.type_row(tid)
+    if ty.is_option {
+        let tag = atom(model, path + ".is_some")
+        if tag == "false" { return Some("None") }
+        if tag != "true" { return None }
+        let payload = literal(hir, row.first, path + ".val", model, depth + 1, deadline) ?? { return None }
+        return Some("Some(" + payload + ")")
+    }
+    if ty.is_array {
+        let mut n = ty.fixed_len
+        if ty.is_slice { n = parse_i64(atom(model, path + ".len")) ?? { return None } }
+        if n < 0 || n > COLLECTION_LIMIT { return None }
+        let mut values = "["
+        for i in 0..n {
+            let x = literal(hir, row.first, f"{path}[{i}]", model, depth + 1, deadline) ?? { return None }
+            if i > 0 { values = values + ", " }
+            values = values + x
+        }
+        return Some(values + "]")
+    }
+    if ty.is_struct || ty.is_enum {
+        if hir_i64(row.def_id) >= hir.types.len() { return None }
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        if ty.is_struct {
+            let mut value = ty.type_name + " { "
+            for i in 0..hir_i64(td.field_len) {
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+                let name = hir.pool.sym_text(fd.name_sym)
+                let field = literal(hir, fd.type_id, path + "." + name, model, depth + 1, deadline) ?? { return None }
+                if i > 0 { value = value + ", " }
+                value = value + name + ": " + field
+            }
+            return Some(value + " }")
+        }
+        let tag = atom(model, if ty.is_payload_enum { path + ".tag" } else { path })
+        for i in 0..hir_i64(td.variant_len) {
+            let vd = hir.variants.index_get(hir_i64(td.variant_start) + i)
+            if tag != fmt_i64(hir_i64(vd.tag)) { continue }
+            let name = hir.pool.sym_text(vd.name_sym)
+            let mut value = ty.type_name + "." + name
+            if vd.payload_len == 0 { return Some(value) }
+            value = value + "("
+            for j in 0..hir_i64(vd.payload_len) {
+                let inner = hir_enum_payload_type(hir, tid, vd, j)
+                let x = literal(hir, inner, f"{path}.{name}.{j}", model, depth + 1, deadline) ?? { return None }
+                if j > 0 { value = value + ", " }
+                value = value + x
+            }
+            return Some(value + ")")
+        }
+        return None
+    }
+    return replay_format_literal(ty.type_name, atom(model, path))
+}
+
+pub fn decode_arguments(hir: TypedHir, f: HirFunc, model: DomainVec[CounterexampleBinding]) -> (bool, String, String) {
+    return decode_arguments_with_budget(hir, f, model, WitnessBudget {})
+}
+
+// Replay preparation is optional. Never publish partial argument lists or
+// charge reconstruction of a nested collection to the primary VC deadline.
+pub fn decode_arguments_with_budget(hir: TypedHir, f: HirFunc,
+    model: DomainVec[CounterexampleBinding], budget: WitnessBudget) -> (bool, String, String) {
+    let deadline = VcDeadline.new(budget.replay_ms)
+    let mut decls = ""
+    let mut args = ""
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        let path = hir.pool.sym_text(p.name_sym)
+        let value = literal(hir, p.type_id, path, model, 0, deadline) ?? { return (false, "", "") }
+        let ty = smt_type_from_hir(hir, p.type_id)
+        let mut name = type_name(hir, p.type_id, 0)
+        let var_name = "__rp_" + fmt_i64(i)
+        if i > 0 { args = args + ", " }
+        args = args + var_name
+        if ty.is_slice {
+            let n = parse_i64(atom(model, path + ".len")) ?? { return (false, "", "") }
+            name = "[" + fmt_i64(n) + "]" + type_name(hir, hir.pool.type_row(p.type_id).first, 0)
+            args = args + "[0.." + fmt_i64(n) + "]"
+        }
+        decls = decls + "    let " + var_name + ": " + name + " = " + value + "\n"
+    }
+    if deadline.remaining_ms() == 0 { return (false, "", "") }
+    return (true, decls, args)
+}
+
+pub struct ReproSite {
+    pub id: String = "",
+    pub start: i64 = 0,
+    pub end: i64 = 0,
+    pub left: String = "",
+    pub right: String = "",
+    pub op: String = "",
+    pub ty: String = "",
+}
+
+fn tokens(stream: SyntaxTokenStream, span: AstSpan) -> String {
+    let mut out = ""
+    for i in hir_i64(span.tok_start)..hir_i64(span.tok_end) {
+        if out != "" { out = out + " " }
+        out = out + stream.texts.index_get(i)
+    }
+    return out
+}
+
+// Arithmetic traps do not carry locations. For binary expressions isolate
+// the exact typed operation after both operands have been evaluated. Matching
+// the entry marker without an exit marker excludes traps elsewhere in the SUT.
+pub fn repro_site(hir: TypedHir, f: HirFunc, streams: DomainVec[SyntaxTokenStream],
+                  g: VerifyVcGoal, id: String) -> ReproSite {
+    let plain = ReproSite { id: id }
+    let file = builtin.to[i64](g.span.file_id)
+    if g.kind != "safety" || f.span.file_id != g.span.file_id || file >= streams.len() ||
+        g.span.tok_start < f.span.tok_start || g.span.tok_end > f.span.tok_end { return plain }
+    let stream = streams.index_get(file)
+    let first = hir_i64(g.span.tok_start)
+    let end = hir_i64(g.span.tok_end)
+    if first >= end || end > stream.len() { return plain }
+    for e in hir.exprs {
+        if e.kind != HIR_EXPR_BINARY || e.span.file_id != g.span.file_id ||
+            e.span.tok_start != g.span.tok_start || e.span.tok_end != g.span.tok_end { continue }
+        let op = if e.data0 == 43 && g.goal_name == "overflow_add" { "+" }
+            else if e.data0 == 45 && g.goal_name == "overflow_sub" { "-" }
+            else if e.data0 == 42 && g.goal_name == "overflow_mul" { "*" }
+            else if e.data0 == 47 && g.goal_name == "div_by_zero" { "/" }
+            else if e.data0 == 37 && g.goal_name == "rem_by_zero" { "%" } else { "" }
+        if op == "" || hir_i64(e.data1) >= hir.exprs.len() || hir_i64(e.data2) >= hir.exprs.len() { return plain }
+        let a = hir.exprs.index_get(hir_i64(e.data1))
+        let b = hir.exprs.index_get(hir_i64(e.data2))
+        if a.type_id != e.type_id || b.type_id != e.type_id || a.span.file_id != g.span.file_id ||
+            b.span.file_id != g.span.file_id || a.span.tok_start < e.span.tok_start ||
+            b.span.tok_end > e.span.tok_end || a.span.tok_end > b.span.tok_start { return plain }
+        return ReproSite { id: id, start: stream.offsets.index_get(first),
+            end: stream.offsets.index_get(end - 1) + stream.lengths.index_get(end - 1),
+            left: tokens(stream, a.span), right: tokens(stream, b.span), op: op,
+            ty: smt_type_from_hir(hir, e.type_id).type_name }
+    }
+    return plain
+}
+
+// Slice the source snapshot used to produce this VC, before discarding HIR.
+// Keep imports, types, methods and ambiguous declaration boundaries intact.
+// Preserving newlines lets runtime contract locations identify the same guard.
+pub fn replay_source(src: String, hir: TypedHir, f: HirFunc, stream: SyntaxTokenStream,
+                     graph: SemanticGraph, site: ReproSite) -> String {
+    let roots = DomainVec[String].new()
+    roots.push(proof_symbol(hir, f))
+    let needed = graph.reachable_from(roots)
+    let mut out = Buf.new()
+    defer out.drop()
+    let mut pos: i64 = 0
+    let mut shift: i64 = 0
+    for other in hir.funcs {
+        if other.is_imported || other.is_method || other.is_generic || other.is_header ||
+            other.span.file_id != f.span.file_id || hir.mono_origin_fn.contains(hir_i64(other.def_id)) ||
+            needed.contains(proof_symbol(hir, other)) { continue }
+        let first = hir_i64(other.span.tok_start)
+        let last = hir_i64(other.span.tok_end) - 1
+        if first >= last || last >= stream.len() || stream.texts.index_get(last) != "}" { continue }
+        let head = stream.texts.index_get(first)
+        if head != "fn" && head != "pub" && head != "@" { continue }
+        if first > 0 && stream.texts.index_get(first - 1) != "}" &&
+            !(first == 2 && stream.texts.index_get(0) == "package") { continue }
+        let start = stream.offsets.index_get(first)
+        let end = stream.offsets.index_get(last) + stream.lengths.index_get(last)
+        if start < pos || end > src.len() || (start < site.end && end > site.start) { continue }
+        out.append(byte_slice(src, pos, start))
+        let mut removed = end - start
+        for i in start..end {
+            if byte_at(src, i) == 10 { out.append("\n"); removed -= 1 }
+        }
+        if end <= site.start { shift += removed }
+        pos = end
+    }
+    out.append(byte_slice(src, pos, src.len()))
+    let mut adjusted = site
+    adjusted.start -= shift
+    adjusted.end -= shift
+    return instrument_site(out.finish(), adjusted)
+}
+
+fn instrument_site(src: String, site: ReproSite) -> String {
+    if site.op == "" || site.end > src.len() { return src }
+    let call = "__fv_op(" + site.left + ", " + site.right + ")"
+    let helper = "\nfn __fv_op(a: " + site.ty + ", b: " + site.ty + ") -> " + site.ty + " {\n" +
+        "    println(\"fv-enter-" + site.id + "\")\n" +
+        "    let value = a " + site.op + " b\n" +
+        "    println(\"fv-leave-" + site.id + "\")\n    return value\n}\n"
+    return byte_slice(src, 0, site.start) + call + byte_slice(src, site.end, src.len()) + helper
+}
+
+pub fn regression_test(src: String, site: ReproSite, name: String, decls: String, args: String,
+                       returns_void: bool) -> String {
+    let invoke = if returns_void { "    " } else { "    let _ = " }
+    return src + "\n@test(\"regression " + site.id + "\")\nfn __fv_regression() {\n" +
+        decls + invoke + name + "(" + args + ")\n}\n\nfn main() { __fv_regression() }\n"
+}
+
+pub fn matches_obligation(site: ReproSite, kind: String, detail: String, line: i64,
+                          code: i64, stdout: String, stderr: String) -> bool {
+    if code != 101 { return false }
+    let trap = trim(stderr)
+    if kind == "ensures" {
+        // A conjunct, another guard on the same line, an entry failure or a
+        // generic nonzero exit is insufficient evidence for this obligation.
+        return starts_with(detail, "@ensures(") && !contains(detail, "&&") &&
+            starts_with(trap, "keel runtime trap: contract violation: " + detail + " at ") &&
+            ends_with(trap, "replay_harness.kova:" + fmt_i64(line))
+    }
+    if kind != "safety" || site.op == "" || !ends_with(trim(stdout), "fv-enter-" + site.id) { return false }
+    if site.op == "/" || site.op == "%" {
+        return trap == "keel runtime trap: division by zero" || trap == "keel runtime trap: remainder by zero"
+    }
+    return trap == "keel runtime trap: arithmetic overflow"
+}
+
+pub struct ReproResult {
+    pub status: String = "symbolic_only",
+    pub test_file: String = "",
+    pub metadata_file: String = "",
+}
+
+// Publish the metadata last. Readers can check the digest of the exact source
+// compiled above, including when a previous publication was interrupted.
+pub fn emit_repro(dir: String, site: ReproSite, source: String, matched: bool,
+                  function: String, goal: String, kind: String, line: i64, col: i64,
+                  model: DomainVec[CounterexampleBinding], reason: String) -> Result[ReproResult, String] {
+    let fs = ArtifactRoot.open(dir) catch { return Err("cannot open --emit-repro directory") }
+    defer fs.destroy()
+    let stem = "regression_" + site.id
+    let test = if source != "" { stem + "_test.kova" } else { "" }
+    let meta = stem + ".json"
+    let status = if matched && source != "" { "reproduced" } else { "symbolic_only" }
+    if source != "" && !fs.write_atomic(test, source) { return Err("cannot publish regression test") }
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", "kova.verify.repro.v1")
+    jb.field_str("obligation_id", site.id)
+    jb.field_str("function", function)
+    jb.field_str("goal", goal)
+    jb.field_str("kind", kind)
+    jb.field_i64("line", line)
+    jb.field_i64("col", col)
+    jb.field_str("status", status)
+    jb.field_str("test", test)
+    if source != "" { jb.field_str("source_digest", blake3_hex(source)) }
+    if !matched { jb.field_str("reason", reason) }
+    jb.begin_field_array("witness")
+    for binding in model {
+        jb.begin_object()
+        jb.field_str("name", binding.name)
+        jb.field_str("type", binding.kova_type)
+        jb.field_str("value", binding.value)
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.end_object()
+    if !fs.write_atomic(meta, jb.finish() + "\n") { return Err("cannot publish regression metadata") }
+    return Ok(ReproResult { status: status, test_file: test, metadata_file: meta })
+}

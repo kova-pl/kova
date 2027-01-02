@@ -15,6 +15,7 @@ import kova_syntax_decl
 import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
 import kova_hir_pool
 import kova_hir_model
+import kova_hir_manager_contracts
 import kova_hir_resolve_exports
 import kova_hir_check_closures
 import kova_hir_check_expr
@@ -441,6 +442,8 @@ fn is_pure_contract_builtin(bname: String) -> bool {
            str_eq(bname, "$intop.rotr") ||
            str_eq(bname, "builtin.to") ||
            str_eq(bname, "builtin.lossy_to") ||
+           str_eq(bname, "builtin.try_to") ||
+           str_eq(bname, "builtin.narrow") ||
            str_eq(bname, "builtin.truncate") ||
            str_eq(bname, "builtin.bitcast") ||
            str_eq(bname, "builtin.size_of") ||
@@ -977,7 +980,10 @@ fn check_one_fn_contract(stream: SyntaxTokenStream, ann: AstNode, kind: u32, kin
     let prev_ghost_blk = st.in_ghost_block
     st.in_ghost = true
     st.in_ghost_block = true
+    let manager_post = kind == HIR_CONTRACT_ENSURES && hir.manager_contracts.contains(hir_i64(fn_def_id))
+    if manager_post { let _ = hir.attributes.insert("$manager_post", hir_fmt_u32(fn_def_id)) }
     let (cond, next) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast, HIR_TID_BOOL)
+    if manager_post { let _ = hir.attributes.insert("$manager_post", "") }
     st = next
     st.in_ghost = prev_ghost
     st.in_ghost_block = prev_ghost_blk
@@ -995,7 +1001,18 @@ fn check_one_fn_contract(stream: SyntaxTokenStream, ann: AstNode, kind: u32, kin
         return st
     }
 
+    let mut uses_exit = false
+    if manager_post {
+        for idx in expr_start..hir.exprs.len() {
+            let term = hir.exprs.index_get(idx)
+            if term.kind == HIR_EXPR_GHOST && term.data0 == HIR_NONE && term.data3 == HIR_NONE && term.data1 == 0 {
+                uses_exit = true
+                break
+            }
+        }
+    }
     hir.contracts.push(HirContract {
+        uses_boundary_exit: uses_exit,
         kind: kind,
         owner_id: fn_def_id,
         expr_id: cond,
@@ -1003,6 +1020,7 @@ fn check_one_fn_contract(stream: SyntaxTokenStream, ann: AstNode, kind: u32, kin
         span: ann.span,
         source_text: contract_source_text(stream, start, expr_tok_end),
         reason: reason_txt,
+        public_source: false
     })
     return st
 }
@@ -1013,6 +1031,7 @@ pub fn check_fn_contracts(arena: AstArena, stream: SyntaxTokenStream, annotation
     if annotations == AST_NONE { return st }
     let list = arena.node(annotations)
     if list.kind != AST_LIST { return st }
+    resolve_manager_contract(hir, arena, stream, list, f)
     let mut i: i64 = 0
     while i < hir_i64(list.data1) {
         let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
@@ -1201,6 +1220,7 @@ pub fn check_struct_invariants(asts: DomainVec[AstArena], streams: DomainVec[Syn
             let td = hir.types.index_get(hir_i64(def_id))
 
             let dummy_fn = HirFunc {
+                is_header: false,
                 def_id: HIR_NONE,
                 name_sym: td.name_sym,
                 link_sym: td.name_sym,
@@ -1224,7 +1244,7 @@ pub fn check_struct_invariants(asts: DomainVec[AstArena], streams: DomainVec[Syn
                 effect_flags: HIR_EFF_PURE | HIR_EFF_NO_SUSPEND,
                 effects_of_param_mask: 0,
                 body_id: HIR_NONE,
-                span: td.span,
+                span: td.span
             }
             let dummy_meta = HirFrontendDeclMeta {
                 def_id: HIR_NONE,
@@ -1369,7 +1389,6 @@ pub fn check_struct_invariants(asts: DomainVec[AstArena], streams: DomainVec[Syn
                 })
             }
 
-            field_local_to_sym.destroy()
             st.destroy()
         }
         fi += 1
@@ -1443,7 +1462,7 @@ pub fn check_bodyless_fn_contracts(asts: DomainVec[AstArena], streams: DomainVec
                         ai += 1
                         if ann.kind == AST_ANNOTATION {
                             let aname = arena.str_at(ann.data0)
-                            if str_eq(aname, "requires") || str_eq(aname, "ensures") {
+                            if str_eq(aname, "requires") || str_eq(aname, "ensures") || aname == "manager_exit_lemma" {
                                 hir.diags.error("E0891", ann.span,
                                     "@" + aname + " on bodyless trait methods is not supported; attach contracts on concrete functions or impl methods")
                             }

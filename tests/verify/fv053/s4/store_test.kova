@@ -1,0 +1,66 @@
+package fv_s4_store_test
+
+import stage1.verify.proof_store
+import stage1.storage.artifact.{ArtifactRoot}
+import std.crypto.{blake3_hex}
+import std.text.{byte_slice}
+import std.process.{env_get}
+import std.par.{join}
+
+@test("truncation, corruption and revocation invalidate a complete graph")
+fn integrity() {
+    let root = env_get("S4_STORE") ?? { "/tmp" }
+    let fs = ArtifactRoot.open(root) catch { assert(false); return }
+    defer fs.destroy()
+    let key = blake3_hex(root + "graph")
+    let child = proof_object("coverage", key, "complete")
+    let id = put_object(root, child) ?? { assert(false); return }
+    let head = proof_object("function-result", key, "result")
+    head.children.push(id)
+    let top = put_object(root, head) ?? { assert(false); return }
+    assert(publish_graph(root, top))
+    let found = lookup_graph(root, head.kind, key) ?? { assert(false); return }
+    assert(found.data == "result")
+    let path = "fv053-v1/objects/" + byte_slice(id, 0, 2) + "/" + id + ".obj"
+    let raw = fs.read_to_string(path, 16777216) catch { assert(false); return }
+    assert(fs.write_atomic(path, byte_slice(raw, 0, raw.len() - 1)))
+    assert(lookup_graph(root, head.kind, key).is_none())
+    assert(!publish_graph(root, top))
+    assert(fs.write_atomic(path, "X" + byte_slice(raw, 1, raw.len())))
+    assert(read_graph(root, top).is_none())
+    assert(fs.write_atomic(path, raw))
+    assert(read_graph(root, top).is_some())
+    let rev = put_object(root, proof_object("revocation", key, "withdrawn")) ?? { assert(false); return }
+    assert(publish_graph(root, rev))
+    assert(!publish_graph(root, top))
+    assert(lookup_graph(root, head.kind, key).is_none())
+    assert(fs.remove("fv053-v1/revocations/" + key + ".ref"))
+}
+
+fn publish_pair(root: String, key: String, value: String) -> bool {
+    let child = put_object(root, proof_object("vc-outcome", key, value)) ?? { println("put child"); return false }
+    let obj = proof_object("function-result", key, value)
+    obj.children.push(child)
+    let id = put_object(root, obj) ?? { println("put head"); return false }
+    if !publish_graph(root, id) { println("publish"); return false }
+    return true
+}
+
+fn check_pairs(root: String, key: String, prefix: String) -> bool {
+    for i in 0..32 {
+        if !publish_pair(root, key, prefix + f"{i}") { return false }
+        let obj = lookup_graph(root, "function-result", key) ?? { println("lookup"); return false }
+        let child = read_graph(root, obj.children.index_get(0)) ?? { return false }
+        if child.data != obj.data { println("mismatch"); return false }
+    }
+    return true
+}
+
+@test("concurrent publishers and readers observe only matching parent and child")
+fn concurrent() {
+    let root = env_get("S4_STORE") ?? { "/tmp" }
+    let key = blake3_hex("concurrent")
+    let (a, b) = join[bool, bool](|| { return check_pairs(root, key, "one") },
+                                  || { return check_pairs(root, key, "two") })
+    assert(a && b)
+}

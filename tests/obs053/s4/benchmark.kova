@@ -1,0 +1,72 @@
+// In-memory capture decode + structural indexing. The driver separately
+// records process wall time, including setup, validation and teardown.
+import std.collections.{Vec}
+import std.time.{Instant}
+import std.obs.capture_index.{IndexedEvent, empty_event, index_capture, EventId, PARK, RUNNABLE, WINNER, CONTEND}
+
+struct Record {
+    seq: u64, worker: u64, ticks: u64, task: u64, incarnation: u64,
+    lock: u64, generation: u64, wait: u64, kind: u32, parent: u64,
+}
+
+fn capture(n: i64) -> Vec[Record] {
+    let mut wire = Vec[Record].with_capacity(n)
+    let size = builtin.lossy_to[u64](n)
+    for i in 0..n {
+        // Coprime stride permutes every event exactly once.
+        let s = (builtin.lossy_to[u64](i)*7919)%size
+        let wait = s/4
+        let phase = s%4
+        let kind: u32 = if phase == 0 { CONTEND } else if phase == 1 { PARK }
+            else if phase == 2 { WINNER } else { RUNNABLE }
+        wire.push(Record { seq: if s%997 == 0 { 1 } else { s+1 },
+            worker: if s%997 == 0 { 1 } else { (wait+phase)%8+1 }, ticks: s*1000,
+            task: wait%4096+1, incarnation: wait/4096+1,
+            lock: if wait%2 == 0 { 1 } else { wait%257+2 }, generation: wait/8192+1,
+            wait: wait+1, kind: kind, parent: if phase != 3 { 0 } else if wait%97 == 0 { size+1 } else { s } })
+    }
+    return move wire
+}
+
+fn read_capture(wire: []Record) -> Vec[IndexedEvent] {
+    let mut rows = Vec[IndexedEvent].with_capacity(wire.len())
+    for r in wire {
+        let mut e = empty_event(r.worker,r.seq,r.ticks,r.kind)
+        e.task.task = r.task
+        e.task.incarnation = r.incarnation
+        e.resource.id = r.lock
+        e.resource.incarnation = r.generation
+        e.wait_gen = r.wait
+        e.trace.lo = if r.wait%2 == 0 { 1 } else { r.wait+1 }
+        if r.kind == WINNER || r.kind == RUNNABLE { e.ticket = r.wait }
+        if r.parent != 0 {
+            e.parent = EventId { producer: (r.wait+1)%8+1, sequence: r.parent }
+        }
+        rows.push(e)
+    }
+    return move rows
+}
+
+fn measure(n: i64, run: i64) {
+    let wire = capture(n)
+    defer wire.drop()
+    let start = Instant.now()
+    let idx = index_capture(read_capture(wire.as_slice()))
+    defer idx.drop()
+    let ns = start.elapsed_ns()
+    assert(idx.wait_rows.len() == n/4 && idx.edge_targets.len() > n/5)
+    assert(idx.operations.len() == n/4 && idx.task_rows.len() == n)
+    assert(idx.trace_rows.len() == n && idx.resource_rows.len() == n)
+    if run >= 5 { println(f"{n} {ns}") }
+}
+
+fn main() -> i64 {
+    // Interleave sizes so all samples span the same period of host load.
+    for run in 0..35 {
+        measure(10000,run)
+        measure(50000,run)
+        measure(100000,run)
+        measure(200000,run)
+    }
+    return 0
+}

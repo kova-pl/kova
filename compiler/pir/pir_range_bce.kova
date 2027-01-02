@@ -1,6 +1,7 @@
 //! Conservative PIR range facts for monotone induction variables and indexing.
 package stage1.pir.pir_range_bce
 
+import stage1.pir.range_certificate.{certified_range_mark}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.pir.cbpir_format.{
@@ -174,13 +175,6 @@ fn rb_limit_bound(pool: CbpirInternPool, pod: CbpirPod,
     return ok && value >= 0 && value <= 9223372036854775807 - step
 }
 
-fn rb_mark(pool: CbpirInternPool, index: i64, flag: u16) {
-    if index < 0 || index >= pool.insts.len() { return }
-    let mut inst_ref = pool.insts
-    let mut ins = inst_ref.index_get(index)
-    ins.flags = ins.flags | flag
-    let _ = inst_ref.set(index, ins)
-}
 
 fn rb_tag_stride(tag: u32) -> i64 {
     return if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
@@ -588,11 +582,11 @@ fn rb_mark_loop_access(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u3
     if access.opcode == CBPIR_OP_SLICE_INDEX &&
        rb_same_local(pool, pod, index, rb_tag_value(pool, access.op0, 0), slice_id) &&
        rb_same_local(pool, pod, index, rb_tag_value(pool, access.op0, 2), iv_id) {
-        rb_mark(pool, at, CBPIR_FLAG_INBOUNDS)
+        certified_range_mark(pool, pod, at, CBPIR_FLAG_INBOUNDS)
     }
 }
 
-fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod,
+fn rb_analyze_while(pool: CbpirInternPool, pod: CbpirPod,
                     index: DomainMap[u32, i64], ins: CbpirInst,
                     cur_blk: u32, outer_loop_blk: u32) {
     if ins.op1 < 4 { return }
@@ -633,7 +627,7 @@ fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod,
         if guard_step < 0 || guard_step > 1024 { return }
         // For a positive offset, i + c is evaluated before the comparison.
         // The loop condition alone cannot prove that this addition is safe.
-        if guard_step == 0 { rb_mark(pool, ci, CBPIR_FLAG_NO_OVERFLOW) }
+        if guard_step == 0 { certified_range_mark(pool, pod, ci, CBPIR_FLAG_NO_OVERFLOW) }
     } else {
         rb_mark_loop_access(pool, pod, index, body, iv_id, iv_sym, slice_id)
     }
@@ -662,7 +656,7 @@ fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod,
                 }
             }
             if index_ok {
-                rb_mark(pool, global_i, CBPIR_FLAG_INBOUNDS)
+                certified_range_mark(pool, pod, global_i, CBPIR_FLAG_INBOUNDS)
             }
         } else if body_ins.opcode == CBPIR_OP_UPDATE && body_ins.op2 == CBPIR_UPD_ADD {
             let target_tag = rb_tag(pool, body_ins.op0, 0)
@@ -671,13 +665,13 @@ fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod,
                 let rhs_id = rb_tag_value(pool, body_ins.op0, 2)
                 let (ok, step) = rb_const(pool, pod, index, rhs_id)
                 if ok && step > 0 && step <= 1024 && (step == 1 || rb_limit_bound(pool, pod, index, limit_id, step)) {
-                    rb_mark(pool, global_i, CBPIR_FLAG_NO_OVERFLOW)
+                    certified_range_mark(pool, pod, global_i, CBPIR_FLAG_NO_OVERFLOW)
                 }
             }
         } else if body_ins.opcode == CBPIR_OP_ADD {
             let (ok, step) = rb_add_of(pool, pod, index, body_ins.result_id, iv_id)
             if ok && step > 0 && step <= 1024 && (step == 1 || rb_limit_bound(pool, pod, index, limit_id, step)) {
-                rb_mark(pool, global_i, CBPIR_FLAG_NO_OVERFLOW)
+                certified_range_mark(pool, pod, global_i, CBPIR_FLAG_NO_OVERFLOW)
             }
         }
         // The guard describes the old value, including for a subsequent tail.
@@ -687,7 +681,7 @@ fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod,
     }
 }
 
-fn rb_walk_block(mut pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+fn rb_walk_block(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
                  blk_id: u32, outer_loop_blk: u32, depth: i64) {
     if depth > 64 || blk_id == CBPIR_NONE || rb_i64(blk_id) >= rb_i64(pod.blocks_len) { return }
     let blk = pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(blk_id))
@@ -698,20 +692,20 @@ fn rb_walk_block(mut pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32,
         if rb_i64(inst_id) >= rb_i64(pod.insts_len) { return }
         let ins = pool.insts.index_get(rb_i64(pod.insts_start) + rb_i64(inst_id))
         let op = ins.opcode
-        if op == CBPIR_OP_WHILE { rb_analyze_while(mut pool, pod, index, ins, blk_id, outer_loop_blk) }
+        if op == CBPIR_OP_WHILE { rb_analyze_while(pool, pod, index, ins, blk_id, outer_loop_blk) }
         if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
-            if op == CBPIR_OP_BRANCH || (ins.flags & CBPIR_IF_AUX_A) == 0 { rb_walk_block(mut pool, pod, index, ins.op1, outer_loop_blk, depth + 1) }
-            if op == CBPIR_OP_BRANCH || (ins.flags & CBPIR_IF_SCOPED) == 0 { rb_walk_block(mut pool, pod, index, ins.op2, outer_loop_blk, depth + 1) }
+            if op == CBPIR_OP_BRANCH || (ins.flags & CBPIR_IF_AUX_A) == 0 { rb_walk_block(pool, pod, index, ins.op1, outer_loop_blk, depth + 1) }
+            if op == CBPIR_OP_BRANCH || (ins.flags & CBPIR_IF_SCOPED) == 0 { rb_walk_block(pool, pod, index, ins.op2, outer_loop_blk, depth + 1) }
         } else if op == CBPIR_OP_MATCH {
             for arm_i in 0..rb_i64(ins.op2) {
                 let arm_id = rb_extra(pool, ins.op1, arm_i)
                 if rb_i64(arm_id) < rb_i64(pod.insts_len) {
                     let arm = pool.insts.index_get(rb_i64(pod.insts_start) + rb_i64(arm_id))
-                    if arm.opcode == CBPIR_OP_MATCH_ARM && (arm.flags & CBPIR_IF_AUX_A) == 0 { rb_walk_block(mut pool, pod, index, arm.op0, outer_loop_blk, depth + 1) }
+                    if arm.opcode == CBPIR_OP_MATCH_ARM && (arm.flags & CBPIR_IF_AUX_A) == 0 { rb_walk_block(pool, pod, index, arm.op0, outer_loop_blk, depth + 1) }
                 }
             }
         } else if op == CBPIR_OP_DEFER {
-            rb_walk_block(mut pool, pod, index, ins.op0, outer_loop_blk, depth + 1)
+            rb_walk_block(pool, pod, index, ins.op0, outer_loop_blk, depth + 1)
         } else if rb_uses_tagged_args(op) {
             let mut extra_i: i64 = 0
             while extra_i < rb_i64(ins.op1) {
@@ -720,7 +714,7 @@ fn rb_walk_block(mut pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32,
                 if extra_i + stride > rb_i64(ins.op1) { break }
                 if tag == CBPIR_XTAG_BLOCK {
                     let pay = rb_tag_value(pool, ins.op0, extra_i)
-                    rb_walk_block(mut pool, pod, index, pay, if op == CBPIR_OP_WHILE || op == CBPIR_OP_FOR { pay } else { outer_loop_blk }, depth + 1)
+                    rb_walk_block(pool, pod, index, pay, if op == CBPIR_OP_WHILE || op == CBPIR_OP_FOR { pay } else { outer_loop_blk }, depth + 1)
                 }
                 extra_i += stride
             }
@@ -734,8 +728,7 @@ pub fn pir_range_bce_pool(pool: CbpirInternPool) -> Result[void, String] {
         let pod = pool.pods.index_get(fi)
         if pod.insts_len > 0 && pod.blocks_len > 0 && pod.entry_block != CBPIR_NONE {
             let index = rb_inst_index(pool, pod)
-            defer index.destroy()
-            rb_walk_block(mut pool, pod, index, pod.entry_block, CBPIR_NONE, 0)
+            rb_walk_block(pool, pod, index, pod.entry_block, CBPIR_NONE, 0)
         }
         fi += 1
     }

@@ -2,6 +2,7 @@
 // table to the orphan table. Kernel tickets never contain Kova object pointers.
 package rt.sync.io_linear
 
+import rt.sync.obs.{kova_obs_enabled, kova_obs_owner, obs_operation}
 import rt.mem.allocation.{calloc, free}
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock, keel_os_mutex_unlock}
 import rt.io.watch.{begin_io_wait, end_io_wait, at, put, Notify, IO_OK, IO_CANCELED, IO_WOULD_BLOCK, IO_OTHER,
@@ -56,6 +57,7 @@ struct Inflight {
     write: bool,
     queued: bool,
     cancel_sent: bool,
+    observer: u64,
 }
 
 @repr(.c)
@@ -157,6 +159,17 @@ fn reclaim(loop_addr: usize, index: usize) {
     }
 }
 
+fn observe_io(address: usize, ticket: Identity, begin: bool, count: usize, code: i32) {
+    if !kova_obs_enabled() { return }
+    unsafe {
+        let io = at[Inflight](address)
+        let outcome: u16 = if code == IO_OK { 0 } else if code == IO_CANCELED { 1 } else { 2 }
+        obs_operation(if begin { 0x1108 } else { 0x1109 }, ticket.generation, ticket.id,
+            (*io).observer, count as u64, builtin.lossy_to[u64](code), ticket.token,
+            if (*io).write { 2 } else { 1 }, outcome)
+    }
+}
+
 fn drain_completion(ctx: usize) {
     unsafe {
         let delivery = *at[Delivery](ctx)
@@ -171,6 +184,7 @@ fn drain_completion(ctx: usize) {
         if action == WAIT_IO_QUIESCED {
             reclaim(delivery.loop_addr, index)
         } else {
+            observe_io(address, ticket, false, delivery.result.transferred, delivery.result.error)
             put[IoResult](address + IO_RESULT, delivery.result)
             keel_completion_complete(address + IO_COMPLETION)
         }
@@ -223,16 +237,24 @@ fn cancel_uring(loop_addr: usize, address: usize) -> bool {
 }
 
 fn drain_uring(loop_addr: usize, backend: usize) -> bool {
-    let mut local = Cqe { id: 0, request: 0, transferred: 0, error: 0 }
+    let mut local = Cqe { id: 0, request: 0, transferred: 0, error: 0, retry_cancel: false }
     let cqe = unsafe { builtin.stack_addr(local) }
     unsafe {
         while kova_pal_uring_pop(backend, cqe) {
-            if (*cqe).id == 0 {
+            if (*cqe).id == 0 || (*cqe).retry_cancel {
                 // ASYNC_CANCEL acknowledgments have no DMA ownership.
                 // Reclamation requires WAIT_IO_QUIESCED for the original id.
                 let pending = at[usize](loop_addr + LOOP_PENDING_CANCELS)
                 if *pending == 0 { keel_rt_fatal_trap("unmatched file I/O cancel acknowledgment") }
                 *pending = *pending - 1
+                if (*cqe).retry_cancel {
+                    // Retry only after draining originals, which may retire this orphan.
+                    let target = (*cqe).id
+                    let orphan = *orphan_entry(loop_addr, slot(target))
+                    if orphan != 0 && (*at[Inflight](orphan)).id == target {
+                        put[bool](orphan + IO_CANCEL_SENT, false)
+                    }
+                }
             } else {
                 deliver(loop_addr, *cqe)
             }
@@ -286,7 +308,7 @@ fn linear_driver(loop_addr: usize) {
         let backend = (*loop_ref).backend
         let kind = (*loop_ref).kind
         let gate = (*loop_ref).gate
-        let blank = Cqe { id: 0, request: 0, transferred: 0, error: 0 }
+        let blank = Cqe { id: 0, request: 0, transferred: 0, error: 0, retry_cancel: false }
         let mut batch: [16]Cqe = [blank; 16]
         let cqes = builtin.addr(builtin.stack_addr(batch))
         keel_os_mutex_lock(gate)
@@ -393,6 +415,7 @@ fn cleanup(address: usize, _reason: i32) {
             if !completed(address) { keel_rt_fatal_trap("invalid file I/O cleanup state") }
             reclaim(loop_addr, index)
         } else {
+            observe_io(address, ticket, false, 0, IO_CANCELED)
             let kind = (*loop_ref).kind
             let backend = (*loop_ref).backend
             if kind == BACKEND_URING {
@@ -432,11 +455,13 @@ fn submit_locked(loop_addr: usize, fd: i64, address: usize, buffer: usize, offse
         let live = live_entry(loop_addr, index)
         *live = address
         keel_cleanup_register_owned(address + IO_CLEANUP, cleanup, address)
+        observe_io(address, ticket, true, size, IO_OK)
         if simulated { return true }
 
         let data = admitted_data(buffer)
         let status = kova_pal_file_submit(backend, request, data, size as u32, offset, id, write)
         if status == SUBMIT_REJECTED {
+            observe_io(address, ticket, false, 0, IO_OTHER)
             keel_cleanup_remove(address + IO_CLEANUP)
             *live = 0
             kova_pal_file_close(request)
@@ -471,7 +496,8 @@ pub fn submit(loop_addr: usize, fd: i64, buffer_slot: usize, offset: u64, write:
         *io = Inflight { loop_addr: loop_addr, buffer: buffer,
             cleanup: CleanupNode { prev: 0, callback: 0, ctx: 0, kind: 0, armed: 0 },
             completion: [0; 4], wait_slot: [0; 5], result: IoResult { transferred: 0, error: 0 },
-            id: 0, offset: offset, request: 0, write: write, queued: false, cancel_sent: false }
+            id: 0, offset: offset, request: 0, write: write, queued: false, cancel_sent: false,
+            observer: if kova_obs_enabled() { kova_obs_owner() } else { 0 } }
         keel_completion_init(address + IO_COMPLETION)
         let gate = (*at[IoLoop](loop_addr)).gate
         keel_os_mutex_lock(gate)

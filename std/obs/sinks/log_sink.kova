@@ -12,12 +12,11 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.fmt.{fmt_hex_lower, fmt_i64, fmt_u64}
 import std.json.{JsonBuilder}
-import std.mem.{SharedHandle}
 import std.obs.causal_graph.{
     CausalSliceView, OBS_MAX_RECORD_ATTRS, ObsAttrValue, ObsBatchView, ObsEventRecord,
     ObsSeverity, event_kind_name, event_op_name, severity_code, severity_name,
 }
-import std.obs.exporter.{ObsExportErr, ObsExporter}
+import std.obs.exporter.{ObsExportErr, ObsExporter, SinkSpinHandle}
 import std.obs.redaction.{RedactionPolicy, sanitize_event_record, sanitize_message}
 import std.text.{byte_at, byte_len, byte_slice, is_valid_utf8}
 
@@ -401,7 +400,7 @@ struct LogSinkConfigSnapshot {
 /// Built-in structured logging exporter implementing `ObsExporter`.
 @unique
 pub struct LogSink {
-    state: SharedHandle[LogSinkState],
+    state: SinkSpinHandle[LogSinkState],
 }
 
 impl LogSink {
@@ -439,7 +438,7 @@ impl LogSink {
             flushes: 0,
             dropped_reported: 0,
         }
-        return LogSink { state: SharedHandle[LogSinkState].new(move state) }
+        return LogSink { state: SinkSpinHandle[LogSinkState].new(move state) }
     }
 
     /// Share the underlying sink state so callers can inspect rendered logs after moving one handle into `ObsPipeline`.
@@ -453,89 +452,50 @@ impl LogSink {
     }
 
     pub fn line_count(self) -> i64 {
-        return match self.state.with_lock(|mut s| -> i64 { return s.lines.len() }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "LogSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> i64 { return s.lines.len() })
     }
 
     pub fn line_at(self, index: i64) -> Option[String] {
-        return match self.state.with_lock(|mut s| -> Option[String] {
+        return self.state.with_lock(|mut s| -> Option[String] {
             if index < 0 || index >= s.lines.len() { return None }
-            return Some(s.lines.index_get(index))
-        }) {
-            Ok(v) => v,
-            Err(_) => None,
-        }
+            return Some(s.lines.as_slice()[index])
+        })
     }
 
     pub fn rendered_text(self) -> String {
-        return match self.state.with_lock(|mut s| -> String {
+        return self.state.with_lock(|mut s| -> String {
             let mut buf = Bytes.new()
             defer buf.drop()
             let mut i: i64 = 0
             while i < s.lines.len() {
-                let _ = buf.append_str(s.lines.index_get(i))
+                let _ = buf.append_str(s.lines.as_slice()[i])
                 i += 1
             }
             return match buf.to_str() {
                 Ok(text) => text,
                 Err(_) => "",
             }
-        }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "LogSink internal state unexpectedly closed")
-                ""
-            },
-        }
+        })
     }
 
     pub fn written_record_count(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.written_records }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "LogSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.written_records })
     }
 
     pub fn written_slice_count(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.written_slices }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "LogSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.written_slices })
     }
 
     pub fn flush_count(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.flushes }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "LogSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.flushes })
     }
 
     pub fn dropped_reported(self) -> u64 {
-        return match self.state.with_lock(|mut s| -> u64 { return s.dropped_reported }) {
-            Ok(v) => v,
-            Err(_) => {
-                assert_msg(false, "LogSink internal state unexpectedly closed")
-                0
-            },
-        }
+        return self.state.with_lock(|mut s| -> u64 { return s.dropped_reported })
     }
 
     pub fn clear(self) -> void {
-        let _ = self.state.with_lock(|mut s| -> void {
+        self.state.with_lock(|mut s| -> void {
             s.lines.clear()
         })
     }
@@ -551,7 +511,7 @@ impl ObsExporter for LogSink {
     fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
         // Snapshot immutable formatting config under lock, then format and invoke
         // any user callback OUTSIDE the lock to prevent callback reentrancy deadlocks.
-        let cfg = match self.state.with_lock(|mut s| -> LogSinkConfigSnapshot {
+        let Some(cfg) = self.state.with_lock_panic_safe(|mut s| -> LogSinkConfigSnapshot {
             s.dropped_reported = batch.dropped_events
             return LogSinkConfigSnapshot {
                 format: s.format,
@@ -560,9 +520,8 @@ impl ObsExporter for LogSink {
                 has_callback: s.has_callback,
                 callback: s.callback,
             }
-        }) {
-            Ok(c) => c,
-            Err(_) => return Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
 
         let default_redaction = RedactionPolicy.default()
@@ -590,51 +549,47 @@ impl ObsExporter for LogSink {
             return Ok(void)
         }
         let lines_view = rendered.as_slice()
-        let res = self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             let mut j: i64 = 0
             while j < lines_view.len() {
                 s.lines.push(lines_view[j])
                 s.written_records = s.written_records.wrapping_add(1)
                 j += 1
             }
-        })
-        return match res {
-            Ok(_) => Ok(void),
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
+        return Ok(void)
     }
 
     @no_suspend
     fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
         let line = format_slice_summary(slice)
-        let (has_cb, cb) = match self.state.with_lock(|mut s| -> (bool, LogLineCallback) {
+        let Some((has_cb, cb)) = self.state.with_lock_panic_safe(|mut s| -> (bool, LogLineCallback) {
             return (s.has_callback, s.callback)
-        }) {
-            Ok(pair) => pair,
-            Err(_) => return Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
         if has_cb {
             cb(line)?
         }
-        let res = self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.lines.push(line)
             s.written_slices = s.written_slices.wrapping_add(1)
-        })
-        return match res {
-            Ok(_) => Ok(void),
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
+        return Ok(void)
     }
 
     @no_suspend
     fn flush(mut self) -> Result[void, ObsExportErr] {
-        let res = self.state.with_lock(|mut s| -> void {
+        let Some(_) = self.state.with_lock_panic_safe(|mut s| -> void {
             s.flushes = s.flushes.wrapping_add(1)
-        })
-        return match res {
-            Ok(_) => Ok(void),
-            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }) else {
+            return Err(ObsExportErr.TimedOut)
         }
+        return Ok(void)
     }
 }
 

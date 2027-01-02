@@ -90,8 +90,10 @@ class Migration(unittest.TestCase):
                     if name == "wildcard":
                         for command in ("check", "run"):
                             result = self.cli(command, "main.kova", status=1)
-                            self.assertEqual((result.stdout, result.stderr),
-                                             ("", "app: [E0101] expected a declaration\n"))
+                            self.assertEqual(result.stdout, "")
+                            self.assertRegex(result.stderr,
+                                             "error\\[E0101\\]: expected a declaration")
+                            self.assertNotIn("error[E0101]", result.stdout)
                     else:
                         self.output()
             self.assertEqual(self.snapshot(), before)

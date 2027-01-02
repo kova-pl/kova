@@ -62,6 +62,45 @@ class TestComptimeCheckExtensions(unittest.TestCase):
             check=False,
         )
 
+    def test_scalar_comparison_operands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "main.kova"
+            for setup, condition, expected in (
+                ("", "'a' != 'b' && 'a' == 'a'", "comparison succeeded"),
+                ("", "((x << 1) + 1) == 1", "unsupported comparison operands"),
+                ("", "-(x << 1) == 0", "unsupported comparison operands"),
+                ("", "1.0 == 2.0", "unsupported comparison operands"),
+                ("let mut n: i64 = 0\n    n += (x << 1) + 1", "n == 0", "unsupported comparison operands"),
+                ("let mut n: i64 = x << 1\n    n += 1", "n == 1", "unsupported comparison operands"),
+            ):
+                with self.subTest(setup=setup, condition=condition):
+                    src.write_text("""package main
+import std.meta.analysis.{AnalysisCtx}
+import std.collections.vec.{Vec}
+
+@annotation(targets: [.fn])
+pub struct tagged {}
+
+@comptime_check(id: "app.compare", on: ["tagged"])
+@pure
+@no_io
+pub fn check_compare(ctx: AnalysisCtx) -> void {
+    let x: i64 = 1
+    SETUP
+    if CONDITION {
+        let items = ctx.items_with_attr("tagged")
+        ctx.report_error(items[0].span, "E0298", "comparison succeeded", Vec[String].new())
+    }
+}
+
+@tagged
+fn main() {}
+""".replace("SETUP", setup).replace("CONDITION", condition), encoding="utf-8")
+                    result = self._run_kova(["check", str(src)], root)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(expected, result.stdout + result.stderr)
+
     # ── 1. Custom zero-compiler-change @comptime_check (@gdpr_pii) ────────────
 
     def test_custom_gdpr_pii_checker_and_allow_exemption(self) -> None:
@@ -84,14 +123,13 @@ pub fn check_gdpr_pii(ctx: AnalysisCtx) -> void {
     let flows = ctx.value_flows_to_calls("gdpr_pii")
     let mut i: i64 = 0
     while i < flows.len() {
-        let f = flows.index_get(i)
-        if f.sink_fn_name == "println" || f.sink_fn_name == "export_analytics" {
+        if flows[i].sink_fn_name == "println" || flows[i].sink_fn_name == "export_analytics" {
             let mut notes = Vec[String].new()
-            notes.push("gdpr_pii sink: " + f.sink_fn_name)
+            notes.push("gdpr_pii sink: " + flows[i].sink_fn_name)
             ctx.report_error(
-                f.span,
+                flows[i].span,
                 "E0298",
-                "GDPR PII `" + f.source_name + "` cannot flow to `" + f.sink_fn_name + "`",
+                "GDPR PII `" + flows[i].source_name + "` cannot flow to `" + flows[i].sink_fn_name + "`",
                 notes
             )
         }
@@ -291,7 +329,7 @@ pub fn noisy_checker(ctx: AnalysisCtx) -> void {
     if items.len() > 0 {
         let mut notes = Vec[String].new()
         notes.push("noisy activation")
-        ctx.report_error(items.index_get(0).span, "E0298", "noisy checker fired", notes)
+        ctx.report_error(items[0].span, "E0298", "noisy checker fired", notes)
     }
 }
 
@@ -985,9 +1023,8 @@ import std.meta.analysis.{AnalysisCtx}
 pub fn always_fail_checker(ctx: AnalysisCtx) -> void {
     let items = ctx.items_with_attr("*")
     if items.len() > 0 {
-        let it = items.index_get(0)
         let notes = Vec[String].new()
-        ctx.report_error(it.span, "E0298", "wildcard checker activated", notes)
+        ctx.report_error(items[0].span, "E0298", "wildcard checker activated", notes)
     }
 }
 
@@ -1539,7 +1576,7 @@ pub fn check_clamp(ctx: AnalysisCtx) -> void {
     let items = ctx.items_with_attr("bad_code_tag")
     if items.len() > 0 {
         let notes = Vec[String].new()
-        ctx.report_error(items.index_get(0).span, "E0300", "attempted collision", notes)
+        ctx.report_error(items[0].span, "E0300", "attempted collision", notes)
     }
 }
 

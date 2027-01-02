@@ -1,0 +1,77 @@
+//! Dependency-leaf representation of progress observations (PROGRESS-V1).
+package std.task
+
+@repr(.c)
+pub struct ProgressSnapshotV1 {
+    pub generation: u64,
+    pub revision: u64,
+    pub timestamp_ns: u64,
+    pub coverage_flags: u32,
+    pub unknown_flags: u32,
+    pub oldest_active_age_ns: u64,
+    pub net_completed: i64,
+    pub pending_debt: u64,
+    pub constraint_kind: u16,
+    pub debt_unit: u16,
+    pub completion_unit: u16,
+    pub reserved_zero: u16,
+}
+
+// These values are wire discriminants, not language enum layouts.
+pub const CONSTRAINT_UNKNOWN: u16 = 0
+pub const CONSTRAINT_NONE: u16 = 1
+pub const CONSTRAINT_CPU: u16 = 2
+pub const CONSTRAINT_MEMORY: u16 = 3
+pub const CONSTRAINT_QUEUE: u16 = 4
+pub const CONSTRAINT_DOWNSTREAM: u16 = 5
+pub const CONSTRAINT_STORAGE: u16 = 6
+pub const CONSTRAINT_DEBT: u16 = 7
+pub const CONSTRAINT_DEADLINE: u16 = 8
+pub const CONSTRAINT_EXTERNAL: u16 = 9
+pub const CONSTRAINT_ADMISSION: u16 = 10
+
+pub const UNIT_UNKNOWN: u16 = 0
+pub const UNIT_ITEMS: u16 = 1
+pub const UNIT_REQUESTS: u16 = 2
+pub const UNIT_BYTES: u16 = 3
+pub const UNIT_PAGES: u16 = 4
+pub const UNIT_NANOSECONDS: u16 = 5
+pub const UNIT_OPERATIONS: u16 = 6
+pub const UNIT_TOKENS: u16 = 7
+
+pub const PROGRESS_TIMESTAMP: u32 = 1
+pub const PROGRESS_OLDEST_ACTIVE_AGE: u32 = 2
+pub const PROGRESS_NET_COMPLETED: u32 = 4
+pub const PROGRESS_PENDING_DEBT: u32 = 8
+pub const PROGRESS_CONSTRAINT_REASON: u32 = 16
+
+/// The caller must establish that `now_ns` belongs to the source clock domain.
+pub fn progress_field_usable(snapshot: ProgressSnapshotV1, field: u32, generation: u64, now_ns: u64, max_age_ns: u64, same_clock: bool) -> bool {
+    if !same_clock || generation == 0 || snapshot.generation != generation || snapshot.revision == 0 || snapshot.reserved_zero != 0 { return false }
+    if field == 0 || (field & 31) != field { return false }
+    let required = field | PROGRESS_TIMESTAMP
+    if (snapshot.coverage_flags & required) != required || (snapshot.unknown_flags & required) != 0 { return false }
+    if snapshot.timestamp_ns > now_ns { return false }
+    if now_ns - snapshot.timestamp_ns > max_age_ns { return false }
+    if (field & PROGRESS_CONSTRAINT_REASON) != 0 && (snapshot.constraint_kind == 0 || snapshot.constraint_kind > CONSTRAINT_ADMISSION) { return false }
+    return true
+}
+
+/// Unit equality describes representation; the caller must also identify the
+/// same resource/source accounting domain before comparing observations.
+pub fn progress_debt_usable(snapshot: ProgressSnapshotV1, generation: u64, debt_unit: u16, now_ns: u64, max_age_ns: u64, same_clock: bool) -> bool {
+    if debt_unit == UNIT_UNKNOWN || debt_unit > UNIT_TOKENS || snapshot.debt_unit != debt_unit { return false }
+    return progress_field_usable(snapshot, PROGRESS_PENDING_DEBT, generation, now_ns, max_age_ns, same_clock)
+}
+
+/// Rates are meaningful only within one source incarnation and accounting domain.
+pub fn progress_rate_usable(previous: ProgressSnapshotV1, current: ProgressSnapshotV1, generation: u64, completion_unit: u16, now_ns: u64, max_age_ns: u64, same_clock: bool) -> bool {
+    if completion_unit == UNIT_UNKNOWN || completion_unit > UNIT_TOKENS { return false }
+    if previous.completion_unit != completion_unit || current.completion_unit != completion_unit { return false }
+    if !progress_field_usable(previous, PROGRESS_NET_COMPLETED, generation, now_ns, max_age_ns, same_clock) { return false }
+    if !progress_field_usable(current, PROGRESS_NET_COMPLETED, generation, now_ns, max_age_ns, same_clock) { return false }
+    if current.revision <= previous.revision || current.timestamp_ns <= previous.timestamp_ns { return false }
+    // A signed subtraction must not wrap, even if only its sign is needed.
+    if current.net_completed.checked_sub(previous.net_completed).is_none() { return false }
+    return true
+}

@@ -5,12 +5,70 @@
 
 package stage1.direct_aarch64.arm64_regalloc
 
-import stage1.direct_common.direct_types.{DirectError, align_up}
+import stage1.direct_common.direct_types.{DIRECT_UNROLL_BYTES, DirectError, align_up}
 import stage1.direct_aarch64.arm64_ir.{a64_i64_u32, a64_u32_i64}
 import stage1.direct_aarch64.arm64_isa.{
     CodeBuf, Cond, FReg, Reg, SP, V0, V1, X0, X9, X10, X11, X12, X13, X14, X15, X16, X17, XZR,
 }
 import stage1.storage.vec.{DomainVec}
+
+// Physical home of a local binding or parameter (stack slot vs callee-saved GPR/FPR).
+pub enum LocalStorage {
+    Stack(i32),
+    Gpr(Reg),
+    Fpr(FReg),
+}
+
+impl LocalStorage {
+    pub fn is_stack(self) -> bool {
+        return match self { LocalStorage.Stack(_) => true, _ => false }
+    }
+
+    pub fn is_reg(self) -> bool {
+        return !self.is_stack()
+    }
+
+    pub fn stack_offset(self) -> Option[i32] {
+        return match self { LocalStorage.Stack(off) => Some(off), _ => None }
+    }
+
+    pub fn gpr(self) -> Option[Reg] {
+        return match self { LocalStorage.Gpr(r) => Some(r), _ => None }
+    }
+
+    pub fn fpr(self) -> Option[FReg] {
+        return match self { LocalStorage.Fpr(fr) => Some(fr), _ => None }
+    }
+}
+
+// Non-negative values represent stack slot offsets `[sp, #off]`.
+// Negative sentinel ranges encode promoted callee-saved registers without
+// altering `LocalSlot`: GPR `x19..x28` -> `-(100 + raw)`, FPR `d8..d15` -> `-(200 + raw)`.
+pub fn encode_local_storage(loc: LocalStorage) -> i32 {
+    return match loc {
+        LocalStorage.Stack(off) => off,
+        LocalStorage.Gpr(r) => -(100 + builtin.to[i32](r.raw)),
+        LocalStorage.Fpr(fr) => -(200 + builtin.to[i32](fr.raw)),
+    }
+}
+
+pub fn local_slot_storage(slot_off: i32) -> LocalStorage {
+    if slot_off <= -200 && slot_off >= -231 {
+        return LocalStorage.Fpr(FReg { raw: builtin.truncate[u8](-(slot_off + 200)) })
+    }
+    if slot_off <= -100 && slot_off >= -131 {
+        return LocalStorage.Gpr(Reg { raw: builtin.truncate[u8](-(slot_off + 100)) })
+    }
+    return LocalStorage.Stack(slot_off)
+}
+
+pub fn is_callee_saved_gp(r: Reg) -> bool {
+    return r.raw >= 19 && r.raw <= 28
+}
+
+pub fn is_callee_saved_fp(r: FReg) -> bool {
+    return r.raw >= 8 && r.raw <= 15
+}
 
 // Strongly-typed value location during single-pass lowering.
 pub enum Operand {
@@ -33,9 +91,24 @@ const RA_CACHE_SLOT: i64 = 4
 const RA_CACHE_REG: i64 = 5
 const RA_CACHE_WIDTH: i64 = 6
 const RA_CACHE_SIGNED: i64 = 7
+const RA_SLOTS_REUSED: i64 = 8
+const RA_BYTES_REUSED: i64 = 9
+const RA_ST_LEN: i64 = 10
+const RA_MAX_FREE_SLOTS: i64 = 192 // 64 triples [off, size, align]
 
 pub struct RegAlloc {
     st: DomainVec[i64],
+    promo_locals: DomainVec[i64],   // stride 3: [name_sym, encoded_storage, dwarf_reg]
+    promo_for_ends: DomainVec[i64], // stride 2: [inst_local, encoded_storage]
+    free_slots: DomainVec[i64],     // stride 3: [off, size, align]
+}
+
+pub fn is_callee_saved_op(op: Operand) -> bool {
+    return match op {
+        Operand.Reg(r, _, _) => is_callee_saved_gp(r),
+        Operand.FReg(f, _) => is_callee_saved_fp(f),
+        _ => false,
+    }
 }
 
 // X14 and X15 are reserved for aggregate copy loops.
@@ -63,12 +136,64 @@ pub fn exact_pow2_shift(v: i64) -> Option[u32] {
 impl RegAlloc {
     pub fn new() -> RegAlloc {
         let st = DomainVec[i64].new()
-        for _ in 0..8 { st.push(0) }
-        return RegAlloc { st: st }
+        for _ in 0..RA_ST_LEN { st.push(0) }
+        return RegAlloc {
+            st: st,
+            promo_locals: DomainVec[i64].new(),
+            promo_for_ends: DomainVec[i64].new(),
+            free_slots: DomainVec[i64].new(),
+        }
     }
 
     pub fn destroy(self) {
         self.st.drop()
+        self.promo_locals.drop()
+        self.promo_for_ends.drop()
+        self.free_slots.drop()
+    }
+
+    pub fn set_promoted_local(self, name_sym: u32, storage: LocalStorage, dwarf_reg: i32) {
+        let mut p = self.promo_locals
+        p.push(a64_u32_i64(name_sym))
+        p.push(builtin.to[i64](encode_local_storage(storage)))
+        p.push(builtin.to[i64](dwarf_reg))
+    }
+
+    pub fn promoted_local(self, name_sym: u32) -> Option[(LocalStorage, i32)] {
+        let n = self.promo_locals.len()
+        if n == 0 { return None }
+        let key = a64_u32_i64(name_sym)
+        let mut i: i64 = 0
+        while i + 2 < n {
+            if self.promo_locals.index_get(i) == key {
+                let enc = builtin.truncate[i32](self.promo_locals.index_get(i + 1))
+                let dreg = builtin.truncate[i32](self.promo_locals.index_get(i + 2))
+                return Some((local_slot_storage(enc), dreg))
+            }
+            i += 3
+        }
+        return None
+    }
+
+    pub fn set_promoted_for_end(self, inst_local: u32, storage: LocalStorage) {
+        let mut p = self.promo_for_ends
+        p.push(a64_u32_i64(inst_local))
+        p.push(builtin.to[i64](encode_local_storage(storage)))
+    }
+
+    pub fn promoted_for_end(self, inst_local: u32) -> Option[LocalStorage] {
+        let n = self.promo_for_ends.len()
+        if n == 0 { return None }
+        let key = a64_u32_i64(inst_local)
+        let mut i: i64 = 0
+        while i + 1 < n {
+            if self.promo_for_ends.index_get(i) == key {
+                let enc = builtin.truncate[i32](self.promo_for_ends.index_get(i + 1))
+                return Some(local_slot_storage(enc))
+            }
+            i += 2
+        }
+        return None
     }
 
     fn gp_used(self) -> u32 { return a64_i64_u32(self.st.index_get(RA_GP_USED)) }
@@ -89,6 +214,78 @@ impl RegAlloc {
         s.index_set(RA_FRAME_USED, off + eff_size)
         return builtin.truncate[i32](off)
     }
+
+    // Allocate a non-escaping temporary spill slot, reusing a best-fit dead slot from `free_slots`
+    // when available so sequential non-overlapping temporaries do not bloat the stack frame.
+    pub fn alloc_temp_slot(self, size: i64, align: i64) -> i32 {
+        let eff_size = if size <= 0 { 8 } else { size }
+        let eff_align = if align <= 1 { 1 } else if align > 16 { 16 } else { align }
+        let mut fs = self.free_slots
+        let n = fs.len()
+        let mut best_idx: i64 = -1
+        let mut best_size: i64 = 0
+        let mut i: i64 = 0
+        while i + 2 < n {
+            let foff = fs.index_get(i)
+            let fsz = fs.index_get(i + 1)
+            if fsz >= eff_size && (foff % eff_align) == 0 {
+                if best_idx < 0 || fsz < best_size {
+                    best_idx = i
+                    best_size = fsz
+                    if fsz == eff_size { break }
+                }
+            }
+            i += 3
+        }
+        if best_idx >= 0 {
+            let chosen_off = fs.index_get(best_idx)
+            let last = fs.len() - 3
+            if best_idx < last {
+                fs.index_set(best_idx, fs.index_get(last))
+                fs.index_set(best_idx + 1, fs.index_get(last + 1))
+                fs.index_set(best_idx + 2, fs.index_get(last + 2))
+            }
+            let _ = fs.pop()
+            let _ = fs.pop()
+            let _ = fs.pop()
+            let mut s = self.st
+            if s.index_get(RA_CACHE_VALID) != 0 && s.index_get(RA_CACHE_SLOT) == chosen_off {
+                s.index_set(RA_CACHE_VALID, 0)
+            }
+            s.index_set(RA_SLOTS_REUSED, s.index_get(RA_SLOTS_REUSED) + 1)
+            s.index_set(RA_BYTES_REUSED, s.index_get(RA_BYTES_REUSED) + eff_size)
+            return builtin.truncate[i32](chosen_off)
+        }
+        return self.alloc_slot(eff_size, eff_align)
+    }
+
+    // Return a dead non-escaping temporary spill slot to `free_slots` for subsequent reuse.
+    // Invalidates the store->load cache if it tracked `off`.
+    pub fn free_temp_slot(self, off: i32, size: i64, align: i64) {
+        if off < 0 { return }
+        let off64 = builtin.to[i64](off)
+        let eff_size = if size <= 0 { 8 } else { size }
+        let eff_align = if align <= 1 { 1 } else if align > 16 { 16 } else { align }
+        let mut s = self.st
+        if s.index_get(RA_CACHE_VALID) != 0 && s.index_get(RA_CACHE_SLOT) == off64 {
+            s.index_set(RA_CACHE_VALID, 0)
+        }
+        let mut fs = self.free_slots
+        if fs.len() >= RA_MAX_FREE_SLOTS { return }
+        let mut i: i64 = 0
+        while i + 2 < fs.len() {
+            if fs.index_get(i) == off64 { return }
+            i += 3
+        }
+        fs.push(off64)
+        fs.push(eff_size)
+        fs.push(eff_align)
+    }
+
+    pub fn slots_reused(self) -> i64 { return self.st.index_get(RA_SLOTS_REUSED) }
+    pub fn bytes_reused(self) -> i64 { return self.st.index_get(RA_BYTES_REUSED) }
+    pub fn free_slot_count(self) -> i64 { return self.free_slots.len() / 3 }
+    pub fn raw_frame_used(self) -> i64 { return self.st.index_get(RA_FRAME_USED) }
 
     pub fn aligned_frame_size(self) -> i64 {
         return align_up(self.st.index_get(RA_FRAME_USED), 16)
@@ -184,6 +381,40 @@ impl RegAlloc {
         self.set_gp_used(0)
         self.set_fp_used(0)
         self.invalidate_cache()
+    }
+
+    pub fn load_local(self, loc: LocalStorage, width: u32, is_signed: bool, is_float: bool) -> Operand {
+        return match loc {
+            LocalStorage.Stack(off) => Operand.Slot(off, width, is_signed, is_float),
+            LocalStorage.Gpr(r) => Operand.Reg(r, width, is_signed),
+            LocalStorage.Fpr(fr) => Operand.FReg(fr, width >= 8),
+        }
+    }
+
+    pub fn store_local(mut self, code: CodeBuf, op: Operand, loc: LocalStorage, size: i64, is_float: bool) {
+        match loc {
+            LocalStorage.Stack(off) => self.store_op_to_slot(code, op, off, size, is_float),
+            LocalStorage.Gpr(r) => self.load_into_gp(code, op, r),
+            LocalStorage.Fpr(fr) => self.load_into_fp(code, op, fr, size >= 8),
+        }
+    }
+
+    pub fn local_addr_operand(self, loc: LocalStorage) -> Option[Operand] {
+        return match loc {
+            LocalStorage.Stack(off) => Some(Operand.StackAddr(off)),
+            _ => None,
+        }
+    }
+
+    pub fn local_to_gp(self, code: CodeBuf, loc: LocalStorage, scratch: Reg, width: u32, is_signed: bool) -> Reg {
+        let op = self.load_local(loc, width, is_signed, false)
+        return self.materialize_gp(code, op, scratch)
+    }
+
+    pub fn local_to_fp(mut self, code: CodeBuf, loc: LocalStorage, scratch: FReg, is64: bool) -> FReg {
+        let w: u32 = if is64 { 8 } else { 4 }
+        let op = self.load_local(loc, w, true, true)
+        return self.materialize_fp(code, op, scratch, is64)
     }
 
     // Materialize a scalar integer/pointer operand into a GP register.
@@ -478,7 +709,7 @@ impl RegAlloc {
         let mut off: i64 = 0
         let d0 = builtin.to[i64](dst_off)
         let s0 = builtin.to[i64](src_off)
-        if size <= 64 {
+        if size <= DIRECT_UNROLL_BYTES {
             while off + 8 <= size {
                 code.ldr_uoff(X16, SP, s0 + off, 8, false)
                 code.str_uoff(X16, SP, d0 + off, 8)
@@ -512,7 +743,7 @@ impl RegAlloc {
         self.invalidate_cache()
         if !dst.eq(X16) { code.mov_reg(X16, dst, true) }
         if !src.eq(X17) { code.mov_reg(X17, src, true) }
-        if size <= 64 {
+        if size <= DIRECT_UNROLL_BYTES {
             let mut off: i64 = 0
             while off + 8 <= size {
                 code.ldr_uoff(X14, X17, off, 8, false)

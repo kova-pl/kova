@@ -11,7 +11,10 @@ function(kova_bootstrap_probe_keys compiler source_root result)
         WORKING_DIRECTORY "${source_root}"
         RESULT_VARIABLE status OUTPUT_VARIABLE diagnostics ERROR_VARIABLE errors
         TIMEOUT 30)
-    if(status STREQUAL "1" OR diagnostics MATCHES "\"severity\"[ \t]*:[ \t]*\"error\""
+    set(_check_combined "${errors}\n${diagnostics}")
+    if(_check_combined MATCHES "bridge status 9|failed to load libkova_llvm_bridge|missing symbol in libkova_llvm_bridge")
+        message(FATAL_ERROR "Could not load LLVM bridge when checking bootstrap key support with ${compiler} (status ${status}): ${errors}")
+    elseif(status STREQUAL "1" OR diagnostics MATCHES "\"severity\"[ \t]*:[ \t]*\"error\""
        OR errors MATCHES "\\[E[0-9]+\\]")
         set(${result} FALSE PARENT_SCOPE)
         return()
@@ -40,11 +43,15 @@ function(kova_bootstrap_probe_keys compiler source_root result)
             --emit-llvm -o "${_probe_ll}"
         WORKING_DIRECTORY "${source_root}"
         RESULT_VARIABLE build_status OUTPUT_VARIABLE build_out ERROR_VARIABLE build_err
-        TIMEOUT 60)
+        TIMEOUT 20)
     file(REMOVE "${_probe_ll}")
+    set(_build_combined "${build_err}\n${build_out}")
     if(build_status STREQUAL "0")
         set(${result} TRUE PARENT_SCOPE)
-    elseif(build_status STREQUAL "1" OR build_err MATCHES "bridge status 4|unresolved_call|PHI node|\\[E[0-9]+\\]")
+    elseif(_build_combined MATCHES "bridge status 9|failed to load libkova_llvm_bridge|missing symbol in libkova_llvm_bridge")
+        message(FATAL_ERROR "Could not load LLVM bridge when probing bootstrap key IR lowering with ${compiler} (status ${build_status}): ${build_err}")
+    elseif(build_status STREQUAL "1" OR build_status MATCHES "timeout"
+           OR build_err MATCHES "bridge status 4|unresolved_call|PHI node|\\[E[0-9]+\\]")
         set(${result} FALSE PARENT_SCOPE)
     else()
         message(FATAL_ERROR "Could not probe bootstrap key IR lowering with ${compiler} (status ${build_status}): ${build_err}")

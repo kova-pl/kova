@@ -58,6 +58,10 @@ endif()
 install(FILES "$<TARGET_FILE:kova_rt>" DESTINATION lib RENAME libkova_rt.a)
 install(FILES "$<TARGET_FILE:kova_crypto_rt>" DESTINATION lib RENAME libkova_crypto_rt.a)
 install(FILES "$<TARGET_FILE:kova_rt_compact>" DESTINATION lib RENAME libkova_rt_compact.a)
+if(TARGET kova_rt_alloc_mimalloc)
+    install(FILES "$<TARGET_FILE:kova_rt_alloc_mimalloc>" DESTINATION lib RENAME libkova_rt_alloc_mimalloc.a)
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mimalloc/LICENSE" DESTINATION share/licenses RENAME mimalloc-LICENSE.txt)
+endif()
 install(FILES "$<TARGET_FILE:kova_rt_obs_stub>" DESTINATION lib RENAME libkova_rt_obs_stub.a)
 if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
@@ -74,10 +78,12 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
     CONTENT "@_kova_std_index_sources@\n" @ONLY)
 add_custom_command(OUTPUT "${_kova_std_index}" "${_kova_std_index_files}"
     COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${_keel_stage1_exe}"
+        "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
         "${Python3_EXECUTABLE}" "${_kova_std_index_script}" --out "${_kova_std_index_dir}"
     DEPENDS "${_keel_stage1_exe}" "${_kova_std_index_script}" "${_kova_std_policy}" ${_kova_query_inputs}
         scripts/std_visibility.py compiler/driver_std.kova
         scripts/audit_std_core_boundaries.py "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
+    JOB_POOL keel_stage1_compile
     VERBATIM
     COMMENT "Generating the offline std capability index")
 add_custom_target(std-capability-index DEPENDS "${_kova_std_index}" "${_kova_std_index_files}")

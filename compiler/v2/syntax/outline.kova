@@ -1,0 +1,1840 @@
+//! Ultra-fast `FileOutline` declaration scanner (SDD-04 §3.4).
+//!
+//! Extracts the package header, imports, top-level item declarations (`fn`, `struct`,
+//! `enum`, `trait`, `impl`, `const`, `type`), visibility, attribute invalidation masks,
+//! and exact header/body byte spans by scanner-level balanced brace-skipping.
+//!
+//! **Zero AST nodes are allocated** and **no token buffer is allocated**: unchanged
+//! function bodies are skipped in a single linear byte scan that properly respects
+//! strings, escapes, char literals, line comments, and nested block comments.
+
+package v2.syntax.outline
+
+import std.collections.{Vec}
+import std.hash.blake3.{blake3}
+
+// Self-contained zero-alloc ASCII ident/keyword classifiers for `FileOutline`
+// (avoids pulling `v2.syntax.lexer.TOK_*` constants into Stage-1's flat `kinds` namespace).
+const OKW_NONE: u8 = 0
+const OKW_PACKAGE: u8 = 1
+const OKW_IMPORT: u8 = 2
+const OKW_PUB: u8 = 3
+const OKW_FN: u8 = 4
+const OKW_STRUCT: u8 = 5
+const OKW_ENUM: u8 = 6
+const OKW_TRAIT: u8 = 7
+const OKW_IMPL: u8 = 8
+const OKW_CONST: u8 = 9
+const OKW_TYPE: u8 = 10
+const OKW_EXTERN: u8 = 11
+const OKW_TEST: u8 = 12
+const OKW_LET: u8 = 13
+const OKW_MUT: u8 = 14
+const OKW_STATIC: u8 = 15
+const OKW_ASYNC: u8 = 16
+const OKW_UNSAFE: u8 = 17
+const OKW_COMPTIME: u8 = 18
+
+@pure
+@no_alloc
+@no_suspend
+fn is_ident_start(b: u8) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_ident_continue(b: u8) -> bool {
+    return is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn lookup_outline_kw(bytes: []u8, start: i64, len: i64) -> u8 {
+    if len < 2 || len > 8 || start < 0 || start + len > bytes.len() {
+        return OKW_NONE
+    }
+    let s = bytes[start..(start + len)]
+    if len == 2 {
+        if bytes_eq_str(s, "fn") { return OKW_FN }
+        return OKW_NONE
+    }
+    if len == 3 {
+        if bytes_eq_str(s, "pub") { return OKW_PUB }
+        if bytes_eq_str(s, "let") { return OKW_LET }
+        if bytes_eq_str(s, "mut") { return OKW_MUT }
+        return OKW_NONE
+    }
+    if len == 4 {
+        if bytes_eq_str(s, "enum") { return OKW_ENUM }
+        if bytes_eq_str(s, "impl") { return OKW_IMPL }
+        if bytes_eq_str(s, "type") { return OKW_TYPE }
+        if bytes_eq_str(s, "test") { return OKW_TEST }
+        return OKW_NONE
+    }
+    if len == 5 {
+        if bytes_eq_str(s, "trait") { return OKW_TRAIT }
+        if bytes_eq_str(s, "const") { return OKW_CONST }
+        if bytes_eq_str(s, "async") { return OKW_ASYNC }
+        return OKW_NONE
+    }
+    if len == 6 {
+        if bytes_eq_str(s, "import") { return OKW_IMPORT }
+        if bytes_eq_str(s, "struct") { return OKW_STRUCT }
+        if bytes_eq_str(s, "extern") { return OKW_EXTERN }
+        if bytes_eq_str(s, "static") { return OKW_STATIC }
+        if bytes_eq_str(s, "unsafe") { return OKW_UNSAFE }
+        return OKW_NONE
+    }
+    if len == 7 {
+        if bytes_eq_str(s, "package") { return OKW_PACKAGE }
+        return OKW_NONE
+    }
+    if len == 8 {
+        if bytes_eq_str(s, "comptime") { return OKW_COMPTIME }
+        return OKW_NONE
+    }
+    return OKW_NONE
+}
+
+// ── Core byte span ────────────────────────────────────────────────────────────
+
+@repr(.c)
+pub struct ByteRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl ByteRange {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn empty() -> ByteRange {
+        return ByteRange { start: 0, end: 0 }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> u32 {
+        if self.end > self.start {
+            return self.end - self.start
+        }
+        return 0
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn slice(self, bytes: []u8) -> []u8 {
+        let s = builtin.to[i64](self.start)
+        let e = builtin.to[i64](self.end)
+        if s < 0 || e < s || e > bytes.len() {
+            return bytes[0..0]
+        }
+        return bytes[s..e]
+    }
+}
+
+// ── Projection invalidation mask bits (SDD-04 §3.4 & §4) ─────────────────────
+
+pub const PROJ_NONE: u16 = 0
+pub const PROJ_NAME_SET: u16 = 1
+pub const PROJ_SIGNATURE: u16 = 2
+pub const PROJ_LAYOUT: u16 = 4
+pub const PROJ_OWNERSHIP: u16 = 8
+pub const PROJ_BORROW: u16 = 16
+pub const PROJ_EFFECT: u16 = 32
+pub const PROJ_CONTRACT: u16 = 64
+pub const PROJ_PROOF: u16 = 128
+pub const PROJ_TEMPLATE: u16 = 256
+pub const PROJ_IMPL_SET: u16 = 512
+pub const PROJ_CODEGEN: u16 = 1024
+pub const PROJ_DEBUG: u16 = 2048
+pub const PROJ_ALL_SEMA: u16 = 4095
+
+// ── Declaration kinds & visibility ────────────────────────────────────────────
+
+pub const DECL_PACKAGE: u8 = 0
+pub const DECL_IMPORT: u8 = 1
+pub const DECL_FN: u8 = 2
+pub const DECL_STRUCT: u8 = 3
+pub const DECL_ENUM: u8 = 4
+pub const DECL_TRAIT: u8 = 5
+pub const DECL_IMPL: u8 = 6
+pub const DECL_CONST: u8 = 7
+pub const DECL_TYPE_ALIAS: u8 = 8
+pub const DECL_EXTERN_FN: u8 = 9
+pub const DECL_TEST: u8 = 10
+
+pub const VIS_PRIVATE: u8 = 0
+pub const VIS_PACKAGE: u8 = 1
+pub const VIS_PUBLIC: u8 = 2
+
+// ── Outline records ───────────────────────────────────────────────────────────
+
+pub struct ImportOutline {
+    pub path: ByteRange,
+    pub full: ByteRange,
+    pub visibility: u8,
+    pub wildcard: bool,
+    pub has_alias: bool,
+    pub has_braces: bool,
+}
+
+pub struct DeclOutline {
+    pub kind: u8,
+    pub visibility: u8,
+    pub name: ByteRange,
+    pub full: ByteRange,
+    pub header: ByteRange,
+    pub body: ByteRange,
+    pub has_body: bool,
+    pub attr_affects: u16,
+    pub shape_digest: [32]u8,
+    pub body_digest: [32]u8,
+    pub recovered: bool,
+}
+
+@unique
+pub struct FileOutline {
+    pub has_package: bool,
+    pub package_name: ByteRange,
+    pub package_full: ByteRange,
+    pub source_digest: [32]u8,
+    pub imports: Vec[ImportOutline],
+    pub decls: Vec[DeclOutline],
+    pub bodies_skipped: u32,
+    pub skipped_body_bytes: u64,
+    pub ast_nodes_allocated: u64,
+    pub complete: bool,
+}
+
+// ── Zero-alloc lexical helpers (strings, chars, comments, braces) ─────────────
+
+/// Dedicated nested block-comment scanner starting at `start` (`/*`).
+/// `/*` increments depth and `*/` decrements depth. Returns `(end_exclusive, closed)`.
+@pure
+@no_alloc
+@no_suspend
+pub fn skip_block_comment(bytes: []u8, start: i64) -> (i64, bool) {
+    let total = bytes.len()
+    if start + 1 >= total || bytes[start] != 47 || bytes[start + 1] != 42 {
+        return (start, false)
+    }
+    let mut p = start + 2
+    let mut depth: i64 = 1
+    while p < total && depth > 0 {
+        let c = bytes[p]
+        if c == 47 && p + 1 < total && bytes[p + 1] == 42 {
+            depth += 1
+            p += 2
+            continue
+        }
+        if c == 42 && p + 1 < total && bytes[p + 1] == 47 {
+            depth -= 1
+            p += 2
+            continue
+        }
+        p += 1
+    }
+    return (p, depth == 0)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn skip_ws_and_comments(bytes: []u8, start: i64) -> i64 {
+    let total = bytes.len()
+    let mut p = start
+    while p < total {
+        let b = bytes[p]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p += 1
+            continue
+        }
+        if b == 47 && p + 1 < total {
+            let n = bytes[p + 1]
+            if n == 47 { // // line comment
+                p += 2
+                while p < total && bytes[p] != 10 {
+                    p += 1
+                }
+                continue
+            }
+            if n == 42 { // /* nested block comment */
+                let (end_c, _) = skip_block_comment(bytes, p)
+                p = end_c
+                continue
+            }
+        }
+        break
+    }
+    return p
+}
+
+/// Skips horizontal whitespace (`' '`, `'\t'`) and single-line `/* ... */`
+/// inline comments without crossing `\n` or `\r`.
+@pure
+@no_alloc
+@no_suspend
+fn skip_horiz_ws_and_inline_comments(bytes: []u8, start: i64) -> i64 {
+    let total = bytes.len()
+    let mut p = start
+    while p < total {
+        let b = bytes[p]
+        if b == 32 || b == 9 {
+            p += 1
+            continue
+        }
+        if b == 47 && p + 1 < total && bytes[p + 1] == 42 {
+            let (end_c, _) = skip_block_comment(bytes, p)
+            let mut has_nl = false
+            for k in p..end_c {
+                if bytes[k] == 10 || bytes[k] == 13 {
+                    has_nl = true
+                    break
+                }
+            }
+            if has_nl {
+                break
+            }
+            p = end_c
+            continue
+        }
+        break
+    }
+    return p
+}
+
+/// Skips a single-line `"..."` string literal (stopping at `\n`/`\r` if unclosed)
+/// or a raw triple-quoted `"""..."""` string literal (without backslash escaping).
+@pure
+@no_alloc
+@no_suspend
+fn skip_string_literal(bytes: []u8, start: i64) -> i64 {
+    let total = bytes.len()
+    if start + 2 < total && bytes[start + 1] == 34 && bytes[start + 2] == 34 {
+        let mut p = start + 3
+        while p < total {
+            if bytes[p] == 34 && p + 2 < total && bytes[p + 1] == 34 && bytes[p + 2] == 34 {
+                return p + 3
+            }
+            p += 1
+        }
+        return total
+    }
+    let mut p = start + 1
+    while p < total {
+        let c = bytes[p]
+        if c == 10 || c == 13 {
+            return p
+        }
+        if c == 92 && p + 1 < total && bytes[p + 1] != 10 && bytes[p + 1] != 13 {
+            p += 2
+            continue
+        }
+        if c == 34 {
+            return p + 1
+        }
+        p += 1
+    }
+    return total
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_template_tag_slice(bytes: []u8, start: i64, end: i64) -> bool {
+    let len = end - start
+    if len == 1 {
+        return bytes[start] == 102 // "f"
+    }
+    if len == 3 {
+        let s = bytes[start..end]
+        return bytes_eq_str(s, "sql") || bytes_eq_str(s, "cmd") || bytes_eq_str(s, "log")
+    }
+    return false
+}
+
+const MAX_TEMPLATE_SKIP_DEPTH: i64 = 32
+
+@pure
+@no_alloc
+@no_suspend
+fn skip_template_hole(bytes: []u8, start: i64, depth: i64) -> i64 {
+    let total = bytes.len()
+    let mut p = start
+    let mut brace_depth: i64 = 0
+    let mut delim_depth: i64 = 0
+    while p < total {
+        let b = bytes[p]
+        if b == 10 || b == 13 {
+            return p
+        }
+        if b == 34 {
+            p = skip_string_literal(bytes, p)
+            continue
+        }
+        if b == 39 {
+            p = skip_char_literal(bytes, p)
+            continue
+        }
+        if b == 47 && p + 1 < total {
+            if bytes[p + 1] == 47 {
+                while p < total && bytes[p] != 10 && bytes[p] != 13 { p += 1 }
+                return p
+            }
+            if bytes[p + 1] == 42 {
+                let (end_c, _) = skip_block_comment(bytes, p)
+                p = end_c
+                continue
+            }
+        }
+        if is_ident_start(b) {
+            let id_end = scan_ident_end(bytes, p)
+            if id_end < total && bytes[id_end] == 34 && is_template_tag_slice(bytes, p, id_end) {
+                p = skip_template_literal(bytes, id_end, depth + 1)
+                continue
+            }
+            p = id_end
+            continue
+        }
+        if b == 123 {
+            brace_depth += 1
+            p += 1
+            continue
+        }
+        if b == 125 {
+            if brace_depth == 0 {
+                return p + 1
+            }
+            brace_depth -= 1
+            p += 1
+            continue
+        }
+        if b == 40 || b == 91 { delim_depth += 1 }
+        else if (b == 41 || b == 93) && delim_depth > 0 { delim_depth -= 1 }
+        else if brace_depth == 0 && delim_depth == 0 && b == 58 && (p + 1 >= total || bytes[p + 1] != 58) {
+            p += 1
+            while p < total && bytes[p] != 10 && bytes[p] != 13 && bytes[p] != 125 && bytes[p] != 34 {
+                p += 1
+            }
+            if p < total && bytes[p] == 125 {
+                return p + 1
+            }
+            return p
+        }
+        p += 1
+    }
+    return p
+}
+
+/// Skips a Kova template string literal (`f"..."`, `sql"..."`, `cmd"..."`, `log"..."`)
+/// starting at the opening `"` byte, handling nested `{ ... }` interpolation holes
+/// containing string/char/template literals and braces.
+@pure
+@no_alloc
+@no_suspend
+fn skip_template_literal(bytes: []u8, quote_pos: i64, depth: i64) -> i64 {
+    let total = bytes.len()
+    if quote_pos >= total || bytes[quote_pos] != 34 {
+        return quote_pos
+    }
+    if depth >= MAX_TEMPLATE_SKIP_DEPTH {
+        return skip_string_literal(bytes, quote_pos)
+    }
+    let mut p = quote_pos + 1
+    while p < total {
+        let b = bytes[p]
+        if b == 10 || b == 13 {
+            return p
+        }
+        if b == 92 && p + 1 < total && bytes[p + 1] != 10 && bytes[p + 1] != 13 {
+            p += 2
+            continue
+        }
+        if b == 34 {
+            return p + 1
+        }
+        if (b == 123 || b == 125) && p + 1 < total && bytes[p + 1] == b {
+            p += 2
+            continue
+        }
+        if b == 123 {
+            p = skip_template_hole(bytes, p + 1, depth + 1)
+            continue
+        }
+        p += 1
+    }
+    return p
+}
+
+/// Skips a character literal starting at `start` (`bytes[start] == '\''`).
+@pure
+@no_alloc
+@no_suspend
+fn skip_char_literal(bytes: []u8, start: i64) -> i64 {
+    let total = bytes.len()
+    let mut p = start + 1
+    while p < total {
+        if bytes[p] == 92 && p + 1 < total {
+            p += 2
+            continue
+        }
+        if bytes[p] == 39 {
+            return p + 1
+        }
+        if bytes[p] == 10 || p - start > 16 {
+            return p
+        }
+        p += 1
+    }
+    return total
+}
+
+/// Skips a balanced delimiter group starting at `start` where `bytes[start]` is
+/// `open_byte`, ignoring braces/parens inside strings, template literals, chars,
+/// line comments, and nested block comments. Returns `(end_exclusive, balanced)`.
+@pure
+@no_alloc
+@no_suspend
+fn skip_balanced_bytes_limit(bytes: []u8, start: i64, limit: i64, open_byte: u8, close_byte: u8) -> (i64, bool) {
+    let total = if limit < bytes.len() { limit } else { bytes.len() }
+    if start >= total || bytes[start] != open_byte {
+        return (start, false)
+    }
+    let mut p = start + 1
+    let mut depth: i64 = 1
+    while p < total && depth > 0 {
+        let b = bytes[p]
+        if b == 34 { // '"'
+            p = skip_string_literal(bytes, p)
+            if p > total { p = total }
+            continue
+        }
+        if b == 39 { // '\''
+            p = skip_char_literal(bytes, p)
+            if p > total { p = total }
+            continue
+        }
+        if b == 47 && p + 1 < total {
+            if bytes[p + 1] == 47 { // //
+                p += 2
+                while p < total && bytes[p] != 10 {
+                    p += 1
+                }
+                continue
+            }
+            if bytes[p + 1] == 42 { // /* */
+                let (end_c, _) = skip_block_comment(bytes, p)
+                p = if end_c > total { total } else { end_c }
+                continue
+            }
+        }
+        if is_ident_start(b) {
+            let id_end = scan_ident_end(bytes, p)
+            let clamped = if id_end > total { total } else { id_end }
+            if clamped < total && bytes[clamped] == 34 && is_template_tag_slice(bytes, p, clamped) {
+                let end_t = skip_template_literal(bytes, clamped, 0)
+                p = if end_t > total { total } else { end_t }
+                continue
+            }
+            p = clamped
+            continue
+        }
+        if b == open_byte {
+            depth += 1
+        } else if b == close_byte {
+            depth -= 1
+        }
+        p += 1
+    }
+    return (p, depth == 0)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn skip_balanced_bytes(bytes: []u8, start: i64, open_byte: u8, close_byte: u8) -> (i64, bool) {
+    return skip_balanced_bytes_limit(bytes, start, bytes.len(), open_byte, close_byte)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn scan_ident_end(bytes: []u8, start: i64) -> i64 {
+    let total = bytes.len()
+    let mut p = start
+    if p < total && is_ident_start(bytes[p]) {
+        p += 1
+        while p < total && is_ident_continue(bytes[p]) {
+            p += 1
+        }
+    }
+    return p
+}
+
+/// Scans an attribute `@name` (and optional `(...)` arguments) and maps it to
+/// the SDD-04 §3.4 invalidation mask.
+@pure
+@no_alloc
+@no_suspend
+fn classify_attribute(bytes: []u8, name_start: i64, name_end: i64) -> u16 {
+    let len = name_end - name_start
+    if len <= 0 {
+        return PROJ_ALL_SEMA
+    }
+    let s = bytes[name_start..name_end]
+    if bytes_eq_str(s, "derive") {
+        return PROJ_NAME_SET | PROJ_SIGNATURE | PROJ_TEMPLATE | PROJ_IMPL_SET
+    }
+    if bytes_eq_str(s, "repr") || bytes_eq_str(s, "align") || bytes_eq_str(s, "packed") {
+        return PROJ_LAYOUT | PROJ_OWNERSHIP | PROJ_CODEGEN
+    }
+    if bytes_eq_str(s, "unique") || bytes_eq_str(s, "scoped") || bytes_eq_str(s, "thread_bound") {
+        return PROJ_OWNERSHIP | PROJ_BORROW | PROJ_SIGNATURE
+    }
+    if bytes_eq_str(s, "pure") || bytes_eq_str(s, "no_alloc") || bytes_eq_str(s, "no_suspend") ||
+       bytes_eq_str(s, "no_io") || bytes_eq_str(s, "no_panic") {
+        return PROJ_SIGNATURE | PROJ_EFFECT
+    }
+    if bytes_eq_str(s, "effects_of") {
+        return PROJ_SIGNATURE | PROJ_EFFECT | PROJ_TEMPLATE
+    }
+    if bytes_eq_str(s, "requires") || bytes_eq_str(s, "ensures") ||
+       bytes_eq_str(s, "invariant") || bytes_eq_str(s, "decreases") {
+        return PROJ_CONTRACT | PROJ_PROOF
+    }
+    if bytes_eq_str(s, "inline") || bytes_eq_str(s, "multiversion") || bytes_eq_str(s, "target") {
+        return PROJ_CODEGEN | PROJ_TEMPLATE
+    }
+    if bytes_eq_str(s, "test") || bytes_eq_str(s, "bench") {
+        return PROJ_CODEGEN | PROJ_DEBUG
+    }
+    return PROJ_ALL_SEMA
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn bytes_eq_str(a: []u8, b: String) -> bool {
+    let bs = b.as_bytes()
+    if a.len() != bs.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != bs[i] {
+            return false
+        }
+    }
+    return true
+}
+
+/// Scans until the end of a top-level statement without braces (`package`, `import`,
+/// `const`, `type`, `extern fn`), stopping at `;` or a newline outside `(...)`/`[...]`.
+@pure
+@no_alloc
+@no_suspend
+fn scan_line_or_semi_end(bytes: []u8, start: i64) -> i64 {
+    let total = bytes.len()
+    let mut p = start
+    let mut paren_depth: i64 = 0
+    let mut bracket_depth: i64 = 0
+    let mut brace_depth: i64 = 0
+    while p < total {
+        let b = bytes[p]
+        if b == 34 {
+            p = skip_string_literal(bytes, p)
+            continue
+        }
+        if b == 39 {
+            p = skip_char_literal(bytes, p)
+            continue
+        }
+        if b == 47 && p + 1 < total {
+            if bytes[p + 1] == 47 {
+                break
+            }
+            if bytes[p + 1] == 42 {
+                let (end_c, _) = skip_block_comment(bytes, p)
+                p = end_c
+                continue
+            }
+        }
+        if is_ident_start(b) {
+            let id_end = scan_ident_end(bytes, p)
+            if id_end < total && bytes[id_end] == 34 && is_template_tag_slice(bytes, p, id_end) {
+                p = skip_template_literal(bytes, id_end, 0)
+                continue
+            }
+            p = id_end
+            continue
+        }
+        if b == 40 { paren_depth += 1 }
+        else if b == 41 && paren_depth > 0 { paren_depth -= 1 }
+        else if b == 91 { bracket_depth += 1 }
+        else if b == 93 && bracket_depth > 0 { bracket_depth -= 1 }
+        else if b == 123 { brace_depth += 1 }
+        else if b == 125 && brace_depth > 0 { brace_depth -= 1 }
+        else if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+            if b == 59 { // ';'
+                return p + 1
+            }
+            if b == 10 || b == 13 {
+                return p
+            }
+        }
+        p += 1
+    }
+    return p
+}
+
+/// Computes a BLAKE3 digest for a byte slice (domain-separated via prefix byte).
+fn hash_slice_tagged(tag: u8, bytes: []u8) -> [32]u8 {
+    let mut buf = Vec[u8].with_capacity(bytes.len() + 1)
+    buf.push(tag)
+    for i in 0..bytes.len() {
+        buf.push(bytes[i])
+    }
+    return blake3(buf.as_slice())
+}
+
+/// Computes `shape_digest` for declarations per SDD-04 §3.4:
+/// - `DECL_STRUCT` / `DECL_ENUM`: hashes header AND full body (fields, types,
+///   variants, payloads, discriminants).
+/// - `DECL_TRAIT` / `DECL_IMPL`: hashes header AND member signatures inside braces
+///   while skipping executable method bodies (`{ ... }`) and comments.
+/// - `DECL_CONST` / `DECL_TYPE_ALIAS`: hashes full declaration (header + `=` RHS).
+/// - All others (`fn`, `extern fn`, `test`): hashes header.
+fn compute_shape_digest(dkind: u8, bytes: []u8, header: ByteRange, body: ByteRange, has_body: bool) -> [32]u8 {
+    if !has_body {
+        return hash_slice_tagged(dkind, header.slice(bytes))
+    }
+    if dkind == DECL_STRUCT || dkind == DECL_ENUM {
+        let hs = header.slice(bytes)
+        let bs = body.slice(bytes)
+        let mut buf = Vec[u8].with_capacity(hs.len() + bs.len() + 2)
+        buf.push(dkind)
+        for i in 0..hs.len() { buf.push(hs[i]) }
+        buf.push(0)
+        for i in 0..bs.len() { buf.push(bs[i]) }
+        return blake3(buf.as_slice())
+    }
+    if dkind == DECL_TRAIT || dkind == DECL_IMPL {
+        let hs = header.slice(bytes)
+        let bs = body.slice(bytes)
+        let mut buf = Vec[u8].with_capacity(hs.len() + bs.len() + 2)
+        buf.push(dkind)
+        for i in 0..hs.len() { buf.push(hs[i]) }
+        buf.push(0)
+        // Walk inside outer `{ ... }` of trait/impl body, skipping nested method `{ ... }` bodies.
+        let mut p: i64 = if bs.len() > 0 && bs[0] == 123 { 1 } else { 0 }
+        let limit: i64 = if bs.len() > 1 && bs[bs.len() - 1] == 125 { bs.len() - 1 } else { bs.len() }
+        while p < limit {
+            let c = bs[p]
+            if c == 34 { // string literal
+                let end_s = skip_string_literal(bs, p)
+                for k in p..end_s { if k < limit { buf.push(bs[k]) } }
+                p = end_s
+                continue
+            }
+            if c == 39 { // char literal
+                let end_ch = skip_char_literal(bs, p)
+                for k in p..end_ch { if k < limit { buf.push(bs[k]) } }
+                p = end_ch
+                continue
+            }
+            if c == 47 && p + 1 < limit {
+                if bs[p + 1] == 47 { // line comment excluded from shape
+                    p += 2
+                    while p < limit && bs[p] != 10 { p += 1 }
+                    continue
+                }
+                if bs[p + 1] == 42 { // nested block comment excluded from shape
+                    let (end_c, _) = skip_block_comment(bs, p)
+                    p = end_c
+                    continue
+                }
+            }
+            if is_ident_start(c) {
+                let id_end = scan_ident_end(bs, p)
+                let clamped = if id_end > limit { limit } else { id_end }
+                if clamped < limit && bs[clamped] == 34 && is_template_tag_slice(bs, p, clamped) {
+                    let end_t = skip_template_literal(bs, clamped, 0)
+                    let tc = if end_t > limit { limit } else { end_t }
+                    for k in p..tc { buf.push(bs[k]) }
+                    p = tc
+                    continue
+                }
+                for k in p..clamped { buf.push(bs[k]) }
+                p = clamped
+                continue
+            }
+            if c == 123 { // method body `{ ... }` -> replace with sentinel `{}`
+                let (end_m, _) = skip_balanced_bytes_limit(bs, p, limit, 123, 125)
+                buf.push(123)
+                buf.push(125)
+                p = end_m
+                continue
+            }
+            buf.push(c)
+            p += 1
+        }
+        return blake3(buf.as_slice())
+    }
+    return hash_slice_tagged(dkind, header.slice(bytes))
+}
+
+/// Scans `bytes` to build a `FileOutline` WITHOUT allocating any AST nodes or token array.
+/// Function, struct, enum, trait, and impl bodies are skipped via balanced brace walking.
+pub fn scan_file_outline(bytes: []u8) -> FileOutline {
+    let total = bytes.len()
+    let mut imports = Vec[ImportOutline].new()
+    let mut decls = Vec[DeclOutline].new()
+    let mut has_package = false
+    let mut package_name = ByteRange.empty()
+    let mut package_full = ByteRange.empty()
+    let mut bodies_skipped: u32 = 0
+    let mut skipped_body_bytes: u64 = 0
+    let mut complete = true
+    let empty_digest: [32]u8 = [0; 32]
+
+    let mut p: i64 = 0
+    let mut pending_attr_affects: u16 = PROJ_NONE
+    let mut decl_start_pending: i64 = -1
+    let mut pending_vis: u8 = VIS_PRIVATE
+    let mut pending_is_test = false
+    let mut pending_recovered = false
+
+    while true {
+        p = skip_ws_and_comments(bytes, p)
+        if p >= total {
+            break
+        }
+        let b = bytes[p]
+
+        // Attributes: @name or @name(...)
+        if b == 64 { // '@'
+            if decl_start_pending < 0 {
+                decl_start_pending = p
+            }
+            let name_start = p + 1
+            let name_end = scan_ident_end(bytes, name_start)
+            if name_end > name_start {
+                let affects = classify_attribute(bytes, name_start, name_end)
+                pending_attr_affects = pending_attr_affects | affects
+                if bytes_eq_str(bytes[name_start..name_end], "test") {
+                    pending_is_test = true
+                }
+                p = name_end
+            } else {
+                p += 1
+            }
+            let after_name = skip_ws_and_comments(bytes, p)
+            if after_name < total && bytes[after_name] == 40 { // '('
+                let (end_args, ok) = skip_balanced_bytes(bytes, after_name, 40, 41)
+                if !ok {
+                    complete = false
+                    pending_recovered = true
+                }
+                p = end_args
+            }
+            continue
+        }
+
+        if !is_ident_start(b) {
+            // Skip stray token cleanly to guarantee forward progress.
+            p += 1
+            complete = false
+            continue
+        }
+
+        let kw_start = p
+        let kw_end = scan_ident_end(bytes, kw_start)
+        let kw_len = kw_end - kw_start
+        let kw = lookup_outline_kw(bytes, kw_start, kw_len)
+
+        // Visibility modifier prefix
+        if kw == OKW_PUB {
+            if decl_start_pending < 0 {
+                decl_start_pending = kw_start
+            }
+            pending_vis = VIS_PUBLIC
+            p = kw_end
+            // Support optional pub(pkg) / pub(crate)
+            let next_p = skip_ws_and_comments(bytes, p)
+            if next_p < total && bytes[next_p] == 40 {
+                pending_vis = VIS_PACKAGE
+                let (end_vis, _) = skip_balanced_bytes(bytes, next_p, 40, 41)
+                p = end_vis
+            }
+            continue
+        }
+
+        // Declaration modifier prefixes (async/unsafe/comptime/open/sealed/lazy)
+        if kw == OKW_ASYNC || kw == OKW_UNSAFE || kw == OKW_COMPTIME ||
+           bytes_eq_str(bytes[kw_start..kw_end], "open") ||
+           bytes_eq_str(bytes[kw_start..kw_end], "sealed") ||
+           bytes_eq_str(bytes[kw_start..kw_end], "lazy") {
+            if decl_start_pending < 0 {
+                decl_start_pending = kw_start
+            }
+            p = kw_end
+            continue
+        }
+
+        let item_start = if decl_start_pending >= 0 { decl_start_pending } else { kw_start }
+        let item_vis = pending_vis
+        let item_attrs = pending_attr_affects
+        let item_is_test = pending_is_test
+        let item_recovered = pending_recovered
+        decl_start_pending = -1
+        pending_vis = VIS_PRIVATE
+        pending_attr_affects = PROJ_NONE
+        pending_is_test = false
+        pending_recovered = false
+
+        // package a.b.c
+        if kw == OKW_PACKAGE {
+            let name_s = skip_horiz_ws_and_inline_comments(bytes, kw_end)
+            let end_p = scan_line_or_semi_end(bytes, name_s)
+            let mut name_e = end_p
+            while name_e > name_s && (bytes[name_e - 1] == 32 || bytes[name_e - 1] == 9 || bytes[name_e - 1] == 59 || bytes[name_e - 1] == 13) {
+                name_e -= 1
+            }
+            if name_e > name_s {
+                has_package = true
+                package_name = ByteRange { start: builtin.truncate[u32](name_s), end: builtin.truncate[u32](name_e) }
+                package_full = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](end_p) }
+            } else {
+                complete = false
+            }
+            p = end_p
+            continue
+        }
+
+        // import a.b.{c, d}
+        if kw == OKW_IMPORT {
+            let path_s = skip_horiz_ws_and_inline_comments(bytes, kw_end)
+            let end_p = scan_line_or_semi_end(bytes, path_s)
+            let mut path_e = end_p
+            while path_e > path_s && (bytes[path_e - 1] == 32 || bytes[path_e - 1] == 9 || bytes[path_e - 1] == 59 || bytes[path_e - 1] == 13) {
+                path_e -= 1
+            }
+            if path_e > path_s {
+                let mut wildcard = false
+                let mut has_braces = false
+                let mut has_alias = false
+                for idx in path_s..path_e {
+                    let ch = bytes[idx]
+                    if ch == 42 { wildcard = true }
+                    if ch == 123 { has_braces = true }
+                    if ch == 97 && idx + 3 <= path_e && bytes[idx + 1] == 115 && bytes[idx + 2] == 32 {
+                        if idx > path_s && bytes[idx - 1] == 32 {
+                            has_alias = true
+                        }
+                    }
+                }
+                imports.push(ImportOutline {
+                    path: ByteRange { start: builtin.truncate[u32](path_s), end: builtin.truncate[u32](path_e) },
+                    full: ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](end_p) },
+                    visibility: item_vis,
+                    wildcard: wildcard,
+                    has_alias: has_alias,
+                    has_braces: has_braces,
+                })
+            } else {
+                complete = false
+            }
+            p = end_p
+            continue
+        }
+
+        // extern "C" fn name(...) -> T
+        if kw == OKW_EXTERN {
+            let mut q = skip_ws_and_comments(bytes, kw_end)
+            if q < total && bytes[q] == 34 {
+                q = skip_string_literal(bytes, q)
+                q = skip_ws_and_comments(bytes, q)
+            }
+            let ek_end = scan_ident_end(bytes, q)
+            let ek = lookup_outline_kw(bytes, q, ek_end - q)
+            if ek == OKW_FN {
+                let ns = skip_ws_and_comments(bytes, ek_end)
+                let ne = scan_ident_end(bytes, ns)
+                let end_p = scan_line_or_semi_end(bytes, ne)
+                let hdr = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](end_p) }
+                decls.push(DeclOutline {
+                    kind: DECL_EXTERN_FN,
+                    visibility: item_vis,
+                    name: ByteRange { start: builtin.truncate[u32](ns), end: builtin.truncate[u32](ne) },
+                    full: hdr,
+                    header: hdr,
+                    body: ByteRange.empty(),
+                    has_body: false,
+                    attr_affects: item_attrs,
+                    shape_digest: hash_slice_tagged(DECL_EXTERN_FN, hdr.slice(bytes)),
+                    body_digest: empty_digest,
+                    recovered: item_recovered,
+                })
+                p = end_p
+                continue
+            }
+            p = scan_line_or_semi_end(bytes, kw_end)
+            continue
+        }
+
+        // const / type / top-level let / static declarations
+        if kw == OKW_CONST || kw == OKW_TYPE || kw == OKW_LET || kw == OKW_STATIC {
+            let mut ns = skip_ws_and_comments(bytes, kw_end)
+            let mut ne = scan_ident_end(bytes, ns)
+            if (kw == OKW_LET || kw == OKW_STATIC) && lookup_outline_kw(bytes, ns, ne - ns) == OKW_MUT {
+                ns = skip_ws_and_comments(bytes, ne)
+                ne = scan_ident_end(bytes, ns)
+            }
+            // Find '=' separating header from initializer/aliased type (if any).
+            let end_p = scan_line_or_semi_end(bytes, ne)
+            let mut eq_pos: i64 = -1
+            let mut q = ne
+            while q < end_p {
+                if bytes[q] == 61 && !(q + 1 < end_p && bytes[q + 1] == 61) {
+                    eq_pos = q
+                    break
+                }
+                q += 1
+            }
+            let hdr_end = if eq_pos >= 0 { eq_pos } else { end_p }
+            let hdr = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](hdr_end) }
+            let body = if eq_pos >= 0 {
+                ByteRange { start: builtin.truncate[u32](eq_pos + 1), end: builtin.truncate[u32](end_p) }
+            } else {
+                ByteRange.empty()
+            }
+            let dkind = if kw == OKW_TYPE { DECL_TYPE_ALIAS } else { DECL_CONST }
+            let full_decl = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](end_p) }
+            decls.push(DeclOutline {
+                kind: dkind,
+                visibility: item_vis,
+                name: ByteRange { start: builtin.truncate[u32](ns), end: builtin.truncate[u32](ne) },
+                full: full_decl,
+                header: hdr,
+                body: body,
+                has_body: eq_pos >= 0,
+                attr_affects: item_attrs,
+                shape_digest: hash_slice_tagged(dkind, full_decl.slice(bytes)),
+                body_digest: if eq_pos >= 0 { hash_slice_tagged(200, body.slice(bytes)) } else { empty_digest },
+                recovered: item_recovered,
+            })
+            p = end_p
+            continue
+        }
+
+        // Brace-bodied declarations: fn, struct, enum, trait, impl, test
+        if kw == OKW_FN || kw == OKW_STRUCT || kw == OKW_ENUM ||
+           kw == OKW_TRAIT || kw == OKW_IMPL || kw == OKW_TEST {
+            let mut dkind: u8 = DECL_FN
+            if kw == OKW_STRUCT { dkind = DECL_STRUCT }
+            else if kw == OKW_ENUM { dkind = DECL_ENUM }
+            else if kw == OKW_TRAIT { dkind = DECL_TRAIT }
+            else if kw == OKW_IMPL { dkind = DECL_IMPL }
+            else if kw == OKW_TEST || item_is_test { dkind = DECL_TEST }
+
+            let mut ns = skip_ws_and_comments(bytes, kw_end)
+            // For `impl[T] Trait for Foo { ... }`, skip optional generic params for name capture
+            if kw == OKW_IMPL && ns < total && bytes[ns] == 91 { // '['
+                let (after_g, _) = skip_balanced_bytes(bytes, ns, 91, 93)
+                ns = skip_ws_and_comments(bytes, after_g)
+            }
+            let ne = if kw == OKW_TEST && ns < total && bytes[ns] == 34 {
+                skip_string_literal(bytes, ns)
+            } else {
+                scan_ident_end(bytes, ns)
+            }
+
+            // Walk the header until top-level '{', ';', or newline-terminated signature.
+            let mut q = if ne > ns { ne } else { kw_end }
+            let mut paren_depth: i64 = 0
+            let mut bracket_depth: i64 = 0
+            let mut found_brace: i64 = -1
+            let mut found_semi: i64 = -1
+            while q < total {
+                let c = bytes[q]
+                if c == 34 {
+                    q = skip_string_literal(bytes, q)
+                    continue
+                }
+                if c == 39 {
+                    q = skip_char_literal(bytes, q)
+                    continue
+                }
+                if c == 47 && q + 1 < total {
+                    if bytes[q + 1] == 47 {
+                        q += 2
+                        while q < total && bytes[q] != 10 {
+                            q += 1
+                        }
+                        continue
+                    }
+                    if bytes[q + 1] == 42 {
+                        let (end_c, ok_c) = skip_block_comment(bytes, q)
+                        if !ok_c {
+                            complete = false
+                        }
+                        q = end_c
+                        continue
+                    }
+                }
+                if c == 40 { paren_depth += 1 }
+                else if c == 41 && paren_depth > 0 { paren_depth -= 1 }
+                else if c == 91 { bracket_depth += 1 }
+                else if c == 93 && bracket_depth > 0 { bracket_depth -= 1 }
+                else if paren_depth == 0 && bracket_depth == 0 {
+                    if c == 123 { // '{'
+                        found_brace = q
+                        break
+                    }
+                    if c == 59 { // ';'
+                        found_semi = q
+                        break
+                    }
+                }
+                q += 1
+            }
+
+            if found_brace >= 0 {
+                let (body_end, balanced) = skip_balanced_bytes(bytes, found_brace, 123, 125)
+                if !balanced {
+                    complete = false
+                }
+                let hdr = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](found_brace) }
+                let body = ByteRange { start: builtin.truncate[u32](found_brace), end: builtin.truncate[u32](body_end) }
+                let full = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](body_end) }
+                let body_len = body.len()
+                if dkind == DECL_FN || dkind == DECL_TEST || dkind == DECL_IMPL {
+                    bodies_skipped += 1
+                    skipped_body_bytes += builtin.to[u64](body_len)
+                }
+                decls.push(DeclOutline {
+                    kind: dkind,
+                    visibility: item_vis,
+                    name: ByteRange { start: builtin.truncate[u32](ns), end: builtin.truncate[u32](ne) },
+                    full: full,
+                    header: hdr,
+                    body: body,
+                    has_body: true,
+                    attr_affects: item_attrs,
+                    shape_digest: compute_shape_digest(dkind, bytes, hdr, body, true),
+                    body_digest: hash_slice_tagged(200, body.slice(bytes)),
+                    recovered: item_recovered || !balanced,
+                })
+                p = body_end
+                continue
+            } else {
+                let end_p = if found_semi >= 0 { found_semi + 1 } else { q }
+                let hdr = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](end_p) }
+                decls.push(DeclOutline {
+                    kind: dkind,
+                    visibility: item_vis,
+                    name: ByteRange { start: builtin.truncate[u32](ns), end: builtin.truncate[u32](ne) },
+                    full: hdr,
+                    header: hdr,
+                    body: ByteRange.empty(),
+                    has_body: false,
+                    attr_affects: item_attrs,
+                    shape_digest: compute_shape_digest(dkind, bytes, hdr, ByteRange.empty(), false),
+                    body_digest: empty_digest,
+                    recovered: item_recovered || found_semi < 0,
+                })
+                if found_semi < 0 {
+                    complete = false
+                }
+                p = end_p
+                continue
+            }
+        }
+
+        // Unrecognized top-level keyword: skip forward cleanly.
+        p = kw_end
+        complete = false
+    }
+
+    return FileOutline {
+        has_package: has_package,
+        package_name: package_name,
+        package_full: package_full,
+        source_digest: blake3(bytes),
+        imports: move imports,
+        decls: move decls,
+        bodies_skipped: bodies_skipped,
+        skipped_body_bytes: skipped_body_bytes,
+        ast_nodes_allocated: 0,
+        complete: complete,
+    }
+}
+
+// ── Zero-AST Import Path, Impl Target, and Member Outline Helpers ─────────────
+
+pub const MEMBER_FIELD: u8 = 0
+pub const MEMBER_VARIANT: u8 = 1
+pub const MEMBER_METHOD: u8 = 2
+
+pub struct MemberOutline {
+    pub kind: u8,
+    pub visibility: u8,
+    pub name: ByteRange,
+    pub full: ByteRange,
+    pub header: ByteRange,
+    pub has_receiver: bool,
+}
+
+/// Extracts the dotted module path prefix from an `ImportOutline` (stripping
+/// selective `.{...}`, wildcard `.*`, `{...}`, or `as Alias` suffixes).
+@pure
+@no_alloc
+@no_suspend
+pub fn outline_import_module_path(bytes: []u8, imp: ImportOutline) -> ByteRange {
+    let total = bytes.len()
+    let s = builtin.to[i64](imp.path.start)
+    let e = builtin.to[i64](imp.path.end)
+    if s < 0 || e <= s || e > total {
+        return ByteRange.empty()
+    }
+    let mut p = skip_ws_and_comments(bytes, s)
+    let mod_start = p
+    let mut mod_end = p
+    while p < e {
+        let id_end = scan_ident_end(bytes, p)
+        if id_end == p {
+            break
+        }
+        mod_end = id_end
+        let next = skip_ws_and_comments(bytes, id_end)
+        if next >= e || bytes[next] != 46 { // '.'
+            break
+        }
+        let after_dot = skip_ws_and_comments(bytes, next + 1)
+        if after_dot >= e || !is_ident_start(bytes[after_dot]) {
+            break
+        }
+        p = after_dot
+    }
+    return ByteRange {
+        start: builtin.truncate[u32](mod_start),
+        end: builtin.truncate[u32](mod_end),
+    }
+}
+
+/// Parsed metadata from an `impl` header:
+/// - `impl Foo` -> `target = Foo`, `is_trait_impl = false`
+/// - `impl[T] pkg.Foo[T]` -> `target = Foo`, `is_trait_impl = false`
+/// - `impl[T] std.fmt.Display[T] for pkg.Foo[T]` -> `trait_name = Display`, `target = Foo`, `is_trait_impl = true`
+pub struct ImplHeaderInfo {
+    pub target: ByteRange,
+    pub trait_name: ByteRange,
+    pub is_trait_impl: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn skip_ws_and_comments_limit(bytes: []u8, start: i64, limit: i64) -> i64 {
+    let total = if limit < bytes.len() { limit } else { bytes.len() }
+    let mut p = start
+    while p < total {
+        let b = bytes[p]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p += 1
+            continue
+        }
+        if b == 47 && p + 1 < total {
+            if bytes[p + 1] == 47 {
+                p += 2
+                while p < total && bytes[p] != 10 { p += 1 }
+                continue
+            }
+            if bytes[p + 1] == 42 {
+                let (end_c, _) = skip_block_comment(bytes, p)
+                p = if end_c > total { total } else { end_c }
+                continue
+            }
+        }
+        break
+    }
+    return p
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn scan_ident_end_limit(bytes: []u8, start: i64, limit: i64) -> i64 {
+    let total = if limit < bytes.len() { limit } else { bytes.len() }
+    let mut p = start
+    if p < total && is_ident_start(bytes[p]) {
+        p += 1
+        while p < total && is_ident_continue(bytes[p]) {
+            p += 1
+        }
+    }
+    return p
+}
+
+/// Scans a dotted type path `a.b.Type[T]` strictly within `[start, limit)` and
+/// returns `(leaf_ident_range, end_pos)`.
+@pure
+@no_alloc
+@no_suspend
+fn scan_dotted_type_leaf(bytes: []u8, start: i64, limit: i64) -> (ByteRange, i64) {
+    let mut p = skip_ws_and_comments_limit(bytes, start, limit)
+    let mut leaf = ByteRange.empty()
+    while p < limit && is_ident_start(bytes[p]) {
+        let id_s = p
+        let id_e = scan_ident_end_limit(bytes, id_s, limit)
+        leaf = ByteRange { start: builtin.truncate[u32](id_s), end: builtin.truncate[u32](id_e) }
+        p = skip_ws_and_comments_limit(bytes, id_e, limit)
+        if p < limit && bytes[p] == 91 { // optional `[...]` generics on segment
+            let (after_g, _) = skip_balanced_bytes_limit(bytes, p, limit, 91, 93)
+            p = skip_ws_and_comments_limit(bytes, after_g, limit)
+        }
+        if p < limit && bytes[p] == 46 { // '.'
+            let next = skip_ws_and_comments_limit(bytes, p + 1, limit)
+            if next < limit && is_ident_start(bytes[next]) {
+                p = next
+                continue
+            }
+        }
+        break
+    }
+    return (leaf, p)
+}
+
+/// Parses `impl` header strictly within `[header.start, header.end)`.
+@pure
+@no_alloc
+@no_suspend
+pub fn outline_impl_header_info(bytes: []u8, header: ByteRange) -> ImplHeaderInfo {
+    let total = bytes.len()
+    let hs = builtin.to[i64](header.start)
+    let he = builtin.to[i64](header.end)
+    if hs < 0 || he <= hs || he > total {
+        return ImplHeaderInfo { target: ByteRange.empty(), trait_name: ByteRange.empty(), is_trait_impl: false }
+    }
+    // Locate the `impl` keyword inside `[hs, he)` (skipping attributes/modifiers).
+    let mut p = hs
+    let mut impl_end: i64 = -1
+    while p < he {
+        p = skip_ws_and_comments_limit(bytes, p, he)
+        if p >= he { break }
+        if bytes[p] == 64 { // '@'
+            p = scan_ident_end_limit(bytes, p + 1, he)
+            let ap = skip_ws_and_comments_limit(bytes, p, he)
+            if ap < he && bytes[ap] == 40 {
+                let (end_a, _) = skip_balanced_bytes_limit(bytes, ap, he, 40, 41)
+                p = end_a
+            }
+            continue
+        }
+        if is_ident_start(bytes[p]) {
+            let ke = scan_ident_end_limit(bytes, p, he)
+            if lookup_outline_kw(bytes, p, ke - p) == OKW_IMPL {
+                impl_end = ke
+                break
+            }
+            p = ke
+            continue
+        }
+        p += 1
+    }
+    if impl_end < 0 {
+        return ImplHeaderInfo { target: ByteRange.empty(), trait_name: ByteRange.empty(), is_trait_impl: false }
+    }
+    let mut q = skip_ws_and_comments_limit(bytes, impl_end, he)
+    if q < he && bytes[q] == 91 { // '[' binder generics
+        let (after_g, _) = skip_balanced_bytes_limit(bytes, q, he, 91, 93)
+        q = skip_ws_and_comments_limit(bytes, after_g, he)
+    }
+    let (first_leaf, after_first) = scan_dotted_type_leaf(bytes, q, he)
+    if first_leaf.len() == 0 {
+        return ImplHeaderInfo { target: ByteRange.empty(), trait_name: ByteRange.empty(), is_trait_impl: false }
+    }
+    let fw_s = skip_ws_and_comments_limit(bytes, after_first, he)
+    let fw_e = scan_ident_end_limit(bytes, fw_s, he)
+    if fw_e > fw_s && bytes_eq_str(bytes[fw_s..fw_e], "for") {
+        let (target_leaf, _) = scan_dotted_type_leaf(bytes, fw_e, he)
+        if target_leaf.len() > 0 {
+            return ImplHeaderInfo {
+                target: target_leaf,
+                trait_name: first_leaf,
+                is_trait_impl: true,
+            }
+        }
+    }
+    return ImplHeaderInfo {
+        target: first_leaf,
+        trait_name: ByteRange.empty(),
+        is_trait_impl: false,
+    }
+}
+
+/// Resolves the target owner type leaf name range for an `impl` header.
+@pure
+@no_alloc
+@no_suspend
+pub fn outline_impl_target_range(bytes: []u8, header: ByteRange) -> ByteRange {
+    return outline_impl_header_info(bytes, header).target
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn scan_member_sep_end(bytes: []u8, start: i64, limit: i64, stop_comma: bool) -> i64 {
+    let mut p = start
+    let mut paren_depth: i64 = 0
+    let mut bracket_depth: i64 = 0
+    let mut brace_depth: i64 = 0
+    while p < limit {
+        let b = bytes[p]
+        if b == 34 {
+            p = skip_string_literal(bytes, p)
+            if p > limit { return limit }
+            continue
+        }
+        if b == 39 {
+            p = skip_char_literal(bytes, p)
+            if p > limit { return limit }
+            continue
+        }
+        if b == 47 && p + 1 < limit {
+            if bytes[p + 1] == 47 {
+                break
+            }
+            if bytes[p + 1] == 42 {
+                let (end_c, _) = skip_block_comment(bytes, p)
+                p = if end_c > limit { limit } else { end_c }
+                continue
+            }
+        }
+        if b == 40 { paren_depth += 1 }
+        else if b == 41 && paren_depth > 0 { paren_depth -= 1 }
+        else if b == 91 { bracket_depth += 1 }
+        else if b == 93 && bracket_depth > 0 { bracket_depth -= 1 }
+        else if b == 123 { brace_depth += 1 }
+        else if b == 125 && brace_depth > 0 { brace_depth -= 1 }
+        else if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+            if (stop_comma && b == 44) || b == 59 || b == 10 || b == 13 || b == 125 {
+                return p
+            }
+        }
+        p += 1
+    }
+    return p
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn param_list_has_self(bytes: []u8, lparen: i64, limit: i64) -> bool {
+    if lparen < 0 || lparen >= limit || bytes[lparen] != 40 {
+        return false
+    }
+    let mut p = skip_ws_and_comments(bytes, lparen + 1)
+    while p < limit && is_ident_start(bytes[p]) {
+        let e = scan_ident_end(bytes, p)
+        let w = bytes[p..e]
+        if bytes_eq_str(w, "self") {
+            return true
+        }
+        if bytes_eq_str(w, "mut") || bytes_eq_str(w, "move") || bytes_eq_str(w, "ref") || bytes_eq_str(w, "frozen") {
+            p = skip_ws_and_comments(bytes, e)
+            continue
+        }
+        return false
+    }
+    return false
+}
+
+/// Extracts member outlines (fields for `struct`, variants for `enum`, methods for
+/// `trait`/`impl`) directly from the declaration's body byte range with zero AST
+/// allocation and balanced brace-skipping over method bodies.
+pub fn scan_decl_members_range(
+    bytes: []u8,
+    kind: u8,
+    decl_vis: u8,
+    body: ByteRange,
+    has_body: bool,
+) -> Vec[MemberOutline] {
+    let mut out = Vec[MemberOutline].new()
+    if !has_body {
+        return move out
+    }
+    let total = bytes.len()
+    let bs = builtin.to[i64](body.start)
+    let be = builtin.to[i64](body.end)
+    if bs < 0 || be <= bs + 1 || be > total {
+        return move out
+    }
+    let mut p = if bytes[bs] == 123 { bs + 1 } else { bs }
+    let limit = if bytes[be - 1] == 125 { be - 1 } else { be }
+
+    if kind == DECL_STRUCT {
+        while true {
+            p = skip_ws_and_comments(bytes, p)
+            if p >= limit { break }
+            let mut item_start: i64 = -1
+            let mut vis: u8 = VIS_PRIVATE
+            // Skip attributes
+            while p < limit && bytes[p] == 64 {
+                if item_start < 0 { item_start = p }
+                p = scan_ident_end(bytes, p + 1)
+                let ap = skip_ws_and_comments(bytes, p)
+                if ap < limit && bytes[ap] == 40 {
+                    let (ea, _) = skip_balanced_bytes(bytes, ap, 40, 41)
+                    p = if ea > limit { limit } else { ea }
+                }
+                p = skip_ws_and_comments(bytes, p)
+            }
+            if p >= limit { break }
+            if !is_ident_start(bytes[p]) {
+                p += 1
+                continue
+            }
+            let w1_s = p
+            let w1_e = scan_ident_end(bytes, w1_s)
+            if item_start < 0 { item_start = w1_s }
+            let mut name_s = w1_s
+            let mut name_e = w1_e
+            if lookup_outline_kw(bytes, w1_s, w1_e - w1_s) == OKW_PUB {
+                vis = VIS_PUBLIC
+                let mut np = skip_ws_and_comments(bytes, w1_e)
+                if np < limit && bytes[np] == 40 {
+                    vis = VIS_PACKAGE
+                    let (ev, _) = skip_balanced_bytes(bytes, np, 40, 41)
+                    np = skip_ws_and_comments(bytes, if ev > limit { limit } else { ev })
+                }
+                name_s = np
+                name_e = scan_ident_end(bytes, name_s)
+            }
+            if name_e <= name_s {
+                p = if w1_e > p { w1_e } else { p + 1 }
+                continue
+            }
+            let after_name = skip_ws_and_comments(bytes, name_e)
+            if after_name < limit && bytes[after_name] == 58 { // ':'
+                let end_f = scan_member_sep_end(bytes, after_name + 1, limit, true)
+                let mut trim_end = end_f
+                while trim_end > name_e && (bytes[trim_end - 1] == 32 || bytes[trim_end - 1] == 9 || bytes[trim_end - 1] == 13) {
+                    trim_end -= 1
+                }
+                let span = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](trim_end) }
+                out.push(MemberOutline {
+                    kind: MEMBER_FIELD,
+                    visibility: vis,
+                    name: ByteRange { start: builtin.truncate[u32](name_s), end: builtin.truncate[u32](name_e) },
+                    full: span,
+                    header: span,
+                    has_receiver: false,
+                })
+                p = if end_f < limit && (bytes[end_f] == 44 || bytes[end_f] == 59) { end_f + 1 } else if end_f > p { end_f } else { p + 1 }
+            } else {
+                p = if name_e > p { name_e } else { p + 1 }
+            }
+        }
+        return move out
+    }
+
+    if kind == DECL_ENUM {
+        while true {
+            p = skip_ws_and_comments(bytes, p)
+            if p >= limit { break }
+            let mut item_start: i64 = -1
+            let mut vis: u8 = decl_vis
+            while p < limit && bytes[p] == 64 {
+                if item_start < 0 { item_start = p }
+                p = scan_ident_end_limit(bytes, p + 1, limit)
+                let ap = skip_ws_and_comments_limit(bytes, p, limit)
+                if ap < limit && bytes[ap] == 40 {
+                    let (ea, _) = skip_balanced_bytes_limit(bytes, ap, limit, 40, 41)
+                    p = ea
+                }
+                p = skip_ws_and_comments_limit(bytes, p, limit)
+            }
+            if p >= limit { break }
+            if !is_ident_start(bytes[p]) {
+                p += 1
+                continue
+            }
+            let w1_s = p
+            let w1_e = scan_ident_end_limit(bytes, w1_s, limit)
+            if item_start < 0 { item_start = w1_s }
+            let mut ns = w1_s
+            let mut ne = w1_e
+            if lookup_outline_kw(bytes, w1_s, w1_e - w1_s) == OKW_PUB {
+                vis = VIS_PUBLIC
+                let mut np = skip_ws_and_comments_limit(bytes, w1_e, limit)
+                if np < limit && bytes[np] == 40 {
+                    vis = VIS_PACKAGE
+                    let (ev, _) = skip_balanced_bytes_limit(bytes, np, limit, 40, 41)
+                    np = skip_ws_and_comments_limit(bytes, ev, limit)
+                }
+                ns = np
+                ne = scan_ident_end_limit(bytes, ns, limit)
+            }
+            if ne <= ns {
+                p = if w1_e > p { w1_e } else { p + 1 }
+                continue
+            }
+            let mut sig_end = ne
+            let ap = skip_ws_and_comments_limit(bytes, ne, limit)
+            if ap < limit && (bytes[ap] == 40 || bytes[ap] == 123) {
+                let close_ch: u8 = if bytes[ap] == 40 { 41 } else { 125 }
+                let (eb, _) = skip_balanced_bytes_limit(bytes, ap, limit, bytes[ap], close_ch)
+                sig_end = eb
+            }
+            let span = ByteRange { start: builtin.truncate[u32](item_start), end: builtin.truncate[u32](sig_end) }
+            out.push(MemberOutline {
+                kind: MEMBER_VARIANT,
+                visibility: vis,
+                name: ByteRange { start: builtin.truncate[u32](ns), end: builtin.truncate[u32](ne) },
+                full: span,
+                header: span,
+                has_receiver: false,
+            })
+            let end_v = scan_member_sep_end(bytes, sig_end, limit, true)
+            p = if end_v < limit && (bytes[end_v] == 44 || bytes[end_v] == 59) { end_v + 1 } else if end_v > p { end_v } else { p + 1 }
+        }
+        return move out
+    }
+
+    if kind == DECL_TRAIT || kind == DECL_IMPL {
+        let mut item_start: i64 = -1
+        let mut vis: u8 = VIS_PRIVATE
+        while true {
+            p = skip_ws_and_comments(bytes, p)
+            if p >= limit { break }
+            let b = bytes[p]
+            if b == 64 { // '@'
+                if item_start < 0 { item_start = p }
+                p = scan_ident_end(bytes, p + 1)
+                let ap = skip_ws_and_comments(bytes, p)
+                if ap < limit && bytes[ap] == 40 {
+                    let (ea, _) = skip_balanced_bytes(bytes, ap, 40, 41)
+                    p = if ea > limit { limit } else { ea }
+                }
+                continue
+            }
+            if b == 123 { // stray '{ ... }'
+                let (eb, _) = skip_balanced_bytes(bytes, p, 123, 125)
+                p = if eb > limit { limit } else if eb > p { eb } else { p + 1 }
+                item_start = -1
+                vis = VIS_PRIVATE
+                continue
+            }
+            if !is_ident_start(b) {
+                p += 1
+                item_start = -1
+                vis = VIS_PRIVATE
+                continue
+            }
+            let ks = p
+            let ke = scan_ident_end(bytes, ks)
+            let kw = lookup_outline_kw(bytes, ks, ke - ks)
+            if kw == OKW_PUB {
+                if item_start < 0 { item_start = ks }
+                vis = VIS_PUBLIC
+                p = ke
+                let np = skip_ws_and_comments(bytes, p)
+                if np < limit && bytes[np] == 40 {
+                    vis = VIS_PACKAGE
+                    let (ev, _) = skip_balanced_bytes(bytes, np, 40, 41)
+                    p = if ev > limit { limit } else { ev }
+                }
+                continue
+            }
+            if kw == OKW_ASYNC || kw == OKW_UNSAFE || kw == OKW_COMPTIME {
+                if item_start < 0 { item_start = ks }
+                p = ke
+                continue
+            }
+            if kw == OKW_FN {
+                let m_start = if item_start >= 0 { item_start } else { ks }
+                let m_vis = if kind == DECL_TRAIT && vis == VIS_PRIVATE { decl_vis } else { vis }
+                item_start = -1
+                vis = VIS_PRIVATE
+                let ns = skip_ws_and_comments(bytes, ke)
+                let ne = scan_ident_end(bytes, ns)
+                let mut q = if ne > ns { ne } else { ke }
+                let mut paren_depth: i64 = 0
+                let mut bracket_depth: i64 = 0
+                let mut first_lparen: i64 = -1
+                let mut found_brace: i64 = -1
+                let mut found_end: i64 = -1
+                let mut last_non_ws_is_cont = false
+                let mut in_where = false
+                while q < limit {
+                    let c = bytes[q]
+                    if c == 34 {
+                        q = skip_string_literal(bytes, q)
+                        if q > limit { q = limit }
+                        last_non_ws_is_cont = false
+                        continue
+                    }
+                    if c == 39 {
+                        q = skip_char_literal(bytes, q)
+                        if q > limit { q = limit }
+                        last_non_ws_is_cont = false
+                        continue
+                    }
+                    if c == 47 && q + 1 < limit {
+                        if bytes[q + 1] == 47 {
+                            // Skip trailing line comment; let the newline check decide continuation.
+                            q += 2
+                            while q < limit && bytes[q] != 10 && bytes[q] != 13 { q += 1 }
+                            continue
+                        }
+                        if bytes[q + 1] == 42 {
+                            let (ec, _) = skip_block_comment(bytes, q)
+                            q = if ec > limit { limit } else { ec }
+                            continue
+                        }
+                    }
+                    if c == 40 {
+                        if paren_depth == 0 && bracket_depth == 0 && first_lparen < 0 {
+                            first_lparen = q
+                        }
+                        paren_depth += 1
+                        last_non_ws_is_cont = false
+                    } else if c == 41 && paren_depth > 0 {
+                        paren_depth -= 1
+                        last_non_ws_is_cont = false
+                    } else if c == 91 {
+                        bracket_depth += 1
+                        last_non_ws_is_cont = false
+                    } else if c == 93 && bracket_depth > 0 {
+                        bracket_depth -= 1
+                        last_non_ws_is_cont = false
+                    } else if paren_depth == 0 && bracket_depth == 0 {
+                        if c == 123 {
+                            found_brace = q
+                            break
+                        }
+                        if c == 59 {
+                            found_end = q + 1
+                            break
+                        }
+                        if c == 45 && q + 1 < limit && bytes[q + 1] == 62 { // '->'
+                            last_non_ws_is_cont = true
+                            q += 2
+                            continue
+                        }
+                        if c == 44 { // ',' (e.g. multi-line where predicates)
+                            last_non_ws_is_cont = true
+                            q += 1
+                            continue
+                        }
+                        if is_ident_start(c) {
+                            let we = scan_ident_end_limit(bytes, q, limit)
+                            if bytes_eq_str(bytes[q..we], "where") {
+                                in_where = true
+                                last_non_ws_is_cont = true
+                            } else {
+                                last_non_ws_is_cont = false
+                            }
+                            q = we
+                            continue
+                        }
+                        if c == 10 || c == 13 {
+                            // Keep scanning if continuation starts with `->`, `where`, `{`,
+                            // or previous line ended with `->` / `,` / `where`.
+                            let peek = skip_ws_and_comments_limit(bytes, q + 1, limit)
+                            if peek < limit && bytes[peek] == 123 {
+                                found_brace = peek
+                                break
+                            }
+                            if peek + 1 < limit && bytes[peek] == 45 && bytes[peek + 1] == 62 {
+                                last_non_ws_is_cont = true
+                                q = peek + 2
+                                continue
+                            }
+                            if peek < limit && is_ident_start(bytes[peek]) {
+                                let pe = scan_ident_end_limit(bytes, peek, limit)
+                                if bytes_eq_str(bytes[peek..pe], "where") {
+                                    in_where = true
+                                    last_non_ws_is_cont = true
+                                    q = pe
+                                    continue
+                                }
+                            }
+                            if last_non_ws_is_cont {
+                                q = peek
+                                continue
+                            }
+                            if in_where && peek < limit && bytes[peek] != 64 {
+                                let pe = scan_ident_end_limit(bytes, peek, limit)
+                                let pkw = lookup_outline_kw(bytes, peek, pe - peek)
+                                if pkw != OKW_PUB && pkw != OKW_FN && pkw != OKW_ASYNC && pkw != OKW_UNSAFE && pkw != OKW_COMPTIME && pkw != OKW_TYPE && pkw != OKW_CONST {
+                                    q = peek
+                                    continue
+                                }
+                            }
+                            found_end = q
+                            break
+                        }
+                        if c != 32 && c != 9 {
+                            last_non_ws_is_cont = false
+                        }
+                    }
+                    q += 1
+                }
+                let has_recv = param_list_has_self(bytes, first_lparen, limit)
+                if found_brace >= 0 {
+                    let (body_end, _) = skip_balanced_bytes(bytes, found_brace, 123, 125)
+                    let clamped_end = if body_end > limit { limit } else { body_end }
+                    let mut hdr_end = found_brace
+                    while hdr_end > m_start && (bytes[hdr_end - 1] == 32 || bytes[hdr_end - 1] == 9 || bytes[hdr_end - 1] == 10 || bytes[hdr_end - 1] == 13) {
+                        hdr_end -= 1
+                    }
+                    out.push(MemberOutline {
+                        kind: MEMBER_METHOD,
+                        visibility: m_vis,
+                        name: ByteRange { start: builtin.truncate[u32](ns), end: builtin.truncate[u32](ne) },
+                        full: ByteRange { start: builtin.truncate[u32](m_start), end: builtin.truncate[u32](clamped_end) },
+                        header: ByteRange { start: builtin.truncate[u32](m_start), end: builtin.truncate[u32](hdr_end) },
+                        has_receiver: has_recv,
+                    })
+                    p = if clamped_end > p { clamped_end } else { p + 1 }
+                } else {
+                    let end_m = if found_end >= 0 { found_end } else { q }
+                    let mut hdr_end = end_m
+                    while hdr_end > m_start && (bytes[hdr_end - 1] == 32 || bytes[hdr_end - 1] == 9 || bytes[hdr_end - 1] == 59 || bytes[hdr_end - 1] == 13) {
+                        hdr_end -= 1
+                    }
+                    out.push(MemberOutline {
+                        kind: MEMBER_METHOD,
+                        visibility: m_vis,
+                        name: ByteRange { start: builtin.truncate[u32](ns), end: builtin.truncate[u32](ne) },
+                        full: ByteRange { start: builtin.truncate[u32](m_start), end: builtin.truncate[u32](end_m) },
+                        header: ByteRange { start: builtin.truncate[u32](m_start), end: builtin.truncate[u32](hdr_end) },
+                        has_receiver: has_recv,
+                    })
+                    p = if end_m > p { end_m } else { p + 1 }
+                }
+                continue
+            }
+            // Any other member item (e.g. `type Item = ...`, `const ...`) -> skip to end of line/semi
+            item_start = -1
+            vis = VIS_PRIVATE
+            let skip_end = scan_member_sep_end(bytes, ke, limit, false)
+            p = if skip_end > p { skip_end } else { ke }
+        }
+        return move out
+    }
+
+    return move out
+}
+
+/// Convenience wrapper extracting member outlines from a `DeclOutline`.
+pub fn scan_decl_members(bytes: []u8, decl: DeclOutline) -> Vec[MemberOutline] {
+    return scan_decl_members_range(bytes, decl.kind, decl.visibility, decl.body, decl.has_body)
+}

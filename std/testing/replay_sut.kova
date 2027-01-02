@@ -1,0 +1,162 @@
+package std.testing.replay_sut
+
+pub enum ReplayFidelity { R0, R1, R2, R3, R4 }
+
+@repr(.c)
+pub struct ReplayStep {
+    pub seq: u64,
+    pub at_ns: u64,
+    pub subject: u64,
+    pub value: u64,
+    pub ticket: u64,
+    pub operation_id: u32,
+    pub payload_offset: u32,
+    pub payload_length: u32,
+    pub kind: u16,
+    pub flags: u16,
+}
+
+pub struct ReplayInput {
+    pub seed: u64,
+    pub clock_start_ns: u64,
+    pub operation_id: u32,
+    pub subject: u64,
+    pub payload: []u8,
+}
+
+pub struct ReplayObservation {
+    pub operation_id: u32,
+    pub subject: u64,
+    pub outcome: u32,
+    pub state_before: u64,
+    pub state_after: u64,
+    pub cause_ticket: u64,
+    pub observed_ns: u64,
+    pub complete: bool,
+}
+
+pub struct ReplayFailure {
+    pub predicate_id: String,
+    pub failure_code: String,
+    pub operation_id: u32,
+    pub cause_ticket: u64,
+}
+
+pub enum ReplayErr {
+    UnknownAdapter,
+    IncompatibleBuild,
+    MissingInput,
+    UnsupportedDecision,
+    Diverged,
+    Deadline,
+    ExternalEffect,
+    BudgetExceeded,
+    InvalidState,
+}
+
+pub trait ReplaySutAdapter {
+    fn adapter_id(self) -> String
+
+    fn reset(
+        mut self,
+        input: ReplayInput
+    ) -> Result[void, ReplayErr]
+
+    fn apply(
+        mut self,
+        step: ReplayStep,
+        payload: []u8
+    ) -> Result[ReplayObservation, ReplayErr]
+
+    fn finish(
+        mut self
+    ) -> Result[void, ReplayErr]
+}
+
+pub trait ReplayOracle {
+    fn evaluate(
+        self,
+        observed: []ReplayObservation
+    ) -> Option[ReplayFailure]
+}
+
+pub const INIT_STATE: u16 = 0x1000
+pub const APPLY_WAKE: u16 = 0x1001
+pub const WAKE_ADAPTER: String = "kova.runtime.wake.v1"
+
+extern "C" fn kova_replay_wake_decision_v1(state: u32) -> u32
+
+pub struct WakeReplayAdapter {
+    pub current: u32 = 0,
+    pub subject: u64 = 0,
+    pub initialized: bool = false,
+    pub last_seq: u64 = 0,
+    pub now_ns: u64 = 0,
+    operation: u32 = 0,
+}
+
+impl ReplaySutAdapter for WakeReplayAdapter {
+    fn adapter_id(self) -> String { return WAKE_ADAPTER }
+
+    fn reset(mut self, input: ReplayInput) -> Result[void, ReplayErr] {
+        if input.payload.len() != 1 || input.payload[0] > 3 { return Err(ReplayErr.MissingInput) }
+        self.current = builtin.to[u32](input.payload[0])
+        self.subject = input.subject
+        self.operation = input.operation_id
+        self.initialized = false
+        self.last_seq = 0
+        self.now_ns = input.clock_start_ns
+        return Ok(void)
+    }
+
+    fn apply(mut self, step: ReplayStep, payload: []u8) -> Result[ReplayObservation, ReplayErr] {
+        if step.kind != INIT_STATE && step.kind != APPLY_WAKE {
+            // Dispatch and park commit need separate production entrypoints.
+            return Err(ReplayErr.UnsupportedDecision)
+        }
+        if step.seq != self.last_seq + 1 || step.at_ns < self.now_ns ||
+            step.subject != self.subject || step.operation_id != self.operation ||
+            step.ticket == 0 || step.flags != 0 || step.payload_offset != 0 ||
+            builtin.to[i64](step.payload_length) != payload.len() { return Err(ReplayErr.Diverged) }
+        let before = self.current
+        if step.kind == INIT_STATE {
+            if self.initialized || payload.len() != 1 || step.value != builtin.to[u64](before) ||
+                builtin.to[u32](payload[0]) != before { return Err(ReplayErr.InvalidState) }
+            self.initialized = true
+        } else {
+            if !self.initialized || payload.len() != 0 { return Err(ReplayErr.InvalidState) }
+            self.current = unsafe { kova_replay_wake_decision_v1(before) }
+        }
+        self.now_ns = step.at_ns
+        self.last_seq = step.seq
+        return Ok(ReplayObservation { operation_id: self.operation, subject: self.subject,
+            state_before: builtin.to[u64](before), state_after: builtin.to[u64](self.current),
+            outcome: self.current, cause_ticket: step.ticket, observed_ns: step.at_ns, complete: true })
+    }
+
+    fn finish(mut self) -> Result[void, ReplayErr] {
+        if !self.initialized || self.last_seq < 2 { return Err(ReplayErr.MissingInput) }
+        self.initialized = false
+        return Ok(void)
+    }
+}
+
+pub struct WakeOracle {}
+
+impl ReplayOracle for WakeOracle {
+    fn evaluate(self, observed: []ReplayObservation) -> Option[ReplayFailure] {
+        for event in observed {
+            let before = event.state_before
+            if !event.complete || before > 3 { return None }
+            let required: u64 = if before < 2 { 1 } else { 3 }
+            if event.state_after != required {
+                let code = if before == 0 { "WAKE_NOT_SCHEDULED" } else if before == 1 {
+                    "DUPLICATE_ENQUEUE"
+                } else if before == 2 { "WAKE_LOST" } else { "NOTIFICATION_LOST" }
+                return Some(ReplayFailure { predicate_id: "wake_preserves_running_notification",
+                    failure_code: code, operation_id: event.operation_id, cause_ticket: event.cause_ticket })
+            }
+        }
+        return None
+    }
+}

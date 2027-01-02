@@ -1,0 +1,261 @@
+import stage1.kova_obs_latency.{Measurement, Dependency, unmeasured, latency_dag, critical_path,
+    OFFER, ADMIT, FINISH, JOIN_ALL, JOIN_ANY, CLEANUP, ALLOCATION, CASCADE_DROP,
+    PARKED_CHILD, PARKED_IO, PARKED_LOCK, EXECUTING, UNKNOWN}
+import std.collections.{Vec}
+import std.obs.capture_index.{IndexedEvent, empty_event, index_capture, PARK, RUNNABLE, DISPATCH}
+
+fn add(mut rows: Vec[IndexedEvent], task: u64, time: u64, kind: u32) {
+    let mut e = empty_event(task,builtin.lossy_to[u64](rows.len()+1),time,kind)
+    e.task.task = task
+    e.wait_gen = 1
+    e.trace.lo = 17
+    rows.push(e)
+}
+
+@test("100 ms request, CPU and overlays")
+fn golden() {
+    let ms: u64 = 1000000
+    let mut rows = Vec[IndexedEvent].new()
+    let mut m = Vec[Measurement].new()
+    defer m.drop()
+    for _ in 0..9 { m.push(unmeasured()) }
+    add(mut rows,1,0,OFFER)
+    add(mut rows,1,5*ms,ADMIT)
+    add(mut rows,1,15*ms,DISPATCH)
+    add(mut rows,1,40*ms,PARK)
+    add(mut rows,1,70*ms,RUNNABLE)
+    add(mut rows,1,75*ms,DISPATCH)
+    add(mut rows,1,75*ms,PARK)
+    add(mut rows,1,90*ms,RUNNABLE)
+    add(mut rows,1,100*ms,FINISH)
+    let fields = m.as_mut_slice()
+    fields[2].cpu_ns = Some(20*ms)
+    fields[2].clock_begin = 1
+    fields[2].clock_end = 1
+    fields[2].overlays = CLEANUP | CASCADE_DROP
+    fields[3].reason = PARKED_IO
+    fields[6].reason = PARKED_LOCK
+    fields[6].overlays = ALLOCATION
+    let idx = index_capture(move rows)
+    defer idx.drop()
+    let edges: [0]Dependency = []
+    let nodes = latency_dag(idx,m.as_slice(),edges[..])
+    defer nodes.drop()
+    let d = critical_path(idx,nodes.as_slice(),8,0,100*ms)
+    assert(d.ns[0] == 5*ms && d.ns[1] == 10*ms && d.ns[2] == 5*ms)
+    assert(d.executing_cpu == 20*ms && d.executing_descheduled == 5*ms)
+    assert(d.ns[PARKED_IO] == 30*ms && d.ns[PARKED_LOCK] == 15*ms && d.ns[UNKNOWN] == 10*ms)
+    assert(d.cleanup_overlay == 25*ms && d.cascade_drop_overlay == 25*ms && d.allocation_overlay == 15*ms)
+}
+
+@test("join, overlap, missing evidence, invalid identity, migration and zero-width examples")
+fn join_examples() {
+    for sample in 0..20 {
+        let mut rows = Vec[IndexedEvent].new()
+        let mut m = Vec[Measurement].new()
+        defer m.drop()
+        for _ in 0..8 { m.push(unmeasured()) }
+        let k = sample%10
+        let scale = 1+builtin.lossy_to[u64](sample/10)
+        let end = if k == 0 { 0 } else { scale*15 }
+        let last = if k == 4 { 17*scale } else { 14*scale }
+        add(mut rows,1,0,DISPATCH)
+        add(mut rows,1,0,PARK)
+        add(mut rows,1,end,RUNNABLE)
+        add(mut rows,1,end,DISPATCH)
+        add(mut rows,1,end,FINISH)
+        add(mut rows,2,2*scale,DISPATCH)
+        add(mut rows,2,last,FINISH)
+        add(mut rows,3,scale,DISPATCH)
+        add(mut rows,3,if k == 7 { last } else { 8*scale },FINISH)
+        if k == 2 || k == 7 {
+            let winner = rows.as_slice()[8].id
+            rows.as_mut_slice()[2].parent = winner
+        }
+        let fields = m.as_mut_slice()
+        fields[1].reason = PARKED_CHILD
+        fields[1].dependency = if k == 2 || k == 3 || k == 7 { JOIN_ANY } else { JOIN_ALL }
+        fields[1].required = if k == 6 { 3 } else { 2 }
+        fields[5].clock_begin = 1
+        fields[5].clock_end = if k == 8 { 2 } else { 1 }
+        fields[5].cpu_ns = Some(if k == 9 { 13*scale } else { 9*scale })
+        fields[5].overlays = ALLOCATION | CLEANUP | CASCADE_DROP
+        let idx = index_capture(move rows)
+        defer idx.drop()
+        let edges = [Dependency { park: 1, start: 7, completion: 8 },
+            Dependency { park: 1, start: if k == 5 { 0 } else { 5 }, completion: if k == 5 { 4 } else { 6 } }]
+        let nodes = latency_dag(idx,m.as_slice(),edges[..])
+        defer nodes.drop()
+        let d = critical_path(idx,nodes.as_slice(),4,0,end)
+        let mut total: u64 = 0
+        for i in 0..11 { total += d.ns[i] }
+        assert(total == end)
+        assert(d.executing_cpu + d.executing_descheduled + d.executing_cpu_unknown == d.ns[EXECUTING])
+        assert(d.cascade_drop_overlay <= d.cleanup_overlay && d.cleanup_overlay <= d.ns[EXECUTING])
+        assert(d.allocation_overlay <= d.ns[EXECUTING])
+        if k == 1 || k >= 8 {
+            assert(d.ns[EXECUTING] == 12*scale && d.ns[PARKED_CHILD] == 3*scale)
+            if k >= 8 { assert(d.executing_cpu_unknown == 12*scale) }
+        } else if k == 2 || k == 7 {
+            assert(d.ns[EXECUTING] == (if k == 7 { 13*scale } else { 7*scale }))
+        } else { assert(d.ns[UNKNOWN] == end) }
+    }
+}
+
+@test("join-any admits losers completing after readiness")
+fn late_loser() {
+    let mut rows = Vec[IndexedEvent].new()
+    add(mut rows,1,0,PARK)
+    add(mut rows,1,10,RUNNABLE)
+    add(mut rows,1,10,FINISH)
+    add(mut rows,2,0,DISPATCH)
+    add(mut rows,2,8,FINISH)
+    add(mut rows,3,0,DISPATCH)
+    add(mut rows,3,15,FINISH)
+    let winner = rows.as_slice()[4].id
+    rows.as_mut_slice()[1].parent = winner
+    let mut m = unmeasured()
+    m.dependency = JOIN_ANY
+    m.reason = PARKED_CHILD
+    m.required = 2
+    let measures = [m]
+    let edges = [Dependency { park: 0, start: 3, completion: 4 },
+        Dependency { park: 0, start: 5, completion: 6 }]
+    let idx = index_capture(move rows)
+    defer idx.drop()
+    let nodes = latency_dag(idx,measures[..],edges[..])
+    defer nodes.drop()
+    assert(nodes.as_slice()[1].selected == 4)
+    let d = critical_path(idx,nodes.as_slice(),2,0,10)
+    assert(d.ns[EXECUTING] == 8 && d.ns[PARKED_CHILD] == 2 && d.ns[UNKNOWN] == 0)
+}
+
+@test("interleaved join-all references require distinct children")
+fn repeated_child() {
+    for variant in 0..2 {
+        let mut rows = Vec[IndexedEvent].new()
+        add(mut rows,1,0,PARK)
+        add(mut rows,1,10,RUNNABLE)
+        add(mut rows,2,0,PARK)
+        add(mut rows,2,10,RUNNABLE)
+        add(mut rows,3,0,DISPATCH)
+        add(mut rows,3,8,FINISH)
+        add(mut rows,3,8,DISPATCH)
+        add(mut rows,3,9,FINISH)
+        let mut p = unmeasured()
+        p.dependency = JOIN_ALL
+        p.reason = PARKED_CHILD
+        p.required = 2
+        let mut q = p
+        q.required = 1
+        let measures = [p,unmeasured(),q]
+        let edges = [Dependency { park: 0, start: 4, completion: 5 },
+            Dependency { park: 2, start: 4, completion: 5 },
+            Dependency { park: 0, start: 4+2*variant, completion: 5+2*variant }]
+        let idx = index_capture(move rows)
+        defer idx.drop()
+        let nodes = latency_dag(idx,measures[..],edges[..])
+        defer nodes.drop()
+        assert(nodes.as_slice()[1].state == UNKNOWN && nodes.as_slice()[1].count == 1)
+        assert(nodes.as_slice()[3].selected == 5)
+    }
+}
+
+@test("10000 generated dependency graphs conserve every nanosecond")
+fn generated_dags() {
+    let mut seed: u64 = 53
+    let mut cycles: i64 = 0
+    for sample in 0..10000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+        let depth = 2+builtin.lossy_to[i64]((seed>>32)%5)
+        let cyclic = sample%11 == 0
+        let incomplete = !cyclic && sample%7 == 0
+        let width: u64 = if cyclic || sample%17 == 0 { 0 } else { 1+(seed>>16)%1000 }
+        let end = width*builtin.lossy_to[u64](depth+2)
+        let mut rows = Vec[IndexedEvent].new()
+        let mut measures = Vec[Measurement].new()
+        defer measures.drop()
+        let mut edges = Vec[Dependency].new()
+        defer edges.drop()
+        // Each controlling child has a nested wait. For a cycle the
+        // innermost wait selects the root at the same timestamp.
+        for level in 0..depth {
+            let task = builtin.lossy_to[u64](level+1)
+            let start = width*(task-1)
+            add(mut rows,task,start,DISPATCH)
+            add(mut rows,task,start+width,PARK)
+            add(mut rows,task,end,RUNNABLE)
+            add(mut rows,task,end,DISPATCH)
+            add(mut rows,task,end,FINISH)
+            for _ in 0..5 { measures.push(unmeasured()) }
+        }
+        let leaf = rows.len()
+        if !cyclic {
+            add(mut rows,10,end-width,DISPATCH)
+            add(mut rows,10,end,FINISH)
+        }
+        for level in 0..depth {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+            let fan = builtin.lossy_to[i64]((seed>>32)%4)
+            let any = width == 0 || (seed & 8) != 0
+            let park = level*5+1
+            let next = if level+1 < depth { park+4 } else if cyclic { 0 } else { leaf }
+            let completion = if next == leaf { next+1 } else { next+4 }
+            let mut m = unmeasured()
+            m.reason = PARKED_CHILD
+            m.dependency = if any { JOIN_ANY } else { JOIN_ALL }
+            m.required = fan+1
+            if incomplete && level == 0 { m.required += 1 }
+            measures.as_mut_slice()[park] = m
+            if any {
+                let winner = rows.as_slice()[completion].id
+                rows.as_mut_slice()[park+1].parent = winner
+            }
+            let pos = builtin.lossy_to[i64]((seed>>24)%builtin.lossy_to[u64](fan+1))
+            for slot in 0..(fan+1) {
+                if slot == pos {
+                    edges.push(Dependency { park: park, start: next, completion: completion })
+                } else {
+                    let first = rows.len()
+                    let task = builtin.lossy_to[u64](first+20)
+                    let finish = if any { end+width } else { end-width }
+                    add(mut rows,task,0,DISPATCH)
+                    add(mut rows,task,finish,FINISH)
+                    edges.push(Dependency { park: park, start: first, completion: first+1 })
+                }
+            }
+        }
+        if sample%2 == 0 {
+            let list = edges.as_mut_slice()
+            for i in 0..(list.len()/2) {
+                let j = list.len()-1-i
+                let tmp = list[i]
+                list[i] = list[j]
+                list[j] = tmp
+            }
+        }
+        let idx = index_capture(move rows)
+        defer idx.drop()
+        let nodes = latency_dag(idx,measures.as_slice(),edges.as_slice())
+        defer nodes.drop()
+        for level in 0..depth {
+            let r = level*5+2
+            let node = nodes.as_slice()[r]
+            assert(!node.invalid && node.previous == r-1)
+            if cyclic || (incomplete && level == 0) {
+                assert(node.state == UNKNOWN && node.selected == -1)
+                if cyclic { assert(node.count == node.measurement.required) }
+            } else {
+                assert(node.selected == (if level+1 == depth { leaf+1 } else { r+7 }))
+            }
+        }
+        if cyclic { cycles += 1 }
+        let d = critical_path(idx,nodes.as_slice(),4,0,end)
+        let mut total: u64 = 0
+        for i in 0..11 { total += d.ns[i] }
+        assert(total == end)
+        assert(d.ns[EXECUTING] == (if incomplete { width } else { end-width }))
+        assert(d.ns[UNKNOWN] == (if incomplete { end-width } else { 0 }))
+    }
+    assert(cycles == 910)
+}

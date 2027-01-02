@@ -229,8 +229,25 @@ void keel_io_offload_destroy(int64_t pool);
 int64_t keel_fs_os_open(const char* root);
 int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path);
 const char* keel_fs_os_temp_dir(int64_t fs);
+/* Snapshot is owned by the caller until snapshot_drop. A checked replacement
+ * advances it to the new inode. Negative status requires guarded rollback. */
+uintptr_t keel_fs_os_snapshot(int64_t fs, const char* path);
+void keel_fs_os_snapshot_drop(uintptr_t snapshot);
+int64_t keel_fs_os_snapshot_field(uintptr_t snapshot, int32_t field);
+int32_t keel_fs_os_kind_status(int64_t fs, const char* path);
+int32_t keel_fs_os_create_atomic(int64_t fs, const char* path, const char* content, uintptr_t* snapshot_out);
+int32_t keel_fs_os_remove_checked(int64_t fs, const char* path, uintptr_t snapshot, const char* expected);
+int32_t keel_fs_os_remove_checked_report(int64_t fs, const char* path, uintptr_t snapshot,
+                                         const char* expected, char* quarantine_out, size_t quarantine_cap);
+int32_t keel_fs_os_publish_staged(int64_t fs, const char* stage_path, const char* target_path,
+                                  uintptr_t stage_snap, uintptr_t target_snap,
+                                  const char* expected_before, const char* expected_after);
+int32_t keel_fs_os_sync_parent_durable(int64_t fs, const char* path);
+int32_t keel_fs_os_replace_checked(int64_t fs, const char* path, uintptr_t snapshot,
+                                   const char* expected, const char* replacement);
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle);
+int64_t keel_fs_os_write_bytes_atomic_nofsync(int64_t fs, const char* path, int64_t bytes_handle);
 int64_t keel_fs_cache_crc32(int64_t bytes_handle);
 int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* digest, int64_t bytes_handle);
 int64_t keel_fs_os_cache_sync_parent(int64_t fs, const char* path);

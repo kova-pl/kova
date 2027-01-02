@@ -1,0 +1,506 @@
+//! RFC-PGO-02. Binary strings are length-delimited snapshots, never C strings.
+package stage1.pgo.kpgo_codec_v2
+
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_before, pgo_digest}
+import stage1.storage.vec.{DomainVec}
+import std.internal.rt.{byte_slice_raw}
+import std.text.{byte_at, is_valid_utf8}
+
+pub const KPGO_HEADER: i64 = 160
+pub const KPGO_MAX: i64 = 536870912
+pub const ABSENT: i64 = 4294967295
+pub const MAX_COUNTER: u64 = 18446744073709551615
+
+pub struct Target {
+    pub triple: String,
+    pub abi: String,
+    pub pointer_bytes: i64,
+    pub compatibility: String,
+}
+
+pub struct Run {
+    pub digest: String,
+    pub build: String,
+    pub workload: String,
+    pub weight: i64,
+    pub source: i64,
+    pub quality: i64,
+    pub duration: u64,
+}
+
+pub struct Function {
+    pub pkg: String,
+    pub symbol: String,
+    pub signature: String,
+    pub cfg: String,
+    pub sym_hash: String,
+    pub first: i64,
+    pub count: i64,
+}
+
+pub struct Site {
+    pub function: i64,
+    pub ordinal: i64,
+    pub kind: i64,
+    pub source: i64,
+    pub quality: i64,
+    pub shape: String,
+    pub observations: u64,
+    pub lost: u64,
+    pub payload: String,
+}
+
+pub struct Slow {
+    pub scope: i64,
+    pub source: i64,
+    pub known: i64,
+    pub function: i64,
+    pub ordinal: i64,
+    pub values: String,
+}
+
+pub struct Profile {
+    pub target: Target,
+    pub flags: i64,
+    pub builds: String,
+    pub dropped: u64,
+    pub runs: DomainVec[Run],
+    pub functions: DomainVec[Function],
+    pub sites: DomainVec[Site],
+    pub slow: DomainVec[Slow],
+}
+
+impl Profile {
+    pub fn create(target: Target, builds: String) -> Profile {
+        return Profile { target: target, builds: builds, flags: 0, dropped: 0,
+            runs: DomainVec[Run].new(), functions: DomainVec[Function].new(),
+            sites: DomainVec[Site].new(), slow: DomainVec[Slow].new() }
+    }
+    pub fn destroy(self) {
+        self.runs.drop()
+        self.functions.drop()
+        self.sites.drop()
+        self.slow.drop()
+    }
+}
+
+pub fn compatible(a: Target, b: Target) -> bool {
+    return a.triple == b.triple && a.abi == b.abi && a.pointer_bytes == b.pointer_bytes &&
+        a.compatibility == b.compatibility
+}
+
+pub fn run_less(a: Run, b: Run) -> bool { return pgo_before(a.digest, b.digest) }
+
+pub fn function_less(a: Function, b: Function) -> bool {
+    if a.pkg != b.pkg { return pgo_before(a.pkg, b.pkg) }
+    if a.signature != b.signature { return pgo_before(a.signature, b.signature) }
+    return pgo_before(a.cfg, b.cfg)
+}
+
+pub fn site_less(a: Site, b: Site) -> bool {
+    if a.function != b.function { return a.function < b.function }
+    if a.ordinal != b.ordinal { return a.ordinal < b.ordinal }
+    if a.kind != b.kind { return a.kind < b.kind }
+    return a.source < b.source
+}
+
+pub fn slow_less(a: Slow, b: Slow) -> bool {
+    if a.scope != b.scope { return a.scope < b.scope }
+    if a.function != b.function { return a.function < b.function }
+    if a.ordinal != b.ordinal { return a.ordinal < b.ordinal }
+    return a.source < b.source
+}
+
+pub fn checked_sum(a: u64, b: u64) -> Result[u64, String] {
+    if b > MAX_COUNTER - a { return Err("kpgo: counter overflow") }
+    return Ok(a + b)
+}
+
+// Reads are only made after validating the containing record's extent.
+pub fn le(s: String, pos: i64, width: i64) -> u64 {
+    let mut n: u64 = 0
+    for i in 0..width {
+        n = (n << 8) | builtin.bitcast[u64](byte_at(s, pos + width - i - 1))
+    }
+    return n
+}
+
+pub fn small(s: String, pos: i64, width: i64) -> i64 {
+    return builtin.bitcast[i64](le(s, pos, width))
+}
+
+pub fn put(f: Frame, n: i64, width: i64) {
+    f.number(builtin.bitcast[u64](n), width)
+}
+
+fn part(s: String, pos: i64, size: i64) -> String {
+    return byte_slice_raw(s, pos, pos + size)
+}
+
+pub fn checksum(s: String) -> String {
+    let f = Frame.start(part(s, 0, 80))
+    defer f.drop()
+    for i in 0..4 { f.number(0, 8) }
+    f.raw(byte_slice_raw(s, 112, s.len()))
+    return f.digest()
+}
+
+fn check_icp(s: String) -> Result[void, String] {
+    if s.len() < 24 || le(s, 16, 8) > 4 || s.len() != 24 + byte_at(s, 16) * 40 {
+        return Err("kpgo: target count or padding")
+    }
+    let mut total = le(s, 8, 8)
+    let mut prev = MAX_COUNTER
+    for i in 0..byte_at(s, 16) {
+        let pos = 24 + i * 40
+        let name = part(s, pos, 32)
+        let count = le(s, pos + 32, 8)
+        for j in 0..i {
+            if name == part(s, 24 + j * 40, 32) { return Err("kpgo: duplicate target") }
+        }
+        if count > prev || (i > 0 && count == prev && !pgo_before(part(s, pos - 40, 32), name)) {
+            return Err("kpgo: target order")
+        }
+        total = checked_sum(total, count)?
+        prev = count
+    }
+    if total != le(s, 0, 8) { return Err("kpgo: target mass") }
+    return Ok(void)
+}
+
+pub fn edge_count(r: Site) -> i64 {
+    if r.kind == 2 { return 2 }
+    if r.kind == 3 { return small(r.payload, 0, 4) }
+    if r.kind == 5 { return 3 }
+    if r.kind == 6 { return 68 }
+    return 1
+}
+
+fn check_site(r: Site, ptr: i64) -> Result[void, String] {
+    let s = r.payload
+    let n = s.len()
+    if r.source < 1 || r.source > 5 || r.kind < 1 || r.kind > 6 { return Err("kpgo: site kind") }
+    if r.kind == 1 && n == 8 { return Ok(void) }
+    if r.kind == 2 && n == 16 {
+        let _ = checked_sum(le(s, 0, 8), le(s, 8, 8))?
+        return Ok(void)
+    }
+    if r.kind == 3 && n >= 12 {
+        let edges = edge_count(r)
+        if edges > 65536 || n != 4 + edges * 8 { return Err("kpgo: switch size") }
+        let mut total: u64 = 0
+        for j in 0..edges { total = checked_sum(total, le(s, 4 + j * 8, 8))? }
+        return Ok(void)
+    }
+    if r.kind == 4 { return check_icp(s) }
+    if r.kind == 5 && n == 24 && le(s, 16, 8) <= le(s, 0, 8) { return Ok(void) }
+    if r.kind == 6 && n == 546 && small(s, 24, 2) == 65 {
+        let peak = le(s, 16, 8)
+        let sum = le(s, 8, 8)
+        let mut total: u64 = 0
+        let mut bits: i64 = 0
+        let mut size = peak
+        while size != 0 { size = size >> 1; bits += 1 }
+        if bits > ptr * 8 { return Err("kpgo: histogram peak width") }
+        // One observation must attain a nonzero peak. Cap only the upper
+        // bound, since an overflowing minimum rules out every wire sum.
+        let mut minimum = peak
+        let mut maximum: u64 = 0
+        let mut lower: u64 = 1
+        for j in 0..65 {
+            let count = le(s, 26 + j * 8, 8)
+            total = checked_sum(total, count)?
+            if j == 0 { continue }
+            if j > bits {
+                if count != 0 { return Err("kpgo: bucket above peak") }
+                continue
+            }
+            let mut remaining = count
+            let mut upper = peak
+            if j == bits {
+                if count == 0 { return Err("kpgo: missing peak") }
+                remaining -= 1
+            } else { upper = lower * 2 - 1 }
+            if remaining > (MAX_COUNTER - minimum) / lower { return Err("kpgo: histogram overflow") }
+            minimum += remaining * lower
+            if count > (MAX_COUNTER - maximum) / upper { maximum = MAX_COUNTER }
+            else { maximum += count * upper }
+            if j < bits { lower *= 2 }
+        }
+        if sum < minimum || sum > maximum || total != le(s, 0, 8) {
+            return Err("kpgo: histogram mass or sum")
+        }
+        return Ok(void)
+    }
+    return Err("kpgo: payload length or totals")
+}
+
+fn check_scope(p: Profile, r: Slow) -> Result[void, String] {
+    if r.scope > 3 || r.source < 1 || r.source > 5 || r.known >= 4096 { return Err("kpgo: slow header") }
+    for i in 0..12 {
+        if ((r.known >> i) & 1) == 0 && le(r.values, i * 8, 8) != 0 { return Err("kpgo: unknown reading") }
+    }
+    if r.scope != 3 && r.ordinal != ABSENT { return Err("kpgo: slow ordinal") }
+    if r.scope == 0 {
+        if r.function != ABSENT { return Err("kpgo: process scope") }
+        return Ok(void)
+    }
+    let row = p.functions.get(r.function) ?? { return Err("kpgo: slow owner") }
+    if r.scope == 1 && r.function > 0 && p.functions.index_get(r.function - 1).pkg == row.pkg {
+        return Err("kpgo: package owner")
+    }
+    if r.scope == 3 {
+        let mut lo = row.first
+        let mut hi = lo + row.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if p.sites.index_get(mid).ordinal < r.ordinal { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == row.first + row.count || p.sites.index_get(lo).ordinal != r.ordinal { return Err("kpgo: slow site") }
+    }
+    return Ok(void)
+}
+
+fn records(s: String, p: Profile, start: i64) -> Result[void, String] {
+    let mut pos = start
+    let nf = small(s, 24, 4)
+    let ns = small(s, 28, 4)
+    for i in 0..small(s, 32, 4) {
+        let r = Run { digest: part(s, pos, 32), build: part(s, pos + 32, 32), workload: part(s, pos + 64, 32),
+            weight: small(s, pos + 96, 4), source: byte_at(s, pos + 100), quality: byte_at(s, pos + 101),
+            duration: le(s, pos + 104, 8) }
+        if r.weight == 0 || r.source < 1 || r.source > 5 || small(s, pos + 102, 2) != 0 ||
+            (i > 0 && !run_less(p.runs.index_get(i - 1), r)) { return Err("kpgo: run record") }
+        p.runs.try_push(r) catch { return Err("kpgo: run capacity") }
+        pos += 112
+    }
+    let mut next: i64 = 0
+    for i in 0..nf {
+        if s.len() - pos < 108 { return Err("kpgo: short function") }
+        let a = small(s, pos + 104, 2)
+        let b = small(s, pos + 106, 2)
+        if s.len() - pos < 108 + a + b { return Err("kpgo: short names") }
+        let r = Function { signature: part(s, pos, 32), cfg: part(s, pos + 32, 32), sym_hash: part(s, pos + 64, 32),
+            first: small(s, pos + 96, 4), count: small(s, pos + 100, 4),
+            pkg: part(s, pos + 108, a), symbol: part(s, pos + 108 + a, b) }
+        if !is_valid_utf8(r.pkg) || !is_valid_utf8(r.symbol) || r.first != next || r.count > ns - next ||
+            (i > 0 && !function_less(p.functions.index_get(i - 1), r)) { return Err("kpgo: function record") }
+        p.functions.try_push(r) catch { return Err("kpgo: function capacity") }
+        next += r.count
+        pos += 108 + a + b
+    }
+    if next != ns { return Err("kpgo: site ranges") }
+    for i in 0..ns {
+        if s.len() - pos < 48 { return Err("kpgo: short site") }
+        let n = small(s, pos + 12, 4)
+        if n > 524292 || n > s.len() - pos - 48 { return Err("kpgo: short payload") }
+        let r = Site { function: small(s, pos, 4), ordinal: small(s, pos + 4, 4),
+            kind: byte_at(s, pos + 8), source: byte_at(s, pos + 9), quality: small(s, pos + 10, 2),
+            shape: part(s, pos + 16, 16), observations: le(s, pos + 32, 8), lost: le(s, pos + 40, 8),
+            payload: part(s, pos + 48, n) }
+        let row = p.functions.get(r.function) ?? { return Err("kpgo: site owner") }
+        if i < row.first || i >= row.first + row.count || r.ordinal == ABSENT { return Err("kpgo: site range") }
+        check_site(r, p.target.pointer_bytes)?
+        if i > 0 {
+            let last = p.sites.index_get(i - 1)
+            if !site_less(last, r) { return Err("kpgo: duplicate or unordered site") }
+            if last.function == r.function && last.ordinal == r.ordinal &&
+                (last.kind != r.kind || last.shape != r.shape || edge_count(last) != edge_count(r)) {
+                return Err("kpgo: conflicting channels")
+            }
+        }
+        p.sites.try_push(r) catch { return Err("kpgo: site capacity") }
+        pos += 48 + n
+    }
+    if s.len() - pos != 112 * small(s, 36, 4) { return Err("kpgo: trailing or missing bytes") }
+    for i in 0..small(s, 36, 4) {
+        let r = Slow { scope: byte_at(s, pos), source: byte_at(s, pos + 1), known: small(s, pos + 2, 2),
+            function: small(s, pos + 4, 4), ordinal: small(s, pos + 8, 4), values: part(s, pos + 16, 96) }
+        if small(s, pos + 12, 4) != 0 || (i > 0 && !slow_less(p.slow.index_get(i - 1), r)) {
+            return Err("kpgo: slow record")
+        }
+        check_scope(p, r)?
+        p.slow.try_push(r) catch { return Err("kpgo: slow capacity") }
+        pos += 112
+    }
+    return Ok(void)
+}
+
+fn channel_flags(source: i64) -> i64 {
+    if source == 5 { return 5 } // recovered exact
+    if source == 1 { return 1 }
+    return 2
+}
+
+fn evidence_flags(p: Profile) -> i64 {
+    let mut flags = p.flags & 48 // incomplete attribution and overflow
+    if p.runs.len() > 1 { flags = flags | 8 }
+    for i in 0..p.runs.len() { flags = flags | channel_flags(p.runs.index_get(i).source) }
+    for i in 0..p.slow.len() { flags = flags | channel_flags(p.slow.index_get(i).source) }
+    for i in 0..p.sites.len() {
+        let r = p.sites.index_get(i)
+        flags = flags | channel_flags(r.source)
+        if r.kind == 4 {
+            // Evictions and intermediate reductions are producer facts.
+            // Unresolved addresses alone can also contribute to other.
+            if p.runs.len() > 1 || le(r.payload, 8, 8) != 0 { flags = flags | (p.flags & 64) }
+            if p.runs.len() > 1 && le(r.payload, 16, 1) == 4 && le(r.payload, 8, 8) != 0 {
+                flags = flags | 64
+            }
+        }
+    }
+    return flags
+}
+
+pub fn kpgo_decode_v2(s: String, expected: Option[Target]) -> Result[Profile, String] {
+    if s.len() < KPGO_HEADER || s.len() > KPGO_MAX || part(s, 0, 4) != "KPGO" ||
+        small(s, 4, 2) != 2 || small(s, 6, 2) != KPGO_HEADER || small(s, 8, 4) >= 128 ||
+        small(s, 12, 2) != 2 || byte_at(s, 14) != 1 || (byte_at(s, 15) != 4 && byte_at(s, 15) != 8) ||
+        small(s, 16, 8) != s.len() || small(s, 44, 4) != 1 || le(s, 152, 8) != 0 {
+        return Err("kpgo: invalid v2 header")
+    }
+    let nf = small(s, 24, 4)
+    let ns = small(s, 28, 4)
+    let nr = small(s, 32, 4)
+    let a = small(s, 40, 2)
+    let b = small(s, 42, 2)
+    let start = KPGO_HEADER + a + b
+    if nf > 2000000 || ns > 8000000 || nr > 65536 ||
+        start + nf * 108 + ns * 56 + (nr + small(s, 36, 4)) * 112 > s.len() {
+        return Err("kpgo: resource limit")
+    }
+    if checksum(s) != part(s, 80, 32) { return Err("kpgo: checksum") }
+    let t = Target { triple: part(s, 160, a), abi: part(s, 160 + a, b),
+        pointer_bytes: byte_at(s, 15), compatibility: part(s, 48, 32) }
+    if !is_valid_utf8(t.triple) || !is_valid_utf8(t.abi) { return Err("kpgo: target text") }
+    if let Some(want) = expected {
+        if !compatible(t, want) { return Err("kpgo: incompatible target") }
+    }
+    let mut p = Profile.create(t, part(s, 112, 32))
+    p.flags = small(s, 8, 4)
+    p.dropped = le(s, 144, 8)
+    records(s, p, start) catch err { p.destroy(); return Err(err) }
+    if p.flags != evidence_flags(p) {
+        p.destroy()
+        return Err("kpgo: inconsistent evidence flags")
+    }
+    return Ok(p)
+}
+
+fn size_of_profile(p: Profile) -> Result[i64, String] {
+    let t = p.target
+    if t.triple.len() > 65535 || t.abi.len() > 65535 || t.compatibility.len() != 32 || p.builds.len() != 32 ||
+        (t.pointer_bytes != 4 && t.pointer_bytes != 8) || p.flags < 0 || p.flags >= 128 ||
+        p.runs.len() > 65536 || p.functions.len() > 2000000 || p.sites.len() > 8000000 ||
+        p.slow.len() > KPGO_MAX / 112 { return Err("kpgo: header fields") }
+    let mut size = 160 + t.triple.len() + t.abi.len() + 112 * (p.runs.len() + p.slow.len())
+    let mut next: i64 = 0
+    for i in 0..p.functions.len() {
+        let r = p.functions.index_get(i)
+        if r.pkg.len() > 65535 || r.symbol.len() > 65535 || r.signature.len() != 32 ||
+            r.cfg.len() != 32 || r.sym_hash.len() != 32 || r.first != next || r.first > p.sites.len() ||
+            r.count < 0 || r.count > p.sites.len() - r.first { return Err("kpgo: function fields") }
+        next += r.count
+        size += 108 + r.pkg.len() + r.symbol.len()
+    }
+    if next != p.sites.len() { return Err("kpgo: incomplete site partition") }
+    for i in 0..p.sites.len() {
+        let r = p.sites.index_get(i)
+        if r.shape.len() != 16 || r.function < 0 || r.function >= p.functions.len() ||
+            r.ordinal < 0 || r.ordinal >= ABSENT || r.quality < 0 || r.quality > 65535 ||
+            r.payload.len() > 524292 { return Err("kpgo: site fields") }
+        check_site(r, t.pointer_bytes)?
+        size += 48 + r.payload.len()
+    }
+    if size > KPGO_MAX { return Err("kpgo: file size") }
+    return Ok(size)
+}
+
+pub fn kpgo_encode_v2(p: Profile) -> Result[String, String] {
+    let size = size_of_profile(p)?
+    let t = p.target
+    let f = Frame.start("KPGO")
+    defer f.drop()
+    put(f, 2, 2)
+    put(f, KPGO_HEADER, 2)
+    put(f, evidence_flags(p), 4)
+    put(f, 2, 2)
+    put(f, 1, 1)
+    put(f, t.pointer_bytes, 1)
+    put(f, size, 8)
+    put(f, p.functions.len(), 4)
+    put(f, p.sites.len(), 4)
+    put(f, p.runs.len(), 4)
+    put(f, p.slow.len(), 4)
+    put(f, t.triple.len(), 2)
+    put(f, t.abi.len(), 2)
+    put(f, 1, 4)
+    f.raw(t.compatibility)
+    for i in 0..4 { f.number(0, 8) }
+    f.raw(p.builds)
+    f.number(p.dropped, 8)
+    f.number(0, 8)
+    f.raw(t.triple)
+    f.raw(t.abi)
+    for i in 0..p.runs.len() {
+        let r = p.runs.index_get(i)
+        if r.digest.len() != 32 || r.build.len() != 32 || r.workload.len() != 32 ||
+            r.weight < 1 || r.weight > ABSENT || r.source < 1 || r.source > 5 ||
+            r.quality < 0 || r.quality > 255 { return Err("kpgo: run fields") }
+        f.raw(r.digest)
+        f.raw(r.build)
+        f.raw(r.workload)
+        put(f, r.weight, 4)
+        put(f, r.source, 1)
+        put(f, r.quality, 1)
+        put(f, 0, 2)
+        f.number(r.duration, 8)
+    }
+    for i in 0..p.functions.len() {
+        let r = p.functions.index_get(i)
+        f.raw(r.signature)
+        f.raw(r.cfg)
+        f.raw(r.sym_hash)
+        put(f, r.first, 4)
+        put(f, r.count, 4)
+        put(f, r.pkg.len(), 2)
+        put(f, r.symbol.len(), 2)
+        f.raw(r.pkg)
+        f.raw(r.symbol)
+    }
+    for i in 0..p.sites.len() {
+        let r = p.sites.index_get(i)
+        put(f, r.function, 4)
+        put(f, r.ordinal, 4)
+        put(f, r.kind, 1)
+        put(f, r.source, 1)
+        put(f, r.quality, 2)
+        put(f, r.payload.len(), 4)
+        f.raw(r.shape)
+        f.number(r.observations, 8)
+        f.number(r.lost, 8)
+        f.raw(r.payload)
+    }
+    for i in 0..p.slow.len() {
+        let r = p.slow.index_get(i)
+        if r.values.len() != 96 || r.scope < 0 || r.known < 0 || r.function < 0 ||
+            r.function > ABSENT || r.ordinal < 0 || r.ordinal > ABSENT { return Err("kpgo: slow fields") }
+        check_scope(p, r)?
+        put(f, r.scope, 1)
+        put(f, r.source, 1)
+        put(f, r.known, 2)
+        put(f, r.function, 4)
+        put(f, r.ordinal, 4)
+        put(f, 0, 4)
+        f.raw(r.values)
+    }
+    let digest = pgo_digest(f.snapshot())
+    for i in 0..32 {
+        f.bytes.set(80 + i, builtin.lossy_to[u8](byte_at(digest, i))) catch { return Err("kpgo: checksum write") }
+    }
+    let wire = f.snapshot()
+    // Keep range and canonical-order validation identical for producers and readers.
+    let checked = kpgo_decode_v2(wire, Some(t))?
+    checked.destroy()
+    return Ok(wire)
+}

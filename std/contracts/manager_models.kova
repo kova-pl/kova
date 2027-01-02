@@ -1,0 +1,678 @@
+package std.contracts.manager_models
+
+import std.contracts.{old}
+import std.contracts.axioms.{GhostSet, GhostMap, axiom_suspend_barrier_valid}
+
+// Indexed by the owner, shared by all copies of its Manager handle.
+@invariant(
+    self.live_bytes <= self.reserved_bytes &&
+    self.reserved_bytes <= self.budget_bytes
+)
+pub struct ArenaModel {
+    pub owner: u64,
+    pub alive: bool,
+    pub incarnation: u64,
+    pub logical_epoch: u64,
+    pub live_bytes: u64,
+    pub live_objects: u64,
+    pub reserved_bytes: u64,
+    pub budget_bytes: u64,
+    pub active_borrows: u64,
+    pub dma_pins: u64,
+    pub ledger_charge: u64,
+    @ghost pub allocations: GhostSet[u64],
+}
+
+// Charge is local to the owner. Chunk headers are charged to its ledger
+// but excluded from the payload budget.
+@requires(a.alive && !a.allocations.contains(id))
+@requires(a.live_objects < 18446744073709551615)
+@requires(used >= a.live_bytes && used <= reserved && reserved <= a.budget_bytes)
+@ensures(a.allocations.contains(id) && a.live_objects == old(a.live_objects) + 1)
+@ensures(a.live_bytes == used && a.reserved_bytes == reserved && a.ledger_charge == charge)
+pub fn arena_allocate(mut a: ArenaModel, id: u64, used: u64, reserved: u64, charge: u64) {
+    ghost { a.allocations = a.allocations.insert(id) }
+    a.live_objects += 1
+    a.live_bytes = used
+    a.reserved_bytes = reserved
+    a.ledger_charge = charge
+}
+
+@requires(a.alive && a.active_borrows == 0 && a.dma_pins == 0)
+@requires(incarnation != a.incarnation && retained <= a.reserved_bytes && returned <= a.ledger_charge)
+@requires(incarnation != 0 || (retained == 0 && returned == a.ledger_charge))
+@requires(a.logical_epoch < 18446744073709551615)
+@ensures(a.live_objects == 0 && a.live_bytes == 0 && a.allocations.is_empty())
+@ensures(a.incarnation == incarnation && a.alive == (incarnation != 0))
+@ensures(a.logical_epoch == (if incarnation != 0 { old(a.logical_epoch) + 1 } else { old(a.logical_epoch) }))
+@ensures(a.reserved_bytes == retained && a.ledger_charge == old(a.ledger_charge) - returned)
+@ensures(a.alive || (a.ledger_charge == 0 && a.reserved_bytes == 0))
+pub fn arena_reclaim(mut a: ArenaModel, incarnation: u64, retained: u64, returned: u64) {
+    a.live_bytes = 0
+    a.live_objects = 0
+    ghost { a.allocations = GhostSet[u64].empty() }
+    a.reserved_bytes = retained
+    a.ledger_charge -= returned
+    a.incarnation = incarnation
+    a.alive = incarnation != 0
+    if a.alive { a.logical_epoch += 1 }
+}
+
+pub struct PoolModel {
+    @ghost pub free: GhostSet[u64],
+    pub capacity: u64,
+    pub issued_slots: u64,
+    pub live_count: u64,
+    pub retired_count: u64,
+    @ghost pub occupied: GhostSet[u64],
+    @ghost pub retired: GhostSet[u64],
+    @ghost pub generation: GhostMap[u64, u32],
+    @ghost pub readers: GhostMap[u64, u64],
+    @ghost pub writer: GhostSet[u64],
+    @ghost pub leases: GhostMap[u64, u64],
+    @ghost pub allocation_id: GhostMap[u64, u64],
+}
+
+@ghost @pure
+pub fn pool_valid(p: PoolModel, i: u64) -> bool {
+    return p.live_count <= p.issued_slots && p.retired_count <= p.issued_slots - p.live_count &&
+        p.issued_slots <= p.capacity && p.occupied.is_disjoint(p.retired) &&
+        p.free.is_disjoint(p.occupied) && p.free.is_disjoint(p.retired) &&
+        (!p.occupied.contains(i) || (p.live_count > 0 && p.generation.get(i) != 0)) &&
+        (!p.free.contains(i) || p.generation.get(i) != 0) &&
+        (!p.retired.contains(i) || p.generation.get(i) == 0) &&
+        (!p.writer.contains(i) || p.readers.get(i) == 0)
+}
+
+// Fix one slot and an issued handle. Release establishes staleness
+// (issued == current), then every release or reissue preserves it.
+// Zero is the absorbing retired generation, including at saturation.
+@pure
+@requires(issued > 0 && (current == 0 || issued < current || (release && issued == current)))
+@ensures(result == 0 || issued < result)
+@ensures(release || result == current)
+@ensures(!release || current == 0 || current == 4294967295 || result == current + 1)
+@ensures(!release || current != 4294967295 || result == 0)
+@ensures(result != issued && (current != 0 || result == 0))
+pub fn pool_stale_step(issued: u32, current: u32, release: bool) -> u32 {
+    if current == 0 { return 0 }
+    if !release { return current }
+    if current == 4294967295 { return 0 }
+    return current + 1
+}
+
+// The handle supplies the current generation, never its successor.
+// Use the same checked u32 split as handle_core.recycle.
+@requires(p.occupied.contains(i) && !p.free.contains(i) && !p.retired.contains(i))
+@requires(p.readers.get(i) == 0 && !p.writer.contains(i))
+@requires(p.live_count > 0 && p.generation.get(i) == current && current > 0)
+@requires(p.retired_count < 18446744073709551615)
+@ensures(p.live_count == old(p.live_count) - 1 && !p.occupied.contains(i) && p.leases.get(i) == 0)
+@ensures(p.generation.get(i) != current)
+@ensures(current == 4294967295 || (p.free.contains(i) && !p.retired.contains(i) &&
+    p.generation.get(i) == current + 1 && p.retired_count == old(p.retired_count)))
+@ensures(current < 4294967295 || (p.retired.contains(i) && !p.free.contains(i) &&
+    p.generation.get(i) == 0 && p.retired_count == old(p.retired_count) + 1))
+pub fn pool_release(mut p: PoolModel, i: u64, current: u32) {
+    let next = pool_stale_step(current, current, true)
+    p.live_count -= 1
+    if next == 0 { p.retired_count += 1 }
+    ghost {
+        p.occupied = p.occupied.remove(i)
+        p.leases = p.leases.insert(i, 0)
+        p.generation = p.generation.insert(i, next)
+        if next == 0 { p.retired = p.retired.insert(i) }
+        else { p.free = p.free.insert(i) }
+    }
+}
+
+@requires(p.live_count < p.issued_slots && p.free.contains(i))
+@requires(!p.occupied.contains(i) && !p.retired.contains(i))
+@requires(p.generation.get(i) == current && current > 0)
+@ensures(p.occupied.contains(i) && !p.free.contains(i) && !p.retired.contains(i))
+@ensures(p.generation.get(i) == current && p.live_count == old(p.live_count) + 1)
+pub fn pool_reissue(mut p: PoolModel, i: u64, current: u32) {
+    p.live_count += 1
+    ghost {
+        p.free = p.free.remove(i)
+        p.occupied = p.occupied.insert(i)
+    }
+}
+
+// Ids name distinct permit lifetimes. A limited scope charges the same
+// identity from reservation until either rejection or child cleanup.
+pub struct TaskScopeModel {
+    pub admission_open: bool,
+    pub cancel_requested: bool,
+    pub cancel_settled: bool,
+    pub limited: bool,
+    pub spawned: u64,
+    pub completed: u64,
+    pub drained_children: u64,
+    pub dropped_children: u64,
+    pub reserved: u64,
+    pub active: u64,
+    @ghost pub child_ids: GhostSet[u64],
+    @ghost pub borrowed_envs: GhostSet[u64],
+    @ghost pub unresolved_permits: GhostSet[u64],
+    @ghost pub initialized: GhostSet[u64],
+    @ghost pub dropped: GhostSet[u64],
+    @ghost pub cancelled_before_dispatch: GhostSet[u64],
+    @ghost pub charged: GhostSet[u64],
+}
+
+@ghost @pure
+pub fn scope_barrier(s: TaskScopeModel, unregistered: u64) -> bool {
+    let owned = s.child_ids.union(s.unresolved_permits)
+    return axiom_suspend_barrier_valid(s.drained_children <= s.completed &&
+        s.dropped_children == s.completed - s.drained_children &&
+        s.completed <= s.spawned && s.active == s.spawned - s.completed &&
+        s.borrowed_envs.is_subset(s.child_ids) && s.child_ids.is_disjoint(s.unresolved_permits) &&
+        s.child_ids.is_subset(s.initialized) && s.initialized.is_subset(owned) &&
+        s.dropped.is_disjoint(owned) && s.cancelled_before_dispatch.is_subset(s.dropped) &&
+        ((!s.limited && s.charged.is_empty()) || (s.limited && s.charged == owned)) &&
+        (!s.cancel_requested || !s.admission_open) &&
+        (!s.cancel_settled || (s.cancel_requested && owned.is_empty())), unregistered)
+}
+
+@ghost @pure
+pub fn scope_drained(s: TaskScopeModel) -> bool {
+    return !s.admission_open && s.active == 0 && s.reserved == 0 &&
+        s.child_ids.is_empty() && s.borrowed_envs.is_empty() && s.unresolved_permits.is_empty() &&
+        s.initialized.is_empty() && s.charged.is_empty() &&
+        s.spawned == s.completed && (!s.cancel_requested || s.cancel_settled)
+}
+
+@requires(scope_barrier(s, 0) && s.admission_open && s.reserved < 18446744073709551615)
+@requires(!s.unresolved_permits.contains(id) && !s.child_ids.contains(id) && !s.dropped.contains(id))
+@ensures(scope_barrier(result, 0) && result.reserved == s.reserved + 1)
+@ensures(result.unresolved_permits == s.unresolved_permits.insert(id) && !result.initialized.contains(id))
+@ensures(result.charged.contains(id) == s.limited)
+pub fn scope_reserve(s: TaskScopeModel, id: u64) -> TaskScopeModel {
+    let mut n = s
+    n.reserved += 1
+    ghost {
+        n.unresolved_permits = n.unresolved_permits.insert(id)
+        if s.limited { n.charged = n.charged.insert(id) }
+    }
+    return n
+}
+
+// The caller writes TaskBody before checking for cancellation.
+@requires(scope_barrier(s, 0) && s.unresolved_permits.contains(id) && !s.initialized.contains(id))
+@ensures(scope_barrier(result, 0) && result.initialized == s.initialized.insert(id))
+pub fn scope_initialize(s: TaskScopeModel, id: u64) -> TaskScopeModel {
+    let mut n = s
+    ghost { n.initialized = n.initialized.insert(id) }
+    return n
+}
+
+@requires(scope_barrier(s, 0) && s.reserved > 0 && s.unresolved_permits.contains(id))
+@requires(s.admission_open && !s.cancel_requested && s.initialized.contains(id))
+@requires(s.spawned < 18446744073709551615)
+@ensures(scope_barrier(result, 0) && result.reserved == s.reserved - 1)
+@ensures(result.active == s.active + 1 && result.spawned == s.spawned + 1)
+@ensures(result.child_ids == s.child_ids.insert(id) && result.unresolved_permits == s.unresolved_permits.remove(id))
+@ensures(result.borrowed_envs.contains(id) == borrowed && result.charged == s.charged)
+pub fn scope_commit(s: TaskScopeModel, id: u64, borrowed: bool) -> TaskScopeModel {
+    let mut n = s
+    n.reserved -= 1
+    n.active += 1
+    n.spawned += 1
+    ghost {
+        n.unresolved_permits = n.unresolved_permits.remove(id)
+        n.child_ids = n.child_ids.insert(id)
+        if borrowed { n.borrowed_envs = n.borrowed_envs.insert(id) }
+    }
+    return n
+}
+
+@requires(scope_barrier(s, 0) && s.reserved > 0 && s.unresolved_permits.contains(id))
+@requires(s.initialized.contains(id))
+@ensures(scope_barrier(result, 0) && result.reserved == s.reserved - 1)
+@ensures(result.unresolved_permits == s.unresolved_permits.remove(id) && result.spawned == s.spawned)
+@ensures(result.dropped == s.dropped.insert(id) && result.cancelled_before_dispatch.contains(id))
+@ensures(result.charged == s.charged.remove(id) && !result.initialized.contains(id))
+pub fn scope_cancel(s: TaskScopeModel, id: u64) -> TaskScopeModel {
+    let mut n = s
+    n.reserved -= 1
+    ghost {
+        n.unresolved_permits = n.unresolved_permits.remove(id)
+        n.initialized = n.initialized.remove(id)
+        n.dropped = n.dropped.insert(id)
+        n.cancelled_before_dispatch = n.cancelled_before_dispatch.insert(id)
+        n.charged = n.charged.remove(id)
+    }
+    return n
+}
+
+@requires(scope_barrier(s, 0) && s.reserved > 0 && s.unresolved_permits.contains(id))
+@requires(!s.initialized.contains(id))
+@ensures(scope_barrier(result, 0) && result.reserved == s.reserved - 1)
+@ensures(result.unresolved_permits == s.unresolved_permits.remove(id) && result.spawned == s.spawned)
+@ensures(result.charged == s.charged.remove(id) && result.dropped == s.dropped)
+pub fn scope_abandon(s: TaskScopeModel, id: u64) -> TaskScopeModel {
+    let mut n = s
+    n.reserved -= 1
+    ghost {
+        n.unresolved_permits = n.unresolved_permits.remove(id)
+        n.charged = n.charged.remove(id)
+    }
+    return n
+}
+
+// A published but unclaimed closure is dropped by terminal cleanup. After
+// claim the child owns the same obligation, even when its body unwinds.
+@requires(scope_barrier(s, 0) && s.active > 0 && s.child_ids.contains(id))
+@ensures(scope_barrier(result, 0) && result.completed == s.completed + 1 && result.active == s.active - 1)
+@ensures(result.child_ids == s.child_ids.remove(id) && result.borrowed_envs == s.borrowed_envs.remove(id))
+@ensures(result.dropped == s.dropped.insert(id) && result.cancelled_before_dispatch.contains(id) == !claimed)
+@ensures(result.charged == s.charged.remove(id) && !result.initialized.contains(id))
+pub fn scope_complete(s: TaskScopeModel, id: u64, claimed: bool) -> TaskScopeModel {
+    let mut n = s
+    n.active -= 1
+    n.completed += 1
+    if claimed { n.drained_children += 1 }
+    else { n.dropped_children += 1 }
+    ghost {
+        n.child_ids = n.child_ids.remove(id)
+        n.borrowed_envs = n.borrowed_envs.remove(id)
+        n.initialized = n.initialized.remove(id)
+        n.dropped = n.dropped.insert(id)
+        if !claimed { n.cancelled_before_dispatch = n.cancelled_before_dispatch.insert(id) }
+        n.charged = n.charged.remove(id)
+    }
+    return n
+}
+
+@requires(scope_barrier(s, 0))
+@ensures(scope_barrier(result, 0) && !result.admission_open)
+@ensures(result.cancel_requested == (s.cancel_requested || abnormal))
+@ensures(result.child_ids == s.child_ids && result.unresolved_permits == s.unresolved_permits)
+@ensures(result.spawned == s.spawned && result.completed == s.completed && result.active == s.active)
+@ensures(result.reserved == s.reserved && result.charged == s.charged && result.dropped == s.dropped)
+@ensures(result.drained_children == s.drained_children && result.dropped_children == s.dropped_children)
+pub fn scope_close(s: TaskScopeModel, abnormal: bool) -> TaskScopeModel {
+    let mut n = s
+    n.admission_open = false
+    n.cancel_requested = s.cancel_requested || abnormal
+    return n
+}
+
+// Native destroy may return only after these two owner sets and counts
+// have drained. Neither closing admission nor requesting cancel suffices.
+@requires(scope_barrier(s, 0) && !s.admission_open && s.active == 0 && s.reserved == 0)
+@requires(s.child_ids.is_empty() && s.unresolved_permits.is_empty())
+@ensures(scope_barrier(result, 0) && scope_drained(result))
+@ensures(result.cancel_settled == s.cancel_requested)
+@ensures(result.spawned == s.spawned && result.drained_children + result.dropped_children == s.spawned)
+@ensures(result.dropped == s.dropped && result.charged.is_empty() && !result.admission_open)
+pub fn scope_drain(s: TaskScopeModel) -> TaskScopeModel {
+    let mut n = s
+    n.cancel_settled = s.cancel_requested
+    return n
+}
+
+// Induction over (reserved, active), in lexicographic order so even
+// two full counters need no overflowing sum. Close fixes spawned and
+// disables commit. Each step consumes one selected owner. At (0, 0)
+// scope_drain checks the empty identity sets and settles cancellation.
+// Unpublished reservations never contribute to the spawned total.
+@requires(scope_barrier(s, 0) && !s.admission_open && s.reserved > 0)
+@requires(s.unresolved_permits.contains(id) && initialized == s.initialized.contains(id))
+@ensures(scope_barrier(result, 0) && !result.admission_open && result.spawned == s.spawned)
+@ensures(result.reserved == s.reserved - 1 && result.active == s.active)
+@ensures(result.drained_children == s.drained_children && result.dropped_children == s.dropped_children)
+@ensures(result.unresolved_permits == s.unresolved_permits.remove(id) && result.child_ids == s.child_ids)
+@ensures(result.charged == s.charged.remove(id) && result.initialized == s.initialized.remove(id))
+@ensures(result.dropped == (if s.initialized.contains(id) { s.dropped.insert(id) } else { s.dropped }))
+pub fn scope_drain_permit(s: TaskScopeModel, id: u64, initialized: bool) -> TaskScopeModel {
+    if initialized { return scope_cancel(s, id) }
+    return scope_abandon(s, id)
+}
+
+@requires(scope_barrier(s, 0) && !s.admission_open && s.active > 0 && s.child_ids.contains(id))
+@ensures(scope_barrier(result, 0) && !result.admission_open && result.spawned == s.spawned)
+@ensures(result.active == s.active - 1 && result.reserved == s.reserved)
+@ensures(result.drained_children == s.drained_children + (if claimed { 1 } else { 0 }))
+@ensures(result.dropped_children == s.dropped_children + (if claimed { 0 } else { 1 }))
+@ensures(result.drained_children + result.dropped_children == s.spawned - result.active)
+@ensures(result.child_ids == s.child_ids.remove(id) && result.unresolved_permits == s.unresolved_permits)
+@ensures(result.charged == s.charged.remove(id) && result.dropped == s.dropped.insert(id))
+@ensures(result.initialized == s.initialized.remove(id) && result.borrowed_envs == s.borrowed_envs.remove(id))
+pub fn scope_drain_child(s: TaskScopeModel, id: u64, claimed: bool) -> TaskScopeModel {
+    return scope_complete(s, id, claimed)
+}
+
+// Apply once on entry and again to each returned state. Close is
+// idempotent. The scheduler supplies a live identity at each nonzero
+// rank. The zero case covers empty entry as well as the final barrier.
+@requires(scope_barrier(s, 0))
+@requires(s.reserved == 0 || (s.unresolved_permits.contains(id) && initialized == s.initialized.contains(id)))
+@requires(s.reserved > 0 || s.active == 0 || s.child_ids.contains(id))
+@requires(s.reserved > 0 || s.active > 0 || (s.child_ids.is_empty() && s.unresolved_permits.is_empty()))
+@ensures(scope_barrier(result, 0) && !result.admission_open && result.spawned == s.spawned)
+@ensures(result.cancel_requested == (s.cancel_requested || abnormal))
+@ensures(s.reserved == 0 || (result.reserved == s.reserved - 1 && result.active == s.active))
+@ensures(s.reserved > 0 || result.reserved == 0)
+@ensures(s.reserved > 0 || s.active == 0 || result.active == s.active - 1)
+@ensures((s.reserved == 0 && s.active == 0) || result.charged == s.charged.remove(id))
+@ensures((s.reserved == 0 && s.active == 0) || result.dropped.contains(id) == s.initialized.contains(id))
+@ensures(result.drained_children + result.dropped_children == s.spawned - result.active)
+@ensures(s.reserved > 0 || s.active > 0 || (scope_drained(result) &&
+    result.drained_children + result.dropped_children == s.spawned))
+pub fn scope_exit(s: TaskScopeModel, id: u64, initialized: bool, claimed: bool, abnormal: bool) -> TaskScopeModel {
+    let closed = scope_close(s, abnormal)
+    if s.reserved > 0 { return scope_drain_permit(closed, id, initialized) }
+    if s.active > 0 { return scope_drain_child(closed, id, claimed) }
+    return scope_drain(closed)
+}
+
+// Compose the same steps for each dispatch path, including the last
+// owner where the empty-set postcondition must follow from cleanup.
+@requires(scope_barrier(s, 0) && s.admission_open && s.spawned == 0 && s.reserved == 0)
+@requires(s.child_ids.is_empty() && s.unresolved_permits.is_empty() && !s.dropped.contains(id))
+@ensures(scope_drained(result) && result.dropped.contains(id) == initialized)
+@ensures(result.cancel_requested == abnormal && result.cancel_settled == abnormal)
+@ensures(result.cancelled_before_dispatch.contains(id) == (initialized && (!publish || abnormal)))
+pub fn scope_dispatch_exit(s: TaskScopeModel, id: u64, initialized: bool, publish: bool, abnormal: bool) -> TaskScopeModel {
+    let reserved = scope_reserve(s, id)
+    if !initialized {
+        let closed = scope_close(reserved, abnormal)
+        return scope_drain(scope_drain_permit(closed, id, initialized))
+    }
+    let ready = scope_initialize(reserved, id)
+    if !publish {
+        let closed = scope_close(ready, abnormal)
+        return scope_drain(scope_drain_permit(closed, id, initialized))
+    }
+    let child = scope_commit(ready, id, true)
+    let closed = scope_close(child, abnormal)
+    return scope_drain(scope_drain_child(closed, id, !abnormal))
+}
+
+// The queue transfers ownership of a ticket, not its charge. The two
+// balances are the sums over the current and older live serials respectively.
+pub struct DebtModel {
+    pub incarnation: u64,
+    pub serial: u64,
+    pub resource_id: u64,
+    pub generation: u64,
+    pub unit: u64,
+    pub capacity: u64,
+    pub target: u64,
+    pub outstanding: u64,
+    pub retired_outstanding: u64,
+    pub issued: u64,
+    pub discharged: u64,
+    @ghost pub live_tickets: GhostSet[u64],
+    @ghost pub queued_retirements: GhostSet[u64],
+    @ghost pub amount: GhostMap[u64, u64],
+    @ghost pub ticket_generation: GhostMap[u64, u64],
+}
+
+// The capacity and issued bounds rule out wrapping. Keep the bit-vector
+// identity separate from the checked additions/subtractions in each step.
+@ghost @pure
+fn debt_balanced(d: DebtModel) -> bool {
+    return d.discharged <= d.issued && d.retired_outstanding <= d.capacity &&
+        d.outstanding <= d.capacity - d.retired_outstanding &&
+        d.outstanding.wrapping_add(d.retired_outstanding) == d.issued.wrapping_sub(d.discharged) &&
+        d.queued_retirements.is_subset(d.live_tickets)
+}
+
+// Extensional definition. Subtract each positive contribution once, rejecting
+// underflow and serials outside the issued range. The transition proofs below
+// use single-key insert/remove laws instead of unrolling this history.
+@ghost @pure
+pub fn debt_conserved(d: DebtModel) -> bool {
+    if !debt_balanced(d) { return false }
+    if d.live_tickets.is_empty() { return d.outstanding == 0 && d.retired_outstanding == 0 }
+    let mut remaining = d.live_tickets
+    let mut current = d.outstanding
+    let mut retired = d.retired_outstanding
+    let mut i = d.serial
+    while i > 0 {
+        if remaining.contains(i) {
+            let amount = d.amount.get(i)
+            let generation = d.ticket_generation.get(i)
+            if amount == 0 || generation == 0 || generation > d.generation { return false }
+            if generation == d.generation {
+                if amount > current { return false }
+                current -= amount
+            } else {
+                if amount > retired { return false }
+                retired -= amount
+            }
+            remaining = remaining.remove(i)
+        }
+        i -= 1
+    }
+    return remaining.is_empty() && current == 0 && retired == 0
+}
+
+@requires(d.capacity >= d.target)
+@ensures(result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(result.queued_retirements.is_subset(result.live_tickets))
+@ensures(result.live_tickets.is_empty() && result.queued_retirements.is_empty())
+@ensures(result.outstanding == 0 && result.retired_outstanding == 0 && result.serial == 0 && result.generation == 1)
+pub fn debt_empty(d: DebtModel) -> DebtModel {
+    let mut n = d
+    n.serial = 0
+    n.generation = 1
+    n.issued = 0
+    n.discharged = 0
+    n.outstanding = 0
+    n.retired_outstanding = 0
+    ghost {
+        n.live_tickets = GhostSet[u64].empty()
+        n.queued_retirements = GhostSet[u64].empty()
+        n.amount = GhostMap[u64, u64].empty(0)
+        n.ticket_generation = GhostMap[u64, u64].empty(0)
+    }
+    return n
+}
+
+@requires(debt_balanced(d) && d.generation > 0 && d.serial < 18446744073709551615)
+@requires(id == d.serial + 1 && !d.live_tickets.contains(id))
+@requires(amount > 0 && amount <= 18446744073709551615 - d.issued)
+@requires(d.outstanding < d.target && amount <= d.target - d.outstanding)
+@requires(amount <= d.capacity - d.retired_outstanding - d.outstanding)
+@ensures(result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(result.queued_retirements.is_subset(result.live_tickets))
+@ensures(result.serial == id && result.generation == d.generation)
+@ensures(result.live_tickets == d.live_tickets.insert(id) && result.queued_retirements == d.queued_retirements)
+@ensures(result.amount == d.amount.insert(id, amount) && result.ticket_generation == d.ticket_generation.insert(id, d.generation))
+@ensures(result.outstanding == d.outstanding + amount && result.retired_outstanding == d.retired_outstanding)
+@ensures(result.issued == d.issued + amount && result.discharged == d.discharged)
+pub fn debt_issue(d: DebtModel, id: u64, amount: u64) -> DebtModel {
+    let mut n = d
+    n.serial = id
+    n.issued += amount
+    n.outstanding += amount
+    ghost {
+        n.live_tickets = n.live_tickets.insert(id)
+        n.amount = n.amount.insert(id, amount)
+        n.ticket_generation = n.ticket_generation.insert(id, d.generation)
+    }
+    return n
+}
+
+@requires(debt_balanced(d) && d.generation < 18446744073709551615)
+@ensures(result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(result.queued_retirements.is_subset(result.live_tickets))
+@ensures(result.generation == d.generation + 1 && result.serial == d.serial)
+@ensures(result.outstanding == 0 && result.retired_outstanding == d.retired_outstanding + d.outstanding)
+@ensures(result.live_tickets == d.live_tickets && result.queued_retirements == d.queued_retirements)
+@ensures(result.amount == d.amount && result.ticket_generation == d.ticket_generation)
+pub fn debt_rotate(d: DebtModel) -> DebtModel {
+    let mut n = d
+    n.generation += 1
+    n.retired_outstanding += n.outstanding
+    n.outstanding = 0
+    return n
+}
+
+@requires(debt_balanced(d) && d.live_tickets.contains(id) && !d.queued_retirements.contains(id))
+@ensures(result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(result.queued_retirements.is_subset(result.live_tickets))
+@ensures(result.live_tickets == d.live_tickets)
+@ensures(result.queued_retirements == d.queued_retirements.insert(id))
+@ensures(result.outstanding == d.outstanding && result.retired_outstanding == d.retired_outstanding)
+@ensures(result.amount == d.amount && result.ticket_generation == d.ticket_generation)
+@ensures(result.serial == d.serial && result.generation == d.generation)
+pub fn queue_retirement(d: DebtModel, id: u64) -> DebtModel {
+    let mut n = d
+    ghost { n.queued_retirements = n.queued_retirements.insert(id) }
+    return n
+}
+
+// Both explicit settlement and reconciliation use settle_live. Exactly
+// one owns the serial, and the ticket's original generation selects the bucket.
+@requires(debt_balanced(d) && d.live_tickets.contains(id))
+@requires(d.queued_retirements.contains(id) == queued && amount <= d.issued - d.discharged)
+@requires(amount > 0 && amount == d.amount.get(id))
+@requires(generation > 0 && generation <= d.generation && generation == d.ticket_generation.get(id))
+@requires((generation == d.generation && amount <= d.outstanding) ||
+    (generation < d.generation && amount <= d.retired_outstanding))
+@ensures(generation != d.generation ||
+    result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(generation == d.generation ||
+    result.outstanding.wrapping_add(result.retired_outstanding) == result.issued.wrapping_sub(result.discharged))
+@ensures(result.queued_retirements.is_subset(result.live_tickets))
+@ensures(result.serial == d.serial && result.generation == d.generation)
+@ensures(result.live_tickets == d.live_tickets.remove(id) && result.queued_retirements == d.queued_retirements.remove(id))
+@ensures(result.amount == d.amount.remove(id) && result.ticket_generation == d.ticket_generation.remove(id))
+@ensures(result.discharged == d.discharged + amount && result.issued == d.issued)
+@ensures(generation != d.generation || (result.outstanding == d.outstanding - amount &&
+    result.retired_outstanding == d.retired_outstanding))
+@ensures(generation == d.generation || (result.retired_outstanding == d.retired_outstanding - amount &&
+    result.outstanding == d.outstanding))
+pub fn debt_settle(d: DebtModel, id: u64, amount: u64, generation: u64, queued: bool) -> DebtModel {
+    let mut n = d
+    if generation == d.generation { n.outstanding -= amount }
+    else { n.retired_outstanding -= amount }
+    n.discharged += amount
+    ghost {
+        n.live_tickets = n.live_tickets.remove(id)
+        n.queued_retirements = n.queued_retirements.remove(id)
+        n.amount = n.amount.remove(id)
+        n.ticket_generation = n.ticket_generation.remove(id)
+    }
+    return n
+}
+
+@requires(debt_balanced(d) && d.issued == d.discharged)
+@requires(d.live_tickets.is_empty())
+@ensures(result && d.outstanding == 0 && d.retired_outstanding == 0 && d.queued_retirements.is_empty())
+pub fn debt_destroy(d: DebtModel) -> bool {
+    return d.outstanding == 0 && d.retired_outstanding == 0
+}
+// Cardinalities by induction from limit_empty. Every step changes one
+// fresh/present id and frames the entire rest of both sets.
+pub struct LimitModel {
+    pub max_concurrent: u64,
+    pub held: u64,
+    pub reserved: u64,
+    pub retiring: bool,
+    @ghost pub reserved_ids: GhostSet[u64],
+    @ghost pub published: GhostSet[u64],
+}
+
+@requires(l.max_concurrent > 0)
+@ensures(result.held == 0 && result.reserved == 0 && !result.retiring)
+@ensures(result.reserved_ids.is_empty() && result.published.is_empty())
+pub fn limit_empty(l: LimitModel) -> LimitModel {
+    let mut n = l
+    n.held = 0
+    n.reserved = 0
+    n.retiring = false
+    ghost {
+        n.reserved_ids = GhostSet[u64].empty()
+        n.published = GhostSet[u64].empty()
+    }
+    return n
+}
+
+@requires(!l.retiring && l.reserved < l.max_concurrent && l.held < l.max_concurrent - l.reserved)
+@requires(!l.reserved_ids.contains(id) && !l.published.contains(id))
+@ensures(result.reserved == l.reserved + 1 && result.held == l.held)
+@ensures(result.reserved_ids == l.reserved_ids.insert(id) && result.published == l.published)
+@ensures(result.held <= result.max_concurrent - result.reserved)
+pub fn limit_acquire(l: LimitModel, id: u64) -> LimitModel {
+    let mut n = l
+    n.reserved += 1
+    ghost { n.reserved_ids = n.reserved_ids.insert(id) }
+    return n
+}
+
+@requires(l.reserved > 0 && l.reserved <= l.max_concurrent && l.held <= l.max_concurrent - l.reserved)
+@requires(l.reserved_ids.contains(id) && !l.published.contains(id))
+@ensures(result.reserved == l.reserved - 1 && result.held == l.held + 1)
+@ensures(result.reserved_ids == l.reserved_ids.remove(id) && result.published == l.published.insert(id))
+@ensures(!result.reserved_ids.contains(id) && result.published.contains(id))
+@ensures(result.held <= result.max_concurrent - result.reserved)
+pub fn limit_publish(l: LimitModel, id: u64) -> LimitModel {
+    let mut n = l
+    n.reserved -= 1
+    n.held += 1
+    ghost {
+        n.reserved_ids = n.reserved_ids.remove(id)
+        n.published = n.published.insert(id)
+    }
+    return n
+}
+
+@requires(l.reserved > 0 && l.reserved_ids.contains(id) && !l.published.contains(id))
+@ensures(result.reserved == l.reserved - 1 && result.held == l.held)
+@ensures(result.reserved_ids == l.reserved_ids.remove(id) && result.published == l.published)
+pub fn limit_cancel(l: LimitModel, id: u64) -> LimitModel {
+    let mut n = l
+    n.reserved -= 1
+    ghost { n.reserved_ids = n.reserved_ids.remove(id) }
+    return n
+}
+
+@requires(l.held > 0 && l.published.contains(id) && !l.reserved_ids.contains(id))
+@ensures(result.held == l.held - 1 && result.reserved == l.reserved)
+@ensures(result.published == l.published.remove(id) && result.reserved_ids == l.reserved_ids)
+pub fn limit_release(l: LimitModel, id: u64) -> LimitModel {
+    let mut n = l
+    n.held -= 1
+    ghost { n.published = n.published.remove(id) }
+    return n
+}
+
+pub struct DmaModel {
+    pub operation_id: u64,
+    pub arena_owner: u64,
+    pub allocation_id: u64,
+    pub pinned: bool,
+    pub submitted: bool,
+    pub cancel_requested: bool,
+    pub final_completion: bool,
+    pub waiter_attached: bool,
+    pub owner_token: u64,
+}
+
+@ghost @pure
+pub fn can_reclaim(a: ArenaModel, dependent_tasks: u64, transfers: u64) -> bool {
+    return a.active_borrows == 0 && a.dma_pins == 0 && dependent_tasks == 0 && transfers == 0
+}
+
+@requires(d.submitted && d.pinned && !d.final_completion)
+@ensures(d.submitted && d.pinned && !d.waiter_attached && d.cancel_requested && !d.final_completion)
+@ensures(d.operation_id == old(d.operation_id) && d.owner_token == old(d.owner_token))
+pub fn dma_cancel(mut d: DmaModel) {
+    d.waiter_attached = false
+    d.cancel_requested = true
+}
+
+@requires(d.submitted && d.pinned && !d.final_completion && d.operation_id == operation && operation != 0)
+@ensures(d.final_completion && !d.submitted && d.pinned == old(d.waiter_attached))
+@ensures(d.operation_id == operation && d.owner_token == old(d.owner_token))
+pub fn dma_finish(mut d: DmaModel, operation: u64) {
+    d.submitted = false
+    d.final_completion = true
+    d.pinned = d.waiter_attached
+}

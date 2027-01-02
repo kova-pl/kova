@@ -1,0 +1,247 @@
+//! SW3 Test 1: OS Confinement Hardening (`packages/kova_sandbox/`).
+//! Verifies:
+//!  - `SandboxPolicy.ct_jit_worker().require_os_confinement == true`
+//!  - `LinuxPrctlRlimit` and `None` are rejected fail-closed for CT-JIT
+//!  - Linux seccomp-bpf allowlist builder & strict CT filter for x86-64 and AArch64
+//!  - Windows Job Object + restricted token/AppContainer guard limits
+//!  - Live macOS Seatbelt deny-default negative probe (`open("/etc/hosts", 0) < 0` with EPERM/EACCES)
+//!  - Fail-closed refusal when confinement is unavailable
+package main
+
+import kova_sandbox.policy.{
+    SandboxPolicy,
+    SandboxCapabilities,
+    SandboxBackend,
+    SandboxError,
+    policy_validate,
+    policy_is_ct_jit_eligible,
+}
+import kova_sandbox.probe.{
+    sandbox_probe_host,
+    sandbox_select_backend,
+    sandbox_select_ct_backend,
+}
+import kova_sandbox.platform.{
+    AUDIT_ARCH_X86_64,
+    AUDIT_ARCH_AARCH64,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOB_OBJECT_LIMIT_PROCESS_TIME,
+    PROBE_ERRNO_EPERM,
+    PROBE_ERRNO_EACCES,
+    SECCOMP_RET_KILL_PROCESS,
+    seatbelt_profile_for_policy,
+    build_linux_seccomp_bpf,
+    build_linux_strict_ct_seccomp_bpf,
+    validate_linux_seccomp_bpf,
+    windows_job_limits_for_policy,
+    apply_self_confinement,
+    verify_confinement_negative_probe,
+}
+import std.ffi.{OutPtr}
+
+@cfg(target_os: "macos")
+extern "C" fn fork() -> i32
+@cfg(target_os: "macos")
+extern "C" fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn _exit(code: i32) -> void
+
+fn str_contains(haystack: String, needle: String) -> bool {
+    let h = haystack.as_bytes()
+    let n = needle.as_bytes()
+    if n.len() == 0 { return true }
+    if n.len() > h.len() { return false }
+    let mut i: i64 = 0
+    let limit = h.len() - n.len()
+    while i <= limit {
+        let mut ok = true
+        let mut j: i64 = 0
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn test_ct_policy_defaults_and_fail_closed() -> void {
+    let ct = SandboxPolicy.ct_jit_worker()
+    assert_msg(ct.require_os_confinement, "ct_jit_worker MUST default require_os_confinement = true")
+    assert_msg(ct.deny_fs_read, "ct_jit_worker must deny fs read")
+    assert_msg(ct.deny_fs_write, "ct_jit_worker must deny fs write")
+    assert_msg(ct.deny_network, "ct_jit_worker must deny network")
+    assert_msg(ct.deny_exec, "ct_jit_worker must deny exec")
+    assert_msg(ct.clean_env, "ct_jit_worker must sanitize env")
+    assert_msg(ct.close_extra_fds, "ct_jit_worker must close extra fds")
+    assert_eq(ct.max_fds, 6)
+    assert_msg(ct.allows_jit_w_xor_x(), "ct_jit_worker permits W^X JIT")
+    assert(policy_validate(ct).is_ok())
+    assert(policy_is_ct_jit_eligible(ct))
+
+    // Disabling require_os_confinement MUST be rejected by CT backend selector.
+    let mut insecure = SandboxPolicy.ct_jit_worker()
+    insecure.require_os_confinement = false
+    assert(!policy_is_ct_jit_eligible(insecure))
+
+    let good_caps = SandboxCapabilities {
+        host_os: "linux",
+        supports_rlimit: true,
+        supports_seatbelt: false,
+        supports_no_new_privs: true,
+        supports_seccomp_bpf: true,
+        supports_job_object: false,
+        confinement_denied_by_host: false,
+        detail: "seccomp ready",
+    }
+    assert_msg(sandbox_select_ct_backend(insecure, good_caps).is_err(), "must reject require_os_confinement=false")
+
+    // `LinuxPrctlRlimit` without seccomp-bpf MUST be rejected fail-closed for CT-JIT.
+    let weak_linux = SandboxCapabilities {
+        host_os: "linux",
+        supports_rlimit: true,
+        supports_seatbelt: false,
+        supports_no_new_privs: true,
+        supports_seccomp_bpf: false,
+        supports_job_object: false,
+        confinement_denied_by_host: false,
+        detail: "prctl only",
+    }
+    assert_msg(sandbox_select_ct_backend(ct, weak_linux).is_err(), "LinuxPrctlRlimit must be ineligible for CT-JIT")
+    assert_msg(sandbox_select_backend(ct, weak_linux, true).is_err(), "strict mode must reject prctl-only")
+
+    // Strong seccomp-bpf Linux IS accepted.
+    match sandbox_select_ct_backend(ct, good_caps) {
+        Ok(SandboxBackend.LinuxSeccomp) => {},
+        _ => assert_msg(false, "expected LinuxSeccomp backend"),
+    }
+
+    // Confinement denied by host MUST fail closed even if flags claim support.
+    let denied_caps = SandboxCapabilities {
+        host_os: "macos",
+        supports_rlimit: true,
+        supports_seatbelt: true,
+        supports_no_new_privs: false,
+        supports_seccomp_bpf: false,
+        supports_job_object: false,
+        confinement_denied_by_host: true,
+        detail: "denied by host",
+    }
+    assert_msg(sandbox_select_ct_backend(ct, denied_caps).is_err(), "must fail closed when host denies confinement")
+
+    // Seatbelt profile must be deny-default with only dynamic-code-generation.
+    let prof = seatbelt_profile_for_policy(ct)
+    assert(str_contains(prof, "(version 1)"))
+    assert(str_contains(prof, "(deny default)"))
+    assert(str_contains(prof, "(allow dynamic-code-generation)"))
+    assert(!str_contains(prof, "(allow file-read*)"))
+    assert(!str_contains(prof, "(allow file-write*)"))
+    assert(!str_contains(prof, "(allow network*)"))
+    assert(!str_contains(prof, "(allow process-exec)"))
+}
+
+fn test_linux_seccomp_bpf_and_windows_job_limits() -> void {
+    // Generic pure-compute + IPC pipe seccomp-bpf allowlist
+    let x64_bpf = build_linux_seccomp_bpf(AUDIT_ARCH_X86_64)
+    assert_msg(x64_bpf.len() >= 18, "x86-64 seccomp-bpf must include arch/x32/syscall allowlist")
+    assert_msg(validate_linux_seccomp_bpf(x64_bpf.as_slice()), "x86-64 seccomp-bpf failed validation")
+    assert_eq(x64_bpf[x64_bpf.len() - 1].k, SECCOMP_RET_KILL_PROCESS)
+
+    let arm_bpf = build_linux_seccomp_bpf(AUDIT_ARCH_AARCH64)
+    assert_msg(arm_bpf.len() >= 16, "aarch64 seccomp-bpf must include arch/syscall allowlist")
+    assert_msg(validate_linux_seccomp_bpf(arm_bpf.as_slice()), "aarch64 seccomp-bpf failed validation")
+    assert_eq(arm_bpf[arm_bpf.len() - 1].k, SECCOMP_RET_KILL_PROCESS)
+
+    // Unknown arch MUST fail closed immediately with KILL_PROCESS.
+    let bad_arch_bpf = build_linux_seccomp_bpf(0xDEADBEEF)
+    assert_msg(validate_linux_seccomp_bpf(bad_arch_bpf.as_slice()), "unknown arch bpf valid fail-closed")
+    assert_eq(bad_arch_bpf.len(), 5)
+
+    // Strict SDD-06 §4.11.2 filter with fd-filtered read(3|5)/write(4) and bounded mprotect RX
+    let x64_strict = build_linux_strict_ct_seccomp_bpf(AUDIT_ARCH_X86_64, 0x10000000, 0x10004000)
+    assert_msg(validate_linux_seccomp_bpf(x64_strict.as_slice()), "x86-64 strict CT bpf failed validation")
+    let arm_strict = build_linux_strict_ct_seccomp_bpf(AUDIT_ARCH_AARCH64, 0x20000000, 0x20004000)
+    assert_msg(validate_linux_seccomp_bpf(arm_strict.as_slice()), "aarch64 strict CT bpf failed validation")
+
+    // Windows Job Object + restricted token/AppContainer guard configuration
+    let ct = SandboxPolicy.ct_jit_worker()
+    let win = windows_job_limits_for_policy(ct)
+    assert_eq(win.active_process_limit, 1)
+    assert_msg(win.kill_on_job_close, "Windows JobObject must set KILL_ON_JOB_CLOSE")
+    assert_msg(win.disallow_breakaway, "Windows JobObject must disallow breakaway")
+    assert_eq(win.memory_limit_bytes, 512 * 1048576)
+    assert_eq(win.cpu_limit_100ns, 10000 * 10000)
+    assert_msg((win.limit_flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS) != 0, "ACTIVE_PROCESS flag missing")
+    assert_msg((win.limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0, "KILL_ON_JOB_CLOSE flag missing")
+    assert_msg((win.limit_flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) != 0, "PROCESS_MEMORY flag missing")
+    assert_msg((win.limit_flags & JOB_OBJECT_LIMIT_PROCESS_TIME) != 0, "PROCESS_TIME flag missing")
+    assert_msg(win.restricted_token, "restricted token required")
+    assert_msg(win.low_integrity, "low integrity required")
+    assert_msg(win.app_container, "AppContainer guard required")
+    assert_msg(win.handle_list_explicit, "explicit handle list required")
+}
+
+@cfg(target_os: "macos")
+fn test_macos_live_seatbelt_negative_probe() -> void {
+    let caps = sandbox_probe_host()
+    assert_msg(caps.supports_seatbelt, "macOS Seatbelt must be available on Darwin host")
+
+    // Unconfined parent MUST fail the negative probe (can still read /etc/hosts).
+    assert_msg(verify_confinement_negative_probe().is_err(), "unconfined process should NOT pass negative probe")
+
+    // Fork a child, apply in-process Seatbelt deny-default confinement, verify
+    // `open("/etc/hosts", 0) < 0` with errno == EPERM (1) or EACCES (13).
+    let pid = unsafe { fork() }
+    assert_msg(pid >= 0, "fork failed for Seatbelt negative probe")
+    if pid == 0 {
+        let mut pol = SandboxPolicy.ct_jit_worker()
+        // Keep enough max_fds for inherited stdio inside the test binary itself.
+        pol.max_fds = 64
+        // Skip RLIMIT_AS shrinking inside forked test process (Darwin dyld virtual footprint).
+        pol.memory_limit_mib = 0
+        let backend_res = apply_self_confinement(pol)
+        match backend_res {
+            Ok(SandboxBackend.MacosSeatbelt) => {},
+            _ => unsafe { _exit(10) },
+        }
+        let probe_res = verify_confinement_negative_probe()
+        match probe_res {
+            Ok(p) => {
+                if p.denied && p.fd < 0 && (p.errno_code == PROBE_ERRNO_EPERM || p.errno_code == PROBE_ERRNO_EACCES) {
+                    unsafe { _exit(0) }
+                }
+                unsafe { _exit(20) }
+            },
+            Err(_) => unsafe { _exit(30) },
+        }
+    }
+    let mut status_slot = OutPtr[i32].new(0)
+    let w = unsafe { waitpid(pid, status_slot.as_mut_ptr(), 0) }
+    assert_eq(w, pid)
+    // WIFEXITED && WEXITSTATUS == 0  <==>  status == 0 on POSIX/Darwin
+    assert_eq(status_slot.get(), 0)
+}
+
+@cfg(target_os: "linux")
+fn test_macos_live_seatbelt_negative_probe() -> void {
+    // Non-macOS host skips live Seatbelt fork probe.
+}
+
+@cfg(target_os: "windows")
+fn test_macos_live_seatbelt_negative_probe() -> void {
+    // Non-macOS host skips live Seatbelt fork probe.
+}
+
+fn main() -> i32 {
+    test_ct_policy_defaults_and_fail_closed()
+    test_linux_seccomp_bpf_and_windows_job_limits()
+    test_macos_live_seatbelt_negative_probe()
+    println("SW3 test_sandbox_confinement PASS")
+    return 0
+}

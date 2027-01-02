@@ -1,0 +1,1132 @@
+//! RFC 0069: Deterministic Sustainable Capacity & Debt-Detection Evaluator.
+//!
+//! Evaluates rolling open-loop windows containing `std.obs.signals.RegistrySnapshot`
+//! observations across all four acceptance dimensions:
+//! 1. Service quality (scheduled-arrival P50/P99 latency, success rate, generator lag).
+//! 2. Debt stability (debt ceiling, deterministic integer Theil-Sen slope, max
+//!    consecutive-window growth, and `oldest_age_ns` drift).
+//! 3. Maintenance sustainability (observed WA vs generated MA in basis points).
+//! 4. Recovery (drain deadline completion and baseline residual debt).
+//!
+//! Flags `UnsustainableDebt` deterministically even when foreground P99 latency
+//! remains well below the SLA (e.g., hidden compaction/reclamation debt traps).
+
+@experimental(reason: "RFC 0069 sustainable capacity harness may evolve in 0.6.0")
+package std.obs.capacity
+
+import std.collections.{Vec}
+import std.obs.signals.{
+    ConservationCheck, Debt, Reading, RegistrySnapshot, SignalEntry, UnknownReason,
+    validate_signal_conservation,
+}
+
+const MAX_I64_U64: u64 = 9223372036854775807
+const MAX_U64: u64 = 18446744073709551615
+const BPS_SCALE: u64 = 10000
+
+/// Three-state capacity certificate result matching RFC 0069 Section A2.
+@repr(.u8)
+pub enum CertificateState {
+    Pass,
+    Fail,
+    Inconclusive,
+}
+
+/// Detailed sustainable-capacity classification for an evaluated load point.
+pub enum CapacityVerdict {
+    Sustainable,
+    UnsustainableDebt,
+    Saturated,
+    RecoveryFailed,
+    ConservationViolated,
+    Inconclusive(UnknownReason),
+}
+
+impl CapacityVerdict {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn certificate_state(self) -> CertificateState {
+        return match self {
+            CapacityVerdict.Sustainable => CertificateState.Pass,
+            CapacityVerdict.Inconclusive(_) => CertificateState.Inconclusive,
+            _ => CertificateState.Fail,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_sustainable(self) -> bool {
+        return match self {
+            CapacityVerdict.Sustainable => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_unsustainable_debt(self) -> bool {
+        return match self {
+            CapacityVerdict.UnsustainableDebt => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_saturated(self) -> bool {
+        return match self {
+            CapacityVerdict.Saturated => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_recovery_failed(self) -> bool {
+        return match self {
+            CapacityVerdict.RecoveryFailed => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_conservation_violated(self) -> bool {
+        return match self {
+            CapacityVerdict.ConservationViolated => true,
+            _ => false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_inconclusive(self) -> bool {
+        return match self {
+            CapacityVerdict.Inconclusive(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Latency summary computed deterministically from scheduled-arrival request latencies.
+pub struct LatencySummary {
+    pub p50_ns: u64,
+    pub p99_ns: u64,
+    pub max_ns: u64,
+    pub sample_count: i64,
+    pub failed_count: u64,
+    pub generator_lag_max_ns: u64,
+}
+
+fn sort_u64_slice(mut arr: []mut u64) -> void {
+    let n = arr.len()
+    if n <= 1 {
+        return
+    }
+    let mut i: i64 = 1
+    while i < n {
+        let key = arr[i]
+        let mut j = i
+        while j > 0 && arr[j - 1] > key {
+            arr[j] = arr[j - 1]
+            j -= 1
+        }
+        arr[j] = key
+        i += 1
+    }
+}
+
+fn sort_i64_slice(mut arr: []mut i64) -> void {
+    let n = arr.len()
+    if n <= 1 {
+        return
+    }
+    let mut i: i64 = 1
+    while i < n {
+        let key = arr[i]
+        let mut j = i
+        while j > 0 && arr[j - 1] > key {
+            arr[j] = arr[j - 1]
+            j -= 1
+        }
+        arr[j] = key
+        i += 1
+    }
+}
+
+/// Nearest-rank integer percentile (`pct_bps` in 0..=10000).
+fn percentile_sorted_u64(sorted: []u64, pct_bps: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0 {
+        return 0
+    }
+    if pct_bps == 0 {
+        return sorted[0]
+    }
+    let n_u64 = builtin.lossy_to[u64](n)
+    // ceil(pct_bps * n / 10000)
+    let num = pct_bps * n_u64
+    let mut rank = (num + BPS_SCALE - 1) / BPS_SCALE
+    if rank == 0 {
+        rank = 1
+    }
+    if rank > n_u64 {
+        rank = n_u64
+    }
+    return sorted[builtin.lossy_to[i64](rank - 1)]
+}
+
+/// Deterministically compute P50 / P99 / max latency from raw samples.
+pub fn compute_latency_summary(
+    samples_ns: []u64,
+    failed_count: u64,
+    generator_lag_max_ns: u64,
+) -> LatencySummary {
+    let n = samples_ns.len()
+    if n == 0 {
+        return LatencySummary {
+            p50_ns: 0,
+            p99_ns: 0,
+            max_ns: 0,
+            sample_count: 0,
+            failed_count: failed_count,
+            generator_lag_max_ns: generator_lag_max_ns,
+        }
+    }
+    let mut copy = Vec[u64].with_capacity(n)
+    for i in 0..n {
+        copy.push(samples_ns[i])
+    }
+    sort_u64_slice(mut copy.as_mut_slice())
+    let s = copy.as_slice()
+    return LatencySummary {
+        p50_ns: percentile_sorted_u64(s, 5000),
+        p99_ns: percentile_sorted_u64(s, 9900),
+        max_ns: s[n - 1],
+        sample_count: n,
+        failed_count: failed_count,
+        generator_lag_max_ns: generator_lag_max_ns,
+    }
+}
+
+const LOW32_MASK: u64 = 4294967295
+const SIGN_BIT_U64: u64 = 9223372036854775808
+
+@pure
+@no_alloc
+@no_suspend
+fn abs_i64_to_u64(v: i64) -> u64 {
+    let bits = builtin.bitcast[u64](v)
+    let zero: u64 = 0
+    return if v < 0 { zero.wrapping_sub(bits) } else { bits }
+}
+
+/// Exact overflow-safe signed scaled division `(a * b) / d` for `d > 0`.
+/// Computes the exact 128-bit product using 32-bit limbs and exact binary
+/// long division, returning `None` only when the true quotient does not fit
+/// in `i64`. Never silently zeros positive growth on intermediate overflow.
+@pure
+@no_alloc
+@no_suspend
+pub fn mul_div_i64_exact(a: i64, b: i64, d: i64) -> Option[i64] {
+    if d <= 0 {
+        return None
+    }
+    if a == 0 || b == 0 {
+        return Some(0)
+    }
+    let neg = (a < 0) != (b < 0)
+    let ua = abs_i64_to_u64(a)
+    let ub = abs_i64_to_u64(b)
+    let ud = builtin.lossy_to[u64](d)
+
+    let a_lo = ua & LOW32_MASK
+    let a_hi = ua >> 32
+    let b_lo = ub & LOW32_MASK
+    let b_hi = ub >> 32
+
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+
+    let mid = (p0 >> 32) + (p1 & LOW32_MASK) + (p2 & LOW32_MASK)
+    let prod_lo = (p0 & LOW32_MASK) | ((mid & LOW32_MASK) << 32)
+    let prod_hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+
+    // If prod_hi >= ud, the exact quotient is >= 2^64 and cannot fit in i64.
+    if prod_hi >= ud {
+        return None
+    }
+
+    let mut rem: u64 = prod_hi
+    let mut quot: u64 = 0
+    let mut shift: u64 = 64
+    while shift > 0 {
+        shift -= 1
+        let carry = (rem & SIGN_BIT_U64) != 0
+        rem = (rem << 1) | ((prod_lo >> shift) & 1)
+        quot = quot << 1
+        if carry || rem >= ud {
+            rem = rem.wrapping_sub(ud)
+            quot = quot | 1
+        }
+    }
+
+    if !neg {
+        if quot > MAX_I64_U64 {
+            return None
+        }
+        return Some(builtin.lossy_to[i64](quot))
+    }
+    if quot > SIGN_BIT_U64 {
+        return None
+    }
+    let zero_i64: i64 = 0
+    return Some(zero_i64.wrapping_sub(builtin.bitcast[i64](quot)))
+}
+
+/// Deterministic integer Theil-Sen slope scaled by `unit_span` along `xs`.
+/// Example: if `xs` are timestamps in seconds and `unit_span == 300`, returns
+/// the median change in `y` per 300-second trend window.
+pub fn theil_sen_slope_scaled(xs: []i64, ys: []i64, unit_span: i64) -> Reading[i64] {
+    let n = ys.len()
+    if n < 2 || xs.len() != n || unit_span <= 0 {
+        return Reading.Unknown(UnknownReason.Incomplete)
+    }
+    let pair_cap = (n * (n - 1)) / 2
+    let mut slopes = Vec[i64].with_capacity(pair_cap)
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let Some(dx) = xs[j].checked_sub(xs[i]) else {
+                return Reading.Unknown(UnknownReason.Incomplete)
+            }
+            if dx <= 0 {
+                continue
+            }
+            let Some(dy) = ys[j].checked_sub(ys[i]) else {
+                return Reading.Unknown(UnknownReason.Incomplete)
+            }
+            // Exact overflow-safe 128-bit scaled division; propagate unrepresentable as Unknown.
+            let Some(slope) = mul_div_i64_exact(dy, unit_span, dx) else {
+                return Reading.Unknown(UnknownReason.Incomplete)
+            }
+            slopes.push(slope)
+        }
+    }
+    if slopes.len() == 0 {
+        return Reading.Unknown(UnknownReason.Incomplete)
+    }
+    sort_i64_slice(mut slopes.as_mut_slice())
+    let s = slopes.as_slice()
+    let m = s.len()
+    if m % 2 == 1 {
+        return Reading.Known(s[m / 2])
+    }
+    let lo = s[(m / 2) - 1]
+    let hi = s[m / 2]
+    // Overflow-safe integer midpoint.
+    let mid = (lo / 2) + (hi / 2) + ((lo % 2) + (hi % 2)) / 2
+    return Reading.Known(mid)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ratio_bps(numerator: u64, denominator: u64) -> Reading[u64] {
+    if denominator == 0 {
+        return Reading.Unknown(UnknownReason.Unattributable)
+    }
+    let q = numerator / denominator
+    let rem = numerator % denominator
+    let mut out = q.saturating_mul(BPS_SCALE)
+    if rem <= MAX_U64 / BPS_SCALE {
+        out = out.saturating_add((rem * BPS_SCALE) / denominator)
+    } else {
+        let scaled_den = denominator / BPS_SCALE
+        if scaled_den > 0 {
+            out = out.saturating_add(rem / scaled_den)
+        }
+    }
+    return Reading.Known(out)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn u64_to_i64_opt(v: u64) -> Option[i64] {
+    if v > MAX_I64_U64 {
+        return None
+    }
+    return Some(builtin.lossy_to[i64](v))
+}
+
+/// Acceptance policy governing a sustainable-capacity evaluation.
+pub struct CapacityPolicy {
+    pub slo_p99_ns: u64,
+    pub min_success_bps: u32,
+    pub max_generator_lag_ns: u64,
+    pub debt_ceiling: u64,
+    pub max_debt_slope_per_trend_window: i64,
+    pub max_oldest_age_drift_ns_per_trend_window: i64,
+    pub drain_baseline_tolerance: u64,
+    pub window_ns: u64,
+    pub trend_window_ns: u64,
+    pub min_trend_windows: i64,
+    pub require_complete_telemetry: bool,
+    pub require_drain: bool,
+    pub require_conservation: bool,
+    pub require_oldest_age: bool,
+}
+
+impl CapacityPolicy {
+    /// Policy matching RFC 0069 Experiment 1 defaults (60s window, 300s trend,
+    /// 50 ms P99 SLO, 99.9% success, 8192 KiB ceiling, 60 KiB / 300s slope limit).
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn experiment1_default() -> CapacityPolicy {
+        return CapacityPolicy {
+            slo_p99_ns: 50_000_000,
+            min_success_bps: 9990,
+            max_generator_lag_ns: 5_000_000,
+            debt_ceiling: 8192,
+            max_debt_slope_per_trend_window: 60,
+            max_oldest_age_drift_ns_per_trend_window: 60_000_000_000,
+            drain_baseline_tolerance: 0,
+            window_ns: 60_000_000_000,
+            trend_window_ns: 300_000_000_000,
+            min_trend_windows: 3,
+            require_complete_telemetry: true,
+            require_drain: true,
+            require_conservation: true,
+            require_oldest_age: false,
+        }
+    }
+}
+
+/// One maintenance-cycle-aligned rolling evaluation window.
+pub struct CapacityWindow {
+    pub window_index: u64,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub offered_rps: u64,
+    pub admitted: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub rejected: u64,
+    pub unfinished: u64,
+    pub p50_ns: u64,
+    pub p99_ns: u64,
+    pub generator_lag_max_ns: u64,
+    pub logical_bytes_committed: u64,
+    pub physical_bytes_written: u64,
+    pub maintenance_bytes_generated: u64,
+    pub maintenance_bytes_retired: u64,
+    pub is_drain_window: bool,
+    pub registry: RegistrySnapshot,
+}
+
+/// Per-source debt stability and conservation summary across measurement windows.
+pub struct SourceDebtTrend {
+    pub source_id: u64,
+    pub peak_outstanding: Reading[u64],
+    pub final_outstanding: Reading[u64],
+    pub debt_slope_per_trend_window: Reading[i64],
+    pub max_consecutive_growth: Reading[i64],
+    pub oldest_age_slope_ns_per_trend_window: Reading[i64],
+    pub conserved: bool,
+}
+
+/// Complete deterministic sustainable-capacity report for one offered load point.
+pub struct CapacityReport {
+    pub verdict: CapacityVerdict,
+    pub certificate: CertificateState,
+    pub offered_rps: u64,
+    pub p50_ns_max: u64,
+    pub p99_ns_max: u64,
+    pub p99_within_slo: bool,
+    pub success_bps_min: u32,
+    pub generator_lag_max_ns: u64,
+    pub wa_observed_bps: Reading[u64],
+    pub ma_generated_bps: Reading[u64],
+    pub maintenance_bytes_retired_total: u64,
+    pub drain_completed: bool,
+    pub window_count: i64,
+    pub missing_required_signals: i64,
+    pub conservation_violations: i64,
+    pub hidden_debt_under_healthy_p99: bool,
+    pub debt_trends: Vec[SourceDebtTrend],
+}
+
+fn success_bps_for_counts(
+    offered_rps: u64,
+    completed: u64,
+    failed: u64,
+    rejected: u64,
+    unfinished: u64,
+) -> Reading[u32] {
+    let total = completed.saturating_add(failed).saturating_add(rejected).saturating_add(unfinished)
+    if total == 0 {
+        if offered_rps > 0 {
+            return Reading.Unknown(UnknownReason.Incomplete)
+        }
+        return Reading.Known(10000)
+    }
+    match ratio_bps(completed, total) {
+        Reading.Known(bps) => { return Reading.Known(if bps > BPS_SCALE { 10000 } else { builtin.lossy_to[u32](bps) }) },
+        Reading.Unknown(reason) => { return Reading.Unknown(reason) },
+    }
+}
+
+fn contains_source_id(ids: []u64, id: u64) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == id {
+            return true
+        }
+    }
+    return false
+}
+
+/// Maximum debt growth across consecutive trend-window-aligned endpoints
+/// (`xs[j] - xs[i] >= unit_span`). Avoids extrapolating short sub-window
+/// sawtooth fluctuations into false trend-window violations.
+fn max_consecutive_delta(xs: []i64, ys: []i64, unit_span: i64) -> Reading[i64] {
+    let n = ys.len()
+    if n < 2 || xs.len() != n || unit_span <= 0 {
+        return Reading.Unknown(UnknownReason.Incomplete)
+    }
+    let mut found = false
+    let mut max_growth: i64 = 0
+    let mut i: i64 = 0
+    while i < n - 1 {
+        let mut j = i + 1
+        let mut matched = false
+        while j < n {
+            let Some(dx) = xs[j].checked_sub(xs[i]) else {
+                return Reading.Unknown(UnknownReason.Incomplete)
+            }
+            if dx >= unit_span {
+                matched = true
+                break
+            }
+            j += 1
+        }
+        if !matched {
+            break
+        }
+        let Some(dx) = xs[j].checked_sub(xs[i]) else {
+            return Reading.Unknown(UnknownReason.Incomplete)
+        }
+        let Some(dy) = ys[j].checked_sub(ys[i]) else {
+            return Reading.Unknown(UnknownReason.Incomplete)
+        }
+        let Some(scaled) = mul_div_i64_exact(dy, unit_span, dx) else {
+            return Reading.Unknown(UnknownReason.Incomplete)
+        }
+        if !found || scaled > max_growth {
+            max_growth = scaled
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        return Reading.Unknown(UnknownReason.Incomplete)
+    }
+    return Reading.Known(max_growth)
+}
+
+fn make_report_shell(
+    verdict: CapacityVerdict,
+    offered_rps: u64,
+    p50_max: u64,
+    p99_max: u64,
+    p99_within_slo: bool,
+    success_min: u32,
+    lag_max: u64,
+    wa_bps: Reading[u64],
+    ma_bps: Reading[u64],
+    maint_retired: u64,
+    drain_completed: bool,
+    window_count: i64,
+    missing_req: i64,
+    cons_violations: i64,
+    move trends: Vec[SourceDebtTrend],
+) -> CapacityReport {
+    let hidden = verdict.is_unsustainable_debt() && p99_within_slo
+    return CapacityReport {
+        certificate: verdict.certificate_state(),
+        verdict: verdict,
+        offered_rps: offered_rps,
+        p50_ns_max: p50_max,
+        p99_ns_max: p99_max,
+        p99_within_slo: p99_within_slo,
+        success_bps_min: success_min,
+        generator_lag_max_ns: lag_max,
+        wa_observed_bps: wa_bps,
+        ma_generated_bps: ma_bps,
+        maintenance_bytes_retired_total: maint_retired,
+        drain_completed: drain_completed,
+        window_count: window_count,
+        missing_required_signals: missing_req,
+        conservation_violations: cons_violations,
+        hidden_debt_under_healthy_p99: hidden,
+        debt_trends: move trends,
+    }
+}
+
+/// Deterministically evaluate sustainable capacity over a sequence of rolling windows.
+pub fn evaluate_capacity(policy: CapacityPolicy, windows: []CapacityWindow) -> CapacityReport {
+    let mut measure_idx = Vec[i64].new()
+    let mut drain_idx = Vec[i64].new()
+    for i in 0..windows.len() {
+        if windows[i].is_drain_window {
+            drain_idx.push(i)
+        } else {
+            measure_idx.push(i)
+        }
+    }
+
+    let m_idxs = measure_idx.as_slice()
+    let d_idxs = drain_idx.as_slice()
+    let m_count = m_idxs.len()
+    let empty_trends = Vec[SourceDebtTrend].new()
+    if m_count == 0 {
+        return make_report_shell(
+            CapacityVerdict.Inconclusive(UnknownReason.Incomplete),
+            0, 0, 0, true, 10000, 0,
+            Reading.Unknown(UnknownReason.Incomplete),
+            Reading.Unknown(UnknownReason.Incomplete),
+            0, false, 0, 0, 0, move empty_trends,
+        )
+    }
+
+    let offered_rps = windows[m_idxs[0]].offered_rps
+    let mut p50_max: u64 = 0
+    let mut p99_max: u64 = 0
+    let mut success_min: u32 = 10000
+    let mut lag_max: u64 = 0
+    let mut logical_total: u64 = 0
+    let mut physical_total: u64 = 0
+    let mut maint_gen_total: u64 = 0
+    let mut maint_ret_total: u64 = 0
+    let mut saturated = false
+    let mut missing_required: i64 = 0
+    let mut missing_mandatory: i64 = 0
+    let mut first_unknown: Option[UnknownReason] = None
+    let mut continuous_horizon = true
+    let mut prev_end_ns: u64 = 0
+
+    // Collect union of required source IDs seen across measurement windows.
+    let mut required_ids = Vec[u64].new()
+    for mi in 0..m_count {
+        let wi = m_idxs[mi]
+        let w_start_ns = windows[wi].start_ns
+        let w_end_ns = windows[wi].end_ns
+        if w_end_ns <= w_start_ns || (mi > 0 && w_start_ns != prev_end_ns) {
+            continuous_horizon = false
+            missing_required += 1
+            missing_mandatory += 1
+            if first_unknown.is_none() {
+                first_unknown = Some(UnknownReason.Incomplete)
+            }
+        }
+        prev_end_ns = w_end_ns
+        if windows[wi].p50_ns > p50_max { p50_max = windows[wi].p50_ns }
+        if windows[wi].p99_ns > p99_max { p99_max = windows[wi].p99_ns }
+        let outcome_total = windows[wi].completed
+            .saturating_add(windows[wi].failed)
+            .saturating_add(windows[wi].unfinished)
+        if windows[wi].offered_rps > 0 && outcome_total != windows[wi].admitted {
+            missing_required += 1
+            missing_mandatory += 1
+            if first_unknown.is_none() {
+                first_unknown = Some(UnknownReason.Incomplete)
+            }
+        }
+        match success_bps_for_counts(
+            windows[wi].offered_rps,
+            windows[wi].completed,
+            windows[wi].failed,
+            windows[wi].rejected,
+            windows[wi].unfinished,
+        ) {
+            Reading.Known(sbps) => {
+                if sbps < success_min { success_min = sbps }
+            },
+            Reading.Unknown(reason) => {
+                missing_required += 1
+                missing_mandatory += 1
+                if first_unknown.is_none() {
+                    first_unknown = Some(reason)
+                }
+            },
+        }
+        if windows[wi].generator_lag_max_ns > lag_max { lag_max = windows[wi].generator_lag_max_ns }
+        logical_total = logical_total.saturating_add(windows[wi].logical_bytes_committed)
+        physical_total = physical_total.saturating_add(windows[wi].physical_bytes_written)
+        maint_gen_total = maint_gen_total.saturating_add(windows[wi].maintenance_bytes_generated)
+        maint_ret_total = maint_ret_total.saturating_add(windows[wi].maintenance_bytes_retired)
+
+        if windows[wi].registry.any_saturated() {
+            saturated = true
+        }
+        let entries = windows[wi].registry.entries.as_slice()
+        for ei in 0..entries.len() {
+            let e = entries[ei]
+            if e.descriptor.required && !contains_source_id(required_ids.as_slice(), e.descriptor.source_id) {
+                required_ids.push(e.descriptor.source_id)
+            }
+        }
+    }
+
+    // Complete trend-window horizon check requires contiguous, positive-duration windows.
+    let first_start_ns = windows[m_idxs[0]].start_ns
+    let last_end_ns = windows[m_idxs[m_count - 1]].end_ns
+    let covered_ns = if continuous_horizon && last_end_ns >= first_start_ns { last_end_ns - first_start_ns } else { 0 }
+    let complete_trend_intervals: i64 = if !continuous_horizon {
+        0
+    } else if policy.trend_window_ns > 0 {
+        match u64_to_i64_opt(covered_ns / policy.trend_window_ns) {
+            Some(v) => v,
+            None => 0,
+        }
+    } else {
+        m_count
+    }
+
+    let p99_within_slo = p99_max <= policy.slo_p99_ns
+    if !p99_within_slo || success_min < policy.min_success_bps || lag_max > policy.max_generator_lag_ns {
+        saturated = true
+    }
+
+    let wa_bps = ratio_bps(physical_total, logical_total)
+    let ma_bps = ratio_bps(maint_gen_total, logical_total)
+
+    let trend_span_opt = u64_to_i64_opt(policy.trend_window_ns)
+    let trend_span_i64: i64 = match trend_span_opt {
+        Some(v) => if v > 0 { v } else { 1 },
+        None => 1,
+    }
+    if trend_span_opt.is_none() || policy.trend_window_ns == 0 {
+        missing_required += 1
+        missing_mandatory += 1
+        if first_unknown.is_none() {
+            first_unknown = Some(UnknownReason.Incomplete)
+        }
+    }
+
+    // Track per-required-source debt peak, slope, age drift, conservation, and last generation.
+    let req_ids = required_ids.as_slice()
+    let mut trends = Vec[SourceDebtTrend].with_capacity(req_ids.len())
+    let mut last_gens = Vec[u64].with_capacity(req_ids.len())
+    let mut conservation_violations: i64 = 0
+    let mut debt_unsustainable = false
+
+    for ri in 0..req_ids.len() {
+        let sid = req_ids[ri]
+        let mut xs = Vec[i64].with_capacity(m_count)
+        let mut ys = Vec[i64].with_capacity(m_count)
+        let mut age_xs = Vec[i64].with_capacity(m_count)
+        let mut age_ys = Vec[i64].with_capacity(m_count)
+        let mut peak: u64 = 0
+        let mut final_d: u64 = 0
+        let mut last_gen: u64 = 0
+        let mut has_debt = false
+        let mut debt_unknown_reason: Option[UnknownReason] = None
+        let mut age_unknown_reason: Option[UnknownReason] = None
+        let mut source_conserved = true
+        let mut has_prev_entry = false
+        let mut prev_entry_sig_present = false
+        let mut prev_idx: i64 = 0
+
+        for mi in 0..m_count {
+            let wi = m_idxs[mi]
+            let w_end_ns = windows[wi].end_ns
+            match windows[wi].registry.find(sid) {
+                None => {
+                    missing_required += 1
+                    debt_unknown_reason = Some(UnknownReason.Incomplete)
+                    if first_unknown.is_none() {
+                        first_unknown = Some(UnknownReason.Incomplete)
+                    }
+                },
+                Some(entry) => {
+                    if !entry.has_latest {
+                        missing_required += 1
+                        debt_unknown_reason = Some(UnknownReason.Incomplete)
+                        if first_unknown.is_none() {
+                            first_unknown = Some(UnknownReason.Incomplete)
+                        }
+                        continue
+                    }
+                    if !entry.latest.is_fresh(w_end_ns, entry.descriptor.max_age_ns) {
+                        missing_required += 1
+                        debt_unknown_reason = Some(UnknownReason.Stale)
+                        if first_unknown.is_none() {
+                            first_unknown = Some(UnknownReason.Stale)
+                        }
+                        continue
+                    }
+                    last_gen = entry.latest.generation
+                    match entry.latest.debt {
+                        Reading.Unknown(reason) => {
+                            missing_required += 1
+                            debt_unknown_reason = Some(reason)
+                            if first_unknown.is_none() {
+                                first_unknown = Some(reason)
+                            }
+                        },
+                        Reading.Known(d) => {
+                            if !has_debt || d.outstanding > peak {
+                                peak = d.outstanding
+                            }
+                            final_d = d.outstanding
+                            has_debt = true
+                            match (u64_to_i64_opt(w_end_ns), u64_to_i64_opt(d.outstanding)) {
+                                (Some(tx), Some(ty)) => {
+                                    xs.push(tx)
+                                    ys.push(ty)
+                                },
+                                _ => {
+                                    missing_required += 1
+                                    debt_unknown_reason = Some(UnknownReason.Incomplete)
+                                    if first_unknown.is_none() {
+                                        first_unknown = Some(UnknownReason.Incomplete)
+                                    }
+                                },
+                            }
+                            match d.oldest_age_ns {
+                                Reading.Known(age_ns) => match (u64_to_i64_opt(w_end_ns), u64_to_i64_opt(age_ns)) {
+                                    (Some(tx), Some(ay)) => {
+                                        age_xs.push(tx)
+                                        age_ys.push(ay)
+                                    },
+                                    _ => {
+                                        age_unknown_reason = Some(UnknownReason.Incomplete)
+                                        if policy.require_oldest_age {
+                                            missing_required += 1
+                                            if first_unknown.is_none() {
+                                                first_unknown = Some(UnknownReason.Incomplete)
+                                            }
+                                        }
+                                    },
+                                },
+                                Reading.Unknown(reason) => {
+                                    age_unknown_reason = Some(reason)
+                                    if policy.require_oldest_age {
+                                        missing_required += 1
+                                        if first_unknown.is_none() {
+                                            first_unknown = Some(reason)
+                                        }
+                                    }
+                                },
+                            }
+                            if policy.require_conservation && has_prev_entry && prev_entry_sig_present {
+                                let pwi = m_idxs[prev_idx]
+                                if let Some(pe) = windows[pwi].registry.find(sid) {
+                                    if pe.has_latest {
+                                        let check: ConservationCheck = validate_signal_conservation(pe.latest, entry.latest, 0)
+                                        match check.verdict {
+                                            Reading.Known(ok) => {
+                                                if !ok {
+                                                    source_conserved = false
+                                                    conservation_violations += 1
+                                                }
+                                            },
+                                            Reading.Unknown(reason) => {
+                                                source_conserved = false
+                                                missing_required += 1
+                                                if first_unknown.is_none() {
+                                                    first_unknown = Some(reason)
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                            has_prev_entry = true
+                            prev_entry_sig_present = true
+                            prev_idx = mi
+                        },
+                    }
+                },
+            }
+        }
+
+        last_gens.push(last_gen)
+
+        let debt_slope: Reading[i64] = match debt_unknown_reason {
+            Some(reason) => Reading.Unknown(reason),
+            None => theil_sen_slope_scaled(xs.as_slice(), ys.as_slice(), trend_span_i64),
+        }
+        let max_growth: Reading[i64] = match debt_unknown_reason {
+            Some(reason) => Reading.Unknown(reason),
+            None => max_consecutive_delta(xs.as_slice(), ys.as_slice(), trend_span_i64),
+        }
+        let age_slope: Reading[i64] = match age_unknown_reason {
+            Some(reason) => {
+                if age_ys.len() >= 2 && !policy.require_oldest_age {
+                    theil_sen_slope_scaled(age_xs.as_slice(), age_ys.as_slice(), trend_span_i64)
+                } else {
+                    Reading.Unknown(reason)
+                }
+            },
+            None => theil_sen_slope_scaled(age_xs.as_slice(), age_ys.as_slice(), trend_span_i64),
+        }
+
+        // Propagate ANY unavailable required trend into missing_mandatory -> Inconclusive.
+        match debt_slope {
+            Reading.Known(slope) => {
+                if slope > policy.max_debt_slope_per_trend_window {
+                    debt_unsustainable = true
+                }
+            },
+            Reading.Unknown(reason) => {
+                missing_required += 1
+                missing_mandatory += 1
+                if first_unknown.is_none() {
+                    first_unknown = Some(reason)
+                }
+            },
+        }
+        match max_growth {
+            Reading.Known(g) => {
+                if g > policy.max_debt_slope_per_trend_window {
+                    debt_unsustainable = true
+                }
+            },
+            Reading.Unknown(reason) => {
+                if complete_trend_intervals >= 1 || policy.min_trend_windows > 0 {
+                    missing_required += 1
+                    missing_mandatory += 1
+                    if first_unknown.is_none() {
+                        first_unknown = Some(reason)
+                    }
+                }
+            },
+        }
+        match age_slope {
+            Reading.Known(aslp) => {
+                if aslp > policy.max_oldest_age_drift_ns_per_trend_window {
+                    debt_unsustainable = true
+                }
+            },
+            Reading.Unknown(reason) => {
+                if policy.require_oldest_age {
+                    missing_required += 1
+                    missing_mandatory += 1
+                    if first_unknown.is_none() {
+                        first_unknown = Some(reason)
+                    }
+                }
+            },
+        }
+
+        if has_debt && peak > policy.debt_ceiling {
+            debt_unsustainable = true
+        }
+
+        trends.push(SourceDebtTrend {
+            source_id: sid,
+            peak_outstanding: if has_debt {
+                Reading.Known(peak)
+            } else {
+                Reading.Unknown(debt_unknown_reason ?? UnknownReason.Incomplete)
+            },
+            final_outstanding: if has_debt {
+                Reading.Known(final_d)
+            } else {
+                Reading.Unknown(debt_unknown_reason ?? UnknownReason.Incomplete)
+            },
+            debt_slope_per_trend_window: debt_slope,
+            max_consecutive_growth: max_growth,
+            oldest_age_slope_ns_per_trend_window: age_slope,
+            conserved: source_conserved,
+        })
+    }
+
+    // Check recovery across the final drain window for EVERY required source ID.
+    let mut drain_completed = false
+    let mut recovery_failed = false
+    if d_idxs.len() > 0 {
+        let di = d_idxs[d_idxs.len() - 1]
+        let d_end_ns = windows[di].end_ns
+        drain_completed = true
+        if windows[di].unfinished > 0 {
+            recovery_failed = true
+            drain_completed = false
+        }
+        let lgens = last_gens.as_slice()
+        for ri in 0..req_ids.len() {
+            let sid = req_ids[ri]
+            let expected_gen = lgens[ri]
+            match windows[di].registry.find(sid) {
+                None => {
+                    missing_required += 1
+                    missing_mandatory += 1
+                    if first_unknown.is_none() {
+                        first_unknown = Some(UnknownReason.Incomplete)
+                    }
+                    drain_completed = false
+                },
+                Some(entry) => {
+                    if !entry.has_latest {
+                        missing_required += 1
+                        missing_mandatory += 1
+                        if first_unknown.is_none() {
+                            first_unknown = Some(UnknownReason.Incomplete)
+                        }
+                        drain_completed = false
+                        continue
+                    }
+                    if !entry.latest.is_fresh(d_end_ns, entry.descriptor.max_age_ns) {
+                        missing_required += 1
+                        missing_mandatory += 1
+                        if first_unknown.is_none() {
+                            first_unknown = Some(UnknownReason.Stale)
+                        }
+                        drain_completed = false
+                        continue
+                    }
+                    if expected_gen != 0 && entry.latest.generation != expected_gen {
+                        missing_required += 1
+                        missing_mandatory += 1
+                        if first_unknown.is_none() {
+                            first_unknown = Some(UnknownReason.CounterReset)
+                        }
+                        drain_completed = false
+                        continue
+                    }
+                    match entry.latest.debt {
+                        Reading.Unknown(reason) => {
+                            missing_required += 1
+                            missing_mandatory += 1
+                            if first_unknown.is_none() {
+                                first_unknown = Some(reason)
+                            }
+                            drain_completed = false
+                        },
+                        Reading.Known(d) => {
+                            if d.outstanding > policy.drain_baseline_tolerance {
+                                recovery_failed = true
+                                drain_completed = false
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    // Precedence:
+    // 1. Mandatory missing evidence (unknown trends, missing/stale/reset drain,
+    //    outcome accounting mismatch, non-contiguous horizon) ALWAYS -> Inconclusive,
+    //    independent of `require_complete_telemetry`.
+    // 2. Remaining missing telemetry when `require_complete_telemetry` -> Inconclusive.
+    // 3. Insufficient complete trend intervals -> Inconclusive.
+    // 4. Conservation violation -> ConservationViolated.
+    // 5. Foreground saturation / SLA breach -> Saturated.
+    // 6. Debt ceiling / positive slope / age drift -> UnsustainableDebt.
+    // 7. Missing drain when required -> Inconclusive(Incomplete).
+    // 8. Drain residual debt / unfinished work -> RecoveryFailed.
+    // 9. Otherwise -> Sustainable!
+    let verdict: CapacityVerdict = if missing_mandatory > 0 || (policy.require_complete_telemetry && missing_required > 0) {
+        CapacityVerdict.Inconclusive(first_unknown ?? UnknownReason.Incomplete)
+    } else if complete_trend_intervals < policy.min_trend_windows || m_count < 2 {
+        CapacityVerdict.Inconclusive(UnknownReason.Incomplete)
+    } else if policy.require_conservation && conservation_violations > 0 {
+        CapacityVerdict.ConservationViolated
+    } else if saturated {
+        CapacityVerdict.Saturated
+    } else if debt_unsustainable {
+        CapacityVerdict.UnsustainableDebt
+    } else if policy.require_drain && d_idxs.len() == 0 {
+        CapacityVerdict.Inconclusive(UnknownReason.Incomplete)
+    } else if recovery_failed {
+        CapacityVerdict.RecoveryFailed
+    } else {
+        CapacityVerdict.Sustainable
+    }
+
+    return make_report_shell(
+        verdict,
+        offered_rps,
+        p50_max,
+        p99_max,
+        p99_within_slo,
+        success_min,
+        lag_max,
+        wa_bps,
+        ma_bps,
+        maint_ret_total,
+        drain_completed,
+        m_count,
+        missing_required,
+        conservation_violations,
+        move trends,
+    )
+}
+
+/// Rolling stateful evaluator wrapping `evaluate_capacity`.
+pub struct CapacityEvaluator {
+    policy: CapacityPolicy,
+    windows: Vec[CapacityWindow],
+}
+
+impl CapacityEvaluator {
+    pub fn new(policy: CapacityPolicy) -> CapacityEvaluator {
+        return CapacityEvaluator {
+            policy: policy,
+            windows: Vec[CapacityWindow].new(),
+        }
+    }
+
+    pub fn push_window(mut self, move window: CapacityWindow) -> void {
+        self.windows.push(move window)
+    }
+
+    pub fn len(self) -> i64 {
+        return self.windows.len()
+    }
+
+    pub fn evaluate(self) -> CapacityReport {
+        return evaluate_capacity(self.policy, self.windows.as_slice())
+    }
+}
+
+/// Certified offered-load envelope:
+///   C_certified = max { lambda_i | forall k <= i, forall r, Pass(lambda_k, r) }
+/// Requires `reports` to be sorted by ascending `offered_rps`.
+/// Groups repetitions with identical `offered_rps` and advances `certified`
+/// only after every repetition in that load group passes.
+pub fn certify_load_grid(reports: []CapacityReport) -> u64 {
+    let n = reports.len()
+    let mut certified: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let load = reports[i].offered_rps
+        let mut all_pass = true
+        while i < n && reports[i].offered_rps == load {
+            match reports[i].certificate {
+                CertificateState.Pass => {},
+                _ => {
+                    all_pass = false
+                },
+            }
+            i += 1
+        }
+        if !all_pass {
+            return certified
+        }
+        certified = load
+    }
+    return certified
+}

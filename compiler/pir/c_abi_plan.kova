@@ -1,0 +1,1049 @@
+//! Unified, immutable, cached physical C ABI planner (`CAbiPlanV1`).
+//!
+//! Moves physical C ABI family detection, type validation, transparent wrapper
+//! unwrapping, recursive leaf collection, and argument/return classification out
+//! of `compiler/backend/llvm/bridge/pir_lower_rt.cpp` into shared Kova code.
+//! Consumed as read-only `@repr(.c)` POD arrays across the LLVM bridge and
+//! reusable across parallel CGU shards.
+package stage1.pir.c_abi_plan
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor, DirectDataLayout, StructPhysicalField}
+import stage1.direct_common.direct_types.{DirectAbi, u32_to_i64}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY, CBPIR_NONE,
+    CBPIR_TYF_C_ABI, CBPIR_TYF_C_ARRAY, CBPIR_TYF_TRANSPARENT,
+    CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_BYTES, CBPIR_TY_CHAR,
+    CBPIR_TY_CLOSURE, CBPIR_TY_COUNT, CBPIR_TY_DYN, CBPIR_TY_ENUM,
+    CBPIR_TY_ERRUNION, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR,
+    CBPIR_TY_I128, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I8,
+    CBPIR_TY_INTERNAL_ERROR, CBPIR_TY_INVALID, CBPIR_TY_ISIZE, CBPIR_TY_MEM,
+    CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES,
+    CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_STRUCT,
+    CBPIR_TY_TRAIT, CBPIR_TY_U128, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64,
+    CBPIR_TY_U8, CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TY_VOID,
+    CbpirType,
+}
+import stage1.storage.vec.{DomainVec}
+import std.alloc.{Layout, SystemAllocator}
+import std.text.{starts_with}
+
+pub const CABI_FAM_SYSV: u32 = 0
+pub const CABI_FAM_AAPCS64: u32 = 1
+pub const CABI_FAM_WIN64: u32 = 2
+pub const CABI_FAM_WASM: u32 = 3
+
+pub const CABI_PASS_DIRECT: u8 = 0
+pub const CABI_PASS_SRET: u8 = 1
+pub const CABI_PASS_CALLER_COPY: u8 = 2
+pub const CABI_PASS_BYVAL: u8 = 3
+
+pub const CABI_EXT_NONE: u8 = 0
+pub const CABI_EXT_ZEXT: u8 = 1
+pub const CABI_EXT_SEXT: u8 = 2
+
+pub const CABI_FLAG_TEXT: u8 = 1
+pub const CABI_FLAG_UNIT_ENUM: u8 = 2
+
+pub const CABI_PIECE_INT: u8 = 0
+pub const CABI_PIECE_F32: u8 = 1
+pub const CABI_PIECE_F64: u8 = 2
+pub const CABI_PIECE_V2F32: u8 = 3
+pub const CABI_PIECE_PTR: u8 = 4
+pub const CABI_PIECE_HFA_F32: u8 = 5
+pub const CABI_PIECE_HFA_F64: u8 = 6
+pub const CABI_PIECE_I64X2: u8 = 7
+pub const CABI_PIECE_ORIG_TY: u8 = 8
+
+@repr(.c)
+pub struct CAbiPieceV1 {
+    pub kind: u8,
+    pub count: u8,
+    pub width: u16,
+    pub offset: u32,
+    pub type_id: u32,
+}
+
+@repr(.c)
+pub struct CAbiArgV1 {
+    pub mode: u8,
+    pub extend: u8,
+    pub flags: u8,
+    pub enum_tag_bytes: u8,
+    pub orig_type_id: u32,
+    pub layout_size: u32,
+    pub layout_align: u32,
+    pub piece_start: u32,
+    pub piece_count: u32,
+}
+
+@repr(.c)
+pub struct CAbiSigV1 {
+    pub key_id: u32,
+    pub is_fnptr: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub arg_start: u32,
+    pub param_count: u32,
+}
+
+@repr(.c)
+pub struct CAbiPlanV1 {
+    pub version: u32,
+    pub family: u32,
+    pub sig_count: u32,
+    pub arg_count: u32,
+    pub piece_count: u32,
+    pub reserved: u32,
+    pub sigs: *const CAbiSigV1,
+    pub args: *const CAbiArgV1,
+    pub pieces: *const CAbiPieceV1,
+}
+
+pub struct CAbiPlanOwner {
+    header_addr: i64,
+    sigs_addr: i64,
+    sigs_size: i64,
+    args_addr: i64,
+    args_size: i64,
+    pieces_addr: i64,
+    pieces_size: i64,
+}
+
+impl CAbiPlanOwner {
+    pub fn ptr_addr(self) -> i64 { return self.header_addr }
+
+    pub fn drop(self) {
+        let mut allocator = SystemAllocator.create()
+        if self.header_addr != 0 {
+            allocator.free(self.header_addr, Layout { size: builtin.size_of[CAbiPlanV1](), align: builtin.align_of[CAbiPlanV1]() })
+        }
+        if self.sigs_addr != 0 {
+            allocator.free(self.sigs_addr, Layout { size: self.sigs_size, align: builtin.align_of[CAbiSigV1]() })
+        }
+        if self.args_addr != 0 {
+            allocator.free(self.args_addr, Layout { size: self.args_size, align: builtin.align_of[CAbiArgV1]() })
+        }
+        if self.pieces_addr != 0 {
+            allocator.free(self.pieces_addr, Layout { size: self.pieces_size, align: builtin.align_of[CAbiPieceV1]() })
+        }
+    }
+}
+
+pub fn c_abi_family_for_target(triple: String, is_wasm: bool, is_windows: bool) -> u32 {
+    if is_wasm || starts_with(triple, "wasm") { return CABI_FAM_WASM }
+    if starts_with(triple, "aarch64") || starts_with(triple, "arm64") { return CABI_FAM_AAPCS64 }
+    if is_windows { return CABI_FAM_WIN64 }
+    return CABI_FAM_SYSV
+}
+
+fn cabi_unsupported_type_name(kind: u8) -> String {
+    if kind == CBPIR_TY_INVALID { return "invalid" }
+    if kind == CBPIR_TY_MEM { return "mem" }
+    if kind == CBPIR_TY_INTERNAL_ERROR { return "internal_error" }
+    if kind == CBPIR_TY_UNKNOWN { return "unknown" }
+    if kind == CBPIR_TY_TRAIT { return "trait" }
+    if kind == CBPIR_TY_ERRUNION { return "errunion" }
+    if kind >= CBPIR_TY_COUNT { return "out_of_range" }
+    return ""
+}
+
+fn cabi_is_scalar_kind(kind: u8) -> bool {
+    return kind == CBPIR_TY_BOOL || kind == CBPIR_TY_I8 || kind == CBPIR_TY_I16 ||
+           kind == CBPIR_TY_I32 || kind == CBPIR_TY_I64 || kind == CBPIR_TY_U8 ||
+           kind == CBPIR_TY_U16 || kind == CBPIR_TY_U32 || kind == CBPIR_TY_U64 ||
+           kind == CBPIR_TY_ISIZE || kind == CBPIR_TY_USIZE || kind == CBPIR_TY_F32 ||
+           kind == CBPIR_TY_F64 || kind == CBPIR_TY_CHAR || kind == CBPIR_TY_PTR ||
+           kind == CBPIR_TY_PTR_MUT || kind == CBPIR_TY_REF || kind == CBPIR_TY_FNPTR
+}
+
+fn cabi_int_bits(kind: u8, pointer_bits: i64) -> i64 {
+    if kind == CBPIR_TY_BOOL { return 1 }
+    if kind == CBPIR_TY_I8 || kind == CBPIR_TY_U8 { return 8 }
+    if kind == CBPIR_TY_I16 || kind == CBPIR_TY_U16 { return 16 }
+    if kind == CBPIR_TY_I32 || kind == CBPIR_TY_U32 || kind == CBPIR_TY_CHAR { return 32 }
+    if kind == CBPIR_TY_I64 || kind == CBPIR_TY_U64 { return 64 }
+    if kind == CBPIR_TY_I128 || kind == CBPIR_TY_U128 { return 128 }
+    if kind == CBPIR_TY_ISIZE || kind == CBPIR_TY_USIZE { return pointer_bits }
+    return 0
+}
+
+fn cabi_is_unsigned(kind: u8) -> bool {
+    return kind == CBPIR_TY_BOOL || kind == CBPIR_TY_U8 || kind == CBPIR_TY_U16 ||
+           kind == CBPIR_TY_U32 || kind == CBPIR_TY_U64 || kind == CBPIR_TY_U128 ||
+           kind == CBPIR_TY_USIZE || kind == CBPIR_TY_CHAR
+}
+
+fn cabi_enum_tag_bytes(tag_bits: u16) -> u8 {
+    if tag_bits == 8 { return 1 }
+    if tag_bits == 16 { return 2 }
+    if tag_bits == 64 { return 8 }
+    return 4
+}
+
+fn cabi_align_up(val: i64, al: i64) -> i64 {
+    if al <= 1 { return val }
+    let r = val % al
+    if r == 0 { return val }
+    return val + (al - r)
+}
+
+const LEAF_INT: u8 = 0
+const LEAF_F32: u8 = 1
+const LEAF_F64: u8 = 2
+const LEAF_PTR: u8 = 3
+const LEAF_I128: u8 = 4
+
+struct CAbiLeaf {
+    kind: u8,
+    offset: i64,
+    size: i64,
+    align: i64,
+}
+
+struct CAbiCtx {
+    cur: CbpirCursor,
+    fam: u32,
+    is_macos: bool,
+    pointer_bits: i64,
+    word_size: i64,
+    dl: DirectDataLayout,
+    layout_done: DomainVec[u8],
+    layout_sz: DomainVec[i64],
+    layout_al: DomainVec[i64],
+}
+
+fn cabi_data_layout(fam: u32, is_macos: bool, pointer_bits: i64) -> DirectDataLayout {
+    let ws = pointer_bits / 8
+    let abi = if fam == CABI_FAM_AAPCS64 {
+        if is_macos { DirectAbi.Aapcs64Darwin } else { DirectAbi.Aapcs64Linux }
+    } else if fam == CABI_FAM_WIN64 {
+        DirectAbi.Win64
+    } else {
+        DirectAbi.SysVAmd64
+    }
+    return DirectDataLayout {
+        ptr_size: ws,
+        ptr_align: ws,
+        i128_align: 16,
+        abi: abi,
+    }
+}
+
+fn cabi_is_niche_opt(t: CbpirType) -> bool {
+    return t.kind == CBPIR_TY_OPT && t.tag_bits >= 1 && t.tag_bits <= 5
+}
+
+fn cabi_is_nullable_opt(cur: CbpirCursor, t: CbpirType) -> bool {
+    if t.kind != CBPIR_TY_OPT { return false }
+    let inner = cur.type_row(t.first) catch { return false }
+    return inner.kind == CBPIR_TY_REF || inner.kind == CBPIR_TY_DYN
+}
+
+fn cabi_enum_payload_size(mut ctx: CAbiCtx, tid: u32, depth: i64) -> Result[i64, String] {
+    if depth > 96 { return Err("cbpir: recursive enum layout") }
+    let t = ctx.cur.type_row(tid) catch e { return Err(e.message()) }
+    if t.kind != CBPIR_TY_ENUM { return Err("cbpir: invalid enum type id") }
+    let vstart = u32_to_i64(t.extra_start)
+    let vlen = u32_to_i64(t.extra_len)
+    if vstart + vlen > ctx.cur.variant_count { return Err("cbpir: enum variant range out of bounds") }
+    let mut cap: i64 = if t.tag_bits == 0 { 32 } else { 0 }
+    for vi in 0..vlen {
+        let v = ctx.cur.variant_row(vstart + vi) catch e { return Err(e.message()) }
+        let pstart = u32_to_i64(v.params_start)
+        let plen = u32_to_i64(v.params_len)
+        if pstart + plen > ctx.cur.field_count { return Err("cbpir: enum variant payload range out of bounds") }
+        let mut vsize: i64 = 0
+        for pi in 0..plen {
+            let p = ctx.cur.field_row(pstart + pi) catch e { return Err(e.message()) }
+            let pl = cabi_type_layout(ctx, p.type_id, depth + 1)?
+            let stride = if pl.0 < 8 { 8 } else { pl.0 }
+            vsize += cabi_align_up(stride, 8)
+        }
+        if vsize > cap { cap = vsize }
+    }
+    return Ok(cap)
+}
+
+fn cabi_type_layout(mut ctx: CAbiCtx, tid: u32, depth: i64) -> Result[(i64, i64), String] {
+    if depth > 96 { return Err("cbpir: recursive or excessively nested type layout") }
+    if tid == CBPIR_NONE { return Ok((0, 1)) }
+    let idx = u32_to_i64(tid)
+    if idx < 0 || idx >= ctx.cur.type_count { return Err("cbpir: type_id out of range") }
+    if ctx.layout_done.index_get(idx) != 0 {
+        return Ok((ctx.layout_sz.index_get(idx), ctx.layout_al.index_get(idx)))
+    }
+    let t = ctx.cur.type_row(tid) catch e { return Err(e.message()) }
+    let mut sz: i64 = 0
+    let mut al: i64 = 1
+    let k = t.kind
+    if k == CBPIR_TY_VOID {
+        sz = 0; al = 1
+    } else if k == CBPIR_TY_BOOL || k == CBPIR_TY_I8 || k == CBPIR_TY_U8 {
+        sz = 1; al = 1
+    } else if k == CBPIR_TY_I16 || k == CBPIR_TY_U16 {
+        sz = 2; al = 2
+    } else if k == CBPIR_TY_I32 || k == CBPIR_TY_U32 || k == CBPIR_TY_CHAR || k == CBPIR_TY_F32 {
+        sz = 4; al = 4
+    } else if k == CBPIR_TY_I64 || k == CBPIR_TY_U64 || k == CBPIR_TY_F64 {
+        sz = 8; al = 8
+    } else if k == CBPIR_TY_I128 || k == CBPIR_TY_U128 {
+        // Match LLVM 23 DataLayout default ABI align (16B on LP64/LLP64/Wasm).
+        sz = 16; al = 16
+    } else if k == CBPIR_TY_ISIZE || k == CBPIR_TY_USIZE || k == CBPIR_TY_MEM ||
+              k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF ||
+              k == CBPIR_TY_FNPTR || k == CBPIR_TY_INTERNAL_ERROR ||
+              k == CBPIR_TY_UNKNOWN || k == CBPIR_TY_TRAIT {
+        sz = ctx.word_size; al = ctx.word_size
+    } else if k == CBPIR_TY_STRING || k == CBPIR_TY_BYTES {
+        sz = 24; al = 8
+    } else if k == CBPIR_TY_DYN || k == CBPIR_TY_CLOSURE || k == CBPIR_TY_SLICE || k == CBPIR_TY_SLICE_MUT {
+        sz = ctx.word_size * 2; al = ctx.word_size
+    } else if k == CBPIR_TY_ARRAY {
+        let el = if ctx.cur.is_void(t.first) { (1, 1) } else { cabi_type_layout(ctx, t.first, depth + 1)? }
+        let mut cnt: i64 = 0
+        if t.second != CBPIR_NONE {
+            let c = ctx.cur.const_row(t.second) catch e { return Err(e.message()) }
+            cnt = builtin.bitcast[i64](c.bits_or_off)
+        }
+        sz = el.0 * cnt; al = el.1
+    } else if k == CBPIR_TY_OPT {
+        if cabi_is_niche_opt(t) || cabi_is_nullable_opt(ctx.cur, t) {
+            let il = cabi_type_layout(ctx, t.first, depth + 1)?
+            sz = il.0; al = il.1
+        } else {
+            let pl = if ctx.cur.is_void(t.first) { (1, 1) } else { cabi_type_layout(ctx, t.first, depth + 1)? }
+            al = if pl.1 > 1 { pl.1 } else { 1 }
+            sz = cabi_align_up(cabi_align_up(1, al) + pl.0, al)
+        }
+    } else if k == CBPIR_TY_RES {
+        let ok = if ctx.cur.is_void(t.first) { (1, 1) } else { cabi_type_layout(ctx, t.first, depth + 1)? }
+        let er = if ctx.cur.is_void(t.second) { (1, 1) } else { cabi_type_layout(ctx, t.second, depth + 1)? }
+        let ok_al = if ok.1 > 1 { ok.1 } else { 1 }
+        let er_al = if er.1 > 1 { er.1 } else { 1 }
+        al = if ok_al > er_al { ok_al } else { er_al }
+        let off1 = cabi_align_up(1, ok_al) + ok.0
+        sz = cabi_align_up(cabi_align_up(off1, er_al) + er.0, al)
+    } else if k == CBPIR_TY_ENUM {
+        let tsz = builtin.to[i64](cabi_enum_tag_bytes(t.tag_bits))
+        let psz = cabi_enum_payload_size(ctx, tid, depth + 1)?
+        let ta = if u32_to_i64(t.align) > 0 { u32_to_i64(t.align) } else { 1 }
+        al = if tsz > ta { tsz } else { ta }
+        sz = cabi_align_up(tsz + psz, al)
+    } else if k == CBPIR_TY_STRUCT {
+        let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(t.extra_len))
+        defer fields.drop()
+        let sl = ctx.cur.struct_physical_fields(t, depth, ctx.dl, fields) catch e { return Err(e.message()) }
+        sz = sl.size; al = sl.align
+    } else {
+        return Err("cbpir: unsupported type kind for layout")
+    }
+    ctx.layout_sz.index_set(idx, sz)
+    ctx.layout_al.index_set(idx, al)
+    ctx.layout_done.index_set(idx, 1)
+    return Ok((sz, al))
+}
+
+fn cabi_validate_type(cur: CbpirCursor, root_tid: u32) -> Result[void, String] {
+    let mut color = DomainVec[u8].with_capacity(cur.type_count)
+    defer color.drop()
+    for _ in 0..cur.type_count { color.push(0) }
+    let pending = DomainVec[u32].new()
+    defer pending.drop()
+    pending.push(root_tid)
+    while pending.len() > 0 {
+        let tid = pending.index_get(pending.len() - 1)
+        let _ = pending.pop()
+        cabi_validate_visit(cur, tid, 0, color, pending)?
+    }
+    return Ok(void)
+}
+
+fn cabi_validate_visit(cur: CbpirCursor, tid: u32, depth: i64,
+                       mut color: DomainVec[u8], pending: DomainVec[u32]) -> Result[void, String] {
+    if depth > 96 { return Err("cbpir: recursive C ABI type") }
+    if tid == CBPIR_NONE { return Ok(void) }
+    let idx = u32_to_i64(tid)
+    if idx < 0 || idx >= cur.type_count { return Err("cbpir: invalid C ABI type id") }
+    if color.index_get(idx) == 2 { return Ok(void) }
+    if color.index_get(idx) == 1 { return Err("cbpir: recursive C ABI type") }
+    let t = cur.type_row(tid) catch e { return Err(e.message()) }
+    if t.kind == CBPIR_TY_VOID || t.kind == CBPIR_TY_STRING || t.kind == CBPIR_TY_BYTES {
+        color.index_set(idx, 2)
+        return Ok(void)
+    }
+    let bad = cabi_unsupported_type_name(t.kind)
+    if bad != "" { return Err("cbpir: unsupported internal type in C ABI: " + bad) }
+    color.index_set(idx, 1)
+    let k = t.kind
+    if k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF ||
+       k == CBPIR_TY_SLICE || k == CBPIR_TY_SLICE_MUT {
+        pending.push(t.first)
+    } else if k == CBPIR_TY_ARRAY || k == CBPIR_TY_OPT {
+        cabi_validate_visit(cur, t.first, depth + 1, color, pending)?
+    } else if k == CBPIR_TY_RES {
+        cabi_validate_visit(cur, t.first, depth + 1, color, pending)?
+        cabi_validate_visit(cur, t.second, depth + 1, color, pending)?
+    } else if k == CBPIR_TY_STRUCT {
+        if (t.flags & CBPIR_TYF_C_ARRAY) != 0 {
+            cabi_validate_visit(cur, t.first, depth + 1, color, pending)?
+        } else {
+            let fstart = u32_to_i64(t.extra_start)
+            let flen = u32_to_i64(t.extra_len)
+            if fstart + flen > cur.field_count { return Err("cbpir: struct field range out of bounds") }
+            for fi in 0..flen {
+                let fld = cur.field_row(fstart + fi) catch e { return Err(e.message()) }
+                cabi_validate_visit(cur, fld.type_id, depth + 1, color, pending)?
+            }
+        }
+    } else if k == CBPIR_TY_ENUM {
+        let vstart = u32_to_i64(t.extra_start)
+        let vlen = u32_to_i64(t.extra_len)
+        if vstart + vlen > cur.variant_count { return Err("cbpir: enum variant range out of bounds") }
+        for vi in 0..vlen {
+            let v = cur.variant_row(vstart + vi) catch e { return Err(e.message()) }
+            let pstart = u32_to_i64(v.params_start)
+            let plen = u32_to_i64(v.params_len)
+            if pstart + plen > cur.field_count { return Err("cbpir: enum variant payload range out of bounds") }
+            for pi in 0..plen {
+                let p = cur.field_row(pstart + pi) catch e { return Err(e.message()) }
+                cabi_validate_visit(cur, p.type_id, depth + 1, color, pending)?
+            }
+        }
+    }
+    color.index_set(idx, 2)
+    return Ok(void)
+}
+
+fn cabi_transparent_inner(ctx: CAbiCtx, tid: u32) -> Result[u32, String] {
+    let t = ctx.cur.type_row(tid) catch e { return Err(e.message()) }
+    let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(t.extra_len))
+    defer fields.drop()
+    let _ = ctx.cur.struct_physical_fields(t, 0, ctx.dl, fields) catch e { return Err(e.message()) }
+    for i in 0..fields.len() {
+        let f = fields.index_get(i)
+        if f.size == 0 { continue }
+        return Ok(f.type_id)
+    }
+    return Err("cbpir: transparent struct has no non-zero-sized field")
+}
+
+fn cabi_collect_leaves(mut ctx: CAbiCtx, tid: u32, offset: i64,
+                       leaves: DomainVec[CAbiLeaf], limit: i64) -> Result[void, String] {
+    let lay = cabi_type_layout(ctx, tid, 0)?
+    if lay.0 == 0 { return Ok(void) }
+    let t = ctx.cur.type_row(tid) catch e { return Err(e.message()) }
+    let bad = cabi_unsupported_type_name(t.kind)
+    if bad != "" { return Err("cbpir: unsupported internal type in C ABI: " + bad) }
+    let ws = ctx.word_size
+    let k = t.kind
+    if k == CBPIR_TY_ARRAY || (k == CBPIR_TY_STRUCT && (t.flags & CBPIR_TYF_C_ARRAY) != 0) {
+        let mut cnt: i64 = 0
+        if t.second != CBPIR_NONE {
+            let c = ctx.cur.const_row(t.second) catch e { return Err(e.message()) }
+            cnt = builtin.bitcast[i64](c.bits_or_off)
+        }
+        let evoid = ctx.cur.is_void(t.first)
+        let el = if evoid { (1, 1) } else { cabi_type_layout(ctx, t.first, 0)? }
+        if el.0 == 0 { return Ok(void) }
+        for i in 0..cnt {
+            if leaves.len() >= limit { break }
+            if evoid { leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset + el.0 * i, size: 1, align: 1 }) }
+            else { cabi_collect_leaves(ctx, t.first, offset + el.0 * i, leaves, limit)? }
+        }
+        return Ok(void)
+    }
+    if k == CBPIR_TY_SLICE || k == CBPIR_TY_SLICE_MUT || k == CBPIR_TY_CLOSURE || k == CBPIR_TY_DYN {
+        leaves.push(CAbiLeaf { kind: LEAF_PTR, offset: offset, size: ws, align: ws })
+        if leaves.len() < limit {
+            let k2 = if k == CBPIR_TY_SLICE || k == CBPIR_TY_SLICE_MUT { LEAF_INT } else { LEAF_PTR }
+            leaves.push(CAbiLeaf { kind: k2, offset: offset + ws, size: ws, align: ws })
+        }
+        return Ok(void)
+    }
+    if k == CBPIR_TY_OPT {
+        if cabi_is_nullable_opt(ctx.cur, t) {
+            return cabi_collect_leaves(ctx, t.first, offset, leaves, limit)
+        }
+        if cabi_is_niche_opt(t) {
+            let inner = ctx.cur.type_row(t.first) catch e { return Err(e.message()) }
+            if inner.kind == CBPIR_TY_BOOL {
+                leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset, size: 1, align: 1 })
+                return Ok(void)
+            }
+            if inner.kind == CBPIR_TY_ENUM {
+                let tsz = builtin.to[i64](cabi_enum_tag_bytes(inner.tag_bits))
+                leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset, size: tsz, align: tsz })
+                return Ok(void)
+            }
+            return cabi_collect_leaves(ctx, t.first, offset, leaves, limit)
+        }
+        leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset, size: 1, align: 1 })
+        if leaves.len() >= limit { return Ok(void) }
+        let pvoid = ctx.cur.is_void(t.first)
+        let pl = if pvoid { (1, 1) } else { cabi_type_layout(ctx, t.first, 0)? }
+        let pa = if pl.1 > 1 { pl.1 } else { 1 }
+        let poff = cabi_align_up(1, pa)
+        if pvoid {
+            leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset + poff, size: 1, align: 1 })
+            return Ok(void)
+        }
+        return cabi_collect_leaves(ctx, t.first, offset + poff, leaves, limit)
+    }
+    if k == CBPIR_TY_RES {
+        leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset, size: 1, align: 1 })
+        if leaves.len() >= limit { return Ok(void) }
+        let ok_void = ctx.cur.is_void(t.first)
+        let er_void = ctx.cur.is_void(t.second)
+        let ok = if ok_void { (1, 1) } else { cabi_type_layout(ctx, t.first, 0)? }
+        let er = if er_void { (1, 1) } else { cabi_type_layout(ctx, t.second, 0)? }
+        let ok_al = if ok.1 > 1 { ok.1 } else { 1 }
+        let ok_off = cabi_align_up(1, ok_al)
+        if ok_void { leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset + ok_off, size: 1, align: 1 }) }
+        else { cabi_collect_leaves(ctx, t.first, offset + ok_off, leaves, limit)? }
+        if leaves.len() >= limit { return Ok(void) }
+        let er_al = if er.1 > 1 { er.1 } else { 1 }
+        let er_off = cabi_align_up(ok_off + ok.0, er_al)
+        if er_void {
+            leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset + er_off, size: 1, align: 1 })
+            return Ok(void)
+        }
+        return cabi_collect_leaves(ctx, t.second, offset + er_off, leaves, limit)
+    }
+    if k == CBPIR_TY_ENUM {
+        let tsz = builtin.to[i64](cabi_enum_tag_bytes(t.tag_bits))
+        let psz = cabi_enum_payload_size(ctx, tid, 0)?
+        leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset, size: tsz, align: tsz })
+        for i in 0..psz {
+            if leaves.len() >= limit { break }
+            leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset + tsz + i, size: 1, align: 1 })
+        }
+        return Ok(void)
+    }
+    if k == CBPIR_TY_STRING || k == CBPIR_TY_BYTES {
+        let mut off: i64 = 0
+        while off < lay.0 && leaves.len() < limit {
+            leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset + off, size: ws, align: ws })
+            off += ws
+        }
+        return Ok(void)
+    }
+    if k != CBPIR_TY_STRUCT {
+        let lk = if k == CBPIR_TY_F32 { LEAF_F32 }
+            else if k == CBPIR_TY_F64 { LEAF_F64 }
+            else if k == CBPIR_TY_I128 || k == CBPIR_TY_U128 { LEAF_I128 }
+            else if k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF || k == CBPIR_TY_FNPTR { LEAF_PTR }
+            else { LEAF_INT }
+        let al = if lay.1 > 1 { lay.1 } else { 1 }
+        leaves.push(CAbiLeaf { kind: lk, offset: offset, size: lay.0, align: al })
+        return Ok(void)
+    }
+    let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(t.extra_len))
+    defer fields.drop()
+    let _ = ctx.cur.struct_physical_fields(t, 0, ctx.dl, fields) catch e { return Err(e.message()) }
+    for i in 0..fields.len() {
+        let f = fields.index_get(i)
+        if f.size == 0 { continue }
+        if f.is_trap_message {
+            leaves.push(CAbiLeaf { kind: LEAF_PTR, offset: offset + f.offset, size: ws, align: ws })
+        } else if f.is_void {
+            leaves.push(CAbiLeaf { kind: LEAF_INT, offset: offset + f.offset, size: 1, align: 1 })
+        } else {
+            cabi_collect_leaves(ctx, f.type_id, offset + f.offset, leaves, limit)?
+        }
+        if leaves.len() >= limit { break }
+    }
+    return Ok(void)
+}
+
+fn cabi_indirect_mode(fam: u32, is_ret: bool) -> u8 {
+    if is_ret { return CABI_PASS_SRET }
+    if fam == CABI_FAM_SYSV || fam == CABI_FAM_WASM { return CABI_PASS_BYVAL }
+    return CABI_PASS_CALLER_COPY
+}
+
+fn cabi_push_piece_typed(pieces: DomainVec[CAbiPieceV1], kind: u8, count: u8, width: i64, offset: i64, type_id: u32) {
+    pieces.push(CAbiPieceV1 {
+        kind: kind,
+        count: count,
+        width: builtin.lossy_to[u16](width),
+        offset: builtin.lossy_to[u32](offset),
+        type_id: type_id,
+    })
+}
+
+fn cabi_push_piece(pieces: DomainVec[CAbiPieceV1], kind: u8, count: u8, width: i64, offset: i64) {
+    cabi_push_piece_typed(pieces, kind, count, width, offset, CBPIR_NONE)
+}
+
+fn cabi_classify_arg(mut ctx: CAbiCtx, tid: u32, is_ret: bool,
+                     gpr_left: i64, fpr_left: i64,
+                     pieces: DomainVec[CAbiPieceV1]) -> Result[(CAbiArgV1, i64, i64), String] {
+    let mut gpr = gpr_left
+    let mut fpr = fpr_left
+    let fam = ctx.fam
+    let ws = ctx.word_size
+    let pstart = builtin.lossy_to[u32](pieces.len())
+    if tid == CBPIR_NONE {
+        return Ok((CAbiArgV1 {
+            mode: CABI_PASS_DIRECT, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: 0, layout_align: 1, piece_start: pstart, piece_count: 0,
+        }, gpr, fpr))
+    }
+    let t = ctx.cur.type_row(tid) catch e { return Err(e.message()) }
+    if t.kind == CBPIR_TY_VOID {
+        return Ok((CAbiArgV1 {
+            mode: CABI_PASS_DIRECT, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: 0, layout_align: 1, piece_start: pstart, piece_count: 0,
+        }, gpr, fpr))
+    }
+    if t.kind == CBPIR_TY_STRING || t.kind == CBPIR_TY_BYTES {
+        cabi_push_piece(pieces, CABI_PIECE_PTR, 1, ws, 0)
+        if fam == CABI_FAM_SYSV && !is_ret && gpr > 0 { gpr -= 1 }
+        return Ok((CAbiArgV1 {
+            mode: CABI_PASS_DIRECT, extend: CABI_EXT_NONE, flags: CABI_FLAG_TEXT, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: builtin.lossy_to[u32](ws), layout_align: builtin.lossy_to[u32](ws),
+            piece_start: pstart, piece_count: 1,
+        }, gpr, fpr))
+    }
+    cabi_validate_type(ctx.cur, tid)?
+    let narrow_ext = fam == CABI_FAM_SYSV || fam == CABI_FAM_WASM || (fam == CABI_FAM_AAPCS64 && ctx.is_macos)
+    if t.kind == CBPIR_TY_OPT && (cabi_is_nullable_opt(ctx.cur, t) || cabi_is_niche_opt(t)) {
+        if cabi_is_niche_opt(t) {
+            let inner = ctx.cur.type_row(t.first) catch e { return Err(e.message()) }
+            if inner.kind == CBPIR_TY_BOOL || inner.kind == CBPIR_TY_ENUM {
+                let sz: u8 = if inner.kind == CBPIR_TY_BOOL { 1 } else { cabi_enum_tag_bytes(inner.tag_bits) }
+                let sz_i64 = builtin.to[i64](sz)
+                let ext = if narrow_ext && (sz == 1 || sz == 2) { CABI_EXT_ZEXT } else { CABI_EXT_NONE }
+                cabi_push_piece(pieces, CABI_PIECE_INT, 1, sz_i64, 0)
+                if fam == CABI_FAM_SYSV && !is_ret && gpr > 0 { gpr -= 1 }
+                return Ok((CAbiArgV1 {
+                    mode: CABI_PASS_DIRECT, extend: ext, flags: 0, enum_tag_bytes: 0,
+                    orig_type_id: tid, layout_size: builtin.to[u32](sz), layout_align: builtin.to[u32](sz),
+                    piece_start: pstart, piece_count: 1,
+                }, gpr, fpr))
+            }
+        }
+        let sub = cabi_classify_arg(ctx, t.first, is_ret, gpr, fpr, pieces)?
+        let mut arg = sub.0
+        arg.orig_type_id = tid
+        return Ok((arg, sub.1, sub.2))
+    }
+    if t.kind == CBPIR_TY_ENUM {
+        let psz = cabi_enum_payload_size(ctx, tid, 0)?
+        if psz == 0 {
+            let tb = cabi_enum_tag_bytes(t.tag_bits)
+            let tb_i64 = builtin.to[i64](tb)
+            let ext = if narrow_ext && (tb == 1 || tb == 2) { CABI_EXT_ZEXT } else { CABI_EXT_NONE }
+            cabi_push_piece(pieces, CABI_PIECE_INT, 1, tb_i64, 0)
+            if fam == CABI_FAM_SYSV && !is_ret && gpr > 0 { gpr -= 1 }
+            return Ok((CAbiArgV1 {
+                mode: CABI_PASS_DIRECT, extend: ext, flags: CABI_FLAG_UNIT_ENUM, enum_tag_bytes: tb,
+                orig_type_id: tid, layout_size: builtin.to[u32](tb), layout_align: builtin.to[u32](tb),
+                piece_start: pstart, piece_count: 1,
+            }, gpr, fpr))
+        }
+    }
+    let lay = cabi_type_layout(ctx, tid, 0)?
+    let sz = lay.0
+    let al = lay.1
+    let sz_u32 = builtin.lossy_to[u32](sz)
+    let al_u32 = builtin.lossy_to[u32](al)
+    if sz == 0 {
+        return Ok((CAbiArgV1 {
+            mode: CABI_PASS_DIRECT, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: 0, layout_align: al_u32, piece_start: pstart, piece_count: 0,
+        }, gpr, fpr))
+    }
+    if t.kind == CBPIR_TY_STRUCT && (t.flags & CBPIR_TYF_TRANSPARENT) != 0 {
+        let inner_tid = cabi_transparent_inner(ctx, tid)?
+        let sub = cabi_classify_arg(ctx, inner_tid, is_ret, gpr, fpr, pieces)?
+        let mut arg = sub.0
+        arg.orig_type_id = tid
+        return Ok((arg, sub.1, sub.2))
+    }
+    if cabi_is_scalar_kind(t.kind) {
+        let mut ext = CABI_EXT_NONE
+        if t.kind == CBPIR_TY_BOOL {
+            if narrow_ext || fam == CABI_FAM_WIN64 { ext = CABI_EXT_ZEXT }
+        } else {
+            let bits = cabi_int_bits(t.kind, ctx.pointer_bits)
+            if narrow_ext && (bits == 8 || bits == 16) {
+                ext = if cabi_is_unsigned(t.kind) { CABI_EXT_ZEXT } else { CABI_EXT_SEXT }
+            }
+        }
+        cabi_push_piece_typed(pieces, CABI_PIECE_ORIG_TY, 1, sz, 0, tid)
+        if fam == CABI_FAM_SYSV && !is_ret {
+            if t.kind == CBPIR_TY_F32 || t.kind == CBPIR_TY_F64 {
+                if fpr > 0 { fpr -= 1 }
+            } else if gpr > 0 {
+                gpr -= 1
+            }
+        }
+        return Ok((CAbiArgV1 {
+            mode: CABI_PASS_DIRECT, extend: ext, flags: 0, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 1,
+        }, gpr, fpr))
+    }
+    let is_i128 = t.kind == CBPIR_TY_I128 || t.kind == CBPIR_TY_U128
+    if fam == CABI_FAM_WIN64 {
+        if sz <= 8 && (sz & (sz - 1)) == 0 {
+            cabi_push_piece(pieces, CABI_PIECE_INT, 1, sz, 0)
+            return Ok((CAbiArgV1 {
+                mode: CABI_PASS_DIRECT, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+                orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 1,
+            }, gpr, fpr))
+        }
+        return Ok((CAbiArgV1 {
+            mode: cabi_indirect_mode(fam, is_ret), extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 0,
+        }, gpr, fpr))
+    }
+    if fam == CABI_FAM_WASM && is_i128 {
+        cabi_push_piece_typed(pieces, CABI_PIECE_ORIG_TY, 1, sz, 0, tid)
+        return Ok((CAbiArgV1 {
+            mode: CABI_PASS_DIRECT, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 1,
+        }, gpr, fpr))
+    }
+    if (fam == CABI_FAM_SYSV && sz > 16) || (fam == CABI_FAM_AAPCS64 && sz > 32) {
+        let mode = cabi_indirect_mode(fam, is_ret)
+        if mode == CABI_PASS_SRET && fam == CABI_FAM_SYSV && gpr > 0 { gpr -= 1 }
+        return Ok((CAbiArgV1 {
+            mode: mode, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 0,
+        }, gpr, fpr))
+    }
+    let leaves = DomainVec[CAbiLeaf].new()
+    defer leaves.drop()
+    let limit: i64 = if fam == CABI_FAM_WASM { 2 } else { 32 }
+    cabi_collect_leaves(ctx, tid, 0, leaves, limit)?
+    if fam == CABI_FAM_WASM {
+        if leaves.len() == 1 {
+            let l0 = leaves.index_get(0)
+            if l0.offset == 0 && l0.size == sz && l0.kind != LEAF_I128 {
+                let pk = if l0.kind == LEAF_F32 { CABI_PIECE_F32 }
+                    else if l0.kind == LEAF_F64 { CABI_PIECE_F64 }
+                    else if l0.kind == LEAF_PTR { CABI_PIECE_PTR }
+                    else { CABI_PIECE_INT }
+                cabi_push_piece(pieces, pk, 1, l0.size, 0)
+                return Ok((CAbiArgV1 {
+                    mode: CABI_PASS_DIRECT, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+                    orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 1,
+                }, gpr, fpr))
+            }
+        }
+        return Ok((CAbiArgV1 {
+            mode: cabi_indirect_mode(fam, is_ret), extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 0,
+        }, gpr, fpr))
+    }
+    if fam == CABI_FAM_AAPCS64 {
+        if leaves.len() > 0 && leaves.len() <= 4 {
+            let l0 = leaves.index_get(0)
+            let mut hfa = (l0.kind == LEAF_F32 || l0.kind == LEAF_F64) && l0.size * leaves.len() == sz
+            for i in 0..leaves.len() {
+                if !hfa { break }
+                let li = leaves.index_get(i)
+                if li.kind != l0.kind || li.offset != i * l0.size { hfa = false }
+            }
+            if hfa {
+                let pk = if l0.kind == LEAF_F32 { CABI_PIECE_HFA_F32 } else { CABI_PIECE_HFA_F64 }
+                cabi_push_piece_typed(pieces, pk, builtin.lossy_to[u8](leaves.len()), sz, 0, tid)
+                return Ok((CAbiArgV1 {
+                    mode: CABI_PASS_DIRECT, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+                    orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 1,
+                }, gpr, fpr))
+            }
+        }
+        if sz > 16 {
+            return Ok((CAbiArgV1 {
+                mode: cabi_indirect_mode(fam, is_ret), extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+                orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 0,
+            }, gpr, fpr))
+        }
+        if sz <= 8 {
+            let pw = if is_ret { sz } else { 8 }
+            cabi_push_piece(pieces, CABI_PIECE_INT, 1, pw, 0)
+        } else if al >= 16 {
+            cabi_push_piece(pieces, CABI_PIECE_INT, 1, 16, 0)
+        } else {
+            cabi_push_piece(pieces, CABI_PIECE_I64X2, 1, 16, 0)
+        }
+        return Ok((CAbiArgV1 {
+            mode: CABI_PASS_DIRECT, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 1,
+        }, gpr, fpr))
+    }
+    // SysV x86_64
+    for i in 0..leaves.len() {
+        let lf = leaves.index_get(i)
+        if lf.align > 1 && (lf.offset % lf.align) != 0 {
+            let mode = cabi_indirect_mode(fam, is_ret)
+            if mode == CABI_PASS_SRET && gpr > 0 { gpr -= 1 }
+            return Ok((CAbiArgV1 {
+                mode: mode, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+                orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 0,
+            }, gpr, fpr))
+        }
+    }
+    let tmp_pieces = DomainVec[CAbiPieceV1].new()
+    defer tmp_pieces.drop()
+    let mut need_gpr: i64 = 0
+    let mut need_fpr: i64 = 0
+    let mut eb: i64 = 0
+    while eb < sz {
+        let mut has_int = false
+        let mut singles: i64 = 0
+        let mut fp_kind: u8 = 0
+        let mut end = eb
+        for i in 0..leaves.len() {
+            let lf = leaves.index_get(i)
+            if lf.offset >= eb + 8 || lf.offset + lf.size <= eb { continue }
+            if lf.offset + lf.size > end { end = lf.offset + lf.size }
+            if lf.kind == LEAF_F32 || lf.kind == LEAF_F64 {
+                fp_kind = lf.kind
+                if lf.kind == LEAF_F32 { singles += 1 }
+            } else {
+                has_int = true
+            }
+        }
+        if has_int {
+            let mut pw = end - eb
+            if pw > 8 { pw = 8 }
+            cabi_push_piece(tmp_pieces, CABI_PIECE_INT, 1, pw, eb)
+            need_gpr += 1
+        } else if fp_kind != 0 {
+            if singles == 2 {
+                cabi_push_piece(tmp_pieces, CABI_PIECE_V2F32, 1, 8, eb)
+            } else if fp_kind == LEAF_F32 {
+                cabi_push_piece(tmp_pieces, CABI_PIECE_F32, 1, 4, eb)
+            } else {
+                cabi_push_piece(tmp_pieces, CABI_PIECE_F64, 1, 8, eb)
+            }
+            need_fpr += 1
+        }
+        eb += 8
+    }
+    if !is_ret && (gpr < need_gpr || fpr < need_fpr) {
+        return Ok((CAbiArgV1 {
+            mode: CABI_PASS_BYVAL, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 0,
+        }, gpr, fpr))
+    }
+    if !is_ret { gpr -= need_gpr; fpr -= need_fpr }
+    if is_i128 {
+        cabi_push_piece_typed(pieces, CABI_PIECE_ORIG_TY, 1, sz, 0, tid)
+        return Ok((CAbiArgV1 {
+            mode: CABI_PASS_DIRECT, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+            orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32, piece_start: pstart, piece_count: 1,
+        }, gpr, fpr))
+    }
+    for i in 0..tmp_pieces.len() { pieces.push(tmp_pieces.index_get(i)) }
+    return Ok((CAbiArgV1 {
+        mode: CABI_PASS_DIRECT, extend: CABI_EXT_NONE, flags: 0, enum_tag_bytes: 0,
+        orig_type_id: tid, layout_size: sz_u32, layout_align: al_u32,
+        piece_start: pstart, piece_count: builtin.lossy_to[u32](tmp_pieces.len()),
+    }, gpr, fpr))
+}
+
+fn cabi_add_sig(ctx: CAbiCtx, key_id: u32, is_fnptr: u8, ret_tid: u32,
+                param_tids: DomainVec[u32], sigs: DomainVec[CAbiSigV1],
+                args: DomainVec[CAbiArgV1], pieces: DomainVec[CAbiPieceV1]) -> Result[void, String] {
+    let astart = builtin.lossy_to[u32](args.len())
+    let r = cabi_classify_arg(ctx, ret_tid, true, 6, 8, pieces)?
+    let mut gpr = r.1
+    let mut fpr = r.2
+    args.push(r.0)
+    for i in 0..param_tids.len() {
+        let p = cabi_classify_arg(ctx, param_tids.index_get(i), false, gpr, fpr, pieces)?
+        gpr = p.1
+        fpr = p.2
+        args.push(p.0)
+    }
+    sigs.push(CAbiSigV1 {
+        key_id: key_id,
+        is_fnptr: is_fnptr,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+        arg_start: astart,
+        param_count: builtin.lossy_to[u32](param_tids.len()),
+    })
+    return Ok(void)
+}
+
+fn cabi_alloc_sigs(src: DomainVec[CAbiSigV1]) -> Result[(i64, i64), String] {
+    let n = src.len()
+    if n == 0 { return Ok((0, 0)) }
+    let bytes = n * builtin.size_of[CAbiSigV1]()
+    let mut allocator = SystemAllocator.create()
+    let addr = allocator.alloc(Layout { size: bytes, align: builtin.align_of[CAbiSigV1]() }) catch {
+        return Err("cannot allocate CAbiSigV1 table")
+    }
+    for i in 0..n { unsafe { ptr_store[CAbiSigV1](addr, i, src.index_get(i)) } }
+    return Ok((addr, bytes))
+}
+
+fn cabi_alloc_args(src: DomainVec[CAbiArgV1]) -> Result[(i64, i64), String] {
+    let n = src.len()
+    if n == 0 { return Ok((0, 0)) }
+    let bytes = n * builtin.size_of[CAbiArgV1]()
+    let mut allocator = SystemAllocator.create()
+    let addr = allocator.alloc(Layout { size: bytes, align: builtin.align_of[CAbiArgV1]() }) catch {
+        return Err("cannot allocate CAbiArgV1 table")
+    }
+    for i in 0..n { unsafe { ptr_store[CAbiArgV1](addr, i, src.index_get(i)) } }
+    return Ok((addr, bytes))
+}
+
+fn cabi_alloc_pieces(src: DomainVec[CAbiPieceV1]) -> Result[(i64, i64), String] {
+    let n = src.len()
+    if n == 0 { return Ok((0, 0)) }
+    let bytes = n * builtin.size_of[CAbiPieceV1]()
+    let mut allocator = SystemAllocator.create()
+    let addr = allocator.alloc(Layout { size: bytes, align: builtin.align_of[CAbiPieceV1]() }) catch {
+        return Err("cannot allocate CAbiPieceV1 table")
+    }
+    for i in 0..n { unsafe { ptr_store[CAbiPieceV1](addr, i, src.index_get(i)) } }
+    return Ok((addr, bytes))
+}
+
+fn cabi_sig_all_types_valid(cur: CbpirCursor, ret_tid: u32, param_tids: DomainVec[u32]) -> bool {
+    if ret_tid != CBPIR_NONE {
+        cabi_validate_type(cur, ret_tid) catch { return false }
+    }
+    for i in 0..param_tids.len() {
+        let pt = param_tids.index_get(i)
+        if pt != CBPIR_NONE {
+            cabi_validate_type(cur, pt) catch { return false }
+        }
+    }
+    return true
+}
+
+pub fn build_c_abi_plan(blob_addr: i64, blob_len: i64, triple: String,
+                        is_wasm: bool, is_windows: bool, is_macos: bool,
+                        pointer_bits: i64) -> Result[CAbiPlanOwner, String] {
+    return build_c_abi_plan_with_flags(blob_addr, blob_len, triple, is_wasm, is_windows, is_macos, pointer_bits, 0)
+}
+
+pub fn build_c_abi_plan_with_flags(blob_addr: i64, blob_len: i64, triple: String,
+                                   is_wasm: bool, is_windows: bool, is_macos: bool,
+                                   pointer_bits: i64, flags_addr: i64) -> Result[CAbiPlanOwner, String] {
+    let cur = CbpirCursor.open_raw(blob_addr, blob_len) catch e { return Err(e.message()) }
+    let fam = c_abi_family_for_target(triple, is_wasm, is_windows)
+    let layout_done = DomainVec[u8].with_capacity(cur.type_count)
+    defer layout_done.drop()
+    let layout_sz = DomainVec[i64].with_capacity(cur.type_count)
+    defer layout_sz.drop()
+    let layout_al = DomainVec[i64].with_capacity(cur.type_count)
+    defer layout_al.drop()
+    for _ in 0..cur.type_count {
+        layout_done.push(0)
+        layout_sz.push(0)
+        layout_al.push(1)
+    }
+    let ctx = CAbiCtx {
+        cur: cur,
+        fam: fam,
+        is_macos: is_macos,
+        pointer_bits: pointer_bits,
+        word_size: pointer_bits / 8,
+        dl: cabi_data_layout(fam, is_macos, pointer_bits),
+        layout_done: layout_done,
+        layout_sz: layout_sz,
+        layout_al: layout_al,
+    }
+    let sigs = DomainVec[CAbiSigV1].new()
+    defer sigs.drop()
+    let args = DomainVec[CAbiArgV1].new()
+    defer args.drop()
+    let pieces = DomainVec[CAbiPieceV1].new()
+    defer pieces.drop()
+    let ptids = DomainVec[u32].new()
+    defer ptids.drop()
+
+    // 1. All extern "C" (non-SL_ENTRY), @export, and address-taken (potential .cabi_thunk) functions.
+    for fi in 0..cur.func_count {
+        let fd = cur.func_row(fi) catch e { return Err(e.message()) }
+        let is_c = (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY)) == CBPIR_FN_EXTERN
+        let is_exp = fd.export_sym != CBPIR_NONE
+        let is_addr = flags_addr != 0 && (unsafe { ptr_load[u32](flags_addr, fi) } & 1) != 0
+        if !is_c && !is_exp && !is_addr { continue }
+        let pstart = u32_to_i64(fd.params_start)
+        let plen = u32_to_i64(fd.params_len)
+        if pstart + plen > cur.field_count { return Err("cbpir: function param range out of bounds") }
+        ptids.clear()
+        for pi in 0..plen {
+            let f = cur.field_row(pstart + pi) catch e { return Err(e.message()) }
+            ptids.push(f.type_id)
+        }
+        if !is_c && !is_exp && !cabi_sig_all_types_valid(cur, fd.ret_type, ptids) { continue }
+        if !is_c && !is_exp {
+            let saved_a = args.len()
+            let saved_p = pieces.len()
+            let res = cabi_add_sig(ctx, builtin.lossy_to[u32](fi), 0, fd.ret_type, ptids, sigs, args, pieces)
+            if res.is_err() {
+                while args.len() > saved_a { let _ = args.pop() }
+                while pieces.len() > saved_p { let _ = pieces.pop() }
+            }
+            continue
+        }
+        cabi_add_sig(ctx, builtin.lossy_to[u32](fi), 0, fd.ret_type, ptids, sigs, args, pieces)?
+    }
+
+    // 2. All C-ABI function pointer types.
+    for ti in 0..cur.type_count {
+        let tid = builtin.lossy_to[u32](ti)
+        let t = cur.type_row(tid) catch e { return Err(e.message()) }
+        if t.kind != CBPIR_TY_FNPTR || (t.flags & CBPIR_TYF_C_ABI) == 0 { continue }
+        let estart = u32_to_i64(t.extra_start)
+        let elen = u32_to_i64(t.extra_len)
+        if estart + elen > cur.extra_count { return Err("cbpir: c-abi fnptr param types out of bounds") }
+        ptids.clear()
+        for pi in 0..elen {
+            let ptid = cur.extra_at(estart + pi) catch e { return Err(e.message()) }
+            ptids.push(ptid)
+        }
+        if !cabi_sig_all_types_valid(cur, t.first, ptids) { continue }
+        let saved_a = args.len()
+        let saved_p = pieces.len()
+        let res = cabi_add_sig(ctx, tid, 1, t.first, ptids, sigs, args, pieces)
+        if res.is_err() {
+            while args.len() > saved_a { let _ = args.pop() }
+            while pieces.len() > saved_p { let _ = pieces.pop() }
+        }
+    }
+
+    let sbuf = cabi_alloc_sigs(sigs)?
+    let mut owner = CAbiPlanOwner {
+        header_addr: 0,
+        sigs_addr: sbuf.0, sigs_size: sbuf.1,
+        args_addr: 0, args_size: 0,
+        pieces_addr: 0, pieces_size: 0,
+    }
+    let abuf = cabi_alloc_args(args) catch err { owner.drop(); return Err(err) }
+    owner.args_addr = abuf.0; owner.args_size = abuf.1
+    let pbuf = cabi_alloc_pieces(pieces) catch err { owner.drop(); return Err(err) }
+    owner.pieces_addr = pbuf.0; owner.pieces_size = pbuf.1
+    let mut allocator = SystemAllocator.create()
+    let hdr = allocator.alloc(Layout { size: builtin.size_of[CAbiPlanV1](), align: builtin.align_of[CAbiPlanV1]() }) catch {
+        owner.drop()
+        return Err("cannot allocate CAbiPlanV1 header")
+    }
+    let plan = CAbiPlanV1 {
+        version: 1,
+        family: fam,
+        sig_count: builtin.lossy_to[u32](sigs.len()),
+        arg_count: builtin.lossy_to[u32](args.len()),
+        piece_count: builtin.lossy_to[u32](pieces.len()),
+        reserved: 0,
+        sigs: unsafe { ptr.from_addr[*const CAbiSigV1](builtin.lossy_to[usize](owner.sigs_addr)) },
+        args: unsafe { ptr.from_addr[*const CAbiArgV1](builtin.lossy_to[usize](owner.args_addr)) },
+        pieces: unsafe { ptr.from_addr[*const CAbiPieceV1](builtin.lossy_to[usize](owner.pieces_addr)) },
+    }
+    unsafe { ptr_store[CAbiPlanV1](hdr, 0, plan) }
+    owner.header_addr = hdr
+    return Ok(owner)
+}

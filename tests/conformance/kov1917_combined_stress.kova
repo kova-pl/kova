@@ -32,6 +32,7 @@ import std.mem.{
     MemLedger, ObjectPool, PoolError, PoolHandle, PoolMgr, SharedHandle,
     __alloc_state, __free_state,
 }
+import std.mem.shared_handle.{HandleError}
 import std.obs.causal_graph.{BoundaryOp, CausalSliceView, ObsBatchView, ObsEventKind, ObsEventRecord, TaskId}
 import std.obs.event_ring.{ObsEventRing, RingOverflowPolicy}
 import std.obs.exporter.{
@@ -162,9 +163,9 @@ impl Drop for SharedResourceState {
         drop(move ledger_a)
         drop(move ledger_b)
         drop(move root_ledger)
-        pool_a.destroy()
-        pool_b.destroy()
-        parent_pool.destroy()
+        unsafe { pool_a.destroy() }
+        unsafe { pool_b.destroy() }
+        unsafe { parent_pool.destroy() }
     }
 }
 
@@ -201,26 +202,36 @@ impl Drop for StressLease {
             res_state.drop()
             return
         }
-        let _ = res_state.with_lock(|mut st| -> void {
-            // Remove generational ObjectPool slot, uncharge ledger, and free child + parent slots.
-            assert_msg(st.obj_pool.delete(obj_handle).is_ok(), "drop: obj_pool.delete failed")
-            // Immediately after deletion (before slot reuse), handle must be rejected as AlreadyRemoved.
-            assert_msg(match st.obj_pool.validate(obj_handle) { Err(PoolError.AlreadyRemoved) => true, _ => false }, "drop: already-removed validate failed")
-            st.stale_handle_checks += 1
-            if use_a {
-                st.ledger_a.uncharge(bytes_charged)
-                assert_msg(st.pool_a.free_slot(child_slot), "drop: pool_a.free_slot failed")
-            } else {
-                st.ledger_b.uncharge(bytes_charged)
-                assert_msg(st.pool_b.free_slot(child_slot), "drop: pool_b.free_slot failed")
+        // Drop also runs in no-suspend channel and Vec operations. The
+        // resource critical sections never suspend. Retry contention so
+        // the final lease always returns its slots before we count it.
+        while true {
+            let released = res_state.try_with_lock(|mut st| -> void {
+                // Remove generational ObjectPool slot, uncharge ledger, and free child + parent slots.
+                assert_msg(st.obj_pool.delete(obj_handle).is_ok(), "drop: obj_pool.delete failed")
+                // Immediately after deletion (before slot reuse), handle must be rejected as AlreadyRemoved.
+                assert_msg(match st.obj_pool.validate(obj_handle) { Err(PoolError.AlreadyRemoved) => true, _ => false }, "drop: already-removed validate failed")
+                st.stale_handle_checks += 1
+                if use_a {
+                    st.ledger_a.uncharge(bytes_charged)
+                    assert_msg(unsafe { st.pool_a.free_slot(child_slot) }, "drop: pool_a.free_slot failed")
+                } else {
+                    st.ledger_b.uncharge(bytes_charged)
+                    assert_msg(unsafe { st.pool_b.free_slot(child_slot) }, "drop: pool_b.free_slot failed")
+                }
+                assert_msg(unsafe { st.parent_pool.free_slot(parent_token) }, "drop: parent_pool.free_slot failed")
+                st.seq_counter += 1
+                let idx = builtin.to[i64](obj_handle.slot_index())
+                if idx >= 0 && idx < 4 {
+                    st.slot_drop_seq[idx] = st.seq_counter
+                }
+            })
+            match released {
+                Ok(_) => { break },
+                Err(HandleError.WouldBlock) => unsafe { kova_carrier_yield_once() },
+                Err(_) => { assert_msg(false, "drop: resource state closed"); break },
             }
-            assert_msg(st.parent_pool.free_slot(parent_token), "drop: parent_pool.free_slot failed")
-            st.seq_counter += 1
-            let idx = builtin.to[i64](obj_handle.slot_index())
-            if idx >= 0 && idx < 4 {
-                st.slot_drop_seq[idx] = st.seq_counter
-            }
-        })
+        }
         let _ = atomic_fetch_add_i64(drops_addr, 1)
         res_state.drop()
     }
@@ -251,19 +262,16 @@ fn dispatch_handoff_job(
     work_mgr: TaskMgr,
     move payload: HandoffPayload,
 ) -> bool {
-    // Exercise explicit two-phase reservation admission check & clean abort before direct spawn
-    // (direct SpawnPermit.spawn_with_permit lowering is not yet wired in Zero-KIR CBPIR).
-    let probe = work_mgr.try_spawn_permit[i64]() catch {
+    let permit = work_mgr.try_spawn_permit[i64]() catch {
         drop(move payload)
         return false
     }
-    drop(move probe)
-    let res = work_mgr.spawn(move || {
+    permit.spawn_with_permit(move || {
         let HandoffPayload { sp: move sp, job_tag, handoff_ch, lease: move handed } = move payload
         sp.send(job_tag)
         assert(handoff_ch.send(move handed).is_ok())
     })
-    return res.is_ok()
+    return true
 }
 
 fn new_wait_slot() -> i64 {
@@ -275,8 +283,8 @@ fn new_wait_slot() -> i64 {
             data: WaitSlotData {
                 identity: WaitIdentity { resource_gen: 0, wait_token: 0, in_flight_op_id: 0 },
                 state: WAIT_STATE_EMPTY,
-                backend_pending: 0,
-            },
+                backend_pending: 0
+            }
         })
     }
     return slot
@@ -309,14 +317,14 @@ fn try_acquire_stress_lease(
         // 3. Reserve child pool slot.
         let cslot = if use_a { st.pool_a.alloc_slot() } else { st.pool_b.alloc_slot() }
         if cslot == 0 {
-            assert(st.parent_pool.free_slot(ptok))
+            assert(unsafe { st.parent_pool.free_slot(ptok) })
             if use_a { st.ledger_a.uncharge(bytes) } else { st.ledger_b.uncharge(bytes) }
             return None
         }
         // 4. Insert into bounded ObjectPool (cap=3), verifying reuse timing if prior drop happened.
         let handle = st.obj_pool.try_insert(SlotRecord { job_id: job_id, generation_tag: job_id }) catch {
-            if use_a { assert(st.pool_a.free_slot(cslot)) } else { assert(st.pool_b.free_slot(cslot)) }
-            assert(st.parent_pool.free_slot(ptok))
+            if use_a { assert(unsafe { st.pool_a.free_slot(cslot) }) } else { assert(unsafe { st.pool_b.free_slot(cslot) }) }
+            assert(unsafe { st.parent_pool.free_slot(ptok) })
             if use_a { st.ledger_a.uncharge(bytes) } else { st.ledger_b.uncharge(bytes) }
             return None
         }
@@ -343,7 +351,7 @@ fn try_acquire_stress_lease(
                 res_state: move res_clone,
                 drops_addr: drops_addr,
                 double_drops_addr: double_drops_addr,
-                dropped_flag: false,
+                dropped_flag: false
             })
         },
         None => {
@@ -380,7 +388,7 @@ fn test_combined_handoff_reuse_obs_overflow_and_budget_exhaustion() {
         slot_access_seq: [0, 0, 0, 0],
         slot_drop_seq: [0, 0, 0, 0],
         reused_after_drop_ok: 0,
-        stale_handle_checks: 0,
+        stale_handle_checks: 0
     })
 
     // OBS tiny ring (cap=4, KeepNewest -> guaranteed overflow) + multi-sink IsolatedObsHub.
@@ -580,6 +588,12 @@ fn test_combined_handoff_reuse_obs_overflow_and_budget_exhaustion() {
                 if !hold_released && live_budget_rejections >= 2 {
                     hold_released = true
                     hold_release_comp.complete()
+                    // A yield alone can let the producer exhaust every attempt
+                    // before the consumer returns any of the three held slots.
+                    while atomic_load_i64(c_dropped, .Acquire) == 0 {
+                        assert(!overall_deadline.expired())
+                        unsafe { kova_carrier_yield_once() }
+                    }
                 }
                 // Yield cooperatively so consumer drains a slot before next wave.
                 unsafe { kova_carrier_yield_once() }
@@ -609,7 +623,7 @@ fn test_combined_handoff_reuse_obs_overflow_and_budget_exhaustion() {
                             sp: move send_permit,
                             job_tag: job,
                             handoff_ch: handoff_ch,
-                            lease: move shared_lease,
+                            lease: move shared_lease
                         }
                         if dispatch_handoff_job(work_mgr, move payload) {
                             admitted_jobs += 1
@@ -630,11 +644,17 @@ fn test_combined_handoff_reuse_obs_overflow_and_budget_exhaustion() {
     }
 
     // Drain all in-flight stage1/stage2 work cleanly with explicit bounded deadline.
-    assert(work_mgr.drain_until(overall_deadline) == Ok(CleanupDrain.Drained))
+    assert(match work_mgr.drain_until(overall_deadline) {
+        Ok(CleanupDrain.Drained) => true,
+        _ => false,
+    })
     assert(work_mgr.destroy_checked().is_ok())
     handoff_ch.close()
     assert(consumer_done.wait_until(overall_deadline).is_ok())
-    assert(consumer_mgr.drain_until(overall_deadline) == Ok(CleanupDrain.Drained))
+    assert(match consumer_mgr.drain_until(overall_deadline) {
+        Ok(CleanupDrain.Drained) => true,
+        _ => false,
+    })
     assert(consumer_mgr.destroy_checked().is_ok())
     handoff_ch.destroy()
     handoff_gate.destroy()
@@ -728,7 +748,7 @@ fn test_late_last_lease_retention_vs_leak_and_reuse_pressure() {
         slot_access_seq: [0, 0, 0, 0],
         slot_drop_seq: [0, 0, 0, 0],
         reused_after_drop_ok: 0,
-        stale_handle_checks: 0,
+        stale_handle_checks: 0
     })
 
     let counters = __alloc_state(32)
@@ -813,7 +833,10 @@ fn test_late_last_lease_retention_vs_leak_and_reuse_pressure() {
 
     // Release the late last-lease and wait for full quiescence.
     release_late_lease.complete()
-    assert(lease_holder_mgr.drain_until(overall_deadline) == Ok(CleanupDrain.Drained))
+    assert(match lease_holder_mgr.drain_until(overall_deadline) {
+        Ok(CleanupDrain.Drained) => true,
+        _ => false,
+    })
     assert(lease_holder_mgr.destroy_checked().is_ok())
     assert_eq(atomic_load_i64(c_late_quiesced, .Acquire), builtin.to[i64](WAIT_IO_QUIESCED))
     assert_eq(atomic_load_i64(c_drops, .Acquire), 1)

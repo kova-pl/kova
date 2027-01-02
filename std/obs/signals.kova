@@ -1,0 +1,1321 @@
+//! RFC 0066: Minimal Manager Signal Surface.
+//!
+//! Pure Kova observation schema providing optional, externally registered
+//! signal descriptors, bounded snapshot collection, honest `Unknown` propagation,
+//! conserved debt verification (`D(t2) == D(t1) + G - R + A`), and honest
+//! stackless CPU attribution.
+//!
+//! Hard boundaries:
+//! - NO reverse control channel through `SignalRegistry`.
+//! - NO universal/intrusive `Manager` trait requirement.
+//! - NO I/O, cleanup, or admission side effects during collection.
+//! - Missing or unattributable observations NEVER become zero.
+//! - CPU consumption is NEVER inferred from wall-clock elapsed time.
+
+@experimental(reason: "RFC 0066 manager signal schema may evolve in 0.6.0")
+package std.obs.signals
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.mem.epoch_domain.{DomainPressure, EpochDomain}
+import std.task.{TaskMgr}
+
+const MAX_I64_U64: u64 = 9223372036854775807
+const MAX_U64: u64 = 18446744073709551615
+const BPS_SCALE: u64 = 10000
+
+/// Explicit reason why an observation is unknown rather than zero.
+@repr(.u8)
+pub enum UnknownReason {
+    Unsupported,
+    Unattributable,
+    Stale,
+    CounterReset,
+    Incomplete,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn unknown_reason_code(reason: UnknownReason) -> u8 {
+    return match reason {
+        UnknownReason.Unsupported => 1,
+        UnknownReason.Unattributable => 2,
+        UnknownReason.Stale => 3,
+        UnknownReason.CounterReset => 4,
+        UnknownReason.Incomplete => 5,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn unknown_reason_eq(a: UnknownReason, b: UnknownReason) -> bool {
+    return unknown_reason_code(a) == unknown_reason_code(b)
+}
+
+/// First-class observation wrapper preserving missing/uncertain evidence.
+pub enum Reading[T] {
+    Known(T),
+    Unknown(UnknownReason),
+}
+
+impl[T] Reading[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_known(self) -> bool {
+        return match self {
+            Reading.Known(_) => true,
+            Reading.Unknown(_) => false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_unknown(self) -> bool {
+        return match self {
+            Reading.Known(_) => false,
+            Reading.Unknown(_) => true,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn unknown_reason(self) -> Option[UnknownReason] {
+        return match self {
+            Reading.Known(_) => None,
+            Reading.Unknown(reason) => Some(reason),
+        }
+    }
+}
+
+/// Forward progress counters for a signal source within one generation.
+pub struct Progress {
+    pub completed: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+}
+
+/// Conserved or gauge debt observation for a single unit/domain class.
+pub struct Debt {
+    pub generated: u64,
+    pub retired: u64,
+    pub outstanding: u64,
+    pub oldest_age_ns: Reading[u64],
+}
+
+/// Owning domain category for a signal source.
+@repr(.u8)
+pub enum SignalDomain {
+    Task,
+    Arena,
+    Epoch,
+    Io,
+    DbPool,
+    Runtime,
+    Custom,
+}
+
+/// Unit tag preventing incompatible quantities from being summed.
+@repr(.u8)
+pub enum SignalUnit {
+    Unknown,
+    Items,
+    Requests,
+    Bytes,
+    Pages,
+    Nanoseconds,
+    Operations,
+    Tokens,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn signal_unit_code(unit: SignalUnit) -> u8 {
+    return match unit {
+        SignalUnit.Unknown => 0,
+        SignalUnit.Items => 1,
+        SignalUnit.Requests => 2,
+        SignalUnit.Bytes => 3,
+        SignalUnit.Pages => 4,
+        SignalUnit.Nanoseconds => 5,
+        SignalUnit.Operations => 6,
+        SignalUnit.Tokens => 7,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn signal_unit_eq(a: SignalUnit, b: SignalUnit) -> bool {
+    return signal_unit_code(a) == signal_unit_code(b)
+}
+
+/// Declared aggregation semantics for a signal source.
+@repr(.u8)
+pub enum AggregationKind {
+    Gauge,
+    MonotonicCounter,
+    ConservedDebt,
+    NonSummable,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn aggregation_code(kind: AggregationKind) -> u8 {
+    return match kind {
+        AggregationKind.Gauge => 0,
+        AggregationKind.MonotonicCounter => 1,
+        AggregationKind.ConservedDebt => 2,
+        AggregationKind.NonSummable => 3,
+    }
+}
+
+/// Active resource constraint category limiting a manager.
+@repr(.u8)
+pub enum ConstraintKind {
+    Unknown,
+    None,
+    Cpu,
+    Memory,
+    Queue,
+    Downstream,
+    Storage,
+    Debt,
+    Deadline,
+    ExecutorSaturation,
+    PinnedEpoch,
+    SubmissionCapacity,
+    ConnectionPool,
+    External,
+    Admission,
+}
+
+/// Observed state of a manager's limiting constraint.
+@repr(.u8)
+pub enum ConstraintState {
+    Clear,
+    SoftLimit,
+    HardLimit,
+    Saturated,
+    Stalled,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn constraint_state_code(state: ConstraintState) -> u8 {
+    return match state {
+        ConstraintState.Clear => 0,
+        ConstraintState.SoftLimit => 1,
+        ConstraintState.HardLimit => 2,
+        ConstraintState.Saturated => 3,
+        ConstraintState.Stalled => 4,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_constraint_saturated(state: ConstraintState) -> bool {
+    return match state {
+        ConstraintState.HardLimit => true,
+        ConstraintState.Saturated => true,
+        ConstraintState.Stalled => true,
+        _ => false,
+    }
+}
+
+/// Limiting constraint pairing category with explicit observation uncertainty.
+pub struct Constraint {
+    pub kind: ConstraintKind,
+    pub state: Reading[ConstraintState],
+}
+
+/// Explicit CPU ownership domain for stackless/virtual-thread execution.
+pub enum CpuOwner {
+    TaskPoll(u64),
+    RuntimeCleanup,
+    SharedWorker,
+    Unknown,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_task_poll_owner(owner: CpuOwner) -> bool {
+    return match owner {
+        CpuOwner.TaskPoll(_) => true,
+        _ => false,
+    }
+}
+
+/// Honest CPU accounting separating attributed vs unattributed CPU time.
+/// Never synthesizes CPU time from wall-clock elapsed poll duration.
+pub struct CpuAccounting {
+    pub owner: CpuOwner,
+    pub measured_total_ns: Reading[u64],
+    pub attributed_ns: u64,
+    pub unattributed_ns: Reading[u64],
+    pub coverage_bps: Reading[u32],
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn compute_coverage_bps(attributed_ns: u64, total_ns: u64) -> Reading[u32] {
+    if total_ns == 0 {
+        return Reading.Unknown(UnknownReason.Unattributable)
+    }
+    if attributed_ns > total_ns {
+        return Reading.Unknown(UnknownReason.Incomplete)
+    }
+    // Avoid u64 multiplication overflow without widening dependencies.
+    let q = attributed_ns / total_ns
+    let rem = attributed_ns % total_ns
+    let mut bps: u64 = q * BPS_SCALE
+    if rem <= MAX_U64 / BPS_SCALE {
+        bps = bps + (rem * BPS_SCALE) / total_ns
+    } else {
+        // Safe proportional fallback when total_ns > ~1.8e15 ns (~21 days).
+        let scaled_total = total_ns / BPS_SCALE
+        if scaled_total > 0 {
+            let extra = rem / scaled_total
+            bps = bps + if extra > BPS_SCALE { BPS_SCALE } else { extra }
+        }
+    }
+    if bps > BPS_SCALE {
+        bps = BPS_SCALE
+    }
+    return Reading.Known(builtin.lossy_to[u32](bps))
+}
+
+impl CpuAccounting {
+    /// Construct honest accounting from an actual thread/process CPU measurement.
+    /// When `owner` is `CpuOwner.Unknown`, attributed CPU is forced to 0 and the
+    /// entire measured total is recorded as `unattributed_ns` (coverage = 0 bps).
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_measured(owner: CpuOwner, total_ns: u64, attributed_ns: u64) -> CpuAccounting {
+        match owner {
+            CpuOwner.Unknown => {
+                return CpuAccounting {
+                    owner: CpuOwner.Unknown,
+                    measured_total_ns: Reading.Known(total_ns),
+                    attributed_ns: 0,
+                    unattributed_ns: Reading.Known(total_ns),
+                    coverage_bps: if total_ns == 0 {
+                        Reading.Unknown(UnknownReason.Unattributable)
+                    } else {
+                        Reading.Known(0)
+                    },
+                }
+            },
+            _ => {
+                if attributed_ns > total_ns {
+                    return CpuAccounting {
+                        owner: owner,
+                        measured_total_ns: Reading.Known(total_ns),
+                        attributed_ns: attributed_ns,
+                        unattributed_ns: Reading.Unknown(UnknownReason.Incomplete),
+                        coverage_bps: Reading.Unknown(UnknownReason.Incomplete),
+                    }
+                }
+                return CpuAccounting {
+                    owner: owner,
+                    measured_total_ns: Reading.Known(total_ns),
+                    attributed_ns: attributed_ns,
+                    unattributed_ns: Reading.Known(total_ns - attributed_ns),
+                    coverage_bps: compute_coverage_bps(attributed_ns, total_ns),
+                }
+            },
+        }
+    }
+
+    /// Wall-clock poll elapsed time cannot be converted into CPU time.
+    /// Always reports CPU measurement, unattributed CPU, and coverage as `Unknown`.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_wall_clock_only(owner: CpuOwner) -> CpuAccounting {
+        return CpuAccounting {
+            owner: owner,
+            measured_total_ns: Reading.Unknown(UnknownReason.Unsupported),
+            attributed_ns: 0,
+            unattributed_ns: Reading.Unknown(UnknownReason.Unsupported),
+            coverage_bps: Reading.Unknown(UnknownReason.Unsupported),
+        }
+    }
+
+    /// Mixed or inseparable worker interval where total CPU is measured but
+    /// ownership cannot be attributed to any single task or cleanup boundary.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn unattributable(measured_total_ns: u64) -> CpuAccounting {
+        return CpuAccounting.from_measured(CpuOwner.Unknown, measured_total_ns, 0)
+    }
+
+    /// Verify `CPU_total == CPU_attributed + CPU_unattributed` when both are known.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_conserved(self) -> Reading[bool] {
+        return match self.measured_total_ns {
+            Reading.Unknown(reason) => Reading.Unknown(reason),
+            Reading.Known(total) => match self.unattributed_ns {
+                Reading.Unknown(reason) => Reading.Unknown(reason),
+                Reading.Known(unattr) => {
+                    if self.attributed_ns > total {
+                        Reading.Known(false)
+                    } else {
+                        Reading.Known(total - self.attributed_ns == unattr)
+                    }
+                },
+            },
+        }
+    }
+
+    /// Per-task CPU control requires a `TaskPoll` owner and sufficient coverage.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn sufficient_for_per_task_control(self, min_coverage_bps: u32) -> bool {
+        if !is_task_poll_owner(self.owner) {
+            return false
+        }
+        return match self.coverage_bps {
+            Reading.Known(bps) => bps >= min_coverage_bps,
+            Reading.Unknown(_) => false,
+        }
+    }
+}
+
+/// Stable metadata describing one registered signal source.
+pub struct SignalDescriptor {
+    pub source_id: u64,
+    pub name: String,
+    pub domain: SignalDomain,
+    pub debt_unit: SignalUnit,
+    pub progress_unit: SignalUnit,
+    pub generation: u64,
+    pub max_age_ns: u64,
+    pub aggregation: AggregationKind,
+    pub required: bool,
+}
+
+/// Immutable observation snapshot produced for one signal source.
+pub struct ManagerSignals {
+    pub generation: u64,
+    pub revision: u64,
+    pub timestamp_ns: u64,
+    pub progress: Reading[Progress],
+    pub debt: Reading[Debt],
+    pub constraint: Reading[Constraint],
+    pub cpu_ns: Reading[u64],
+    pub cpu: Reading[CpuAccounting],
+}
+
+impl ManagerSignals {
+    /// Honest unknown snapshot carrying no fabricated zeroes.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn unknown(generation: u64, revision: u64, timestamp_ns: u64, reason: UnknownReason) -> ManagerSignals {
+        return ManagerSignals {
+            generation: generation,
+            revision: revision,
+            timestamp_ns: timestamp_ns,
+            progress: Reading.Unknown(reason),
+            debt: Reading.Unknown(reason),
+            constraint: Reading.Unknown(reason),
+            cpu_ns: Reading.Unknown(reason),
+            cpu: Reading.Unknown(reason),
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_fresh(self, now_ns: u64, max_age_ns: u64) -> bool {
+        if self.timestamp_ns > now_ns {
+            return false
+        }
+        if max_age_ns == 0 {
+            return true
+        }
+        return (now_ns - self.timestamp_ns) <= max_age_ns
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_saturated(self) -> bool {
+        return match self.constraint {
+            Reading.Known(c) => match c.state {
+                Reading.Known(st) => is_constraint_saturated(st),
+                Reading.Unknown(_) => false,
+            },
+            Reading.Unknown(_) => false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn has_unknown_debt(self) -> bool {
+        return self.debt.is_unknown()
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn has_unknown_cpu(self) -> bool {
+        return self.cpu_ns.is_unknown() || self.cpu.is_unknown()
+    }
+}
+
+/// Outcome of checking debt conservation `D(t2) == D(t1) + G - R + A`.
+pub struct ConservationCheck {
+    pub verdict: Reading[bool],
+    pub expected_outstanding: Reading[u64],
+    pub actual_outstanding: Reading[u64],
+    pub discrepancy: i64,
+    pub reconciliation_adjustment: i64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn u64_to_i64_checked(v: u64) -> Option[i64] {
+    if v > MAX_I64_U64 {
+        return None
+    }
+    return Some(builtin.lossy_to[i64](v))
+}
+
+/// Validate the exact conservation invariant for a single debt class within one
+/// counter generation:
+///   D(t2) == D(t1) + (G(t2) - G(t1)) - (R(t2) - R(t1)) + A(t1, t2)
+///
+/// Counter resets, generation changes, non-monotonic cumulative counters, or
+/// arithmetic overflow return `Reading.Unknown(...)` instead of passing silently.
+@pure
+@no_alloc
+@no_suspend
+pub fn validate_debt_conservation(
+    prev: Debt,
+    curr: Debt,
+    prev_gen: u64,
+    curr_gen: u64,
+    adjustment: i64,
+) -> ConservationCheck {
+    if prev_gen == 0 || curr_gen == 0 || prev_gen != curr_gen {
+        return ConservationCheck {
+            verdict: Reading.Unknown(UnknownReason.CounterReset),
+            expected_outstanding: Reading.Unknown(UnknownReason.CounterReset),
+            actual_outstanding: Reading.Known(curr.outstanding),
+            discrepancy: 0,
+            reconciliation_adjustment: adjustment,
+        }
+    }
+    if curr.generated < prev.generated || curr.retired < prev.retired {
+        return ConservationCheck {
+            verdict: Reading.Unknown(UnknownReason.CounterReset),
+            expected_outstanding: Reading.Unknown(UnknownReason.CounterReset),
+            actual_outstanding: Reading.Known(curr.outstanding),
+            discrepancy: 0,
+            reconciliation_adjustment: adjustment,
+        }
+    }
+    let delta_g = curr.generated - prev.generated
+    let delta_r = curr.retired - prev.retired
+    let Some(d1) = u64_to_i64_checked(prev.outstanding) else {
+        return ConservationCheck {
+            verdict: Reading.Unknown(UnknownReason.Incomplete),
+            expected_outstanding: Reading.Unknown(UnknownReason.Incomplete),
+            actual_outstanding: Reading.Known(curr.outstanding),
+            discrepancy: 0,
+            reconciliation_adjustment: adjustment,
+        }
+    }
+    let Some(dg) = u64_to_i64_checked(delta_g) else {
+        return ConservationCheck {
+            verdict: Reading.Unknown(UnknownReason.Incomplete),
+            expected_outstanding: Reading.Unknown(UnknownReason.Incomplete),
+            actual_outstanding: Reading.Known(curr.outstanding),
+            discrepancy: 0,
+            reconciliation_adjustment: adjustment,
+        }
+    }
+    let Some(dr) = u64_to_i64_checked(delta_r) else {
+        return ConservationCheck {
+            verdict: Reading.Unknown(UnknownReason.Incomplete),
+            expected_outstanding: Reading.Unknown(UnknownReason.Incomplete),
+            actual_outstanding: Reading.Known(curr.outstanding),
+            discrepancy: 0,
+            reconciliation_adjustment: adjustment,
+        }
+    }
+    let Some(d2) = u64_to_i64_checked(curr.outstanding) else {
+        return ConservationCheck {
+            verdict: Reading.Unknown(UnknownReason.Incomplete),
+            expected_outstanding: Reading.Unknown(UnknownReason.Incomplete),
+            actual_outstanding: Reading.Known(curr.outstanding),
+            discrepancy: 0,
+            reconciliation_adjustment: adjustment,
+        }
+    }
+    let Some(with_g) = d1.checked_add(dg) else {
+        return ConservationCheck {
+            verdict: Reading.Unknown(UnknownReason.Incomplete),
+            expected_outstanding: Reading.Unknown(UnknownReason.Incomplete),
+            actual_outstanding: Reading.Known(curr.outstanding),
+            discrepancy: 0,
+            reconciliation_adjustment: adjustment,
+        }
+    }
+    let Some(with_r) = with_g.checked_sub(dr) else {
+        return ConservationCheck {
+            verdict: Reading.Unknown(UnknownReason.Incomplete),
+            expected_outstanding: Reading.Unknown(UnknownReason.Incomplete),
+            actual_outstanding: Reading.Known(curr.outstanding),
+            discrepancy: 0,
+            reconciliation_adjustment: adjustment,
+        }
+    }
+    let Some(expected) = with_r.checked_add(adjustment) else {
+        return ConservationCheck {
+            verdict: Reading.Unknown(UnknownReason.Incomplete),
+            expected_outstanding: Reading.Unknown(UnknownReason.Incomplete),
+            actual_outstanding: Reading.Known(curr.outstanding),
+            discrepancy: 0,
+            reconciliation_adjustment: adjustment,
+        }
+    }
+    if expected < 0 {
+        return ConservationCheck {
+            verdict: Reading.Known(false),
+            expected_outstanding: Reading.Unknown(UnknownReason.Incomplete),
+            actual_outstanding: Reading.Known(curr.outstanding),
+            discrepancy: d2.saturating_sub(expected),
+            reconciliation_adjustment: adjustment,
+        }
+    }
+    let diff = d2.saturating_sub(expected)
+    return ConservationCheck {
+        verdict: Reading.Known(expected == d2),
+        expected_outstanding: Reading.Known(builtin.lossy_to[u64](expected)),
+        actual_outstanding: Reading.Known(curr.outstanding),
+        discrepancy: diff,
+        reconciliation_adjustment: adjustment,
+    }
+}
+
+/// Validate debt conservation across two `ManagerSignals` snapshots, propagating
+/// `Unknown` without ever forging zeroes.
+@pure
+@no_alloc
+@no_suspend
+pub fn validate_signal_conservation(
+    prev: ManagerSignals,
+    curr: ManagerSignals,
+    adjustment: i64,
+) -> ConservationCheck {
+    return match prev.debt {
+        Reading.Unknown(reason) => ConservationCheck {
+            verdict: Reading.Unknown(reason),
+            expected_outstanding: Reading.Unknown(reason),
+            actual_outstanding: match curr.debt {
+                Reading.Known(d) => Reading.Known(d.outstanding),
+                Reading.Unknown(r) => Reading.Unknown(r),
+            },
+            discrepancy: 0,
+            reconciliation_adjustment: adjustment,
+        },
+        Reading.Known(d_prev) => match curr.debt {
+            Reading.Unknown(reason) => ConservationCheck {
+                verdict: Reading.Unknown(reason),
+                expected_outstanding: Reading.Unknown(reason),
+                actual_outstanding: Reading.Unknown(reason),
+                discrepancy: 0,
+                reconciliation_adjustment: adjustment,
+            },
+            Reading.Known(d_curr) => validate_debt_conservation(
+                d_prev, d_curr, prev.generation, curr.generation, adjustment,
+            ),
+        },
+    }
+}
+
+/// Sum two debt readings only if their declared units match and are known.
+@pure
+@no_alloc
+@no_suspend
+pub fn sum_compatible_debt(
+    desc_a: SignalDescriptor,
+    a: Reading[u64],
+    desc_b: SignalDescriptor,
+    b: Reading[u64],
+) -> Reading[u64] {
+    if signal_unit_eq(desc_a.debt_unit, SignalUnit.Unknown) ||
+        signal_unit_eq(desc_b.debt_unit, SignalUnit.Unknown) ||
+        !signal_unit_eq(desc_a.debt_unit, desc_b.debt_unit)
+    {
+        return Reading.Unknown(UnknownReason.Unattributable)
+    }
+    return match a {
+        Reading.Unknown(reason) => Reading.Unknown(reason),
+        Reading.Known(va) => match b {
+            Reading.Unknown(reason) => Reading.Unknown(reason),
+            Reading.Known(vb) => {
+                if va > MAX_U64 - vb {
+                    Reading.Unknown(UnknownReason.Incomplete)
+                } else {
+                    Reading.Known(va + vb)
+                }
+            },
+        },
+    }
+}
+
+/// One registered signal entry with latest and immediately preceding samples.
+pub struct SignalEntry {
+    pub descriptor: SignalDescriptor,
+    pub has_latest: bool,
+    pub latest: ManagerSignals,
+    pub has_previous: bool,
+    pub previous: ManagerSignals,
+}
+
+/// Immutable point-in-time snapshot exported by `SignalRegistry`.
+pub struct RegistrySnapshot {
+    pub captured_ns: u64,
+    pub dropped_registrations: u64,
+    pub entries: Vec[SignalEntry],
+}
+
+impl RegistrySnapshot {
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn find(self, source_id: u64) -> Option[SignalEntry] {
+        let entries = self.entries.as_slice()
+        for i in 0..entries.len() {
+            if entries[i].descriptor.source_id == source_id {
+                return Some(entries[i])
+            }
+        }
+        return None
+    }
+
+    pub fn any_saturated(self) -> bool {
+        let entries = self.entries.as_slice()
+        for i in 0..entries.len() {
+            if entries[i].has_latest && entries[i].latest.is_saturated() {
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn required_unknown_count(self, now_ns: u64) -> i64 {
+        let entries = self.entries.as_slice()
+        let mut count: i64 = 0
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if !e.descriptor.required {
+                continue
+            }
+            if !e.has_latest ||
+                !e.latest.is_fresh(now_ns, e.descriptor.max_age_ns) ||
+                e.latest.debt.is_unknown()
+            {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    /// Honestly sum outstanding debt for one unit across all matching sources.
+    /// Returns `Unknown` if no matching source exists or any matching source is
+    /// missing, stale, or unknown — never zero-forges.
+    pub fn sum_debt_for_unit(self, unit: SignalUnit, now_ns: u64) -> Reading[u64] {
+        if signal_unit_eq(unit, SignalUnit.Unknown) {
+            return Reading.Unknown(UnknownReason.Unattributable)
+        }
+        let entries = self.entries.as_slice()
+        let mut total: u64 = 0
+        let mut matched: i64 = 0
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if !signal_unit_eq(e.descriptor.debt_unit, unit) {
+                continue
+            }
+            if aggregation_code(e.descriptor.aggregation) == aggregation_code(AggregationKind.NonSummable) {
+                continue
+            }
+            matched += 1
+            if !e.has_latest {
+                return Reading.Unknown(UnknownReason.Incomplete)
+            }
+            if !e.latest.is_fresh(now_ns, e.descriptor.max_age_ns) {
+                return Reading.Unknown(UnknownReason.Stale)
+            }
+            match e.latest.debt {
+                Reading.Unknown(reason) => { return Reading.Unknown(reason) },
+                Reading.Known(d) => {
+                    if total > MAX_U64 - d.outstanding {
+                        return Reading.Unknown(UnknownReason.Incomplete)
+                    }
+                    total += d.outstanding
+                },
+            }
+        }
+        if matched == 0 {
+            return Reading.Unknown(UnknownReason.Unsupported)
+        }
+        return Reading.Known(total)
+    }
+}
+
+/// Errors returned by `SignalRegistry` registration or recording operations.
+@repr(.u8)
+pub enum RegistryErr {
+    CapacityFull,
+    DuplicateSource,
+    InvalidGeneration,
+    NonMonotonicTimestamp,
+    UnknownSource,
+}
+
+/// Bounded, read-only-exporting registry of external manager signal sources.
+/// Has NO reverse control channel into any manager and performs NO I/O or admission.
+pub struct SignalRegistry {
+    max_sources: i64,
+    entries: Vec[SignalEntry],
+    dropped_registrations: u64,
+}
+
+impl SignalRegistry {
+    pub fn new(max_sources: i64) -> SignalRegistry {
+        let cap = if max_sources > 0 { max_sources } else { 1 }
+        return SignalRegistry {
+            max_sources: cap,
+            entries: Vec[SignalEntry].with_capacity(cap),
+            dropped_registrations: 0,
+        }
+    }
+
+    pub fn capacity(self) -> i64 {
+        return self.max_sources
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn dropped_registrations(self) -> u64 {
+        return self.dropped_registrations
+    }
+
+    pub fn register(mut self, descriptor: SignalDescriptor) -> Result[void, RegistryErr] {
+        if descriptor.generation == 0 {
+            return Err(RegistryErr.InvalidGeneration)
+        }
+        let entries = self.entries.as_slice()
+        for i in 0..entries.len() {
+            if entries[i].descriptor.source_id == descriptor.source_id {
+                return Err(RegistryErr.DuplicateSource)
+            }
+        }
+        if self.entries.len() >= self.max_sources {
+            self.dropped_registrations = self.dropped_registrations.wrapping_add(1)
+            return Err(RegistryErr.CapacityFull)
+        }
+        let empty = ManagerSignals.unknown(descriptor.generation, 0, 0, UnknownReason.Incomplete)
+        self.entries.push(SignalEntry {
+            descriptor: descriptor,
+            has_latest: false,
+            latest: empty,
+            has_previous: false,
+            previous: empty,
+        })
+        return Ok(void)
+    }
+
+    pub fn record(mut self, source_id: u64, sample: ManagerSignals) -> Result[void, RegistryErr] {
+        if sample.generation == 0 {
+            return Err(RegistryErr.InvalidGeneration)
+        }
+        let entries = self.entries.as_mut_slice()
+        for i in 0..entries.len() {
+            if entries[i].descriptor.source_id != source_id {
+                continue
+            }
+            if entries[i].has_latest {
+                let prev = entries[i].latest
+                if sample.generation == prev.generation {
+                    if sample.timestamp_ns < prev.timestamp_ns {
+                        return Err(RegistryErr.NonMonotonicTimestamp)
+                    }
+                    entries[i].previous = prev
+                    entries[i].has_previous = true
+                } else {
+                    // Counter generation changed: update descriptor generation and
+                    // keep previous intact so conservation checks report CounterReset
+                    // if called across the boundary, or clear when caller resets.
+                    entries[i].previous = prev
+                    entries[i].has_previous = true
+                    entries[i].descriptor.generation = sample.generation
+                }
+            } else {
+                entries[i].descriptor.generation = sample.generation
+            }
+            entries[i].latest = sample
+            entries[i].has_latest = true
+            return Ok(void)
+        }
+        return Err(RegistryErr.UnknownSource)
+    }
+
+    pub fn record_unknown(
+        mut self,
+        source_id: u64,
+        generation: u64,
+        revision: u64,
+        timestamp_ns: u64,
+        reason: UnknownReason,
+    ) -> Result[void, RegistryErr] {
+        return self.record(source_id, ManagerSignals.unknown(generation, revision, timestamp_ns, reason))
+    }
+
+    pub fn get(self, source_id: u64) -> Option[SignalEntry] {
+        let entries = self.entries.as_slice()
+        for i in 0..entries.len() {
+            if entries[i].descriptor.source_id == source_id {
+                return Some(entries[i])
+            }
+        }
+        return None
+    }
+
+    /// Check debt conservation between the previous and latest samples for `source_id`.
+    pub fn check_conservation(self, source_id: u64, adjustment: i64) -> ConservationCheck {
+        let Some(entry) = self.get(source_id) else {
+            return ConservationCheck {
+                verdict: Reading.Unknown(UnknownReason.Unsupported),
+                expected_outstanding: Reading.Unknown(UnknownReason.Unsupported),
+                actual_outstanding: Reading.Unknown(UnknownReason.Unsupported),
+                discrepancy: 0,
+                reconciliation_adjustment: adjustment,
+            }
+        }
+        if !entry.has_latest || !entry.has_previous {
+            return ConservationCheck {
+                verdict: Reading.Unknown(UnknownReason.Incomplete),
+                expected_outstanding: Reading.Unknown(UnknownReason.Incomplete),
+                actual_outstanding: if entry.has_latest {
+                    match entry.latest.debt {
+                        Reading.Known(d) => Reading.Known(d.outstanding),
+                        Reading.Unknown(r) => Reading.Unknown(r),
+                    }
+                } else {
+                    Reading.Unknown(UnknownReason.Incomplete)
+                },
+                discrepancy: 0,
+                reconciliation_adjustment: adjustment,
+            }
+        }
+        return validate_signal_conservation(entry.previous, entry.latest, adjustment)
+    }
+
+    /// Produce an immutable point-in-time snapshot without mutating any manager.
+    /// Allocates backing storage for the returned `Vec`. On hot or allocation-free
+    /// paths, prefer `snapshot_into` or `copy_entries_into`.
+    pub fn snapshot(self, captured_ns: u64) -> RegistrySnapshot {
+        let src = self.entries.as_slice()
+        let mut copy = Vec[SignalEntry].with_capacity(src.len())
+        for i in 0..src.len() {
+            copy.push(src[i])
+        }
+        return RegistrySnapshot {
+            captured_ns: captured_ns,
+            dropped_registrations: self.dropped_registrations,
+            entries: move copy,
+        }
+    }
+
+    /// Allocation-free snapshot into a caller-preallocated `Vec[SignalEntry]`.
+    /// Returns `Err(RegistryErr.CapacityFull)` without modifying `out` or
+    /// allocating if `out.capacity() < self.len()`.
+    pub fn snapshot_into(self, mut out: Vec[SignalEntry]) -> Result[i64, RegistryErr] {
+        let src = self.entries.as_slice()
+        if out.capacity() < src.len() {
+            return Err(RegistryErr.CapacityFull)
+        }
+        out.clear()
+        for i in 0..src.len() {
+            out.push(src[i])
+        }
+        return Ok(src.len())
+    }
+
+    /// Allocation-free snapshot into a caller-owned mutable slice buffer.
+    /// Returns `Err(RegistryErr.CapacityFull)` if `out.len() < self.len()`.
+    pub fn copy_entries_into(self, mut out: []mut SignalEntry) -> Result[i64, RegistryErr] {
+        let src = self.entries.as_slice()
+        if out.len() < src.len() {
+            return Err(RegistryErr.CapacityFull)
+        }
+        for i in 0..src.len() {
+            out[i] = src[i]
+        }
+        return Ok(src.len())
+    }
+}
+
+// ============================================================================
+// Optional Non-Intrusive Manager Snapshot Adapters (Zero Runtime Side Effects)
+// ============================================================================
+
+/// Exact C ABI mirror of `runtime/coro/stackless.kova::SlPressureSnapshot`
+/// and `runtime/sched/manager.kova::SlPressureSnapshot`.
+/// Kept in `std.obs.signals` so `std` has zero import dependency on `rt.coro`.
+@repr(.c)
+pub struct SlPressureSnapshot {
+    pub active: i64,
+    pub limit: i64,
+    pub ready_depth: i64,
+    pub parked_depth: i64,
+    pub destroying_depth: i64,
+    pub frame_bytes_live: i64,
+    pub rejected_hard_cap: i64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn clamp_nonneg_u64(v: i64) -> u64 {
+    return if v > 0 { builtin.lossy_to[u64](v) } else { 0 }
+}
+
+/// Non-intrusive adapter over `SlPressureSnapshot`.
+/// Derives current saturation exclusively from live pressure gauges (`active`
+/// vs `limit`, `ready_depth`, `destroying_depth`) — NEVER from cumulative
+/// `rejected_hard_cap`, which would latch saturation permanently after one
+/// historical rejection. Leaves cumulative `generated`/`retired` unknown unless
+/// supplied by a counter ledger, and never fabricates CPU time.
+@pure
+@no_alloc
+@no_suspend
+pub fn adapt_sl_pressure(
+    snap: SlPressureSnapshot,
+    generation: u64,
+    revision: u64,
+    timestamp_ns: u64,
+    completed: u64,
+) -> ManagerSignals {
+    let rejected = clamp_nonneg_u64(snap.rejected_hard_cap)
+    let state: ConstraintState = if snap.limit > 0 && snap.active >= snap.limit {
+        ConstraintState.Saturated
+    } else if snap.ready_depth > 0 || snap.destroying_depth > 0 {
+        ConstraintState.SoftLimit
+    } else {
+        ConstraintState.Clear
+    }
+    return ManagerSignals {
+        generation: generation,
+        revision: revision,
+        timestamp_ns: timestamp_ns,
+        progress: Reading.Known(Progress {
+            completed: completed,
+            failed: rejected,
+            cancelled: 0,
+        }),
+        debt: Reading.Unknown(UnknownReason.Incomplete),
+        constraint: Reading.Known(Constraint {
+            kind: ConstraintKind.ExecutorSaturation,
+            state: Reading.Known(state),
+        }),
+        cpu_ns: Reading.Unknown(UnknownReason.Unsupported),
+        cpu: Reading.Known(CpuAccounting.from_wall_clock_only(CpuOwner.SharedWorker)),
+    }
+}
+
+/// Generation-aware `SlPressureSnapshot` adapter reporting interval saturation
+/// when cumulative `rejected_hard_cap` increases since `prev_rejected`, and
+/// `Unknown(CounterReset)` if the cumulative counter decreases.
+@pure
+@no_alloc
+@no_suspend
+pub fn adapt_sl_pressure_with_prev_rejections(
+    snap: SlPressureSnapshot,
+    prev_rejected: u64,
+    generation: u64,
+    revision: u64,
+    timestamp_ns: u64,
+    completed: u64,
+) -> ManagerSignals {
+    let mut sig = adapt_sl_pressure(snap, generation, revision, timestamp_ns, completed)
+    let rejected = clamp_nonneg_u64(snap.rejected_hard_cap)
+    if rejected < prev_rejected {
+        sig.constraint = Reading.Known(Constraint {
+            kind: ConstraintKind.ExecutorSaturation,
+            state: Reading.Unknown(UnknownReason.CounterReset),
+        })
+    } else if rejected > prev_rejected {
+        sig.constraint = Reading.Known(Constraint {
+            kind: ConstraintKind.ExecutorSaturation,
+            state: Reading.Known(ConstraintState.Saturated),
+        })
+    }
+    return sig
+}
+
+/// Non-intrusive adapter over `SlPressureSnapshot` with caller-supplied
+/// monotonic `generated` and `retired` counters for conserved debt tracking.
+@pure
+@no_alloc
+@no_suspend
+pub fn adapt_sl_pressure_debt(
+    snap: SlPressureSnapshot,
+    generated: u64,
+    retired: u64,
+    generation: u64,
+    revision: u64,
+    timestamp_ns: u64,
+) -> ManagerSignals {
+    let mut sig = adapt_sl_pressure(snap, generation, revision, timestamp_ns, retired)
+    let ready = clamp_nonneg_u64(snap.ready_depth)
+    let destroying = clamp_nonneg_u64(snap.destroying_depth)
+    let outstanding = if ready > MAX_U64 - destroying { MAX_U64 } else { ready + destroying }
+    sig.debt = Reading.Known(Debt {
+        generated: generated,
+        retired: retired,
+        outstanding: outstanding,
+        oldest_age_ns: Reading.Unknown(UnknownReason.Unsupported),
+    })
+    return sig
+}
+
+/// Non-intrusive adapter over `TaskMgr` public read-only counters.
+/// Because `spawned()`, `completed()`, and `active()` sample the manager
+/// independently and can tear across concurrent spawns, conserved `debt` is
+/// honestly reported as `Unknown(Unattributable)`. Use
+/// `adapt_task_stats_snapshot` when holding a single coherent snapshot.
+pub fn adapt_task_mgr(
+    mgr: TaskMgr,
+    generation: u64,
+    revision: u64,
+    timestamp_ns: u64,
+) -> ManagerSignals {
+    let completed = clamp_nonneg_u64(mgr.completed())
+    return ManagerSignals {
+        generation: generation,
+        revision: revision,
+        timestamp_ns: timestamp_ns,
+        progress: Reading.Known(Progress {
+            completed: completed,
+            failed: 0,
+            cancelled: 0,
+        }),
+        debt: Reading.Unknown(UnknownReason.Unattributable),
+        constraint: Reading.Known(Constraint {
+            kind: ConstraintKind.ExecutorSaturation,
+            state: Reading.Unknown(UnknownReason.Unsupported),
+        }),
+        cpu_ns: Reading.Unknown(UnknownReason.Unsupported),
+        cpu: Reading.Known(CpuAccounting.from_wall_clock_only(CpuOwner.SharedWorker)),
+    }
+}
+
+/// Coherent `TaskMgr` snapshot adapter for callers supplying counts read from
+/// a single atomic `manager_stats()` snapshot. Rejects torn snapshots where
+/// `spawned != completed + active` as `Unknown(Incomplete)`.
+@pure
+@no_alloc
+@no_suspend
+pub fn adapt_task_stats_snapshot(
+    spawned: u64,
+    completed: u64,
+    active: u64,
+    max_tasks: u64,
+    generation: u64,
+    revision: u64,
+    timestamp_ns: u64,
+) -> ManagerSignals {
+    let coherent = completed <= spawned && active == (spawned - completed)
+    let debt_reading: Reading[Debt] = if coherent {
+        Reading.Known(Debt {
+            generated: spawned,
+            retired: completed,
+            outstanding: active,
+            oldest_age_ns: Reading.Unknown(UnknownReason.Unsupported),
+        })
+    } else {
+        Reading.Unknown(UnknownReason.Incomplete)
+    }
+    let cstate: Reading[ConstraintState] = if max_tasks == 0 {
+        Reading.Unknown(UnknownReason.Unsupported)
+    } else if active >= max_tasks {
+        Reading.Known(ConstraintState.Saturated)
+    } else {
+        Reading.Known(ConstraintState.Clear)
+    }
+    return ManagerSignals {
+        generation: generation,
+        revision: revision,
+        timestamp_ns: timestamp_ns,
+        progress: Reading.Known(Progress {
+            completed: completed,
+            failed: 0,
+            cancelled: 0,
+        }),
+        debt: debt_reading,
+        constraint: Reading.Known(Constraint {
+            kind: ConstraintKind.ExecutorSaturation,
+            state: cstate,
+        }),
+        cpu_ns: Reading.Unknown(UnknownReason.Unsupported),
+        cpu: Reading.Known(CpuAccounting.from_wall_clock_only(CpuOwner.SharedWorker)),
+    }
+}
+
+/// Non-intrusive adapter over `ArenaMgr` public read-only counters.
+/// NOTE: `mgr.used()` returns `used_bytes`, whereas `mgr.live()` returns
+/// `live_objects` (`keel_rt.c:1480-1488`). Never subtract object counts from
+/// bytes or compare object counts against `limit_bytes()`. Until true
+/// byte-reclamation telemetry exists, reclamation `debt` and `progress` are
+/// honestly reported as `Unknown(Unsupported)`, and memory pressure compares
+/// `used_bytes` against `limit_bytes()`.
+pub fn adapt_arena_mgr(
+    mgr: ArenaMgr,
+    generation: u64,
+    revision: u64,
+    timestamp_ns: u64,
+) -> ManagerSignals {
+    let used_bytes = mgr.used()
+    let limit_bytes = mgr.limit_bytes()
+    let cstate: Reading[ConstraintState] = if used_bytes < 0 {
+        Reading.Unknown(UnknownReason.Incomplete)
+    } else if limit_bytes > 0 && used_bytes >= limit_bytes {
+        Reading.Known(ConstraintState.Saturated)
+    } else if limit_bytes > 0 && used_bytes >= (limit_bytes - (limit_bytes / 4)) {
+        Reading.Known(ConstraintState.SoftLimit)
+    } else {
+        Reading.Known(ConstraintState.Clear)
+    }
+    return ManagerSignals {
+        generation: generation,
+        revision: revision,
+        timestamp_ns: timestamp_ns,
+        progress: Reading.Unknown(UnknownReason.Unsupported),
+        debt: Reading.Unknown(UnknownReason.Unsupported),
+        constraint: Reading.Known(Constraint {
+            kind: ConstraintKind.Memory,
+            state: cstate,
+        }),
+        cpu_ns: Reading.Unknown(UnknownReason.Unsupported),
+        cpu: Reading.Known(CpuAccounting.from_wall_clock_only(CpuOwner.RuntimeCleanup)),
+    }
+}
+
+/// Non-intrusive adapter over `std.mem.epoch_domain.DomainPressure`.
+/// Preserves exact conservation: `generated == progress_seq + pending_reclaim`,
+/// `retired == progress_seq`, `outstanding == pending_reclaim`.
+@pure
+@no_alloc
+@no_suspend
+pub fn adapt_epoch_pressure(
+    pressure: DomainPressure,
+    generation: u64,
+    revision: u64,
+    timestamp_ns: u64,
+) -> ManagerSignals {
+    let pending = clamp_nonneg_u64(pressure.pending_reclaim)
+    let retired = pressure.progress_seq
+    let debt_reading: Reading[Debt] = if retired > MAX_U64 - pending {
+        Reading.Unknown(UnknownReason.Incomplete)
+    } else {
+        Reading.Known(Debt {
+            generated: retired + pending,
+            retired: retired,
+            outstanding: pending,
+            oldest_age_ns: Reading.Unknown(UnknownReason.Unsupported),
+        })
+    }
+    let state: ConstraintState = if pressure.hard_limit > 0 && pressure.pending_reclaim >= pressure.hard_limit {
+        ConstraintState.HardLimit
+    } else if pressure.soft_limit > 0 && pressure.pending_reclaim >= pressure.soft_limit {
+        ConstraintState.SoftLimit
+    } else {
+        ConstraintState.Clear
+    }
+    return ManagerSignals {
+        generation: generation,
+        revision: revision,
+        timestamp_ns: timestamp_ns,
+        progress: Reading.Known(Progress {
+            completed: retired,
+            failed: 0,
+            cancelled: 0,
+        }),
+        debt: debt_reading,
+        constraint: Reading.Known(Constraint {
+            kind: ConstraintKind.PinnedEpoch,
+            state: Reading.Known(state),
+        }),
+        cpu_ns: Reading.Unknown(UnknownReason.Unsupported),
+        cpu: Reading.Known(CpuAccounting.from_wall_clock_only(CpuOwner.RuntimeCleanup)),
+    }
+}
+
+/// Non-intrusive adapter directly reading an `EpochDomain[T]` snapshot.
+pub fn adapt_epoch_domain[T](
+    domain: EpochDomain[T],
+    generation: u64,
+    revision: u64,
+    timestamp_ns: u64,
+) -> ManagerSignals {
+    return adapt_epoch_pressure(domain.pressure_snapshot(), generation, revision, timestamp_ns)
+}
+
+/// Non-intrusive DB pool adapter enforcing RFC 0066 honesty:
+/// pool queue depth cannot establish compaction health, so maintenance debt
+/// is reported as `Unknown(Unsupported)` unless exposed by database telemetry.
+@pure
+@no_alloc
+@no_suspend
+pub fn adapt_db_pool_unknown_maintenance(
+    committed_tx: u64,
+    pool_saturated: bool,
+    generation: u64,
+    revision: u64,
+    timestamp_ns: u64,
+) -> ManagerSignals {
+    return ManagerSignals {
+        generation: generation,
+        revision: revision,
+        timestamp_ns: timestamp_ns,
+        progress: Reading.Known(Progress {
+            completed: committed_tx,
+            failed: 0,
+            cancelled: 0,
+        }),
+        debt: Reading.Unknown(UnknownReason.Unsupported),
+        constraint: Reading.Known(Constraint {
+            kind: ConstraintKind.ConnectionPool,
+            state: Reading.Known(if pool_saturated { ConstraintState.Saturated } else { ConstraintState.Clear }),
+        }),
+        cpu_ns: Reading.Unknown(UnknownReason.Unsupported),
+        cpu: Reading.Unknown(UnknownReason.Unsupported),
+    }
+}

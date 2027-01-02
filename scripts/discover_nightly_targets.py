@@ -11,6 +11,11 @@ from urllib.parse import urlencode
 BRANCH = re.compile(r"dev/([0-9]+\.[0-9]+\.[0-9]+)\Z")
 BASE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+CHECKPOINT_BRANCH = "feat/0.5.3-integration"
+CHECKPOINT_BRANCHES = frozenset({CHECKPOINT_BRANCH})
+CHECKPOINT_REF = f"refs/heads/{CHECKPOINT_BRANCH}"
+CHECKPOINT_STAMP = re.compile(r"20270101(?:[01][0-9]|2[0-3])[0-5][0-9]\Z")
+CHECKPOINT_PREFIX = "bootstrap-053"
 
 
 def stamp_value(stamp):
@@ -25,7 +30,55 @@ def stamp_value(stamp):
     return stamp
 
 
-def matrix(branches, main_sha, main_epoch, base, stamp, now, hours, include=True, target=""):
+def _validate_checkpoint(target, include, expected_sha, source_sha,
+                         event_name="workflow_dispatch", event_branch="", event_ref=""):
+    if event_name != "workflow_dispatch":
+        raise ValueError("bootstrap_checkpoint requires workflow_dispatch")
+    if include:
+        raise ValueError("bootstrap_checkpoint requires include_dev_branches=false")
+    if target not in CHECKPOINT_BRANCHES:
+        raise ValueError(f"bootstrap_checkpoint target_branch must be {CHECKPOINT_BRANCH}")
+    if event_branch and event_branch != CHECKPOINT_BRANCH:
+        raise ValueError(
+            f"bootstrap_checkpoint branch mismatch: ref={event_branch!r} target={CHECKPOINT_BRANCH!r}")
+    if event_ref and event_ref != CHECKPOINT_REF:
+        raise ValueError(
+            f"bootstrap_checkpoint full ref must be {CHECKPOINT_REF!r}, got {event_ref!r}")
+    if not SHA.fullmatch(expected_sha or ""):
+        raise ValueError("bootstrap_checkpoint expected_sha must be a 40-char lowercase hex SHA")
+    if source_sha != expected_sha:
+        raise ValueError(
+            f"bootstrap_checkpoint expected_sha mismatch: expected={expected_sha} actual={source_sha}")
+
+
+def matrix(branches, main_sha, main_epoch, base, stamp, now, hours, include=True, target="",
+           *, bootstrap_checkpoint=False, expected_sha="", event_name="workflow_dispatch",
+           event_branch="", event_ref=""):
+    if bootstrap_checkpoint:
+        if not CHECKPOINT_STAMP.fullmatch(stamp or ""):
+            raise ValueError(
+                "bootstrap_checkpoint date_stamp must match 20270101[0-2][0-9][0-5][0-9] (valid UTC HHMM)")
+        stamp_value(stamp)
+        if not BASE.fullmatch(base) or not SHA.fullmatch(main_sha) or main_epoch < 0:
+            raise ValueError("invalid main version, commit, or epoch")
+        if hours <= 0:
+            raise ValueError("lookback_hours must be positive")
+        _validate_checkpoint(target, include, expected_sha, main_sha,
+                             event_name=event_name, event_branch=event_branch, event_ref=event_ref)
+        version = f"{base}-nightly.{stamp}"
+        return [dict(
+            branch=CHECKPOINT_BRANCH,
+            source_commit=main_sha,
+            source_date_epoch=str(main_epoch),
+            base_version=base,
+            date_stamp=stamp,
+            version=version,
+            semver_tag=version,
+            dated_tag="",
+            rolling_tag="",
+            artifact_prefix=CHECKPOINT_PREFIX,
+            bootstrap_checkpoint=True,
+        )]
     stamp_value(stamp)
     if not BASE.fullmatch(base) or not SHA.fullmatch(main_sha) or main_epoch < 0:
         raise ValueError("invalid main version, commit, or epoch")
@@ -79,8 +132,15 @@ def matrix(branches, main_sha, main_epoch, base, stamp, now, hours, include=True
     return result
 
 
-def discover_remote(repo, event_sha, event_branch, event_epoch, target, include, now, hours):
+def discover_remote(repo, event_sha, event_branch, event_epoch, target, include, now, hours,
+                    *, bootstrap_checkpoint=False, expected_sha="", event_ref=""):
     """Pin branch tips and query activity reachable from each pinned tip."""
+    if bootstrap_checkpoint:
+        _validate_checkpoint(target, include, expected_sha, event_sha,
+                             event_name="workflow_dispatch", event_branch=event_branch,
+                             event_ref=event_ref)
+        return [], event_sha, event_epoch
+
     def api(path, paginate=False):
         command = ["gh", "api"]
         if paginate:
@@ -131,13 +191,23 @@ def main():
     parser.add_argument("--lookback-hours", type=int, default=24)
     parser.add_argument("--include-dev-branches", choices=("true", "false"), default="true")
     parser.add_argument("--target-branch", default="")
+    parser.add_argument("--bootstrap-checkpoint", action="store_true")
+    parser.add_argument("--expected-sha", default="")
+    parser.add_argument("--event-name", default="workflow_dispatch")
+    parser.add_argument("--event-branch", default="")
+    parser.add_argument("--event-ref", default="")
     args = parser.parse_args()
     try:
         with open(args.branches_json, encoding="utf-8") as stream:
             branches = json.load(stream)
         print(json.dumps(matrix(branches, args.main_sha, args.main_epoch, args.base_version,
                                 args.date_stamp, args.now_epoch, args.lookback_hours,
-                                args.include_dev_branches == "true", args.target_branch),
+                                args.include_dev_branches == "true", args.target_branch,
+                                bootstrap_checkpoint=args.bootstrap_checkpoint,
+                                expected_sha=args.expected_sha,
+                                event_name=args.event_name,
+                                event_branch=args.event_branch,
+                                event_ref=args.event_ref),
                          separators=(",", ":")))
     except (ValueError, KeyError, TypeError, OSError) as error:
         parser.exit(2, f"error: {error}\n")

@@ -1,0 +1,849 @@
+//! Comprehensive test suite for `KQEX v2` `PkgExportIndex` wire codec,
+//! including regression tests for Astra High R1 Findings #7, #8, #9, #10.
+package main
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.process.{exit}
+import query.{
+    Digest,
+    make_stable_pkg_key,
+    make_stable_def_key,
+    canon_hash_str,
+    canon_hash_u64,
+    raw_blake3,
+    digest_eq,
+    le32_bytes,
+    le64_bytes,
+    kqex2_writer_new,
+    open_kqex2,
+    open_kqex2_with_digest,
+    open_kqex2_strict,
+    kqx_compute_integrity,
+    kqx_table_end,
+    kqx_validate_utf8,
+    ForeignPackageRow,
+    RelocEntry,
+    FnSigRecord,
+    TypeRecord,
+    ConstRecord,
+    LayoutRecord,
+    BorrowProjRecord,
+    EffectRecord,
+    ImplRecord,
+    SourceAuthority,
+    ExportError,
+    KQX_SEC_STRINGS,
+    KQX_SEC_STRUCTURAL_TYPES,
+    KQX_SEC_FN_SIGNATURES,
+    KQX_SEC_CONSTANTS,
+    KQX_SEC_LAYOUT_FACTS,
+    KQX_SEC_BORROW_PROJECTIONS,
+    KQX_SEC_EFFECT_FACTS,
+    KQX_SEC_TRAIT_DEFS,
+    KQX_SEC_IMPL_RECORDS,
+    KQX2_ABSENT_RELOC,
+    KQX_NS_DECL,
+    KQX_NS_IDENTITY,
+}
+
+fn require(cond: bool, msg: String) -> void {
+    if !cond {
+        println("FAIL: " + msg)
+        exit(1)
+    }
+}
+
+fn copy_bytes(src: []u8) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    return move out
+}
+
+fn write_u32_into(mut buf: Vec[u8], at: i64, v: u32) -> void {
+    let b = le32_bytes(v)
+    buf.set(at, b[0])
+    buf.set(at + 1, b[1])
+    buf.set(at + 2, b[2])
+    buf.set(at + 3, b[3])
+}
+
+fn write_u64_into(mut buf: Vec[u8], at: i64, v: u64) -> void {
+    let b = le64_bytes(v)
+    let mut i: i64 = 0
+    while i < 8 {
+        buf.set(at + i, b[i])
+        i += 1
+    }
+}
+
+fn write_digest_into(mut buf: Vec[u8], at: i64, d: Digest) -> void {
+    let mut i: i64 = 0
+    while i < 32 {
+        buf.set(at + i, d[i])
+        i += 1
+    }
+}
+
+fn read_u32_le(buf: []u8, at: i64) -> u32 {
+    return builtin.to[u32](buf[at])
+        | (builtin.to[u32](buf[at + 1]) << 8)
+        | (builtin.to[u32](buf[at + 2]) << 16)
+        | (builtin.to[u32](buf[at + 3]) << 24)
+}
+
+fn recompute_integrity_in_place(mut buf: Vec[u8]) -> void {
+    let d = kqx_compute_integrity(buf.as_slice())
+    write_digest_into(mut buf, 224, d)
+}
+
+fn expect_open_err(buf: []u8, msg: String) -> void {
+    match open_kqex2(0, buf) {
+        Ok(_) => require(false, msg),
+        Err(_) => {},
+    }
+}
+
+fn build_minimal_valid() -> (Vec[u8], Digest, Digest, Digest, Digest, Digest) {
+    let comp_id = canon_hash_str("compiler", "kova-0.5.3")
+    let tgt_id = canon_hash_str("target", "aarch64-apple-darwin")
+    let feat_id = canon_hash_str("features", "default")
+    let pkg = make_stable_pkg_key("std.mem", "std.mem", "untrusted-fake", "1.0.0", "", "")
+    let act_id = canon_hash_str("action", "pkg-export-1")
+
+    let mut w = kqex2_writer_new(comp_id, tgt_id, feat_id, pkg.digest, act_id)
+    let name_idx = w.add_string("my_fn")
+    let gen_name_idx = w.add_string("T")
+    let ty_d = canon_hash_str("ty", "i64")
+    let ty_relocs: [0]RelocEntry = []
+    let ty_idx = w.add_type(ty_relocs.as_slice(), TypeRecord {
+        identity: ty_d,
+        kind: 1,
+        flags: 0,
+        tag_bits: 64,
+        nominal_reloc: KQX2_ABSENT_RELOC,
+        trait_reloc: KQX2_ABSENT_RELOC,
+        generic_binder: 0xffffffff,
+        callable_effects: 0,
+        callback_caps: 0,
+    })
+    let ty2_idx = w.add_type(ty_relocs.as_slice(), TypeRecord {
+        identity: canon_hash_str("ty", "bool"),
+        kind: 2,
+        flags: 0,
+        tag_bits: 8,
+        nominal_reloc: KQX2_ABSENT_RELOC,
+        trait_reloc: KQX2_ABSENT_RELOC,
+        generic_binder: 0xffffffff,
+        callable_effects: 0,
+        callback_caps: 0,
+    })
+    // Add a real TraitDef element so bound_trait_reloc validates against KQX_SEC_TRAIT_DEFS!
+    let trait_stub: [8]u8 = [0, 0, 0, 0, 1, 2, 3, 4]
+    let trait_idx = w.add_element_raw(KQX_SEC_TRAIT_DEFS, trait_stub.as_slice())
+
+    let def_k = make_stable_def_key(pkg, "", 0, "my_fn", 0)
+    // Real valid relocations matching EVERY section target (Finding #9):
+    //   0 -> STRINGS(name_idx), 1 -> STRINGS(gen_name_idx),
+    //   2 -> STRUCTURAL_TYPES(ty_idx), 3 -> STRUCTURAL_TYPES(ty2_idx),
+    //   4 -> TRAIT_DEFS(trait_idx)
+    let sig_relocs: [5]RelocEntry = [
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRINGS, flags: 0, elem_idx: name_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRINGS, flags: 0, elem_idx: gen_name_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty2_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_TRAIT_DEFS, flags: 0, elem_idx: trait_idx },
+    ]
+    let mut gnames = Vec[u16].new()
+    gnames.push(1) // "T"
+    let mut ptypes = Vec[u16].new()
+    ptypes.push(2) // i64
+    ptypes.push(3) // bool
+    let mut pmodes = Vec[u8].new()
+    pmodes.push(0) // borrow
+    pmodes.push(2) // move
+    let mut btraits = Vec[u16].new()
+    btraits.push(4) // trait_idx
+    let sig_idx = w.add_fn_sig(sig_relocs.as_slice(), FnSigRecord {
+        def_key: def_k.digest,
+        name_reloc: 0,
+        link_symbol_reloc: KQX2_ABSENT_RELOC,
+        owner_type_reloc: KQX2_ABSENT_RELOC,
+        return_type_reloc: 2,
+        calling_conv: 0,
+        receiver_role: 0,
+        flags: 1,
+        abi_flags: 0,
+        guarantee_mask: 0x05,
+        positive_effect_mask: 0,
+        effects_of_mask: 0,
+        generic_count: 1,
+        param_count: 2,
+        bound_count: 1,
+        generic_name_relocs: move gnames,
+        param_type_relocs: move ptypes,
+        param_modes: move pmodes,
+        bound_trait_relocs: move btraits,
+    })
+
+    let one_ty_reloc: [1]RelocEntry = [
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty_idx },
+    ]
+    let c_idx = w.add_const(one_ty_reloc.as_slice(), ConstRecord {
+        identity: canon_hash_str("const", "MY_CONST"),
+        type_reloc: 0,
+        kind: 2,
+        flags: 0,
+        int_value: -42,
+    })
+
+    let two_ty_relocs: [2]RelocEntry = [
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty2_idx },
+    ]
+    let mut f_offs = Vec[u64].new()
+    f_offs.push(0)
+    f_offs.push(8)
+    let mut f_sizes = Vec[u64].new()
+    f_sizes.push(8)
+    f_sizes.push(1)
+    let mut f_tys = Vec[u16].new()
+    f_tys.push(0) // i64
+    f_tys.push(1) // bool
+    let l_idx = w.add_layout(two_ty_relocs.as_slice(), LayoutRecord {
+        identity: canon_hash_str("layout", "Pair"),
+        type_reloc: 0,
+        repr: 1,
+        abi_class: 3,
+        size: 16,
+        alignment: 8,
+        stride: 16,
+        layout_digest: canon_hash_str("ld", "pair-16"),
+        field_offsets: move f_offs,
+        field_sizes: move f_sizes,
+        field_type_relocs: move f_tys,
+    })
+
+    let mut b_roles = Vec[u8].new()
+    b_roles.push(1)
+    b_roles.push(3)
+    let mut b_handoff = Vec[u16].new()
+    b_handoff.push(1)
+    let b_idx = w.add_borrow(ty_relocs.as_slice(), BorrowProjRecord {
+        subject_key: def_k.digest,
+        return_origin: 1,
+        captures_known: true,
+        exit_drop_mask: 0x0f,
+        precondition_mask: 0x1f,
+        unknown_flags: 0,
+        source_param: 1,
+        invalidation_mask: 0x7f,
+        suspend_req_mask: 0x01,
+        param_count: 2,
+        defining_pkg: pkg.digest,
+        defining_sym: def_k.digest,
+        cap_known: 0xff,
+        cap_granted: 0x0f,
+        param_roles: move b_roles,
+        handoff_params: move b_handoff,
+    })
+
+    let mut scoped_muts = Vec[u16].new()
+    scoped_muts.push(0)
+    scoped_muts.push(1)
+    let e_idx = w.add_effect(ty_relocs.as_slice(), EffectRecord {
+        identity: def_k.digest,
+        may_mask: 0x01,
+        unknown_mask: 0,
+        guarantee_mask: 0x04,
+        positive_mask: 0,
+        effects_of_mask: 0,
+        cb_io: 0, cb_mut: 0, cb_alloc: 0, cb_suspend: 0, cb_panic: 0,
+        may_block: 1,
+        trap_free: 2,
+        policy_version: 34,
+        scoped_mut_params: move scoped_muts,
+    })
+
+    let impl_relocs: [6]RelocEntry = [
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_TRAIT_DEFS, flags: 0, elem_idx: trait_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_FN_SIGNATURES, flags: 0, elem_idx: sig_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRINGS, flags: 0, elem_idx: gen_name_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty2_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRINGS, flags: 0, elem_idx: name_idx },
+    ]
+    let mut i_generics = Vec[u16].new()
+    i_generics.push(3) // gen_name_idx ("T")
+    let mut i_trait_args = Vec[u16].new()
+    i_trait_args.push(4) // ty2_idx (bool)
+    let mut i_bounds = Vec[u16].new()
+    i_bounds.push(0) // trait_idx
+    let mut i_assoc_names = Vec[u16].new()
+    i_assoc_names.push(5) // name_idx ("my_fn")
+    let mut i_assoc_types = Vec[u16].new()
+    i_assoc_types.push(1) // ty_idx (i64)
+    let mut m_relocs = Vec[u16].new()
+    m_relocs.push(2) // sig_idx
+    let i_idx = w.add_impl(impl_relocs.as_slice(), ImplRecord {
+        impl_id: canon_hash_str("impl", "Display_Pair"),
+        defining_pkg: pkg.digest,
+        trait_reloc: 0,
+        receiver_type_reloc: 1,
+        receiver_head: canon_hash_str("head", "Pair"),
+        polarity: 0,
+        flags: 1,
+        generic_count: 1,
+        trait_arg_count: 1,
+        bound_count: 1,
+        assoc_count: 1,
+        method_count: 1,
+        specialization_priority: 10,
+        generic_name_relocs: move i_generics,
+        trait_arg_relocs: move i_trait_args,
+        bound_trait_relocs: move i_bounds,
+        assoc_name_relocs: move i_assoc_names,
+        assoc_type_relocs: move i_assoc_types,
+        method_relocs: move m_relocs,
+    })
+
+    w.add_decl_lookup(0, "my_fn", KQX_SEC_FN_SIGNATURES, sig_idx)
+    w.add_identity_lookup(KQX_SEC_FN_SIGNATURES, def_k.digest, sig_idx)
+    w.add_identity_lookup(KQX_SEC_CONSTANTS, canon_hash_str("const", "MY_CONST"), c_idx)
+    w.add_identity_lookup(KQX_SEC_LAYOUT_FACTS, canon_hash_str("layout", "Pair"), l_idx)
+    w.add_identity_lookup(KQX_SEC_BORROW_PROJECTIONS, def_k.digest, b_idx)
+    w.add_identity_lookup(KQX_SEC_EFFECT_FACTS, def_k.digest, e_idx)
+    w.add_identity_lookup(KQX_SEC_IMPL_RECORDS, canon_hash_str("impl", "Display_Pair"), i_idx)
+
+    let bytes = match w.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "minimal writer.finish failed"); return (Vec[u8].new(), comp_id, tgt_id, feat_id, pkg.digest, act_id) },
+    }
+    return (move bytes, comp_id, tgt_id, feat_id, pkg.digest, act_id)
+}
+
+fn test_round_trip_tails_and_pinned_backing() -> void {
+    // Covers Astra R1 Findings #7, #9, #10!
+    let (mut buf1, comp_id, tgt_id, feat_id, pkg_id, act_id) = build_minimal_valid()
+    let (buf2, _, _, _, _, _) = build_minimal_valid()
+    require(buf1.len() == buf2.len(), "two identical encodes must have same length")
+    let mut i: i64 = 0
+    while i < buf1.len() {
+        require(buf1.index_get(i) == buf2.index_get(i), "KQEX v2 output must be byte-for-byte deterministic")
+        i += 1
+    }
+
+    let expected_content = raw_blake3(buf1.as_slice())
+    let wrong_content = canon_hash_str("wrong", "content")
+    match open_kqex2_with_digest(1, buf1.as_slice(), wrong_content) {
+        Ok(_) => require(false, "mismatched content digest must fail closed"),
+        Err(ExportError.IntegrityMismatch) => {},
+        Err(_) => require(false, "expected IntegrityMismatch"),
+    }
+
+    let mut view = match open_kqex2_strict(1, buf1.as_slice(), comp_id, tgt_id, feat_id, pkg_id, act_id, expected_content) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "open_kqex2_strict failed on valid file"); return },
+    }
+
+    // Mutating caller's original source buffer AFTER open MUST NOT affect pinned `view`! (Finding #7)
+    buf1.set(0, 0x00)
+    buf1.set(buf1.len() - 1, 0xff)
+
+    match view.authority {
+        SourceAuthority.Untrusted => {},
+        _ => require(false, "KQEX v2 bytes MUST NEVER establish trusted authority"),
+    }
+    require(view.elements_decoded == 0 && view.bytes_decoded == 0, "open must decode 0 elements")
+
+    let s = match view.load_string(0) {
+        Ok(x) => x,
+        Err(_) => { require(false, "load_string failed"); return },
+    }
+    require(s == "my_fn", "string round-trip mismatch")
+
+    let sig = match view.load_fn_sig(0) {
+        Ok(move x) => move x,
+        Err(_) => { require(false, "load_fn_sig failed"); return },
+    }
+    require(sig.param_count == 2 && sig.guarantee_mask == 0x05 && sig.flags == 1, "fn_sig prefix mismatch")
+    require(sig.generic_name_relocs.len() == 1 && sig.generic_name_relocs.index_get(0) == 1, "fn_sig generic tail mismatch")
+    require(sig.param_type_relocs.len() == 2 && sig.param_type_relocs.index_get(0) == 2 && sig.param_type_relocs.index_get(1) == 3, "fn_sig param_types tail mismatch")
+    require(sig.param_modes.len() == 2 && sig.param_modes.index_get(0) == 0 && sig.param_modes.index_get(1) == 2, "fn_sig param_modes tail mismatch")
+    require(sig.bound_trait_relocs.len() == 1 && sig.bound_trait_relocs.index_get(0) == 4, "fn_sig bound_trait tail mismatch")
+
+    let ty = match view.load_type(0) {
+        Ok(x) => x,
+        Err(_) => { require(false, "load_type failed"); return },
+    }
+    require(ty.kind == 1 && ty.tag_bits == 64, "type round-trip mismatch")
+
+    let cst = match view.load_const(0) {
+        Ok(x) => x,
+        Err(_) => { require(false, "load_const failed"); return },
+    }
+    require(cst.int_value == -42, "const signed int_value mismatch")
+
+    let lay = match view.load_layout(0) {
+        Ok(move x) => move x,
+        Err(_) => { require(false, "load_layout failed"); return },
+    }
+    require(lay.size == 16 && lay.field_offsets.len() == 2, "layout tail count mismatch")
+    require(lay.field_offsets.index_get(0) == 0 && lay.field_offsets.index_get(1) == 8, "layout field_offsets tail mismatch")
+    require(lay.field_sizes.index_get(0) == 8 && lay.field_sizes.index_get(1) == 1, "layout field_sizes tail mismatch")
+    require(lay.field_type_relocs.index_get(0) == 0 && lay.field_type_relocs.index_get(1) == 1, "layout field_type_relocs tail mismatch")
+
+    let bp = match view.load_borrow_proj(0) {
+        Ok(move x) => move x,
+        Err(_) => { require(false, "load_borrow_proj failed"); return },
+    }
+    require(bp.param_roles.len() == 2 && bp.param_roles.index_get(0) == 1 && bp.param_roles.index_get(1) == 3, "borrow param_roles tail mismatch")
+    require(bp.handoff_params.len() == 1 && bp.handoff_params.index_get(0) == 1, "borrow handoff_params tail mismatch")
+
+    let eff = match view.load_effects(0) {
+        Ok(move x) => move x,
+        Err(_) => { require(false, "load_effects failed"); return },
+    }
+    require(eff.scoped_mut_params.len() == 2 && eff.scoped_mut_params.index_get(0) == 0 && eff.scoped_mut_params.index_get(1) == 1, "effect scoped_mut_params tail mismatch")
+
+    let imp = match view.load_impl(0) {
+        Ok(move x) => move x,
+        Err(_) => { require(false, "load_impl failed"); return },
+    }
+    require(imp.generic_name_relocs.len() == 1 && imp.generic_name_relocs.index_get(0) == 3, "impl generic tail mismatch (R2 #5)")
+    require(imp.trait_arg_relocs.len() == 1 && imp.trait_arg_relocs.index_get(0) == 4, "impl trait_arg tail mismatch (R2 #5)")
+    require(imp.bound_trait_relocs.len() == 1 && imp.bound_trait_relocs.index_get(0) == 0, "impl bound tail mismatch (R2 #5)")
+    require(imp.assoc_name_relocs.len() == 1 && imp.assoc_name_relocs.index_get(0) == 5, "impl assoc_name tail mismatch (R2 #5)")
+    require(imp.assoc_type_relocs.len() == 1 && imp.assoc_type_relocs.index_get(0) == 1, "impl assoc_type tail mismatch (R2 #5)")
+    require(imp.method_relocs.len() == 1 && imp.method_relocs.index_get(0) == 2, "impl method_relocs tail mismatch (R2 #5)")
+
+    let wrong = canon_hash_str("wrong", "x")
+    match open_kqex2_strict(1, buf2.as_slice(), wrong, tgt_id, feat_id, pkg_id, act_id, raw_blake3(buf2.as_slice())) {
+        Ok(_) => require(false, "wrong compiler identity must fail"),
+        Err(ExportError.IdentityMismatch) => {},
+        Err(_) => require(false, "expected IdentityMismatch"),
+    }
+    println("  [OK] round_trip_tails_and_pinned_backing (R1 #7, #9, #10)")
+}
+
+fn test_500_pkg_10000_def_lazy_index() -> void {
+    let comp_id = canon_hash_str("compiler", "kova-0.5.3")
+    let tgt_id = canon_hash_str("target", "aarch64-apple-darwin")
+    let feat_id = canon_hash_str("features", "default")
+    let self_pkg = make_stable_pkg_key("root", "root", "local", "1.0", "", "")
+    let act_id = canon_hash_str("action", "500pkg-10k")
+
+    let mut w = kqex2_writer_new(comp_id, tgt_id, feat_id, self_pkg.digest, act_id)
+    let mut p: i64 = 0
+    while p < 499 {
+        let fpkg = make_stable_pkg_key("pkg_" + fmt_i64(p), "pkg_" + fmt_i64(p), "local", "1.0", "", "")
+        w.add_foreign_package(ForeignPackageRow {
+            package_key: fpkg,
+            content_digest: canon_hash_u64("fpkg-content", builtin.lossy_to[u64](p)),
+            abi_fingerprint: canon_hash_u64("fpkg-abi", builtin.lossy_to[u64](p)),
+        })
+        p += 1
+    }
+
+    let str_idx = w.add_string("shared_fn")
+    let empty_r: [0]RelocEntry = []
+    let ty_idx = w.add_type(empty_r.as_slice(), TypeRecord {
+        identity: canon_hash_str("ty", "i64"),
+        kind: 1, flags: 0, tag_bits: 64,
+        nominal_reloc: KQX2_ABSENT_RELOC,
+        trait_reloc: KQX2_ABSENT_RELOC,
+        generic_binder: 0xffffffff,
+        callable_effects: 0, callback_caps: 0,
+    })
+
+    let sig_relocs: [2]RelocEntry = [
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRINGS, flags: 0, elem_idx: str_idx },
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: ty_idx },
+    ]
+    let mut target_def_digest = canon_hash_u64("unused", 0)
+    let mut d: i64 = 0
+    while d < 10000 {
+        let dname = "def_" + fmt_i64(d)
+        let dk = make_stable_def_key(self_pkg, "", 0, dname, builtin.lossy_to[u64](d))
+        if d == 7342 {
+            target_def_digest = dk.digest
+        }
+        let pc = d % 4
+        let mut ptypes = Vec[u16].with_capacity(pc)
+        let mut pmodes = Vec[u8].with_capacity(pc)
+        let mut pi: i64 = 0
+        while pi < pc {
+            ptypes.push(1) // ty_idx
+            pmodes.push(0) // borrow
+            pi += 1
+        }
+        let sidx = w.add_fn_sig(sig_relocs.as_slice(), FnSigRecord {
+            def_key: dk.digest,
+            name_reloc: 0,
+            link_symbol_reloc: KQX2_ABSENT_RELOC,
+            owner_type_reloc: KQX2_ABSENT_RELOC,
+            return_type_reloc: 1,
+            calling_conv: 0, receiver_role: 0, flags: 1,
+            abi_flags: builtin.truncate[u32](d),
+            guarantee_mask: 0, positive_effect_mask: 0, effects_of_mask: 0,
+            generic_count: 0,
+            param_count: builtin.truncate[u16](pc),
+            bound_count: 0,
+            generic_name_relocs: Vec[u16].new(),
+            param_type_relocs: move ptypes,
+            param_modes: move pmodes,
+            bound_trait_relocs: Vec[u16].new(),
+        })
+        w.add_decl_lookup(0, dname, KQX_SEC_FN_SIGNATURES, sidx)
+        w.add_identity_lookup(KQX_SEC_FN_SIGNATURES, dk.digest, sidx)
+        d += 1
+    }
+
+    let buf = match w.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "10k writer.finish failed"); return },
+    }
+    let mut view = match open_kqex2(0, buf.as_slice()) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "open 10k kqx2 failed"); return },
+    }
+    require(view.header.external_package_count == 499, "must have 499 foreign packages (+ self = 500)")
+    require(view.header.element_count == 10002, "must have 10,000 defs + 1 string + 1 type")
+    require(view.header.lookup_count == 20000, "must have 20,000 lookup rows")
+    require(view.elements_decoded == 0, "open must decode 0 defs")
+
+    match view.build_name_hash_table() {
+        Ok(_) => {},
+        Err(_) => { require(false, "build_name_hash_table failed"); return },
+    }
+    require(view.elements_decoded == 0, "building hash table must decode 0 defs")
+
+    let ns: [2]u8 = [KQX_NS_DECL, 0]
+    let hit_o1 = match view.lookup_name_o1(ns.as_slice(), "def_7342".as_bytes()) {
+        Ok(x) => x,
+        Err(_) => { require(false, "lookup_name_o1 failed"); return },
+    }
+    match hit_o1 {
+        Some(row) => {
+            require(row.element_index == 7342, "O(1) hash lookup must find def_7342")
+            let sig = match view.load_fn_sig(row.element_index) {
+                Ok(move x) => move x,
+                Err(_) => { require(false, "load_fn_sig(7342) failed"); return },
+            }
+            require(digest_eq(sig.def_key, target_def_digest), "def_7342 def_key mismatch")
+            require(sig.abi_flags == 7342, "def_7342 abi_flags mismatch")
+            require(sig.param_type_relocs.len() == (7342 % 4), "def_7342 param tail length mismatch")
+        },
+        None => require(false, "def_7342 not found in O(1) hash table"),
+    }
+    require(view.elements_decoded == 1, "MUST decode EXACTLY 1 definition out of 10,000!")
+
+    let hit_bs = match view.lookup_decl(0, "def_9999") {
+        Ok(x) => x,
+        Err(_) => { require(false, "lookup_decl failed"); return },
+    }
+    match hit_bs {
+        Some(eref) => require(eref.index == 9999, "binary search must find def_9999"),
+        None => require(false, "def_9999 not found"),
+    }
+
+    let miss = match view.lookup_name_o1(ns.as_slice(), "does_not_exist".as_bytes()) {
+        Ok(x) => x,
+        Err(_) => { require(false, "lookup miss errored"); return },
+    }
+    require(miss.is_none(), "missing symbol must return None")
+
+    let entry0 = match view.lookup_def_entry(KQX_SEC_FN_SIGNATURES, 0) {
+        Ok(e) => e,
+        Err(_) => { require(false, "lookup_def_entry(0) failed"); return },
+    }
+    let entry9999 = match view.lookup_def_entry(KQX_SEC_FN_SIGNATURES, 9999) {
+        Ok(e) => e,
+        Err(_) => { require(false, "lookup_def_entry(9999) failed"); return },
+    }
+    require(entry9999.abs_offset > entry0.abs_offset, "def_9999 offset must exceed def_0 offset")
+    require(view.elements_decoded == 1, "lookup_def_entry must decode 0 additional elements")
+
+    println("METRICS: kqx2_bytes=" + fmt_i64(buf.len())
+        + " pkgs=500 defs=10000 lookups=20000"
+        + " elements_decoded=" + fmt_u64(view.elements_decoded)
+        + " bytes_decoded=" + fmt_u64(view.bytes_decoded))
+    println("  [OK] 500_pkg_10000_def_lazy_index")
+}
+
+fn test_adversarial_fail_closed_corpus() -> void {
+    let (base, _, _, _, _, _) = build_minimal_valid()
+
+    // 1. Bad magic
+    let mut b_magic = copy_bytes(base.as_slice())
+    b_magic.set(0, 0x4b); b_magic.set(1, 0x51); b_magic.set(2, 0x45); b_magic.set(3, 0x58)
+    expect_open_err(b_magic.as_slice(), "legacy KQEX magic must be rejected")
+
+    // 2. Wrong schema version
+    let mut b_schema = copy_bytes(base.as_slice())
+    b_schema.set(4, 1)
+    recompute_integrity_in_place(mut b_schema)
+    expect_open_err(b_schema.as_slice(), "wrong schema version must be rejected")
+
+    // 3. Wrong semantic epoch (33 legacy)
+    let mut b_epoch = copy_bytes(base.as_slice())
+    b_epoch.set(8, 33)
+    recompute_integrity_in_place(mut b_epoch)
+    expect_open_err(b_epoch.as_slice(), "legacy epoch 33 must be rejected")
+
+    // 4. Non-zero header flags
+    let mut b_flags = copy_bytes(base.as_slice())
+    b_flags.set(12, 1)
+    recompute_integrity_in_place(mut b_flags)
+    expect_open_err(b_flags.as_slice(), "non-zero flags must be rejected")
+
+    // 5-7. Truncations & trailing byte
+    expect_open_err(base.as_slice()[0..100], "truncated header must be rejected")
+    expect_open_err(base.as_slice()[0..base.len() - 8], "truncated payload must be rejected")
+    let mut b_extra = copy_bytes(base.as_slice())
+    b_extra.push(0)
+    expect_open_err(b_extra.as_slice(), "extra trailing bytes must be rejected")
+
+    // 8-9. Corrupt payload & corrupt integrity digest
+    let mut b_corrupt = copy_bytes(base.as_slice())
+    let last = b_corrupt.len() - 16
+    b_corrupt.set(last, b_corrupt.index_get(last) ^ 0xff)
+    expect_open_err(b_corrupt.as_slice(), "corrupted payload byte must fail integrity")
+    let mut b_digest = copy_bytes(base.as_slice())
+    b_digest.set(224, b_digest.index_get(224) ^ 0x01)
+    expect_open_err(b_digest.as_slice(), "corrupted integrity digest must fail")
+
+    // 10-11. Directory tampering
+    let mut b_dir = copy_bytes(base.as_slice())
+    b_dir.set(257, 9)
+    recompute_integrity_in_place(mut b_dir)
+    expect_open_err(b_dir.as_slice(), "wrong section record_version must fail")
+    let mut b_reord = copy_bytes(base.as_slice())
+    b_reord.set(256, 1)
+    recompute_integrity_in_place(mut b_reord)
+    expect_open_err(b_reord.as_slice(), "reordered section tag must fail")
+
+    // 12. Arithmetic overflow
+    match kqx_table_end(16, 0x4000000000000000, 8, 1024) {
+        Ok(_) => require(false, "overflowing kqx_table_end must fail"),
+        Err(ExportError.Overflow) => {},
+        Err(_) => require(false, "expected Overflow error"),
+    }
+
+    // 13. UTF-8 validation
+    let valid_utf8: [4]u8 = [0x6b, 0x6f, 0x76, 0x61]
+    let bad_utf8_trunc: [2]u8 = [0xc3, 0x00]
+    let bad_utf8_overlong: [2]u8 = [0xc0, 0xaf]
+    require(kqx_validate_utf8(valid_utf8.as_slice()), "valid UTF-8 must pass")
+    require(!kqx_validate_utf8(bad_utf8_trunc.as_slice()), "truncated UTF-8 must fail")
+    require(!kqx_validate_utf8(bad_utf8_overlong.as_slice()), "overlong UTF-8 must fail")
+
+    // 14. Finding #8: Tampered lookup hash rejected!
+    let mut b_badhash = copy_bytes(base.as_slice())
+    let loff = builtin.to[i64](read_u32_le(b_badhash.as_slice(), 196))
+    write_u64_into(mut b_badhash, loff + 8, 0xdeadbeefcafebabe)
+    recompute_integrity_in_place(mut b_badhash)
+    expect_open_err(b_badhash.as_slice(), "tampered lookup name_hash MUST be rejected (R1 #8)")
+
+    // 15. Finding #8: Duplicate primary identity (0x02) with DIFFERENT element_index rejected by writer!
+    let p_id = canon_hash_str("p", "dup")
+    let mut w_dup = kqex2_writer_new(p_id, p_id, p_id, p_id, p_id)
+    let _ = w_dup.add_string("a")
+    let _ = w_dup.add_string("b")
+    w_dup.add_identity_lookup(KQX_SEC_STRINGS, p_id, 0)
+    w_dup.add_identity_lookup(KQX_SEC_STRINGS, p_id, 1) // DIFFERENT elem_idx, SAME (ns, name)!
+    match w_dup.finish() {
+        Ok(_) => require(false, "duplicate 0x02 primary identity with different elem_idx MUST be rejected (R1 #8)"),
+        Err(ExportError.InvalidLookup) => {},
+        Err(_) => require(false, "expected InvalidLookup"),
+    }
+
+    // 16. Finding #9: Relocation targeting WRONG section tag MUST be rejected on lazy load!
+    let mut w_badrel = kqex2_writer_new(p_id, p_id, p_id, p_id, p_id)
+    let s0 = w_badrel.add_string("bad_ret_ty")
+    let wrong_relocs: [1]RelocEntry = [
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRINGS, flags: 0, elem_idx: s0 },
+    ]
+    let _ = w_badrel.add_const(wrong_relocs.as_slice(), ConstRecord {
+        identity: p_id,
+        type_reloc: 0, // points to STRINGS, NOT STRUCTURAL_TYPES!
+        kind: 2, flags: 0, int_value: 1,
+    })
+    let oob_relocs: [1]RelocEntry = [
+        RelocEntry { pkg_ref: 0, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: 99 }, // OOB!
+    ]
+    let _ = w_badrel.add_const(oob_relocs.as_slice(), ConstRecord {
+        identity: canon_hash_str("p", "oob"),
+        type_reloc: 0,
+        kind: 2, flags: 0, int_value: 2,
+    })
+    let badrel_buf = match w_badrel.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "w_badrel.finish failed"); return },
+    }
+    let mut badrel_view = match open_kqex2(0, badrel_buf.as_slice()) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "badrel_buf should open"); return },
+    }
+    match badrel_view.load_const(0) {
+        Ok(_) => require(false, "wrong target section relocation MUST fail (R1 #9)"),
+        Err(ExportError.InvalidReference) => {},
+        Err(_) => require(false, "expected InvalidReference for wrong section"),
+    }
+    match badrel_view.load_const(1) {
+        Ok(_) => require(false, "OOB local element relocation MUST fail (R1 #9)"),
+        Err(ExportError.InvalidReference) => {},
+        Err(_) => require(false, "expected InvalidReference for OOB reloc"),
+    }
+
+    // 17. Finding #10: Record-level upper mask bits, borrow cap, & truncated tail rejected!
+    let mut w_bad = kqex2_writer_new(p_id, p_id, p_id, p_id, p_id)
+    let empty_r: [0]RelocEntry = []
+    let _ = w_bad.add_effect(empty_r.as_slice(), EffectRecord {
+        identity: p_id,
+        may_mask: 0x20, unknown_mask: 0, guarantee_mask: 0, positive_mask: 0,
+        effects_of_mask: 0, cb_io: 0, cb_mut: 0, cb_alloc: 0, cb_suspend: 0, cb_panic: 0,
+        may_block: 1, trap_free: 2, policy_version: 34,
+        scoped_mut_params: Vec[u16].new(),
+    })
+    let _ = w_bad.add_borrow(empty_r.as_slice(), BorrowProjRecord {
+        subject_key: p_id, return_origin: 1, captures_known: true,
+        exit_drop_mask: 0, precondition_mask: 0, unknown_flags: 0,
+        source_param: 0, invalidation_mask: 0, suspend_req_mask: 0,
+        param_count: 1, defining_pkg: p_id, defining_sym: p_id,
+        cap_known: 0x01, cap_granted: 0x02,
+        param_roles: Vec[u8].new(), handoff_params: Vec[u16].new(),
+    })
+    // Trailing extra byte in EffectRecord tail (raw element)
+    let mut bad_tail: [66]u8 = [0; 66] // 4B reloc header + 60B effect + 2 extra trailing bytes!
+    let _ = w_bad.add_element_raw(KQX_SEC_EFFECT_FACTS, bad_tail.as_slice())
+
+    let bad_buf = match w_bad.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "w_bad.finish failed"); return },
+    }
+    let mut bad_view = match open_kqex2(0, bad_buf.as_slice()) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "bad_buf container should open"); return },
+    }
+    match bad_view.load_effects(0) {
+        Ok(_) => require(false, "effect upper mask bit MUST be rejected"),
+        Err(ExportError.InvalidRecord) => {},
+        Err(_) => require(false, "wrong error for bad effect mask"),
+    }
+    match bad_view.load_borrow_proj(0) {
+        Ok(_) => require(false, "granted & ~known != 0 MUST be rejected"),
+        Err(ExportError.InvalidRecord) => {},
+        Err(_) => require(false, "wrong error for bad borrow capability"),
+    }
+    match bad_view.load_effects(1) {
+        Ok(_) => require(false, "trailing bytes in counted tail MUST be rejected (R1 #10)"),
+        Err(ExportError.InvalidRecord) => {},
+        Err(_) => require(false, "expected InvalidRecord for trailing tail bytes"),
+    }
+
+    // 18. R2 #4: Foreign relocation element bounds (unbound -> MissingDependency,
+    //     bound in-bounds -> Ok, bound OOB -> InvalidReference)!
+    let fpkg_key = make_stable_pkg_key("foreign_dep", "foreign_dep", "local", "1.0", "", "")
+    let mut w_foreign = kqex2_writer_new(p_id, p_id, p_id, fpkg_key.digest, p_id)
+    let empty_fr: [0]RelocEntry = []
+    let _ = w_foreign.add_type(empty_fr.as_slice(), TypeRecord {
+        identity: canon_hash_str("fty", "i64"),
+        kind: 1, flags: 0, tag_bits: 64,
+        nominal_reloc: KQX2_ABSENT_RELOC, trait_reloc: KQX2_ABSENT_RELOC,
+        generic_binder: 0xffffffff, callable_effects: 0, callback_caps: 0,
+    })
+    let fbuf = match w_foreign.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "w_foreign.finish failed"); return },
+    }
+    let fview = match open_kqex2(2, fbuf.as_slice()) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "open foreign view failed"); return },
+    }
+
+    let mut w_consumer = kqex2_writer_new(p_id, p_id, p_id, p_id, p_id)
+    w_consumer.add_foreign_package(ForeignPackageRow {
+        package_key: fpkg_key,
+        content_digest: fview.content_digest,
+        abi_fingerprint: p_id,
+    })
+    let ok_frel: [1]RelocEntry = [RelocEntry { pkg_ref: 1, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: 0 }]
+    let oob_frel: [1]RelocEntry = [RelocEntry { pkg_ref: 1, section: KQX_SEC_STRUCTURAL_TYPES, flags: 0, elem_idx: 5 }]
+    let _ = w_consumer.add_const(ok_frel.as_slice(), ConstRecord { identity: p_id, type_reloc: 0, kind: 2, flags: 0, int_value: 7 })
+    let _ = w_consumer.add_const(oob_frel.as_slice(), ConstRecord { identity: canon_hash_str("p", "foob"), type_reloc: 0, kind: 2, flags: 0, int_value: 9 })
+    let cbuf = match w_consumer.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "w_consumer.finish failed"); return },
+    }
+    let mut cview = match open_kqex2(1, cbuf.as_slice()) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "open consumer view failed"); return },
+    }
+    // Unbound foreign relocation MUST fail closed with MissingDependency
+    match cview.load_const(0) {
+        Ok(_) => require(false, "R2 #4: unbound foreign reloc MUST fail closed"),
+        Err(ExportError.MissingDependency) => {},
+        Err(_) => require(false, "R2 #4: expected MissingDependency"),
+    }
+    // R3 #2: bind_foreign_view MUST reject wrong package_identity (IdentityMismatch)
+    // AND matching package_identity with wrong content_digest (IntegrityMismatch)!
+    let other_pkg = make_stable_pkg_key("wrong_dep", "wrong_dep", "local", "1.0", "", "")
+    let mut w_wrong_id = kqex2_writer_new(p_id, p_id, p_id, other_pkg.digest, p_id)
+    let wrong_id_buf = match w_wrong_id.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "w_wrong_id.finish failed"); return },
+    }
+    let wrong_id_view = match open_kqex2(3, wrong_id_buf.as_slice()) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "open wrong_id_view failed"); return },
+    }
+    match cview.bind_foreign_view(1, wrong_id_view) {
+        Ok(_) => require(false, "R3 #2: wrong foreign package_identity MUST fail closed"),
+        Err(ExportError.IdentityMismatch) => {},
+        Err(_) => require(false, "R3 #2: expected IdentityMismatch"),
+    }
+    let mut w_wrong_digest = kqex2_writer_new(p_id, p_id, p_id, fpkg_key.digest, p_id)
+    let _ = w_wrong_digest.add_string("tampered_content")
+    let wrong_digest_buf = match w_wrong_digest.finish() {
+        Ok(move b) => move b,
+        Err(_) => { require(false, "w_wrong_digest.finish failed"); return },
+    }
+    let wrong_digest_view = match open_kqex2(4, wrong_digest_buf.as_slice()) {
+        Ok(move v) => move v,
+        Err(_) => { require(false, "open wrong_digest_view failed"); return },
+    }
+    match cview.bind_foreign_view(1, wrong_digest_view) {
+        Ok(_) => require(false, "R3 #2: wrong foreign content_digest MUST fail closed"),
+        Err(ExportError.IntegrityMismatch) => {},
+        Err(_) => require(false, "R3 #2: expected IntegrityMismatch"),
+    }
+    // Bind real matching foreign view: elem 0 succeeds, elem 5 fails with InvalidReference!
+    match cview.bind_foreign_view(1, fview) {
+        Ok(_) => {},
+        Err(_) => { require(false, "bind_foreign_view failed"); return },
+    }
+    match cview.load_const(0) {
+        Ok(c) => require(c.int_value == 7, "bound in-bounds foreign reloc must load"),
+        Err(_) => require(false, "R2 #4: bound in-bounds foreign reloc should succeed"),
+    }
+    match cview.load_const(1) {
+        Ok(_) => require(false, "R2 #4: bound OOB foreign reloc MUST fail closed"),
+        Err(ExportError.InvalidReference) => {},
+        Err(_) => require(false, "R2 #4: expected InvalidReference for OOB foreign reloc"),
+    }
+
+    println("  [OK] adversarial_fail_closed_corpus (18 categories incl. R1 #8-10 + R2 #4-5 + R3 #2)")
+}
+
+fn main() -> void {
+    println("=== SW1 Test Suite 2: KQEX v2 Wire Format & Lazy Reader ===")
+    test_round_trip_tails_and_pinned_backing()
+    test_500_pkg_10000_def_lazy_index()
+    test_adversarial_fail_closed_corpus()
+    println("PASS: test_kqex2_codec (3/3)")
+}

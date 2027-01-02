@@ -89,7 +89,7 @@ impl JsonView {
             return None
         }
         if item < 0 || item >= node[0].keys.len() { return None }
-        return Some(node[0].keys.index_get(item))
+        return Some(node[0].keys.as_slice()[item])
     }
 
     fn object_value_at(self, index: i64, item: i64) -> Option[i64] {
@@ -108,7 +108,7 @@ impl JsonView {
         }
         let mut item = 0
         while item < node[0].keys.len() {
-            if node[0].keys.index_get(item) == name {
+            if node[0].keys.as_slice()[item] == name {
                 return Some(node[0].children.index_get(item))
             }
             item += 1
@@ -334,10 +334,10 @@ fn destroy_nodes(move nodes: Vec[SchemaJsonNode]) -> void {
 }
 
 fn json_equal(left_doc: JsonView, left: i64, right_doc: JsonView, right: i64,
-    depth: i64, budget: Option[ValidationBudget],
+    depth: i64, mut budget: ValidationBudget,
 ) -> Result[bool, SchemaError] {
-    if let Some(ctx) = budget {
-        charge_validation_steps(ctx, 1)?
+    if budget.max_steps >= 0 {
+        charge_validation_steps(mut budget, 1)?
     }
     if depth >= JSON_SCHEMA_MAX_DEPTH {
         return Ok(false)
@@ -354,15 +354,15 @@ fn json_equal(left_doc: JsonView, left: i64, right_doc: JsonView, right: i64,
         return Ok(a[0].flag == b[0].flag)
     }
     if a[0].kind == VALUE_NUMBER {
-        if let Some(ctx) = budget {
+        if budget.max_steps >= 0 {
             let bytes = byte_len(a[0].number.digits) + byte_len(a[0].number.order.prefix)
-            charge_validation_steps(ctx, bytes / 32)?
+            charge_validation_steps(mut budget, bytes / 32)?
         }
         return Ok(compare_numbers(a[0].number, b[0].number) == 0)
     }
     if a[0].kind == VALUE_STRING {
-        if let Some(ctx) = budget {
-            charge_validation_steps(ctx, byte_len(a[0].text) / 32)?
+        if budget.max_steps >= 0 {
+            charge_validation_steps(mut budget, byte_len(a[0].text) / 32)?
         }
         return Ok(a[0].text == b[0].text)
     }
@@ -374,7 +374,7 @@ fn json_equal(left_doc: JsonView, left: i64, right_doc: JsonView, right: i64,
         while index < a[0].children.len() {
             let left_child = a[0].children.index_get(index)
             let right_child = b[0].children.index_get(index)
-            if !json_equal(left_doc, left_child, right_doc, right_child, depth + 1, budget)? {
+            if !json_equal(left_doc, left_child, right_doc, right_child, depth + 1, mut budget)? {
                 return Ok(false)
             }
             index += 1
@@ -386,14 +386,14 @@ fn json_equal(left_doc: JsonView, left: i64, right_doc: JsonView, right: i64,
     }
     let mut index = 0
     while index < a[0].keys.len() {
-        let key = a[0].keys.index_get(index)
+        let key = a[0].keys.as_slice()[index]
         let left_child = a[0].children.index_get(index)
-        if let Some(ctx) = budget {
+        if budget.max_steps >= 0 {
             let lookup_work = b[0].keys.len() * (1 + byte_len(key) / 32)
-            charge_validation_steps(ctx, lookup_work)?
+            charge_validation_steps(mut budget, lookup_work)?
         }
         let Some(right_child) = right_doc.object_member(right, key) else { return Ok(false) }
-        if !json_equal(left_doc, left_child, right_doc, right_child, depth + 1, budget)? {
+        if !json_equal(left_doc, left_child, right_doc, right_child, depth + 1, mut budget)? {
             return Ok(false)
         }
         index += 1

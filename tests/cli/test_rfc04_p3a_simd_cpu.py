@@ -149,7 +149,7 @@ let _ = {expr}
                 self.assertEqual(manifest.read_text(), rewritten)
 
     def test_object_cache_schema_excludes_pre_fix_simd_objects(self):
-        source = (ROOT / "compiler/kova_query_build.kova").read_text(encoding="utf-8")
+        source = (ROOT / "compiler/kova_query_build_cas.kova").read_text(encoding="utf-8")
         key = source.split("fn qbuild_shard_cache_key_ext(", 1)[1].split("\n}", 1)[0]
         schema = re.search(r'"kova-m31-obj-v(\d+)\\n"', key)
         self.assertIsNotNone(schema)

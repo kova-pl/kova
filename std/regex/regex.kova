@@ -112,28 +112,30 @@ impl Regex {
 
     fn step_states(
         self,
-        mut current: RxStateSet,
-        mut next_states: RxStateSet,
+        mut ws: RxWorkspace,
+        use_first: bool,
         pos: i64,
         size: i64,
         scalar: RxScalar,
         best_start_in: i64,
         best_end_in: i64,
         start_more_in: bool,
+        early_exit: bool,
     ) -> RxStepResult {
         let mut best_start = best_start_in
         let mut best_end = best_end_in
         let mut start_more = start_more_in
         let program = self.program.as_slice()
         if start_more {
-            current.add(program, self.start, pos, pos, size)
+            ws.add(use_first, program, self.start, pos, pos, size)
         }
-        next_states.clear()
+        ws.clear(!use_first)
+        let cur_len = ws.len(use_first)
         let mut index = 0
-        while index < current.len() {
-            let state = current.state(index)
-            let origin = current.origin(index)
-            let op = self.program[state * 3]
+        while index < cur_len {
+            let state = ws.state(use_first, index)
+            let origin = ws.origin(use_first, index)
+            let op = program[state * 3]
             if op == op_match() {
                 if best_start < 0 || origin < best_start {
                     best_start = origin
@@ -142,16 +144,24 @@ impl Regex {
                     best_end = pos
                 }
                 start_more = false
+                if early_exit {
+                    return RxStepResult {
+                        best_start: best_start,
+                        best_end: best_end,
+                        start_more: false,
+                        done: true,
+                    }
+                }
                 // Later threads at this position have lower priority.
                 break
             } else if pos < size && rx_matches_state(program, state, scalar.code) {
-                let target = self.program[state * 3 + 2]
+                let target = program[state * 3 + 2]
                 let next_pos = pos + scalar.width
-                next_states.add(program, target, origin, next_pos, size)
+                ws.add(!use_first, program, target, origin, next_pos, size)
             }
             index += 1
         }
-        let done = best_start >= 0 && next_states.len() == 0
+        let done = best_start >= 0 && ws.len(!use_first) == 0
         return RxStepResult {
             best_start: best_start,
             best_end: best_end,
@@ -160,17 +170,18 @@ impl Regex {
         }
     }
 
-    // Search without materializing the matched text using caller-owned state sets.
+    // Search without materializing the matched text using a caller-owned workspace.
     // Threads are ordered by start offset and then source priority. The earliest
     // start wins; inside one start, the first matching branch fixes the end, while
-    // higher-priority live threads may extend it.
-    fn find_span_with_sets(
+    // higher-priority live threads may extend it. When `early_exit` is true
+    // (used by `is_match`), stop as soon as any valid complete match is reached.
+    fn find_span_with_workspace(
         self,
         base: i64,
         size: i64,
         from: i64,
-        mut first: RxStateSet,
-        mut second: RxStateSet,
+        mut ws: RxWorkspace,
+        early_exit: bool,
     ) -> RxSpanSearch {
         let mut start_at = if from < 0 { 0 } else if from > size { size } else { from }
         // A byte offset inside a multibyte scalar is advanced to the next
@@ -182,8 +193,8 @@ impl Regex {
             }
             start_at += 1
         }
-        first.clear()
-        second.clear()
+        ws.clear(true)
+        ws.clear(false)
         let mut use_first = true
         let mut best_start = -1
         let mut best_end = -1
@@ -191,17 +202,10 @@ impl Regex {
         let mut pos = start_at
         while pos <= size {
             let scalar = rx_decode_scalar(base, size, pos)
-            let step = if use_first {
-                self.step_states(
-                    mut first, mut second, pos, size, scalar,
-                    best_start, best_end, start_more,
-                )
-            } else {
-                self.step_states(
-                    mut second, mut first, pos, size, scalar,
-                    best_start, best_end, start_more,
-                )
-            }
+            let step = self.step_states(
+                mut ws, use_first, pos, size, scalar,
+                best_start, best_end, start_more, early_exit,
+            )
             best_start = step.best_start
             best_end = step.best_end
             start_more = step.start_more
@@ -222,11 +226,9 @@ impl Regex {
         let bytes = text.as_bytes()
         let size = bytes.len()
         let base = text_bytes_base(text)
-        let mut first = RxStateSet.create(self.size)
-        let mut second = RxStateSet.create(self.size)
-        defer first.drop()
-        defer second.drop()
-        let search = self.find_span_with_sets(base, size, from, mut first, mut second)
+        let mut ws = RxWorkspace.create(self.size)
+        defer ws.drop()
+        let search = self.find_span_with_workspace(base, size, from, mut ws, false)
         if !search.found {
             return None
         }
@@ -237,11 +239,9 @@ impl Regex {
         let bytes = text.as_bytes()
         let size = bytes.len()
         let base = text_bytes_base(text)
-        let mut first = RxStateSet.create(self.size)
-        let mut second = RxStateSet.create(self.size)
-        defer first.drop()
-        defer second.drop()
-        let search = self.find_span_with_sets(base, size, from, mut first, mut second)
+        let mut ws = RxWorkspace.create(self.size)
+        defer ws.drop()
+        let search = self.find_span_with_workspace(base, size, from, mut ws, false)
         if !search.found {
             return None
         }
@@ -257,14 +257,12 @@ impl Regex {
         let bytes = text.as_bytes()
         let size = bytes.len()
         let base = text_bytes_base(text)
-        let mut first = RxStateSet.create(self.size)
-        let mut second = RxStateSet.create(self.size)
-        defer first.drop()
-        defer second.drop()
+        let mut ws = RxWorkspace.create(self.size)
+        defer ws.drop()
         let mut pos = 0
         while pos <= size {
-            let search = self.find_span_with_sets(
-                base, size, pos, mut first, mut second,
+            let search = self.find_span_with_workspace(
+                base, size, pos, mut ws, false,
             )
             if !search.found {
                 break
@@ -290,10 +288,12 @@ impl Regex {
     }
 
     pub fn is_match(self, text: String) -> bool {
-        return match self.find_span(text, 0) {
-            Some(_) => true,
-            None => false,
-        }
+        let bytes = text.as_bytes()
+        let size = bytes.len()
+        let base = text_bytes_base(text)
+        let mut ws = RxWorkspace.create(self.size)
+        defer ws.drop()
+        return self.find_span_with_workspace(base, size, 0, mut ws, true).found
     }
 
     pub fn find(self, text: String) -> Option[Match] {

@@ -1,0 +1,71 @@
+package std.task
+
+import std.mem.{__alloc_state, __free_state}
+
+@no_suspend
+extern "C" fn kova_tpc_admission_failed()
+
+type ShardConsumer = extern "C" fn(i64) -> void
+
+@no_suspend
+extern "C" fn kova_tpc_publish(group: usize, shard: i64, run: ShardConsumer,
+                               discard: ShardConsumer, address: i64) -> i32
+
+// A typed capture and its destination handler travel as one Send owner.
+@unique
+pub struct ShardMessage { job: send once fn() -> void }
+
+impl ShardMessage {
+    pub fn new(move job: send once fn() -> void) -> ShardMessage {
+        return ShardMessage { job: move job }
+    }
+
+    pub fn into_job(move self) -> send once fn() -> void {
+        let ShardMessage { job: job } = move self
+        return move job
+    }
+}
+
+pub enum ShardSendErr { Full, Closed, InvalidShard, OutOfMemory }
+
+@unique
+pub struct ShardRejected {
+    pub reason: ShardSendErr,
+    pub message: ShardMessage,
+}
+
+fn take_message(address: i64) -> ShardMessage {
+    defer __free_state(address)
+    return unsafe { ptr_load[ShardMessage](address, 0) }
+}
+
+fn publish_shard(group: usize, shard: i64, move message: ShardMessage) -> Result[void, ShardRejected] {
+    // Reserve the full runnable wrapper before handing over ownership.
+    // Until acceptance the slot contains only the recoverable Send message.
+    let address = __alloc_state(builtin.size_of[TaskBody]())
+    if address == 0 {
+        return Err(ShardRejected { reason: ShardSendErr.OutOfMemory, message: move message })
+    }
+    unsafe { ptr_store[ShardMessage](address, 0, move message) }
+    let run: ShardConsumer = |p: i64| {
+        let owner = unsafe { ptr_load[ShardMessage](p, 0) }
+        let task = TaskBody { body: owner.into_job(), limiter: 0 }
+        unsafe { ptr_store[TaskBody](p, 0, move task) }
+        if publish_task(unsafe { kova_tpc_local_manager() }, false, p).is_err() {
+            defer __free_state(p)
+            unsafe { kova_tpc_admission_failed() }
+            let unused = unsafe { ptr_load[TaskBody](p, 0) }
+        }
+    }
+    let discard: ShardConsumer = |p: i64| {
+        let unused = take_message(p)
+    }
+    let status = unsafe { kova_tpc_publish(group, shard, run, discard, address) }
+    if status == 0 { return Ok(void) }
+    let reason = match status {
+        1 => ShardSendErr.Full,
+        2 => ShardSendErr.Closed,
+        _ => ShardSendErr.InvalidShard,
+    }
+    return Err(ShardRejected { reason: reason, message: take_message(address) })
+}

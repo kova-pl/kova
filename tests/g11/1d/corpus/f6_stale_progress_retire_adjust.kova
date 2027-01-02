@@ -1,0 +1,49 @@
+package main
+import std.fmt.{fmt_i64, fmt_u64}
+import std.task.{TaskMgr}
+import std.time.{Deadline}
+import std.task.admission.{AdmissionMgr, AdaptiveConfig, AdmissionMode, ProgressPublisher}
+import std.obs.progress.{ProgressProvider, ProgressSnapshotV1}
+
+fn main() {
+    let cfg = AdaptiveConfig {
+        mode: AdmissionMode.Adaptive, min_limit: 1, max_limit: 3, initial_limit: 2,
+        target_rtt_us: 100, backoff_num: 1, backoff_den: 2, sample_window: 1,
+    }
+    let Some(move old) = AdmissionMgr.new_bounded(cfg, 7, 4, 1) else { assert(false); return }
+    let mut retired = move old
+    let mut publisher = ProgressPublisher.new()
+    let cell = publisher.reader()
+    let mut source = ProgressProvider.new(2)
+    assert(publisher.publish(source.observe_v1(7, 1, 100, 3, 1, 5)))
+    assert(retired.refresh_from_cells(7, 0, cell, 100, 5))
+    let stale: ProgressSnapshotV1 = source.observe_v1(7, 2, 101, 4, 1, 1)
+    retired.close()
+    let Some(move next) = AdmissionMgr.new_bounded(cfg, 8, 4, 1) else { assert(false); return }
+    let mut current = move next
+    assert(!current.refresh_from_cells(8, 0, cell, 101, 5))
+    let mut fresh = ProgressProvider.new(2)
+    assert(publisher.publish(fresh.observe_v1(8, 1, 102, 3, 1, 5)))
+    let tasks = TaskMgr.local(2)
+    defer tasks.destroy()
+    // A delayed write competes with the new controller's first cell read.
+    assert(tasks.spawn(move || {
+        let mut writer = move publisher
+        assert(!writer.publish(stale))
+    }).is_ok())
+    assert(!retired.apply_progress_snapshot(7, 1, stale, 102, 5))
+    assert(!current.apply_progress_snapshot(8, 0, stale, 102, 5))
+    assert_eq(current.authority().revision, 0)
+    assert(current.refresh_from_cells(8, 0, cell, 102, 5))
+    assert(tasks.join(Deadline.none()))
+    let Some(still_current) = cell.read(8) else { assert(false); return }
+    assert_eq(still_current.generation, 8)
+    assert_eq(still_current.revision, 1)
+    let update = fresh.observe_v1(8, 2, 103, 4, 1, 1)
+    assert(current.apply_progress_snapshot(8, 1, update, 103, 5))
+    assert_eq(current.snapshot().max_inflight, 3)
+    assert_eq(current.authority().revision, 2)
+    println("stale=rejected generation=" + fmt_u64(still_current.generation)
+        + " revision=" + fmt_u64(current.authority().revision)
+        + " target=" + fmt_i64(current.snapshot().max_inflight))
+}

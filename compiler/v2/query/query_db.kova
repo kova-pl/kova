@@ -1,0 +1,1470 @@
+//! Compiler v2 `QueryDb v2` red-green demand-driven verification engine
+//! (SDD-03 §2.3–2.4, §3.3–3.8, §7.5, §9.1).
+//!
+//! Features:
+//! - Revision counter (`Revision`, starts at 1; 0 reserved for unverified)
+//! - `QueryNode` with `value_fp`, `verified_at`, `changed_at`, ordered `dep_list`,
+//!   and explicit `neg_dep_list` (negative dependency tracking)
+//! - Exact red-green `try_mark_green`: checks deps in recorded order, stops on
+//!   first changed dep, recomputes ONLY if a dep changed, and performs
+//!   independent early-cutoff backdating on both value and all 13 projections
+//! - `QueryStack` cycle detection + coordinator wait-for graph iterative DFS
+//! - Payload eviction and fail-closed digest-verified rehydration
+//! - Ticket-based commit predicate rejecting stale/superseded commits
+//! - Exact `QueryStatsV2` telemetry matching SDD-03 §9.1 & SDD-06 V0/V3 gates
+package query
+
+import std.collections.{Vec, HashMap}
+import keys
+
+// ── Stamps, Dependencies, Outcomes (SDD-03 §2.3) ─────────────────────────────
+
+@derive(Clone, Debug)
+pub struct ValueStamp {
+    pub digest: Digest,
+    pub value_fp: Fingerprint128,
+    pub changed_at: Revision,
+}
+
+pub fn value_stamp_zero() -> ValueStamp {
+    return ValueStamp {
+        digest: digest_zero(),
+        value_fp: fp128_zero(),
+        changed_at: revision_zero(),
+    }
+}
+
+pub fn value_stamp_from_digest(d: Digest, rev: Revision) -> ValueStamp {
+    return ValueStamp {
+        digest: d,
+        value_fp: fp128_from_digest(d),
+        changed_at: rev,
+    }
+}
+
+/// Canonical absence stamp for negative dependencies (SDD-03 §7.5).
+/// Never produces a zero digest so absence cannot be conflated with uninitialized state.
+pub fn absence_stamp(
+    lookup_desc: Digest,
+    namespace_digest: Digest,
+    policy_digest: Digest,
+    context_digest: Digest,
+    rev: Revision
+) -> ValueStamp {
+    let mut h = canon_hasher_new("absence")
+    h.write_digest(lookup_desc)
+    h.write_digest(namespace_digest)
+    h.write_digest(policy_digest)
+    h.write_digest(context_digest)
+    h.write_bool(false)
+    let d = h.finalize()
+    return ValueStamp {
+        digest: d,
+        value_fp: fp128_from_digest(d),
+        changed_at: rev,
+    }
+}
+
+pub enum DepEdgeKind {
+    Value,
+    Projected,
+    Namespace,
+    Negative,
+}
+
+@derive(Clone, Debug)
+pub struct DepEdge {
+    pub kind: DepEdgeKind,
+    pub child_entry: EntryId,
+    pub projection: u8,          // 0..12 for Projected/Namespace, 255 otherwise
+    pub lookup_digest: Digest,   // used for Negative dependencies
+    pub seen_digest: Digest,
+    pub seen_fp: Fingerprint128,
+}
+
+pub fn dep_value(child_entry: EntryId, seen_digest: Digest) -> DepEdge {
+    return DepEdge {
+        kind: DepEdgeKind.Value,
+        child_entry: child_entry,
+        projection: 255,
+        lookup_digest: digest_zero(),
+        seen_digest: seen_digest,
+        seen_fp: fp128_from_digest(seen_digest),
+    }
+}
+
+pub fn dep_projected(child_entry: EntryId, proj: ProjectionKind, seen_digest: Digest) -> DepEdge {
+    return DepEdge {
+        kind: DepEdgeKind.Projected,
+        child_entry: child_entry,
+        projection: builtin.truncate[u8](projection_index(proj)),
+        lookup_digest: digest_zero(),
+        seen_digest: seen_digest,
+        seen_fp: fp128_from_digest(seen_digest),
+    }
+}
+
+pub fn dep_namespace(child_entry: EntryId, proj: ProjectionKind, seen_digest: Digest) -> DepEdge {
+    return DepEdge {
+        kind: DepEdgeKind.Namespace,
+        child_entry: child_entry,
+        projection: builtin.truncate[u8](projection_index(proj)),
+        lookup_digest: digest_zero(),
+        seen_digest: seen_digest,
+        seen_fp: fp128_from_digest(seen_digest),
+    }
+}
+
+pub fn dep_negative(child_entry: EntryId, lookup_digest: Digest, seen_absence_digest: Digest) -> DepEdge {
+    return DepEdge {
+        kind: DepEdgeKind.Negative,
+        child_entry: child_entry,
+        projection: 255,
+        lookup_digest: lookup_digest,
+        seen_digest: seen_absence_digest,
+        seen_fp: fp128_from_digest(seen_absence_digest),
+    }
+}
+
+pub enum QueryEntryState {
+    Vacant,
+    Computing,
+    Verified,
+    Failed,
+    Retired,
+}
+
+pub enum CommitOutcome {
+    Committed,
+    EarlyCutoff,
+    Superseded,
+}
+
+pub enum QueryFailure {
+    Cancelled,
+    Superseded,
+    Cycle,
+    Semantic,
+    InvalidArtifact,
+    ResourceExhausted,
+    InternalInvariant,
+}
+
+// ── QueryNode (SDD-03 §2.3) ──────────────────────────────────────────────────
+
+@derive(Clone, Debug)
+pub struct QueryNode {
+    pub id: EntryId,
+    pub key: QueryKey,
+    pub state: QueryEntryState,
+    pub ticket: QueryTicket,
+    pub is_input: bool,
+    pub cancelled: bool,
+    pub authority_scope: RequestId,
+
+    pub value_digest: Digest,
+    pub value_fp: Fingerprint128,
+    pub verified_at: Revision,
+    pub changed_at: Revision,
+
+    // 13 independent early-cutoff projections
+    pub proj_present: [13]bool,
+    pub proj_digests: [13]Digest,
+    pub proj_fps: [13]Fingerprint128,
+    pub proj_changed_at: [13]Revision,
+
+    // Immutable committed ordered dependency log slice in db.dep_log
+    pub dep_start: i64,
+    pub dep_len: i64,
+
+    // Explicit negative dependency log slice in db.neg_dep_log
+    pub neg_dep_start: i64,
+    pub neg_dep_len: i64,
+
+    // Residency & payload summary (independent of verification metadata!)
+    pub payload_resident: bool,
+    pub payload_value: i64,
+    pub payload_present_flag: bool, // e.g., negative lookup target is present
+    pub payload_digest: Digest,     // R2 #2: canonical payload digest for DAG/eviction rehydration
+    pub payload_fp: Fingerprint128,
+}
+
+pub fn query_node_new(id: EntryId, key: QueryKey) -> QueryNode {
+    let z = digest_zero()
+    let zfp = fp128_zero()
+    let zr = revision_zero()
+    return QueryNode {
+        id: id,
+        key: key,
+        state: QueryEntryState.Vacant,
+        ticket: ticket_zero(),
+        is_input: false,
+        cancelled: false,
+        authority_scope: 0,
+        value_digest: z,
+        value_fp: zfp,
+        verified_at: zr,
+        changed_at: zr,
+        proj_present: [false; 13],
+        proj_digests: [z; 13],
+        proj_fps: [zfp; 13],
+        proj_changed_at: [zr; 13],
+        dep_start: 0,
+        dep_len: 0,
+        neg_dep_start: 0,
+        neg_dep_len: 0,
+        payload_resident: false,
+        payload_value: 0,
+        payload_present_flag: false,
+        payload_digest: z,
+        payload_fp: zfp,
+    }
+}
+
+pub fn node_value_stamp(node: QueryNode) -> ValueStamp {
+    return ValueStamp {
+        digest: node.value_digest,
+        value_fp: node.value_fp,
+        changed_at: node.changed_at,
+    }
+}
+
+pub fn node_projection_stamp(node: QueryNode, proj_idx: i64) -> Option[ValueStamp] {
+    if proj_idx < 0 || proj_idx >= PROJECTION_COUNT {
+        return None
+    }
+    if !node.proj_present[proj_idx] {
+        return None
+    }
+    return Some(ValueStamp {
+        digest: node.proj_digests[proj_idx],
+        value_fp: node.proj_fps[proj_idx],
+        changed_at: node.proj_changed_at[proj_idx],
+    })
+}
+
+pub fn is_state_verified(s: QueryEntryState) -> bool {
+    return match s {
+        QueryEntryState.Verified => true,
+        _ => false,
+    }
+}
+
+pub fn is_state_computing(s: QueryEntryState) -> bool {
+    return match s {
+        QueryEntryState.Computing => true,
+        _ => false,
+    }
+}
+
+pub fn is_state_retired(s: QueryEntryState) -> bool {
+    return match s {
+        QueryEntryState.Retired => true,
+        _ => false,
+    }
+}
+
+pub fn is_state_vacant(s: QueryEntryState) -> bool {
+    return match s {
+        QueryEntryState.Vacant => true,
+        _ => false,
+    }
+}
+
+/// Canonical payload digest computed directly from restored payload value and
+/// presence flag (never trusted from an unverified caller-supplied digest).
+pub fn compute_payload_canonical_digest(payload_value: i64, present_flag: bool) -> Digest {
+    let mut h = canon_hasher_new("payload-v2")
+    h.write_bool(present_flag)
+    h.write_i64(payload_value)
+    return h.finalize()
+}
+
+/// Canonical payload digest for byte payloads (SDD-03 §3.8).
+pub fn compute_payload_bytes_digest(data: []u8, present_flag: bool) -> Digest {
+    let mut h = canon_hasher_new("payload-bytes-v2")
+    h.write_bool(present_flag)
+    h.write_bytes(data)
+    return h.finalize()
+}
+
+// ── Cycle Detection (QueryStack + Wait-For Graph, SDD-03 §3.6) ───────────────
+
+@derive(Clone, Debug)
+pub struct StackFrame {
+    pub entry_id: EntryId,
+    pub key: QueryKey,
+    pub ticket: QueryTicket,
+    pub verifying: bool,
+    pub next_dep: u32,
+    pub prev_state: QueryEntryState,
+    pub prev_ticket: QueryTicket,
+    pub prev_cancelled: bool,
+}
+
+pub struct CycleDiagnostic {
+    pub detected: bool,
+    pub speculative: bool,
+    pub keys: Vec[QueryKey],
+    pub entry_ids: Vec[EntryId],
+}
+
+pub fn cycle_diagnostic_none() -> CycleDiagnostic {
+    return CycleDiagnostic {
+        detected: false,
+        speculative: false,
+        keys: Vec[QueryKey].new(),
+        entry_ids: Vec[EntryId].new(),
+    }
+}
+
+@derive(Clone, Debug)
+pub struct WaitEdge {
+    pub from_ticket: u64,
+    pub to_ticket: u64,
+    pub verification_only: bool,
+}
+
+// ── Exact Telemetry Counters (SDD-03 §9.1 & SDD-06 V0/V3) ────────────────────
+
+@derive(Clone, Debug)
+pub struct QueryStatsV2 {
+    pub demands: u64,
+    pub same_revision_hits: u64,
+    pub green_verifications: u64,
+    pub red_verifications: u64,
+    pub exec_count: u64,                // provider_executions
+    pub green_hits: u64,                // same_revision_hits + green_verifications
+    pub early_cutoffs: u64,             // early_cutoff_hits
+    pub projection_cutoffs: [13]u64,
+    pub negative_edges_recorded: u64,
+    pub neg_invalidations: u64,         // negative_dep_invalidations
+    pub hydrations: u64,                // payload_rehydrations
+    pub payload_evictions: u64,
+    pub payload_recomputations: u64,
+    pub corrupt_artifacts_rejected: u64,
+    pub cycles_detected: u64,           // wait_cycles_detected
+    pub cancellations_requested: u64,
+    pub stale_commits_rejected: u64,
+    pub body_typecheck_executions: u64,
+    pub borrow_check_executions: u64,
+    pub effect_scc_executions: u64,
+    pub effect_scc_members_solved: u64,
+    pub layout_scc_executions: u64,
+    pub generic_instantiations: u64,
+    pub export_index_opens: u64,
+    pub export_name_probes: u64,
+    pub export_elements_decoded: u64,
+    pub export_payload_bytes_decoded: u64,
+    pub export_rows_copied: u64,        // PERMANENT ZERO invariant
+    pub merge_from_calls: u64,          // PERMANENT ZERO invariant
+    pub pir_materializations: u64,
+    pub reachability_instruction_visits: u64,
+    pub first_changed_dep_stops: u64,   // proves stop-on-first-changed-dep
+    pub deps_checked: u64,
+    pub speculative_retries: u64,       // Finding #4: speculative cycle retry count
+    pub authority_mismatches: u64,      // Finding #6: request-authority rejections before verification
+}
+
+pub fn query_stats_v2_new() -> QueryStatsV2 {
+    return QueryStatsV2 {
+        demands: 0,
+        same_revision_hits: 0,
+        green_verifications: 0,
+        red_verifications: 0,
+        exec_count: 0,
+        green_hits: 0,
+        early_cutoffs: 0,
+        projection_cutoffs: [0; 13],
+        negative_edges_recorded: 0,
+        neg_invalidations: 0,
+        hydrations: 0,
+        payload_evictions: 0,
+        payload_recomputations: 0,
+        corrupt_artifacts_rejected: 0,
+        cycles_detected: 0,
+        cancellations_requested: 0,
+        stale_commits_rejected: 0,
+        body_typecheck_executions: 0,
+        borrow_check_executions: 0,
+        effect_scc_executions: 0,
+        effect_scc_members_solved: 0,
+        layout_scc_executions: 0,
+        generic_instantiations: 0,
+        export_index_opens: 0,
+        export_name_probes: 0,
+        export_elements_decoded: 0,
+        export_payload_bytes_decoded: 0,
+        export_rows_copied: 0,
+        merge_from_calls: 0,
+        pir_materializations: 0,
+        reachability_instruction_visits: 0,
+        first_changed_dep_stops: 0,
+        deps_checked: 0,
+        speculative_retries: 0,
+        authority_mismatches: 0,
+    }
+}
+
+pub fn query_stats_reset_counters(mut s: QueryStatsV2) -> QueryStatsV2 {
+    return query_stats_v2_new()
+}
+
+// ── Backdating Helper (SDD-03 §3.5) ──────────────────────────────────────────
+
+pub struct BackdateResult {
+    pub stamp: ValueStamp,
+    pub backdated: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn backdate_stamp(
+    has_prev: bool,
+    prev_digest: Digest,
+    prev_fp: Fingerprint128,
+    prev_changed_at: Revision,
+    new_digest: Digest,
+    new_fp: Fingerprint128,
+    rev: Revision
+) -> BackdateResult {
+    if has_prev && digest_eq(prev_digest, new_digest) && fp128_eq(prev_fp, new_fp) {
+        return BackdateResult {
+            stamp: ValueStamp {
+                digest: prev_digest,
+                value_fp: prev_fp,
+                changed_at: prev_changed_at,
+            },
+            backdated: true,
+        }
+    }
+    return BackdateResult {
+        stamp: ValueStamp {
+            digest: new_digest,
+            value_fp: new_fp,
+            changed_at: rev,
+        },
+        backdated: false,
+    }
+}
+
+// ── QueryDb v2 Engine ────────────────────────────────────────────────────────
+
+pub struct QueryDb {
+    pub revision: Revision,
+    pub next_ticket: u64,
+    pub active_request: RequestId,
+    pub nodes: Vec[QueryNode],
+    pub key_to_entry: HashMap[u64, EntryId],
+    pub key_buckets: HashMap[u64, Vec[EntryId]], // collision-safe full-key lookup
+    pub dep_log: Vec[DepEdge],
+    pub neg_dep_log: Vec[DepEdge],
+    pub stack: Vec[StackFrame],
+    pub waits: Vec[WaitEdge],
+    pub stats: QueryStatsV2,
+    pub last_cycle_speculative: bool,
+}
+
+pub fn query_db_new() -> QueryDb {
+    return QueryDb {
+        revision: revision_first(),
+        next_ticket: 1,
+        active_request: 1,
+        nodes: Vec[QueryNode].new(),
+        key_to_entry: HashMap[u64, EntryId].new(),
+        key_buckets: HashMap[u64, Vec[EntryId]].new(),
+        dep_log: Vec[DepEdge].new(),
+        neg_dep_log: Vec[DepEdge].new(),
+        stack: Vec[StackFrame].new(),
+        waits: Vec[WaitEdge].new(),
+        stats: query_stats_v2_new(),
+        last_cycle_speculative: false,
+    }
+}
+
+pub fn query_db_with_capacity(node_cap: i64) -> QueryDb {
+    return QueryDb {
+        revision: revision_first(),
+        next_ticket: 1,
+        active_request: 1,
+        nodes: Vec[QueryNode].with_capacity(node_cap),
+        key_to_entry: HashMap[u64, EntryId].with_capacity(node_cap),
+        key_buckets: HashMap[u64, Vec[EntryId]].new(),
+        dep_log: Vec[DepEdge].with_capacity(node_cap * 2),
+        neg_dep_log: Vec[DepEdge].new(),
+        stack: Vec[StackFrame].with_capacity(64),
+        waits: Vec[WaitEdge].new(),
+        stats: query_stats_v2_new(),
+        last_cycle_speculative: false,
+    }
+}
+
+impl QueryDb {
+    pub fn destroy(move self) -> void {
+        self.nodes.drop()
+        self.key_to_entry.drop()
+        self.key_buckets.drop()
+        self.dep_log.drop()
+        self.neg_dep_log.drop()
+        self.stack.drop()
+        self.waits.drop()
+    }
+
+    /// Advance to the next revision. Existing verified entries become candidates
+    /// for red-green verification against the new revision.
+    pub fn begin_revision(mut self) -> Revision {
+        self.revision = Revision { value: self.revision.value + 1 }
+        return self.revision
+    }
+
+    pub fn current_revision(self) -> Revision {
+        return self.revision
+    }
+
+    pub fn alloc_ticket(mut self) -> QueryTicket {
+        let serial = self.next_ticket
+        self.next_ticket += 1
+        return QueryTicket {
+            revision: self.revision,
+            serial: serial,
+        }
+    }
+
+    pub fn node_count(self) -> i64 {
+        return self.nodes.len()
+    }
+
+    /// Collision-safe interning of a QueryKey to a compact EntryId.
+    pub fn intern_entry(mut self, key: QueryKey) -> EntryId {
+        let h = query_key_hash_u64(key)
+        if let Some(view) = self.key_to_entry.get(h) {
+            let candidate = view[0]
+            if query_key_eq(self.nodes.index_get(builtin.to[i64](candidate)).key, key) {
+                return candidate
+            }
+            // Rare hash collision: check overflow bucket
+            if let Some(bview) = self.key_buckets.get(h) {
+                let mut i: i64 = 0
+                while i < bview[0].len() {
+                    let eid = bview[0].index_get(i)
+                    if query_key_eq(self.nodes.index_get(builtin.to[i64](eid)).key, key) {
+                        return eid
+                    }
+                    i += 1
+                }
+            }
+            let new_id = builtin.truncate[EntryId](self.nodes.len())
+            self.nodes.push(query_node_new(new_id, key))
+            if let Some(mut bmut) = self.key_buckets.get_mut(h) {
+                bmut[0].push(new_id)
+            } else {
+                let mut bv = Vec[EntryId].new()
+                bv.push(new_id)
+                self.key_buckets.insert(h, move bv)
+            }
+            return new_id
+        }
+        let new_id = builtin.truncate[EntryId](self.nodes.len())
+        self.nodes.push(query_node_new(new_id, key))
+        self.key_to_entry.insert(h, new_id)
+        return new_id
+    }
+
+    pub fn find_entry(self, key: QueryKey) -> Option[EntryId] {
+        let h = query_key_hash_u64(key)
+        if let Some(view) = self.key_to_entry.get(h) {
+            let candidate = view[0]
+            if query_key_eq(self.nodes.index_get(builtin.to[i64](candidate)).key, key) {
+                return Some(candidate)
+            }
+            if let Some(bview) = self.key_buckets.get(h) {
+                let mut i: i64 = 0
+                while i < bview[0].len() {
+                    let eid = bview[0].index_get(i)
+                    if query_key_eq(self.nodes.index_get(builtin.to[i64](eid)).key, key) {
+                        return Some(eid)
+                    }
+                    i += 1
+                }
+            }
+        }
+        return None
+    }
+
+    pub fn get_node(self, id: EntryId) -> QueryNode {
+        return self.nodes.index_get(builtin.to[i64](id))
+    }
+
+    /// Update an input query. If the digest is unchanged, `changed_at` stays put!
+    pub fn set_input(
+        mut self,
+        key: QueryKey,
+        digest: Digest,
+        payload_value: i64,
+        present_flag: bool
+    ) -> EntryId {
+        let id = self.intern_entry(key)
+        let idx = builtin.to[i64](id)
+        let mut node = self.nodes.index_get(idx)
+        let fp = fp128_from_digest(digest)
+        let was_verified = is_state_verified(node.state)
+        let bd = backdate_stamp(
+            was_verified,
+            node.value_digest,
+            node.value_fp,
+            node.changed_at,
+            digest,
+            fp,
+            self.revision
+        )
+        node.is_input = true
+        node.state = QueryEntryState.Verified
+        node.value_digest = bd.stamp.digest
+        node.value_fp = bd.stamp.value_fp
+        node.changed_at = bd.stamp.changed_at
+        node.verified_at = self.revision
+        let pd = compute_payload_canonical_digest(payload_value, present_flag)
+        node.authority_scope = 0 // R3 #1: workspace-global input; never retain stale request authority
+        node.payload_resident = true
+        node.payload_value = payload_value
+        node.payload_present_flag = present_flag
+        node.payload_digest = pd
+        node.payload_fp = fp128_from_digest(pd)
+        node.cancelled = false
+        self.nodes.set(idx, node)
+        return id
+    }
+
+    pub fn set_input_i64(mut self, key: QueryKey, val: i64) -> EntryId {
+        let mut h = canon_hasher_new("input-i64")
+        h.write_i64(val)
+        return self.set_input(key, h.finalize(), val, true)
+    }
+
+    pub fn set_input_bytes(mut self, key: QueryKey, data: []u8, payload_value: i64) -> EntryId {
+        let mut h = canon_hasher_new("input-bytes")
+        h.write_bytes(data)
+        return self.set_input(key, h.finalize(), payload_value, true)
+    }
+
+    /// Check whether a node is already verified at the current revision.
+    pub fn is_fresh_this_revision(self, id: EntryId) -> bool {
+        let node = self.nodes.index_get(builtin.to[i64](id))
+        if !is_state_verified(node.state) {
+            return false
+        }
+        if node.authority_scope != 0 && node.authority_scope != self.active_request {
+            return false
+        }
+        return revision_eq(node.verified_at, self.revision)
+    }
+
+    /// Check one recorded dependency edge against current child state.
+    /// Does NOT recursively verify the child; caller must have verified the child first.
+    pub fn edge_matches_current(mut self, edge: DepEdge) -> bool {
+        let child = self.nodes.index_get(builtin.to[i64](edge.child_entry))
+        if !is_state_verified(child.state) {
+            return false
+        }
+        match edge.kind {
+            DepEdgeKind.Value => {
+                return digest_eq(child.value_digest, edge.seen_digest) &&
+                    fp128_eq(child.value_fp, edge.seen_fp)
+            },
+            DepEdgeKind.Projected => {
+                let p = builtin.to[i64](edge.projection)
+                if p < 0 || p >= PROJECTION_COUNT {
+                    return false
+                }
+                if !child.proj_present[p] {
+                    return false
+                }
+                return digest_eq(child.proj_digests[p], edge.seen_digest) &&
+                    fp128_eq(child.proj_fps[p], edge.seen_fp)
+            },
+            DepEdgeKind.Namespace => {
+                let p = builtin.to[i64](edge.projection)
+                if p < 0 || p >= PROJECTION_COUNT {
+                    return false
+                }
+                if !child.proj_present[p] {
+                    return false
+                }
+                return digest_eq(child.proj_digests[p], edge.seen_digest) &&
+                    fp128_eq(child.proj_fps[p], edge.seen_fp)
+            },
+            DepEdgeKind.Negative => {
+                // If child now reports presence OR absence digest changed, invalidate!
+                if child.payload_present_flag {
+                    self.stats.neg_invalidations += 1
+                    return false
+                }
+                if !digest_eq(child.value_digest, edge.seen_digest) {
+                    self.stats.neg_invalidations += 1
+                    return false
+                }
+                return true
+            },
+        }
+    }
+
+    /// Shallow ordered red-green check (assumes deps are already verified at current rev).
+    /// Stops at the FIRST changed observation (SDD-03 §3.4).
+    pub fn try_mark_green(mut self, id: EntryId) -> bool {
+        let idx = builtin.to[i64](id)
+        let node = self.nodes.index_get(idx)
+        if !is_state_verified(node.state) {
+            return false
+        }
+        if node.authority_scope != 0 && node.authority_scope != self.active_request {
+            self.stats.authority_mismatches += 1
+            self.stats.red_verifications += 1
+            return false
+        }
+        if revision_eq(node.verified_at, self.revision) {
+            self.stats.same_revision_hits += 1
+            self.stats.green_hits += 1
+            return true
+        }
+        if node.is_input {
+            let mut updated = node
+            updated.verified_at = self.revision
+            self.nodes.set(idx, updated)
+            self.stats.green_verifications += 1
+            self.stats.green_hits += 1
+            return true
+        }
+
+        // Check SINGLE UNIFIED ordered dependency log (positive + negative interleaved
+        // in exact execution order!). STOP on the FIRST changed edge (SDD-03 §3.4).
+        let mut i: i64 = 0
+        while i < node.dep_len {
+            let edge = self.dep_log.index_get(node.dep_start + i)
+            self.stats.deps_checked += 1
+            if !self.edge_matches_current(edge) {
+                self.stats.first_changed_dep_stops += 1
+                self.stats.red_verifications += 1
+                return false
+            }
+            i += 1
+        }
+
+        let mut updated = self.nodes.index_get(idx)
+        updated.verified_at = self.revision
+        self.nodes.set(idx, updated)
+        self.stats.green_verifications += 1
+        self.stats.green_hits += 1
+        return true
+    }
+
+    /// Remove the exact stack frame matching `(id, ticket)` even if non-top,
+    /// returning the removed frame if found.
+    fn remove_stack_frame_for(mut self, id: EntryId, ticket: QueryTicket) -> Option[StackFrame] {
+        let mut pos = self.stack.len() - 1
+        while pos >= 0 {
+            let f = self.stack.index_get(pos)
+            if f.entry_id == id && ticket_eq(f.ticket, ticket) {
+                return self.stack.remove(pos)
+            }
+            pos -= 1
+        }
+        return None
+    }
+
+    /// Begin executing a provider, allocating a fresh ticket and pushing onto QueryStack.
+    /// Captures prior entry state so `abort_compute` / stale commit rejection restores cleanly.
+    /// Returns Err(CycleDiagnostic) if the entry is already on the stack.
+    pub fn begin_compute(mut self, id: EntryId, verifying: bool) -> Result[QueryTicket, CycleDiagnostic] {
+        if let Some(cyc) = self.check_stack_cycle(id) {
+            self.stats.cycles_detected += 1
+            return Err(move cyc)
+        }
+        let idx = builtin.to[i64](id)
+        let mut node = self.nodes.index_get(idx)
+        let prev_state = node.state
+        let prev_ticket = node.ticket
+        let prev_cancelled = node.cancelled
+        let ticket = self.alloc_ticket()
+        node.ticket = ticket
+        node.state = QueryEntryState.Computing
+        node.cancelled = false
+        let key = node.key
+        self.nodes.set(idx, node)
+        self.stack.push(StackFrame {
+            entry_id: id,
+            key: key,
+            ticket: ticket,
+            verifying: verifying,
+            next_dep: 0,
+            prev_state: prev_state,
+            prev_ticket: prev_ticket,
+            prev_cancelled: prev_cancelled,
+        })
+        if !verifying {
+            self.stats.exec_count += 1
+        }
+        return Ok(ticket)
+    }
+
+    /// Abort an in-flight ticket: remove its exact stack frame (even if non-top),
+    /// remove all wait-for edges referencing it, and restore the entry's prior state
+    /// ONLY if this ticket still owns the entry.
+    pub fn abort_compute(mut self, id: EntryId, ticket: QueryTicket) -> void {
+        let removed = self.remove_stack_frame_for(id, ticket)
+        self.remove_wait_edges_for(ticket.serial)
+        let idx = builtin.to[i64](id)
+        let mut node = self.nodes.index_get(idx)
+        if is_state_computing(node.state) && ticket_eq(node.ticket, ticket) {
+            match removed {
+                Some(fr) => {
+                    node.state = fr.prev_state
+                    node.ticket = fr.prev_ticket
+                    node.cancelled = fr.prev_cancelled
+                },
+                None => {
+                    if !revision_eq(node.changed_at, revision_zero()) {
+                        node.state = QueryEntryState.Verified
+                    } else {
+                        node.state = QueryEntryState.Vacant
+                    }
+                    node.cancelled = false
+                },
+            }
+            self.nodes.set(idx, node)
+        }
+    }
+
+    pub fn pop_stack(mut self) -> void {
+        let _ = self.stack.pop()
+    }
+
+    /// Request cancellation of an in-flight ticket (SDD-03 §3.7).
+    pub fn cancel_ticket(mut self, id: EntryId, ticket: QueryTicket) -> bool {
+        let idx = builtin.to[i64](id)
+        let mut node = self.nodes.index_get(idx)
+        if is_state_computing(node.state) && ticket_eq(node.ticket, ticket) {
+            node.cancelled = true
+            self.nodes.set(idx, node)
+            self.stats.cancellations_requested += 1
+            return true
+        }
+        return false
+    }
+
+    /// Mark an entry retired (e.g., superseded snapshot).
+    pub fn retire_entry(mut self, id: EntryId) -> void {
+        let idx = builtin.to[i64](id)
+        let mut node = self.nodes.index_get(idx)
+        node.state = QueryEntryState.Retired
+        node.cancelled = true
+        self.nodes.set(idx, node)
+    }
+
+    /// Coordinator compare-and-commit predicate (SDD-03 §3.7) with independent
+    /// early-cutoff backdating on both value and all 13 projections (SDD-03 §3.5).
+    ///
+    /// R2 #3: Takes ONE single unified ordered observation stream (`ordered_deps`)
+    /// containing both positive and negative edges in exact execution order.
+    /// The auxiliary `neg_dep_log` index is derived strictly from `ordered_deps`.
+    pub fn commit_execution(
+        mut self,
+        id: EntryId,
+        ticket: QueryTicket,
+        new_digest: Digest,
+        proj_present: [13]bool,
+        proj_digests: [13]Digest,
+        ordered_deps: []DepEdge,
+        payload_value: i64,
+        present_flag: bool,
+        authority_scope: RequestId
+    ) -> CommitOutcome {
+        let idx = builtin.to[i64](id)
+        let mut node = self.nodes.index_get(idx)
+
+        // Strict commit predicate: no stale/cancelled ticket can commit into a newer revision!
+        let valid_rev = revision_eq(self.revision, ticket.revision)
+        let valid_ticket = ticket_eq(node.ticket, ticket)
+        let valid_state = is_state_computing(node.state)
+        if !valid_rev || !valid_ticket || !valid_state || node.cancelled {
+            self.stats.stale_commits_rejected += 1
+            // Exact ticket-specific cleanup (even if non-top!) + wait-edge cleanup + restore prior state if still owned.
+            let removed = self.remove_stack_frame_for(id, ticket)
+            self.remove_wait_edges_for(ticket.serial)
+            if valid_ticket && valid_state {
+                match removed {
+                    Some(fr) => {
+                        node.state = fr.prev_state
+                        node.ticket = fr.prev_ticket
+                        node.cancelled = fr.prev_cancelled
+                    },
+                    None => {
+                        if !revision_eq(node.changed_at, revision_zero()) {
+                            node.state = QueryEntryState.Verified
+                        } else {
+                            node.state = QueryEntryState.Vacant
+                        }
+                        node.cancelled = false
+                    },
+                }
+                self.nodes.set(idx, node)
+            }
+            return CommitOutcome.Superseded
+        }
+
+        let had_prev = !revision_eq(node.changed_at, revision_zero())
+        let new_fp = fp128_from_digest(new_digest)
+        let val_bd = backdate_stamp(
+            had_prev,
+            node.value_digest,
+            node.value_fp,
+            node.changed_at,
+            new_digest,
+            new_fp,
+            self.revision
+        )
+        node.value_digest = val_bd.stamp.digest
+        node.value_fp = val_bd.stamp.value_fp
+        node.changed_at = val_bd.stamp.changed_at
+        node.verified_at = self.revision
+
+        // Independently backdate all 13 projections
+        let mut p: i64 = 0
+        while p < PROJECTION_COUNT {
+            if proj_present[p] {
+                let p_fp = fp128_from_digest(proj_digests[p])
+                let p_bd = backdate_stamp(
+                    node.proj_present[p],
+                    node.proj_digests[p],
+                    node.proj_fps[p],
+                    node.proj_changed_at[p],
+                    proj_digests[p],
+                    p_fp,
+                    self.revision
+                )
+                node.proj_present[p] = true
+                node.proj_digests[p] = p_bd.stamp.digest
+                node.proj_fps[p] = p_bd.stamp.value_fp
+                node.proj_changed_at[p] = p_bd.stamp.changed_at
+                if p_bd.backdated {
+                    self.stats.projection_cutoffs[p] += 1
+                }
+            } else {
+                node.proj_present[p] = false
+                node.proj_digests[p] = digest_zero()
+                node.proj_fps[p] = fp128_zero()
+                node.proj_changed_at[p] = revision_zero()
+            }
+            p += 1
+        }
+
+        // R2 #3: Replace SINGLE UNIFIED ordered dependency log atomically.
+        // Maintain `neg_dep_log` strictly as an auxiliary index derived from `ordered_deps`!
+        let dep_start = self.dep_log.len()
+        let neg_start = self.neg_dep_log.len()
+        let mut i: i64 = 0
+        while i < ordered_deps.len() {
+            let e = ordered_deps[i]
+            self.dep_log.push(e)
+            match e.kind {
+                DepEdgeKind.Negative => {
+                    self.neg_dep_log.push(e)
+                    self.stats.negative_edges_recorded += 1
+                },
+                _ => {},
+            }
+            i += 1
+        }
+        node.dep_start = dep_start
+        node.dep_len = self.dep_log.len() - dep_start
+        node.neg_dep_start = neg_start
+        node.neg_dep_len = self.neg_dep_log.len() - neg_start
+
+        let payload_d = compute_payload_canonical_digest(payload_value, present_flag)
+        node.state = QueryEntryState.Verified
+        node.payload_resident = true
+        node.payload_value = payload_value
+        node.payload_present_flag = present_flag
+        node.payload_digest = payload_d
+        node.payload_fp = fp128_from_digest(payload_d)
+        node.authority_scope = authority_scope
+        self.nodes.set(idx, node)
+
+        // Exact ticket-specific stack frame & wait-edge cleanup (even if non-top!)
+        let _ = self.remove_stack_frame_for(id, ticket)
+        self.remove_wait_edges_for(ticket.serial)
+
+        if val_bd.backdated {
+            self.stats.early_cutoffs += 1
+            return CommitOutcome.EarlyCutoff
+        }
+        return CommitOutcome.Committed
+    }
+
+    /// Convenience commit when no projection sub-digests are published.
+    /// R2 #3: Takes ONE single unified ordered observation stream (`ordered_deps`).
+    pub fn commit_value(
+        mut self,
+        id: EntryId,
+        ticket: QueryTicket,
+        new_digest: Digest,
+        ordered_deps: []DepEdge,
+        payload_value: i64,
+        present_flag: bool
+    ) -> CommitOutcome {
+        let pp: [13]bool = [false; 13]
+        let pd: [13]Digest = [digest_zero(); 13]
+        return self.commit_execution(
+            id, ticket, new_digest, pp, pd, ordered_deps, payload_value, present_flag, 0
+        )
+    }
+
+    /// Mark an entry green while preserving its previous stamps (used after
+    /// recursive verification proves every dependency unchanged).
+    pub fn mark_verified_current(mut self, id: EntryId) -> void {
+        let idx = builtin.to[i64](id)
+        let mut node = self.nodes.index_get(idx)
+        node.verified_at = self.revision
+        node.state = QueryEntryState.Verified
+        self.nodes.set(idx, node)
+    }
+
+    /// Evict resident payload while preserving verification metadata & stamps (SDD-03 §3.8).
+    pub fn evict_payload(mut self, id: EntryId) -> bool {
+        let idx = builtin.to[i64](id)
+        let mut node = self.nodes.index_get(idx)
+        if !is_state_verified(node.state) || !node.payload_resident {
+            return false
+        }
+        node.payload_resident = false
+        self.nodes.set(idx, node)
+        self.stats.payload_evictions += 1
+        return true
+    }
+
+    /// Rehydrate an evicted payload with fail-closed CANONICAL digest recomputation
+    /// (SDD-03 §3.8). Never trusts a caller-supplied digest: recomputes directly from
+    /// `(restored_value, restored_present)` and verifies ticket ownership, revision,
+    /// request authority, and stored `value_digest` / `value_fp`!
+    pub fn rehydrate_payload(
+        mut self,
+        id: EntryId,
+        expected_ticket: QueryTicket,
+        restored_value: i64,
+        restored_present: bool
+    ) -> Result[bool, QueryFailure] {
+        let idx = builtin.to[i64](id)
+        let mut node = self.nodes.index_get(idx)
+        if !is_state_verified(node.state) {
+            return Err(QueryFailure.InternalInvariant)
+        }
+        if !revision_eq(self.revision, expected_ticket.revision) ||
+            !ticket_eq(node.ticket, expected_ticket) ||
+            node.cancelled
+        {
+            self.stats.stale_commits_rejected += 1
+            return Err(QueryFailure.Superseded)
+        }
+        if node.authority_scope != 0 && node.authority_scope != self.active_request {
+            self.stats.authority_mismatches += 1
+            return Err(QueryFailure.Superseded)
+        }
+        let recomputed = compute_payload_canonical_digest(restored_value, restored_present)
+        let recomputed_fp = fp128_from_digest(recomputed)
+        // R2 #2: Validate against the canonical `payload_digest` / `payload_fp`
+        // recorded on commit (works cleanly for both value-hash and DAG nodes!).
+        if !digest_eq(node.payload_digest, recomputed) || !fp128_eq(node.payload_fp, recomputed_fp) {
+            self.stats.corrupt_artifacts_rejected += 1
+            return Err(QueryFailure.InvalidArtifact)
+        }
+        node.payload_resident = true
+        node.payload_value = restored_value
+        node.payload_present_flag = restored_present
+        self.nodes.set(idx, node)
+        self.stats.hydrations += 1
+        return Ok(true)
+    }
+
+    /// Check local QueryStack for a cycle ending at `target_id`.
+    /// Rotates the cycle to the lexicographically least `QueryKey` (SDD-03 §3.6).
+    pub fn check_stack_cycle(self, target_id: EntryId) -> Option[CycleDiagnostic] {
+        let n = self.stack.len()
+        let mut found: i64 = -1
+        let mut i: i64 = 0
+        while i < n {
+            if self.stack.index_get(i).entry_id == target_id {
+                found = i
+                break
+            }
+            i += 1
+        }
+        if found < 0 {
+            return None
+        }
+        let clen = n - found
+        let mut speculative = false
+        let mut min_offset: i64 = 0
+        let mut j: i64 = 0
+        while j < clen {
+            let f = self.stack.index_get(found + j)
+            if f.verifying {
+                speculative = true
+            }
+            let min_f = self.stack.index_get(found + min_offset)
+            if query_key_cmp(f.key, min_f.key) < 0 {
+                min_offset = j
+            }
+            j += 1
+        }
+        let mut keys = Vec[QueryKey].with_capacity(clen)
+        let mut eids = Vec[EntryId].with_capacity(clen)
+        let mut k: i64 = 0
+        while k < clen {
+            let pos = found + ((min_offset + k) % clen)
+            let fr = self.stack.index_get(pos)
+            keys.push(fr.key)
+            eids.push(fr.entry_id)
+            k += 1
+        }
+        return Some(CycleDiagnostic {
+            detected: true,
+            speculative: speculative,
+            keys: move keys,
+            entry_ids: move eids,
+        })
+    }
+
+    /// Coordinator wait-for graph cycle detection using iterative DFS (SDD-03 §3.6).
+    pub fn add_wait_edge(
+        mut self,
+        from_ticket: u64,
+        to_ticket: u64,
+        verification_only: bool
+    ) -> Result[void, QueryFailure] {
+        if from_ticket == to_ticket {
+            self.stats.cycles_detected += 1
+            return Err(QueryFailure.Cycle)
+        }
+        // Iterative DFS: check if `from_ticket` is reachable from `to_ticket`
+        let mut dfs = Vec[u64].new()
+        defer dfs.drop()
+        let mut visited = HashMap[u64, bool].new()
+        defer visited.drop()
+        dfs.push(to_ticket)
+        visited.insert(to_ticket, true)
+        while dfs.len() > 0 {
+            let cur = dfs.pop() ?? 0
+            let mut i: i64 = 0
+            while i < self.waits.len() {
+                let w = self.waits.index_get(i)
+                if w.from_ticket == cur {
+                    if w.to_ticket == from_ticket {
+                        self.stats.cycles_detected += 1
+                        return Err(QueryFailure.Cycle)
+                    }
+                    if let Some(_) = visited.get(w.to_ticket) {
+                        // already visited
+                    } else {
+                        visited.insert(w.to_ticket, true)
+                        dfs.push(w.to_ticket)
+                    }
+                }
+                i += 1
+            }
+        }
+        self.waits.push(WaitEdge {
+            from_ticket: from_ticket,
+            to_ticket: to_ticket,
+            verification_only: verification_only,
+        })
+        return Ok(void)
+    }
+
+    pub fn remove_wait_edges_for(mut self, ticket: u64) -> void {
+        let mut i: i64 = 0
+        while i < self.waits.len() {
+            let w = self.waits.index_get(i)
+            if w.from_ticket == ticket || w.to_ticket == ticket {
+                let _ = self.waits.swap_remove(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    /// Copy the committed ordered deps for `id` into a Vec (useful for inspection/tests).
+    pub fn get_deps(self, id: EntryId) -> Vec[DepEdge] {
+        let node = self.nodes.index_get(builtin.to[i64](id))
+        let mut out = Vec[DepEdge].with_capacity(node.dep_len)
+        let mut i: i64 = 0
+        while i < node.dep_len {
+            out.push(self.dep_log.index_get(node.dep_start + i))
+            i += 1
+        }
+        return move out
+    }
+
+    pub fn get_neg_deps(self, id: EntryId) -> Vec[DepEdge] {
+        let node = self.nodes.index_get(builtin.to[i64](id))
+        let mut out = Vec[DepEdge].with_capacity(node.neg_dep_len)
+        let mut i: i64 = 0
+        while i < node.neg_dep_len {
+            out.push(self.neg_dep_log.index_get(node.neg_dep_start + i))
+            i += 1
+        }
+        return move out
+    }
+}
+
+/// Demand-driven recursive red-green verification + execution over an arbitrary
+/// in-memory DAG node table.
+@derive(Clone, Debug)
+pub struct DagNodeSpec {
+    pub entry_id: EntryId,
+    pub dep_start: i64,
+    pub dep_len: i64,
+    pub compute_mode: u8, // 0 = sum(deps) + bias, 1 = fold xor/hash, 2 = clamped(0 if sum==0 else 1) (early-cutoff!)
+    pub bias: i64,
+    pub is_body: bool,
+    pub sig_tag: u64,     // separate signature projection tag for early-cutoff testing
+}
+
+pub struct DagExecutor {
+    pub specs: Vec[DagNodeSpec],
+    pub dep_pool: Vec[EntryId],
+    pub entry_to_spec: HashMap[EntryId, i64],
+}
+
+pub fn dag_executor_new() -> DagExecutor {
+    return DagExecutor {
+        specs: Vec[DagNodeSpec].new(),
+        dep_pool: Vec[EntryId].new(),
+        entry_to_spec: HashMap[EntryId, i64].new(),
+    }
+}
+
+impl DagExecutor {
+    pub fn register(mut self, entry_id: EntryId, deps: []EntryId, compute_mode: u8, bias: i64, is_body: bool, sig_tag: u64) -> void {
+        let dep_start = self.dep_pool.len()
+        let mut i: i64 = 0
+        while i < deps.len() {
+            self.dep_pool.push(deps[i])
+            i += 1
+        }
+        let idx = self.specs.len()
+        self.specs.push(DagNodeSpec {
+            entry_id: entry_id,
+            dep_start: dep_start,
+            dep_len: deps.len(),
+            compute_mode: compute_mode,
+            bias: bias,
+            is_body: is_body,
+            sig_tag: sig_tag,
+        })
+        self.entry_to_spec.insert(entry_id, idx)
+    }
+
+    pub fn set_bias(mut self, entry_id: EntryId, new_bias: i64) -> void {
+        if let Some(view) = self.entry_to_spec.get(entry_id) {
+            let idx = view[0]
+            let mut s = self.specs.index_get(idx)
+            s.bias = new_bias
+            self.specs.set(idx, s)
+        }
+    }
+
+    /// Recursive demand implementing exact red-green verification:
+    /// 1. Same-revision hit -> return immediately.
+    /// 2. Check recorded deps in order via recursive `demand` — STOP on first changed dep!
+    /// 3. If ALL deps are unchanged -> `mark_verified_current`, ZERO recomputation!
+    /// 4. If ANY dep changed (or Vacant) -> execute provider, record ordered deps,
+    ///    backdate value & projections (`early_cutoffs` incremented if unchanged!).
+    /// Recursive demand implementing exact red-green verification:
+    /// - R2 #1: Fails closed (`Err(QueryFailure.Superseded)`) if `authority_scope`
+    ///   mismatches and no provider is registered to re-execute!
+    /// - R2 #2: Commits canonical `payload_digest` so evicted DAG nodes rehydrate cleanly!
+    pub fn demand(self, mut db: QueryDb, id: EntryId) -> Result[ValueStamp, QueryFailure] {
+        db.stats.demands += 1
+        let node = db.get_node(id)
+        let authority_ok = node.authority_scope == 0 || node.authority_scope == db.active_request
+        if !authority_ok && is_state_verified(node.state) {
+            db.stats.authority_mismatches += 1
+        }
+        // R3 #1: Reject authority mismatch BEFORE the input fast path!
+        if node.is_input {
+            if !authority_ok {
+                return Err(QueryFailure.Superseded)
+            }
+            if !revision_eq(node.verified_at, db.revision) {
+                db.mark_verified_current(id)
+                db.stats.green_verifications += 1
+                db.stats.green_hits += 1
+            } else {
+                db.stats.same_revision_hits += 1
+                db.stats.green_hits += 1
+            }
+            return Ok(node_value_stamp(db.get_node(id)))
+        }
+        if authority_ok && db.is_fresh_this_revision(id) {
+            db.stats.same_revision_hits += 1
+            db.stats.green_hits += 1
+            return Ok(node_value_stamp(node))
+        }
+
+        // Cycle check before verification or execution
+        if let Some(cyc) = db.check_stack_cycle(id) {
+            db.last_cycle_speculative = cyc.speculative
+            db.stats.cycles_detected += 1
+            return Err(QueryFailure.Cycle)
+        }
+
+        // Step 2: If previously Verified AND authority matches, run unified ordered
+        // red-green verification. On speculative cycle, abort verification and retry once.
+        if is_state_verified(node.state) && authority_ok {
+            let mut dep_changed = false
+            let mut spec_cycle_abort = false
+            let saved_start = node.dep_start
+            let saved_len = node.dep_len
+
+            let vticket = db.alloc_ticket()
+            db.stack.push(StackFrame {
+                entry_id: id,
+                key: node.key,
+                ticket: vticket,
+                verifying: true,
+                next_dep: 0,
+                prev_state: node.state,
+                prev_ticket: node.ticket,
+                prev_cancelled: node.cancelled,
+            })
+
+            let mut i: i64 = 0
+            while i < saved_len {
+                let edge = db.dep_log.index_get(saved_start + i)
+                db.stats.deps_checked += 1
+                match self.demand(mut db, edge.child_entry) {
+                    Ok(_) => {},
+                    Err(QueryFailure.Cycle) => {
+                        if db.last_cycle_speculative {
+                            spec_cycle_abort = true
+                            db.last_cycle_speculative = false
+                            db.stats.speculative_retries += 1
+                            break
+                        }
+                        let _ = db.remove_stack_frame_for(id, vticket)
+                        db.remove_wait_edges_for(vticket.serial)
+                        return Err(QueryFailure.Cycle)
+                    },
+                    Err(e) => {
+                        let _ = db.remove_stack_frame_for(id, vticket)
+                        db.remove_wait_edges_for(vticket.serial)
+                        return Err(e)
+                    },
+                }
+                if !db.edge_matches_current(edge) {
+                    dep_changed = true
+                    db.stats.first_changed_dep_stops += 1
+                    break
+                }
+                i += 1
+            }
+
+            let _ = db.remove_stack_frame_for(id, vticket)
+            db.remove_wait_edges_for(vticket.serial)
+
+            if !spec_cycle_abort && !dep_changed {
+                db.mark_verified_current(id)
+                db.stats.green_verifications += 1
+                db.stats.green_hits += 1
+                return Ok(node_value_stamp(db.get_node(id)))
+            }
+            db.stats.red_verifications += 1
+        }
+
+        // Step 3: Execute provider — R2 #1: FAIL CLOSED if missing provider on authority mismatch!
+        let spec_idx_opt = self.entry_to_spec.get(id)
+        if spec_idx_opt.is_none() {
+            if !authority_ok {
+                return Err(QueryFailure.Superseded)
+            }
+            if !is_state_verified(db.get_node(id).state) {
+                return Err(QueryFailure.InternalInvariant)
+            }
+            return Ok(node_value_stamp(db.get_node(id)))
+        }
+        let spec_idx = (spec_idx_opt ?? [0; 1].as_slice())[0]
+        let spec = self.specs.index_get(spec_idx)
+        let ticket = match db.begin_compute(id, false) {
+            Ok(t) => t,
+            Err(cyc) => {
+                db.last_cycle_speculative = cyc.speculative
+                return Err(QueryFailure.Cycle)
+            },
+        }
+        if spec.is_body {
+            db.stats.body_typecheck_executions += 1
+        }
+
+        let mut recorded_deps = Vec[DepEdge].with_capacity(spec.dep_len)
+        defer recorded_deps.drop()
+        let mut sum: i64 = 0
+        let mut i: i64 = 0
+        while i < spec.dep_len {
+            let child_id = self.dep_pool.index_get(spec.dep_start + i)
+            let child_stamp = match self.demand(mut db, child_id) {
+                Ok(s) => s,
+                Err(e) => {
+                    db.abort_compute(id, ticket)
+                    return Err(e)
+                },
+            }
+            recorded_deps.push(dep_value(child_id, child_stamp.digest))
+            let cv = db.get_node(child_id).payload_value
+            if spec.compute_mode == 1 {
+                sum = (sum * 31) ^ (cv + i + 1)
+            } else {
+                sum += cv
+            }
+            i += 1
+        }
+
+        let mut result_val: i64 = 0
+        if spec.compute_mode == 2 {
+            if sum + spec.bias == 0 {
+                result_val = 0
+            } else {
+                result_val = 1
+            }
+        } else {
+            result_val = sum + spec.bias
+        }
+
+        let mut h = canon_hasher_new("dag-value")
+        h.write_i64(result_val)
+        let val_digest = h.finalize()
+
+        let mut pp: [13]bool = [false; 13]
+        let mut pd: [13]Digest = [digest_zero(); 13]
+        pp[1] = true
+        let mut sh = canon_hasher_new("projection/Signature")
+        sh.write_u64(spec.sig_tag)
+        pd[1] = sh.finalize()
+        if spec.is_body {
+            pp[10] = true
+            pd[10] = val_digest
+        }
+
+        let _ = db.commit_execution(
+            id,
+            ticket,
+            val_digest,
+            pp,
+            pd,
+            recorded_deps.as_slice(),
+            result_val,
+            true,
+            db.active_request
+        )
+        return Ok(node_value_stamp(db.get_node(id)))
+    }
+}

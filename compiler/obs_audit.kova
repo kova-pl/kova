@@ -1,5 +1,6 @@
 package kova_stage1
 
+import runtime_abi
 import std.bytes.{Bytes}
 import std.text.{byte_address, byte_at, byte_len}
 
@@ -58,16 +59,19 @@ fn obs_audit_raw(os: HostOsKind, arm64: bool, number: i64, a0: i64, a1: i64,
     return dispatch_target_syscall6(os, arm64, number, a0, a1, a2, a3, 0, 0)
 }
 
-fn obs_audit_lock(os: HostOsKind, arm64: bool, fd: i32, operation: i64) -> bool {
-    if fd < 0 { return false }
+fn obs_audit_lock_error(os: HostOsKind, arm64: bool, fd: i32, operation: i64) -> i32 {
+    if fd < 0 { return -1 }
     while true {
         let result = obs_audit_raw(os, arm64, obs_audit_flock_number(os, arm64),
             builtin.to[i64](fd), operation, 0, 0,
         )
         if result.errno == OBS_AUDIT_EINTR { continue }
-        return result.errno == 0
+        return result.errno
     }
-    return false
+    return -1
+}
+fn obs_audit_lock(os: HostOsKind, arm64: bool, fd: i32, operation: i64) -> bool {
+    return obs_audit_lock_error(os, arm64, fd, operation) == 0
 }
 
 fn obs_audit_seek(os: HostOsKind, arm64: bool, fd: i32, offset: i64,
@@ -118,15 +122,35 @@ fn obs_audit_sync(os: HostOsKind, arm64: bool, fd: i32) -> bool {
     return false
 }
 
+fn obs_audit_write_all(
+    os: HostOsKind,
+    arm64: bool,
+    fd: i32,
+    address: usize,
+    length: i64,
+    write_fn: fn(HostOsKind, bool, i32, usize, usize) -> SysResult,
+) -> bool {
+    let mut written: i64 = 0
+    while written < length {
+        let remaining = length - written
+        let result = write_fn(
+            os,
+            arm64,
+            fd,
+            address + builtin.lossy_to[usize](written),
+            builtin.lossy_to[usize](remaining),
+        )
+        if result.errno == OBS_AUDIT_EINTR { continue }
+        if result.errno != 0 || result.value <= 0 || result.value > remaining { return false }
+        written += result.value
+    }
+    return true
+}
+
 fn obs_audit_write(os: HostOsKind, arm64: bool, fd: i32, record: String) -> bool {
     let length = byte_len(record)
     let address = builtin.lossy_to[usize](byte_address(record))
-    while true {
-        let result = sys_write(os, arm64, fd, address, builtin.lossy_to[usize](length))
-        if result.errno == OBS_AUDIT_EINTR { continue }
-        return result.errno == 0 && result.value == length
-    }
-    return false
+    return obs_audit_write_all(os, arm64, fd, address, length, sys_write)
 }
 
 fn obs_audit_record_valid(record: String) -> bool {
@@ -166,25 +190,35 @@ fn obs_audit_complete_length(os: HostOsKind, arm64: bool, fd: i32,
     return Some(0)
 }
 
-pub fn obs_audit_append_fd(directory_fd: i32, fd: i32, record: String) -> bool {
-    if directory_fd < 0 || fd < 0 || !obs_audit_record_valid(record) { return false }
+extern "C" fn keel_rt_host_sleep_ms(ms: i64)
+
+// A negative result never authorizes an admission. -2 additionally latches
+// fail-closed when the original valid boundary cannot be restored durably.
+fn obs_audit_commit(directory_fd: i32, fd: i32, batch: String, current: fn() -> bool,
+    sync: fn(HostOsKind, bool, i32) -> bool) -> i64 {
+    if directory_fd < 0 || fd < 0 || byte_len(batch) == 0 { return -1 }
     let os = obs_audit_os()
-    if os == HostOsKind.Unknown { return false }
+    if os == HostOsKind.Unknown { return -1 }
     let arm64 = obs_audit_arm64()
-    if !obs_audit_lock(os, arm64, fd, OBS_AUDIT_LOCK_EX) { return false }
+    // Bound lock contention even when an external writer never releases it.
+    let until = unsafe { keel_monotonic_now_ns() } + 190000000
+    while !obs_audit_lock(os, arm64, fd, OBS_AUDIT_LOCK_EX | 4) {
+        if unsafe { keel_monotonic_now_ns() } >= until { return -1 }
+        unsafe { keel_rt_host_sleep_ms(1) }
+    }
     defer { let _released = obs_audit_lock(os, arm64, fd, OBS_AUDIT_LOCK_UN) }
-    let Some(size) = obs_audit_seek(os, arm64, fd, 0, OBS_AUDIT_SEEK_END) else { return false }
-    let Some(boundary) = obs_audit_complete_length(os, arm64, fd, size) else { return false }
-    if boundary != size && !obs_audit_truncate(os, arm64, fd, boundary) { return false }
-    let Some(_position) = obs_audit_seek(os, arm64, fd, boundary, OBS_AUDIT_SEEK_SET) else {
-        return false
+    if !current() { return -1 }
+    let Some(size) = obs_audit_seek(os, arm64, fd, 0, OBS_AUDIT_SEEK_END) else { return -1 }
+    let Some(boundary) = obs_audit_complete_length(os, arm64, fd, size) else { return -1 }
+    if boundary != size && !obs_audit_truncate(os, arm64, fd, boundary) { return -2 }
+    let Some(_position) = obs_audit_seek(os, arm64, fd, boundary, OBS_AUDIT_SEEK_SET) else { return -1 }
+    if obs_audit_write(os, arm64, fd, batch) && sync(os, arm64, fd) && sync(os, arm64, directory_fd) && current() {
+        return boundary + byte_len(batch)
     }
-    if obs_audit_write(os, arm64, fd, record) && obs_audit_sync(os, arm64, fd) &&
-    obs_audit_sync(os, arm64, directory_fd) {
-        return true
-    }
-    if obs_audit_truncate(os, arm64, fd, boundary) {
-        let _synced = obs_audit_sync(os, arm64, fd)
-    }
-    return false
+    if !obs_audit_truncate(os, arm64, fd, boundary) || !obs_audit_sync(os, arm64, fd) { return -2 }
+    return -1
+}
+pub fn obs_audit_append_fd(directory_fd: i32, fd: i32, record: String) -> bool {
+    if !obs_audit_record_valid(record) { return false }
+    return obs_audit_commit(directory_fd, fd, record, || -> bool { return true }, obs_audit_sync) >= 0
 }

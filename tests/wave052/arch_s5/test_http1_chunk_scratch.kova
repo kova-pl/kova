@@ -1,0 +1,213 @@
+//! Regression test for the chunked HTTP/1.1 scratch path in `HttpBodyReader`:
+//! fragmented chunk headers, varying chunk-extension lengths, partial payload
+//! reads, over 1,000 chunks, and fragmented trailers in one successful stream.
+
+package tests.wave052.arch_s5.test_http1_chunk_scratch
+
+import std.bytes.bytesize.{ByteSize}
+import std.bytes.{Bytes}
+import std.http.{HttpKeepAliveConn, HttpLimits, HttpTimeouts}
+import std.net.{TcpListener, TcpStream}
+import std.task.{TaskMgr}
+import std.text.{byte_len}
+
+const CHUNKED_REQ_HEAD: String = "POST /scratch HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+const CHUNK_COUNT: i64 = 1024
+
+fn test_timeouts() -> HttpTimeouts {
+    return HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+}
+
+fn chunk_size(index: i64) -> i64 {
+    return ((index * 5) % 8) + 1
+}
+
+fn expected_body_len() -> i64 {
+    let mut total = 0
+    let mut index = 0
+    while index < CHUNK_COUNT {
+        total += chunk_size(index)
+        index += 1
+    }
+    return total
+}
+
+fn send_all_bytes(mut stream: TcpStream, mut payload: Bytes) -> void {
+    let total = payload.len()
+    let mut offset = 0
+    while offset < total {
+        let mut slice = payload.slice_copy(offset, total) catch {
+            assert_msg(false, "slice_copy failed")
+            return
+        }
+        defer slice.drop()
+        let count = stream.send_bytes(mut slice) catch {
+            assert_msg(false, "send_bytes failed")
+            return
+        }
+        if count <= 0 {
+            assert_msg(false, "send_bytes returned no progress")
+            return
+        }
+        offset += count
+    }
+}
+
+fn send_bytes_fragmented(mut stream: TcpStream, mut payload: Bytes, seed: i64) -> void {
+    let total = payload.len()
+    let mut offset = 0
+    let mut piece = 0
+    while offset < total {
+        let width = if total <= 8 { 1 } else { 2 + ((piece + seed) % 4) }
+        let end = if offset + width < total { offset + width } else { total }
+        let mut part = payload.slice_copy(offset, end) catch {
+            assert_msg(false, "fragment slice failed")
+            return
+        }
+        defer part.drop()
+        send_all_bytes(mut stream, mut part)
+        offset = end
+        piece += 1
+    }
+}
+
+fn send_fragmented(mut stream: TcpStream, payload: String, seed: i64) -> void {
+    let mut raw = Bytes.with_capacity(byte_len(payload))
+    defer raw.drop()
+    raw.append_str(payload) catch {
+        assert_msg(false, "append_str failed")
+        return
+    }
+    send_bytes_fragmented(mut stream, mut raw, seed)
+}
+
+fn chunk_header(size: i64, ext_len: i64) -> Bytes {
+    let mut header = Bytes.with_capacity(ext_len + 8)
+    header.push_byte(builtin.truncate[u8](48 + size)) catch { assert_msg(false, "header push failed") }
+    if ext_len > 0 {
+        header.append_str(";e=") catch { assert_msg(false, "extension prefix failed") }
+        let mut i = 0
+        while i < ext_len {
+            header.push_byte(97) catch { assert_msg(false, "extension push failed") }
+            i += 1
+        }
+    }
+    header.append_str("\r\n") catch { assert_msg(false, "header terminator failed") }
+    return move header
+}
+
+fn chunk_payload(index: i64, size: i64) -> Bytes {
+    let mut payload = Bytes.with_capacity(size)
+    let mut i = 0
+    while i < size {
+        payload.push_byte(builtin.truncate[u8](65 + ((index + i) % 26))) catch {
+            assert_msg(false, "payload push failed")
+        }
+        i += 1
+    }
+    return move payload
+}
+
+fn send_chunked_stream(mut stream: TcpStream) -> void {
+    send_fragmented(mut stream, CHUNKED_REQ_HEAD, 1)
+    let mut terminator = Bytes.with_capacity(2)
+    defer terminator.drop()
+    terminator.append_str("\r\n") catch { assert_msg(false, "terminator init failed") }
+
+    let mut index = 0
+    while index < CHUNK_COUNT {
+        let size = chunk_size(index)
+        let ext_len = ((index * 7) % 17)
+        let mut header = chunk_header(size, ext_len)
+        defer header.drop()
+        send_bytes_fragmented(mut stream, mut header, index)
+
+        let mut payload = chunk_payload(index, size)
+        defer payload.drop()
+        send_bytes_fragmented(mut stream, mut payload, index)
+
+        send_bytes_fragmented(mut stream, mut terminator, 0)
+        index += 1
+    }
+
+    send_fragmented(mut stream, "0\r\n", 0)
+    send_fragmented(mut stream, "X-First: alpha\r\n", 1)
+    send_fragmented(mut stream, "X-Second: beta-value-2222\r\n", 2)
+    send_fragmented(mut stream, "X-Third: gamma-value-33333333\r\n", 3)
+    send_fragmented(mut stream, "X-Fourth: delta\r\n", 4)
+    send_fragmented(mut stream, "\r\n", 0)
+}
+
+@test("fragmented chunk headers, varying extensions, partial reads, 1024 chunks, and fragmented trailers succeed")
+fn fragmented_chunked_stream_success() {
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch {
+        assert_msg(false, "bind failed")
+        return
+    }
+    defer listener.close()
+    let port = listener.port
+
+    assert(runner.spawn(move || {
+        let mut sender = TcpStream.connect("127.0.0.1", port) catch {
+            assert_msg(false, "connect failed")
+            return
+        }
+        defer sender.close()
+        send_chunked_stream(mut sender)
+    }).is_ok())
+
+    let receiver = listener.accept() catch {
+        assert_msg(false, "accept failed")
+        return
+    }
+    let conn = HttpKeepAliveConn.from_stream(receiver).with_limits(HttpLimits { body_bytes: 16384 })
+    defer conn.close()
+    conn.set_timeouts(test_timeouts())
+
+    let Some(mut incoming) = (conn.next_request_stream() catch {
+        assert_msg(false, "next_request_stream failed")
+        return
+    }) else {
+        assert_msg(false, "expected request stream")
+        return
+    }
+
+    let mut collected = Bytes.new()
+    defer collected.drop()
+    let mut reads = 0
+    while true {
+        let quota = (reads % 7) + 1
+        let count = incoming.body.read_block(mut collected, ByteSize.b(builtin.lossy_to[u64](quota))) catch {
+            assert_msg(false, "read_block failed")
+            return
+        }
+        if count == 0 { break }
+        reads += 1
+    }
+
+    assert_eq(collected.len(), expected_body_len())
+    assert(reads > CHUNK_COUNT)
+
+    let mut cursor = 0
+    let mut index = 0
+    while index < CHUNK_COUNT {
+        let size = chunk_size(index)
+        let mut offset = 0
+        while offset < size {
+            let expected = builtin.truncate[u8](65 + ((index + offset) % 26))
+            assert_eq(collected.at(cursor) ?? 0, expected)
+            cursor += 1
+            offset += 1
+        }
+        index += 1
+    }
+    assert_eq(cursor, collected.len())
+
+    let reusable = match conn.next_request_stream() {
+        Ok(None) => true,
+        _ => false,
+    }
+    assert_msg(reusable, "connection not reusable after successful stream")
+}

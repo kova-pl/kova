@@ -141,13 +141,13 @@ impl[K: Eq + Hash, V] DomainMap[K, V] {
             8
         }
         let entries = domain_typed_buffer_create(
-            domain_contiguous_stride[DomainMapEntry[K, V]](), domain_contiguous_align[DomainMapEntry[K, V]](), capacity)
+            domain_contiguous_stride_for(builtin.size_of[DomainMapEntry[K, V]](), builtin.align_of[DomainMapEntry[K, V]]()), domain_contiguous_align_for(builtin.align_of[DomainMapEntry[K, V]]()), capacity)
         let slots = domain_typed_buffer_create(builtin.size_of[DomainMapSlot](), builtin.align_of[DomainMapSlot](), buckets)
         domain_map_fill_slots(slots, buckets, domain_map_empty_slot())
         let header = domain_typed_buffer_create(builtin.size_of[DomainMapHeader](), builtin.align_of[DomainMapHeader](), 1)
         unsafe { keel_typed_buf_set_len(header, 1) }
         domain_map_store_header(header, DomainMapHeader {
-            entries: entries, slots: slots, capacity: buckets, length: 0, holes: 0, used: 0, seed: seed,
+            entries: entries, slots: slots, capacity: buckets, length: 0, holes: 0, used: 0, seed: seed
         })
         return DomainMap[K, V] { header: header }
     }
@@ -169,14 +169,15 @@ impl[K: Eq + Hash, V] DomainMap[K, V] {
                 if deleted < 0 { deleted = index }
             } else {
                 let entry = domain_map_entry_at[K, V](state.entries, slot)
-                if entry.hash == hash && key == entry.key { return index }
+                if entry.hash == hash && key.eq(entry.key) { return index }
             }
             index = (index + 1) & mask
         }
         return index
     }
 
-    fn rebuild_slots(self, mut state: DomainMapHeader, capacity: i64) -> DomainMapHeader {
+    fn rebuild_slots(self, initial: DomainMapHeader, capacity: i64) -> DomainMapHeader {
+        let mut state = initial
         domain_map_fill_slots(state.slots, capacity, domain_map_empty_slot())
         let mask = capacity - 1
         let mut index = 0
@@ -205,7 +206,8 @@ impl[K: Eq + Hash, V] DomainMap[K, V] {
         return Ok(self.rebuild_slots(state, capacity))
     }
 
-    fn compact(self, mut state: DomainMapHeader) -> DomainMapHeader {
+    fn compact(self, initial: DomainMapHeader) -> DomainMapHeader {
+        let mut state = initial
         let mut dst = 0
         let mut src = 0
         while src < state.length + state.holes {
@@ -257,7 +259,7 @@ impl[K: Eq + Hash, V] DomainMap[K, V] {
     fn write_new_entry(self, mut state: DomainMapHeader, key: K, value: V, hash: i64, bucket: i64, next_used: i64) {
         let next = state.length + state.holes
         domain_map_store_entry[K, V](state.entries, next, DomainMapEntry[K, V] {
-            hash: hash, bucket: bucket, alive: true, key: key, value: value,
+            hash: hash, bucket: bucket, alive: true, key: key, value: value
         })
         unsafe { keel_typed_buf_set_len(state.entries, next + 1) }
         domain_map_write_slot(state.slots, bucket, next)
@@ -368,7 +370,8 @@ impl[K: Eq + Hash, V] DomainMap[K, V] {
         self.clear_buckets(state)
     }
 
-    fn clear_buckets(self, mut state: DomainMapHeader) -> void {
+    fn clear_buckets(self, initial: DomainMapHeader) -> void {
+        let mut state = initial
         unsafe { keel_typed_buf_clear(state.entries) }
         domain_map_invalidate_slots(state.slots)
         state.length = 0
@@ -425,9 +428,7 @@ impl[K: Eq + Hash, V] DomainMap[K, V] {
         return DomainEntryView[K, V] { key: entry.key, value: entry.value }
     }
 
-    pub fn drop(self) -> void { self.destroy() }
-
-    pub fn destroy(self) -> void {
+    pub fn drop(self) -> void {
         let state = domain_map_load_header(self.header)
         unsafe {
             keel_typed_buf_destroy(state.entries)
@@ -473,6 +474,5 @@ impl[T: Eq + Hash] DomainSet[T] {
     pub fn clear(self) -> void { self.map.clear() }
     pub fn iter_len(self) -> i64 { return self.map.iter_len() }
     pub fn iter_get(self, index: i64) -> T { return self.map.iter_get(index).key }
-    pub fn drop(self) -> void { self.destroy() }
-    pub fn destroy(self) -> void { self.map.destroy() }
+    pub fn drop(self) -> void { self.map.drop() }
 }

@@ -50,7 +50,16 @@ def keel_package(index: int, deps: list[int]) -> str:
     pkg = package_name(index)
     parent = deps[0] if deps else None
     inherited_field = [f"    pub parent: S{parent:02d}Pair,"] if parent is not None else []
-    inherited_value = f", parent: p{parent:02d}_pair(a, b)" if parent is not None else ""
+    inherited_value = (
+        f"parent: p{parent:02d}_pair(a + {index + 3}, b + {index * 2 + 7}), "
+        if parent is not None
+        else ""
+    )
+    pair_root_body = (
+        f"    return (pair.left * 7 + pair.right * 19) + p{parent:02d}_pair_root(pair.parent)"
+        if parent is not None
+        else "    return pair.left * 13 + pair.right * 29"
+    )
     lines: list[str] = [
         f"// Package {index}: layered/diamond imports, structs, enums, closures.",
         f"package bench.{pkg}",
@@ -67,9 +76,9 @@ def keel_package(index: int, deps: list[int]) -> str:
         "}",
         "",
         f"pub struct S{index:02d}Pair {{",
+        *inherited_field,
         "    pub left: i64,",
         "    pub right: i64,",
-        *inherited_field,
         "}",
         "",
         f"pub enum E{index:02d}Kind {{",
@@ -93,7 +102,11 @@ def keel_package(index: int, deps: list[int]) -> str:
         "}",
         "",
         f"pub fn {n}_pair(a: i64, b: i64) -> S{index:02d}Pair {{",
-        f"    return S{index:02d}Pair {{ left: a, right: b{inherited_value} }}",
+        f"    return S{index:02d}Pair {{ {inherited_value}left: a, right: b }}",
+        "}",
+        "",
+        f"pub fn {n}_pair_root(pair: S{index:02d}Pair) -> i64 {{",
+        pair_root_body,
         "}",
         "",
         f"pub fn {n}_classify(value: i64) -> bool {{",
@@ -176,8 +189,17 @@ def go_package(index: int, deps: list[int]) -> str:
     pkg = package_name(index)
     imports = "".join(f'import "{GO_MODULE}/{package_name(dep)}"\n' for dep in deps)
     parent = package_name(deps[0]) if deps else None
-    inherited_field = f"\n    Parent {parent}.Pair" if parent else ""
-    inherited_value = f", Parent: {parent}.MakePair(a, b)" if parent else ""
+    inherited_field = f"    Parent {parent}.Pair\n" if parent else ""
+    inherited_value = (
+        f"Parent: {parent}.MakePair(a + {index + 3}, b + {index * 2 + 7}), "
+        if parent
+        else ""
+    )
+    pair_root_body = (
+        f"    return (pair.Left * 7 + pair.Right * 19) + {parent}.PairRoot(pair.Parent)"
+        if parent
+        else "    return pair.Left * 13 + pair.Right * 29"
+    )
     lines = [
         f"// Package {index}: layered/diamond imports, structs, enums, closures.",
         f"package {pkg}",
@@ -189,8 +211,8 @@ def go_package(index: int, deps: list[int]) -> str:
 }}
 
 type Pair struct {{
-    Left int64
-    Right int64{inherited_field}
+{inherited_field}    Left int64
+    Right int64
 }}
 
 type Kind int
@@ -216,7 +238,11 @@ func Add(state State, value int64) State {{
 }}
 
 func MakePair(a int64, b int64) Pair {{
-    return Pair{{Left: a, Right: b{inherited_value}}}
+    return Pair{{{inherited_value}Left: a, Right: b}}
+}}
+
+func PairRoot(pair Pair) int64 {{
+{pair_root_body}
 }}
 
 func Classify(value int64) bool {{
@@ -286,17 +312,27 @@ func Value(seed int64) int64 {{
 
 def rust_package(index: int, deps: list[int]) -> str:
     parent = package_name(deps[0]) if deps else None
-    inherited_field = f"\n    pub parent: {parent}::Pair," if parent else ""
-    inherited_value = f", parent: {parent}::pair(a, b)" if parent else ""
+    inherited_field = f"    pub parent: {parent}::Pair,\n" if parent else ""
+    inherited_value = (
+        f"parent: {parent}::pair(a + {index + 3}, b + {index * 2 + 7}), "
+        if parent
+        else ""
+    )
+    pair_root_body = (
+        f"    (pair.left * 7 + pair.right * 19) + {parent}::pair_root(pair.parent)"
+        if parent
+        else "    pair.left * 13 + pair.right * 29"
+    )
     lines = [f'''// Package {index}: layered/diamond imports, structs, enums, closures.
 pub struct State {{
     pub total: i64,
     pub count: i64,
 }}
 
+#[repr(C)]
 pub struct Pair {{
-    pub left: i64,
-    pub right: i64,{inherited_field}
+{inherited_field}    pub left: i64,
+    pub right: i64,
 }}
 
 pub enum Kind {{
@@ -321,7 +357,11 @@ pub fn add(state: State, value: i64) -> State {{
 }}
 
 pub fn pair(a: i64, b: i64) -> Pair {{
-    Pair {{ left: a, right: b{inherited_value} }}
+    Pair {{ {inherited_value}left: a, right: b }}
+}}
+
+pub fn pair_root(pair: Pair) -> i64 {{
+{pair_root_body}
 }}
 
 pub fn classify(value: i64) -> bool {{
@@ -395,7 +435,8 @@ def keel_main(leaves: list[int]) -> str:
         state = f"state{index:02d}"
         lines.extend([
             f"    let {state} = {n}_add({n}_make(acc), {index + 1})",
-            f"    acc = {state}.total + {n}_value(acc) + {n}_closure({index + 2})",
+            f"    let pair{index:02d} = {n}_pair({index + 1}, {(index + 1) * 2 + 5})",
+            f"    acc = {state}.total + {n}_value(acc) + {n}_closure({index + 2}) + {n}_pair_root(pair{index:02d})",
         ])
     lines.extend(['    println(f"{acc}")', "    return 0", "}", ""])
     return "\n".join(lines)
@@ -410,7 +451,8 @@ def go_main(leaves: list[int]) -> str:
         state = f"state{index:02d}"
         lines.extend([
             f"    {state} := {name}.Add({name}.Make(acc), {index + 1})",
-            f"    acc = {state}.Total + {name}.Value(acc) + {name}.Closure({index + 2})",
+            f"    pair{index:02d} := {name}.MakePair({index + 1}, {(index + 1) * 2 + 5})",
+            f"    acc = {state}.Total + {name}.Value(acc) + {name}.Closure({index + 2}) + {name}.PairRoot(pair{index:02d})",
         ])
     lines.extend(["    fmt.Println(acc)", "}", ""])
     return "\n".join(lines)
@@ -423,7 +465,8 @@ def rust_main(leaves: list[int]) -> str:
         state = f"state{index:02d}"
         lines.extend([
             f"    let {state} = {name}::add({name}::make(acc), {index + 1});",
-            f"    acc = {state}.total + {name}::value(acc) + {name}::closure({index + 2});",
+            f"    let pair{index:02d} = {name}::pair({index + 1}, {(index + 1) * 2 + 5});",
+            f"    acc = {state}.total + {name}::value(acc) + {name}::closure({index + 2}) + {name}::pair_root(pair{index:02d});",
         ])
     lines.extend(['    println!("{acc}");', "}", ""])
     return "\n".join(lines)
@@ -514,19 +557,34 @@ def edit_leaf_body(workspace: Workspace, leaf: int) -> None:
 def edit_root_interface(workspace: Workspace) -> None:
     path = workspace.package_files[0]
     if workspace.language == "keel":
-        replace_once(path, "    pub right: i64,\n", "    pub right: i64,\n    pub extra: i64,\n")
+        replace_once(path, "    pub left: i64,\n    pub right: i64,\n",
+                     "    pub left: i64,\n    pub extra: i64,\n    pub right: i64,\n")
         replace_once(path, "return S00Pair { left: a, right: b }",
-                     "return S00Pair { left: a, right: b, extra: a }")
+                     "return S00Pair { left: a, extra: a * 3 + b * 5 + 11, right: b }")
+        replace_once(path, "    return pair.left * 13 + pair.right * 29\n",
+                     "    return pair.left * 13 + pair.right * 29 + pair.extra * 43\n")
     elif workspace.language == "go":
-        replace_once(path, "    Right int64\n", "    Right int64\n    Extra int64\n")
+        replace_once(path, "    Left int64\n    Right int64\n",
+                     "    Left int64\n    Extra int64\n    Right int64\n")
         replace_once(path, "return Pair{Left: a, Right: b}",
-                     "return Pair{Left: a, Right: b, Extra: a}")
+                     "return Pair{Left: a, Extra: a * 3 + b * 5 + 11, Right: b}")
+        replace_once(path, "    return pair.Left * 13 + pair.Right * 29\n",
+                     "    return pair.Left * 13 + pair.Right * 29 + pair.Extra * 43\n")
     else:
-        replace_once(path, "    pub right: i64,\n", "    pub right: i64,\n    pub extra: i64,\n")
-        replace_once(path, "Pair { left: a, right: b }", "Pair { left: a, right: b, extra: a }")
+        replace_once(path, "    pub left: i64,\n    pub right: i64,\n",
+                     "    pub left: i64,\n    pub extra: i64,\n    pub right: i64,\n")
+        replace_once(path, "Pair { left: a, right: b }",
+                     "Pair { left: a, extra: a * 3 + b * 5 + 11, right: b }")
+        replace_once(path, "    pair.left * 13 + pair.right * 29\n",
+                     "    pair.left * 13 + pair.right * 29 + pair.extra * 43\n")
 
 
-def expected_checksum(graph: tuple[list[int], ...], *, edited_leaf: int | None = None) -> int:
+def expected_checksum(
+    graph: tuple[list[int], ...],
+    *,
+    edited_leaf: int | None = None,
+    edited_root: bool = False,
+) -> int:
     def mix(value: int, salt: int, step: int) -> int:
         value = (value + salt + step * 7 + 3) * 2
         limit = 1000 + step * 37
@@ -541,9 +599,19 @@ def expected_checksum(graph: tuple[list[int], ...], *, edited_leaf: int | None =
             acc = mix(acc, index + 1, 0)
         return acc + (5 if index == edited_leaf else 3)
 
+    def pair_root_value(index: int, a: int, b: int) -> int:
+        if index == 0:
+            extra = (a * 3 + b * 5 + 11) if edited_root else 0
+            return a * 13 + b * 29 + extra * 43
+        parent = graph[index][0]
+        return (a * 7 + b * 19) + pair_root_value(
+            parent, a + index + 3, b + index * 2 + 7
+        )
+
     acc = 0
     for index in leaf_packages(graph):
-        acc += index + 1 + package_value(index, acc) + 3 * (index + 2) + 7
+        root_val = pair_root_value(index, index + 1, (index + 1) * 2 + 5)
+        acc += index + 1 + package_value(index, acc) + 3 * (index + 2) + 7 + root_val
     return acc
 
 

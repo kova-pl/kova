@@ -6,6 +6,7 @@ import stage1.obs_capture_session.{CaptureSessionLimits, OpenSessionPlan, open_c
 import obs_agent_stream
 import obs_mtls
 import runtime_abi
+import rt.obs.pred_vm.{NativePredInsn, verify_native_plan}
 import obs_protocol.{obs_stub_codes_valid}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
@@ -50,15 +51,19 @@ pub fn obs_server_listen(host: String, port: i64, tls: ObsMtlsConfig, move confi
 }
 // The same policy can be embedded without owning a network listener.
 pub fn obs_server_create(move config: ObsServerConfig) -> Result[ObsServer, ObsMtlsErr] {
+    obs_validate_targets(config)?
+    let mut state = Vec[i64].new(); state.push(0); state.push(0)
+    // Transferring the configuration pins the validated targets for this server.
+    return Ok(ObsServer { listener: None, state: move state, config: move config })
+}
+fn obs_validate_targets(config: ObsServerConfig) -> Result[void, ObsMtlsErr] {
     if config.targets.len() == 0 || config.targets.len() > 64 { return Err(ObsMtlsErr.BadConfig) }
     for i in 0..config.targets.len() {
         let Some(target) = config.targets.get(i) else { return Err(ObsMtlsErr.BadConfig) }
         if !obs_server_instance(target[0].instance) || target[0].build_id.len() != 32 { return Err(ObsMtlsErr.BadConfig) }
         for j in 0..i { if config.targets.as_slice()[j].instance == target[0].instance { return Err(ObsMtlsErr.BadConfig) } }
     }
-    let mut state = Vec[i64].new(); state.push(0); state.push(0)
-    // Transferring the configuration pins the validated targets for this server.
-    return Ok(ObsServer { listener: None, state: move state, config: move config })
+    return Ok(void)
 }
 pub fn obs_server_port(mut server: ObsServer) -> i64 {
     let Some(listener) = server.listener else { return 0 }; return obs_mtls_port(listener)
@@ -90,11 +95,11 @@ fn obs_server_audit_record(peer: String, instance: String, request: ObsRequestId
         f",\"request_id\":{request.request_id},\"status\":" + obs_agent_quote(status) + "}\n"
 }
 
-fn obs_server_audit(mut server: ObsServer, peer: String, instance: String, request: ObsRequestId, status: String) -> bool {
-    return (server.config.audit)(obs_server_audit_record(peer, instance, request, status))
+fn obs_server_audit(config: ObsServerConfig, peer: String, instance: String, request: ObsRequestId, status: String) -> bool {
+    return (config.audit)(obs_server_audit_record(peer, instance, request, status))
 }
-fn obs_server_finish(mut server: ObsServer, peer: String, instance: String, request: ObsRequestId, status: i64) -> Option[ObsFrame] {
-    let _logged = obs_server_audit(mut server, peer, instance, request, obs_status_name(status))
+fn obs_server_finish(config: ObsServerConfig, peer: String, instance: String, request: ObsRequestId, status: i64) -> Option[ObsFrame] {
+    let _logged = obs_server_audit(config, peer, instance, request, obs_status_name(status))
     return obs_server_reply(request, status)
 }
 fn obs_server_allowed(permission: ObsServerPermission, opcode: i64) -> bool {
@@ -145,46 +150,67 @@ pub fn obs_server_dispatch(mut server: ObsServer, peer: String, mut frame: ObsFr
 fn kova_obs_server_route(mut server: ObsServer, peer: String, mut frame: ObsFrame, maximum: i64) -> Option[ObsFrame] {
     let request = ObsRequestId { opcode: frame.opcode, request_id: frame.request_id }
     if server.state.index_get(1) != 0 { return obs_server_reply(request, OBS_UNAVAILABLE) }
-    let Some(permission) = (server.config.authorize)(peer) else { return obs_server_finish(mut server, peer, "", request, OBS_DENIED) }
+    return obs_route_config(server.config, peer, mut frame, maximum)
+}
+
+fn obs_route_config(config: ObsServerConfig, peer: String, mut frame: ObsFrame, maximum: i64) -> Option[ObsFrame] {
+    let request = ObsRequestId { opcode: frame.opcode, request_id: frame.request_id }
+    let Some(permission) = (config.authorize)(peer) else { return obs_server_finish(config, peer, "", request, OBS_DENIED) }
     if frame.status != OBS_OK || frame.flags != OBS_SERVER_INSTANCE_ROUTE || frame.payload.len() == 0 || !obs_stub_codes_valid(request.opcode, frame.status) {
-        return obs_server_finish(mut server, peer, "", request, OBS_BAD_REQUEST)
+        return obs_server_finish(config, peer, "", request, OBS_BAD_REQUEST)
     }
-    if !obs_server_allowed(permission, request.opcode) { return obs_server_finish(mut server, peer, "", request, OBS_DENIED) }
+    if !obs_server_allowed(permission, request.opcode) { return obs_server_finish(config, peer, "", request, OBS_DENIED) }
     let name_size = builtin.lossy_to[i64](obs_read_le(frame.payload.as_slice(), 0, 1))
-    if name_size == 0 || frame.payload.len() < 1 + name_size { return obs_server_finish(mut server, peer, "", request, OBS_BAD_REQUEST) }
+    if name_size == 0 || frame.payload.len() < 1 + name_size { return obs_server_finish(config, peer, "", request, OBS_BAD_REQUEST) }
     let name_bytes = frame.payload.slice_copy(1, 1 + name_size) catch { return obs_server_reply(request, OBS_UNAVAILABLE) }
     defer name_bytes.drop()
-    let instance = name_bytes.to_str() catch { return obs_server_finish(mut server, peer, "", request, OBS_BAD_REQUEST) }
-    if !obs_server_instance(instance) { return obs_server_finish(mut server, peer, "", request, OBS_BAD_REQUEST) }
+    let instance = name_bytes.to_str() catch { return obs_server_finish(config, peer, "", request, OBS_BAD_REQUEST) }
+    if !obs_server_instance(instance) { return obs_server_finish(config, peer, "", request, OBS_BAD_REQUEST) }
     let mut target_index = -1
-    for i in 0..server.config.targets.len() { if server.config.targets.as_slice()[i].instance == instance { target_index = i } }
-    if target_index < 0 { return obs_server_finish(mut server, peer, instance, request, OBS_UNAVAILABLE) }
-    let args = frame.payload.slice_copy(1 + name_size, frame.payload.len()) catch { return obs_server_reply(request, OBS_UNAVAILABLE) }
+    for i in 0..config.targets.len() { if config.targets.as_slice()[i].instance == instance { target_index = i } }
+    if target_index < 0 { return obs_server_finish(config, peer, instance, request, OBS_UNAVAILABLE) }
+    let mut args = frame.payload.slice_copy(1 + name_size, frame.payload.len()) catch { return obs_server_reply(request, OBS_UNAVAILABLE) }
     if (request.opcode == 1 && args.len() != 0) || (request.opcode != 1 && args.len() < 64) {
-        return obs_server_finish(mut server, peer, instance, request, OBS_BAD_REQUEST)
+        return obs_server_finish(config, peer, instance, request, OBS_BAD_REQUEST)
     }
     let mut empty = Bytes.try_with_capacity(0) catch { return None }
     let mut manifest_request = ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: move empty }
-    let Some(move manifest) = kova_obs_server_dispatch(instance, mut manifest_request, maximum, server.config.exchange) else { return obs_server_finish(mut server, peer, instance, request, OBS_UNAVAILABLE) }
+    let Some(move manifest) = kova_obs_server_dispatch(instance, mut manifest_request, maximum, config.exchange) else { return obs_server_finish(config, peer, instance, request, OBS_UNAVAILABLE) }
     defer manifest.payload.drop()
-    let build = server.config.targets.as_slice()[target_index].build_id.slice_copy(0, 32) catch { return None }
+    let build = config.targets.as_slice()[target_index].build_id.slice_copy(0, 32) catch { return None }
     if manifest.status != OBS_OK || !obs_server_manifest_valid(manifest.payload.as_slice(), build.as_slice()) {
-        return obs_server_finish(mut server, peer, instance, request, OBS_UNAVAILABLE)
+        return obs_server_finish(config, peer, instance, request, OBS_UNAVAILABLE)
     }
     if request.opcode == 1 {
         let response = manifest.payload.slice_copy(0, 256) catch { return None }
-        let _logged = obs_server_audit(mut server, peer, instance, request, "ok")
+        let _logged = obs_server_audit(config, peer, instance, request, "ok")
         return Some(ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: move response })
     }
-    for i in 0..32 { if args.at(i) != build.at(i) { return obs_server_finish(mut server, peer, instance, request, OBS_DENIED) } }
+    for i in 0..32 { if args.at(i) != build.at(i) { return obs_server_finish(config, peer, instance, request, OBS_DENIED) } }
     let open = request.opcode == 3
-    if open && !obs_server_audit(mut server, peer, instance, request, "pending") { return obs_server_reply(request, OBS_DENIED) }
+    if open {
+        // Validate the same native projection and controller limits before a
+        // mandatory pending record can be issued, even for a replay.
+        if !kova_obs_probe(instance, args.as_slice(), kova_obs_capture_admit) {
+            return obs_server_finish(config, peer, instance, request, OBS_BAD_REQUEST)
+        }
+        let site = builtin.lossy_to[i64](obs_read_le(args.as_slice(), 88, 4))
+        if site < 1 || site > 28 { return obs_server_finish(config, peer, instance, request, OBS_BAD_REQUEST) }
+        let anchor = 32 + (site - 1) * 8
+        let count = builtin.truncate[u32](obs_read_le(args.as_slice(), 92, 4))
+        let plan = unsafe { ptr.from_addr[*const NativePredInsn](builtin.addr(args.as_mut_ptr()) + 96) }
+        if !verify_native_plan(plan, count, obs_read_le(manifest.payload.as_slice(), anchor + 6, 1),
+            obs_read_le(manifest.payload.as_slice(), anchor + 7, 1)) {
+            return obs_server_finish(config, peer, instance, request, OBS_BAD_REQUEST)
+        }
+    }
+    if open && !obs_server_audit(config, peer, instance, request, "pending") { return obs_server_reply(request, OBS_DENIED) }
     let mut local = ObsFrame { opcode: request.opcode, flags: if open { OBS_SERVER_LEASE_ADMISSION } else { 0 }, request_id: request.request_id, status: OBS_OK, payload: move args }
-    let Some(move received) = kova_obs_server_dispatch(instance, mut local, maximum, server.config.exchange) else { return obs_server_finish(mut server, peer, instance, request, OBS_UNAVAILABLE) }
+    let Some(move received) = kova_obs_server_dispatch(instance, mut local, maximum, config.exchange) else { return obs_server_finish(config, peer, instance, request, OBS_UNAVAILABLE) }
     let mut reply = move received
     let opened = open && reply.status == OBS_OK && reply.payload.len() == 16 && obs_read_le(reply.payload.as_slice(), 0, 8) != 0
-    if open && reply.status == OBS_OK && !opened { reply.payload.drop(); return obs_server_finish(mut server, peer, instance, request, OBS_UNAVAILABLE) }
-    if !obs_server_audit(mut server, peer, instance, request, obs_status_name(reply.status)) && open {
+    if open && reply.status == OBS_OK && !opened { reply.payload.drop(); return obs_server_finish(config, peer, instance, request, OBS_UNAVAILABLE) }
+    if !obs_server_audit(config, peer, instance, request, obs_status_name(reply.status)) && open {
         // Only revoke a fresh admission. Replaying a key must never revoke the
         // pre-existing lease when the audit sink fails on this request.
         if opened && reply.flags == OBS_SERVER_LEASE_FRESH {
@@ -193,7 +219,15 @@ fn kova_obs_server_route(mut server: ObsServer, peer: String, mut frame: ObsFram
             defer id.drop()
             close.append_bytes(id.as_slice()) catch { reply.payload.drop(); return obs_server_reply(request, OBS_DENIED) }
             let mut revoke = ObsFrame { opcode: 6, flags: 0, request_id: request.request_id, status: OBS_OK, payload: move close }
-            if let Some(move closed) = kova_obs_server_dispatch(instance, mut revoke, maximum, server.config.exchange) { closed.payload.drop() }
+            // The pending guard survives allocation, transport and native
+            // errors. Only a confirmed close can release it here.
+            if let Some(move closed) = kova_obs_server_dispatch(instance, mut revoke, maximum, config.exchange) {
+                defer closed.payload.drop()
+                if closed.opcode == 6 && closed.request_id == request.request_id && closed.status == OBS_OK &&
+                    closed.flags == 0 && closed.payload.len() == 0 {
+                    let _logged = obs_server_audit(config, peer, instance, request, "compensated")
+                }
+            }
         }
         reply.payload.drop(); return obs_server_reply(request, OBS_DENIED)
     }
@@ -247,17 +281,17 @@ pub fn obs_server_discover(next: fn() -> Result[Option[String], ObsMtlsErr], eli
         let Some(name) = entry else { break }
         if !obs_server_instance(name) || !eligible(name) { continue }
         let mut duplicate = false
-        for i in 0..names.len() { if names.index_get(i) == name { duplicate = true } }
+        for i in 0..names.len() { if names.as_slice()[i] == name { duplicate = true } }
         if duplicate { continue }
         names.push(name); names.sort_by(obs_server_name_less)
         if names.len() > limit { let _last = names.pop(); limited = true }
     }
     return Ok(ObsServerDiscovery { names: move names, limited: limited, unavailable: unavailable })
 }
-fn obs_server_catalog_json(status: i64, discovered: i64, missing: String, mut rows: Vec[String]) -> String {
+fn obs_server_catalog_json(status: i64, discovered: i64, missing: String, details: String, mut rows: Vec[String]) -> String {
     let mut instances = ""
     for row in rows.as_slice() { if instances != "" { instances = instances + "," }; instances = instances + row }
-    let prefix = "{\"schema_version\":1,\"build_id\":null,\"status\":" + obs_agent_quote(obs_status_name(status)) +
+    let prefix = "{" + details + "\"schema_version\":1,\"build_id\":null,\"status\":" + obs_agent_quote(obs_status_name(status)) +
         f",\"coverage\":{{\"discovered\":{discovered},\"missing\":[" + missing +
         "]},\"budget\":{\"tokenizer_id\":\"byte_bounded\",\"bytes_used\":"
     let suffix = "},\"guardrails\":{},\"data\":{\"instances\":[" + instances + "]},\"cursor\":null}"
@@ -277,6 +311,14 @@ fn obs_server_build_json(mut build: Bytes) -> String {
 // is needed, and scheduler coverage is explicitly absent. Budget includes the
 // complete JSON envelope, with equal byte/tokens counts (byte_bounded).
 pub fn obs_server_catalog(mut config: ObsServerConfig, mut discovery: ObsServerDiscovery, peer: String, mut frame: ObsFrame, max_tokens: i64, deadline: u64) -> Option[ObsFrame] {
+    let reason: fn(String) -> String = |_name: String| -> String {
+        if deadline != 0 && builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) >= deadline { return "timeout" }
+        return "unavailable"
+    }
+    return obs_server_catalog_rows(mut config, mut discovery, peer, mut frame, max_tokens, deadline, reason)
+}
+fn obs_server_catalog_rows(mut config: ObsServerConfig, mut discovery: ObsServerDiscovery, peer: String,
+    mut frame: ObsFrame, max_tokens: i64, deadline: u64, missing_reason: fn(String) -> String) -> Option[ObsFrame] {
     let request = ObsRequestId { opcode: frame.opcode, request_id: frame.request_id }
     let audit = config.audit
     let finish: fn(i64, String) -> Option[ObsFrame] = move |status: i64, json: String| -> Option[ObsFrame] {
@@ -292,13 +334,15 @@ pub fn obs_server_catalog(mut config: ObsServerConfig, mut discovery: ObsServerD
     let cap = if max_tokens > OBS_MAX_PAYLOAD { OBS_MAX_PAYLOAD } else { max_tokens }
     let budget = if requested < builtin.lossy_to[u64](cap) { builtin.lossy_to[i64](requested) } else { cap }
     let mut rows = Vec[String].new(); defer rows.drop()
-    let denied = obs_server_catalog_json(OBS_DENIED, 0, "\"token_budget\"", mut rows)
+    let denied = obs_server_catalog_json(OBS_DENIED, 0, "\"token_budget\"", "", mut rows)
     // An empty successful catalog can fit even when the denial envelope cannot.
-    let minimum = obs_server_catalog_json(OBS_OK, discovery.names.len(), "", mut rows)
+    let minimum = obs_server_catalog_json(OBS_OK, discovery.names.len(), "", "", mut rows)
     if byte_len(minimum) > budget { return finish(OBS_DENIED, "") }
+    let mut exhausted = false
     let mut missing_target = false; let mut row_bytes = 0
+    let mut missing_rows = ""; let mut participating = 0
     for i in 0..discovery.names.len() {
-        let name = discovery.names.index_get(i)
+        let name = discovery.names.as_slice()[i]
         let mut available = false; let mut build_id = "null"
         if deadline == 0 || builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) < deadline {
             let mut query = ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: Bytes.new() }
@@ -311,7 +355,13 @@ pub fn obs_server_catalog(mut config: ObsServerConfig, mut discovery: ObsServerD
                 }
             }
         }
-        if !available { missing_target = true }
+        if !available {
+            let reason = missing_reason(name)
+            if reason == "timeout" { exhausted = true }
+            missing_target = true
+            if missing_rows != "" { missing_rows = missing_rows + "," }
+            missing_rows = missing_rows + "{\"instance\":" + obs_agent_quote(name) + ",\"reason\":" + obs_agent_quote(reason) + "}"
+        } else { participating += 1 }
         let row = "{\"instance_id\":" + obs_agent_quote(name) + ",\"build_id\":" + build_id +
             ",\"status\":" + obs_agent_quote(if available { "ok" } else { "unavailable" }) +
             ",\"coverage\":{\"manifest\":" + (if available { "true" } else { "false" }) +
@@ -326,7 +376,12 @@ pub fn obs_server_catalog(mut config: ObsServerConfig, mut discovery: ObsServerD
         if missing_target { missing = obs_server_missing(missing, "manifest") }
         if rows.len() < discovery.names.len() { missing = obs_server_missing(missing, "token_budget") }
         let status = if discovery.unavailable && discovery.names.len() == 0 { OBS_UNAVAILABLE } else { if missing == "" { OBS_OK } else { OBS_PARTIAL } }
-        let json = obs_server_catalog_json(status, discovery.names.len(), missing, mut rows)
+        let mut details = ""
+        if missing_target && rows.len() == discovery.names.len() {
+            details = "\"schema\":\"kova.obs.catalog.v3\",\"expected\":" + f"{discovery.names.len()},\"participating\":{participating}," +
+                "\"missing\":[" + missing_rows + "],\"deadline_exhausted\":" + (if exhausted { "true," } else { "false," })
+        }
+        let json = obs_server_catalog_json(status, discovery.names.len(), missing, details, mut rows)
         if byte_len(json) <= budget { return finish(status, json) }
         if rows.len() == 0 { return finish(OBS_DENIED, if byte_len(denied) <= budget { denied } else { "" }) }
         let _last = rows.pop()

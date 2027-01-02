@@ -1,0 +1,106 @@
+import std.obs.fairness.{default_fairness, fairness_window, evaluate_fairness, empty_state, CPU_HOG,
+    FairnessWindow, RunnableSample, PollSample, CarrierSample, LockSample, MailSample, DebtSample,
+    CleanupSample, RECLAIM, IMBALANCE, CLEANUP_STORM, EVALUATION_NS, high_empty_spin, register_pressure, capacity_report}
+import std.obs.capture_index.{EventId}
+import std.obs.signals.{Reading, UnknownReason, Debt, SignalRegistry, unknown_reason_eq, signal_unit_code}
+import std.obs.capacity.{CapacityPolicy, CapacityWindow, CapacityVerdict}
+
+fn window(i: u64, hot: bool) -> FairnessWindow {
+    let mut w = fairness_window(i*EVALUATION_NS,1,7,9,EventId { producer: 1, sequence: i+1 })
+    let delay: u64 = if hot { 10000000 } else { 1000000 }
+    w.runnable = Reading.Known(RunnableSample { enqueue: w.start_ns, eligible: w.start_ns,
+        dispatch: w.start_ns+delay, p99_ns: 2000000 })
+    w.cpu_ns = Reading.Known(if hot { 9000000 } else { 1000000 })
+    w.poll = Reading.Known(PollSample { wall_ns: 10000000, completed: !hot, peers: false })
+    w.dispatches = if hot { 256 } else { 64 }
+    w.yields = 32
+    w.useful_yields = if hot { 3 } else { 10 }
+    w.winning_dispatches = Reading.Known(32)
+    w.runnable_oldest_ns = Reading.Known(5000000)
+    w.carrier = Reading.Known(CarrierSample { median: 64, carriers: 2, overloaded: true, underused: true })
+    w.lock = Reading.Known(LockSample { completed: 5, distinct: 4, p95_ns: delay, horizon_ns: 1000000000 })
+    let depth: u64 = if hot { 90 } else { 60 }
+    w.mailbox_capacity = Reading.Known(100)
+    w.mailbox_depth = Reading.Known(depth)
+    w.mail = Reading.Known(MailSample { head: 10, tail: 10+depth, attempts: 100, rejects: 0,
+        high_ns: EVALUATION_NS, residence_ns: 1000 })
+    // The all-detector sequence retires one unit at window 0 and
+    // each window after the three hot samples.
+    let retired: u64 = if i == 0 { 0 } else if i <= 4 { 1 } else { i-3 }
+    let old = Debt { generated: 10+i, retired: retired, outstanding: 10+i-retired, oldest_age_ns: Reading.Known(1000000000) }
+    let current = Debt { generated: 11+i, retired: if hot { retired } else { retired+1 },
+        outstanding: if hot { old.outstanding+1 } else { old.outstanding }, oldest_age_ns: Reading.Known(1000000000) }
+    w.debt = Reading.Known(DebtSample { previous: old, current: current })
+    w.reclaim_debt = Reading.Known(current.outstanding)
+    w.cleanup = Reading.Known(CleanupSample { occupied: if hot { 80 } else { 49 }, capacity: 100, admission_failed: false })
+    w.cleanup_ns = Reading.Known(if hot { 3600000 } else { 0 })
+    return w
+}
+
+@test("all eight detectors trigger and clear only on consecutive supported readings")
+fn all_detectors() {
+    let policy = default_fairness()
+    for i in 1..9 {
+        let kind = builtin.lossy_to[u16](i)
+        let mut state = empty_state()
+        let trigger: i64 = if kind == IMBALANCE || kind == RECLAIM || kind == CLEANUP_STORM { 3 } else { 1 }
+        let clear: i64 = if kind == RECLAIM { 1 } else if i <= 3 { 2 } else { 3 }
+        for j in 0..7 {
+            let f = evaluate_fairness(kind,window(builtin.lossy_to[u64](j),j > 0 && j <= 3),policy,mut state)
+            assert(f.reason.is_none() && f.observed.is_some() && f.evidence.len() == 1)
+            assert(f.active == (j >= trigger && j < 3+clear))
+            f.evidence.drop()
+        }
+        let mut reset = window(7,true)
+        reset.generation = 2
+        let f = evaluate_fairness(kind,reset,policy,mut state)
+        assert(f.reason.is_some() && !f.active && f.observed.is_none())
+        if let Some(r) = f.reason { assert(unknown_reason_eq(r,UnknownReason.CounterReset)) }
+        f.evidence.drop()
+        let mut fresh = empty_state()
+        let mut missing = fairness_window(0,1,7,9,EventId { producer: 1, sequence: 1 })
+        missing.poll = Reading.Known(PollSample { wall_ns: 60000000, peers: true, completed: false })
+        let unknown = evaluate_fairness(kind,missing,policy,mut fresh)
+        assert(unknown.reason.is_some() && unknown.missing_mask != 0 && !unknown.active)
+        if kind == CPU_HOG { assert(unknown.long_poll_observed) }
+        unknown.evidence.drop()
+        let stale = evaluate_fairness(kind,window(5,true),policy,mut fresh)
+        assert(stale.reason.is_some() && !stale.active)
+        stale.evidence.drop()
+    }
+}
+
+@test("supporting spin, pressure units and no certificate without complete windows")
+fn pressure() {
+    assert(high_empty_spin(4,63,1))
+    assert(!high_empty_spin(0xffffffffffffffff,64,0))
+    assert(high_empty_spin(0,0xffffffffffffffff,2))
+    let mut registry = SignalRegistry.new(7)
+    assert(register_pressure(mut registry,1).is_ok())
+    let snapshot = registry.snapshot(0)
+    assert(snapshot.entries.len() == 7)
+    assert(signal_unit_code(snapshot.entries.as_slice()[1].descriptor.debt_unit) == 3)
+    assert(signal_unit_code(snapshot.entries.as_slice()[6].descriptor.debt_unit) == 5)
+    let windows: [0]CapacityWindow = []
+    let report = capacity_report(CapacityPolicy.experiment1_default(),windows[..],0)
+    assert(match report.verdict { CapacityVerdict.Inconclusive(_) => true, _ => false })
+}
+
+@test("three repeated 10 to 11 transitions cannot confirm reclamation starvation")
+fn debt_reset() {
+    let mut state = empty_state()
+    for i in 0..3 {
+        let mut w = window(0,true)
+        w.start_ns = builtin.lossy_to[u64](i)*EVALUATION_NS
+        w.end_ns = w.start_ns+EVALUATION_NS
+        let f = evaluate_fairness(RECLAIM,w,default_fairness(),mut state)
+        defer f.evidence.drop()
+        assert(!f.active)
+        if i == 0 { assert(state.triggered == 1) }
+        else {
+            let Some(reason) = f.reason else { assert(false); return }
+            assert(unknown_reason_eq(reason,UnknownReason.CounterReset))
+            assert(state.triggered == 0 && f.observed.is_none())
+        }
+    }
+}

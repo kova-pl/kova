@@ -216,6 +216,8 @@ class QueryApiContractsTests(unittest.TestCase):
 
         for entry in MANIFEST["entries"]:
             prompt = f"{entry['intent']} {entry['target']}"
+            if entry["intent"] == "traverse" and entry["ownership"] != "borrow":
+                prompt += " " + entry["ownership"]
             with self.subTest(prompt=prompt, primary=entry["primary"]):
                 data = self.query_json("--intent", prompt)
                 self.assertTrue(data["results"], f"empty results for --intent {prompt!r}")
@@ -267,12 +269,12 @@ class QueryApiContractsTests(unittest.TestCase):
         self.assertEqual(graphemes["failure_ownership"], {"value": "infallible", "evidence_source": "static_fact"})
         self.assertEqual(graphemes["extensions"]["length_unit"], {"value": "grapheme_cluster", "evidence_source": "declared"})
 
-        # Method receiver extraction (`HashMap.iter_get` borrows self; `HashMap.new` is static).
-        iter_get = self.query_json("std.collections.HashMap.iter_get")["results"][0]["api_contract"]
-        self.assert_valid_contract(iter_get)
-        self.assertEqual(iter_get["receiver"], {"value": "borrow", "evidence_source": "static_fact"})
-        self.assertEqual(iter_get["return_origin"], {"value": "borrowed_view", "evidence_source": "declared"})
-        self.assertEqual(iter_get["stage"], "collection")
+        # Method receiver extraction (`HashMap.entry_at` borrows self; `HashMap.new` is static).
+        entry_at = self.query_json("std.collections.HashMap.entry_at")["results"][0]["api_contract"]
+        self.assert_valid_contract(entry_at)
+        self.assertEqual(entry_at["receiver"], {"value": "borrow", "evidence_source": "static_fact"})
+        self.assertEqual(entry_at["return_origin"], {"value": "borrowed_view", "evidence_source": "declared"})
+        self.assertEqual(entry_at["stage"], "collection")
 
         map_new = self.query_json("std.collections.HashMap.new")["results"][0]["api_contract"]
         self.assert_valid_contract(map_new)

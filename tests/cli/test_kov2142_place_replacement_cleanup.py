@@ -137,11 +137,10 @@ CASES = {
         let previous = swap_slot(mut slot, replacement(2))
         println(f"old {previous.id} new {slot.value.id}")
     """, "rhs 2|old 1 new 2|drop 1|drop 2"),
-    "raw_init": ("""
-        let mut slot = builtin.uninit[MaybeUninit[Tracked]]()
-        let address = slot.as_mut_ptr()
-        unsafe { *address = Tracked { id: 7 } }
-        let owner = unsafe { slot.assume_init() }
+    "slot_init": ("""
+        let mut slot: Option[Tracked] = None
+        slot = Some(Tracked { id: 7 })
+        let Some(move owner) = move slot else { assert(false); return }
         println(f"live {owner.id}")
     """, "live 7|drop 7"),
     "pointer": (ARRAY + """
@@ -338,7 +337,8 @@ class Replacement(unittest.TestCase):
 
     def test_cli_slot_updates(self):
         source = """
-struct Slot { values: []mut i64, count: i64 }
+@derive(Copy)
+struct Slot { count: i64 }
 impl Slot {
     fn record(mut self, n: i64) -> Slot { self.count += n; return self }
 }
@@ -347,8 +347,9 @@ fn merge(n: i64, table: Table) -> Result[Table, i64] { return Ok(table) }
 fn update(mut table: Table, index: i64) -> Result[Table, i64] {
     let mut slot = table.data[index]
     table.data[index] = slot.record(1)
-    table = merge(index, table)?
-    return Ok(table)
+    let mut updated = table
+    updated = merge(index, updated)?
+    return Ok(updated)
 }
 fn main() -> i64 { return 0 }
 """
@@ -356,8 +357,8 @@ fn main() -> i64 { return 0 }
             with self.subTest(opt=opt):
                 self.source.write_text(source)
                 self.invoke(KOVA, "check", self.source, opt)
-                # Only the immediate receiver supplies the replacement.
-                self.source.write_text(source.replace("slot.record(1)", "slot.record(1).record(2)"))
+                # A nested call may not mutate the reserved destination.
+                self.source.write_text(source.replace("slot.record(1)", "table.data[index].record(1).record(2)"))
                 result = self.invoke(KOVA, "check", self.source, opt, success=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("E0944", result.stderr + result.stdout)
@@ -378,7 +379,7 @@ fn main() -> i64 { return 0 }
             (PAIR + "p.first = twice(move p.first, move p.first)", "E0208"),
             (PAIR + "p.first = from_pair(move p)", "E0944"),
             (PAIR + "p.first = mutate(mut p)", "E0944"),
-            (X + "let mut cb = || { x = replacement(2); return replacement(3) }\nx = cb()", "E0944"),
+            (X + "let mut cb = mut || { x = replacement(2); return replacement(3) }\nx = cb()", "E0944"),
             (X + "x = { x = replacement(2); replacement(3) }", "E0944"),
             ("let mut a = [1]\na.as_mut_slice()[change(mut a)] = 2", "E0944"),
             ("let mut a = [1]\na.as_mut_slice()[0] = change(mut a)", "E0944"),
@@ -408,7 +409,7 @@ fn main() -> i64 { return 0 }
         exe = self.tmp / "trace"
         self.source.write_text("fn main() -> i64 { return 0 }")
         modes = [("--backend=llvm", "--verify-llvm"), ()]
-        direct_mode = ("--backend=direct-strict",)
+        direct_mode = ("--backend=direct" if os.name == "nt" else "--backend=direct-strict",)
         direct_opts = []
         for opt in ("--opt=0", "--opt=2"):
             direct = self.invoke(KOVA, "build", self.source, *direct_mode, opt, "-o", exe, success=False)
@@ -499,7 +500,7 @@ fn main() -> i64 { return 0 }
             let read = || { return replacement(x.id) }
             x = read()
             let mut y: i64 = 4
-            let mut cb = || { y += 1; return replacement(y) }
+            let mut cb = mut || { y += 1; return replacement(y) }
             x = cb()
         """))
         self.invoke(KOVA, "check", self.source)

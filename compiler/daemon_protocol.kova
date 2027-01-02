@@ -41,6 +41,7 @@ pub struct DaemonDevSession {
 pub struct DaemonRequest {
     pub op: String,
     pub mode: String,
+    pub strict_openness: bool,
     pub protocol_version: i64,
     pub compiler_digest: String,
     pub cwd: String,
@@ -128,7 +129,7 @@ pub fn daemon_dev_session_destroy(session: DaemonDevSession) {
 
 pub fn daemon_send_header(fd: i32, kind: u8, length: i64, deadline: u64) -> bool {
     if length < 0 || length > DAEMON_MAX_FRAME_BYTES { return false }
-    let mut frame = DomainBytes.try_with_capacity(8) catch { return false }
+    let mut frame = DomainBytes.owned_with_capacity(8) catch { return false }
     defer frame.drop()
     frame.set_len(8)
     let len_u = builtin.lossy_to[u64](length)
@@ -155,7 +156,7 @@ pub fn daemon_send_frame(fd: i32, payload: String, deadline: u64) -> bool {
 }
 
 pub fn daemon_header(fd: i32, deadline: u64) -> Result[(u8, i64), String] {
-    let mut header = DomainBytes.try_with_capacity(8) catch { return Err("cannot allocate daemon header") }
+    let mut header = DomainBytes.owned_with_capacity(8) catch { return Err("cannot allocate daemon header") }
     defer header.drop()
     header.set_len(8)
     if !host_uds_transfer(fd, header, 0, 8, false, deadline) {
@@ -177,7 +178,7 @@ pub fn daemon_header(fd: i32, deadline: u64) -> Result[(u8, i64), String] {
 
 pub fn daemon_payload(fd: i32, length: i64, deadline: u64) -> Result[String, String] {
     if length == 0 { return Ok("") }
-    let mut payload = DomainBytes.try_with_capacity(length) catch { return Err("cannot allocate daemon payload") }
+    let mut payload = DomainBytes.owned_with_capacity(length) catch { return Err("cannot allocate daemon payload") }
     defer payload.drop()
     payload.set_len(length)
     if !host_uds_transfer(fd, payload, 0, length, false, deadline) {
@@ -261,7 +262,8 @@ pub fn daemon_encode_dev_unregister_request(session_id: String) -> String {
 }
 
 pub fn daemon_encode_query_check_request(compiler_digest: String, cwd: String,
-                                         entry_path: String, sysroot_path: String, target: String, mode: String) -> String {
+                                         entry_path: String, sysroot_path: String, target: String, mode: String,
+                                         strict_openness: bool) -> String {
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_object()
@@ -272,6 +274,7 @@ pub fn daemon_encode_query_check_request(compiler_digest: String, cwd: String,
     json.field_str("entry", entry_path)
     json.field_str("target", target)
     json.field_str("mode", mode)
+    json.field_bool("strict_openness", strict_openness)
     if sysroot_path != "" {
         json.field_str("sysroot_path", sysroot_path)
     }
@@ -390,38 +393,6 @@ pub fn daemon_encode_query_check_response(resp: DaemonQueryCheckResponse) -> Str
     return json.finish()
 }
 
-pub fn daemon_encode_status_response(pid: i64, socket: String, compiler_digest: String,
-                                     uptime_ms: i64, requests_served: i64, idle_ttl_ms: i64,
-                                     sessions: DomainVec[DaemonDevSession]) -> String {
-    let mut json = JsonBuilder.create()
-    defer json.close()
-    json.begin_object()
-    json.field_bool("ok", true)
-    json.field_bool("running", true)
-    json.field_i64("pid", pid)
-    json.field_str("socket", socket)
-    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
-    json.field_str("compiler_digest", compiler_digest)
-    json.field_i64("uptime_ms", uptime_ms)
-    json.field_i64("requests_served", requests_served)
-    json.field_i64("idle_ttl_ms", idle_ttl_ms)
-    json.begin_field_array("sessions")
-    for session in sessions {
-        json.begin_object()
-        json.field_str("session_id", session.session_id)
-        json.field_str("workspace_root", session.workspace_root)
-        json.field_str("target", session.target)
-        json.field_str("hotpatch_sock", session.hotpatch_sock)
-        json.begin_field_array("watch_paths")
-        for path in session.watch_paths { json.elem_str(path) }
-        json.end_array()
-        json.end_object()
-    }
-    json.end_array()
-    json.end_object()
-    return json.finish()
-}
-
 pub fn daemon_encode_exec_response(exit_code: i64, stdout: String, stderr: String, elapsed_us: i64) -> String {
     let mut json = JsonBuilder.create()
     defer json.close()
@@ -453,41 +424,27 @@ pub fn daemon_decode_request(payload: String) -> Result[DaemonRequest, String] {
     let cursor = JsonCursor.create(payload)
     cursor.expect_object_start() catch { return Err("expected JSON object request") }
     let mut req = DaemonRequest {
-        op: "",
-        mode: "",
-        protocol_version: 0,
-        compiler_digest: "",
-        cwd: "",
-        argv: DomainVec[String].new(),
-        env: DomainVec[DaemonEnvPair].new(),
-        session_id: "",
-        workspace_root: "",
-        target: "",
-        hotpatch_sock: "",
-        watch_paths: DomainVec[String].new(),
-        entry_path: "",
-        sysroot_path: "",
+        op: "", mode: "", strict_openness: false, protocol_version: 0,
+        compiler_digest: "", cwd: "", argv: DomainVec[String].new(),
+        env: DomainVec[DaemonEnvPair].new(), session_id: "", workspace_root: "",
+        target: "", hotpatch_sock: "", watch_paths: DomainVec[String].new(),
+        entry_path: "", sysroot_path: ""
     }
     let mut ok = false
     defer { if !ok { daemon_request_destroy(req) } }
     while true {
         let field_opt = cursor.next_object_field() catch { return Err("invalid daemon request JSON") }
         let Some(field) = field_opt else { break }
-        if field == "op" {
-            req.op = cursor.read_string() catch { return Err("invalid op field") }
-        } else if field == "protocol_version" {
-            req.protocol_version = cursor.read_i64() catch { return Err("invalid protocol_version") }
-        } else if field == "compiler_digest" {
-            req.compiler_digest = cursor.read_string() catch { return Err("invalid compiler_digest") }
-        } else if field == "cwd" {
-            req.cwd = cursor.read_string() catch { return Err("invalid cwd") }
-        } else if field == "argv" {
+        if field == "op" { req.op = cursor.read_string() catch { return Err("invalid op field") } }
+        else if field == "protocol_version" { req.protocol_version = cursor.read_i64() catch { return Err("invalid protocol_version") } }
+        else if field == "compiler_digest" { req.compiler_digest = cursor.read_string() catch { return Err("invalid compiler_digest") } }
+        else if field == "cwd" { req.cwd = cursor.read_string() catch { return Err("invalid cwd") } }
+        else if field == "argv" {
             cursor.expect_array_start() catch { return Err("invalid argv array") }
             while true {
                 let more = cursor.next_array_elem() catch { return Err("invalid argv element") }
                 if !more { break }
-                let item = cursor.read_string() catch { return Err("invalid argv string") }
-                req.argv.push(item)
+                req.argv.push(cursor.read_string() catch { return Err("invalid argv string") })
             }
         } else if field == "env" || field == "env_pairs" {
             cursor.expect_array_start() catch { return Err("invalid env array") }
@@ -500,41 +457,28 @@ pub fn daemon_decode_request(payload: String) -> Result[DaemonRequest, String] {
                 while true {
                     let ef_opt = cursor.next_object_field() catch { return Err("invalid env object field") }
                     let Some(ef) = ef_opt else { break }
-                    if ef == "k" || ef == "key" {
-                        k = cursor.read_string() catch { return Err("invalid env key") }
-                    } else if ef == "v" || ef == "value" {
-                        v = cursor.read_string() catch { return Err("invalid env value") }
-                    } else {
-                        cursor.skip_value() catch { return Err("invalid env extra field") }
-                    }
+                    if ef == "k" || ef == "key" { k = cursor.read_string() catch { return Err("invalid env key") } }
+                    else if ef == "v" || ef == "value" { v = cursor.read_string() catch { return Err("invalid env value") } }
+                    else { cursor.skip_value() catch { return Err("invalid env extra field") } }
                 }
                 if k != "" { req.env.push(DaemonEnvPair { key: k, value: v }) }
             }
-        } else if field == "session_id" {
-            req.session_id = cursor.read_string() catch { return Err("invalid session_id") }
-        } else if field == "workspace_root" {
-            req.workspace_root = cursor.read_string() catch { return Err("invalid workspace_root") }
-        } else if field == "mode" {
-            req.mode = cursor.read_string() catch { return Err("invalid mode") }
-        } else if field == "target" {
-            req.target = cursor.read_string() catch { return Err("invalid target") }
-        } else if field == "hotpatch_sock" {
-            req.hotpatch_sock = cursor.read_string() catch { return Err("invalid hotpatch_sock") }
-        } else if field == "watch_paths" {
+        } else if field == "session_id" { req.session_id = cursor.read_string() catch { return Err("invalid session_id") } }
+        else if field == "workspace_root" { req.workspace_root = cursor.read_string() catch { return Err("invalid workspace_root") } }
+        else if field == "strict_openness" { req.strict_openness = cursor.read_bool() catch { return Err("invalid strict_openness") } }
+        else if field == "mode" { req.mode = cursor.read_string() catch { return Err("invalid mode") } }
+        else if field == "target" { req.target = cursor.read_string() catch { return Err("invalid target") } }
+        else if field == "hotpatch_sock" { req.hotpatch_sock = cursor.read_string() catch { return Err("invalid hotpatch_sock") } }
+        else if field == "watch_paths" {
             cursor.expect_array_start() catch { return Err("invalid watch_paths array") }
             while true {
                 let more = cursor.next_array_elem() catch { return Err("invalid watch_paths element") }
                 if !more { break }
-                let item = cursor.read_string() catch { return Err("invalid watch_paths string") }
-                req.watch_paths.push(item)
+                req.watch_paths.push(cursor.read_string() catch { return Err("invalid watch_paths string") })
             }
-        } else if field == "entry" || field == "entry_path" {
-            req.entry_path = cursor.read_string() catch { return Err("invalid entry") }
-        } else if field == "sysroot_path" {
-            req.sysroot_path = cursor.read_string() catch { return Err("invalid sysroot_path") }
-        } else {
-            cursor.skip_value() catch { return Err("invalid daemon request field") }
-        }
+        } else if field == "entry" || field == "entry_path" { req.entry_path = cursor.read_string() catch { return Err("invalid entry") } }
+        else if field == "sysroot_path" { req.sysroot_path = cursor.read_string() catch { return Err("invalid sysroot_path") } }
+        else { cursor.skip_value() catch { return Err("invalid daemon request field") } }
     }
     cursor.expect_eof() catch { return Err("trailing bytes in daemon request") }
     ok = true
@@ -550,19 +494,12 @@ pub fn daemon_decode_ping_response(payload: String) -> Result[DaemonPingResponse
     while true {
         let field_opt = cursor.next_object_field() catch { return Err("invalid ping response JSON") }
         let Some(field) = field_opt else { break }
-        if field == "ok" {
-            resp.ok = cursor.read_bool() catch { return Err("invalid ping ok") }
-        } else if field == "pid" {
-            resp.pid = cursor.read_i64() catch { return Err("invalid ping pid") }
-        } else if field == "protocol_version" {
-            resp.protocol_version = cursor.read_i64() catch { return Err("invalid ping protocol_version") }
-        } else if field == "compiler_digest" {
-            resp.compiler_digest = cursor.read_string() catch { return Err("invalid ping compiler_digest") }
-        } else if field == "error" {
-            resp.error = cursor.read_string() catch { return Err("invalid ping error") }
-        } else {
-            cursor.skip_value() catch { return Err("invalid ping extra field") }
-        }
+        if field == "ok" { resp.ok = cursor.read_bool() catch { return Err("invalid ping ok") } }
+        else if field == "pid" { resp.pid = cursor.read_i64() catch { return Err("invalid ping pid") } }
+        else if field == "protocol_version" { resp.protocol_version = cursor.read_i64() catch { return Err("invalid ping protocol_version") } }
+        else if field == "compiler_digest" { resp.compiler_digest = cursor.read_string() catch { return Err("invalid ping compiler_digest") } }
+        else if field == "error" { resp.error = cursor.read_string() catch { return Err("invalid ping error") } }
+        else { cursor.skip_value() catch { return Err("invalid ping extra field") } }
     }
     cursor.expect_eof() catch { return Err("trailing bytes in ping response") }
     return Ok(resp)
@@ -571,27 +508,17 @@ pub fn daemon_decode_ping_response(payload: String) -> Result[DaemonPingResponse
 pub fn daemon_decode_exec_response(payload: String) -> Result[DaemonExecResponse, String] {
     let cursor = JsonCursor.create(payload)
     cursor.expect_object_start() catch { return Err("invalid exec response") }
-    let mut resp = DaemonExecResponse {
-        ok: false, error: "", exit_code: 1, stdout: "", stderr: "", elapsed_us: 0,
-    }
+    let mut resp = DaemonExecResponse { ok: false, error: "", exit_code: 1, stdout: "", stderr: "", elapsed_us: 0 }
     while true {
         let field_opt = cursor.next_object_field() catch { return Err("invalid exec response JSON") }
         let Some(field) = field_opt else { break }
-        if field == "ok" {
-            resp.ok = cursor.read_bool() catch { return Err("invalid exec ok") }
-        } else if field == "error" {
-            resp.error = cursor.read_string() catch { return Err("invalid exec error") }
-        } else if field == "exit_code" {
-            resp.exit_code = cursor.read_i64() catch { return Err("invalid exec exit_code") }
-        } else if field == "stdout" {
-            resp.stdout = cursor.read_string() catch { return Err("invalid exec stdout") }
-        } else if field == "stderr" {
-            resp.stderr = cursor.read_string() catch { return Err("invalid exec stderr") }
-        } else if field == "elapsed_us" {
-            resp.elapsed_us = cursor.read_i64() catch { return Err("invalid exec elapsed_us") }
-        } else {
-            cursor.skip_value() catch { return Err("invalid exec extra field") }
-        }
+        if field == "ok" { resp.ok = cursor.read_bool() catch { return Err("invalid exec ok") } }
+        else if field == "error" { resp.error = cursor.read_string() catch { return Err("invalid exec error") } }
+        else if field == "exit_code" { resp.exit_code = cursor.read_i64() catch { return Err("invalid exec exit_code") } }
+        else if field == "stdout" { resp.stdout = cursor.read_string() catch { return Err("invalid exec stdout") } }
+        else if field == "stderr" { resp.stderr = cursor.read_string() catch { return Err("invalid exec stderr") } }
+        else if field == "elapsed_us" { resp.elapsed_us = cursor.read_i64() catch { return Err("invalid exec elapsed_us") } }
+        else { cursor.skip_value() catch { return Err("invalid exec extra field") } }
     }
     cursor.expect_eof() catch { return Err("trailing bytes in exec response") }
     return Ok(resp)
@@ -612,41 +539,26 @@ pub fn daemon_decode_query_check_response(payload: String) -> Result[DaemonQuery
     while true {
         let field_opt = cursor.next_object_field() catch { return Err("invalid query_check response JSON") }
         let Some(field) = field_opt else { break }
-        if field == "ok" {
-            resp.ok = cursor.read_bool() catch { return Err("invalid query_check ok") }
-        } else if field == "error" {
-            resp.error = cursor.read_string() catch { return Err("invalid query_check error") }
-        } else if field == "exit_code" {
-            resp.exit_code = cursor.read_i64() catch { return Err("invalid query_check exit_code") }
-        } else if field == "entry" {
-            resp.entry = cursor.read_string() catch { return Err("invalid query_check entry") }
-        } else if field == "revision" {
-            resp.revision = cursor.read_i64() catch { return Err("invalid query_check revision") }
-        } else if field == "total_pkgs" {
-            resp.total_pkgs = cursor.read_i64() catch { return Err("invalid query_check total_pkgs") }
-        } else if field == "recomputed_pkgs" {
-            resp.recomputed_pkgs = cursor.read_i64() catch { return Err("invalid query_check recomputed_pkgs") }
-        } else if field == "green_skipped_pkgs" {
-            resp.green_skipped_pkgs = cursor.read_i64() catch { return Err("invalid query_check green_skipped_pkgs") }
-        } else if field == "exports_green_cutoffs" {
-            resp.exports_green_cutoffs = cursor.read_i64() catch { return Err("invalid query_check exports_green_cutoffs") }
-        } else if field == "exports_red_changes" {
-            resp.exports_red_changes = cursor.read_i64() catch { return Err("invalid query_check exports_red_changes") }
-        } else if field == "total_errors" {
-            resp.total_errors = cursor.read_i64() catch { return Err("invalid query_check total_errors") }
-        } else if field == "sysroot_loaded" {
-            resp.sysroot_loaded = cursor.read_bool() catch { return Err("invalid query_check sysroot_loaded") }
-        } else if field == "sysroot_modules" {
-            resp.sysroot_modules = cursor.read_i64() catch { return Err("invalid query_check sysroot_modules") }
-        } else if field == "elapsed_us" {
-            resp.elapsed_us = cursor.read_i64() catch { return Err("invalid query_check elapsed_us") }
-        } else if field == "diagnostics" {
+        if field == "ok" { resp.ok = cursor.read_bool() catch { return Err("invalid query_check ok") } }
+        else if field == "error" { resp.error = cursor.read_string() catch { return Err("invalid query_check error") } }
+        else if field == "exit_code" { resp.exit_code = cursor.read_i64() catch { return Err("invalid query_check exit_code") } }
+        else if field == "entry" { resp.entry = cursor.read_string() catch { return Err("invalid query_check entry") } }
+        else if field == "revision" { resp.revision = cursor.read_i64() catch { return Err("invalid query_check revision") } }
+        else if field == "total_pkgs" { resp.total_pkgs = cursor.read_i64() catch { return Err("invalid query_check total_pkgs") } }
+        else if field == "recomputed_pkgs" { resp.recomputed_pkgs = cursor.read_i64() catch { return Err("invalid query_check recomputed_pkgs") } }
+        else if field == "green_skipped_pkgs" { resp.green_skipped_pkgs = cursor.read_i64() catch { return Err("invalid query_check green_skipped_pkgs") } }
+        else if field == "exports_green_cutoffs" { resp.exports_green_cutoffs = cursor.read_i64() catch { return Err("invalid query_check exports_green_cutoffs") } }
+        else if field == "exports_red_changes" { resp.exports_red_changes = cursor.read_i64() catch { return Err("invalid query_check exports_red_changes") } }
+        else if field == "total_errors" { resp.total_errors = cursor.read_i64() catch { return Err("invalid query_check total_errors") } }
+        else if field == "sysroot_loaded" { resp.sysroot_loaded = cursor.read_bool() catch { return Err("invalid query_check sysroot_loaded") } }
+        else if field == "sysroot_modules" { resp.sysroot_modules = cursor.read_i64() catch { return Err("invalid query_check sysroot_modules") } }
+        else if field == "elapsed_us" { resp.elapsed_us = cursor.read_i64() catch { return Err("invalid query_check elapsed_us") } }
+        else if field == "diagnostics" {
             cursor.expect_array_start() catch { return Err("invalid query_check diagnostics") }
             while true {
                 let more = cursor.next_array_elem() catch { return Err("invalid query_check diagnostic elem") }
                 if !more { break }
-                let item = cursor.read_string() catch { return Err("invalid query_check diagnostic string") }
-                resp.diagnostics.push(item)
+                resp.diagnostics.push(cursor.read_string() catch { return Err("invalid query_check diagnostic string") })
             }
         } else {
             cursor.skip_value() catch { return Err("invalid query_check extra field") }

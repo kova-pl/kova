@@ -10,17 +10,19 @@ package kova_stage1
 
 import driver_check.{driver_discover_sources, driver_sources_destroy}
 import driver_cli.{DRIVER_SUCCESS, DRIVER_USAGE, driver_unsigned, driver_write}
-import host_frontend_cache.{hfc_read_bytes}
-import host_platform.{driver_tool_read, driver_tool_write, hps_create_directory, hps_real}
-import kinds.{TOK_IDENT, TOK_STR}
+import host_frontend_cache.{hfc_read_bytes, hfc_file_digest_cached}
+import host_platform.{HostDir, driver_tool_read, driver_tool_write, hps_create_directory, hps_real}
+import kinds.{TOK_AT, TOK_IDENT, TOK_STR}
 import kova_obs_core.{kova_obs_header}
+import kova_comptime_check.{cc_has_project_rules}
 import kova_hir_borrow.{hir_run_borrow_pass_for_target}
 import kova_hir_check.{hir_run_check_pass_with_templates}
 import kova_hir_check_closures.{FnCheckState}
 import kova_hir_check_expr.{check_expr}
 import kova_hir_derive.{hir_run_derive_pass}
+import direct_backend.{direct_host_default_triple}
 import kova_hir_model.{
-    HirContract, HirFunc, HirStmt, TypedHir,
+    HirContract, HirFunc, HirStmt, HirTargetLayout, TypedHir,
     HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_SUBSLICE,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_CALL,
     HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD,
@@ -33,20 +35,24 @@ import kova_hir_model.{
     HIR_STMT_ASSIGN, HIR_STMT_DEFER, HIR_STMT_ERRDEFER, HIR_STMT_EXPR,
     HIR_STMT_FOR, HIR_STMT_LET, HIR_STMT_RETURN, HIR_STMT_WHILE,
 }
-import kova_hir_mono.{hir_run_monomorphize_with_templates}
+import kova_hir_mono.{hir_run_monomorphize_new_sites}
 import kova_hir_pool.{
-    HIR_NONE, HIR_TID_BOOL, HirTargetLayout, PkgExports,
+    HIR_NONE, HIR_TID_BOOL, PkgExports,
     hir_i64, hir_u32,
 }
 import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
+import host_project_build.{LockedDependency}
+import compile_session.{compile_session_new}
+import kova_query_build.{qbuild_discover_graph, qbuild_validate_project_lock}
+import kova_query_build_cas.{qbuild_resolve_direct_triple}
+import kova_query_cache.{query_upstream_packages}
 import kova_query_dag.{DagExecOptions, execute_dag_incremental}
 import kova_query_model.{QueryDb, QueryDbConfig, qdb_i64}
 import kova_final_wave_a.{
     FinalWaveAOptions, final_wave_a_usage_extension,
 }
 import kova_g2_obligations.{
-    G2Obligation, G2Summary, g2_format_obligations, g2_obligations_digest,
-    g2_scan_source,
+    G2Obligation, g2_format_obligations, g2_obligations_digest,
 }
 import kova_resource_facts.{
     ResourceFactCacheEntry, ResourceFactInputs, ResourceFactSummary,
@@ -59,9 +65,9 @@ import kova_rfc_signoff.{
     rfc_format_signoff, rfc_parse_dma_evidence,
 }
 import kova_query_scan.{
-    scan_collect_pkg_siblings, scan_discover_search_roots, scan_file_exists,
-    scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
-    scan_resolve_import_files_from, scan_resolve_same_package_import,
+    scan_collect_pkg_siblings, scan_file_exists, scan_find_project_root, scan_list_dir_names,
+    QuerySearchRoots, scan_resolve_import_files_from, scan_resolve_same_package_import,
+    scan_discover_search_roots, scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
 }
 import kova_syntax_arena.{
     AST_ANNOTATION, AST_FN_DECL, AST_NONE, AST_STMT_WHILE,
@@ -71,73 +77,106 @@ import kova_syntax_decl.{parse_syntax_tokens, syn_parse_block}
 import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
 import runtime_abi.{
     host_path_dirname, host_path_join, keel_remove_dir, keel_remove_file,
-    keel_rt_host_dir_close, keel_rt_host_dir_next, keel_rt_host_dir_open,
+    keel_rt_host_dir_next,
+    keel_rt_host_resolve_leaf,
 }
-import stage1.storage.bytes.{DomainBytes}
-import stage1.storage.map.{DomainMap}
+import stage1.build_dag_json.{
+    build_canonical_json, build_json_array, build_json_flag, build_json_raw, build_json_text,
+}
+import stage1.obs_operation_dictionary.{kop3_encode}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
+import stage1.verify.g2_scan.{verify_scan_g2}
 import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
+import stage1.verify.obs_binding.{CheckedEvent, ObservationBinding, bind_checked_event}
+import stage1.verify.obs_quarantine.{
+    QuarantineStoreCommitInput, QuarantineStoreLock, QuarantineStoreState,
+    quarantine_dedup_key, quarantine_store_commit, quarantine_store_has_current,
+    quarantine_store_load_ledger, quarantine_store_load_ledger_unlocked,
+    quarantine_store_lock_exclusive, quarantine_store_probe,
+}
+import stage1.verify.proof_api.{VerifiedFactTable}
+import stage1.verify.repro.{regression_test, matches_obligation, emit_repro}
+import proof_environment.{proof_layout, proof_cache_root, proof_store_root, compiler_proof_environment}
+import session_config.{compile_session_config_from_env}
 import stage1.verify.verify_driver.{
     VERIFY_EXIT_FAILED, VERIFY_EXIT_OK, VERIFY_EXIT_STALE, VERIFY_EXIT_USAGE,
     TargetReplayReport, VerifyOptions, VerifyReport, verify_finalize_report,
     verify_format_agent, verify_format_facts_json, verify_format_human,
-    verify_format_json, verify_format_receipt_json, verify_run_hir,
+    verify_format_json, verify_format_receipt_json, verify_run_hir, verify_selected, verify_project_admission,
 }
 import stage1.verify.z3_runner.{VERIFY_STATUS_FAILED}
-import stage1.verify.verify_receipt.{parse_framework_evidence}
+import stage1.verify.verify_receipt.{parse_framework_evidence, VERIFY_VERIFIER_VERSION}
+import stage1.verify.proof_session.{ProofExecution}
+import stage1.verify.proof_admission.{admit_operations}
 import stage1.verify.evidence_fallback.{verify_is_rule_revoked}
+import stage1.verify.evidence_graph.{parse_graph}
 import stage1.verify.verify_obs_conflict.{
+    conflict_apply_graph, conflict_summarize,
     adjudicate_tripartite,
-    ConflictLedger, KobsHeaderSummary, ObsObservationRecord, RecoveryReceiptInput,
-    VERIFY_CONFLICT_EXIT_USAGE,
+    ConflictLedger, EvidenceV3Context, KobsHeaderSummary, ObsObservationRecord,
+    RecoveryDecisionRecord, RecoveryReceiptInput,
+    VERIFY_CONFLICT_EXIT_QUARANTINED, VERIFY_CONFLICT_EXIT_USAGE,
     conflict_format_agent, conflict_format_effective_facts_json,
-    conflict_format_human, conflict_format_json, conflict_format_ledger_json,
-    conflict_parse_ledger_json, conflict_parse_observations_json,
-    conflict_parse_recovery_json, conflict_reconcile,
-    conflict_seed_from_verify_artifacts,
+    conflict_format_evidence_v3, conflict_format_human, conflict_format_json,
+    conflict_format_ledger_json, conflict_parse_ledger_json,
+    conflict_parse_observations_json, conflict_parse_recovery_json,
+    conflict_reconcile, conflict_seed_from_verify_artifacts,
+    resolve_receipt_operations, revoke_conflicting_operations, store_receipt_operations,
 }
-import std.crypto.{sha256_hex}
-import std.fmt.{fmt_i64, fmt_u64}
+import stage1.verify.semantic_closure.{SemanticGraph, semantic_external, semantic_field}
+import stage1.verify.semantic_hir.{proof_collect, proof_collect_file, proof_expression, proof_symbol}
+import std.crypto.{blake3_hex, sha256_hex, sha256_hex_bytes}
+import std.fmt.{fmt_i64}
 import std.mem.buffer.{buffer_slice}
-import std.process.{Cmd, env_get}
-import std.text.{byte_at, byte_len, byte_slice, contains, copy_string, ends_with, find_byte_offset, starts_with, trim}
+import std.process.{Cmd, current_pid, env_get}
+import std.text.{byte_at, byte_len, byte_slice, contains, copy_string, ends_with, find_byte_offset, parse_i64, starts_with, trim}
 import std.time.{Duration, unix_now_ms}
 
 pub fn driver_verify_usage() -> String {
-    return "Usage: kova verify [options] <file|dir>...\n\n" +
+    return ("Usage: kova verify [options] <file|dir>...\n\n" +
         "  --framework-evidence <json>  Scoped framework observations for one source\n" +
+        "  --all-concrete               Include concrete bodies without contracts\n" +
         "  --framework-gate             Require complete, current scoped evidence\n" +
         "Formally verify Kova contracts (@requires, @ensures, @invariant, @loop_invariant)\n" +
         "and arithmetic/bounds safety directly from compiler TypedHir using Z3 (QF_BV/QF_ABV).\n\n" +
         "Options:\n" +
-        "  --json                       Emit structured JSON report (schema: kova.verify.v1)\n" +
+        "  --json                       Emit kova.verify.v1 with per-target coverage and solver telemetry\n" +
         "  --format <text|json|agent>   Select output format (text, json, or compact agent summary)\n" +
         "  --emit-smt2 <dir>            Write deterministic .smt2 VC scripts into <dir> (works even without z3; alias: --emit-smt)\n" +
+        "  --backend=tlc                Verify @state_machine SMIR via TLA+/TLC (kova-verify)\n" +
+        "  --sut-map <path>             Bind TLC diagnostics to a compiled implementation adapter\n" +
+        "  --emit-sim-repro <path>      With --backend=tlc, write SimUniverse replay .kova skeleton on counterexample\n" +
+        "  --machine <name>             With --backend=tlc, select a specific @state_machine struct\n" +
+        "  --out <dir>                  With --backend=tlc, output directory for TLA+/CFG/receipt (default: verify-out)\n" +
         "  --emit-only, --dry-run       Emit/enumerate VCs without invoking z3 (verdict: NOT_CHECKED)\n" +
         "  --emit-facts <path>          Export Mode-A proved safety facts JSON (schema: kova.verify.facts.v1)\n" +
-        "  --emit-receipt <path>        Write verification receipt JSON (schema: kova.verify.receipt.v1)\n" +
+        "  --emit-receipt <path>        Write kova.verify.receipt.v1 with coverage and solver telemetry\n" +
         "  --revoke-rule-version <id>   Reject receipts from this verifier version (repeatable)\n" +
         "  --check-receipt <path>       Validate cached receipt against current digests (verdict: STALE on drift)\n" +
-        "  --solver <path>              Path to z3 binary (overrides Z3_BIN and PATH)\n" +
-        "  --timeout-ms <ms>            Per-VC solver timeout in milliseconds (default: 10000)\n" +
+        "  --solver <path>              Path to z3 binary (overrides Z3_BIN and PATH)\n") +
+        ("  --timeout-ms <ms>            Per-VC solver timeout in milliseconds (default: 10000)\n" +
         "  --rlimit <n>                 Per-VC SMT solver resource limit (0 = unlimited)\n" +
+        "  --emit-repro <dir>           Shrink, compile and replay .kova regressions and write JSON evidence\n" +
         "  --replay-counterexamples     Compile and replay concrete counterexamples at runtime (flags model_divergence)\n" +
         "  --fn <name>                  Verify only the exact named function\n" +
         "  --filter <pattern>           Verify contract targets matching substring or `*` glob (0-match -> NO_GOALS)\n" +
         "  --unroll <k>                 Bounded unroll limit for unannotated loops (default: 8)\n" +
+        "  --target <triple>            Target triple for pointer/isize/usize width (default: host)\n" +
         "  --assertion-profile <name>   Assertion/verification config profile recorded in receipt digest (default: default)\n" +
         "  -h, --help                   Show this help message\n\n" +
         final_wave_a_usage_extension() + "\n" +
         "Subcommands:\n" +
         "  reconcile [options]          Reconcile proof facts/receipts with OBS observations,\n" +
         "                               isolate same-build conflicts, and verify post-fix recovery (RFC 0053)\n\n" +
-        "Exit codes & RFC 0012 verdicts:\n" +
-        "  0   PROVED (all >0 goals proved, 0 skips/premises), PREMISED (proved with @trusted_premise/assume),\n" +
+        "Exit codes & RFC 0012 verdicts:\n") +
+        ("  0   PROVED (all >0 goals proved, 0 skips/premises), PREMISED (proved with @trusted_premise/assume),\n" +
         "      NOT_CHECKED (export-only), or NO_GOALS (0 matching verification goals)\n" +
         "  10  FAILED (counterexample), TIMEOUT (solver timeout), UNKNOWN (solver unknown/unsupported),\n" +
         "      or PARTIAL (some goals proved, >=1 target skipped/uninstantiated/unsupported)\n" +
         "  11  STALE (cached verification receipt invalidated by config/source/dependency/certificate/scope change)\n" +
-        "  2   INFRA_ERROR (invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error)\n"
+        "  2   INFRA_ERROR (invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error)\n")
 }
 
 fn driver_verify_wave_a_value(argv: DomainVec[String], mut i: i64, name: String) -> Result[String, String] {
@@ -147,6 +186,55 @@ fn driver_verify_wave_a_value(argv: DomainVec[String], mut i: i64, name: String)
     let value = argv.index_get(i)
     i += 1
     return Ok(value)
+}
+
+// Before a source proof or even export-only run, honor project-mandatory
+// third-party rules. The existing check pipeline owns grant parsing,
+// lock/package identity validation, advisory/required policy, KOV-1809
+// isolation, and fuel; verify only routes into it and never runs a checker.
+fn verify_enforce_project_rules(sources: DomainVec[String], compiler_exe: String,
+                                out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    for source in sources {
+        if !cc_has_project_rules(source) { continue }
+        let mut check = Cmd.new(compiler_exe) catch {
+            return driver_write("kova verify: error: cannot start rule check\n", err, VERIFY_EXIT_USAGE)
+        }
+        check.set_timeout(Duration.from_millis(240000))
+        check.set_max_output_bytes(16777216)
+        check.push_arg("check")
+        check.push_arg(source)
+        check.push_arg("--format=json")
+        let checked = (move check).output() catch {
+            return driver_write("kova verify: error: check pipeline unavailable for project rules\n", err, VERIFY_EXIT_USAGE)
+        }
+        defer checked.drop()
+        let raw = checked.stdout_str() catch { "" }
+        let detail = trim(checked.stderr_str() catch { "" })
+        if checked.exit_code != 0 {
+            if detail != "" {
+                let mut message = detail
+                let budget = byte_len(message)
+                if budget > 4096 { message = byte_slice(message, 0, 4096) }
+                return driver_write("kova verify: INFRA_ERROR: " + message + "\n",
+                                    err, VERIFY_EXIT_USAGE)
+            }
+            if raw == "" {
+                return driver_write("kova verify: INFRA_ERROR: project rule check failed\n",
+                                    err, VERIFY_EXIT_USAGE)
+            }
+            let mut message = raw
+            let budget = byte_len(message)
+            message = if budget > 4096 { byte_slice(message, 0, 4096) } else { message }
+            return driver_write("kova verify: INFRA_ERROR: " + message + "\n", err, VERIFY_EXIT_USAGE)
+        }
+        if detail != "" {
+            let mut message = detail
+            let budget = byte_len(message)
+            if budget > 4096 { message = byte_slice(message, 0, 4096) }
+            return driver_write("kova verify: INFRA_ERROR: " + message + "\n", err, VERIFY_EXIT_USAGE)
+        }
+    }
+    return DRIVER_SUCCESS
 }
 
 // ── Verifier Loop Invariant Extraction (`@loop_invariant` on `while`) ─────────
@@ -326,6 +414,7 @@ fn verify_check_while_annotations(asts: DomainVec[AstArena], streams: DomainVec[
                 span: ann.span,
                 source_text: verify_tokens_source_text(stream, start, end),
                 reason: "",
+                public_source: false,
             })
         }
     }
@@ -537,7 +626,7 @@ fn verify_walk_hir_block(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTok
 
 fn verify_extract_loop_invariants(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                                   file_paths: DomainVec[String], hir: TypedHir,
-                                  ctx: HirResolveContext, loop_contracts: DomainVec[HirContract],
+                                  ctx: HirResolveContext, loop_contracts: DomainVec[HirContract], loop_owners: DomainMap[i64, u32],
                                   errors: DomainVec[String]) -> void {
     let while_map = DomainMap[i64, u32].with_capacity(8)
     defer while_map.drop()
@@ -579,17 +668,157 @@ fn verify_extract_loop_invariants(asts: DomainVec[AstArena], streams: DomainVec[
             }
             pi += 1
         }
+        let first_contract = loop_contracts.len()
         let done_st = verify_walk_hir_block(
             asts, streams, file_paths, hir, ctx, st, body.root_block, while_map, loop_contracts, errors, 0,
         )
         done_st.destroy()
+        // Loop contracts retain statement IDs for SMT lookup.
+        for i in first_contract..loop_contracts.len() {
+            let stmt = loop_contracts.index_get(i).owner_id
+            let _ = loop_owners.insert(hir_i64(stmt), f.def_id)
+        }
     }
 }
 
 // ── Frontend Compilation of Target File to Real TypedHir ──────────────────────
 
+fn verify_external(path: String, entries: DomainVec[String]) -> Result[void, String] {
+    let names = DomainVec[String].new()
+    let dir = scan_path_dirname(path)
+    if !scan_list_dir_names(dir, names) { return Err("cannot enumerate " + dir) }
+    let mut present = false
+    for name in names {
+        if host_path_join(dir, name) == path { present = true; break }
+    }
+    let text = if present { driver_tool_read(path)? } else { "" }
+    let digest = semantic_external(path, present, text)?
+    entries.push(semantic_field(path) + digest)
+    return Ok(void)
+}
+
+fn verify_external_inputs(norm: String, report: VerifyReport) -> Result[void, String] {
+    let stem = if ends_with(norm, ".kova") { byte_slice(norm, 0, byte_len(norm) - 5) } else { norm }
+    verify_external(stem + ".verify.json", report.dep_digests)?
+    let project = scan_find_project_root(norm)
+    let root = if project == "" { scan_path_dirname(norm) } else { project }
+    return verify_external(host_path_join(root, "contract.lock"), report.lock_digests)
+}
+
+// Inspect lexer tokens so comments and strings cannot trigger dependency work.
+fn verify_has_contract(stream: SyntaxTokenStream, invariants_only: bool) -> bool {
+    let mut i: i64 = 1
+    while i < stream.len() {
+        if stream.kinds.index_get(i - 1) == TOK_AT {
+            let name = stream.texts.index_get(i)
+            if name == "invariant" { return true }
+            if !invariants_only && (name == "requires" || name == "ensures" ||
+               name == "loop_invariant" || name == "decreases" ||
+               name == "trusted_premise" || name == "axiom") { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+// Unannotated functions can inherit obligations through return and mut
+// parameter types. Follow only same-package sources, without building a DAG.
+fn verify_sibling_invariant(path: String, src: String, roots: QuerySearchRoots) -> bool {
+    let entry = scan_normalize_path(hps_real(path))
+    if entry == "" { return true }
+    let include_tests = ends_with(entry, "_test.kova")
+    let files = DomainVec[String].new()
+    let dirs = DomainSet[String].create()
+    files.push(entry)
+    let mut entry_pkg = ""
+    let mut standalone = false
+    let mut i: i64 = 0
+    while i < files.len() {
+        let file = files.index_get(i)
+        i += 1
+        let source = if i == 1 { src } else {
+            driver_tool_read(file) catch { return true }
+        }
+        let hdr = scan_package_imports_detailed(source)
+        defer hdr.destroy()
+        if i == 1 {
+            entry_pkg = hdr.pkg_name
+            standalone = entry_pkg == "main" && roots.project_root == ""
+        } else if hdr.pkg_name != entry_pkg {
+            continue
+        }
+        if i > 1 && contains(source, "invariant") {
+            let tokens = lex_syntax_source(source, file, 0)
+                    if verify_has_contract(tokens, true) { return true }
+        }
+        // Scanners append unique paths, including transitive helpers.
+        let dir = scan_path_dirname(file)
+        if !standalone && dirs.insert(dir) {
+            scan_collect_pkg_siblings(file, hdr.pkg_name, include_tests, files)
+        }
+        for spec in hdr.imports {
+            let imp = spec.path
+            if scan_resolve_same_package_import(imp, dir, hdr.pkg_name, include_tests, files) { continue }
+            if imp == "" || starts_with(imp, "std.") || starts_with(imp, "x.") ||
+               starts_with(imp, "rt.") || starts_with(imp, "stage1.") { continue }
+            let _ = scan_resolve_import_files_from(imp, dir, roots, include_tests, files)
+        }
+    }
+    return false
+}
+
+// Proof-only SDKs may supply just the axiom kernel. It stays unprivileged
+// and its complete source is bound into the receipt below. Scalar comparisons
+// can use the intrinsic fallback only when std.cmp was implicit.
+fn verify_kernel_import(db: QueryDb, kernel: String, file: String, code: String, message: String) -> bool {
+    if kernel == "" { return false }
+    if code == "E0925" && file == kernel &&
+       message == "unverified source for reserved package `std.contracts.axioms`" { return true }
+    if code != "E0151" || message != "cannot resolve imported module `std.cmp`" { return false }
+    let fid = db.file_by_path.get(file) ?? { return false }
+    let hdr = scan_package_imports_detailed(db.files.index_get(qdb_i64(fid)).content)
+    defer hdr.destroy()
+    for spec in hdr.imports {
+        if spec.path == "std.cmp" { return spec.implicit_cmp }
+    }
+    return false
+}
+
+// A missing local provider can surface only as an unresolved symbol in HIR.
+fn verify_import_context(src: String, message: String) -> String {
+    let hdr = scan_package_imports_detailed(src)
+    defer hdr.destroy()
+    for spec in hdr.imports {
+        for symbol in spec.symbols {
+            if contains(message, "`" + symbol + "`") { return " (imported from " + spec.path + ")" }
+        }
+    }
+    return ""
+}
+
+// Visit consumers before providers, including sibling files in the same
+// package. HIR spans refer to global QueryDb file IDs, even for sparse IDs.
+fn verify_collect_upstream(db: QueryDb, pid: u32, graph: SemanticGraph,
+                            needed: DomainSet[String], loop_owners: DomainMap[i64, u32]) -> Result[void, String] {
+    let entry = db.pkg_hirs.index_get(qdb_i64(pid))
+    if !entry.has_hir { return Ok(void) }
+    defer db.clear_pkg_hir(pid)
+    let slices = proof_collect(graph, entry.hir, entry.hir.contracts, loop_owners, needed)
+    let files = DomainSet[i64].create()
+    for item in slices {
+        let fid = builtin.to[i64](item.span.file_id)
+        if !files.insert(fid) { continue }
+        if fid >= db.files.len() { return Err("missing proof source for " + item.key) }
+        let file = db.files.index_get(fid)
+        let stream = lex_syntax_source(file.content, file.path, item.span.file_id)
+        defer stream.destroy()
+        proof_collect_file(graph, entry.hir, slices, stream, fid)?
+    }
+    return Ok(void)
+}
+
 fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
-                               opts: VerifyOptions, mut report: VerifyReport) -> VerifyReport {
+                               opts: VerifyOptions, framework: bool, mut facts: VerifiedFactTable, mut report: VerifyReport) -> VerifyReport {
     let norm = scan_normalize_path(target_file)
     let src = driver_tool_read(norm) catch err {
         report.exit_code = VERIFY_EXIT_USAGE
@@ -597,224 +826,18 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         return report
     }
     report.target_files.push(norm)
-    report.source_file_digests.push(norm + "=" + sha256_hex(src))
-
-    // Check if the target file imports upstream packages; if so, compile upstream via QueryDb.
-    let hdr = scan_package_imports_detailed(src)
-    defer hdr.destroy()
-    let merged_exports = PkgExports.new("")
-    defer merged_exports.destroy()
-    let upstream_hirs = DomainVec[TypedHir].new()
-    defer upstream_hirs.destroy()
-
-    let db = QueryDb.with_config(QueryDbConfig.default_config())
-    defer db.destroy()
-    if hdr.imports.len() > 0 {
-        let roots = scan_discover_search_roots(norm, compiler_exe)
-        defer roots.destroy()
-        let cur_dir = scan_path_dirname(norm)
-        let include_tests = ends_with(norm, "_test.kova")
-        let queue = DomainVec[String].new()
-        defer queue.destroy()
-        let visited = DomainMap[String, bool].with_capacity(16)
-        defer visited.destroy()
-        let _ = visited.insert(norm, true)
-        let mut ii: i64 = 0
-        while ii < hdr.imports.len() {
-            let spec = hdr.imports.index_get(ii)
-            ii += 1
-            let resolved = DomainVec[String].new()
-            defer resolved.destroy()
-            let same = scan_resolve_same_package_import(spec.path, cur_dir, hdr.pkg_name, include_tests, resolved)
-            let ok = same || scan_resolve_import_files_from(spec.path, cur_dir, roots, include_tests, resolved)
-            if ok {
-                let mut ri: i64 = 0
-                while ri < resolved.len() {
-                    let rp = scan_normalize_path(resolved.index_get(ri))
-                    ri += 1
-                    if !visited.contains(rp) {
-                        let _ = visited.insert(rp, true)
-                        queue.push(rp)
-                    }
-                }
-            }
-        }
-        // Register upstream packages in QueryDb and run frontend-only DAG.
-        let pkg_files = DomainMap[String, DomainVec[u32]].with_capacity(8)
-        let pkg_dep_files = DomainMap[String, DomainVec[String]].with_capacity(8)
-        let file_pkg_map = DomainMap[String, String].with_capacity(16)
-        let sib_scanned = DomainMap[String, bool].with_capacity(8)
-        let pkg_names = DomainVec[String].new()
-        defer pkg_names.destroy()
-        defer file_pkg_map.drop()
-        defer sib_scanned.drop()
-        let mut qi: i64 = 0
-        while qi < queue.len() {
-            let up_path = queue.index_get(qi)
-            qi += 1
-            let up_src = driver_tool_read(up_path) catch { continue }
-            report.dep_digests.push(up_path + "=" + sha256_hex(up_src))
-            let up_hdr = scan_package_imports_detailed(up_src)
-            defer up_hdr.destroy()
-            let up_pkg = if up_hdr.pkg_name != "" { up_hdr.pkg_name } else { up_path }
-            let _ = file_pkg_map.insert(up_path, up_pkg)
-            if up_pkg == "std.contracts.axioms" || ends_with(up_path, "contracts/axioms.kova") || ends_with(up_path, "contracts\\axioms.kova") {
-                report.axioms_source = up_src
-                report.axioms_source_path = up_path
-            }
-            let fid = db.try_register_file(up_path, up_src, 0, byte_len(up_src)) catch err {
-                report.exit_code = VERIFY_EXIT_USAGE
-                report.error_message = err
-                return report
-            }
-            if let Some(fvec) = pkg_files.get(up_pkg) {
-                fvec.push(fid)
-            } else {
-                let fvec = DomainVec[u32].new()
-                fvec.push(fid)
-                let _ = pkg_files.insert(up_pkg, fvec)
-                let _ = pkg_dep_files.insert(up_pkg, DomainVec[String].new())
-                pkg_names.push(up_pkg)
-            }
-            let up_dir = scan_path_dirname(up_path)
-            // Pull same-package sibling files for multi-file upstream non-main packages.
-            if up_hdr.pkg_name != "" && up_hdr.pkg_name != "main" {
-                let skey = up_dir + "\n" + up_hdr.pkg_name
-                if !sib_scanned.contains(skey) {
-                    let _ = sib_scanned.insert(skey, true)
-                    let sibs = DomainVec[String].new()
-                    defer sibs.drop()
-                    scan_collect_pkg_siblings(up_path, up_hdr.pkg_name, include_tests, sibs)
-                    let mut sbi: i64 = 0
-                    while sbi < sibs.len() {
-                        let sp = scan_normalize_path(sibs.index_get(sbi))
-                        sbi += 1
-                        if !visited.contains(sp) {
-                            let _ = visited.insert(sp, true)
-                            queue.push(sp)
-                        }
-                    }
-                }
-            }
-            // Queue transitive imports and record resolved target files as package edges.
-            let mut uii: i64 = 0
-            while uii < up_hdr.imports.len() {
-                let uspec = up_hdr.imports.index_get(uii)
-                uii += 1
-                let ures = DomainVec[String].new()
-                defer ures.destroy()
-                let usame = scan_resolve_same_package_import(uspec.path, up_dir, up_pkg, include_tests, ures)
-                let uok = usame || scan_resolve_import_files_from(uspec.path, up_dir, roots, include_tests, ures)
-                if uok {
-                    let mut uri: i64 = 0
-                    while uri < ures.len() {
-                        let urp = scan_normalize_path(ures.index_get(uri))
-                        uri += 1
-                        if let Some(dvec) = pkg_dep_files.get(up_pkg) {
-                            dvec.push(urp)
-                        }
-                        if !visited.contains(urp) {
-                            let _ = visited.insert(urp, true)
-                            queue.push(urp)
-                        }
-                    }
-                }
-            }
-        }
-        // Two-pass package registration (isomorphic to kova_query_build):
-        // Pass 1 registers all packages with empty deps to allocate PkgIds.
-        // Pass 2 resolves dep file paths -> declared pkg names -> PkgIds and updates edges.
-        let pkg_ids = DomainMap[String, u32].with_capacity(8)
-        defer pkg_ids.destroy()
-        let empty_deps = DomainVec[u32].new()
-        defer empty_deps.drop()
-        let mut pi: i64 = 0
-        while pi < pkg_names.len() {
-            let pn = pkg_names.index_get(pi)
-            pi += 1
-            if let Some(fvec) = pkg_files.get(pn) {
-                let pid = db.register_package(pn, fvec, empty_deps)
-                let _ = pkg_ids.insert(pn, pid)
-            }
-        }
-        pi = 0
-        while pi < pkg_names.len() {
-            let pn = pkg_names.index_get(pi)
-            pi += 1
-            if let Some(fvec) = pkg_files.get(pn) {
-                let my_pid = pkg_ids.get(pn) ?? { 0 }
-                let deps = DomainVec[u32].new()
-                if let Some(dfiles) = pkg_dep_files.get(pn) {
-                    let mut di: i64 = 0
-                    while di < dfiles.len() {
-                        let urp = dfiles.index_get(di)
-                        di += 1
-                        if let Some(target_pkg) = file_pkg_map.get(urp) {
-                            if let Some(dpid) = pkg_ids.get(target_pkg) {
-                                if dpid != my_pid {
-                                    let mut seen = false
-                                    let mut dj: i64 = 0
-                                    while dj < deps.len() {
-                                        if deps.index_get(dj) == dpid { seen = true; break }
-                                        dj += 1
-                                    }
-                                    if !seen { deps.push(dpid) }
-                                }
-                            }
-                        }
-                    }
-                }
-                let _ = db.register_package(pn, fvec, deps)
-                deps.destroy()
-            }
-        }
-        db.rebuild_reverse_deps()
-        if db.pkgs.len() > 0 {
-            let mut exec_opts = DagExecOptions.parallel(1)
-            exec_opts.emit_artifacts = false
-            if let Ok(dag_rep) = execute_dag_incremental(db, exec_opts) {
-                dag_rep.destroy()
-                let mut hi: i64 = 0
-                while hi < db.pkg_exports.len() {
-                    let pe = db.pkg_exports.index_get(hi)
-                    if pe.has_exports { merged_exports.merge_from(pe.exports) }
-                    hi += 1
-                }
-                hi = 0
-                while hi < db.pkg_hirs.len() {
-                    let he = db.pkg_hirs.index_get(hi)
-                    if he.has_hir { upstream_hirs.push(he.hir) }
-                    hi += 1
-                }
-            }
-        }
-        let mut ci: i64 = 0
-        while ci < pkg_names.len() {
-            let pn = pkg_names.index_get(ci)
-            ci += 1
-            if let Some(fvec) = pkg_files.get(pn) { fvec.destroy() }
-            if let Some(dvec) = pkg_dep_files.get(pn) { dvec.destroy() }
-        }
-        pkg_files.destroy()
-        pkg_dep_files.destroy()
-    }
-
-    // Parse and compile entry target file directly into real TypedHir + HirContract!
     let file_paths = DomainVec[String].with_capacity(2)
-    defer file_paths.destroy()
     file_paths.push(norm)
 
     let streams = DomainVec[SyntaxTokenStream].with_capacity(1)
     let asts = DomainVec[AstArena].with_capacity(1)
     let stream = lex_syntax_source(src, norm, 0)
-    let arena = parse_syntax_tokens(stream, 0, 0)
+    let mut arena = parse_syntax_tokens(stream, 0, 0)
     streams.push(stream)
-    asts.push(arena)
     defer {
         arena.destroy()
-        stream.destroy()
-        asts.destroy()
-        streams.destroy()
+        for i in 1..asts.len() { asts.index_get(i).destroy() }
+        for item in streams { item.destroy() }
     }
 
     if arena.error_count() > 0 {
@@ -829,22 +852,165 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         return report
     }
 
-    let target = HirTargetLayout.host_default()
+    let roots = scan_discover_search_roots(norm, compiler_exe)
+    if !opts.all_concrete && opts.fn_filter == "" && opts.check_receipt_path == "" && opts.emit_receipt_path == "" &&
+       !framework && !verify_has_contract(stream, false) && !verify_sibling_invariant(norm, src, roots) {
+        return report
+    }
+
+    let loop_owners = DomainMap[i64, u32].new()
+    let graph = SemanticGraph.new()
+    defer graph.destroy()
+
+    // Use the check loader for locked instances, selective std demand, and
+    // verified SDK origins. Entry file zero is the explicit verification target.
+    let lock_root = if roots.project_root != "" { roots.project_root } else { roots.entry_dir }
+    let kernel = if roots.std_dir != "" && !scan_file_exists(host_path_join(roots.std_dir, "collections/vec.kova")) {
+        scan_normalize_path(host_path_join(roots.std_dir, "contracts/axioms.kova"))
+    } else { "" }
+    let instances = DomainVec[LockedDependency].new()
+    let lock = qbuild_validate_project_lock(lock_root, instances)
+    let (locked, root_entry, deps) = lock catch err {
+        report.exit_code = VERIFY_EXIT_USAGE
+        report.error_message = err
+        return report
+    }
+    let resolved_triple = qbuild_resolve_direct_triple(opts.target_triple)
+    // Keep providers until proof extraction completes.
+    let mut config = QueryDbConfig.default_config()
+    config.target = proof_layout(resolved_triple)
+    config.max_ast_entries = 1
+    config.max_hir_entries = 0
+    config.max_memory_bytes = 0
+    let db = QueryDb.with_config(config)
+    let mut db_live = true
+    defer { if db_live { db.destroy() } }
+    let session = compile_session_new("", "", "")
+    let plan = qbuild_discover_graph(db, norm, compiler_exe, session, locked, root_entry, deps, instances,
+                                    resolved_triple, false, false, true) catch err {
+        report.exit_code = VERIFY_EXIT_USAGE
+        report.error_message = err
+        return report
+    }
+    for d in plan.import_diags {
+        if d.is_error && !verify_kernel_import(db, kernel, d.file, d.code, d.message) {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = d.file + ":" + fmt_i64(d.line) + ":" + fmt_i64(d.col) +
+                ": error[" + d.code + "]: " + d.message
+            return report
+        }
+    }
+    if plan.trusted_pure_ffi_csv != "" {
+        let mut state = db.state.index_get(0)
+        state.config.target.trusted_pure_ffi_csv = plan.trusted_pure_ffi_csv
+        let mut states = db.state
+        states.index_set(0, state)
+    }
+    let pid = plan.entry_pkg_id
+    let entry_pkg = db.pkgs.index_get(qdb_i64(pid))
+    let sdk_origin = db.sdk_origin(entry_pkg)
+    for fid in entry_pkg.file_ids {
+        let file = db.files.index_get(qdb_i64(fid))
+        if file.path == plan.entry_file {
+            if file.content != src {
+                report.exit_code = VERIFY_EXIT_USAGE
+                report.error_message = "verification target changed during dependency discovery: " + norm
+                return report
+            }
+            arena.resolved_package = file.resolved_package
+            arena.resolved_imports = file.resolved_imports
+            arena.verified_source = file.verified_source
+            asts.push(arena)
+        } else {
+            // Discovery already limited standalone siblings to explicit imports.
+            let local_id = builtin.truncate[u16](asts.len())
+            let sibling = lex_syntax_source(file.content, file.path, local_id)
+            let mut ast = parse_syntax_tokens(sibling, 0, local_id)
+            ast.resolved_package = file.resolved_package
+            ast.resolved_imports = file.resolved_imports
+            ast.verified_source = file.verified_source
+            asts.push(ast)
+            streams.push(sibling)
+            file_paths.push(file.path)
+        }
+    }
+    let mut merged_exports = PkgExports.new("")
+    defer merged_exports.destroy()
+    let upstream_hirs = DomainVec[TypedHir].new()
+    if db.pkgs.len() > 1 {
+        // Discovery has checked cycles. Detach the entry files and edges so
+        // the DAG doesn't hydrate their imports twice. Lower the entry below
+        // with the token streams needed by the contract checker.
+        let upstream = query_upstream_packages(db, pid)
+        let empty = DomainVec[u32].new()
+        let _ = db.register_package(entry_pkg.pkg_name, empty, empty)
+        let mut exec_opts = DagExecOptions.parallel(1)
+        exec_opts.emit_artifacts = false
+        exec_opts.entry_pkg_id = qdb_i64(pid)
+        let dag = execute_dag_incremental(db, exec_opts) catch err {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = err
+            return report
+        }
+        defer dag.destroy()
+        if dag.total_errors > 0 {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = "proof dependency compilation failed for " + norm
+            for diagnostic in dag.diagnostics {
+                let end = find_byte_offset(diagnostic, "\n", 0) ?? byte_len(diagnostic)
+                let header = byte_slice(diagnostic, 0, end)
+                if !contains(header, ": error[") { continue }
+                report.error_message = header
+                if opts.check_receipt_path != "" {
+                    report.error_message = header + "\ncannot compile proof dependencies for receipt replay"
+                }
+                break
+            }
+            return report
+        }
+        merged_exports.verified_std_mem = db.verified_manager_package() != HIR_NONE
+        let mut i = upstream.len()
+        while i > 0 {
+            i -= 1
+            let idx = qdb_i64(upstream.index_get(i))
+            let mut pe = db.pkg_exports.index_get(idx)
+            if pe.has_exports {
+                merged_exports.merge_from(pe.exports)
+                        pe.has_exports = false
+                let mut exports = db.pkg_exports
+                exports.index_set(idx, pe)
+            }
+            let he = db.pkg_hirs.index_get(idx)
+            if he.has_hir { upstream_hirs.push(he.hir) }
+            let pkg = db.pkgs.index_get(idx)
+            for fid in pkg.file_ids {
+                let file = db.files.index_get(qdb_i64(fid))
+                if pkg.pkg_name == "std.contracts.axioms" || ends_with(file.path, "contracts/axioms.kova") {
+                    let manifest = blake3_hex(proof_expression(file.content))
+                    report.dep_digests.push("tcb:" + manifest)
+                    let _ = graph.add("tcb:std.contracts.axioms", file.path, manifest)
+                    report.axioms_source = file.content
+                    report.axioms_source_path = file.path
+                }
+            }
+        }
+    }
+
+    let target = db.config().target
     let mut hir = TypedHir.new("")
+    hir.module.sdk_origin = sdk_origin
     let ctx = HirResolveContext.new(target)
     hir = hir_run_resolve_passes(asts, streams, hir, ctx, merged_exports)
     let (hir2, syn_arena_opt, syn_stream_opt) = hir_run_derive_pass(asts, streams, hir, ctx)
     hir = hir2
     if let Some(syn_arena) = syn_arena_opt {
         let work_asts = DomainVec[AstArena].with_capacity(2)
-        work_asts.push(arena)
+        for item in asts { work_asts.push(item) }
         work_asts.push(syn_arena)
         let work_streams = DomainVec[SyntaxTokenStream].with_capacity(2)
-        work_streams.push(stream)
+        for item in streams { work_streams.push(item) }
         if let Some(syn_stream) = syn_stream_opt { work_streams.push(syn_stream) }
         hir = hir_run_check_pass_with_templates(work_asts, work_streams, hir, ctx, upstream_hirs)
-        work_asts.destroy()
-        work_streams.destroy()
         syn_arena.destroy()
         if let Some(syn_stream) = syn_stream_opt { syn_stream.destroy() }
     } else {
@@ -852,20 +1018,22 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
     }
 
     let loop_contracts = DomainVec[HirContract].with_capacity(8)
-    defer loop_contracts.destroy()
     let contract_errors = DomainVec[String].with_capacity(4)
-    defer contract_errors.destroy()
-    verify_extract_loop_invariants(asts, streams, file_paths, hir, ctx, loop_contracts, contract_errors)
+    let checked_sites = hir.mono_sites.len()
+    verify_extract_loop_invariants(asts, streams, file_paths, hir, ctx, loop_contracts, loop_owners, contract_errors)
     ctx.destroy()
 
     hir = hir_run_borrow_pass_for_target(hir, target)
-    hir = hir_run_monomorphize_with_templates(hir, upstream_hirs)
+    // The check pass has already specialized the original call sites. Replaying
+    // them can try to infer type arguments again on imported generic bodies.
+    if hir.mono_sites.len() > checked_sites {
+        hir = hir_run_monomorphize_new_sites(hir, upstream_hirs, checked_sites)
+    }
     defer hir.destroy()
 
     // Merge real compiler `TypedHir.contracts` (`@requires`, `@ensures`, `@invariant`)
     // with verifier `@loop_invariant` entries.
     let contracts = DomainVec[HirContract].with_capacity(hir.contracts.len() + loop_contracts.len())
-    defer contracts.destroy()
     let mut hci: i64 = 0
     while hci < hir.contracts.len() {
         contracts.push(hir.contracts.index_get(hci))
@@ -883,8 +1051,11 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         while di < hir.diags.items.len() {
             let d = hir.diags.items.index_get(di)
             if d.severity == 1 {
-                msg = norm + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
+                let fi = builtin.to[i64](d.span.file_id)
+                let path = if fi < file_paths.len() { file_paths.index_get(fi) } else { norm }
+                msg = path + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
                     ": error[" + d.code + "]: " + d.msg
+                if fi == 0 && d.code == "E0200" { msg = msg + verify_import_context(src, d.msg) }
                 break
             }
             di += 1
@@ -908,9 +1079,71 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         }
     }
 
-    return verify_run_hir(hir, contracts, file_paths, opts, |path: String, text: String| -> Result[void, String] {
-        return driver_tool_write(path, text)
-    }, report)
+    let needed = DomainSet[String].create()
+    for f in hir.funcs {
+        if verify_selected(hir, f, contracts, loop_owners, opts) {
+            let _ = needed.insert(proof_symbol(hir, f))
+        }
+    }
+    let slices = proof_collect(graph, hir, contracts, loop_owners, needed)
+    for i in 0..streams.len() {
+        proof_collect_file(graph, hir, slices, streams.index_get(i), i) catch err {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = err
+            return report
+        }
+    }
+    upstream_hirs.clear()
+    let mut pi = plan.topo_order.len()
+    while pi > 0 {
+        pi -= 1
+        let upstream_pid = plan.topo_order.index_get(pi)
+        if upstream_pid == pid { continue }
+        verify_collect_upstream(db, upstream_pid, graph, needed, loop_owners) catch err {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = err
+            return report
+        }
+    }
+    let ffi_policy = semantic_field(plan.trusted_pure_ffi_csv)
+    // All proof parts are now independent of the query database.
+    db.destroy()
+    db_live = false
+    let mut external = ""
+    if graph.nodes.len() > 0 {
+        verify_external_inputs(norm, report) catch err {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = "cannot bind verification inputs for " + norm + ": " + err
+            return report
+        }
+        external = semantic_field(report.dep_digests.index_get(report.dep_digests.len() - 1)) +
+            semantic_field(report.lock_digests.index_get(report.lock_digests.len() - 1))
+    }
+    let run = ProofExecution.new()
+    defer run.drop()
+    let authoritative = !framework && !opts.emit_only && opts.check_receipt_path == "" &&
+        !verify_is_rule_revoked(VERIFY_VERIFIER_VERSION, opts.revoked_rules)
+    let execution = if authoritative { Some(run) } else { None }
+    report = verify_run_hir(hir, contracts, loop_owners, graph, file_paths, streams, opts, execution, src,
+        resolved_triple, external + ffi_policy,
+        |path: String| -> String { return hfc_file_digest_cached(path, "") catch { "" } },
+        |path: String, text: String| -> Result[void, String] { return driver_tool_write(path, text) }, report)
+    if authoritative && report.solver_available && report.error_message == "" {
+        let mut env = compiler_proof_environment(target, compile_session_config_from_env().share_generics,
+            report.cache_root, report.compiler_digest, report.solver_resolved, report.solver_digest,
+            report.solver_version, true, opts.assertion_profile, opts.unroll_bound, opts.rlimit, opts.timeout_ms)
+        env.session.execution = execution
+        let ids = DomainSet[i64].create()
+        defer ids.drop()
+        for f in hir.funcs {
+            if run.contains(f.def_id) { let _ = ids.insert(hir_i64(f.def_id)) }
+        }
+        if let Ok(snapshot) = admit_operations(hir, contracts, env, Some(ids)) {
+            defer snapshot.drop()
+            report = verify_project_admission(hir, contracts, file_paths, snapshot, mut facts, report)
+        }
+    }
+    return report
 }
 
 // ── Native Counterexample Runtime Replay & `model_divergence` Detector ────────
@@ -919,87 +1152,6 @@ fn replay_is_scalar_type(ty: String) -> bool {
     return ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize" ||
         ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" ||
         ty == "bool"
-}
-
-fn replay_parse_dec_u64(s: String) -> Option[u64] {
-    let n = byte_len(s)
-    if n == 0 { return None }
-    let max_u64: u64 = 18446744073709551615
-    let mut acc: u64 = 0
-    let mut i: i64 = 0
-    while i < n {
-        let c = byte_at(s, i)
-        if c < 48 || c > 57 { return None }
-        let ud: u64 = builtin.lossy_to[u64](c - 48)
-        if acc > (max_u64 - ud) / 10 { return None }
-        acc = acc * 10 + ud
-        i += 1
-    }
-    return Some(acc)
-}
-
-fn replay_format_literal(ty: String, raw_val: String) -> Option[String] {
-    let v = trim(raw_val)
-    if v == "" { return None }
-    if ty == "bool" {
-        if v == "true" || v == "false" { return Some(v) }
-        return None
-    }
-    if ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
-        let Some(uval) = replay_parse_dec_u64(v) else { return None }
-        if ty == "u8" && uval > 255 { return None }
-        if ty == "u16" && uval > 65535 { return None }
-        if ty == "u32" && uval > 4294967295 { return None }
-        return Some(fmt_u64(uval))
-    }
-    if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize" {
-        let neg = byte_at(v, 0) == 45
-        let mag_str = if neg { byte_slice(v, 1, byte_len(v)) } else { v }
-        let Some(mag) = replay_parse_dec_u64(mag_str) else { return None }
-        if ty == "i8" {
-            if neg {
-                if mag > 128 { return None }
-                if mag == 128 { return Some("builtin.lossy_to[i8](-128)") }
-                if mag == 0 { return Some("0") }
-                return Some("-" + fmt_u64(mag))
-            }
-            if mag > 127 { return None }
-            return Some(fmt_u64(mag))
-        }
-        if ty == "i16" {
-            if neg {
-                if mag > 32768 { return None }
-                if mag == 32768 { return Some("builtin.lossy_to[i16](-32768)") }
-                if mag == 0 { return Some("0") }
-                return Some("-" + fmt_u64(mag))
-            }
-            if mag > 32767 { return None }
-            return Some(fmt_u64(mag))
-        }
-        if ty == "i32" {
-            if neg {
-                if mag > 2147483648 { return None }
-                if mag == 2147483648 { return Some("builtin.lossy_to[i32](-2147483648)") }
-                if mag == 0 { return Some("0") }
-                return Some("-" + fmt_u64(mag))
-            }
-            if mag > 2147483647 { return None }
-            return Some(fmt_u64(mag))
-        }
-        // i64 / isize
-        if neg {
-            if mag > 9223372036854775808 { return None }
-            if mag == 9223372036854775808 {
-                if ty == "isize" { return Some("builtin.lossy_to[isize](-9223372036854775807 - 1)") }
-                return Some("(-9223372036854775807 - 1)")
-            }
-            if mag == 0 { return Some("0") }
-            return Some("-" + fmt_u64(mag))
-        }
-        if mag > 9223372036854775807 { return None }
-        return Some(fmt_u64(mag))
-    }
-    return None
 }
 
 fn replay_is_ident_char(c: i64) -> bool {
@@ -1154,36 +1306,52 @@ fn replay_trap_matches_entry_requires(report: VerifyReport, fn_name: String, com
 // (keel_remove_file/keel_remove_dir from kova_rt) so the Stage1 self-link stays
 // free of std.fs externs (keel_fs_stream_read) that are absent under
 // KOVA_BOOTSTRAP_WITHOUT_RT_CORE.
-fn replay_remove_tree(path: String) -> void {
-    let directory = unsafe { keel_rt_host_dir_open(path) }
-    if directory == 0 {
+fn replay_is_symlink(path: String) -> bool {
+    if path == "" || path == "/" || path == "\\" { return false }
+    let mut status = DomainBytes.owned_with_capacity(4) catch { return true }
+    defer status.drop()
+    let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
+    unsafe { *is_link = 0 }
+    let _ = unsafe { keel_rt_host_resolve_leaf(path, is_link) }
+    return unsafe { *is_link } != 0
+}
+
+pub fn replay_remove_tree(path: String) -> void {
+    if replay_is_symlink(path) {
         let _removed = unsafe { keel_remove_file(path) }
         return
     }
     let names = DomainVec[String].new()
     defer names.drop()
-    let mut cursor = DomainBytes.try_with_capacity(8) catch {
-        unsafe { keel_rt_host_dir_close(directory) }
-        return
-    }
-    defer cursor.drop()
-    let kind = unsafe { builtin.ptr_cast[*mut i64](cursor.as_mut_ptr()) }
-    while true {
-        let name = unsafe { keel_rt_host_dir_next(directory, kind) }
-        let status = unsafe { *kind }
-        if status <= 0 { break }
-        if name != "." && name != ".." {
-            names.push(name)
+    {
+        let Some(dir_handle) = HostDir.open(path) else {
+            let _removed = unsafe { keel_remove_file(path) }
+            return
+        }
+        let directory = dir_handle.raw_handle()
+        let mut cursor = DomainBytes.owned_with_capacity(8) catch {
+            return
+        }
+        defer cursor.drop()
+        let kind = unsafe { builtin.ptr_cast[*mut i64](cursor.as_mut_ptr()) }
+        while true {
+            let name = unsafe { keel_rt_host_dir_next(directory, kind) }
+            let status = unsafe { *kind }
+            if status <= 0 { break }
+            if name != "." && name != ".." {
+                names.push(name)
+            }
         }
     }
-    unsafe { keel_rt_host_dir_close(directory) }
     let mut i: i64 = 0
     while i < names.len() {
         let child = host_path_join(path, names.index_get(i))
         i += 1
-        let child_dir = unsafe { keel_rt_host_dir_open(child) }
-        if child_dir != 0 {
-            unsafe { keel_rt_host_dir_close(child_dir) }
+        if replay_is_symlink(child) {
+            let _removed = unsafe { keel_remove_file(child) }
+            continue
+        }
+        if HostDir.exists(child) {
             replay_remove_tree(child)
         } else {
             let _removed = unsafe { keel_remove_file(child) }
@@ -1194,7 +1362,6 @@ fn replay_remove_tree(path: String) -> void {
 
 fn verify_wave_a_count_dir_entries(dir: String) -> i64 {
     let names = DomainVec[String].new()
-    defer names.destroy()
     if !scan_list_dir_names(dir, names) { return 0 }
     return names.len()
 }
@@ -1202,7 +1369,6 @@ fn verify_wave_a_count_dir_entries(dir: String) -> i64 {
 fn verify_wave_a_find_prior_summary(dir: String, module_path: String,
                                     current: ResourceFactSummary) -> Option[ResourceFactSummary] {
     let names = DomainVec[String].new()
-    defer names.destroy()
     if !scan_list_dir_names(dir, names) { return None }
     let mut best = current
     let mut found = false
@@ -1224,10 +1390,9 @@ fn verify_wave_a_find_prior_summary(dir: String, module_path: String,
     return None
 }
 
-fn verify_wave_a_evict_cache_dir(dir: String, keep_key: String, max_entries: i64) -> void {
+pub fn verify_wave_a_evict_cache_dir(dir: String, keep_key: String, max_entries: i64) -> void {
     if max_entries <= 0 { return }
     let names = DomainVec[String].new()
-    defer names.destroy()
     if !scan_list_dir_names(dir, names) { return }
     let keep_name = resource_fact_cache_file_name(keep_key)
     let mut excess = names.len()
@@ -1238,7 +1403,7 @@ fn verify_wave_a_evict_cache_dir(dir: String, keep_key: String, max_entries: i64
         i += 1
         if name == keep_name || !starts_with(name, "fwa_") { continue }
         let removed = unsafe { keel_remove_file(host_path_join(dir, name)) }
-        if removed != 0 { excess -= 1 }
+        if removed == 0 { excess -= 1 }
     }
 }
 
@@ -1325,7 +1490,10 @@ fn verify_wave_a_joint_signoff_status(options: FinalWaveAOptions) -> i64 {
     return VERIFY_EXIT_FAILED
 }
 
-fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyReport) -> VerifyReport {
+fn verify_run_counterexample_replays(compiler_exe: String, repro_dir: String, target_triple: String, mut report: VerifyReport) -> VerifyReport {
+    let resolved_target = qbuild_resolve_direct_triple(target_triple)
+    let host_triple = direct_host_default_triple(host_os(), host_arch())
+    let cross_target = resolved_target != host_triple
     let tmp_root = env_get("TMPDIR") ?? { env_get("TEMP") ?? { env_get("TMP") ?? { "/tmp" } } }
     let is_win = env_get("PATHEXT").is_some()
     let bin_name = if is_win { "replay_bin.exe" } else { "replay_bin" }
@@ -1345,7 +1513,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 runtime_result: "",
                 runtime_exit_code: 0,
                 detail: if r.kind == "premise_consistency" { "entry satisfiability has no runtime counterexample" }
-                    else { "bounded unroll limit check is a solver bound check, not a runtime violation" },
+                    else { "bounded unroll limit check is a solver bound check, not a runtime violation" }
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1369,7 +1537,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: "",
                 runtime_result: "",
                 runtime_exit_code: 0,
-                detail: "target function signature unavailable for replay",
+                detail: "target function signature unavailable for replay"
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1387,100 +1555,44 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
             }
             ci += 1
         }
-        // Validate all target inputs are scalar, present, and strictly valid concrete literals.
-        let mut can_replay = true
-        let mut skip_reason = ""
-        let arg_decls = DomainVec[String].with_capacity(tgt.inputs.len())
-        let arg_names = DomainVec[String].with_capacity(tgt.inputs.len())
-        let mut ini: i64 = 0
-        while ini < tgt.inputs.len() {
-            let inp = tgt.inputs.index_get(ini)
-            ini += 1
-            if !replay_is_scalar_type(inp.kova_type) {
-                can_replay = false
-                skip_reason = "parameter `" + inp.name + "` has non-scalar type `" + inp.kova_type + "`"
-                break
-            }
-            let mut found_val = ""
-            let mut found = false
-            ci = 0
-            while ci < r.counterexample.len() {
-                let b = r.counterexample.index_get(ci)
-                if b.name == inp.name && b.kind == "param" {
-                    found_val = b.value
-                    found = true
-                    break
-                }
-                ci += 1
-            }
-            if !found {
-                can_replay = false
-                skip_reason = "counterexample missing concrete value for parameter `" + inp.name + "`"
-                break
-            }
-            let Some(lit_expr) = replay_format_literal(inp.kova_type, found_val) else {
-                can_replay = false
-                skip_reason = "counterexample value for parameter `" + inp.name + "` is not a valid concrete `" + inp.kova_type + "` literal"
-                break
-            }
-            let vname = "__rp_" + fmt_i64(ini)
-            arg_decls.push("    let " + vname + ": " + inp.kova_type + " = " + lit_expr + "\n")
-            arg_names.push(vname)
-        }
-        if !can_replay {
-            arg_decls.destroy()
-            arg_names.destroy()
+        if !r.arguments_ready || r.replay_source == "" {
             r.replay = TargetReplayReport {
                 status: "skipped_unreplayable",
                 model_divergence: false,
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: 0,
-                detail: skip_reason,
+                detail: if r.arguments_ready { "source snapshot unavailable for this obligation" }
+                    else { "missing or invalid typed input, or collection exceeds replay bound" }
             }
             report.results.index_set(ri, r)
             ri += 1
             continue
         }
-        let sut_src_res = driver_tool_read(r.file)
-        if let Err(rerr) = sut_src_res {
-            arg_decls.destroy()
-            arg_names.destroy()
+        if cross_target {
             r.replay = TargetReplayReport {
-                status: "replay_error",
+                status: "symbolic_only",
                 model_divergence: false,
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: 0,
-                detail: "cannot read source file for replay: " + rerr,
+                detail: "symbolic-only: cross-target counterexample replay unavailable on host `" +
+                    host_triple + "` for target `" + resolved_target + "`"
             }
             report.results.index_set(ri, r)
             ri += 1
             continue
         }
-        let sut_raw = sut_src_res catch { "" }
         let sub_name = "kova_verify_replay_" + fmt_i64(stamp) + "_" + fmt_i64(ri)
         let replay_dir = host_path_join(tmp_root, sub_name)
         let _ = hps_create_directory(replay_dir)
         let sut_path = host_path_join(replay_dir, "replay_sut.kova")
         let harness_path = host_path_join(replay_dir, "replay_harness.kova")
         let bin_path = host_path_join(replay_dir, bin_name)
-        let (sut_rewritten_base, renamed_main, line_delta) = replay_rewrite_sut_source(sut_raw)
-        let mut invoke_body = ""
-        let mut ai: i64 = 0
-        while ai < arg_decls.len() {
-            invoke_body = invoke_body + arg_decls.index_get(ai)
-            ai += 1
-        }
-        let mut call_args = ""
-        ai = 0
-        while ai < arg_names.len() {
-            if ai > 0 { call_args = call_args + ", " }
-            call_args = call_args + arg_names.index_get(ai)
-            ai += 1
-        }
-        arg_decls.destroy()
-        arg_names.destroy()
+        let durable = repro_dir != ""
+        let (sut_rewritten_base, renamed_main, line_delta) = replay_rewrite_sut_source(r.replay_source)
+        let invoke_body = r.argument_decls
+        let call_args = r.call_args
         let call_fn = if r.fn_name == "main" && renamed_main { "__kova_replay_sut_main" } else { r.fn_name }
         let ret_is_scalar = replay_is_scalar_type(tgt.ret_type)
         // Expose a `pub` wrapper inside `replay_sut` so even private (non-`pub`) target functions can be replayed!
@@ -1518,9 +1630,11 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
             "    println(\"__KOVA_REPLAY_OK__:\" + " + replay_format_ret_expr(tgt.ret_type, "__rp_res") + ")\n" +
             "    return 0\n}\n"
         }
-        let w1 = driver_tool_write(sut_path, sut_rewritten)
-        let w2 = driver_tool_write(harness_path, hsrc)
-        if w1.is_err() || w2.is_err() {
+        let test_source = if durable {
+            regression_test(sut_rewritten_base, r.repro_site, call_fn, invoke_body, call_args, tgt.ret_type == "void")
+        } else { hsrc }
+        if (!durable && driver_tool_write(sut_path, sut_rewritten).is_err()) ||
+            driver_tool_write(harness_path, test_source).is_err() {
             replay_cleanup_dir(tmp_root, sub_name)
             r.replay = TargetReplayReport {
                 status: "replay_error",
@@ -1528,7 +1642,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: 0,
-                detail: "failed to write temporary replay harness",
+                detail: "failed to write temporary replay harness"
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1562,12 +1676,13 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: build_code,
-                detail: "replay harness failed to compile: " + bdetail,
+                detail: "replay harness failed to compile: " + bdetail
             }
             report.results.index_set(ri, r)
             ri += 1
             continue
         }
+        if durable { r.regression_source = test_source }
         // Phase 2: Execute compiled replay binary directly.
         let mut run_ok = false
         let mut run_code: i64 = -1
@@ -1591,7 +1706,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: -1,
-                detail: "failed to execute compiled replay binary",
+                detail: "failed to execute compiled replay binary"
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1599,7 +1714,35 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
         }
         let combined = run_out + "\n" + run_err
         let marker_opt = replay_extract_marker_val(run_out)
-        if run_code == 0 {
+        if durable {
+            let mut ambiguous = false
+            if r.kind == "ensures" {
+                let mut other: i64 = 0
+                while other < report.results.len() {
+                    let candidate = report.results.index_get(other)
+                    if other != ri && candidate.kind == r.kind && candidate.fn_name == r.fn_name &&
+                        candidate.file == r.file && candidate.line == r.line && candidate.detail == r.detail {
+                        ambiguous = true
+                        break
+                    }
+                    other += 1
+                }
+            }
+            r.exact_replay = !ambiguous && matches_obligation(r.repro_site, r.kind, r.detail,
+                r.line + line_delta, run_code, run_out, run_err)
+            let diverged = run_code == 0 || contains(combined, "contract violation: @requires(")
+            r.replay = TargetReplayReport {
+                status: if r.exact_replay { "confirmed" } else if diverged { "model_divergence" } else { "symbolic_only" },
+                model_divergence: diverged, smt_result: smt_res, runtime_result: "", runtime_exit_code: run_code,
+                detail: if r.exact_replay { "reproduced the failing obligation" }
+                    else { "runtime did not confirm the exact failing obligation" } }
+            if r.exact_replay { report.replay_confirmed += 1 }
+            if diverged {
+                report.replay_diverged += 1
+                tgt.model_divergence = true
+                report.targets.index_set(tgt_idx, tgt)
+            }
+        } else if run_code == 0 {
             if let Some(rt_val) = marker_opt {
                 if r.kind == "safety" {
                     r.replay = TargetReplayReport {
@@ -1609,7 +1752,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                         runtime_result: rt_val,
                         runtime_exit_code: run_code,
                         detail: "model_divergence: SMT predicted safety violation `" + r.goal_name +
-                            "`, but runtime replay exited 0 cleanly with result=" + rt_val,
+                            "`, but runtime replay exited 0 cleanly with result=" + rt_val
                     }
                     report.replay_diverged += 1
                     tgt.model_divergence = true
@@ -1623,7 +1766,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                             runtime_result: rt_val,
                             runtime_exit_code: run_code,
                             detail: "model_divergence: runtime replay returned `" + rt_val +
-                                "`, disagreeing with SMT model result `" + smt_res + "`",
+                                "`, disagreeing with SMT model result `" + smt_res + "`"
                         }
                         report.replay_diverged += 1
                         tgt.model_divergence = true
@@ -1635,7 +1778,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                             smt_result: smt_res,
                             runtime_result: rt_val,
                             runtime_exit_code: run_code,
-                            detail: "model_divergence: SMT predicted @ensures violation, but runtime replay satisfied debug @ensures and exited 0 (result=" + rt_val + ")",
+                            detail: "model_divergence: SMT predicted @ensures violation, but runtime replay satisfied debug @ensures and exited 0 (result=" + rt_val + ")"
                         }
                         report.replay_diverged += 1
                         tgt.model_divergence = true
@@ -1647,7 +1790,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                             smt_result: smt_res,
                             runtime_result: rt_val,
                             runtime_exit_code: run_code,
-                            detail: "runtime replay reproduced SMT result `" + rt_val + "`",
+                            detail: "runtime replay reproduced SMT result `" + rt_val + "`"
                         }
                         report.replay_confirmed += 1
                     }
@@ -1659,7 +1802,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                         runtime_result: rt_val,
                         runtime_exit_code: run_code,
                         detail: "model_divergence: runtime replay returned `" + rt_val +
-                            "`, disagreeing with SMT model result `" + smt_res + "`",
+                            "`, disagreeing with SMT model result `" + smt_res + "`"
                     }
                     report.replay_diverged += 1
                     tgt.model_divergence = true
@@ -1671,7 +1814,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                         smt_result: smt_res,
                         runtime_result: rt_val,
                         runtime_exit_code: run_code,
-                        detail: "runtime replay completed with result `" + rt_val + "`",
+                        detail: "runtime replay completed with result `" + rt_val + "`"
                     }
                     report.replay_confirmed += 1
                 }
@@ -1682,7 +1825,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                     smt_result: smt_res,
                     runtime_result: "",
                     runtime_exit_code: run_code,
-                    detail: "replay harness exited 0 without emitting replay marker",
+                    detail: "replay harness exited 0 without emitting replay marker"
                 }
             }
         } else if contains(combined, "contract violation: @requires(") {
@@ -1699,7 +1842,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                     smt_result: smt_res,
                     runtime_result: "trapped(callee @requires, exit=" + fmt_i64(run_code) + ")",
                     runtime_exit_code: run_code,
-                    detail: "runtime replay confirmed callee @requires violation (`" + r.goal_name + "`, exit " + fmt_i64(run_code) + ")",
+                    detail: "runtime replay confirmed callee @requires violation (`" + r.goal_name + "`, exit " + fmt_i64(run_code) + ")"
                 }
                 report.replay_confirmed += 1
             } else {
@@ -1709,7 +1852,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                     smt_result: smt_res,
                     runtime_result: "trapped(@requires)",
                     runtime_exit_code: run_code,
-                    detail: "model_divergence: SMT counterexample violated function @requires precondition at runtime",
+                    detail: "model_divergence: SMT counterexample violated function @requires precondition at runtime"
                 }
                 report.replay_diverged += 1
                 tgt.model_divergence = true
@@ -1727,7 +1870,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: smt_res,
                 runtime_result: "trapped(exit=" + fmt_i64(run_code) + ")",
                 runtime_exit_code: run_code,
-                detail: kind_note,
+                detail: kind_note
             }
             report.replay_confirmed += 1
         }
@@ -1740,19 +1883,20 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
 // ── Proof-vs-OBS Conflict Reconciliation Subcommand (`kova verify reconcile`) ─
 
 pub fn driver_verify_reconcile_usage() -> String {
-    return "Usage: kova verify reconcile [options]\n\n" +
+    return ("Usage: kova verify reconcile [options]\n\n" +
         "Reconcile formal verification proofs/receipts with runtime OBS observations\n" +
         "(RFC 0053 + R22/R23): classify same-build contradictions, cross-build coexistence,\n" +
         "spec/rule/impl/model drift, and premise/probe gaps; isolate affected facts &\n" +
         "transitive consumers while preserving verbatim witnesses and runtime protections;\n" +
         "and gate quarantine recovery on fresh post-fix verification receipts.\n\n" +
         "Options:\n" +
+        "  --evidence-graph <path>          Require a validated graph for PCO publication\n" +
         "  --ledger <path>                  Input conflict ledger JSON (kova.verify.conflict.ledger.v1)\n" +
         "  --receipt <path>                 Seed facts from kova verify receipt JSON (kova.verify.receipt.v1)\n" +
         "  --facts <path>                   Seed Mode-A facts from kova verify --emit-facts JSON (kova.verify.facts.v1)\n" +
         "  --build-id <id>                  Build ID for seeded --receipt/--facts\n" +
-        "  --build-generation <gen>         Build generation/epoch for seeded --receipt/--facts\n" +
-        "  --spec-version <ver>             Spec version for seeded --receipt/--facts\n" +
+        "  --build-generation <gen>         Build generation/epoch for seeded --receipt/--facts\n") +
+        ("  --spec-version <ver>             Spec version for seeded --receipt/--facts\n" +
         "  --rule-version <ver>             Rule version for seeded --receipt/--facts\n" +
         "  --impl-version <ver>             Implementation version for seeded --receipt/--facts\n" +
         "  --model-id <id>                  Model ID for seeded --receipt/--facts\n" +
@@ -1763,15 +1907,21 @@ pub fn driver_verify_reconcile_usage() -> String {
         "  --recover <path>                 Fresh post-fix recovery receipt JSON (repeatable)\n" +
         "  --recovery-build-id <id>         Post-fix build_id override for raw kova.verify.receipt.v1 recovery\n" +
         "  --recovery-spec-version <ver>    Spec version override for raw kova.verify.receipt.v1 recovery\n" +
-        "  --out-ledger <path>              Write updated conflict ledger JSON (kova.verify.conflict.ledger.v1)\n" +
-        "  --emit-effective-facts <path>    Write filtered Mode-A facts JSON excluding quarantined facts\n" +
+        "  --out-ledger <path>              Write updated conflict ledger JSON (kova.verify.conflict.ledger.v1)\n") +
+        ("  --emit-effective-facts <path>    Write filtered Mode-A facts JSON excluding quarantined facts\n" +
+        "  --quarantine-store <dir>         Transactional immutable quarantine store (.kova/verify/obs)\n" +
+        "  --op-dict <path>                 Bind compact operation_id telemetry via operation dictionary\n" +
+        "  --replay-report <path>           Attach concrete replay report (kova obs replay --json)\n" +
+        "  --emit-evidence-v3 <path>        Write unified evidence envelope (schema: kova.evidence.v3)\n" +
+        "  --incident-id <id>               Incident identifier for kova.evidence.v3 output\n" +
+        "  --capture-digest <sha256>        Validated capture digest for deduplication and evidence refs\n" +
         "  --json                           Emit structured JSON report (schema: kova.verify.conflict.v1)\n" +
-        "  --format <text|json|agent>       Select output format (text, json, or compact agent summary)\n" +
+        "  --format <text|json|agent|evidence-v3>  Select output format\n" +
         "  -h, --help                       Show this help message\n\n" +
         "Exit codes:\n" +
         "  0   CLEAN / COEXIST / NON_APPLICABLE / NON_CONTRADICTION / RECOVERED (zero active quarantines)\n" +
         "  12  QUARANTINED or RECOVERY_REJECTED (active same-build contradiction or rejected recovery)\n" +
-        "  2   INFRA_ERROR (invalid CLI usage, malformed/duplicate JSON, or I/O error)\n"
+        "  2   INFRA_ERROR (invalid CLI usage, malformed/duplicate JSON, or I/O error)\n")
 }
 
 fn verify_probe_kobs_file(path: String) -> KobsHeaderSummary {
@@ -1780,7 +1930,7 @@ fn verify_probe_kobs_file(path: String) -> KobsHeaderSummary {
         return KobsHeaderSummary {
             present: true, valid: false, path: path, error_msg: "cannot read .kobs capture `" + path + "`",
             build_id: "", build_id_kind: 0, run_id: "", worker_id: 0, first_seq: 0, next_seq: 0,
-            slot_count: 0, dropped_events: 0, lost_events: 0, clock_kind: 0, flags: 0, registry_version: 0,
+            slot_count: 0, dropped_events: 0, lost_events: 0, clock_kind: 0, flags: 0, registry_version: 0
         }
     }
     defer owner.drop()
@@ -1790,7 +1940,7 @@ fn verify_probe_kobs_file(path: String) -> KobsHeaderSummary {
         return KobsHeaderSummary {
             present: true, valid: false, path: path, error_msg: msg,
             build_id: "", build_id_kind: 0, run_id: "", worker_id: 0, first_seq: 0, next_seq: 0,
-            slot_count: 0, dropped_events: 0, lost_events: 0, clock_kind: 0, flags: 0, registry_version: 0,
+            slot_count: 0, dropped_events: 0, lost_events: 0, clock_kind: 0, flags: 0, registry_version: 0
         }
     }
     let lost_u64 = if h.worker_id == 4294967295 && h.next_seq == h.slot_count {
@@ -1816,7 +1966,7 @@ fn verify_probe_kobs_file(path: String) -> KobsHeaderSummary {
         lost_events: builtin.lossy_to[i64](lost_u64),
         clock_kind: builtin.lossy_to[i64](h.clock_kind),
         flags: builtin.lossy_to[i64](h.flags),
-        registry_version: builtin.lossy_to[i64](h.registry_version),
+        registry_version: builtin.lossy_to[i64](h.registry_version)
     }
 }
 
@@ -1840,6 +1990,7 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
     let mut output_format = "text"
     let mut json_output = false
     let mut format_explicit = false
+    let mut graph_path = ""
     let mut ledger_path = ""
     let mut receipt_path = ""
     let mut facts_path = ""
@@ -1856,10 +2007,15 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
     let mut recovery_spec_version = ""
     let mut out_ledger_path = ""
     let mut emit_effective_facts_path = ""
+    let mut quarantine_store_dir = ""
+    let mut op_dict_path = ""
+    let mut replay_report_path = ""
+    let mut emit_evidence_v3_path = ""
+    let mut incident_id = ""
+    let mut cli_capture_digest = ""
+    let mut expected_generation_str = ""
     let obs_paths = DomainVec[String].with_capacity(4)
-    defer obs_paths.destroy()
     let recover_paths = DomainVec[String].with_capacity(4)
-    defer recover_paths.destroy()
 
     let mut i: i64 = 3
     while i < argv.len() {
@@ -1879,11 +2035,11 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
         if arg == "--format" || starts_with(arg, "--format=") {
             let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--format")
             if !ok {
-                return driver_write("kova verify reconcile: error: missing value for --format (expected text|json|agent)\n", err, DRIVER_USAGE)
+                return driver_write("kova verify reconcile: error: missing value for --format (expected text|json|agent|evidence-v3)\n", err, DRIVER_USAGE)
             }
             i = next_i
-            if val != "text" && val != "json" && val != "agent" {
-                return driver_write("kova verify reconcile: error: invalid --format `" + val + "` (expected text|json|agent)\n", err, DRIVER_USAGE)
+            if val != "text" && val != "json" && val != "agent" && val != "evidence-v3" {
+                return driver_write("kova verify reconcile: error: invalid --format `" + val + "` (expected text|json|agent|evidence-v3)\n", err, DRIVER_USAGE)
             }
             if json_output && val != "json" {
                 return driver_write("kova verify reconcile: error: --json cannot be combined with --format=" + val + "\n", err, DRIVER_USAGE)
@@ -1895,6 +2051,13 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
             output_format = val
             if val == "json" { json_output = true }
             continue
+        }
+        if arg == "--evidence-graph" || starts_with(arg, "--evidence-graph=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--evidence-graph")
+            if !ok || val == "" || graph_path != "" {
+                return driver_write("kova verify reconcile: expected one graph path\n", err, DRIVER_USAGE)
+            }
+            i = next_i; graph_path = val; continue
         }
         if arg == "--ledger" || starts_with(arg, "--ledger=") {
             let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--ledger")
@@ -1986,17 +2149,118 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
             if !ok { return driver_write("kova verify reconcile: error: missing value for --emit-effective-facts\n", err, DRIVER_USAGE) }
             i = next_i; emit_effective_facts_path = val; continue
         }
+        if arg == "--quarantine-store" || starts_with(arg, "--quarantine-store=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--quarantine-store")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --quarantine-store\n", err, DRIVER_USAGE) }
+            i = next_i; quarantine_store_dir = val; continue
+        }
+        if arg == "--op-dict" || starts_with(arg, "--op-dict=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--op-dict")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --op-dict\n", err, DRIVER_USAGE) }
+            i = next_i; op_dict_path = val; continue
+        }
+        if arg == "--replay-report" || starts_with(arg, "--replay-report=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--replay-report")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --replay-report\n", err, DRIVER_USAGE) }
+            i = next_i; replay_report_path = val; continue
+        }
+        if arg == "--emit-evidence-v3" || starts_with(arg, "--emit-evidence-v3=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--emit-evidence-v3")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --emit-evidence-v3\n", err, DRIVER_USAGE) }
+            i = next_i; emit_evidence_v3_path = val; continue
+        }
+        if arg == "--incident-id" || starts_with(arg, "--incident-id=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--incident-id")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --incident-id\n", err, DRIVER_USAGE) }
+            i = next_i; incident_id = val; continue
+        }
+        if arg == "--capture-digest" || starts_with(arg, "--capture-digest=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--capture-digest")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --capture-digest\n", err, DRIVER_USAGE) }
+            i = next_i; cli_capture_digest = val; continue
+        }
+        if arg == "--expected-generation" || starts_with(arg, "--expected-generation=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--expected-generation")
+            if !ok { return driver_write("kova verify reconcile: error: missing value for --expected-generation\n", err, DRIVER_USAGE) }
+            i = next_i; expected_generation_str = val; continue
+        }
         return driver_write("kova verify reconcile: error: unknown option `" + arg + "`\n", err, DRIVER_USAGE)
     }
 
-    if ledger_path == "" && receipt_path == "" && facts_path == "" {
-        return driver_write("kova verify reconcile: error: expected --ledger <path> or --receipt/--facts input\n" + driver_verify_reconcile_usage(), err, DRIVER_USAGE)
+    let mut has_expected_gen = false
+    let mut cli_expected_gen: u64 = 0
+    if expected_generation_str != "" {
+        let eg = parse_i64(expected_generation_str) ?? -1
+        if eg < 0 {
+            return driver_write("kova verify reconcile: error: invalid --expected-generation `" + expected_generation_str + "`\n", err, DRIVER_USAGE)
+        }
+        has_expected_gen = true
+        cli_expected_gen = builtin.lossy_to[u64](eg)
     }
+
+    let has_seeding_flags = ledger_path != "" || receipt_path != "" || facts_path != ""
     if ledger_path != "" && (receipt_path != "" || facts_path != "") {
         return driver_write("kova verify reconcile: error: --ledger cannot be combined with --receipt/--facts seeding\n", err, DRIVER_USAGE)
     }
 
-    let ledger_res = if ledger_path != "" {
+    // Hold exclusive store lock across probe -> load -> reconcile -> commit so
+    // concurrent reconcilers serialize cleanly without lost updates or overwrites.
+    let mut has_store_lock = false
+    let mut store_lock_opt: Option[QuarantineStoreLock] = None
+    defer {
+        if let Some(lk) = store_lock_opt { lk.release() }
+    }
+    let mut store_has_existing = false
+    if quarantine_store_dir != "" {
+        let pre_probe = quarantine_store_probe(quarantine_store_dir) catch perr {
+            return driver_write("kova verify reconcile: error: invalid --quarantine-store `" + quarantine_store_dir + "`: " + perr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let _pre_probe = pre_probe
+        let lk = quarantine_store_lock_exclusive(quarantine_store_dir) catch lerr {
+            return driver_write("kova verify reconcile: error: " + lerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        store_lock_opt = Some(lk)
+        has_store_lock = true
+        let locked_probe = quarantine_store_probe(quarantine_store_dir) catch perr {
+            return driver_write("kova verify reconcile: error: invalid --quarantine-store `" + quarantine_store_dir + "`: " + perr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        store_has_existing = (locked_probe == QuarantineStoreState.Initialized)
+    }
+    let _has_store_lock = has_store_lock
+
+    if !has_seeding_flags && !store_has_existing {
+        return driver_write("kova verify reconcile: error: expected --ledger <path>, --receipt/--facts, or initialized --quarantine-store <dir>\n" + driver_verify_reconcile_usage(), err, DRIVER_USAGE)
+    }
+    // RFC §21.4: Permit --ledger / --receipt / --facts seeding ONLY during initial
+    // store creation. Re-seeding an already-initialized store would wipe active quarantines.
+    if store_has_existing && has_seeding_flags {
+        return driver_write("kova verify reconcile: error: cannot re-seed already-initialized --quarantine-store `" + quarantine_store_dir + "` with --ledger/--receipt/--facts; omit seeding flags to reconcile against the store's current ledger\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+    }
+
+    let mut existing_store_gen: u64 = 0
+    let existing_dedup = DomainSet[String].new()
+    defer existing_dedup.drop()
+    let mut store_ledger_opt = false
+    let mut store_ledger = ConflictLedger.new()
+    if store_has_existing {
+        let (sgen, sledger, sdedup) = quarantine_store_load_ledger_unlocked(quarantine_store_dir) catch serr {
+            return driver_write("kova verify reconcile: error: invalid --quarantine-store `" + quarantine_store_dir + "`: " + serr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        existing_store_gen = sgen
+        for dk in sdedup { let _ = existing_dedup.insert(dk) }
+        sdedup.drop()
+        store_ledger = sledger
+        store_ledger_opt = true
+    }
+    if has_expected_gen && cli_expected_gen != existing_store_gen {
+        if store_ledger_opt { store_ledger.destroy() }
+        return driver_write("kova verify reconcile: error: stale --expected-generation " + f"{cli_expected_gen}" +
+            " (current store generation is " + f"{existing_store_gen}" + ")\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+    }
+
+    let ledger_res: Result[ConflictLedger, String] = if store_ledger_opt {
+        Ok(store_ledger)
+    } else if ledger_path != "" {
         let raw = driver_tool_read(ledger_path) catch rerr {
             return driver_write("kova verify reconcile: error: cannot read --ledger `" + ledger_path + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
         }
@@ -2011,6 +2275,11 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
             driver_tool_read(facts_path) catch rerr {
                 return driver_write("kova verify reconcile: error: cannot read --facts `" + facts_path + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
             }
+        } else if receipt_raw != "" && (obs_paths.len() > 0 || recover_paths.len() > 0 ||
+            out_ledger_path != "" || emit_effective_facts_path != "") {
+            resolve_receipt_operations(proof_store_root(false), receipt_raw) catch map_err {
+                return driver_write("kova verify reconcile: error: " + map_err + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
         } else { "" }
         conflict_seed_from_verify_artifacts(
             receipt_raw, facts_raw, build_id, build_generation, spec_version,
@@ -2021,20 +2290,152 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
         return driver_write("kova verify reconcile: error: " + perr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
     }
 
+    let mut op_dict_raw = ""
+    let mut op_dict_digest = ""
+    let op_dict_rows = DomainVec[String].new()
+    defer op_dict_rows.drop()
+    if op_dict_path != "" {
+        op_dict_raw = driver_tool_read(op_dict_path) catch rerr {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: cannot read --op-dict `" + op_dict_path + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let op_dict_canon = build_canonical_json(op_dict_raw) catch derr {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: invalid --op-dict `" + op_dict_path + "`: " + derr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        if build_json_text(op_dict_canon, "schema") != "kova.obs.op_dict.v1" {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: invalid --op-dict schema (expected `kova.obs.op_dict.v1`)\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let declared_digest = build_json_text(op_dict_canon, "dictionary_digest")
+        if declared_digest.len() != 64 {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: invalid --op-dict: missing or malformed 64-hex `dictionary_digest`\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let top_bid = build_json_text(op_dict_canon, "build_id")
+        let top_epoch = build_json_raw(op_dict_canon, "code_epoch")
+        let parsed_rows = build_json_array(build_json_raw(op_dict_canon, "rows")) catch rerr {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: invalid --op-dict rows: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let seen_op_ids = DomainSet[String].new()
+        defer seen_op_ids.drop()
+        for row in parsed_rows {
+            let oid_raw = build_json_raw(row, "operation_id")
+            let oid_val = parse_i64(oid_raw) ?? 0
+            if oid_val <= 0 {
+                parsed_rows.drop(); ledger.destroy()
+                return driver_write("kova verify reconcile: error: invalid --op-dict: non-positive operation_id `" + oid_raw + "`\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
+            if seen_op_ids.contains(oid_raw) {
+                parsed_rows.drop(); ledger.destroy()
+                return driver_write("kova verify reconcile: error: invalid --op-dict: duplicate operation_id `" + oid_raw + "`\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
+            let _ = seen_op_ids.insert(oid_raw)
+            if top_bid != "" && build_json_text(row, "build_id") != top_bid {
+                parsed_rows.drop(); ledger.destroy()
+                return driver_write("kova verify reconcile: error: invalid --op-dict: row build_id disagrees with dictionary build_id\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
+            if top_epoch != "" && build_json_raw(row, "code_epoch") != top_epoch {
+                parsed_rows.drop(); ledger.destroy()
+                return driver_write("kova verify reconcile: error: invalid --op-dict: row code_epoch disagrees with dictionary code_epoch\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+            }
+            op_dict_rows.push(row)
+        }
+        parsed_rows.drop()
+        // Authenticate the dictionary's canonical KOP3 digest against the rows!
+        let kop3 = kop3_encode(op_dict_rows, 16777216) catch kerr {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: invalid --op-dict canonical KOP3 encoding: " + kerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        defer kop3.drop()
+        let actual_digest = sha256_hex_bytes(domain_byte_string(kop3))
+        if actual_digest != declared_digest {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: tampered --op-dict: dictionary_digest mismatch (declared=" +
+                declared_digest + ", actual=" + actual_digest + ")\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        op_dict_digest = actual_digest
+    }
+
+    let mut ev3 = EvidenceV3Context.empty()
+    ev3.incident_id = incident_id
+    ev3.capture_digest = cli_capture_digest
+    let mut replay_raw = ""
+    let mut replay_schema = ""
+    let mut replay_build_id = ""
+    let mut replay_code_epoch = ""
+    let mut replay_capture_digest = ""
+    let mut replay_artifact_digest = ""
+    let mut replay_witness_digest = ""
+    let mut replay_operation_id: u32 = 0
+    let replay_evidence_refs = DomainVec[String].new()
+    defer replay_evidence_refs.drop()
+    if replay_report_path != "" {
+        replay_raw = driver_tool_read(replay_report_path) catch rerr {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: cannot read --replay-report `" + replay_report_path + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let rep_canon = build_canonical_json(replay_raw) catch rerr {
+            ledger.destroy()
+            return driver_write("kova verify reconcile: error: invalid --replay-report `" + replay_report_path + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        replay_schema = build_json_text(rep_canon, "schema")
+        let cap_obj = build_json_raw(rep_canon, "capture")
+        if cap_obj != "" {
+            replay_build_id = build_json_text(cap_obj, "build_id")
+            replay_code_epoch = build_json_text(cap_obj, "code_epoch")
+            if replay_code_epoch == "" { replay_code_epoch = build_json_raw(cap_obj, "code_epoch") }
+            replay_capture_digest = build_json_text(cap_obj, "digest")
+        }
+        let nested = build_json_raw(rep_canon, "replay")
+        let scope = if nested != "" { nested } else { rep_canon }
+        let req = build_json_text(scope, "requested")
+        let ach = build_json_text(scope, "achieved")
+        if req != "" { ev3.replay_requested = req }
+        if ach != "" { ev3.replay_achieved = ach }
+        ev3.replay_sut_executed = build_json_flag(scope, "sut_executed")
+        ev3.replay_failure_reproduced = build_json_flag(scope, "failure_reproduced")
+        ev3.replay_deterministic = build_json_flag(scope, "deterministic")
+        ev3.replay_adapter_id = build_json_text(scope, "adapter_id")
+        replay_artifact_digest = build_json_text(scope, "artifact_digest")
+        replay_witness_digest = build_json_text(scope, "witness_digest")
+        let rop = parse_i64(build_json_raw(scope, "operation_id")) ?? 0
+        if rop > 0 { replay_operation_id = builtin.lossy_to[u32](rop) }
+        let refs_raw = build_json_raw(rep_canon, "evidence_refs")
+        if refs_raw != "" {
+            if let Ok(arr) = build_json_array(refs_raw) {
+                for rf in arr {
+                    // Elements may be strings (quoted) or objects with digest field.
+                    let rd = build_json_text(rf, "digest")
+                    if rd != "" {
+                        replay_evidence_refs.push(rd)
+                    } else if rf.len() >= 2 && rf.as_bytes()[0] == 34 && rf.as_bytes()[rf.len() - 1] == 34 {
+                        replay_evidence_refs.push(byte_slice(rf, 1, rf.len() - 1))
+                    }
+                }
+                arr.drop()
+            }
+        }
+    }
+
     let observations = DomainVec[ObsObservationRecord].with_capacity(4)
+    let obs_dedup_candidates = DomainVec[String].with_capacity(4)
     let kobs_list = DomainVec[KobsHeaderSummary].with_capacity(4)
     let recoveries = DomainVec[RecoveryReceiptInput].with_capacity(4)
+    let new_dedup_keys = DomainVec[String].new()
     defer {
         let mut oi: i64 = 0
         while oi < observations.len() { observations.index_get(oi).destroy(); oi += 1 }
-        observations.destroy()
-        kobs_list.destroy()
+        obs_dedup_candidates.drop()
         let mut ri: i64 = 0
         while ri < recoveries.len() { recoveries.index_get(ri).destroy(); ri += 1 }
-        recoveries.destroy()
+        new_dedup_keys.drop()
     }
 
     let cli_kobs = if kobs_path != "" { verify_probe_kobs_file(kobs_path) } else { KobsHeaderSummary.none() }
+    let mut first_obs_raw = ""
+    let mut first_witness_digest = ""
 
     let mut opi: i64 = 0
     while opi < obs_paths.len() {
@@ -2044,23 +2445,111 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
             ledger.destroy()
             return driver_write("kova verify reconcile: error: cannot read --obs `" + op + "`: " + rerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
         }
+        if first_obs_raw == "" { first_obs_raw = raw_obs }
         let parsed_obs = conflict_parse_observations_json(raw_obs) catch perr {
             ledger.destroy()
             return driver_write("kova verify reconcile: error: invalid --obs `" + op + "`: " + perr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
         }
         let mut pi: i64 = 0
         while pi < parsed_obs.len() {
-            let item = parsed_obs.index_get(pi)
+            let mut item = parsed_obs.index_get(pi)
             pi += 1
+            if item.capture_digest == "" && cli_capture_digest != "" {
+                item.capture_digest = cli_capture_digest
+            }
+            if ev3.operation_id == 0 && item.operation_id > 0 { ev3.operation_id = item.operation_id }
+            if ev3.capture_digest == "" && item.capture_digest != "" { ev3.capture_digest = item.capture_digest }
+            if first_witness_digest == "" && item.has_witness && item.witness.raw_witness_sha256 != "" {
+                first_witness_digest = item.witness.raw_witness_sha256
+            }
+            // Bind compact operation_id telemetry through the authenticated operation dictionary.
+            // Never silently substitute missing code_epoch or capture_digest, and reject
+            // conflicting explicit fact_id / build_id against the matched dictionary row.
+            if op_dict_path != "" && item.operation_id > 0 {
+                let mut matched_row = ""
+                let want_id = fmt_i64(builtin.to[i64](item.operation_id))
+                for row in op_dict_rows {
+                    if build_json_raw(row, "operation_id") == want_id {
+                        matched_row = row
+                        break
+                    }
+                }
+                if matched_row != "" {
+                    let row_fact_id = build_json_text(matched_row, "fact_id")
+                    let row_build_id = build_json_text(matched_row, "build_id")
+                    let explicit_conflict = (item.fact_id != "" && item.fact_id != row_fact_id) ||
+                        (item.build_id != "" && item.build_id != row_build_id)
+                    let ev = CheckedEvent {
+                        operation_id: item.operation_id,
+                        event_id: if item.witness_event != "" { item.witness_event } else { item.observation_id },
+                        kind: if item.check_outcome != 0 { item.check_outcome } else if item.violation_observed { 0x1202 } else { 0x1201 },
+                        predicate: item.check_kind,
+                        ticket: item.ticket,
+                        attempt: item.attempt,
+                        aux: (item.premise_known_mask & 1) | ((item.premise_pass_mask & 1) << 1),
+                        code_epoch: item.code_epoch,
+                        identity_valid: item.identity_valid && !explicit_conflict,
+                    }
+                    if let Some(bound) = bind_checked_event(matched_row, op_dict_digest, item.capture_digest, ev) {
+                        item.has_binding = true
+                        item.binding = bound
+                        if item.fact_id == "" { item.fact_id = row_fact_id }
+                        if item.build_id == "" { item.build_id = row_build_id }
+                    } else {
+                        item.has_binding = true
+                        item.binding = ObservationBinding {
+                            operation_id: item.operation_id,
+                            operation_dictionary_digest: op_dict_digest,
+                            build_id: row_build_id, fact_id: row_fact_id,
+                            site_key: "", vc_key: "", fact_receipt: "",
+                            code_epoch: item.code_epoch, capture_digest: item.capture_digest,
+                            witness_event: ev.event_id, check_kind: item.check_kind,
+                            check_outcome: ev.kind, premise_known_mask: 0, premise_pass_mask: 0,
+                            required_planes: 1, evidence_complete: false,
+                        }
+                        if item.fact_id == "" { item.fact_id = row_fact_id }
+                        if item.build_id == "" { item.build_id = row_build_id }
+                    }
+                } else {
+                    item.has_binding = true
+                    item.binding = ObservationBinding {
+                        operation_id: item.operation_id,
+                        operation_dictionary_digest: op_dict_digest,
+                        build_id: "", fact_id: "",
+                        site_key: "", vc_key: "", fact_receipt: "",
+                        code_epoch: item.code_epoch, capture_digest: item.capture_digest,
+                        witness_event: item.witness_event, check_kind: item.check_kind,
+                        check_outcome: item.check_outcome, premise_known_mask: 0, premise_pass_mask: 0,
+                        required_planes: 1, evidence_complete: false,
+                    }
+                }
+            }
+
+            // RFC §21.3 step 4: Deduplicate ONLY already-classified terminal incidents
+            // by (capture_digest, witness_event, fact_id). Incomplete probe_gap events
+            // are never added to `existing_dedup`, so upgraded complete evidence proceeds.
+            let cap_key = if item.capture_digest != "" { item.capture_digest }
+                else if item.has_witness && item.witness.raw_witness_sha256 != "" { item.witness.raw_witness_sha256 }
+                else { sha256_hex(raw_obs) }
+            let ev_key = if item.witness_event != "" { item.witness_event }
+                else if item.has_witness && item.witness.witness_id != "" { item.witness.witness_id }
+                else { item.observation_id }
+            let f_key = if item.fact_id != "" { item.fact_id } else { item.fn_name }
+            let dkey = quarantine_dedup_key(cap_key, ev_key, f_key)
+            if quarantine_store_dir != "" && existing_dedup.contains(dkey) {
+                item.destroy()
+                continue
+            }
+
             let item_kobs = if item.kobs_path != "" {
                 verify_probe_kobs_file(item.kobs_path)
             } else {
                 cli_kobs
             }
             observations.push(item)
+            obs_dedup_candidates.push(dkey)
             kobs_list.push(item_kobs)
         }
-        parsed_obs.destroy()
     }
 
     let mut rpi: i64 = 0
@@ -2080,12 +2569,189 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
             recoveries.push(parsed_rec.index_get(pi))
             pi += 1
         }
-        parsed_rec.destroy()
     }
 
-    let report = conflict_reconcile(ledger, observations, kobs_list, recoveries)
-    defer report.destroy()
+    // RFC §21.6: Validate concrete replay recovery evidence bound to the preserved
+    // witness, candidate build, artifact digest, epoch, and operation before
+    // applying recovery. Missing, incomplete, mismatched, or reproducing replay
+    // evidence blocks quarantine clearance.
+    let active_recoveries = DomainVec[RecoveryReceiptInput].new()
+    let rejected_replay_recoveries = DomainVec[RecoveryDecisionRecord].new()
+    defer {
+        active_recoveries.drop()
+        rejected_replay_recoveries.drop()
+    }
+    let require_replay_evidence = (quarantine_store_dir != "" || replay_report_path != "") && recoveries.len() > 0
+    for r in recoveries {
+        if !require_replay_evidence {
+            active_recoveries.push(r)
+            continue
+        }
+        let fid = if r.target_fact_ids.len() > 0 { r.target_fact_ids.index_get(0) } else { "<unspecified>" }
+        let mut rej_out = ""
+        let mut rej_det = ""
+        if replay_report_path == "" {
+            rej_out = "rejected_missing_replay_evidence"
+            rej_det = "quarantine store recovery requires validated --replay-report bound to candidate build, artifact, epoch, operation, and preserved witness"
+        } else if ev3.replay_failure_reproduced {
+            rej_out = "rejected_replay_reproduced"
+            rej_det = "concrete replay still reproduced the failure on the candidate build; quarantine preserved"
+        } else if replay_schema != "kova.evidence.v3" || !ev3.replay_sut_executed ||
+                  !ev3.replay_deterministic || ev3.replay_achieved != "R3" {
+            rej_out = "rejected_incomplete_replay_evidence"
+            rej_det = "recovery requires deterministic concrete R3 replay evidence (`sut_executed=true`, `achieved=R3`, `failure_reproduced=false`)"
+        } else if replay_build_id == "" || replay_build_id != r.build_id {
+            rej_out = "rejected_replay_build_mismatch"
+            rej_det = "replay report build_id `" + replay_build_id + "` does not match recovery candidate build_id `" + r.build_id + "`"
+        } else if replay_artifact_digest.len() != 64 || r.artifact_digest.len() != 64 || replay_artifact_digest != r.artifact_digest {
+            rej_out = "rejected_replay_artifact_mismatch"
+            rej_det = "recovery requires matching 64-hex `artifact_digest` on both recovery receipt and replay report"
+        } else if replay_code_epoch == "" || r.code_epoch == "" || replay_code_epoch != r.code_epoch {
+            rej_out = "rejected_replay_epoch_mismatch"
+            rej_det = "recovery requires matching non-empty `code_epoch` on both recovery receipt and replay report"
+        } else if replay_operation_id == 0 || r.operation_id == 0 || replay_operation_id != r.operation_id {
+            rej_out = "rejected_replay_operation_mismatch"
+            rej_det = "recovery requires matching non-zero `operation_id` on both recovery receipt and replay report"
+        } else if op_dict_rows.len() == 0 || r.target_fact_ids.len() == 0 {
+            rej_out = "rejected_replay_operation_mismatch"
+            rej_det = "recovery requires authenticated --op-dict and target_fact_ids binding replay operation_id to target fact"
+        } else {
+            // Unconditionally verify replay_operation_id maps via --op-dict to one of r.target_fact_ids.
+            let want_op = fmt_i64(builtin.to[i64](replay_operation_id))
+            let mut op_fact = ""
+            for row in op_dict_rows {
+                if build_json_raw(row, "operation_id") == want_op {
+                    op_fact = build_json_text(row, "fact_id")
+                    break
+                }
+            }
+            let mut op_in_targets = false
+            for tf in r.target_fact_ids {
+                if tf == op_fact { op_in_targets = true; break }
+            }
+            if op_fact == "" || !op_in_targets {
+                rej_out = "rejected_replay_operation_mismatch"
+                rej_det = "replay report operation_id does not resolve to any target fact in recovery receipt"
+            }
+            // Unconditionally bind witness_digest specifically to the quarantined
+            // target fact(s) being recovered (never just "any witness in the store").
+            if rej_out == "" {
+                if replay_witness_digest.len() != 64 || r.witness_digest.len() != 64 ||
+                   replay_witness_digest != r.witness_digest {
+                    rej_out = "rejected_replay_witness_mismatch"
+                    rej_det = "recovery requires matching 64-hex `witness_digest` on both recovery receipt and replay report"
+                } else {
+                    let mut target_has_witness = false
+                    let mut witness_bound_to_target = false
+                    for tf in r.target_fact_ids {
+                        for lf in ledger.facts {
+                            if lf.fact_id != tf { continue }
+                            for wid in lf.quarantine_witness_ids {
+                                target_has_witness = true
+                                for pw in ledger.preserved_witnesses {
+                                    if pw.witness_id == wid && pw.raw_witness_sha256 == replay_witness_digest {
+                                        witness_bound_to_target = true
+                                        break
+                                    }
+                                }
+                                if witness_bound_to_target { break }
+                            }
+                            if witness_bound_to_target { break }
+                        }
+                        if witness_bound_to_target { break }
+                    }
+                    if !target_has_witness || !witness_bound_to_target {
+                        rej_out = "rejected_replay_witness_mismatch"
+                        rej_det = "replay report witness_digest does not match any preserved witness attached to the target quarantined fact"
+                    }
+                }
+            }
+        }
+        if rej_out != "" {
+            rejected_replay_recoveries.push(RecoveryDecisionRecord {
+                receipt_id: r.receipt_id,
+                fact_id: fid,
+                accepted: false,
+                outcome: rej_out,
+                detail: rej_det,
+                prior_build_id: "",
+                new_build_id: r.build_id,
+                receipt_digest: r.receipt_digest,
+                invalidation_digest: r.invalidation_digest,
+                preserved_witness_count: ledger.preserved_witnesses.len(),
+            })
+        } else {
+            active_recoveries.push(r)
+        }
+    }
 
+    let mut report = conflict_reconcile(ledger, observations, kobs_list, active_recoveries)
+    defer report.destroy()
+    if rejected_replay_recoveries.len() > 0 {
+        for rr in rejected_replay_recoveries {
+            report.recoveries.push(rr)
+            report.recovery_rejected_count += 1
+        }
+        report.verdict = "RECOVERY_REJECTED"
+        report.status = "recovery_rejected"
+        report.exit_code = VERIFY_CONFLICT_EXIT_QUARANTINED
+    }
+
+    // Record dedup keys ONLY for terminal/complete observation decisions (never probe_gap / unknown_fact).
+    let mut di: i64 = 0
+    while di < report.decisions.len() && di < obs_dedup_candidates.len() {
+        let dec = report.decisions.index_get(di)
+        if dec.classification != "probe_gap" && dec.classification != "unknown_fact" {
+            new_dedup_keys.push(obs_dedup_candidates.index_get(di))
+        }
+        di += 1
+    }
+
+    if quarantine_store_dir != "" {
+        let rep_json_for_store = conflict_format_json(report)
+        let has_changes = new_dedup_keys.len() > 0 || report.recovery_accepted_count > 0 || existing_store_gen == 0
+        let commit_res = quarantine_store_commit(QuarantineStoreCommitInput {
+            store_dir: quarantine_store_dir,
+            ledger: report.ledger,
+            report_json: rep_json_for_store,
+            op_dict_json: op_dict_raw,
+            dedup_keys: new_dedup_keys,
+            witness_obs_json: first_obs_raw,
+            witness_replay_json: replay_raw,
+            witness_digest: first_witness_digest,
+            has_new_changes: has_changes,
+            expected_base_generation: existing_store_gen,
+            allow_recovery_clear: report.recovery_accepted_count > 0,
+            hold_lock: false,
+        }) catch cerr {
+            return driver_write("kova verify reconcile: error: failed to commit --quarantine-store `" + quarantine_store_dir + "`: " + cerr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        ev3.quarantine_generation = commit_res.generation
+        ev3.policy_digest = commit_res.policy_digest
+        ev3.idempotent_noop = commit_res.idempotent_noop
+    }
+
+    if emit_effective_facts_path != "" && graph_path == "" {
+        return driver_write("graph admission failed: --emit-effective-facts requires --evidence-graph\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+    }
+    if graph_path != "" {
+        let raw = driver_tool_read(graph_path) catch msg {
+            return driver_write("cannot read evidence graph: " + msg + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        let graph = parse_graph(raw) catch msg {
+            return driver_write("invalid evidence graph: " + msg + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        // No independently authenticated refinement maps are supplied by this CLI.
+        let maps: []String = []
+        conflict_apply_graph(report.ledger, graph, maps) catch msg {
+            return driver_write("graph admission failed: " + msg + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+        conflict_summarize(mut report)
+    }
+
+    if !revoke_conflicting_operations(proof_store_root(true), report) {
+        return driver_write("cannot persist proof quarantine\n", err, DRIVER_USAGE)
+    }
     if out_ledger_path != "" {
         let lparent = host_path_dirname(out_ledger_path)
         if lparent != "" && lparent != "." { let _ = hps_create_directory(lparent) }
@@ -2102,6 +2768,17 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
         }
     }
 
+    if emit_evidence_v3_path != "" {
+        let eparent = host_path_dirname(emit_evidence_v3_path)
+        if eparent != "" && eparent != "." { let _ = hps_create_directory(eparent) }
+        driver_tool_write(emit_evidence_v3_path, conflict_format_evidence_v3(report, ev3)) catch werr {
+            return driver_write("kova verify reconcile: error: failed to write --emit-evidence-v3 `" + emit_evidence_v3_path + "`: " + werr + "\n", err, VERIFY_CONFLICT_EXIT_USAGE)
+        }
+    }
+
+    if output_format == "evidence-v3" {
+        return driver_write(conflict_format_evidence_v3(report, ev3), out, report.exit_code)
+    }
     if output_format == "agent" {
         return driver_write(conflict_format_agent(report), out, report.exit_code)
     }
@@ -2113,13 +2790,455 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
 
 // ── CLI Entrypoint (`kova verify ...`) ────────────────────────────────────────
 
+fn driver_verify_bmc(argv: DomainVec[String], compiler_exe: String,
+                     out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut root = env_get("KOVA_SOURCE_ROOT") ?? { host_path_dirname(compiler_exe) }
+    let mut script = host_path_join(root, "tools/fv_verify/bmc_cli.py")
+    let mut level: i64 = 0
+    while !scan_file_exists(script) && level < 4 {
+        root = host_path_dirname(root)
+        script = host_path_join(root, "tools/fv_verify/bmc_cli.py")
+        level += 1
+    }
+    let python = if env_get("PATHEXT").is_some() { "python" } else { "python3" }
+    if scan_file_exists(script) {
+        if let Ok(mut cmd) = Cmd.new(python) {
+            cmd.push_arg("-I")
+            cmd.push_arg("-B")
+            cmd.push_arg(script)
+            cmd.push_arg(compiler_exe)
+            let mut i: i64 = 2
+            while i < argv.len() {
+                cmd.push_arg(argv.index_get(i))
+                i += 1
+            }
+            cmd.set_timeout(Duration.from_millis(150000))
+            cmd.set_max_output_bytes(8388608)
+            if let Ok(response) = (move cmd).output() {
+                let body = response.stdout_str() catch { "" }
+                let code = response.exit_code
+                let suffix = "KOVA_BMC_END_" + fmt_i64(code)
+                let marker = if ends_with(body, "\r\n") { suffix + "\r\n" } else { suffix + "\n" }
+                if !response.timed_out && !response.signaled && response.stderr_len() == 0 &&
+                    ends_with(body, marker) && byte_len(body) > byte_len(marker) {
+                    return driver_write(byte_slice(body, 0, byte_len(body) - byte_len(marker)), out, code)
+                }
+            }
+        }
+    }
+    return driver_write("kova verify: z3-bmc helper unavailable or incomplete output\n", err, DRIVER_USAGE)
+}
+
+fn driver_verify_find_tlc_bin(compiler_exe: String) -> Result[String, String] {
+    let exe_name = if env_get("PATHEXT").is_some() { "kova-verify.exe" } else { "kova-verify" }
+    if let Some(explicit) = env_get("KOVA_VERIFY_BIN") {
+        if explicit != "" {
+            if scan_file_exists(explicit) { return Ok(explicit) }
+            return Err("KOVA_VERIFY_BIN points to missing binary `" + explicit + "`")
+        }
+    }
+    let comp_dir = host_path_dirname(compiler_exe)
+    let sibling = host_path_join(comp_dir, exe_name)
+    if scan_file_exists(sibling) { return Ok(sibling) }
+    let mut root = env_get("KOVA_SOURCE_ROOT") ?? { comp_dir }
+    let mut level: i64 = 0
+    while level < 4 {
+        let in_build = host_path_join(host_path_join(root, "build"), exe_name)
+        if scan_file_exists(in_build) { return Ok(in_build) }
+        let at_root = host_path_join(root, exe_name)
+        if scan_file_exists(at_root) { return Ok(at_root) }
+        root = host_path_dirname(root)
+        level += 1
+    }
+    return Err("kova-verify binary not found; build tools/kova_verify or set KOVA_VERIFY_BIN")
+}
+
+// Lower a `.kova` file directly through the stage1 frontend to extract
+// `TypedHir.attributes["$smir$all"]` (or `"$smir$<machine_name>"`).
+fn verify_extract_smir_from_file(target_file: String, compiler_exe: String,
+                                 target_triple: String, machine_name: String) -> Result[String, String] {
+    let norm = scan_normalize_path(target_file)
+    let src = driver_tool_read(norm) catch rerr {
+        return Err("cannot read `" + target_file + "`: " + rerr)
+    }
+    let file_paths = DomainVec[String].with_capacity(2)
+    file_paths.push(norm)
+
+    let streams = DomainVec[SyntaxTokenStream].with_capacity(1)
+    let asts = DomainVec[AstArena].with_capacity(1)
+    let stream = lex_syntax_source(src, norm, 0)
+    let mut arena = parse_syntax_tokens(stream, 0, 0)
+    streams.push(stream)
+    defer {
+        arena.destroy()
+        for i in 1..asts.len() { asts.index_get(i).destroy() }
+        for item in streams { item.destroy() }
+    }
+    if arena.error_count() > 0 {
+        let mut msg = "syntax error(s) in `" + target_file + "`"
+        if arena.diagnostics.len() > 0 {
+            let d = arena.diagnostics.index_get(0)
+            msg = norm + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
+                ": error[" + d.code + "]: " + d.msg
+        }
+        return Err(msg)
+    }
+
+    let roots = scan_discover_search_roots(norm, compiler_exe)
+    let lock_root = if roots.project_root != "" { roots.project_root } else { roots.entry_dir }
+    let kernel = if roots.std_dir != "" && !scan_file_exists(host_path_join(roots.std_dir, "collections/vec.kova")) {
+        scan_normalize_path(host_path_join(roots.std_dir, "contracts/axioms.kova"))
+    } else { "" }
+    let instances = DomainVec[LockedDependency].new()
+    let lock = qbuild_validate_project_lock(lock_root, instances)
+    roots.destroy()
+    let (locked, root_entry, deps) = lock?
+
+    let resolved_triple = qbuild_resolve_direct_triple(target_triple)
+    let resolved_ptr_bytes: u32 = if smt_target_ptr_bits(resolved_triple) == 32 { 4 } else { 8 }
+    let mut config = QueryDbConfig.default_config()
+    config.target = HirTargetLayout {
+        trusted_pure_ffi_csv: "",
+        triple: resolved_triple,
+        ptr_size: resolved_ptr_bytes,
+        ptr_align: resolved_ptr_bytes,
+        max_copy_bytes: 64
+    }
+    config.max_ast_entries = 1
+    config.max_hir_entries = 0
+    config.max_memory_bytes = 0
+    let db = QueryDb.with_config(config)
+    defer db.destroy()
+    let session = compile_session_new("", "", "")
+    let plan = qbuild_discover_graph(db, norm, compiler_exe, session, locked, root_entry, deps, instances,
+                                    resolved_triple, false, false, true)?
+    for d in plan.import_diags {
+        if d.is_error && !verify_kernel_import(db, kernel, d.file, d.code, d.message) {
+            return Err(d.file + ":" + fmt_i64(d.line) + ":" + fmt_i64(d.col) +
+                ": error[" + d.code + "]: " + d.message)
+        }
+    }
+    if plan.trusted_pure_ffi_csv != "" {
+        let mut state = db.state.index_get(0)
+        state.config.target.trusted_pure_ffi_csv = plan.trusted_pure_ffi_csv
+        let mut states = db.state
+        states.index_set(0, state)
+    }
+    let pid = plan.entry_pkg_id
+    let entry_pkg = db.pkgs.index_get(qdb_i64(pid))
+    let sdk_origin = db.sdk_origin(entry_pkg)
+    for fid in entry_pkg.file_ids {
+        let file = db.files.index_get(qdb_i64(fid))
+        if file.path == plan.entry_file {
+            if file.content != src {
+                return Err("verification target changed during dependency discovery: " + norm)
+            }
+            arena.resolved_package = file.resolved_package
+            arena.resolved_imports = file.resolved_imports
+            arena.verified_source = file.verified_source
+            asts.push(arena)
+        } else {
+            let local_id = builtin.truncate[u16](asts.len())
+            let sibling = lex_syntax_source(file.content, file.path, local_id)
+            let mut ast = parse_syntax_tokens(sibling, 0, local_id)
+            ast.resolved_package = file.resolved_package
+            ast.resolved_imports = file.resolved_imports
+            ast.verified_source = file.verified_source
+            asts.push(ast)
+            streams.push(sibling)
+            file_paths.push(file.path)
+        }
+    }
+
+    let mut merged_exports = PkgExports.new("")
+    defer merged_exports.destroy()
+    let upstream_hirs = DomainVec[TypedHir].new()
+    if db.pkgs.len() > 1 {
+        let upstream = query_upstream_packages(db, pid)
+        let empty = DomainVec[u32].new()
+        let _ = db.register_package(entry_pkg.pkg_name, empty, empty)
+        let mut exec_opts = DagExecOptions.parallel(1)
+        exec_opts.emit_artifacts = false
+        exec_opts.entry_pkg_id = qdb_i64(pid)
+        let dag = execute_dag_incremental(db, exec_opts)?
+        defer dag.destroy()
+        if dag.total_errors > 0 {
+            return Err("dependency compilation failed for " + norm)
+        }
+        merged_exports.verified_std_mem = db.verified_manager_package() != HIR_NONE
+        let mut i = upstream.len()
+        while i > 0 {
+            i -= 1
+            let idx = qdb_i64(upstream.index_get(i))
+            let mut pe = db.pkg_exports.index_get(idx)
+            if pe.has_exports {
+                merged_exports.merge_from(pe.exports)
+                pe.exports.destroy()
+                pe.has_exports = false
+                let mut exports = db.pkg_exports
+                exports.index_set(idx, pe)
+            }
+            let he = db.pkg_hirs.index_get(idx)
+            if he.has_hir { upstream_hirs.push(he.hir) }
+        }
+    }
+
+    let target = db.config().target
+    let mut hir = TypedHir.new("")
+    hir.module.sdk_origin = sdk_origin
+    let ctx = HirResolveContext.new(target)
+    hir = hir_run_resolve_passes(asts, streams, hir, ctx, merged_exports)
+    let (hir2, syn_arena_opt, syn_stream_opt) = hir_run_derive_pass(asts, streams, hir, ctx)
+    hir = hir2
+    if let Some(syn_arena) = syn_arena_opt {
+        let work_asts = DomainVec[AstArena].with_capacity(2)
+        for item in asts { work_asts.push(item) }
+        work_asts.push(syn_arena)
+        let work_streams = DomainVec[SyntaxTokenStream].with_capacity(2)
+        for item in streams { work_streams.push(item) }
+        if let Some(syn_stream) = syn_stream_opt { work_streams.push(syn_stream) }
+        hir = hir_run_check_pass_with_templates(work_asts, work_streams, hir, ctx, upstream_hirs)
+        syn_arena.destroy()
+        if let Some(syn_stream) = syn_stream_opt { syn_stream.destroy() }
+    } else {
+        hir = hir_run_check_pass_with_templates(asts, streams, hir, ctx, upstream_hirs)
+    }
+    ctx.destroy()
+    defer hir.destroy()
+
+    if hir.error_count() > 0 {
+        let mut msg = "compile error(s) in `" + target_file + "`"
+        let mut di: i64 = 0
+        while di < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(di)
+            if d.severity == 1 {
+                let fi = builtin.to[i64](d.span.file_id)
+                let path = if fi < file_paths.len() { file_paths.index_get(fi) } else { norm }
+                msg = path + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
+                    ": error[" + d.code + "]: " + d.msg
+                break
+            }
+            di += 1
+        }
+        return Err(msg)
+    }
+
+    let key = if machine_name != "" { "$smir$" + machine_name } else { "$smir$all" }
+    let Some(raw_smir) = hir.attributes.get(key) else {
+        if machine_name != "" {
+            return Err("no @state_machine `" + machine_name + "` found in `" + target_file + "`")
+        }
+        return Err("no @state_machine declarations found in `" + target_file + "`")
+    }
+    if machine_name != "" {
+        return Ok("{\"schema\":\"kova.smir.state_machine.v1\",\"machines\":[" + raw_smir + "]}\n")
+    }
+    return Ok(raw_smir + "\n")
+}
+
+fn driver_verify_tlc(argv: DomainVec[String], compiler_exe: String,
+                     out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut target = ""
+    let mut out_dir = "verify-out"
+    let mut emit_only = false
+    let mut emit_sim_repro = ""
+    let mut sut_map = ""
+    let mut machine = ""
+    let mut analysis = ""
+    let mut workers = ""
+    let mut timeout_ms = ""
+    let mut timeout_budget_ms: i64 = 60000
+    let mut cancel_file = ""
+    let mut target_triple = ""
+    let mut i: i64 = 2
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        i += 1
+        if arg == "--help" || arg == "-h" {
+            return driver_write(driver_verify_usage(), out, DRIVER_SUCCESS)
+        }
+        if arg == "--backend=tlc" || arg == "--json" || arg == "--format=json" || arg == "--format=text" {
+            continue
+        }
+        if arg == "--backend" {
+            if i >= argv.len() || argv.index_get(i) != "tlc" {
+                return driver_write("kova verify: error: expected `tlc` for --backend\n", err, DRIVER_USAGE)
+            }
+            i += 1
+            continue
+        }
+        if arg == "--format" {
+            if i >= argv.len() {
+                return driver_write("kova verify: error: missing value for --format\n", err, DRIVER_USAGE)
+            }
+            i += 1
+            continue
+        }
+        if arg == "--emit-only" || arg == "--dry-run" {
+            emit_only = true
+            continue
+        }
+        if arg == "--out" || starts_with(arg, "--out=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--out")
+            if !ok { return driver_write("kova verify: error: missing value for --out\n", err, DRIVER_USAGE) }
+            i = next_i; out_dir = val; continue
+        }
+        if arg == "--sut-map" || starts_with(arg, "--sut-map=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--sut-map")
+            if !ok { return driver_write("kova verify: error: missing value for --sut-map\n", err, DRIVER_USAGE) }
+            i = next_i; sut_map = val; continue
+        }
+        if arg == "--emit-sim-repro" || starts_with(arg, "--emit-sim-repro=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--emit-sim-repro")
+            if !ok { return driver_write("kova verify: error: missing value for --emit-sim-repro\n", err, DRIVER_USAGE) }
+            i = next_i; emit_sim_repro = val; continue
+        }
+        if arg == "--machine" || starts_with(arg, "--machine=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--machine")
+            if !ok { return driver_write("kova verify: error: missing value for --machine\n", err, DRIVER_USAGE) }
+            i = next_i; machine = val; continue
+        }
+        if arg == "--analysis" || starts_with(arg, "--analysis=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--analysis")
+            if !ok { return driver_write("kova verify: error: missing value for --analysis\n", err, DRIVER_USAGE) }
+            i = next_i; analysis = val; continue
+        }
+        if arg == "--workers" || starts_with(arg, "--workers=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--workers")
+            if !ok { return driver_write("kova verify: error: missing value for --workers\n", err, DRIVER_USAGE) }
+            i = next_i; workers = val; continue
+        }
+        if arg == "--timeout-ms" || starts_with(arg, "--timeout-ms=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--timeout-ms")
+            if !ok { return driver_write("kova verify: error: missing value for --timeout-ms\n", err, DRIVER_USAGE) }
+            let Some(ms) = driver_unsigned(val) else {
+                return driver_write("kova verify: error: invalid --timeout-ms value: " + val + "\n", err, DRIVER_USAGE)
+            }
+            if ms == 0 || ms > 86400000 {
+                return driver_write("kova verify: error: --timeout-ms must be between 1 and 86400000\n", err, DRIVER_USAGE)
+            }
+            i = next_i; timeout_ms = val; timeout_budget_ms = builtin.lossy_to[i64](ms); continue
+        }
+        if arg == "--cancel-file" || starts_with(arg, "--cancel-file=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--cancel-file")
+            if !ok { return driver_write("kova verify: error: missing value for --cancel-file\n", err, DRIVER_USAGE) }
+            i = next_i; cancel_file = val; continue
+        }
+        if arg == "--target" || starts_with(arg, "--target=") {
+            let (ok, val, next_i) = verify_reconcile_parse_opt_val(argv, i, arg, "--target")
+            if !ok { return driver_write("kova verify: error: missing value for --target\n", err, DRIVER_USAGE) }
+            i = next_i; target_triple = val; continue
+        }
+        if starts_with(arg, "-") {
+            return driver_write("kova verify: error: unknown option `" + arg + "` for --backend=tlc\n", err, DRIVER_USAGE)
+        }
+        if target != "" {
+            return driver_write("kova verify: error: expected a single target for --backend=tlc\n", err, DRIVER_USAGE)
+        }
+        target = arg
+    }
+    if target == "" { target = "verify" }
+
+    let mut model_input = target
+    let mut publish_smir = false
+    let mut tmp_smir_path = ""
+    defer {
+        if tmp_smir_path != "" {
+            let _removed = unsafe { keel_remove_file(tmp_smir_path) }
+        }
+    }
+    if ends_with(target, ".kova") {
+        let smir_json = verify_extract_smir_from_file(target, compiler_exe, target_triple, machine) catch sm_err {
+            return driver_write("kova verify: error: " + sm_err + "\n", err, DRIVER_USAGE)
+        }
+        let tmp_root = env_get("TMPDIR") ?? { env_get("TEMP") ?? { env_get("TMP") ?? { "/tmp" } } }
+        let unique_name = "kova_verify_smir_" + fmt_i64(current_pid()) + "_" + fmt_i64(unix_now_ms()) + ".smir.json"
+        tmp_smir_path = host_path_join(tmp_root, unique_name)
+        driver_tool_write(tmp_smir_path, smir_json) catch werr {
+            tmp_smir_path = ""
+            return driver_write("kova verify: error: failed to write temporary SMIR file: " + werr + "\n", err, DRIVER_USAGE)
+        }
+        model_input = tmp_smir_path
+        publish_smir = true
+    }
+
+    let verifier_exe = driver_verify_find_tlc_bin(compiler_exe) catch find_err {
+        return driver_write("kova verify: " + find_err + "\n", err, 3)
+    }
+    let mut cmd = Cmd.new(verifier_exe) catch {
+        return driver_write("kova verify: error: cannot start `" + verifier_exe + "`\n", err, 3)
+    }
+    cmd.push_arg("check")
+    cmd.push_arg(model_input)
+    cmd.push_arg("--out")
+    cmd.push_arg(out_dir)
+    if emit_only { cmd.push_arg("--emit-only") }
+    if publish_smir { cmd.push_arg("--publish-smir") }
+    if machine != "" {
+        cmd.push_arg("--machine")
+        cmd.push_arg(machine)
+    }
+    if analysis != "" {
+        cmd.push_arg("--analysis")
+        cmd.push_arg(analysis)
+    }
+    if sut_map != "" {
+        cmd.push_arg("--sut-map")
+        cmd.push_arg(sut_map)
+    }
+    if emit_sim_repro != "" {
+        cmd.push_arg("--emit-sim-repro")
+        cmd.push_arg(emit_sim_repro)
+        if ends_with(target, ".kova") {
+            cmd.push_arg("--protect-path")
+            cmd.push_arg(target)
+        }
+    }
+    if workers != "" {
+        cmd.push_arg("--workers")
+        cmd.push_arg(workers)
+    }
+    if timeout_ms != "" {
+        cmd.push_arg("--timeout-ms")
+        cmd.push_arg(timeout_ms)
+    }
+    if cancel_file != "" {
+        cmd.push_arg("--cancel-file")
+        cmd.push_arg(cancel_file)
+    }
+    cmd.set_timeout(Duration.from_millis(timeout_budget_ms + 30000))
+    cmd.set_max_output_bytes(16777216)
+    let response = (move cmd).output() catch {
+        return driver_write("kova verify: error: failed to execute kova-verify\n", err, 3)
+    }
+    let stdout_s = response.stdout_str() catch { "" }
+    let stderr_s = response.stderr_str() catch { "" }
+    if stderr_s != "" {
+        let _ = err(stderr_s)
+    }
+    if response.timed_out || response.signaled {
+        return driver_write("kova verify: error: kova-verify timed out or terminated by signal\n", err, 3)
+    }
+    return driver_write(stdout_s, out, response.exit_code)
+}
+
 pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
                          out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     if argv.len() >= 3 && argv.index_get(2) == "reconcile" {
         return driver_verify_reconcile_cli(argv, out, err)
     }
+    let mut backend_index: i64 = 2
+    while backend_index < argv.len() {
+        let arg = argv.index_get(backend_index)
+        if arg == "--backend=z3-bmc" {
+            return driver_verify_bmc(argv, compiler_exe, out, err)
+        }
+        if arg == "--backend=tlc" || (arg == "--backend" && backend_index + 1 < argv.len() && argv.index_get(backend_index + 1) == "tlc") {
+            return driver_verify_tlc(argv, compiler_exe, out, err)
+        }
+        backend_index += 1
+    }
     let revoked = DomainVec[String].new()
-    defer revoked.destroy()
     let mut opts = VerifyOptions {
         revoked_rules: revoked,
         json_output: false,
@@ -2136,10 +3255,9 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         unroll_bound: 8,
         emit_only: false,
         replay_counterexamples: false,
-        assertion_profile: "default",
+        assertion_profile: "default"
     }
     let inputs = DomainVec[String].with_capacity(4)
-    defer inputs.destroy()
 
     let mut framework_path = ""
     let mut framework_gate = false
@@ -2149,6 +3267,7 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     while i < argv.len() {
         let arg = argv.index_get(i)
         i += 1
+        if arg == "--all-concrete" { opts.all_concrete = true; continue }
         if arg == "--framework-gate" { framework_gate = true; continue }
         if arg == "--framework-evidence" {
             if i >= argv.len() || framework_path != "" { return driver_write(driver_verify_usage(), err, DRIVER_USAGE) }
@@ -2196,8 +3315,38 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
             opts.emit_only = true
             continue
         }
+        if arg == "--emit-repro" || starts_with(arg, "--emit-repro=") {
+            let dir = if arg == "--emit-repro" {
+                if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                    return driver_write("kova verify: missing --emit-repro directory\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                argv.index_get(i - 1)
+            } else { byte_slice(arg, 13, arg.len()) }
+            if dir == "" { return driver_write("kova verify: missing --emit-repro directory\n", err, DRIVER_USAGE) }
+            opts.emit_repro_dir = dir
+            opts.replay_counterexamples = true
+            continue
+        }
         if arg == "--replay-counterexamples" {
             opts.replay_counterexamples = true
+            continue
+        }
+        if arg == "--target" || starts_with(arg, "--target=") {
+            let val = if arg == "--target" {
+                if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                    return driver_write("kova verify: error: missing target triple for --target\n", err, DRIVER_USAGE)
+                }
+                let v = argv.index_get(i)
+                i += 1
+                v
+            } else {
+                byte_slice(arg, 9, byte_len(arg))
+            }
+            if val == "" {
+                return driver_write("kova verify: error: missing target triple for --target\n", err, DRIVER_USAGE)
+            }
+            opts.target_triple = val
             continue
         }
         if arg == "--emit-g1-facts" || starts_with(arg, "--emit-g1-facts=") {
@@ -2571,33 +3720,35 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         return driver_write("kova verify: error: " + msg + "\n", err, DRIVER_USAGE)
     }
     defer driver_sources_destroy(sources)
+    let rule_status = verify_enforce_project_rules(sources.files, compiler_exe, out, err)
+    if rule_status != DRIVER_SUCCESS { return rule_status }
 
     let mut report = VerifyReport.new()
     defer report.destroy()
+    report.compiler_digest = hfc_file_digest_cached(compiler_exe, "") catch { "" }
+    if !opts.emit_only && opts.check_receipt_path == "" && report.compiler_digest != "" {
+        report.cache_root = proof_cache_root(true)
+    }
+    let mut facts = VerifiedFactTable.new()
     let wave_a_obligations = DomainVec[G2Obligation].with_capacity(16)
-    defer wave_a_obligations.destroy()
     let mut wi: i64 = 0
     while wi < sources.files.len() {
         let wave_path = sources.files.index_get(wi)
         wi += 1
         let wave_source = driver_tool_read(wave_path) catch { continue }
-        let wave_scan = g2_scan_source(wave_source)
-        report.g2_obligations_count += wave_scan.obligations.len()
-        report.g2_obligations_proven += wave_scan.proven_count
-        report.g2_obligations_violated += wave_scan.violated_count
-        let mut oi: i64 = 0
-        while oi < wave_scan.obligations.len() {
-            wave_a_obligations.push(wave_scan.obligations.index_get(oi))
-            oi += 1
-        }
-        wave_scan.obligations.destroy()
+        verify_scan_g2(wave_source, wave_a_obligations)
+    }
+    report.g2_obligations_count = wave_a_obligations.len()
+    for item in wave_a_obligations {
+        if item.status == "proven" { report.g2_obligations_proven += 1 }
+        if item.status == "violated" { report.g2_obligations_violated += 1 }
     }
     report.g2_obligations_digest = g2_obligations_digest(wave_a_obligations)
     let mut si: i64 = 0
     while si < sources.files.len() {
         let fpath = sources.files.index_get(si)
         si += 1
-        report = verify_compile_and_run_file(fpath, compiler_exe, opts, report)
+        report = verify_compile_and_run_file(fpath, compiler_exe, opts, framework_gate || framework_path != "", mut facts, report)
         if report.error_message != "" { break }
     }
 
@@ -2607,7 +3758,24 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     }
 
     if opts.replay_counterexamples && report.error_message == "" && report.goals_failed > 0 {
-        report = verify_run_counterexample_replays(compiler_exe, report)
+        if opts.emit_repro_dir != "" && !hps_create_directory(opts.emit_repro_dir) {
+            return driver_write("kova verify: cannot create --emit-repro directory\n", err, DRIVER_USAGE)
+        }
+        report = verify_run_counterexample_replays(compiler_exe, opts.emit_repro_dir, opts.target_triple, report)
+        if opts.emit_repro_dir != "" {
+            for i in 0..report.results.len() {
+                let mut result = report.results.index_get(i)
+                if result.repro_site.id == "" { continue }
+                let reason = if result.replay.status == "replay_error" { "compilation or replay unavailable" }
+                    else { result.replay.detail }
+                result.repro = emit_repro(opts.emit_repro_dir, result.repro_site, result.regression_source,
+                    result.exact_replay, result.fn_name, result.goal_name, result.kind, result.line, result.col,
+                    result.counterexample, reason) catch msg {
+                    return driver_write("kova verify: " + msg + "\n", err, DRIVER_USAGE)
+                }
+                report.results.index_set(i, result)
+            }
+        }
     }
     if framework_path != "" {
         let raw = driver_tool_read(framework_path) catch {
@@ -2618,8 +3786,11 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         }
         let mut matches = 0
         for target in report.targets { if target.fn_name == f.target { matches += 1 } }
-        let fresh = report.target_files.len() == 1 && report.source_file_digests.len() == 1 &&
-            report.source_file_digests.index_get(0) == report.target_files.index_get(0) + "=" + f.source_digest
+        let mut fresh = false
+        if report.target_files.len() == 1 {
+            let target_src = driver_tool_read(report.target_files.index_get(0)) catch { "" }
+            fresh = target_src != "" && sha256_hex(target_src) == f.source_digest
+        }
         f.state = adjudicate_tripartite(f, matches == 1, fresh, verify_is_rule_revoked(f.rule_version, revoked))
         report.framework = f
         report.cert_entries.push("framework=" + sha256_hex(raw))
@@ -2644,15 +3815,23 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
             let _ = hps_create_directory(rparent)
         }
         let receipt_json = verify_format_receipt_json(report)
-        driver_tool_write(opts.emit_receipt_path, receipt_json) catch werr {
+        if !opts.emit_only && opts.check_receipt_path == "" && !report.is_stale &&
+           !store_receipt_operations(proof_store_root(true), receipt_json, verify_format_facts_json(report)) {
             report.exit_code = VERIFY_EXIT_USAGE
             report.receipt_fresh = false
-            report.is_stale = false
-            report.error_message = "failed to write --emit-receipt file `" + opts.emit_receipt_path + "`: " + werr
+            report.error_message = "failed to persist compiler-owned receipt operation records"
+        }
+        if report.error_message == "" {
+            driver_tool_write(opts.emit_receipt_path, receipt_json) catch werr {
+                report.exit_code = VERIFY_EXIT_USAGE
+                report.receipt_fresh = false
+                report.is_stale = false
+                report.error_message = "failed to write --emit-receipt file `" + opts.emit_receipt_path + "`: " + werr
+            }
         }
     }
 
-    if opts.emit_facts_path != "" && report.error_message == "" {
+    if opts.emit_facts_path != "" && report.error_message == "" && !report.is_stale {
         let parent = host_path_dirname(opts.emit_facts_path)
         if parent != "" && parent != "." {
             let _ = hps_create_directory(parent)

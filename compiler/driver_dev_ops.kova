@@ -5,14 +5,14 @@ package kova_stage1
 import runtime_abi
 import build_cas.{build_cas_resolve_root}
 import build_dag.{build_less}
-import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write, driver_unsigned}
-import driver_test_discover.{driver_test_discover_cli}
-import host_platform.{host_os, host_arch, host_file_stamp, host_executable_suffix, hps_absolute, hps_create_directory, hps_real, hps_regular, driver_tool_read}
+import driver_cli.{DRIVER_SUCCESS, DRIVER_FAILURE, DRIVER_USAGE, driver_write, driver_i64_range, driver_positive_i64_bounded}
+import driver.driver_test_discover.{driver_test_discover_cli}
+import host_platform.{HostDir, HostFile, host_os, host_arch, host_file_stamp, host_executable_suffix, hps_absolute, hps_create_directory, hps_real, hps_regular, driver_tool_read}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
 import std.process.{Cmd, env_get}
-import std.text.{contains, copy_string, ends_with, find_byte_offset, parse_i64, starts_with, trim}
+import std.text.{contains, copy_string, ends_with, find_byte_offset, parse_i64, replace_all, starts_with, to_lower, trim}
 import std.time.{Duration}
 
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
@@ -61,10 +61,7 @@ fn dev_ops_global_cas_dir(explicit_cache_dir: String) -> String {
 }
 
 fn dev_ops_is_dir(path: String) -> bool {
-    let fs = unsafe { keel_fs_os_open(path) }
-    if fs == 0 { return false }
-    unsafe { keel_fs_os_destroy(fs) }
-    return true
+    return HostFile.exists(path)
 }
 
 fn dev_ops_strip_trailing_sep(path: String) -> String {
@@ -77,10 +74,10 @@ fn dev_ops_strip_trailing_sep(path: String) -> String {
 
 fn dev_ops_list_names(path: String) -> Result[Vec[String], String] {
     let mut names = Vec[String].new()
-    let directory = unsafe { keel_rt_host_dir_open(path) }
-    if directory == 0 { return Err("cannot enumerate " + path) }
-    defer { unsafe { keel_rt_host_dir_close(directory) } }
+    let Some(dir_handle) = HostDir.open(path) else { return Err("cannot enumerate " + path) }
+    let directory = dir_handle.raw_handle()
     let mut result = Bytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    defer result.drop()
     let kind = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
     while true {
         let name = unsafe { keel_rt_host_dir_next(directory, kind) }
@@ -93,23 +90,57 @@ fn dev_ops_list_names(path: String) -> Result[Vec[String], String] {
     return Ok(move names)
 }
 
+fn dev_ops_is_ascii_alpha(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn dev_ops_norm_path_for_os(path: String, windows: bool) -> String {
+    let p = if windows { replace_all(path, "\\", "/") } else { path }
+    return dev_ops_strip_trailing_sep(p)
+}
+
+fn dev_ops_norm_path(path: String) -> String {
+    return dev_ops_norm_path_for_os(path, host_os() == "windows")
+}
+
+pub fn dev_ops_same_path_for_os(a: String, b: String, windows: bool) -> bool {
+    let na = dev_ops_norm_path_for_os(a, windows)
+    let nb = dev_ops_norm_path_for_os(b, windows)
+    if windows { return to_lower(na) == to_lower(nb) }
+    return na == nb
+}
+
+fn dev_ops_same_path(a: String, b: String) -> bool {
+    return dev_ops_same_path_for_os(a, b, host_os() == "windows")
+}
+
 fn dev_ops_is_symlink(path: String) -> bool {
     let clean = dev_ops_strip_trailing_sep(path)
-    if clean == "" || clean == "/" { return false }
+    if dev_ops_is_root_path(clean) { return false }
     let mut status = Bytes.try_with_capacity(4) catch { return false }
+    defer status.drop()
     let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
     unsafe { *is_link = 0 }
     let _ = unsafe { keel_rt_host_resolve_leaf(clean, is_link) }
     return unsafe { *is_link } != 0
 }
 
-fn dev_ops_is_root_path(path: String) -> bool {
+pub fn dev_ops_is_root_path(path: String) -> bool {
     let clean = dev_ops_strip_trailing_sep(path)
     if clean == "" || clean == "/" || clean == "\\" { return true }
     if host_path_dirname(clean) == clean { return true }
+    let n = str_len(clean)
     // Windows drive root like "C:" or "C:/" or "C:\"
-    if str_len(clean) == 2 && str_slice(clean, 1, 2) == ":" { return true }
-    if str_len(clean) == 3 && str_slice(clean, 1, 2) == ":" && (ends_with(clean, "/") || ends_with(clean, "\\")) { return true }
+    if n == 2 && dev_ops_is_ascii_alpha(str_at(clean, 0)) && str_at(clean, 1) == 58 { return true }
+    if n == 3 && dev_ops_is_ascii_alpha(str_at(clean, 0)) && str_at(clean, 1) == 58 &&
+       (str_at(clean, 2) == 47 || str_at(clean, 2) == 92) { return true }
+    // UNC root like "//server", "//server/share", or "\\server\share"
+    let norm = replace_all(clean, "\\", "/")
+    if starts_with(norm, "//") {
+        if find_byte_offset(norm, "/", 2).is_none() || path_unc_share_end(norm) == str_len(norm) {
+            return true
+        }
+    }
     return false
 }
 
@@ -287,10 +318,10 @@ fn dev_ops_cache_gc(argv: []String, compiler: String, out: fn(String) -> bool, e
             }
             if name == "--cache-dir" { cache_dir = val }
             else if name == "--max-mib" {
-                let Some(n) = driver_unsigned(val) else {
+                let Some(n) = driver_i64_range(val, 0, 8796093022207) else {
                     return driver_write("kova dev cache-gc: invalid --max-mib value\n", err, DRIVER_USAGE)
                 }
-                max_mib = builtin.lossy_to[i64](n)
+                max_mib = n
             }
             continue
         }
@@ -384,6 +415,7 @@ struct DevOpsSlotEntry {
 }
 
 fn dev_ops_prune_layer(cache_dir: String, layer: String, keep: i64) -> i64 {
+    if keep < 0 { return 0 }
     let dir = host_path_join(cache_dir, layer)
     if !dev_ops_is_dir(dir) { return 0 }
     let names = dev_ops_list_names(dir) catch { return 0 }
@@ -425,11 +457,10 @@ fn dev_ops_clean(argv: []String, out: fn(String) -> bool, err: fn(String) -> boo
             }
             if name == "--cache-dir" { cache_dir = val }
             else if name == "--keep" {
-                let Some(n) = driver_unsigned(val) else {
+                let Some(n) = driver_positive_i64_bounded(val, 9223372036854775807) else {
                     return driver_write("kova dev clean: invalid --keep value\n", err, DRIVER_USAGE)
                 }
-                if n < 1 { return driver_write("kova dev clean: --keep must be at least 1\n", err, DRIVER_USAGE) }
-                keep = builtin.lossy_to[i64](n)
+                keep = n
             }
             continue
         }
@@ -441,7 +472,8 @@ fn dev_ops_clean(argv: []String, out: fn(String) -> bool, err: fn(String) -> boo
         let real_cache = hps_real(eff_cache)
         let real_home = if home != "" { hps_real(home) } else { "" }
         if dev_ops_is_root_path(eff_cache) || (real_cache != "" && dev_ops_is_root_path(real_cache)) ||
-           (home != "" && (eff_cache == home || (real_home != "" && real_cache == real_home))) {
+           (home != "" && (dev_ops_same_path(eff_cache, home) ||
+            (real_home != "" && real_cache != "" && dev_ops_same_path(real_cache, real_home)))) {
             return driver_write("kova dev clean: refusing to remove " + eff_cache + "\n", err, DRIVER_FAILURE)
         }
         let ok = dev_ops_remove_tree(eff_cache)
@@ -563,13 +595,15 @@ fn dev_ops_test(argv: []String, compiler: String, out: fn(String) -> bool, err: 
                 suite = val
             } else if name == "--filter" { filter_glob = val }
             else if name == "--parallel" {
-                let Some(n) = driver_unsigned(val) else { return driver_write("kova dev test: invalid --parallel\n", err, DRIVER_USAGE) }
-                if n < 1 { return driver_write("kova dev test: --parallel must be >= 1\n", err, DRIVER_USAGE) }
-                parallel = builtin.lossy_to[i64](n)
+                let Some(n) = driver_positive_i64_bounded(val, 9223372036854775807) else {
+                    return driver_write("kova dev test: invalid --parallel\n", err, DRIVER_USAGE)
+                }
+                parallel = n
             } else if name == "--timeout" {
-                let Some(n) = driver_unsigned(val) else { return driver_write("kova dev test: invalid --timeout\n", err, DRIVER_USAGE) }
-                if n < 1 { return driver_write("kova dev test: --timeout must be >= 1\n", err, DRIVER_USAGE) }
-                timeout = builtin.lossy_to[i64](n)
+                let Some(n) = driver_positive_i64_bounded(val, 9223372036854775807) else {
+                    return driver_write("kova dev test: invalid --timeout\n", err, DRIVER_USAGE)
+                }
+                timeout = n
             }
             continue
         }

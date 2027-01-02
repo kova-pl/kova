@@ -1,0 +1,40 @@
+package tests.verify.perf4_daemon_cgu.daemon
+
+import stage1.driver_daemon_query.{daemon_query_state_new, daemon_query_state_destroy, daemon_query_check_entry}
+import stage1.daemon_protocol.{daemon_query_check_response_destroy}
+import stage1.runtime_abi.{keel_argv}
+import std.mem.{ArenaMgr}
+
+fn exercise(root: String) {
+    let arena = ArenaMgr.unbounded()
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut state = daemon_query_state_new("")
+        defer daemon_query_state_destroy(state)
+        let cold = daemon_query_check_entry(arena, state, "", root, "app.kova", "", "")
+        defer daemon_query_check_response_destroy(cold)
+        assert_msg(cold.ok, cold.error)
+        assert(state.workers_used == 4)
+        assert(cold.total_errors == 0 && cold.recomputed_pkgs >= 5)
+        let warm = daemon_query_check_entry(arena, state, "", root, "app.kova", "", "")
+        defer daemon_query_check_response_destroy(warm)
+        assert(warm.ok && warm.recomputed_pkgs == 0 && warm.total_errors == 0)
+        let bad = daemon_query_check_entry(arena, state, "", root, "bad.kova", "", "")
+        defer daemon_query_check_response_destroy(bad)
+        assert(bad.ok && bad.diagnostics.len() >= 4)
+        for i in 0..8 {
+            let again = daemon_query_check_entry(arena, state, "", root, "bad.kova", "", "")
+            defer daemon_query_check_response_destroy(again)
+            assert(again.ok && again.diagnostics.len() == bad.diagnostics.len())
+            for j in 0..bad.diagnostics.len() {
+                assert(again.diagnostics.index_get(j) == bad.diagnostics.index_get(j))
+            }
+        }
+    }
+}
+
+fn main() -> i64 {
+    let root = unsafe { keel_argv(1) }
+    for i in 0..8 { exercise(root) }
+    return 0
+}

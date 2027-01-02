@@ -335,11 +335,41 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
         cls.z3 = find_z3_bin()
         cls.corpus = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
         cls.base_ledger = json.loads(BASE_LEDGER_PATH.read_text(encoding="utf-8"))
+        cls._verify_cache_tmp = tempfile.TemporaryDirectory(prefix="kova-kov1906-cache-")
+        cls.verify_cache_dir = Path(cls._verify_cache_tmp.name)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._verify_cache_tmp.cleanup()
+
+    def with_revocation_keys(self, ledger: dict) -> dict:
+        """Attach deterministic FV-S5 vc_key/site_key digests on a test-local ledger copy."""
+        doc = json.loads(json.dumps(ledger))
+        for fact in doc.get("facts", []):
+            fid = str(fact.get("fact_id", "unknown"))
+            items = fact.get("pco_facts") or []
+            if not items:
+                items = [{
+                    "fact": "proved_fact",
+                    "vc_goal": str(fact.get("goal", fid)),
+                    "file": str(fact.get("file", "test.kova")),
+                    "line": int(fact.get("line", 1)),
+                    "col": int(fact.get("col", 1)),
+                    "expr_fingerprint": hashlib.sha256(fid.encode()).hexdigest()[:16],
+                }]
+            for idx, item in enumerate(items):
+                if not item.get("vc_key"):
+                    item["vc_key"] = hashlib.sha256(f"vc:{fid}:{idx}".encode()).hexdigest()
+                if not item.get("site_key"):
+                    item["site_key"] = hashlib.sha256(f"site:{fid}:{idx}".encode()).hexdigest()
+            fact["pco_facts"] = items
+        return doc
 
     def run_kova(self, args: list[str]) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["KOVA_SOURCE_ROOT"] = str(ROOT)
         env["KOVA_STD_DIR"] = str(ROOT / "std")
+        env.setdefault("KOVA_VERIFY_CACHE_DIR", str(self.verify_cache_dir))
         return subprocess.run(
             [str(self.kova), *args],
             cwd=ROOT,
@@ -446,17 +476,30 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                 witness=witness_obj,
             )
             obs_path = self.write_json(td, "obs_conflict.json", obs_doc)
+            rev_ledger = self.write_json(td, "base_ledger_rev.json", self.with_revocation_keys(self.base_ledger))
             out_ledger = td / "quarantined_ledger.json"
             eff_facts = td / "effective_facts.json"
 
-            # JSON format
+            # FV-S7: --emit-effective-facts must fail closed without --evidence-graph
+            missing_graph = self.run_kova([
+                "verify", "reconcile",
+                "--ledger", str(rev_ledger),
+                "--obs", str(obs_path),
+                "--kobs", str(kobs_file),
+                "--emit-effective-facts", str(eff_facts),
+                "--json",
+            ])
+            self.assertEqual(missing_graph.returncode, 2, missing_graph.stderr)
+            self.assertIn("requires --evidence-graph", missing_graph.stderr)
+            self.assertFalse(eff_facts.exists())
+
+            # JSON format (persists FV-S5 revocations into proof store)
             res = self.run_kova([
                 "verify", "reconcile",
-                "--ledger", str(BASE_LEDGER_PATH),
+                "--ledger", str(rev_ledger),
                 "--obs", str(obs_path),
                 "--kobs", str(kobs_file),
                 "--out-ledger", str(out_ledger),
-                "--emit-effective-facts", str(eff_facts),
                 "--json",
             ])
             self.assertEqual(res.returncode, scenario["expected_exit_code"], f"stdout={res.stdout}\nstderr={res.stderr}")
@@ -520,16 +563,26 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             self.assertEqual(pw["wait_gen"], 7)
             self.assertEqual(pw["raw_witness_sha256"], dec["witness_sha256"])
 
-            # Verify effective Mode-A facts stripped ALL quarantined facts while keeping unrelated facts intact!
+            # FV-S7: with an unrelated evidence graph, unauthenticated ledger facts are not emitted.
+            tlc_graph = ROOT / "tests/verify/fv053/s7/tlc_graph.json"
+            r_eff = self.run_kova([
+                "verify", "reconcile",
+                "--ledger", str(rev_ledger),
+                "--obs", str(obs_path),
+                "--kobs", str(kobs_file),
+                "--evidence-graph", str(tlc_graph),
+                "--emit-effective-facts", str(eff_facts),
+                "--json",
+            ])
+            self.assertEqual(r_eff.returncode, 12, r_eff.stderr)
             eff_doc = json.loads(eff_facts.read_text(encoding="utf-8"))
             self.assertEqual(eff_doc["schema"], "kova.verify.facts.v1")
             self.assertTrue(eff_doc["mode_a_only"])
-            eff_fns = sorted(fn["function"] for fn in eff_doc["functions"])
-            self.assertEqual(eff_fns, ["billing::calc_tax", "billing::emit_invoice"])
+            self.assertEqual(eff_doc["functions"], [])
 
             # Verify Agent & Text formats match JSON verdicts identically
             r_agent = self.run_kova([
-                "verify", "reconcile", "--ledger", str(BASE_LEDGER_PATH),
+                "verify", "reconcile", "--ledger", str(rev_ledger),
                 "--obs", str(obs_path), "--kobs", str(kobs_file), "--format=agent",
             ])
             self.assertEqual(r_agent.returncode, 12, r_agent.stderr)
@@ -543,7 +596,7 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             self.assertEqual(adoc["preserved_witnesses"], 1)
 
             r_text = self.run_kova([
-                "verify", "reconcile", "--ledger", str(BASE_LEDGER_PATH),
+                "verify", "reconcile", "--ledger", str(rev_ledger),
                 "--obs", str(obs_path), "--kobs", str(kobs_file), "--format=text",
             ])
             self.assertEqual(r_text.returncode, 12, r_text.stderr)
@@ -584,7 +637,7 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                 "generation_entries": [],
                 "spec_inheritance_blocks": [],
             }
-            lp = self.write_json(td, "cyclic_ledger.json", cyclic_ledger)
+            lp = self.write_json(td, "cyclic_ledger.json", self.with_revocation_keys(cyclic_ledger))
             op = self.write_json(
                 td,
                 "obs_a.json",
@@ -845,7 +898,8 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                     witness=make_witness(witness_id="wit-tp-conflict"),
                 ),
             )
-            res_true = self.run_kova(["verify", "reconcile", "--ledger", str(BASE_LEDGER_PATH), "--obs", str(op_true), "--json"])
+            rev_ledger = self.write_json(td, "base_ledger_rev.json", self.with_revocation_keys(self.base_ledger))
+            res_true = self.run_kova(["verify", "reconcile", "--ledger", str(rev_ledger), "--obs", str(op_true), "--json"])
             self.assertEqual(res_true.returncode, 12, res_true.stderr)
             d_true = json.loads(res_true.stdout)
             dec = d_true["decisions"][0]
@@ -966,10 +1020,11 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             obs_path = self.write_json(td, "obs.json", make_obs(witness=witness_obj))
             q_ledger = td / "quarantined.json"
 
+            rev_ledger = self.write_json(td, "base_ledger_rev.json", self.with_revocation_keys(self.base_ledger))
             # Step 1: Trigger same-build quarantine
             r1 = self.run_kova([
                 "verify", "reconcile",
-                "--ledger", str(BASE_LEDGER_PATH),
+                "--ledger", str(rev_ledger),
                 "--obs", str(obs_path),
                 "--out-ledger", str(q_ledger),
                 "--json",
@@ -1289,15 +1344,13 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             src = td / "ledger_kernel.kova"
             src.write_text(
                 "package ledger_kernel\n\n"
-                "@requires(x >= 0 && x <= 100)\n"
-                "@ensures(res => res >= 0 && res <= 100)\n"
+                "@ensures(result == 0)\n"
                 "pub fn safe_clamp(x: i64) -> i64 {\n"
-                "    return x\n"
+                "    return x - x\n"
                 "}\n\n"
-                "@requires(y >= 0 && y <= 1000)\n"
-                "@ensures(res => res == y + y)\n"
+                "@ensures(result == 0)\n"
                 "pub fn safe_double(y: i64) -> i64 {\n"
-                "    return y + y\n"
+                "    return y - y\n"
                 "}\n",
                 encoding="utf-8",
             )
@@ -1344,7 +1397,8 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             ledger_q = td / "real_quarantined_ledger.json"
             eff_q = td / "real_effective_facts.json"
 
-            rec_q = self.run_kova([
+            # FV-S7: --emit-effective-facts requires --evidence-graph
+            missing_g = self.run_kova([
                 "verify", "reconcile",
                 "--receipt", str(r1_path),
                 "--facts", str(f1_path),
@@ -1357,12 +1411,31 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                 "--emit-effective-facts", str(eff_q),
                 "--json",
             ])
+            self.assertEqual(missing_g.returncode, 2, missing_g.stderr)
+            self.assertIn("requires --evidence-graph", missing_g.stderr)
+            self.assertFalse(eff_q.exists())
+
+            rec_q = self.run_kova([
+                "verify", "reconcile",
+                "--receipt", str(r1_path),
+                "--facts", str(f1_path),
+                "--build-id", BUILD_ID_A_HEX,
+                "--build-generation", "gen-1",
+                "--spec-version", "spec-v1",
+                "--obs", str(obs_violation),
+                "--kobs", str(kobs_a),
+                "--out-ledger", str(ledger_q),
+                "--json",
+            ])
             self.assertEqual(rec_q.returncode, 12, f"stdout={rec_q.stdout}\nstderr={rec_q.stderr}")
             q_doc = json.loads(rec_q.stdout)
             self.assertEqual(q_doc["verdict"], "QUARANTINED")
-            qfmap = self.fact_map(q_doc)
-            self.assertEqual(qfmap["fn:safe_clamp"]["status"], "quarantined_direct")
-            self.assertEqual(qfmap["fn:safe_double"]["status"], "active")
+            safe_clamp_facts = [f for f in q_doc["facts"] if f.get("function") == "safe_clamp"]
+            self.assertEqual(len(safe_clamp_facts), 1)
+            self.assertEqual(safe_clamp_facts[0]["status"], "quarantined_direct")
+            safe_double_facts = [f for f in q_doc["facts"] if f.get("function") == "safe_double"]
+            self.assertEqual(len(safe_double_facts), 1)
+            self.assertEqual(safe_double_facts[0]["status"], "active")
 
             # Trying to recover with the OLD real receipt r1.json on same build_id -> REJECTED!
             bad_rec = self.run_kova([
@@ -1390,17 +1463,15 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             # Now apply a real post-fix edit to safe_clamp and re-run REAL `kova verify --solver z3`!
             src.write_text(
                 "package ledger_kernel\n\n"
-                "@requires(x >= 0 && x <= 100)\n"
-                "@ensures(res => res >= 0 && res <= 100)\n"
+                "@ensures(result == 0)\n"
                 "pub fn safe_clamp(x: i64) -> i64 {\n"
-                "    if x > 100 { return 100 }\n"
+                "    if x > 100 { return 0 }\n"
                 "    if x < 0 { return 0 }\n"
-                "    return x\n"
+                "    return x - x\n"
                 "}\n\n"
-                "@requires(y >= 0 && y <= 1000)\n"
-                "@ensures(res => res == y + y)\n"
+                "@ensures(result == 0)\n"
                 "pub fn safe_double(y: i64) -> i64 {\n"
-                "    return y + y\n"
+                "    return y - y\n"
                 "}\n",
                 encoding="utf-8",
             )
@@ -1428,9 +1499,10 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             g_doc = json.loads(good_rec.stdout)
             self.assertEqual(g_doc["verdict"], "RECOVERED")
             self.assertEqual(g_doc["summary"]["quarantined_total"], 0)
-            gfmap = self.fact_map(g_doc)
-            self.assertEqual(gfmap["fn:safe_clamp"]["status"], "active")
-            self.assertEqual(gfmap["fn:safe_clamp"]["build_id"], BUILD_ID_B_HEX)
+            recovered_clamp = [f for f in g_doc["facts"] if f.get("function") == "safe_clamp"]
+            self.assertEqual(len(recovered_clamp), 1)
+            self.assertEqual(recovered_clamp[0]["status"], "active")
+            self.assertEqual(recovered_clamp[0]["build_id"], BUILD_ID_B_HEX)
             # Original witness from build_a.kobs is STILL preserved verbatim!
             self.assertEqual(len(g_doc["preserved_witnesses"]), 1)
             self.assertEqual(g_doc["preserved_witnesses"][0]["witness_id"], "wit-real-clamp-1")
@@ -1547,7 +1619,7 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                 "generation_entries": [],
                 "spec_inheritance_blocks": [],
             }
-            lp_scc = self.write_json(td, "scc_ledger.json", scc_ledger)
+            lp_scc = self.write_json(td, "scc_ledger.json", self.with_revocation_keys(scc_ledger))
             obs_scc = self.write_json(
                 td,
                 "obs_scc.json",

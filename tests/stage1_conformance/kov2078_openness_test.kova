@@ -1,0 +1,70 @@
+package kov2078_openness
+
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_pool.{
+    ExportedType, PkgExports, HIR_TID_I64, HIR_TY_ENUM, HIR_TSEMA_OPEN, HIR_TSEMA_CLOSED,
+    HIR_TSEMA_PRIVATE_CLOSED, hir_openness,
+}
+import stage1.kova_openness_wire.{scan_wire_openness}
+import stage1.storage.map.{DomainMap}
+
+// Full resolution and cache hydration run through test_kov2078_openness.py.
+// Importing the resolver here would link the whole kova_stage1 package.
+@test("type evolution survives export merging and composite refresh")
+fn test_evolution() {
+    let seed = PkgExports.new("seed")
+    defer seed.destroy()
+    let mut state = ExportedType {
+        origin_file: "seed.kova", origin_line: 2, origin_col: 1,
+        pkg_name: "seed", name: "State", kind: HIR_TY_ENUM, cbpir_flags: 0, align: 1,
+        sema_flags: HIR_TSEMA_OPEN, type_param_count: 0, field_start: 0, field_len: 0,
+        variant_start: 0, variant_len: 0, checked_head_start: 0, checked_head_len: 0,
+    }
+    let mut rows = seed.types
+    rows.push(state)
+    let relay = PkgExports.new("relay")
+    defer relay.destroy()
+    relay.merge_from(seed)
+    let imported = relay.types.index_get(0)
+    assert_eq(imported.origin_file, "seed.kova")
+    assert_eq(imported.origin_line, 2)
+    assert_eq(hir_openness(imported.sema_flags), "open")
+    let digest = seed.compute_digest()
+    state.sema_flags = HIR_TSEMA_CLOSED
+    rows.index_set(0, state)
+    assert(seed.compute_digest() != digest)
+    assert_eq(hir_openness(HIR_TSEMA_PRIVATE_CLOSED), "private_closed")
+    assert_eq(hir_openness(0), "")
+
+    let a = TypedHir.new("seed")
+    defer a.destroy()
+    let tid = a.pool.intern_nominal(HIR_TY_ENUM, "seed", "State", 0, 0, 1, imported.sema_flags)
+    let opt = a.pool.intern_opt(tid)
+    let res = a.pool.intern_res(tid, HIR_TID_I64)
+    a.pool.refresh_composite_sema_flags()
+    assert_eq(hir_openness(a.pool.type_row(opt).sema_flags), "builtin_closed")
+    assert_eq(hir_openness(a.pool.type_row(res).sema_flags), "builtin_closed")
+}
+
+fn valid_wire(types: String) -> bool {
+    let names = DomainMap[String, bool].with_capacity(1)
+    defer names.drop()
+    let _ = names.insert("S", true)
+    return scan_wire_openness(names, types, "seed.bmeta").is_ok()
+}
+
+@test("wire contracts cover each public nominal exactly once")
+fn test_wire_names() {
+    let row = "{\"name\":\"S\",\"openness\":\"open\"}"
+    let other = "{\"name\":\"Local\",\"openness\":\"closed\"}"
+    assert(valid_wire("[" + row + "]"))
+    for rows in ["[]", "[" + row + "," + row + "]", "[" + row + "," + other + "]", "[" + other + "]"] {
+        assert(!valid_wire(rows))
+    }
+}
+
+fn main() -> i64 {
+    test_evolution()
+    test_wire_names()
+    return 0
+}

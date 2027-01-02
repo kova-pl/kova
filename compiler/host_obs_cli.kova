@@ -1,6 +1,7 @@
 package kova_stage1
 
 import runtime_abi
+import obs_replay_runner
 import session_config.{compile_session_config_from_env}
 import platform_errno
 import process
@@ -23,6 +24,15 @@ import stage1.kova_obs_profile_sim.{
     cli_profile_to_sim_default_options,
     cli_profile_to_sim_run_json,
 }
+import stage1.diagnostics.incident_bundle.{BundleRedactionPolicy}
+import stage1.diagnostics.replay_capsule.{
+    REPLAY_CAPSULE_SCHEMA_V1, replay_validate_json, replay_field,
+    replay_capsule_status_name,
+    verify_replay_capsule_json,
+}
+import std.crypto.{sha256_hex}
+import std.json.{JsonBuilder, JsonCursor}
+import std.obs.redaction.{RedactionPolicy}
 import kova_obs_symbol_store
 import kova_obs_symbolize
 import host_debug_format
@@ -85,8 +95,9 @@ fn hoc_usage() {
     println("  decode <file.kobs> [--format text|jsonl]")
     println("  decode and inspect accept --card=auto|incident|memory|diff|compile|ui [--format agent|json|text]")
     println("  verify <file.kobs> --symbols <file.kova_sym>")
-    println("  export-profile <file.kobs|file.kova-capsule> [--out <profile.json>] [--build-id <id>] [--platform <os-arch>] [--scenario <file.json>] [--format json|text]")
+    println("  export-profile <file.kobs|file.kbnd|file.kova-capsule> [--worker <id>] [--out <profile.json>] [--build-id <id>] [--platform <os-arch>] [--scenario <file.json>] [--format json|text]")
     println("  profile-diff <baseline.json> <candidate.json> [--enable-baseline-gate | --baseline-gate=on|off] [--allow-cross-build] [--min-samples <n>] [--max-peak-growth-pct <n>] [--max-bucket-shift-pct <n>] [--max-drift-pct <n>] [--format text|json]")
+    println("  replay <file.kova-capsule> [--format text|json|agent] [--json] [--emit-regression <out.kova>] [--fidelity R0..R4] [--adapter <id> --sut-artifact <path> --repeat <n>]")
     println("  profile-to-sim <profile.json> [--diff <diff.json> | --baseline <base.json>] [--envelope <replay_envelope.json>] [--seed <u64>] [--latency-sla-us <n>] [--mem-budget-bytes <n>] [--min-samples <n>] [--host-platform <os-arch>] [--strict] [--format text|json|agent] [--json] [--out <file>]")
     println("  Decode and file cards accept --symbols auto|off|file:<path> and repeatable --symbol-store <dir>")
     println("  incident [--capture <id>]")
@@ -288,12 +299,12 @@ fn hoc_restore_lease(mut client: ObsClient, target: String, path: String, lease:
     return true
 }
 fn hoc_save_slice(mut client: ObsClient, target: String, path: String, mut slice: ObsSlice) -> bool {
-    let state = slice.state.index_get(0); let env = slice.envelope
+    let state = slice.state.as_slice()[0]; let env = slice.envelope
     let mut body = f"{slice.lease}\n{slice.tag}\n{slice.deadline}\n{env.status}\n" + env.coverage + "\n" + env.missing + "\n" + env.breaker +
         f"\n{slice.history_gap}\n{state.offset}\n{state.remaining}\n" + state.cursor + f"\n{slice.edges.len()}\n{slice.entities.len()}\n{slice.correlated.len()}\n"
-    for i in 0..slice.edges.len() { body = body + slice.edges.index_get(i) + "\n" }
-    for i in 0..slice.entities.len() { body = body + slice.entities.index_get(i) + "\n" }
-    for i in 0..slice.correlated.len() { body = body + slice.correlated.index_get(i) + "\n" }
+    for i in 0..slice.edges.len() { body = body + slice.edges.as_slice()[i] + "\n" }
+    for i in 0..slice.entities.len() { body = body + slice.entities.as_slice()[i] + "\n" }
+    for i in 0..slice.correlated.len() { body = body + slice.correlated.as_slice()[i] + "\n" }
     return hoc_checkpoint_write(mut client, target, path, body)
 }
 fn hoc_restore_slice(mut client: ObsClient, target: String, path: String, lease: u64, tag: u64, cursor: String) -> bool {
@@ -420,7 +431,7 @@ fn kova_obs_auto_card(mut events: Vec[KovaObsRecord]) -> String {
         if domain == "compile" { return "compile" }
         if domain == "ui" { ui = true }
         if domain == "memory" { memory = true }
-        if event.kind == KOVA_OBS_LATENCY { latency = true }
+        if kova_obs_poll_completion(event.kind) { latency = true }
         if event.kind == 0x4001 || event.kind == 0x4002 || event.kind == 0x2005 ||
             (event.kind >= 0x1003 && event.kind <= 0x1008) { incident = true }
     }
@@ -464,7 +475,7 @@ fn kova_obs_file(options: KovaObsOptions, symbols: String, stores: []String) -> 
         if event.ticks < end { return Err("unordered .kobs ticks") }
         end = event.ticks
         let kind = event.kind
-        let task = builtin.to[u64](event.task_id)
+        let task = event.task_id64
         if o.command == "compile" || o.command == "ui" {
             slots.push(KovaObsRawEvent { task_id: task, site_id: event.loc_id, kind: kind,
                 arg0: event.arg0, arg1: event.arg1, aux: event.flags })
@@ -483,7 +494,7 @@ fn kova_obs_file(options: KovaObsOptions, symbols: String, stores: []String) -> 
                 kind: if kind == KOVA_OBS_SHRINK { KOVA_OBS_POOL_TRIM } else { kind },
                 arg0: event.arg1, arg1: event.arg0 & 0xffffffff, aux: 0 })
         } else if o.command == "diff" {
-            if kind != KOVA_OBS_LATENCY { continue }
+            if !kova_obs_poll_completion(kind) { continue }
             if numeric <= 4294967295 && builtin.to[u64](event.loc_id) != numeric { continue }
             if seen && site != event.loc_id {
                 if options.operation == "" { continue }
@@ -492,9 +503,8 @@ fn kova_obs_file(options: KovaObsOptions, symbols: String, stores: []String) -> 
             if !seen && o.operation == "" { o.operation = f"{event.loc_id}" }
             site = event.loc_id
             seen = true
-            // POLL_END carries elapsed nanoseconds and a sequence number.
-            slots.push(KovaObsRawEvent { task_id: task, site_id: site, kind: kind,
-                arg0: event.arg0/1000, arg1: 0, aux: 0 })
+            slots.push(KovaObsRawEvent { task_id: task, site_id: site, kind: KOVA_OBS_POLL_DURATION,
+                arg0: event.arg0, arg1: event.arg1, aux: 0 })
         } else if (kind >= 0x1003 && kind <= 0x1008) || kind == 0x4001 || kind == 0x4002 || kind == 0x2005 {
             // Edge arg1 is a generation, never a blocked duration.
             slots.push(KovaObsRawEvent { task_id: task, site_id: event.loc_id, kind: kind,
@@ -582,6 +592,7 @@ fn kova_obs_export_profile_cmd(argv: DomainVec[String]) -> Result[i64, String] {
     let mut build_id = ""
     let mut platform_arg = ""
     let mut scenario_path = ""
+    let mut worker: Option[u64] = None
     let mut format = "json"
     let seen = DomainVec[String].new()
     defer seen.drop()
@@ -601,7 +612,7 @@ fn kova_obs_export_profile_cmd(argv: DomainVec[String]) -> Result[i64, String] {
         }
         let equals = hoc_split(arg, 61)
         let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
-        if key != "--out" && key != "--build-id" && key != "--platform" && key != "--scenario" && key != "--format" {
+        if key != "--worker" && key != "--out" && key != "--build-id" && key != "--platform" && key != "--scenario" && key != "--format" {
             return Err("invalid export-profile option " + key)
         }
         for prior in seen { if prior == key { return Err("duplicate " + key) } }
@@ -614,6 +625,7 @@ fn kova_obs_export_profile_cmd(argv: DomainVec[String]) -> Result[i64, String] {
         if key == "--out" { out_path = value }
         else if key == "--build-id" { build_id = value }
         else if key == "--platform" { platform_arg = value }
+        else if key == "--worker" { worker = Some(hoc_number(value,4294967295)?) }
         else if key == "--scenario" { scenario_path = value }
         else if key == "--format" { format = value }
     }
@@ -634,29 +646,30 @@ fn kova_obs_export_profile_cmd(argv: DomainVec[String]) -> Result[i64, String] {
     defer owner.drop()
     let address = unsafe { builtin.lossy_to[i64](builtin.addr(owner.as_mut_ptr())) }
     let [..data] = buffer_slice[u8](address, owner.len())
-    let is_kobs = data.len() >= 4 && obs_read_le(data, 0, 4) == 0x53424f4b
-    let profile = if is_kobs {
+    let magic = obs_read_le(data, 0, 4)
+    let profile = if magic == 0x53424f4b || magic == 0x444e424b {
         let mut raw_events = Vec[KovaObsRecord].new()
         defer raw_events.drop()
-        let header = kova_obs_decode(data, mut raw_events)?
+        let header = kova_obs_decode_worker(data, worker, mut raw_events)?
         let kobs_hdr = ObsProfileKobsHeader {
             machine: header.identity.machine,
             build_id_kind: header.identity.kind,
             build_id: header.identity.id,
             ticks_per_second: header.ticks_per_second,
             run_id: header.run_id,
-            dropped_events: header.dropped_events,
+            dropped_events: header.dropped_events
         }
         let events = DomainVec[ObsProfileKobsRecord].new()
         defer events.drop()
         for i in 0..raw_events.len() {
             let ev = raw_events.index_get(i)
             events.push(ObsProfileKobsRecord {
-                ticks: ev.ticks, kind: ev.kind, loc_id: ev.loc_id, arg0: ev.arg0, arg1: ev.arg1,
+                ticks: ev.ticks, kind: ev.kind, loc_id: ev.loc_id, arg0: ev.arg0, arg1: ev.arg1
             })
         }
         obs_profile_from_kobs(kobs_hdr, events, build_id, platform_arg, host_os(), host_arch(), scenario)
     } else {
+        if worker.is_some() { return Err("--worker requires a KOBS or KBND recording") }
         let text = driver_tool_read(input_path)?
         obs_profile_from_capsule_json(text, build_id, platform_arg, host_os(), host_arch(), scenario)?
     }
@@ -905,9 +918,9 @@ fn kova_obs_run_diff_pair(raw_base: String, raw_head: String, format: String, to
     } else {
         "off"
     }
-    let base_sym = if sym_mode == "off" { KovaObsLookup { native: None, table: None, owner: None } } else { kova_obs_lookup(base_id, base_path, sym_mode, stores)? }
+    let base_sym = if sym_mode == "off" { KovaObsLookup { base: 0, reason: "debug_info_missing", native: None, table: None, owner: None } } else { kova_obs_lookup(base_id, base_path, sym_mode, stores)? }
     defer kova_obs_close_lookup(base_sym)
-    let head_sym = if sym_mode == "off" { KovaObsLookup { native: None, table: None, owner: None } } else { kova_obs_lookup(head_id, head_path, sym_mode, stores)? }
+    let head_sym = if sym_mode == "off" { KovaObsLookup { base: 0, reason: "debug_info_missing", native: None, table: None, owner: None } } else { kova_obs_lookup(head_id, head_path, sym_mode, stores)? }
     defer kova_obs_close_lookup(head_sym)
 
     let res = kova_obs_render_diff_pair(
@@ -922,6 +935,977 @@ fn kova_obs_run_diff_pair(raw_base: String, raw_head: String, format: String, to
     return Ok(if res.ok { 0 } else { 1 })
 }
 
+const HOC_OBS_FLAG_ATTRS_TRUNCATED: u64 = 32
+
+struct HocReplayEvent {
+    seq: u64,
+    mono_ns: u64,
+    has_mono: bool,
+    kind: String,
+    op: String,
+    site_id: u64,
+    task_id: u64,
+    peer_task_id: u64,
+    domain_id: u64,
+    flags: u64,
+    attrs_truncated: bool,
+    arg0: u64,
+    arg1: u64,
+    value_i64: i64,
+    label: String,
+    detail: String,
+}
+
+fn hoc_replay_strip_json_ws(s: String) -> String {
+    let n = str_len(s)
+    let b = DomainBytes.owned_with_capacity(n) catch { return s }
+    defer b.drop()
+    let mut in_str = false
+    let mut escaped = false
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_at(s, i)
+        if in_str {
+            let _ = b.push_byte(builtin.lossy_to[u8](ch))
+            if escaped { escaped = false }
+            else if ch == 92 { escaped = true }
+            else if ch == 34 { in_str = false }
+        } else if ch == 34 {
+            in_str = true
+            let _ = b.push_byte(34)
+        } else if ch != 32 && ch != 9 && ch != 10 && ch != 13 {
+            let _ = b.push_byte(builtin.lossy_to[u8](ch))
+        }
+        i += 1
+    }
+    return b.to_str_raw() catch { return s }
+}
+
+fn hoc_replay_json_quote_str(s: String) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("k", s)
+    b.end_object()
+    let obj = b.finish()
+    // Strip leading `{"k":` (5 bytes) and trailing `}` (1 byte).
+    return str_slice(obj, 5, str_len(obj) - 1)
+}
+
+fn hoc_replay_canonical_without_digest(raw_text: String) -> Result[String, String] {
+    let cursor = JsonCursor.create(raw_text)
+    cursor.expect_object_start() catch { return Err("invalid capsule JSON: expected object") }
+    let out = DomainBytes.owned_with_capacity(str_len(raw_text)) catch { return Err("out of memory canonicalizing capsule") }
+    defer out.drop()
+    let _ = out.push_byte(123)
+    let mut first = true
+    while true {
+        let fk = cursor.next_object_field() catch { return Err("invalid capsule JSON field") }
+        let Some(k) = fk else { break }
+        let raw_val = cursor.read_raw_value() catch { return Err("invalid capsule JSON value") }
+        if k == "content_digest" || k == "digest" || k == "sha256" || k == "content_sha256" { continue }
+        if !first { let _ = out.push_byte(44) }
+        first = false
+        let _ = out.append_str(hoc_replay_json_quote_str(k))
+        let _ = out.push_byte(58)
+        let _ = out.append_str(hoc_replay_strip_json_ws(raw_val))
+    }
+    cursor.expect_eof() catch { return Err("trailing content in capsule JSON") }
+    let _ = out.push_byte(125)
+    let res = out.to_str_raw() catch { return Err("cannot finalize canonical capsule") }
+    return Ok(res)
+}
+
+fn hoc_replay_hash_str(h_in: u64, s: String) -> u64 {
+    let mut h = h_in
+    let n = str_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        h = (h ^ builtin.lossy_to[u64](str_at(s, i))).wrapping_mul(1099511628211)
+        i += 1
+    }
+    h = (h ^ 255).wrapping_mul(1099511628211)
+    return h
+}
+
+fn hoc_replay_transcript_step(
+    h_in: u64,
+    seq: u64,
+    mono_ns: u64,
+    op: String,
+    label: String,
+    detail: String,
+    arg0: u64,
+    arg1: u64,
+    value_i64: i64,
+) -> u64 {
+    let mut h = h_in
+    h = (h ^ seq).wrapping_mul(1099511628211)
+    h = (h ^ mono_ns).wrapping_mul(1099511628211)
+    h = hoc_replay_hash_str(h, op)
+    h = hoc_replay_hash_str(h, label)
+    h = hoc_replay_hash_str(h, detail)
+    h = (h ^ arg0).wrapping_mul(1099511628211)
+    h = (h ^ arg1).wrapping_mul(1099511628211)
+    h = (h ^ builtin.bitcast[u64](value_i64)).wrapping_mul(1099511628211)
+    return h
+}
+
+fn hoc_replay_hex_digit(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    return -1
+}
+
+fn hoc_replay_is_hex64(s: String) -> bool {
+    if str_len(s) != 64 { return false }
+    let mut i: i64 = 0
+    while i < 64 {
+        if hoc_replay_hex_digit(str_at(s, i)) < 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn hoc_replay_hex_eq(a: String, b: String) -> bool {
+    if str_len(a) != str_len(b) { return false }
+    let mut i: i64 = 0
+    while i < str_len(a) {
+        let da = hoc_replay_hex_digit(str_at(a, i))
+        let db = hoc_replay_hex_digit(str_at(b, i))
+        if da < 0 || db < 0 || da != db { return false }
+        i += 1
+    }
+    return true
+}
+
+fn hoc_replay_seed_from(slice_id: u64, digest: String) -> u64 {
+    let mut h: u64 = 14695981039346656037 ^ slice_id
+    let limit = if str_len(digest) < 16 { str_len(digest) } else { 16 }
+    let mut i: i64 = 0
+    while i < limit {
+        let d = hoc_replay_hex_digit(str_at(digest, i))
+        let byte_v: u64 = if d >= 0 { builtin.lossy_to[u64](d) } else { 0 }
+        h = (h ^ byte_v).wrapping_mul(1099511628211)
+        i += 1
+    }
+    return h
+}
+
+fn hoc_replay_is_valid_kind(kind: String) -> bool {
+    return kind == "SPAN" || kind == "WAIT_WAKE" || kind == "MEM" || kind == "BOUNDARY"
+}
+
+fn hoc_replay_escape_kova_str(s: String) -> String {
+    let mut out = ""
+    let n = str_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_at(s, i)
+        if ch == 34 { out = out + "\\\"" }
+        else if ch == 92 { out = out + "\\\\" }
+        else if ch == 10 { out = out + "\\n" }
+        else if ch == 13 { out = out + "\\r" }
+        else if ch == 9 { out = out + "\\t" }
+        else if ch < 32 || ch == 127 { out = out + "?" }
+        else { out = out + str_slice(s, i, i + 1) }
+        i += 1
+    }
+    return out
+}
+
+fn hoc_replay_emit_causal_regression(
+    file_digest: String,
+    content_digest: String,
+    slice_id: u64,
+    trigger_reason: String,
+    replay_seed: u64,
+    clock_start_ns: u64,
+    clock_end_ns: u64,
+    dropped_events: i64,
+    truncated_records: i64,
+    span_count: i64,
+    wait_count: i64,
+    mem_count: i64,
+    boundary_count: i64,
+    event_count: i64,
+    events: DomainVec[HocReplayEvent],
+) -> String {
+    let safe_reason = hoc_replay_escape_kova_str(trigger_reason)
+    let safe_file_digest = hoc_replay_escape_kova_str(file_digest)
+    let safe_content_digest = hoc_replay_escape_kova_str(content_digest)
+    let artifact_kind = if boundary_count > 0 { "boundary_transcript_check" } else { "metadata_check_only" }
+    let mut expected_transcript: u64 = 14695981039346656037 ^ replay_seed
+    let mut bi_calc: i64 = 0
+    while bi_calc < events.len() {
+        let ev = events.index_get(bi_calc)
+        if ev.kind == "BOUNDARY" {
+            expected_transcript = hoc_replay_transcript_step(
+                expected_transcript, ev.seq, ev.mono_ns, ev.op, ev.label, ev.detail,
+                ev.arg0, ev.arg1, ev.value_i64
+            )
+        }
+        bi_calc += 1
+    }
+    let mut out = "// Generated by `kova obs replay --emit-regression` (RFC-0031 Phase 3 transcript check)\n"
+    out = out + "import std.text.{byte_at, byte_len}\n\n"
+    out = out + f"pub const REPLAY_ARTIFACT_KIND: String = \"{artifact_kind}\"\n"
+    out = out + "pub const CAPSULE_SCHEMA: String = \"kova.causal-slice/1\"\n"
+    out = out + f"pub const CAPSULE_FILE_SHA256: String = \"{safe_file_digest}\"\n"
+    out = out + f"pub const CAPSULE_CONTENT_SHA256: String = \"{safe_content_digest}\"\n"
+    out = out + f"pub const SLICE_ID: u64 = {slice_id}\n"
+    out = out + f"pub const REPLAY_SEED: u64 = {replay_seed}\n"
+    out = out + f"pub const TRIGGER_REASON: String = \"{safe_reason}\"\n"
+    out = out + f"pub const CLOCK_START_NS: u64 = {clock_start_ns}\n"
+    out = out + f"pub const CLOCK_END_NS: u64 = {clock_end_ns}\n"
+    out = out + f"pub const DROPPED_EVENTS: i64 = {dropped_events}\n"
+    out = out + f"pub const TRUNCATED_RECORDS: i64 = {truncated_records}\n"
+    out = out + f"pub const EXPECTED_EVENTS: i64 = {event_count}\n"
+    out = out + f"pub const EXPECTED_SPANS: i64 = {span_count}\n"
+    out = out + f"pub const EXPECTED_WAITS: i64 = {wait_count}\n"
+    out = out + f"pub const EXPECTED_MEM: i64 = {mem_count}\n"
+    out = out + f"pub const EXPECTED_BOUNDARIES: i64 = {boundary_count}\n"
+    out = out + f"pub const EXPECTED_TRANSCRIPT_HASH: u64 = {expected_transcript}\n"
+    out = out + "pub const EXTERNAL_WRITES_DISABLED: bool = true\n\n"
+    out = out + "struct SimBoundaryEvent {\n"
+    out = out + "    seq: u64,\n    mono_ns: u64,\n    op: String,\n    label: String,\n    detail: String,\n"
+    out = out + "    arg0: u64,\n    arg1: u64,\n    value_i64: i64,\n}\n\n"
+    out = out + "struct SimReplayState {\n"
+    out = out + "    transcript_hash: u64,\n    clock_ns: u64,\n    steps: i64,\n"
+    out = out + "    last_arg0: u64,\n    last_arg1: u64,\n    last_value: i64,\n}\n\n"
+    out = out + "fn hash_str(h_in: u64, s: String) -> u64 {\n"
+    out = out + "    let mut h = h_in\n"
+    out = out + "    let mut i: i64 = 0\n"
+    out = out + "    while i < byte_len(s) {\n"
+    out = out + "        h = (h ^ builtin.lossy_to[u64](byte_at(s, i))).wrapping_mul(1099511628211)\n"
+    out = out + "        i += 1\n"
+    out = out + "    }\n"
+    out = out + "    return (h ^ 255).wrapping_mul(1099511628211)\n"
+    out = out + "}\n\n"
+    out = out + "fn step_boundary(mut st: SimReplayState, ev: SimBoundaryEvent) -> void {\n"
+    out = out + "    assert(ev.mono_ns >= CLOCK_START_NS && ev.mono_ns <= CLOCK_END_NS)\n"
+    out = out + "    let mut h = st.transcript_hash\n"
+    out = out + "    h = (h ^ ev.seq).wrapping_mul(1099511628211)\n"
+    out = out + "    h = (h ^ ev.mono_ns).wrapping_mul(1099511628211)\n"
+    out = out + "    h = hash_str(h, ev.op)\n"
+    out = out + "    h = hash_str(h, ev.label)\n"
+    out = out + "    h = hash_str(h, ev.detail)\n"
+    out = out + "    h = (h ^ ev.arg0).wrapping_mul(1099511628211)\n"
+    out = out + "    h = (h ^ ev.arg1).wrapping_mul(1099511628211)\n"
+    out = out + "    h = (h ^ builtin.bitcast[u64](ev.value_i64)).wrapping_mul(1099511628211)\n"
+    out = out + "    st.transcript_hash = h\n"
+    out = out + "    st.clock_ns = ev.mono_ns\n"
+    out = out + "    st.steps += 1\n"
+    out = out + "    st.last_arg0 = ev.arg0\n"
+    out = out + "    st.last_arg1 = ev.arg1\n"
+    out = out + "    st.last_value = ev.value_i64\n"
+    out = out + "}\n\n"
+    out = out + "fn main() -> i64 {\n"
+    out = out + "    assert(EXTERNAL_WRITES_DISABLED)\n"
+    out = out + "    assert(CLOCK_END_NS >= CLOCK_START_NS)\n"
+    out = out + "    let mut st = SimReplayState {\n"
+    out = out + "        transcript_hash: 14695981039346656037 ^ REPLAY_SEED,\n"
+    out = out + "        clock_ns: CLOCK_START_NS,\n        steps: 0,\n"
+    out = out + "        last_arg0: 0,\n        last_arg1: 0,\n        last_value: 0,\n"
+    out = out + "    }\n"
+    let mut i: i64 = 0
+    while i < events.len() {
+        let ev = events.index_get(i)
+        if ev.kind == "BOUNDARY" {
+            let safe_op = hoc_replay_escape_kova_str(ev.op)
+            let safe_lbl = hoc_replay_escape_kova_str(ev.label)
+            let safe_det = hoc_replay_escape_kova_str(ev.detail)
+            out = out + "    step_boundary(mut st, SimBoundaryEvent {\n"
+            out = out + f"        seq: {ev.seq}, mono_ns: {ev.mono_ns}, op: \"{safe_op}\", label: \"{safe_lbl}\", detail: \"{safe_det}\",\n"
+            out = out + f"        arg0: {ev.arg0}, arg1: {ev.arg1}, value_i64: {ev.value_i64},\n"
+            out = out + "    })\n"
+            out = out + f"    assert(st.last_arg0 == {ev.arg0} && st.last_arg1 == {ev.arg1} && st.last_value == {ev.value_i64})\n"
+        }
+        i += 1
+    }
+    out = out + "    assert(st.steps == EXPECTED_BOUNDARIES)\n"
+    out = out + "    assert(st.transcript_hash == EXPECTED_TRANSCRIPT_HASH)\n"
+    out = out + "    println(f\"replay transcript verified kind={REPLAY_ARTIFACT_KIND} steps={st.steps} hash={st.transcript_hash}\")\n"
+    out = out + "    return 0\n"
+    out = out + "}\n"
+    return out
+}
+
+fn hoc_replay_emit_v1_regression(
+    digest: String,
+    incident_id: String,
+    build_id: String,
+    status: String,
+    replay_executable: bool,
+    failure_predicate: String,
+    causal_root_cause: String,
+    events_payload: String,
+    artifact_kind: String,
+    observed_error: String,
+    observed_cause: String,
+    has_obs_error: bool,
+    has_obs_cause: bool,
+    field_count: i64,
+    missing_count: i64,
+) -> String {
+    let safe_digest = hoc_replay_escape_kova_str(digest)
+    let safe_inc = hoc_replay_escape_kova_str(incident_id)
+    let safe_build = hoc_replay_escape_kova_str(build_id)
+    let safe_status = hoc_replay_escape_kova_str(status)
+    let safe_pred = hoc_replay_escape_kova_str(failure_predicate)
+    let safe_cause = hoc_replay_escape_kova_str(causal_root_cause)
+    let safe_events = hoc_replay_escape_kova_str(events_payload)
+    let safe_kind = hoc_replay_escape_kova_str(artifact_kind)
+    let safe_obs_err = hoc_replay_escape_kova_str(observed_error)
+    let safe_obs_cause = hoc_replay_escape_kova_str(observed_cause)
+    let exec_lit = if replay_executable { "true" } else { "false" }
+    let has_err_lit = if has_obs_error { "true" } else { "false" }
+    let has_cause_lit = if has_obs_cause { "true" } else { "false" }
+    let mut out = "// Generated by `kova obs replay --emit-regression` (RFC-0058 ReplayCapsule)\n"
+    out = out + f"pub const REPLAY_ARTIFACT_KIND: String = \"{safe_kind}\"\n"
+    out = out + "pub const CAPSULE_SCHEMA: String = \"kov.replay-capsule.v1\"\n"
+    out = out + f"pub const CAPSULE_SHA256: String = \"{safe_digest}\"\n"
+    out = out + f"pub const INCIDENT_ID: String = \"{safe_inc}\"\n"
+    out = out + f"pub const BUILD_ID: String = \"{safe_build}\"\n"
+    out = out + f"pub const CAPSULE_STATUS: String = \"{safe_status}\"\n"
+    out = out + f"pub const REPLAY_EXECUTABLE: bool = {exec_lit}\n"
+    out = out + f"pub const FAILURE_PREDICATE: String = \"{safe_pred}\"\n"
+    out = out + f"pub const CAUSAL_ROOT_CAUSE: String = \"{safe_cause}\"\n"
+    out = out + f"pub const OBSERVED_ERROR: String = \"{safe_obs_err}\"\n"
+    out = out + f"pub const OBSERVED_CAUSE: String = \"{safe_obs_cause}\"\n"
+    out = out + f"pub const HAS_OBSERVED_ERROR: bool = {has_err_lit}\n"
+    out = out + f"pub const HAS_OBSERVED_CAUSE: bool = {has_cause_lit}\n"
+    out = out + f"pub const CAPTURED_EVENTS_PAYLOAD: String = \"{safe_events}\"\n"
+    out = out + f"pub const EXPECTED_FIELDS: i64 = {field_count}\n"
+    out = out + f"pub const EXPECTED_MISSING: i64 = {missing_count}\n"
+    out = out + "pub const EXTERNAL_WRITES_DISABLED: bool = true\n\n"
+    out = out + "fn evaluate_replay_predicate(obs_err: String, obs_cause: String) -> bool {\n"
+    out = out + "    if HAS_OBSERVED_ERROR && FAILURE_PREDICATE != \"\" && obs_err != FAILURE_PREDICATE { return false }\n"
+    out = out + "    if HAS_OBSERVED_CAUSE && CAUSAL_ROOT_CAUSE != \"\" && obs_cause != CAUSAL_ROOT_CAUSE { return false }\n"
+    out = out + "    return true\n"
+    out = out + "}\n\n"
+    out = out + "fn main() -> i64 {\n"
+    out = out + "    assert(EXTERNAL_WRITES_DISABLED)\n"
+    out = out + "    assert(REPLAY_EXECUTABLE)\n"
+    out = out + "    assert(EXPECTED_MISSING == 0)\n"
+    out = out + "    assert(EXPECTED_FIELDS > 0)\n"
+    out = out + "    assert(CAPTURED_EVENTS_PAYLOAD != \"\")\n"
+    out = out + "    assert(evaluate_replay_predicate(OBSERVED_ERROR, OBSERVED_CAUSE))\n"
+    out = out + "    println(f\"replay capsule check verified kind={REPLAY_ARTIFACT_KIND}\")\n"
+    out = out + "    return 0\n"
+    out = out + "}\n"
+    return out
+}
+
+fn hoc_replay_causal_slice(raw_text: String, digest: String, format: String, emit_path: String) -> Result[i64, String] {
+    let cursor = JsonCursor.create(raw_text)
+    cursor.expect_object_start() catch { return Err("invalid .kova-capsule JSON: expected object") }
+
+    let mut schema = ""
+    let mut artifact_ext = ""
+    let mut declared_digest = ""
+    let mut declared_digest_key = ""
+    let mut seen_digest_count: i64 = 0
+    let mut has_header = false
+    let mut has_events = false
+    let mut has_record_count = false
+    let mut header_record_count: i64 = 0
+    let mut has_map_count = false
+    let mut header_map_count: i64 = 0
+    let mut has_boundary_count_field = false
+    let mut declared_boundary_count: i64 = 0
+    let mut slice_id: u64 = 0
+    let mut trigger_reason = ""
+    let mut trigger_site_id: u64 = 0
+    let mut trigger_task_id: u64 = 0
+    let mut frozen_ns: u64 = 0
+    let mut dropped_events: i64 = 0
+    let mut truncated_records: i64 = 0
+    let mut map_snapshot_count: i64 = 0
+    let mut span_count: i64 = 0
+    let mut wait_count: i64 = 0
+    let mut mem_count: i64 = 0
+    let mut boundary_count: i64 = 0
+    let mut have_mono = false
+    let mut clock_start_ns: u64 = 0
+    let mut clock_end_ns: u64 = 0
+    let mut writes_disabled = true
+    let events = DomainVec[HocReplayEvent].new()
+    defer events.drop()
+
+    while true {
+        let field = cursor.next_object_field() catch { return Err("invalid .kova-capsule JSON field") }
+        let Some(key) = field else { break }
+        if key == "schema" {
+            schema = cursor.read_string() catch { return Err("invalid capsule schema") }
+        } else if key == "artifact_ext" {
+            artifact_ext = cursor.read_string() catch { return Err("invalid capsule artifact_ext") }
+        } else if key == "digest" || key == "sha256" || key == "content_sha256" {
+            let val = cursor.read_string() catch { return Err("invalid capsule digest field") }
+            if !hoc_replay_is_hex64(val) {
+                return Err("malformed capsule digest: expected 64 hex characters")
+            }
+            if seen_digest_count > 0 {
+                return Err("duplicate or conflicting embedded digest field `" + key + "` (already saw `" + declared_digest_key + "`)")
+            }
+            declared_digest = val
+            declared_digest_key = key
+            seen_digest_count += 1
+        } else if key == "external_write_guard" {
+            cursor.expect_object_start() catch { return Err("invalid capsule external_write_guard") }
+            while true {
+                let wf = cursor.next_object_field() catch { return Err("invalid external_write_guard field") }
+                let Some(wkey) = wf else { break }
+                if wkey == "external_writes_disabled" {
+                    writes_disabled = cursor.read_bool() catch { return Err("invalid external_writes_disabled") }
+                } else {
+                    cursor.skip_value() catch { return Err("invalid external_write_guard value") }
+                }
+            }
+        } else if key == "header" {
+            has_header = true
+            cursor.expect_object_start() catch { return Err("invalid capsule header: expected object") }
+            while true {
+                let hf = cursor.next_object_field() catch { return Err("invalid capsule header field") }
+                let Some(hkey) = hf else { break }
+                if hkey == "slice_id" {
+                    slice_id = cursor.read_u64() catch { return Err("invalid header.slice_id") }
+                } else if hkey == "trigger_reason" {
+                    trigger_reason = cursor.read_string() catch { return Err("invalid header.trigger_reason") }
+                } else if hkey == "trigger_site_id" {
+                    trigger_site_id = cursor.read_u64() catch { return Err("invalid header.trigger_site_id") }
+                } else if hkey == "trigger_task_id" {
+                    trigger_task_id = cursor.read_u64() catch { return Err("invalid header.trigger_task_id") }
+                } else if hkey == "frozen_ns" {
+                    frozen_ns = cursor.read_u64() catch { return Err("invalid header.frozen_ns") }
+                } else if hkey == "dropped_before_freeze" {
+                    dropped_events = cursor.read_i64() catch { return Err("invalid header.dropped_before_freeze") }
+                    if dropped_events < 0 { return Err("header.dropped_before_freeze must be non-negative") }
+                } else if hkey == "record_count" {
+                    header_record_count = cursor.read_i64() catch { return Err("invalid header.record_count") }
+                    if header_record_count < 0 { return Err("header.record_count must be non-negative") }
+                    has_record_count = true
+                } else if hkey == "map_snapshot_count" {
+                    header_map_count = cursor.read_i64() catch { return Err("invalid header.map_snapshot_count") }
+                    if header_map_count < 0 { return Err("header.map_snapshot_count must be non-negative") }
+                    has_map_count = true
+                } else {
+                    cursor.skip_value() catch { return Err("invalid header value") }
+                }
+            }
+        } else if key == "replay_boundary_records" {
+            declared_boundary_count = cursor.read_i64() catch { return Err("invalid replay_boundary_records") }
+            if declared_boundary_count < 0 { return Err("replay_boundary_records must be non-negative") }
+            has_boundary_count_field = true
+        } else if key == "events" {
+            has_events = true
+            cursor.expect_array_start() catch { return Err("invalid capsule events: expected array") }
+            while cursor.next_array_elem() catch { return Err("invalid capsule events element") } {
+                cursor.expect_object_start() catch { return Err("invalid capsule event: expected object") }
+                let mut ev = HocReplayEvent {
+                    seq: 0, mono_ns: 0, has_mono: false, kind: "", op: "",
+                    site_id: 0, task_id: 0, peer_task_id: 0, domain_id: 0,
+                    flags: 0, attrs_truncated: false,
+                    arg0: 0, arg1: 0, value_i64: 0, label: "", detail: "",
+                }
+                while true {
+                    let ef = cursor.next_object_field() catch { return Err("invalid capsule event field") }
+                    let Some(ekey) = ef else { break }
+                    if ekey == "seq" { ev.seq = cursor.read_u64() catch { return Err("invalid event.seq") } }
+                    else if ekey == "mono_ns" {
+                        ev.mono_ns = cursor.read_u64() catch { return Err("invalid event.mono_ns") }
+                        ev.has_mono = true
+                    }
+                    else if ekey == "kind" { ev.kind = cursor.read_string() catch { return Err("invalid event.kind") } }
+                    else if ekey == "op" { ev.op = cursor.read_string() catch { return Err("invalid event.op") } }
+                    else if ekey == "site_id" { ev.site_id = cursor.read_u64() catch { return Err("invalid event.site_id") } }
+                    else if ekey == "task_id" { ev.task_id = cursor.read_u64() catch { return Err("invalid event.task_id") } }
+                    else if ekey == "peer_task_id" { ev.peer_task_id = cursor.read_u64() catch { return Err("invalid event.peer_task_id") } }
+                    else if ekey == "domain_id" { ev.domain_id = cursor.read_u64() catch { return Err("invalid event.domain_id") } }
+                    else if ekey == "flags" { ev.flags = cursor.read_u64() catch { return Err("invalid event.flags") } }
+                    else if ekey == "attrs_truncated" { ev.attrs_truncated = cursor.read_bool() catch { return Err("invalid event.attrs_truncated") } }
+                    else if ekey == "arg0" { ev.arg0 = cursor.read_u64() catch { return Err("invalid event.arg0") } }
+                    else if ekey == "arg1" { ev.arg1 = cursor.read_u64() catch { return Err("invalid event.arg1") } }
+                    else if ekey == "value_i64" { ev.value_i64 = cursor.read_i64() catch { return Err("invalid event.value_i64") } }
+                    else if ekey == "label" { ev.label = cursor.read_string() catch { return Err("invalid event.label") } }
+                    else if ekey == "detail" { ev.detail = cursor.read_string() catch { return Err("invalid event.detail") } }
+                    else { cursor.skip_value() catch { return Err("invalid event value") } }
+                }
+                if ev.attrs_truncated || (ev.flags & HOC_OBS_FLAG_ATTRS_TRUNCATED) != 0 {
+                    ev.attrs_truncated = true
+                    truncated_records += 1
+                }
+                if !hoc_replay_is_valid_kind(ev.kind) {
+                    return Err("invalid event.kind `" + ev.kind + "`: expected SPAN, WAIT_WAKE, MEM, or BOUNDARY")
+                }
+                if ev.has_mono {
+                    if !have_mono {
+                        clock_start_ns = ev.mono_ns
+                        clock_end_ns = ev.mono_ns
+                        have_mono = true
+                    } else {
+                        if ev.mono_ns < clock_start_ns { clock_start_ns = ev.mono_ns }
+                        if ev.mono_ns > clock_end_ns { clock_end_ns = ev.mono_ns }
+                    }
+                }
+                if ev.kind == "SPAN" { span_count += 1 }
+                else if ev.kind == "WAIT_WAKE" { wait_count += 1 }
+                else if ev.kind == "MEM" { mem_count += 1 }
+                else if ev.kind == "BOUNDARY" { boundary_count += 1 }
+                events.push(ev)
+            }
+        } else if key == "map_snapshots" {
+            cursor.expect_array_start() catch { return Err("invalid capsule map_snapshots: expected array") }
+            while cursor.next_array_elem() catch { return Err("invalid capsule map_snapshots element") } {
+                cursor.expect_object_start() catch { return Err("invalid map_snapshot: expected object") }
+                while true {
+                    let sf = cursor.next_object_field() catch { return Err("invalid map_snapshot field") }
+                    let Some(_skey) = sf else { break }
+                    cursor.skip_value() catch { return Err("invalid map_snapshot value") }
+                }
+                map_snapshot_count += 1
+            }
+        } else {
+            cursor.skip_value() catch { return Err("invalid .kova-capsule value") }
+        }
+    }
+    cursor.expect_eof() catch { return Err("trailing content in .kova-capsule JSON") }
+
+    if schema != "kova.causal-slice/1" {
+        return Err("unsupported capsule schema: expected kova.causal-slice/1")
+    }
+    if artifact_ext != "" && artifact_ext != ".kova-capsule" {
+        return Err("invalid capsule artifact_ext: expected .kova-capsule")
+    }
+    if !writes_disabled {
+        return Err("unsafe capsule: external_writes_disabled must be true")
+    }
+    let canonical_body = hoc_replay_canonical_without_digest(raw_text)?
+    let content_digest = sha256_hex(canonical_body)
+    let mut embedded_digest_verified = false
+    if declared_digest != "" {
+        if !hoc_replay_hex_eq(declared_digest, content_digest) {
+            return Err("capsule digest mismatch: declared digest does not match SHA-256 of canonical digest-excluded payload")
+        }
+        embedded_digest_verified = true
+    }
+    if !has_header { return Err("missing required capsule header") }
+    if !has_events { return Err("missing required capsule events array") }
+    if has_record_count && header_record_count != events.len() {
+        return Err(f"capsule integrity mismatch: header.record_count={header_record_count} != events.len={events.len()}")
+    }
+    if has_map_count && header_map_count != map_snapshot_count {
+        return Err(f"capsule integrity mismatch: header.map_snapshot_count={header_map_count} != map_snapshots.len={map_snapshot_count}")
+    }
+    if has_boundary_count_field && declared_boundary_count != boundary_count {
+        return Err(f"capsule integrity mismatch: replay_boundary_records={declared_boundary_count} != actual BOUNDARY count={boundary_count}")
+    }
+
+    let replay_seed = hoc_replay_seed_from(slice_id, content_digest)
+    let lossless = dropped_events == 0 && truncated_records == 0
+    let replay_status = if lossless { "replay_ready" } else { "degraded_lossy" }
+    let event_count = events.len()
+    let artifact_kind = if boundary_count > 0 { "boundary_transcript_check" } else { "metadata_check_only" }
+
+    if emit_path != "" {
+        let code = hoc_replay_emit_causal_regression(
+            digest, content_digest, slice_id, trigger_reason, replay_seed, clock_start_ns, clock_end_ns,
+            dropped_events, truncated_records, span_count, wait_count, mem_count, boundary_count, event_count, events
+        )
+        driver_tool_write(emit_path, code)?
+    }
+
+    if format == "json" {
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("schema", "kova.obs-replay.v1")
+        b.field_str("capsule_schema", schema)
+        b.field_str("capsule_sha256", digest)
+        b.field_str("content_sha256", content_digest)
+        b.field_bool("embedded_digest_verified", embedded_digest_verified)
+        b.field_str("replay_status", replay_status)
+        b.field_str("achieved", if lossless { "R2" } else { "R0" })
+        b.field_str("replay_artifact_kind", artifact_kind)
+        b.field_bool("external_writes_disabled", true)
+        b.field_bool("lossless", lossless)
+        b.field_u64("slice_id", slice_id)
+        b.field_str("trigger_reason", trigger_reason)
+        b.field_u64("trigger_site_id", trigger_site_id)
+        b.field_u64("trigger_task_id", trigger_task_id)
+        b.field_u64("frozen_ns", frozen_ns)
+        b.field_u64("replay_seed", replay_seed)
+        b.field_u64("clock_start_ns", clock_start_ns)
+        b.field_u64("clock_end_ns", clock_end_ns)
+        b.field_i64("dropped_events", dropped_events)
+        b.field_i64("truncated_records", truncated_records)
+        b.field_i64("event_count", event_count)
+        b.field_i64("span_count", span_count)
+        b.field_i64("wait_wake_count", wait_count)
+        b.field_i64("mem_count", mem_count)
+        b.field_i64("boundary_count", boundary_count)
+        b.field_i64("map_snapshot_count", map_snapshot_count)
+        if emit_path != "" { b.field_str("emitted_regression", emit_path) }
+        b.begin_field_array("timeline")
+        let mut ti: i64 = 0
+        while ti < event_count {
+            let ev = events.index_get(ti)
+            b.begin_object()
+            b.field_u64("seq", ev.seq)
+            b.field_u64("mono_ns", ev.mono_ns)
+            b.field_str("kind", ev.kind)
+            b.field_str("op", ev.op)
+            b.field_u64("site_id", ev.site_id)
+            b.field_u64("task_id", ev.task_id)
+            b.field_u64("peer_task_id", ev.peer_task_id)
+            b.field_u64("domain_id", ev.domain_id)
+            b.field_str("label", ev.label)
+            if ev.attrs_truncated { b.field_bool("attrs_truncated", true) }
+            b.end_object()
+            ti += 1
+        }
+        b.end_array()
+        b.begin_field_array("boundaries")
+        let mut bi: i64 = 0
+        while bi < event_count {
+            let ev = events.index_get(bi)
+            if ev.kind == "BOUNDARY" {
+                b.begin_object()
+                b.field_u64("seq", ev.seq)
+                b.field_u64("mono_ns", ev.mono_ns)
+                b.field_str("op", ev.op)
+                b.field_str("label", ev.label)
+                b.field_str("detail", ev.detail)
+                b.field_u64("arg0", ev.arg0)
+                b.field_u64("arg1", ev.arg1)
+                b.field_i64("value_i64", ev.value_i64)
+                b.end_object()
+            }
+            bi += 1
+        }
+        b.end_array()
+        b.end_object()
+        println(b.finish())
+    } else if format == "agent" {
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("schema", "kova.obs-replay.agent.v1")
+        b.field_str("capsule_schema", schema)
+        b.field_str("capsule_sha256", digest)
+        b.field_str("content_sha256", content_digest)
+        b.field_bool("embedded_digest_verified", embedded_digest_verified)
+        b.field_str("replay_status", replay_status)
+        b.field_str("achieved", if lossless { "R2" } else { "R0" })
+        b.field_str("replay_artifact_kind", artifact_kind)
+        b.field_bool("lossless", lossless)
+        b.field_u64("slice_id", slice_id)
+        b.field_u64("replay_seed", replay_seed)
+        b.field_i64("event_count", event_count)
+        b.field_i64("boundary_count", boundary_count)
+        b.field_i64("dropped_events", dropped_events)
+        b.field_i64("truncated_records", truncated_records)
+        if emit_path != "" { b.field_str("emitted_regression", emit_path) }
+        b.end_object()
+        println(b.finish())
+    } else {
+        println(f"KOVA OBS REPLAY  schema={schema} status={replay_status} file_sha256={digest} content_sha256={content_digest}")
+        println(f"slice_id={slice_id} trigger={trigger_reason} seed={replay_seed} clock_ns=[{clock_start_ns},{clock_end_ns}] dropped={dropped_events} truncated={truncated_records} embedded_digest_verified={embedded_digest_verified} external_writes_disabled=true")
+        println(f"events={event_count} span={span_count} wait_wake={wait_count} mem={mem_count} boundary={boundary_count} map_snapshots={map_snapshot_count}")
+        let mut ti: i64 = 0
+        while ti < event_count {
+            let ev = events.index_get(ti)
+            let trunc_tag = if ev.attrs_truncated { " attrs_truncated=true" } else { "" }
+            if ev.kind == "BOUNDARY" {
+                println(f"  [{ev.seq}] @{ev.mono_ns}ns {ev.kind}.{ev.op} task={ev.task_id} site={ev.site_id} arg0={ev.arg0} arg1={ev.arg1} value={ev.value_i64} label={ev.label}{trunc_tag}")
+            } else {
+                println(f"  [{ev.seq}] @{ev.mono_ns}ns {ev.kind}.{ev.op} task={ev.task_id} site={ev.site_id} label={ev.label}{trunc_tag}")
+            }
+            ti += 1
+        }
+        if emit_path != "" { println("emitted_regression=" + emit_path) }
+    }
+    return Ok(0)
+}
+
+fn hoc_replay_v1_capsule(raw_text: String, digest: String, format: String, emit_path: String) -> Result[i64, String] {
+    let ver = verify_replay_capsule_json(raw_text, BundleRedactionPolicy.strict_default(), RedactionPolicy.default())
+    defer ver.destroy()
+    if !ver.valid {
+        let mut reason = ""
+        let mut vi: i64 = 0
+        while vi < ver.violations.len() {
+            if vi > 0 { reason = reason + ", " }
+            reason = reason + ver.violations.index_get(vi)
+            vi += 1
+        }
+        return Err("replay capsule verification failed: " + reason)
+    }
+
+    let cursor = JsonCursor.create(raw_text)
+    cursor.expect_object_start() catch { return Err("invalid replay capsule JSON") }
+    let mut status = replay_capsule_status_name(ver.status)
+    let mut replay_executable = false
+    let mut status_reason = ""
+    let mut incident_id = ""
+    let mut build_id = ""
+    let mut source_sha = ""
+    let mut version_drift = false
+    let mut failure_predicate = ""
+    let mut causal_root_cause = ""
+    let mut events_payload = ""
+    let mut field_count: i64 = 0
+    let mut missing_count: i64 = 0
+
+    while true {
+        let fk = cursor.next_object_field() catch { break }
+        let Some(key) = fk else { break }
+        if key == "status" { status = cursor.read_string() catch { status } }
+        else if key == "replay_executable" { replay_executable = cursor.read_bool() catch { false } }
+        else if key == "status_reason" { status_reason = cursor.read_string() catch { "" } }
+        else if key == "failure_predicate" { failure_predicate = cursor.read_string() catch { "" } }
+        else if key == "causal_root_cause" { causal_root_cause = cursor.read_string() catch { "" } }
+        else if key == "source_provenance" {
+            cursor.expect_object_start() catch { continue }
+            while true {
+                let sk_opt = cursor.next_object_field() catch { break }
+                let Some(sk) = sk_opt else { break }
+                if sk == "incident_id" { incident_id = cursor.read_string() catch { "" } }
+                else if sk == "build_id" { build_id = cursor.read_string() catch { "" } }
+                else if sk == "source_bundle_sha256" { source_sha = cursor.read_string() catch { "" } }
+                else if sk == "dependency_version_drift" { version_drift = cursor.read_bool() catch { false } }
+                else { let _ = cursor.skip_value() }
+            }
+        } else if key == "fields" {
+            cursor.expect_array_start() catch { continue }
+            while cursor.next_array_elem() catch { false } {
+                cursor.expect_object_start() catch { continue }
+                let mut fn_name = ""
+                let mut fn_val = ""
+                while true {
+                    let ik_opt = cursor.next_object_field() catch { break }
+                    let Some(ik) = ik_opt else { break }
+                    if ik == "name" { fn_name = cursor.read_string() catch { "" } }
+                    else if ik == "value" { fn_val = cursor.read_string() catch { "" } }
+                    else { let _ = cursor.skip_value() }
+                }
+                if fn_name == "events_payload" { events_payload = fn_val }
+                field_count += 1
+            }
+        } else if key == "missing_key_inputs" {
+            cursor.expect_array_start() catch { continue }
+            while cursor.next_array_elem() catch { false } {
+                let _ = cursor.skip_value()
+                missing_count += 1
+            }
+        } else {
+            let _ = cursor.skip_value()
+        }
+    }
+
+    // Independently extract observed error / causal_edge from events_payload JSON.
+    let mut observed_error = ""
+    let mut observed_cause = ""
+    let mut has_obs_error = false
+    let mut has_obs_cause = false
+    let mut seen_err_key = false
+    let mut seen_cause_key = false
+    if events_payload != "" {
+        let evc = JsonCursor.create(events_payload)
+        let ev_obj_ok = match evc.expect_object_start() {
+            Ok(_) => { true },
+            Err(_) => { false },
+        }
+        if ev_obj_ok {
+            while true {
+                let efk = evc.next_object_field() catch { break }
+                let Some(ek) = efk else { break }
+                if ek == "error" {
+                    if seen_err_key {
+                        return Err("duplicate or conflicting observed `error` field in events_payload")
+                    }
+                    seen_err_key = true
+                    if let Ok(v) = evc.read_string() {
+                        observed_error = v
+                        has_obs_error = true
+                    } else {
+                        let _ = evc.skip_value()
+                    }
+                } else if ek == "causal_edge" {
+                    if seen_cause_key {
+                        return Err("duplicate or conflicting observed `causal_edge` field in events_payload")
+                    }
+                    seen_cause_key = true
+                    if let Ok(v) = evc.read_string() {
+                        observed_cause = v
+                        has_obs_cause = true
+                    } else {
+                        let _ = evc.skip_value()
+                    }
+                } else {
+                    let _ = evc.skip_value()
+                }
+            }
+        }
+    }
+    if has_obs_error && failure_predicate != "" && observed_error != failure_predicate {
+        return Err("replay capsule observation contradicts declared failure_predicate: observed `" + observed_error + "` != declared `" + failure_predicate + "`")
+    }
+    if has_obs_cause && causal_root_cause != "" && observed_cause != causal_root_cause {
+        return Err("replay capsule observation contradicts declared causal_root_cause: observed `" + observed_cause + "` != declared `" + causal_root_cause + "`")
+    }
+    let v1_artifact_kind = if (has_obs_error || has_obs_cause) { "capsule_predicate_check" } else { "metadata_check_only" }
+
+    if emit_path != "" {
+        if status != "replay_input_ready" || !replay_executable {
+            return Err(f"cannot emit executable regression from non-executable capsule (status={status}, replay_executable={replay_executable}): diagnostic material only")
+        }
+        let code = hoc_replay_emit_v1_regression(
+            digest, incident_id, build_id, status, replay_executable,
+            failure_predicate, causal_root_cause, events_payload, v1_artifact_kind,
+            observed_error, observed_cause, has_obs_error, has_obs_cause,
+            field_count, missing_count
+        )
+        driver_tool_write(emit_path, code)?
+    }
+
+    if format == "json" {
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("schema", "kova.obs-replay.v1")
+        b.field_str("capsule_schema", REPLAY_CAPSULE_SCHEMA_V1)
+        b.field_str("capsule_sha256", digest)
+        b.field_str("status", status)
+        b.field_str("achieved", if replay_executable { "R2" } else { "R0" })
+        b.field_str("replay_artifact_kind", v1_artifact_kind)
+        b.field_bool("replay_executable", replay_executable)
+        b.field_str("status_reason", status_reason)
+        b.field_bool("external_writes_disabled", ver.external_writes_disabled)
+        b.field_bool("provenance_complete", ver.provenance_complete)
+        b.field_str("incident_id", incident_id)
+        b.field_str("build_id", build_id)
+        b.field_str("source_bundle_sha256", source_sha)
+        b.field_bool("dependency_version_drift", version_drift)
+        b.field_str("failure_predicate", failure_predicate)
+        b.field_str("causal_root_cause", causal_root_cause)
+        b.field_i64("field_count", field_count)
+        b.field_i64("missing_key_inputs_count", missing_count)
+        if emit_path != "" { b.field_str("emitted_regression", emit_path) }
+        b.end_object()
+        println(b.finish())
+    } else if format == "agent" {
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("schema", "kova.obs-replay.agent.v1")
+        b.field_str("capsule_schema", REPLAY_CAPSULE_SCHEMA_V1)
+        b.field_str("capsule_sha256", digest)
+        b.field_str("status", status)
+        b.field_bool("replay_executable", replay_executable)
+        b.field_i64("field_count", field_count)
+        b.field_i64("missing_key_inputs_count", missing_count)
+        if emit_path != "" { b.field_str("emitted_regression", emit_path) }
+        b.end_object()
+        println(b.finish())
+    } else {
+        println(f"KOVA OBS REPLAY  schema=kov.replay-capsule.v1 status={status} executable={replay_executable} sha256={digest}")
+        println(f"incident_id={incident_id} build_id={build_id} source_sha256={source_sha} drift={version_drift} external_writes_disabled={ver.external_writes_disabled}")
+        println(f"failure_predicate={failure_predicate} causal_root_cause={causal_root_cause} fields={field_count} missing_inputs={missing_count}")
+        if emit_path != "" { println("emitted_regression=" + emit_path) }
+    }
+    return Ok(0)
+}
+
+fn kova_obs_replay_cmd(argv: DomainVec[String]) -> Result[i64, String] {
+    let mut options = ReplayOptions {}
+    let argc = argv.len()
+    let mut index = 3
+    let mut capsule_path = ""
+    let mut emit_path = ""
+    let mut format = "text"
+    let seen = DomainVec[String].new()
+    defer seen.drop()
+    while index < argc {
+        let arg = argv.index_get(index); index += 1
+        if arg == "--help" || arg == "-h" { hoc_usage(); return Ok(0) }
+        if arg == "--json" {
+            for prior in seen { if prior == "--format" { return Err("duplicate --format") } }
+            seen.push("--format")
+            format = "json"
+            continue
+        }
+        if !str_starts_with(arg, "--") {
+            if capsule_path != "" { return Err("replay accepts exactly one <file.kova-capsule> positional argument") }
+            capsule_path = arg
+            continue
+        }
+        let equals = hoc_split(arg, 61)
+        let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
+        if key != "--format" && key != "--emit-regression" && key != "--fidelity" &&
+            key != "--adapter" && key != "--sut-artifact" && key != "--capture-bundle" && key != "--repeat" {
+            return Err("invalid replay option " + key)
+        }
+        for prior in seen { if prior == key { return Err("duplicate " + key) } }
+        let value = if equals >= 0 { str_slice(arg, equals + 1, str_len(arg)) } else {
+            if index >= argc { return Err("missing value for " + key) }
+            let next = argv.index_get(index); index += 1; next
+        }
+        if value == "" || str_starts_with(value, "--") || hoc_split(value, 0) >= 0 {
+            return Err("missing value for " + key)
+        }
+        seen.push(key)
+        if key == "--format" { format = value }
+        else if key == "--adapter" { options.adapter = value }
+        else if key == "--sut-artifact" { options.artifact = value }
+        else if key == "--capture-bundle" { options.capture_bundle = value }
+        else if key == "--repeat" { options.repeats = hoc_number(value, 16)? }
+        else if key == "--fidelity" { options.requested = value }
+        else if key == "--emit-regression" { emit_path = value }
+    }
+    if capsule_path == "" { return Err("replay requires a .kova-capsule file path") }
+    if format != "text" && format != "json" && format != "agent" {
+        return Err("expected --format text|json|agent")
+    }
+
+    if options.repeats < 2 || (options.requested != "R0" && options.requested != "R1" &&
+        options.requested != "R2" && options.requested != "R3" && options.requested != "R4") {
+        return Err("expected --repeat 2..16 and --fidelity R0..R4")
+    }
+    let raw_text = hfc_read_text(capsule_path, 8388608)?
+    replay_validate_json(raw_text)?
+    let digest = sha256_hex(raw_text)
+
+    let probe = JsonCursor.create(raw_text)
+    probe.expect_object_start() catch { return Err("invalid capsule JSON: expected object") }
+    let mut schema = ""
+    while true {
+        let fk = probe.next_object_field() catch { return Err("invalid capsule JSON field") }
+        let Some(k) = fk else { break }
+        if k == "schema" {
+            schema = probe.read_string() catch { return Err("invalid capsule schema field") }
+        } else {
+            probe.skip_value() catch { return Err("invalid capsule JSON value") }
+        }
+    }
+    probe.expect_eof() catch { return Err("trailing content in capsule JSON") }
+
+    if schema == "kov.replay-capsule.v2" {
+        let identity = sha256_hex(hoc_replay_canonical_without_digest(raw_text)?)
+        if replay_field(raw_text, "content_digest") != identity { return Ok(3) }
+        return run_wake(raw_text, identity, options, emit_path)
+    }
+    if options.requested == "R3" || options.requested == "R4" { return Ok(4) }
+    if schema == "kova.causal-slice/1" {
+        return hoc_replay_causal_slice(raw_text, digest, format, emit_path)
+    }
+    if schema == REPLAY_CAPSULE_SCHEMA_V1 {
+        return hoc_replay_v1_capsule(raw_text, digest, format, emit_path)
+    }
+    return Err("unsupported capsule schema `" + schema + "`: expected kova.causal-slice/1 or kov.replay-capsule.v1")
+}
+
 fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     let argc = argv.len()
     if argc < 3 { hoc_usage(); return Ok(2) }
@@ -930,6 +1914,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     if command == "export-profile" || command == "profile" { return kova_obs_export_profile_cmd(argv) }
     if command == "profile-diff" { return kova_obs_profile_diff_cmd(argv) }
     if command == "profile-to-sim" || command == "sim-import" { return kova_obs_profile_to_sim_cmd(argv) }
+    if command == "replay" { return kova_obs_replay_cmd(argv) }
     if command == "probe" && index < argc { command = argv.index_get(index); index += 1 }
     let is_why = command == "why"
     let card = command == "incident" || command == "diff" || command == "memory"
@@ -1047,8 +2032,9 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     if command == "diff" && get("--operation", "") == "" { return Err("diff requires --operation") }
     let requested_budget = hoc_number(get("--max-tokens", "1200"), 18446744073709551615)?
     let budget = builtin.lossy_to[i64](if requested_budget > 65536 { 65536 } else { requested_budget })
+    let arena_size = hoc_number(get("--arena", "0"), 18446744073709551615)?
     let options = KovaObsOptions { command: command, format: format, tokens: budget, operation: get("--operation", ""),
-        capture: get("--capture", "live"), arena: hoc_number(get("--arena", "0"), 18446744073709551615)? }
+        capture: get("--capture", "live"), arena: arena_size }
     if card && str_starts_with(options.capture, "file:") {
         if get("--target", "") != "" { return Err("local file capture cannot use --target") }
         let status = kova_obs_file(options,symbols,stores.as_slice())?
@@ -1166,7 +2152,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     let audit: fn(String) -> bool = move |record: String| -> bool {
         return hoc_audit(audit_path, record)
     }
-    let Some(move client_owner) = obs_client(mut auth, exchange, || -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) }, audit) else { return Err("cannot initialize observability client") }
+    let Some(move client_owner) = obs_client(mut auth, move exchange, || -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) }, move audit) else { return Err("cannot initialize observability client") }
     let mut client = move client_owner; defer obs_client_destroy(move client)
     if card { return kova_obs_live(mut client, options, discover || tls) }
     let checkpoint = audit_path + ".obs-" + str_slice(build_blake3_hex(target + "\n" + obs_hex(auth.as_slice(), 64)), 0, 32)
@@ -1242,11 +2228,11 @@ fn kova_obs_close_lookup(source: KovaObsLookup) {
 }
 
 fn kova_obs_lookup(key: KovaObsIdentity, path: String, symbols: String, stores: []String) -> Result[KovaObsLookup,String] {
-    if symbols == "off" { return Ok(KovaObsLookup { native: None, table: None, owner: None }) }
+    if symbols == "off" { return Ok(KovaObsLookup { base: 0, reason: "debug_info_missing", native: None, table: None, owner: None }) }
     let explicit = str_starts_with(symbols,"file:")
     if key.kind == 0 || key.id == "" {
         if explicit { return Err("build_id_missing") }
-        return Ok(KovaObsLookup { native: None, table: None, owner: None, reason: "build_id_missing" })
+        return Ok(KovaObsLookup { base: 0, native: None, table: None, owner: None, reason: "build_id_missing" })
     }
     let mut paths = Vec[KovaObsCandidate].new()
     defer paths.drop()
@@ -1271,7 +2257,7 @@ fn kova_obs_lookup(key: KovaObsIdentity, path: String, symbols: String, stores: 
                 reason = error
                 continue
             }
-            return Ok(KovaObsLookup { native: Some(image), base: base, table: None, owner: None })
+            return Ok(KovaObsLookup { reason: "debug_info_missing", native: Some(image), base: base, table: None, owner: None })
         }
         let bytes = hfc_read_bytes(real,268435456) catch { continue }
         let table = kova_obs_read_symbols(bytes,key) catch error {
@@ -1280,27 +2266,27 @@ fn kova_obs_lookup(key: KovaObsIdentity, path: String, symbols: String, stores: 
             reason = error
             continue
         }
-        return Ok(KovaObsLookup { native: None, owner: Some(bytes), table: Some(table) })
+        return Ok(KovaObsLookup { base: 0, reason: "debug_info_missing", native: None, owner: Some(bytes), table: Some(table) })
     }
     if explicit { return Err(reason) }
-    return Ok(KovaObsLookup { native: None, table: None, owner: None, reason: reason })
+    return Ok(KovaObsLookup { base: 0, native: None, table: None, owner: None, reason: reason })
 }
 
 fn kova_obs_resolve_id(source: KovaObsLookup, id: u32) -> KovaObsSymbolResult {
-    if id == 0 { return KovaObsSymbolResult { status: "location_missing" } }
+    if id == 0 { return KovaObsSymbolResult { loc: "", fn_name: "", status: "location_missing" } }
     if let Some(table) = source.table { return kova_obs_symbolize(table,id) }
     if let Some(image) = source.native {
-        if id < 0x80000000 { return KovaObsSymbolResult { status: "debug_info_missing" } }
+        if id < 0x80000000 { return KovaObsSymbolResult { loc: "", fn_name: "", status: "debug_info_missing" } }
         let rva = builtin.to[u64](id & 0x7fffffff)
-        if source.base > 18446744073709551615-rva { return KovaObsSymbolResult { status: "address_unmapped" } }
+        if source.base > 18446744073709551615-rva { return KovaObsSymbolResult { loc: "", fn_name: "", status: "address_unmapped" } }
         let chain = DomainVec[HddInlineFrame].new()
         defer chain.drop()
-        hdd_symbolize(image,source.base+rva,chain) catch { return KovaObsSymbolResult { status: "debug_info_missing" } }
-        if chain.len() == 0 { return KovaObsSymbolResult { status: "address_unmapped" } }
+        hdd_symbolize(image,source.base+rva,chain) catch { return KovaObsSymbolResult { loc: "", fn_name: "", status: "debug_info_missing" } }
+        if chain.len() == 0 { return KovaObsSymbolResult { loc: "", fn_name: "", status: "address_unmapped" } }
         let frame = chain.index_get(0)
         return kova_obs_location(frame.file,frame.function_name,frame.line,frame.column)
     }
-    return KovaObsSymbolResult { status: source.reason }
+    return KovaObsSymbolResult { loc: "", fn_name: "", status: source.reason }
 }
 
 fn kova_obs_header_lost(h: KovaObsHeader) -> u64 {
@@ -1343,11 +2329,11 @@ fn kova_obs_print_event(seq: u64, event: KovaObsRecord, result: KovaObsSymbolRes
         if result.loc != "" { extra = ",\"loc\":" + obs_agent_quote(result.loc) }
         if result.fn_name != "" { extra = extra + ",\"fn\":" + obs_agent_quote(result.fn_name) }
         println(f"{{\"seq\":{seq},\"ticks\":{event.ticks},\"event_kind\":{event.kind},\"event\":\"{name}\",\"flags\":{event.flags}," +
-            f"\"task_id\":{event.task_id},\"loc_id\":{event.loc_id},\"arg0\":{event.arg0},\"arg1\":{event.arg1},\"status\":\"{result.status}\"{extra}}}")
+            f"\"task_id\":{event.task_id64},\"incarnation\":{event.incarnation},\"loc_id\":{event.loc_id},\"arg0\":{event.arg0},\"arg1\":{event.arg1},\"status\":\"{result.status}\"{extra}}}")
     } else {
         if result.loc != "" { extra = " loc=" + obs_agent_quote(result.loc) }
         if result.fn_name != "" { extra = extra + " fn=" + obs_agent_quote(result.fn_name) }
-        println(f"seq={seq} ticks={event.ticks} {name} event_kind={event.kind} flags={event.flags} task_id={event.task_id} loc_id={event.loc_id} arg0={event.arg0} arg1={event.arg1} status={result.status}{extra}")
+        println(f"seq={seq} ticks={event.ticks} {name} event_kind={event.kind} flags={event.flags} task_id={event.task_id64} incarnation={event.incarnation} loc_id={event.loc_id} arg0={event.arg0} arg1={event.arg1} status={result.status}{extra}")
     }
 }
 

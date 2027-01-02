@@ -109,7 +109,32 @@ static void self_drain(void) {
     keel_vthread_destroy(row.manager);
 }
 
+static keel_coro_frame_hdr_t *unexpected_init(keel_task_ctx_t *ctx, void *arg, void *out) {
+    abort();
+}
+
+static void combined_limit(void) {
+    transfer row = { .manager = keel_vthread_local_create(1) };
+    int64_t manager = row.manager;
+    int64_t permit = keel_vthread_spawn_prepare(manager, 8, 8);
+    assert(permit > 0);
+    assert(keel_vthread_spawn_stackless_frame(manager, unexpected_init, NULL, NULL) == 1);
+    assert(keel_vthread_spawn_stackless(manager, reenter_stackless, &row) == 1);
+    keel_vthread_spawn_permit_abort(permit);
+
+    assert(!keel_vthread_spawn_stackless(manager, reenter_stackless, &row));
+    assert(keel_vthread_spawn_native(manager, reenter, &row) == 1);
+    assert(keel_vthread_spawn_prepare(manager, 8, 8) == -1);
+    assert(keel_vthread_join(manager, 0));
+    assert(!keel_vthread_spawn_native(manager, reenter, &row));
+    assert(keel_vthread_spawn_stackless_frame(manager, unexpected_init, NULL, NULL) == 1);
+    assert(keel_vthread_join(manager, 0));
+    assert(atomic_load(&row.ran) == 2);
+    keel_vthread_destroy(manager);
+}
+
 int main(void) {
+    combined_limit();
     self_drain();
     for (int i = 0; i < 12; i++) {
         for (int mode = 0; mode < 6; mode++) {

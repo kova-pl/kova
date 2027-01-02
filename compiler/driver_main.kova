@@ -7,21 +7,25 @@ import host_platform.{host_dispatch_external_tool}
 
 import driver_inspect
 import driver_cli
+import ct_jit.bootstrap_stub.{ct_jit_bootstrap_route_check}
 import driver_diag_run
 import driver_check
+import driver_fix
+import driver.driver_patch
 import driver_fmt_lint
 import driver_link_args
 import driver_doc
 import driver_std.{driver_std_cli}
 import driver_query.{QUERY_USAGE, driver_query_cli}
-import driver_test_discover.{driver_argv_has_discover, driver_test_discover_cli}
+import driver.driver_test_discover.{driver_argv_has_discover, driver_test_discover_cli}
 import driver_c_bindgen
 import driver_daemon
-import driver_dev
+import driver.driver_dev
 import driver_lsp
 import driver_sysroot
 import driver_verify
 import driver_bench
+import driver_pkg.{driver_pkg_cli, driver_pkg_usage}
 import dev_cache.feature_gate.{dev_cache_mode_name}
 import dev_cache.pipeline_bridge.{pipeline_parse_cli_plan}
 import runtime_abi
@@ -62,21 +66,25 @@ pub struct DriverExecutable {
 }
 
 pub fn driver_usage() -> String {
-    return "Usage: kova <command> [options]\n" +
+    return ("Usage: kova <command> [options]\n" +
         "  check [file|directory|./...] [--syntax-only] [--format=json|agent] [--warn-serial-suspend]\n" +
-        "  build [file|project] [-o <output>] [--release] [--self-link] [--format=agent]\n" +
+        "  build [file|project] [-o <output>] [--release] [--size] [--strip-diagnostics] [--compact-rt] [--crt=static|system-ucrt] [--allocator=auto|system|mimalloc] [--self-link] [--format=agent]\n" +
         "  run [file|project] [-- <args...>]\n" +
         "  test [file|project] [--doc] [--json|--format=agent] [--seed=N] [--replay <token>]\n" +
+        "  fix <path...> [--dry-run | --apply] [--allow-semantic] [--json]\n" +
+        "  patch <file> --symbol <name> --expected-sha256 <hex> --replacement-file <path> [--dry-run] [--no-verify] [--json]\n" +
         "  fmt <file|directory> [--check] [--diff], fmt --stdin\n" +
         "  lint [file|directory|./...] [--preset=minimal|default|strict|agent] [--changed|--since=<rev>] [--deny-warnings] [--perf-hints] [--format=json|agent]\n" +
-        "  print-link-args [--target=<triple>] [--emit-obj-runtime] [--json]\n" +
+        "  print-link-args [--target=<triple>] [--pgo-order-file=<path>] [--emit-obj-runtime] [--size] [--strip-diagnostics] [--compact-rt] [--crt=static|system-ucrt] [--allocator=auto|system|mimalloc] [--json]\n" +
         "  doc [file|directory] [--html] [-o <output>] [--json]\n" +
         "  std <package> --compact\n" +
         "  query <symbol>... [--workspace] [--json] [--layer=l0|all] [--full] [--limit=N]\n" +
-        "  emit-header <file> -o <header> [--emit-layout-asserts] [--check <existing.h>]\n" +
-        "  init [dir] [--lib|--bin|--work]\n" +
+        "  emit-header <file> -o <header> [--emit-layout-asserts] [--check <existing.h>]\n") +
+        ("  init [dir] [--lib|--bin|--work]\n" +
         "  update [--project DIR] [--channel release|nightly] [--source github|ghcr] [--offline]\n" +
         "  fetch [project_dir] [--update] [--offline]\n" +
+        "  add <spec> [--rev <ref>|--tag <tag>|--branch <branch>] [--subdir <path>] [--path <dir>] [--dev] [--offline] [--frozen] [--json]\n" +
+        "  install [--frozen] [--offline] [--json]\n" +
         "  bindgen <file.h> [-o <out.kova>]\n" +
         "  inspect <file.kova>, inspect ai-context <file.kova> [--symbol <name>] [--format=json] [--slim] [--read-only] [--api-contracts <file>]\n" +
         "  holes <file.kova> [--symbol <name>] [--json]\n" +
@@ -85,33 +93,35 @@ pub fn driver_usage() -> String {
         "  tidy [project_dir] [--check] [--format=json]\n" +
         "  cache [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]\n" +
         "  resources status [--json]\n" +
-        "  explain <symbol> [metadata.json]\n" +
-        "  explain [--diagnostic] <CODE>\n" +
+        "  explain <symbol> [metadata.json]\n") +
+        ("  explain [--diagnostic] <CODE>\n" +
         "  check --format=agent [--diagnostic-page=N|--explain-trace=E-code]\n" +
         "  diff effects <before.analysis.json> <after.analysis.json> [<before-source> <after-source>]\n" +
         "  wasm pack-base --target=<triple> --out <dir>\n" +
         "  bench [file|package] [--runs N] [--compare <base.json>] [--asm <fn>] [--json]\n" +
         "  profile <fixture> [--metric <metric>] --json\n" +
         "  debug decode <packet> --symbols <dir> [--json]\n" +
+        "  pgo {inspect|merge|diff|recover|from-obs} --help\n" +
         "  obs {overview|probe open|drill-down|causal-slice|probe close} --target <socket>\n" +
         "  daemon {start|stop|status|serve|query-check} [--socket <path>] [--idle-secs <N>] [--json]\n" +
         "  sysroot {build|verify|path} [--std-dir <dir>] [-o <path>] [--strict] [--json]\n" +
         "  dev <entry.kova|project> [--watch <dir>] [--hotpatch-sock <path>] [--restart] [--once] [--cycles <N>] [--json] [--socket <path>]\n" +
-        "  verify <file|dir> [--json] [--emit-smt2 <dir>] [--solver <path>] [--timeout-ms <ms>] [--fn <name>]\n" +
-        "  lsp\n" +
+        "  verify <file|dir> [--json] [--emit-smt2 <dir>] [--solver <path>] [--timeout-ms <ms>] [--fn <name>]\n") +
+        ("  lsp\n" +
         "  <tool> [args...] (kova-<tool> beside compiler, in KOVA_TOOL_PATH, or PATH)\n" +
         "  help, --help, -h, --version\n" +
         "Sources: .kova; projects: mod.kova.\n" +
-        "Optimization: -O0 (default), -O2, -O3, -Os, -Oz, --opt=0/2/3/s/z; --release defaults to -O3.\n" +
-        "Compiler options: --target=<triple>, --backend=llvm|direct (default llvm), --coro-mode=auto|stackful|stackless (KOVA_CORO_MODE),\n" +
+        "Optimization: -O0 (default), -O2, -O3, -Os, -Oz, --opt=0/2/3/s/z; --release defaults to -O3; --size defaults to -Os.\n" +
+        "Compiler options: --target=<triple>, --backend=llvm|direct (default llvm), --coro-mode=stackless,\n" +
         "  --global-cache-dir <dir>, -Dname[=value], --link-lib=<lib>, --system-libs, --eject-build,\n" +
         "  --dump-ast, --dump-ir, --emit-llvm, --emit-bmeta, --emit-sema-json, --emit-mgr-graph[=format],\n" +
         "  --emit-cbpir <path>, --keep-obj <path>, --emit-analysis <path>, --analysis-filter <filter>,\n" +
         "  --timings, --time-report, --verify-llvm, --json, --format=json.\n" +
         "  --prove-stats reports static bounds and overflow traps eliminated in the entry package.\n" +
-        "Build options: --emit-obj [--export-only], --emit-depfile <path>, --shared, --emit-c-header <path>,\n" +
+        "Build options: --emit-obj [--export-only], --emit-depfile <path>, --shared, --emit-c-header <path>,\n") +
+        ("  --size, --strip-diagnostics, --compact-rt, --crt=static|system-ucrt, --allocator=auto|system|mimalloc,\n" +
         "  --release-symbols=none|line-tables, --timings-chrome <path>,\n" +
-        "  --obs=off|lite|train (default lite), --pgo-profile=<path.kpgo>, --pgo-use=<path.kpgo>, --use-verified-facts=<path.json>, --hotpatch, --hotpatch-sock=<path>, --obs-anchors=explicit, --verify-perf-lock,\n" +
+        "  --obs=off|lite|train (default lite), --ct-jit=auto|on|off|diff (default auto), --pgo-profile=<path.kpgo>, --pgo-use=<path.kpgo>, --use-verified-facts=live|off|<path.json>, --quarantine-store=<dir>, --obs-check-mode=elide|checked|canary|shadow, --emit-op-dict=<path>, --hotpatch, --hotpatch-sock=<path>, --obs-anchors=explicit, --verify-perf-lock,\n" +
         "  --wasm-chunks=single|layered, --wasm-bridge=full|none (standalone default none), --wasm-debug, --wasm-trace,\n" +
         "  --wasm-split-plan=<path>, --apply-plan, --dry-run, --wasm-static-manifest=<path>, --wasm-base-url=<url>.\n" +
         "Freestanding Wasm archives: --freestanding-archive[=standalone|layered].\n" +
@@ -119,11 +129,11 @@ pub fn driver_usage() -> String {
         "Run/test options: --probe <spec> (requires -O0), --sanitize=mem|address|leak|address,leak (test also accepts mem,quarantine).\n" +
         "Workspace options for build, run and test: --workspace or -p <package|glob> (--package).\n" +
         "Test options: --batch, --sim, --shrink, --track-alloc=<category>, --compiler <kova> (with --doc).\n" +
-        "Check options: --all-targets, --watch, --watch-once, --watch-cycles=N, --ci-governance (alias --ci) [--base-ref <ref>],\n" +
+        "Check options: --lint-std, --all-targets, --watch, --watch-once, --watch-cycles=N, --ci-governance (alias --ci) [--base-ref <ref>],\n" +
         "  --governance-base=<ref>, --governance-evidence=<path>, --analysis-worker (standalone).\n" +
-        "Lint options: --fix, --ai-hints, --strict-ai, --baseline <path>, --no-baseline,\n" +
-        "  --ack <id>, --ack-all, --reason <text>, --update-baseline, --show-acked.\n" +
-        "Exit status: 0 success, 1 command failure, 2 invalid usage or output failure.\n"
+        "Lint options: --fix, --ai-hints, --strict-ai, --baseline <path>, --no-baseline,\n") +
+        ("  --ack <id>, --ack-all, --reason <text>, --update-baseline, --show-acked.\n" +
+        "Exit status: 0 success, 1 command failure, 2 invalid usage or output failure.\n")
 }
 
 fn driver_scoped_usage(command: String) -> String {
@@ -132,6 +142,7 @@ fn driver_scoped_usage(command: String) -> String {
     if command == "sysroot" { return driver_sysroot_usage() }
     if command == "verify" { return driver_verify_usage() }
     if command == "dev" { return driver_dev_usage() }
+    if command == "add" || command == "install" { return driver_pkg_usage(command) }
     let native = "  --link-lib=<lib>              Link a native library (repeatable)\n" +
         "  --link-search=<dir>           Add a native library search directory\n" +
         "  --system-libs                 Allow system libraries in package builds\n"
@@ -162,7 +173,14 @@ fn driver_scoped_usage(command: String) -> String {
             "  --track-alloc=all|chunk|island|iobuf|cold_err|heap|pin\n" +
             "                                Select a runtime allocation category\n" +
             "  --obs=off|lite|train          Select flight recorder mode (default lite)\n" +
+            "  --profile-obs=PATH           Write compiler critical-path timings as JSON\n" +
+            "  --obs-flight=DIR             Save compiler flight recordings in DIR\n" +
+            "  --obs-slow-ms=N              Trigger capture after N ms of compiler time\n" +
+            "  --obs-pressure-percent=N     Trigger at N percent host memory use (1..100)\n" +
             "  --pgo-use=<path.kpgo>         Optimize native LLVM code using a training profile\n" +
+            "  --pgo-map=<path> --pgo-report=<path> --pgo-min-match=<0..100> --pgo-strict --pgo-require-runtime\n" +
+            "  --no-cache                    Disable build cache reuse for this build\n" +
+            "  --pgo-layout=auto|off|required --pgo-feedback=off|safe|experimental\n" +
             "  --pgo-profile=<path.kpgo>     Train output (defaults to KOVA_PGO_OUT or default.kpgo)\n" +
             "  --sanitize=address|leak|address,leak|mem|mem,quarantine\n" +
             "                                Enable memory/address/leak sanitization\n" + native +
@@ -179,7 +197,7 @@ fn driver_json_diagnostic(mut json: JsonBuilder, code: String, message: String, 
 }
 
 fn driver_main_error(plan: DriverCommandPlan, services: DriverServices, message: String, status: i64) -> i64 {
-    if plan.json_diagnostics {
+    if plan.json_diagnostics && plan.command != "print-link-args" {
         let mut json = JsonBuilder.create(); defer json.close()
         json.begin_object(); json.begin_field_array("diagnostics")
         driver_json_diagnostic(mut json, "E0000", message, -1); json.end_array(); json.end_object()
@@ -190,7 +208,7 @@ fn driver_main_error(plan: DriverCommandPlan, services: DriverServices, message:
 
 fn driver_usage_errors(plan: DriverCommandPlan, services: DriverServices) -> i64 {
     let mut i = 0
-    if plan.json_diagnostics && !driver_has_option(plan, "--probe") {
+    if plan.json_diagnostics && plan.command != "print-link-args" && !driver_has_option(plan, "--probe") {
         let mut json = JsonBuilder.create(); defer json.close()
         json.begin_object(); json.begin_field_array("diagnostics")
         while i < plan.diagnostics.len() { let item = plan.diagnostics.index_get(i); i += 1
@@ -232,7 +250,7 @@ fn driver_format_stdin(plan: DriverCommandPlan, services: DriverServices) -> i64
         source = source + chunk
     }
     let report = driver_format_stdin_source(source, DriverFmtOptions {
-        check: driver_has_option(plan, "--check"), diff: driver_has_option(plan, "--diff"),
+        check: driver_has_option(plan, "--check"), diff: driver_has_option(plan, "--diff")
     }, services.format)
     defer driver_fmt_report_destroy(report)
     return driver_fmt_output(services, report)
@@ -248,6 +266,9 @@ fn driver_fmt_output(services: DriverServices, report: DriverFmtReport) -> i64 {
 fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
     analyze: fn(String, String, bool, Option[DriverLintAnalysisOutput]) -> Result[String, String]) -> i64 {
     let options = DriverLintOptions {
+        warn_rules: "",
+        deny_rules: "",
+        allow_rules: "",
         deny_warnings: driver_has_option(plan, "--deny-warnings"),
         ai_hints: driver_has_option(plan, "--ai-hints"),
         perf_hints: driver_has_option(plan, "--perf-hints"),
@@ -265,7 +286,7 @@ fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
         changed: driver_has_option(plan, "--changed"),
         since: driver_option(plan, "--since") ?? "",
         page: builtin.lossy_to[i64](driver_unsigned(driver_option(plan, "--diagnostic-page") ?? "0") ?? 1),
-        experimental_doc_diag: driver_has_option(plan, "--experimental-doc-diag"),
+        experimental_doc_diag: driver_has_option(plan, "--experimental-doc-diag")
     }
     let profile = driver_option(plan, "--profile") ?? { "" }
     let manifest = driver_option(plan, "--obs-manifest") ?? { "" }
@@ -480,6 +501,12 @@ fn driver_main_with_compiler_cwd(argv: DomainVec[String], services: DriverServic
     if executable.is_some() && argv.len() >= 2 && argv.index_get(1) == "sysroot" {
         return driver_sysroot_cli(argv, services.compiler, services.out, services.err)
     }
+    if executable.is_some() && argv.len() >= 2 && argv.index_get(1) == "fix" {
+        return driver_fix_cli(argv, services.out, services.err)
+    }
+    if executable.is_some() && argv.len() >= 2 && argv.index_get(1) == "patch" {
+        return driver_patch_cli(argv, services.out, services.err)
+    }
     if executable.is_some() && argv.len() >= 2 && argv.index_get(1) == "verify" {
         return driver_verify_cli(argv, services.compiler, services.out, services.err)
     }
@@ -513,6 +540,19 @@ fn driver_main_with_compiler_cwd(argv: DomainVec[String], services: DriverServic
     let mut plan = driver_parse_cli(parse_argv); defer driver_plan_destroy(plan)
     request_env_owned = false
     plan.session = compile_session_from_plan_with_env(plan, request_env, has_request_env)
+    let mode = plan.session.config.coro_mode
+    if mode != "" && mode != "auto" && mode != "stackless" {
+        return driver_main_error(plan, services, "invalid KOVA_CORO_MODE, only stackless virtual threads are supported", DRIVER_USAGE)
+    }
+    if plan.session.config.ct_jit_mode != "" && driver_compile_command(plan.command) {
+        let ct_route = ct_jit_bootstrap_route_check(
+            plan.session.config.ct_jit_mode,
+            plan.session.config.ct_worker_bin,
+        ) catch |ct_err| {
+            return driver_main_error(plan, services, "CT-JIT: " + ct_err, DRIVER_FAILURE)
+        }
+        plan.session.config.ct_jit_route = ct_route
+    }
     if executable.is_some() && plan.command == "run" && plan.session.config.obs_runtime_dir == "" {
         let obs_dir = driver_daemon_prepare_run_obs_dir(services.compiler)
         if obs_dir != "" {
@@ -591,6 +631,9 @@ fn driver_main_with_compiler_cwd(argv: DomainVec[String], services: DriverServic
     }
     if plan.command == "fetch" && plan.action == "host" {
         if let Some(adapter) = executable { return adapter.fetch(plan.program_args, services.out, services.err) }
+    }
+    if (plan.command == "add" || plan.command == "install") && plan.action == "host" {
+        return driver_pkg_cli(plan.command, plan.program_args, services.out, services.err)
     }
     if plan.action == "host" && (plan.command != "lint" || executable.is_none()) {
         if executable.is_some() && !driver_command_known(plan.command) {

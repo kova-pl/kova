@@ -1,0 +1,225 @@
+//! Regression tests for OsFs.valid_relative alignment and pre-fence path validation.
+
+import std.bytes.{Bytes}
+import std.fs.{OsFs}
+import std.fs.capability.{FsErr, OpenOptions}
+import std.testing.{assert, assert_eq, assert_msg, with_temp_write_fence}
+
+fn make_temp_root() -> Result[(OsFs, String), FsErr] {
+    let base = OsFs.open(".")?
+    let name = base.temp_dir()?
+    let root = OsFs.open(name) catch err {
+        base.remove_all(name) catch {}
+        base.destroy()
+        return Err(err)
+    }
+    base.destroy()
+    return Ok((root, name))
+}
+
+fn cleanup_temp_root(name: String) -> void {
+    let base = OsFs.open(".") catch { return }
+    defer base.destroy()
+    base.remove_all(name) catch {}
+}
+
+fn assert_invalid_path(res: Result[void, FsErr], label: String) -> void {
+    match res {
+        Err(FsErr.InvalidPath) => {},
+        Ok(_) => assert_msg(false, label),
+        Err(_) => assert_msg(false, label),
+    }
+}
+
+fn assert_path_escape(res: Result[void, FsErr], label: String) -> void {
+    match res {
+        Err(FsErr.PathEscape) => {},
+        Ok(_) => assert_msg(false, label),
+        Err(_) => assert_msg(false, label),
+    }
+}
+
+fn check_open_file_invalid(fs: OsFs, path: String, options: OpenOptions, label: String) -> void {
+    let f = fs.open_file(path, options) catch err {
+        match err {
+            FsErr.InvalidPath => return,
+            _ => {
+                assert_msg(false, label)
+                return
+            },
+        }
+    }
+    f.drop()
+    assert_msg(false, label)
+}
+
+fn check_open_file_not_a_file(fs: OsFs, path: String, options: OpenOptions, label: String) -> void {
+    let f = fs.open_file(path, options) catch err {
+        match err {
+            FsErr.NotAFile => return,
+            _ => {
+                assert_msg(false, label)
+                return
+            },
+        }
+    }
+    f.drop()
+    assert_msg(false, label)
+}
+
+fn check_open_file_path_escape(fs: OsFs, path: String, options: OpenOptions, label: String) -> void {
+    let f = fs.open_file(path, options) catch err {
+        match err {
+            FsErr.PathEscape => return,
+            _ => {
+                assert_msg(false, label)
+                return
+            },
+        }
+    }
+    f.drop()
+    assert_msg(false, label)
+}
+
+fn write_bytes_helper(fs: OsFs, path: String) -> Result[void, FsErr] {
+    let mut payload = Bytes.try_with_capacity(4) catch {
+        assert_msg(false, "alloc Bytes")
+        return Err(FsErr.Other)
+    }
+    payload.append_bytes("hi".as_bytes()) catch {
+        payload.drop()
+        assert_msg(false, "append Bytes")
+        return Err(FsErr.Other)
+    }
+    let res = fs.write_bytes_atomic(path, mut payload)
+    payload.drop()
+    return res
+}
+
+fn check_invalid_paths_on_fs(fs: OsFs) -> void {
+    let bad: [6]String = [
+        "/outside",
+        "../escape",
+        "a\\..\\b",
+        "C:\\foo",
+        "a:b",
+        "",
+    ]
+    let mut i = 0
+    while i < 6 {
+        let p = bad[i] + ""
+        assert_invalid_path(fs.mkdir_all(p), "mkdir_all invalid path")
+        assert_invalid_path(write_bytes_helper(fs, p), "write_bytes_atomic invalid path")
+        assert_invalid_path(fs.remove(p), "remove invalid path")
+        assert_invalid_path(fs.remove_all(p), "remove_all invalid path")
+        assert_invalid_path(fs.rename(p, "dst.txt"), "rename from invalid path")
+        assert_invalid_path(fs.rename("src.txt", p), "rename to invalid path")
+        assert_invalid_path(fs.chmod(p, 420), "chmod invalid path")
+        check_open_file_invalid(fs, p, OpenOptions.write_only(), "open_file write invalid path")
+        check_open_file_invalid(fs, p, OpenOptions.read_only(), "open_file read invalid path")
+        i += 1
+    }
+
+    // Root dot paths normalize to zero components and must fail with InvalidPath
+    // before reaching the write fence (and without incrementing blocked_write_count).
+    let root_dots: [4]String = [
+        ".",
+        "./",
+        "./.",
+        ".//./",
+    ]
+    let mut j = 0
+    while j < 4 {
+        let rp = root_dots[j] + ""
+        assert_invalid_path(write_bytes_helper(fs, rp), "write_bytes_atomic root dot")
+        assert_invalid_path(fs.remove(rp), "remove root dot")
+        assert_invalid_path(fs.remove_all(rp), "remove_all root dot")
+        assert_invalid_path(fs.rename(rp, "dst.txt"), "rename from root dot")
+        assert_invalid_path(fs.rename("src.txt", rp), "rename to root dot")
+        assert_invalid_path(fs.chmod(rp, 420), "chmod root dot")
+        j += 1
+    }
+
+    // File.open on root dot paths with write options must fail before the write fence
+    // with the exact same error codes as unfenced mode.
+    check_open_file_not_a_file(fs, ".", OpenOptions.write_only(), "open_file write root dot")
+    check_open_file_invalid(fs, "./", OpenOptions.write_only(), "open_file write ./")
+    check_open_file_invalid(fs, "./.", OpenOptions.write_only(), "open_file write ./.")
+
+    // Read-only open on "." must remain valid (opens capability root directory).
+    let root_dir = fs.open_file(".", OpenOptions.read_only()) catch {
+        assert_msg(false, "open_file read root dot should succeed")
+        return
+    }
+    root_dir.drop()
+}
+
+fn fenced_invalid_paths_body() -> i64 {
+    let fs = OsFs.open(".") catch {
+        assert_msg(false, "OsFs.open(.) in fence")
+        return 0
+    }
+    defer fs.destroy()
+    check_invalid_paths_on_fs(fs)
+    return 1
+}
+
+fn fenced_valid_outside_body() -> i64 {
+    let fs = OsFs.open(".") catch {
+        assert_msg(false, "OsFs.open(.) in fence")
+        return 0
+    }
+    defer fs.destroy()
+    assert_path_escape(fs.mkdir_all("outside_valid_rel_dir"), "fenced mkdir_all outside")
+    assert_path_escape(write_bytes_helper(fs, "outside_valid_rel.txt"), "fenced write_bytes_atomic outside")
+    assert_path_escape(fs.remove("outside_valid_rel.txt"), "fenced remove outside")
+    check_open_file_path_escape(fs, "outside_valid_rel.txt", OpenOptions.write_only(), "fenced open_file outside")
+    return 1
+}
+
+@test
+fn test_osfs_invalid_paths_unfenced_and_fenced() -> void {
+    let (fs, root_rel) = make_temp_root() catch {
+        assert_msg(false, "setup temp root")
+        return
+    }
+    defer {
+        fs.destroy()
+        cleanup_temp_root(root_rel)
+    }
+
+    // 1. Unfenced mode: all invalid and root-dot paths strictly return exact errors
+    check_invalid_paths_on_fs(fs)
+
+    // 1b. mkdir_all(".") remains allowed as a no-op on the capability root
+    match fs.mkdir_all(".") {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "mkdir_all(.) should succeed"),
+    }
+
+    // 2. Stat predicates reject backslashes and colons consistently with rt_fs.c
+    assert(!fs.exists("a\\b"))
+    assert(!fs.is_file("a\\b"))
+    assert(!fs.is_dir("a\\b"))
+    assert(!fs.exists("C:foo"))
+    assert(!fs.is_file("C:foo"))
+    assert(!fs.is_dir("C:foo"))
+    assert(!fs.exists("a:b"))
+    assert(!fs.is_file("a:b"))
+    assert(!fs.is_dir("a:b"))
+
+    // 3. Fenced mode: invalid and root-dot paths fail before write fence and do NOT pollute blocked_write_count
+    let fence_dir = "./" + root_rel + "/fence_only"
+    fs.mkdir_all("fence_only") catch {
+        assert_msg(false, "mkdir fence_only")
+        return
+    }
+    let (ok_inv, snap_inv) = with_temp_write_fence(fence_dir, fenced_invalid_paths_body)
+    assert_eq(ok_inv, 1)
+    assert_eq(snap_inv.blocked_write_count, 0)
+
+    // 4. Valid relative paths outside the fence still hit the write fence -> Err(FsErr.PathEscape)
+    let (ok_esc, snap_esc) = with_temp_write_fence(fence_dir, fenced_valid_outside_body)
+    assert_eq(ok_esc, 1)
+    assert_eq(snap_esc.blocked_write_count, 4)
+}

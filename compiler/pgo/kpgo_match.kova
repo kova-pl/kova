@@ -1,0 +1,193 @@
+//! Linear join over sorted structural identities. Profile, current program,
+//! and invocation mass use separate denominators.
+package stage1.pgo.kpgo_match
+
+import stage1.pir.cbpir_pgo.{PgoCatalog, CbpirPgoSite}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoEvidence, PgoIndirectTarget, PgoAffinity}
+import stage1.pgo.kpgo_catalog.{kpgo_function}
+import stage1.pgo.kpgo_codec_v2.{Profile, Target, Site, edge_count, function_less, kpgo_decode_v2, le}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.text.{starts_with}
+import std.internal.rt.{byte_slice_raw}
+
+pub const OVERALL: i64 = 0
+pub const STANDARD: i64 = 1
+pub const RUNTIME: i64 = 2
+pub const APPLICATION: i64 = 3
+
+pub struct Coverage {
+    pub matched: i64,
+    pub eligible: i64,
+    pub current: i64,
+    pub matched_entries: i64,
+    pub matched_edges: i64,
+    pub edges: i64,
+    pub hits: f64,
+    pub mass: f64,
+    pub missing_symbol: i64,
+    pub signature_changed: i64,
+    pub cfg_changed: i64,
+}
+
+fn percent(n: f64, d: f64) -> Option[f64] {
+    if d == 0.0 { return None }
+    return Some(100.0 * n / d)
+}
+
+fn low(n: Option[f64], limit: f64) -> bool {
+    if let Some(value) = n { return value < limit }
+    return false
+}
+
+impl Coverage {
+    pub fn fn_match(self) -> Option[f64] {
+        return percent(builtin.lossy_to[f64](self.matched), builtin.lossy_to[f64](self.eligible))
+    }
+    pub fn edge_match(self) -> Option[f64] {
+        return percent(builtin.lossy_to[f64](self.matched_edges), builtin.lossy_to[f64](self.edges))
+    }
+    pub fn hot_coverage(self) -> Option[f64] { return percent(self.hits, self.mass) }
+    pub fn program_coverage(self) -> Option[f64] {
+        return percent(builtin.lossy_to[f64](self.matched), builtin.lossy_to[f64](self.current))
+    }
+    pub fn warn(self) -> bool {
+        return low(self.fn_match(), 70.0) || low(self.edge_match(), 70.0) || low(self.hot_coverage(), 70.0)
+    }
+}
+
+pub struct MatchReport {
+    pub plan: CbpirPgoPlan,
+    pub summaries: DomainVec[Coverage],
+}
+
+impl MatchReport {
+    pub fn destroy(self) {
+        self.plan.destroy()
+        self.summaries.drop()
+    }
+}
+
+fn group(pkg: String) -> i64 {
+    if pkg == "std" || starts_with(pkg, "std.") { return STANDARD }
+    if pkg == "rt" || starts_with(pkg, "rt.") { return RUNTIME }
+    return APPLICATION
+}
+
+fn attach(plan: CbpirPgoPlan, site: CbpirPgoSite, row: Site, caller: String, absent: bool) {
+    let first = plan.counts.len()
+    let offset = plan.targets.len()
+    let s = row.payload
+    if !absent {
+        if row.kind == 4 {
+            plan.counts.push(le(s, 0, 8))
+            plan.counts.push(le(s, 8, 8))
+            for i in 0..builtin.bitcast[i64](le(s, 16, 1)) {
+                let pos = 24 + i * 40
+                let calls = le(s, pos + 32, 8)
+                let callee = byte_slice_raw(s, pos, pos + 32)
+                plan.targets.push(PgoIndirectTarget { sym_hash: callee, calls: calls })
+                if row.source == 1 {
+                    plan.affinity.push(PgoAffinity { caller: caller, callee: callee,
+                        calls: calls, estimated: false })
+                }
+            }
+        } else {
+            for i in 0..edge_count(row) {
+                let prefix: i64 = if row.kind == 3 { 4 } else if row.kind == 6 && i >= 3 { 2 } else { 0 }
+                plan.counts.push(le(s, prefix + i * 8, 8))
+            }
+        }
+    }
+    plan.evidence.push(PgoEvidence { site: site, source: builtin.lossy_to[u8](row.source),
+        quality: builtin.lossy_to[u16](row.quality), observations: row.observations, lost: row.lost,
+        target_offset: offset, target_count: plan.targets.len() - offset,
+        first: first, count: plan.counts.len() - first, absent: absent })
+}
+
+fn summarize(mut dst: Coverage, src: Coverage) -> Coverage {
+    dst.current += src.current
+    dst.eligible += src.eligible
+    dst.matched += src.matched
+    dst.matched_entries += src.matched_entries
+    dst.edges += src.edges
+    dst.matched_edges += src.matched_edges
+    dst.hits += src.hits
+    dst.mass += src.mass
+    dst.missing_symbol += src.missing_symbol
+    dst.signature_changed += src.signature_changed
+    dst.cfg_changed += src.cfg_changed
+    return dst
+}
+
+fn join(p: Profile, cat: PgoCatalog, absent: DomainMap[String, bool], report: MatchReport) -> Result[void, String] {
+    let symbols = DomainMap[String, bool].new()
+    defer symbols.drop()
+    let signatures = DomainMap[String, bool].new()
+    defer signatures.drop()
+    let stats = report.summaries
+    for i in 0..cat.functions.len() {
+        let r = cat.functions.index_get(i)
+        let k = group(r.pkg)
+        let mut c = stats.index_get(k)
+        c.current += 1
+        let _ = stats.set(k, c)
+        let _ = symbols.insert(r.pkg + r.sym_hash, true)
+        let _ = signatures.insert(r.pkg + r.signature, true)
+    }
+    let mut j: i64 = 0
+    for i in 0..p.functions.len() {
+        let r = p.functions.index_get(i)
+        let k = group(r.pkg)
+        let mut c = stats.index_get(k)
+        c.eligible += 1
+        while j < cat.functions.len() && function_less(kpgo_function(cat.functions.index_get(j)), r) { j += 1 }
+        let matched = j < cat.functions.len() && !function_less(r, kpgo_function(cat.functions.index_get(j)))
+        if matched { c.matched += 1 }
+        else if signatures.contains(r.pkg + r.signature) { c.cfg_changed += 1 }
+        else if symbols.contains(r.pkg + r.sym_hash) { c.signature_changed += 1 }
+        else { c.missing_symbol += 1 }
+        let mut entry = false
+        for n in r.first..r.first + r.count {
+            let row = p.sites.index_get(n)
+            let edges = edge_count(row)
+            c.edges += edges
+            let mass = if row.kind == 1 && row.source == 1 { builtin.lossy_to[f64](le(row.payload, 0, 8)) } else { 0.0 }
+            c.mass += mass
+            if !matched { continue }
+            let cur = cat.functions.index_get(j)
+            if row.ordinal >= cur.count { continue }
+            let site = cat.sites.index_get(cur.first + row.ordinal)
+            if builtin.to[i64](site.kind) != row.kind || site.shape_hash != row.shape { continue }
+            if edges != builtin.to[i64](site.edge_count) { return Err("kpgo: catalog edge cardinality") }
+            if row.kind == 1 && row.ordinal == 0 && row.lost == 0 &&
+                (row.source == 1 || row.observations != 0) { entry = true }
+            c.matched_edges += edges
+            c.hits += mass
+            attach(report.plan, site, row, cur.sym_hash, absent.get(site.key) ?? { false })
+        }
+        if entry { c.matched_entries += 1 }
+        let _ = stats.set(k, c)
+    }
+    for i in 1..4 { let _ = stats.set(0, summarize(stats.index_get(0), stats.index_get(i))) }
+    return Ok(void)
+}
+
+pub fn kpgo_match(wire: String, target: Target, cat: PgoCatalog, absent: DomainMap[String, bool],
+                  strict: bool, minimum: i64) -> Result[MatchReport, String] {
+    if minimum < 0 || minimum > 100 { return Err("kpgo: invalid minimum") }
+    let p = kpgo_decode_v2(wire, Some(target))?
+    defer p.destroy()
+    let report = MatchReport { plan: CbpirPgoPlan.create(cat.digest), summaries: DomainVec[Coverage].new() }
+    for i in 0..4 {
+        report.summaries.push(Coverage { matched: 0, eligible: 0, current: 0, matched_entries: 0, matched_edges: 0, edges: 0,
+            hits: 0.0, mass: 0.0, missing_symbol: 0, signature_changed: 0, cfg_changed: 0 })
+    }
+    join(p, cat, absent, report) catch err { report.destroy(); return Err(err) }
+    let overall = report.summaries.index_get(0)
+    if strict && low(overall.fn_match(), builtin.lossy_to[f64](minimum)) {
+        report.destroy()
+        return Err("kpgo: below minimum function match")
+    }
+    return Ok(report)
+}

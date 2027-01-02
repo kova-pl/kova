@@ -1,0 +1,127 @@
+package manager_bug
+
+import std.mem.{ArenaMgr}
+
+@manager_exit_lemma(kind: "reset", owner: "live")
+@requires(live > 0)
+@ensures(result == 0)
+pub fn skipped_reset(live: i64) -> i64 {
+    if live == 7 { return live }
+    return 0
+}
+
+@ensures(result >= 0)
+pub fn client() -> i64 {
+    return skipped_reset(7)
+}
+
+@ensures(result >= 0)
+pub fn violates_entry(x: i64) -> i64 {
+    return skipped_reset(x)
+}
+
+@manager_exit_lemma(kind: "bind", owner: "a")
+@ensures(boundary_exit() != BoundaryExit.Cancel || ready)
+pub fn unprotected_cancel(a: ArenaMgr, ready: bool) {
+    with (mem: a) { yield() }
+}
+
+@manager_exit_lemma(kind: "bind", owner: "a")
+@ensures(boundary_exit() != BoundaryExit.EarlyReturn)
+pub fn unprotected_return(a: ArenaMgr, flag: bool) -> bool {
+    with (mem: a) {
+        if flag { return true }
+    }
+    return false
+}
+
+@manager_exit_lemma(kind: "bind", owner: "a")
+@ensures(boundary_exit() != BoundaryExit.Error)
+pub fn unprotected_error(a: ArenaMgr, flag: bool) -> Result[i64, i64] {
+    let r: Result[i64, i64] = if flag { Err(7) } else { Ok(3) }
+    with (mem: a) { let _ = r? }
+    return Ok(0)
+}
+
+@manager_exit_lemma(kind: "bind", owner: "a")
+@ensures(boundary_exit() != BoundaryExit.Break)
+@ensures(boundary_exit() != BoundaryExit.Continue)
+pub fn unprotected_loop(a: ArenaMgr) {
+    let mut n: i64 = 0
+    while n < 2 {
+        with (mem: a) {
+            n += 1
+            if n == 1 { continue }
+            break
+        }
+    }
+}
+
+@manager_exit_lemma(kind: "bind", owner: "a")
+@ensures(boundary_exit() != BoundaryExit.Unwind)
+pub fn unprotected_unwind(a: ArenaMgr, flag: bool) {
+    with (mem: a) {
+        if flag { trap() }
+    }
+}
+
+@manager_exit_lemma(kind: "bind", owner: "a")
+@requires(!ready)
+@ensures(boundary_exit() == BoundaryExit.Normal || ready)
+pub fn normal_only(a: ArenaMgr, ready: bool) {
+    with (mem: a) { yield() }
+}
+
+fn pause_helper() { yield() }
+
+@manager_exit_lemma(kind: "bind", owner: "inner")
+@ensures(boundary_exit() != BoundaryExit.Cancel || ok)
+fn inner_operation(inner: ArenaMgr, ok: bool) {
+    with (mem: inner) { pause_helper() }
+}
+
+@manager_exit_lemma(kind: "bind", owner: "a")
+@ensures(boundary_exit() != BoundaryExit.Cancel || ready)
+pub fn helper_cancel(a: ArenaMgr, ready: bool) {
+    with (mem: a) { inner_operation(a, true) }
+}
+
+@manager_exit_lemma(kind: "reset", owner: "ready")
+@ensures(boundary_exit() != BoundaryExit.Unwind || ready)
+pub fn bare_unwind(ready: bool) {
+    if !ready { trap() }
+}
+
+@manager_exit_lemma(kind: "release", owner: "n")
+@requires(n >= 0)
+@decreases(n)
+@ensures(boundary_exit() == BoundaryExit.Error)
+fn recursive_error(n: i64) -> Result[i64, i64] {
+    if n == 0 { return Err(7) }
+    return recursive_error(n - 1)
+}
+
+@ensures(result == 1)
+pub fn recursive_client(x: i64) -> i64 {
+    let _ = recursive_error(2)
+    return x
+}
+
+fn keep(value: bool) -> bool { return value }
+fn invert(value: bool) -> bool { return !value }
+
+@manager_exit_lemma(kind: "bind", owner: "a", body: "body")
+@ensures(result == ready)
+fn invoke_body(a: ArenaMgr, ready: bool, body: fn(bool) -> bool) -> bool {
+    with (mem: a) { return body(ready) }
+}
+
+@ensures(result == ready)
+pub fn valid_callback(a: ArenaMgr, ready: bool) -> bool {
+    return invoke_body(a, ready, keep)
+}
+
+@ensures(result != ready)
+pub fn invalid_callback(a: ArenaMgr, ready: bool) -> bool {
+    return invoke_body(a, ready, invert)
+}

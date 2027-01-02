@@ -3,6 +3,7 @@
 
 package std.sync
 
+import std.sync.queue_core
 import std.time.{Deadline}
 import std.bytes.bytesize.{ByteSize}
 import std.internal.rt.{keel_resource_next_incarnation, keel_task_ambient_cancel}
@@ -17,6 +18,7 @@ const BYTE_WAIT_OK: i32 = 1
 const BYTE_WAIT_CANCELED: i32 = 2
 const BYTE_WAIT_TIMED_OUT: i32 = 3
 const BYTE_WAIT_CLOSED: i32 = 4
+const BYTE_WAIT_INIT_FAILED: i32 = 6
 
 const BYTE_RESERVE_MODE: usize = 0
 const BYTE_READ_MODE: usize = 1
@@ -35,6 +37,7 @@ pub enum ByteChanErr {
     QuotaCanceled(u32),
     QuotaTimedOut(u32),
     InvalidReservation,
+    OutOfMemory,
 }
 
 struct ByteQuotaState {
@@ -47,16 +50,26 @@ struct ByteQuotaState {
     next_reservation_seq: u64,
     live_reservations: i64,
     reservations: i64,
+    slot_pages: i64,
+    free_slot: i64,
     head: i64,
     tail: i64,
 }
 
-// A reservation allocates its queue node. Sending writes the value directly
-// after this header and moves the node from the reservation list to the FIFO.
+// Slots have stable addresses until destroy, even after their payload node
+// was sent or freed. The channel-wide sequence is the slot generation.
+// A zero node marks a free slot, whose next link belongs to the free list.
+struct ByteSlot {
+    node: i64,
+    sequence: u64,
+    prev: i64,
+    next: i64,
+}
+
 struct ByteNode {
     next: i64,
     bytes: i64,
-    sequence: u64,
+    slot: i64,
     held: bool,
 }
 
@@ -68,6 +81,7 @@ pub struct ByteReservation {
     pub issued_seq: u64,
     owner: i64,
     owner_incarnation: u64,
+    slot: i64,
 }
 
 impl ByteReservation {
@@ -76,8 +90,8 @@ impl ByteReservation {
     }
 
     pub fn release(move self) -> Result[i64, ByteChanErr] {
-        let ByteReservation { owner: owner, owner_incarnation: incarnation, issued_seq: sequence, .. } = move self
-        return byte_release_claim(owner, incarnation, sequence)
+        let ByteReservation { owner: owner, owner_incarnation: incarnation, issued_seq: sequence, slot: slot, .. } = move self
+        return byte_release_claim(owner, incarnation, slot, sequence)
     }
 }
 
@@ -118,24 +132,57 @@ fn byte_node_store(address: i64, node: ByteNode) {
     unsafe { ptr_store[ByteNode](address, 0, node) }
 }
 
+// Allocate a fixed page only when concurrent reservations hit a new high.
+// The leading word links the pages for destruction. No slot ever relocates.
+fn byte_grow_slots(mut state: ByteQuotaState) -> bool {
+    let width = builtin.size_of[ByteSlot]()
+    let page = __alloc_state(builtin.size_of[i64]() + 32 * width)
+    if page == 0 { return false }
+    unsafe { ptr_store[i64](page, 0, state.slot_pages) }
+    state.slot_pages = page
+    for i in 0..32 {
+        let slot = page + builtin.size_of[i64]() + i * width
+        unsafe { ptr_store[ByteSlot](slot, 0, ByteSlot {
+            node: 0, sequence: 0, prev: 0, next: state.free_slot
+        }) }
+        state.free_slot = slot
+    }
+    return true
+}
+
 fn byte_reserve(owner: usize, _mode: usize, request: usize, _third: usize, waiter: usize) -> i32 {
     let address = builtin.lossy_to[i64](owner)
     let claim = builtin.lossy_to[i64](request)
     let mut state = byte_state_load(address)
-    if state.closed { return BYTE_WAIT_CLOSED }
     let mut node = byte_node_load(claim)
-    if node.bytes > state.limit_bytes - state.used_bytes - state.reserved_bytes ||
+    let held = queue_core.reserve(state.closed, state.limit_bytes - state.used_bytes, state.reserved_bytes, node.bytes)
+    if state.closed { return BYTE_WAIT_CLOSED }
+    if held < 0 ||
         unsafe { keel_sync_resource_preceded(owner, waiter, BYTE_RESERVE_MODES) } {
         node.held = true
         byte_node_store(claim, node)
         return 0
     }
 
-    node.sequence = state.next_reservation_seq
-    node.next = state.reservations
+    if state.free_slot == 0 && !byte_grow_slots(mut state) {
+        return BYTE_WAIT_INIT_FAILED
+    }
+    let slot = state.free_slot
+    state.free_slot = unsafe { ptr_load[ByteSlot](slot, 0) }.next
+    node.slot = slot
+    unsafe {
+        if state.reservations != 0 {
+            let mut head = ptr_load[ByteSlot](state.reservations, 0)
+            head.prev = slot
+            ptr_store[ByteSlot](state.reservations, 0, head)
+        }
+        ptr_store[ByteSlot](slot, 0, ByteSlot {
+            node: claim, sequence: state.next_reservation_seq, prev: 0, next: state.reservations
+        })
+    }
     state.next_reservation_seq += 1
-    state.reservations = claim
-    state.reserved_bytes += node.bytes
+    state.reservations = slot
+    state.reserved_bytes = held
     state.live_reservations += 1
     byte_node_store(claim, node)
     byte_state_store(address, state)
@@ -143,13 +190,14 @@ fn byte_reserve(owner: usize, _mode: usize, request: usize, _third: usize, waite
 }
 
 // Called under the resource gate. Unlinks the head node and releases its byte charge.
-fn byte_pop_head(mut state: ByteQuotaState) -> (ByteQuotaState, i64) {
+fn byte_pop_head(initial: ByteQuotaState) -> (ByteQuotaState, i64) {
+    let mut state = initial
     let address = state.head
     if address == 0 { return (state, 0) }
     let node = byte_node_load(address)
     state.head = node.next
     if state.head == 0 { state.tail = 0 }
-    state.used_bytes -= node.bytes
+    state.used_bytes = queue_core.release(state.used_bytes, node.bytes)
     return (state, address)
 }
 
@@ -167,38 +215,37 @@ fn byte_claim_node(owner: usize, _mode: usize, result_slot: usize, _third: usize
 }
 
 // Called under the resource gate. Accounting uses the channel's recorded charge.
-fn byte_unlink_reservation(mut state: ByteQuotaState, sequence: u64) -> (ByteQuotaState, i64) {
-    let mut previous: i64 = 0
-    let mut address = state.reservations
-    while address != 0 {
-        let node = byte_node_load(address)
-        if node.sequence == sequence {
-            if previous == 0 {
-                state.reservations = node.next
-            } else {
-                let mut prior = byte_node_load(previous)
-                prior.next = node.next
-                byte_node_store(previous, prior)
-            }
-            state.reserved_bytes -= node.bytes
-            state.live_reservations -= 1
-            return (state, address)
+fn byte_unlink_reservation(initial: ByteQuotaState, incarnation: u64, slot: i64, sequence: u64) -> (ByteQuotaState, i64) {
+    let mut state = initial
+    if state.incarnation != incarnation || slot == 0 { return (state, 0) }
+    unsafe {
+        let entry = ptr_load[ByteSlot](slot, 0)
+        if entry.node == 0 || entry.sequence != sequence { return (state, 0) }
+        if entry.prev == 0 {
+            state.reservations = entry.next
+        } else {
+            let mut prev = ptr_load[ByteSlot](entry.prev, 0)
+            prev.next = entry.next
+            ptr_store[ByteSlot](entry.prev, 0, prev)
         }
-        previous = address
-        address = node.next
+        if entry.next != 0 {
+            let mut next = ptr_load[ByteSlot](entry.next, 0)
+            next.prev = entry.prev
+            ptr_store[ByteSlot](entry.next, 0, next)
+        }
+        ptr_store[ByteSlot](slot, 0, ByteSlot { node: 0, sequence: 0, prev: 0, next: state.free_slot })
+        state.free_slot = slot
+        state.reserved_bytes = queue_core.release(state.reserved_bytes, byte_node_load(entry.node).bytes)
+        state.live_reservations -= 1
+        return (state, entry.node)
     }
-    return (state, 0)
 }
 
-fn byte_release_claim(address: i64, incarnation: u64, sequence: u64) -> Result[i64, ByteChanErr] {
+fn byte_release_claim(address: i64, incarnation: u64, slot: i64, sequence: u64) -> Result[i64, ByteChanErr] {
     let owner = builtin.lossy_to[usize](address)
     let gate = unsafe { keel_sync_resource_lock(owner) }
     let current = byte_state_load(address)
-    if current.incarnation != incarnation {
-        unsafe { keel_sync_resource_unlock(gate) }
-        return Err(ByteChanErr.InvalidReservation)
-    }
-    let (state, node) = byte_unlink_reservation(current, sequence)
+    let (state, node) = byte_unlink_reservation(current, incarnation, slot, sequence)
     if node == 0 {
         unsafe { keel_sync_resource_unlock(gate) }
         return Err(ByteChanErr.InvalidReservation)
@@ -217,6 +264,7 @@ fn byte_wait_error(status: i32, held: bool) -> ByteChanErr {
         return if held { ByteChanErr.QuotaTimedOut(HOLD_REASON_BYTE_QUOTA_FULL) } else { ByteChanErr.Timeout }
     }
     if status == BYTE_WAIT_CLOSED { return ByteChanErr.Closed }
+    if status == BYTE_WAIT_INIT_FAILED { return ByteChanErr.OutOfMemory }
     return ByteChanErr.OverByteQuota(HOLD_REASON_BYTE_QUOTA_FULL)
 }
 
@@ -232,10 +280,10 @@ impl[T] ByteBoundedChannel[T] {
         byte_state_store(address, ByteQuotaState {
             incarnation: incarnation, limit_bytes: limit, used_bytes: 0, reserved_bytes: 0, high_water_bytes: 0,
             closed: false, next_reservation_seq: 1, live_reservations: 0,
-            reservations: 0, head: 0, tail: 0,
+            reservations: 0, slot_pages: 0, free_slot: 0, head: 0, tail: 0
         })
         return ByteBoundedChannel[T] {
-            byte_limit: limit, state: address, incarnation: incarnation,
+            byte_limit: limit, state: address, incarnation: incarnation
         }
     }
 
@@ -245,7 +293,7 @@ impl[T] ByteBoundedChannel[T] {
         unsafe { keel_sync_resource_unlock(gate) }
         return ByteChanSnapshot {
             byte_limit: state.limit_bytes, used_bytes: state.used_bytes, reserved_bytes: state.reserved_bytes,
-            high_water_bytes: state.high_water_bytes, live_reservations: state.live_reservations, closed: state.closed,
+            high_water_bytes: state.high_water_bytes, live_reservations: state.live_reservations, closed: state.closed
         }
     }
 
@@ -289,7 +337,7 @@ impl[T] ByteBoundedChannel[T] {
         let mask = builtin.align_of[T]() - 1
         let address = __alloc_state(builtin.size_of[ByteNode]() + mask + builtin.size_of[T]())
         assert_msg(address != 0, "ByteBoundedChannel node allocation failed")
-        byte_node_store(address, ByteNode { next: 0, bytes: bytes, sequence: 0, held: false })
+        byte_node_store(address, ByteNode { next: 0, bytes: bytes, slot: 0, held: false })
         return Ok((address, bytes))
     }
 
@@ -312,10 +360,11 @@ impl[T] ByteBoundedChannel[T] {
         }
         let gate = unsafe { keel_sync_resource_lock(owner) }
         let node = byte_node_load(address)
+        let entry = unsafe { ptr_load[ByteSlot](node.slot, 0) }
         unsafe { keel_sync_resource_unlock(gate) }
         return Ok(ByteReservation {
-            bytes: bytes, owner: self.state, owner_incarnation: self.incarnation, issued_seq: node.sequence,
-            hold_reason: if node.held { HOLD_REASON_BYTE_QUOTA_FULL } else { 0 },
+            bytes: bytes, owner: self.state, owner_incarnation: self.incarnation, issued_seq: entry.sequence, slot: node.slot,
+            hold_reason: if node.held { HOLD_REASON_BYTE_QUOTA_FULL } else { 0 }
         })
     }
 
@@ -350,11 +399,11 @@ impl[T] ByteBoundedChannel[T] {
             drop(move value)
             return Err(ByteChanErr.InvalidReservation)
         }
-        let ByteReservation { issued_seq: sequence, .. } = move reservation
+        let ByteReservation { issued_seq: sequence, slot: slot, .. } = move reservation
         let owner = builtin.lossy_to[usize](self.state)
         let gate = unsafe { keel_sync_resource_lock(owner) }
         let current = byte_state_load(self.state)
-        let (next, address) = byte_unlink_reservation(current, sequence)
+        let (next, address) = byte_unlink_reservation(current, self.incarnation, slot, sequence)
         if address == 0 {
             unsafe { keel_sync_resource_unlock(gate) }
             drop(move value)
@@ -370,7 +419,7 @@ impl[T] ByteBoundedChannel[T] {
 
         let mut state = next
         let mut node = byte_node_load(address)
-        node.next = 0
+        node.slot = 0
         byte_node_store(address, node)
         unsafe { ptr_store[T](self.payload_address(address), 0, move value) }
         if state.tail == 0 {
@@ -470,6 +519,12 @@ impl[T] ByteBoundedChannel[T] {
         let state = byte_state_load(self.state)
         assert_msg(state.live_reservations == 0, "ByteBoundedChannel has unreleased reservations")
         byte_free_nodes[T](state.head)
+        let mut page = state.slot_pages
+        while page != 0 {
+            let next = unsafe { ptr_load[i64](page, 0) }
+            __free_state(page)
+            page = next
+        }
         __free_state(self.state)
     }
 }

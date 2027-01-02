@@ -1,0 +1,164 @@
+//! Canonical frame layout, DWARF register numbering, and unwind-event contracts
+//! shared by direct AArch64 (Mach-O / ELF64) and direct x86_64 (ELF64) backends.
+//!
+//! All emitters derive Mach-O `__compact_unwind` encodings and ELF `.eh_frame`
+//! CFI directives from the same ordered PC-indexed `ObjFrameEvent` stream rather
+//! than attempting to infer prologue structure from bitmasks alone.
+
+package stage1.direct_common.direct_frame
+
+// Ordered PC-indexed frame state transition relative to a function's start offset.
+pub enum ObjFrameEventKind {
+    // Define CFA as `reg + offset`.
+    DefCfa(i32, i32),
+    // Keep the current CFA register and update its byte offset.
+    DefCfaOffset(i32),
+    // Keep the current CFA offset and switch its base register.
+    DefCfaRegister(i32),
+    // Record that `dwarf_reg` was saved at `CFA + cfa_offset`.
+    SaveReg(i32, i32),
+    // Restore `dwarf_reg` to its caller rule.
+    RestoreReg(i32),
+    // Push the current CFI row state onto the stack.
+    RememberState,
+    // Pop the previously remembered CFI row state.
+    RestoreState,
+    // Win64 SEH / unified prologue events (mapped to both ELF DWARF CFI and Win64 `.xdata`).
+    // Push non-volatile GPR (`UWOP_PUSH_NONVOL` / ELF CFA+save).
+    PushNonVol(i32),
+    // Allocate stack space in bytes (`UWOP_ALLOC_SMALL` / `UWOP_ALLOC_LARGE` / ELF CFA offset).
+    AllocStack(i32),
+    // Establish frame pointer register with scaled offset (`UWOP_SET_FPREG` / ELF `DefCfaRegister`).
+    SetFpReg(i32, i32),
+    // Save non-volatile GPR at stack/CFA offset (`UWOP_SAVE_NONVOL` / ELF `SaveReg`).
+    SaveNonVol(i32, i32),
+    // Save 128-bit XMM register at stack offset (`UWOP_SAVE_XMM128` / ELF `SaveReg` where applicable).
+    SaveXmm128(i32, i32),
+}
+
+pub struct ObjFrameEvent {
+    pub code_off: i32,
+    pub kind: ObjFrameEventKind,
+}
+
+// Canonical AArch64 DWARF register numbers (AAPCS64 / DWARF for ARM 64-bit).
+pub const DWARF_ARM64_X19: i32 = 19
+pub const DWARF_ARM64_X20: i32 = 20
+pub const DWARF_ARM64_X21: i32 = 21
+pub const DWARF_ARM64_X22: i32 = 22
+pub const DWARF_ARM64_X23: i32 = 23
+pub const DWARF_ARM64_X24: i32 = 24
+pub const DWARF_ARM64_X25: i32 = 25
+pub const DWARF_ARM64_X26: i32 = 26
+pub const DWARF_ARM64_X27: i32 = 27
+pub const DWARF_ARM64_X28: i32 = 28
+pub const DWARF_ARM64_FP: i32 = 29
+pub const DWARF_ARM64_LR: i32 = 30
+pub const DWARF_ARM64_SP: i32 = 31
+
+pub const DWARF_ARM64_V8: i32 = 72
+pub const DWARF_ARM64_V9: i32 = 73
+pub const DWARF_ARM64_V10: i32 = 74
+pub const DWARF_ARM64_V11: i32 = 75
+pub const DWARF_ARM64_V12: i32 = 76
+pub const DWARF_ARM64_V13: i32 = 77
+pub const DWARF_ARM64_V14: i32 = 78
+pub const DWARF_ARM64_V15: i32 = 79
+
+pub const ARM64_MAX_GPR_PAIRS: i32 = 5
+pub const ARM64_MAX_FP_PAIRS: i32 = 4
+pub const ARM64_MAX_SAVED_PAIRS: i32 = 9
+
+// Apple ARM64 `__compact_unwind` frame-pointer mode tag (`UNWIND_ARM64_MODE_FRAME`).
+pub const ARM64_CU_MODE_FRAME: u32 = 0x04000000
+// Canonical frame-pointer CFA offsets after `stp x29, x30, [sp, #-16]!; mov x29, sp`.
+pub const ARM64_FRAME_CFA_FP_OFFSET: i32 = 16
+pub const ARM64_LR_CFA_OFFSET: i32 = -8
+pub const ARM64_FP_CFA_OFFSET: i32 = -16
+
+// Canonical x86_64 DWARF register numbers (System V AMD64 ABI).
+pub const DWARF_X64_RBX: i32 = 3
+pub const DWARF_X64_RBP: i32 = 6
+pub const DWARF_X64_RSP: i32 = 7
+pub const DWARF_X64_R12: i32 = 12
+pub const DWARF_X64_R13: i32 = 13
+pub const DWARF_X64_R14: i32 = 14
+pub const DWARF_X64_R15: i32 = 15
+pub const DWARF_X64_RIP: i32 = 16
+
+// Canonical System V x86_64 frame CFA invariants.
+pub const X64_ENTRY_CFA_RSP_OFFSET: i32 = 8
+pub const X64_RIP_CFA_OFFSET: i32 = -8
+pub const X64_RBP_CFA_OFFSET: i32 = -16
+pub const X64_FRAME_CFA_RBP_OFFSET: i32 = 16
+pub const X64_MAX_SAVED_GPRS: i32 = 5
+
+fn clamp_i32(value: i32, lo: i32, hi: i32) -> i32 {
+    if value < lo { return lo }
+    if value > hi { return hi }
+    return value
+}
+
+pub fn arm64_frame_pairs_valid(gpr_pairs: i32, fp_pairs: i32) -> bool {
+    return gpr_pairs >= 0 && gpr_pairs <= ARM64_MAX_GPR_PAIRS &&
+        fp_pairs >= 0 && fp_pairs <= ARM64_MAX_FP_PAIRS
+}
+
+pub fn arm64_clamp_gpr_pairs(gpr_pairs: i32) -> i32 {
+    return clamp_i32(gpr_pairs, 0, ARM64_MAX_GPR_PAIRS)
+}
+
+pub fn arm64_clamp_fp_pairs(fp_pairs: i32) -> i32 {
+    return clamp_i32(fp_pairs, 0, ARM64_MAX_FP_PAIRS)
+}
+
+// Total callee-save area size in bytes: FP/LR pair (16) + GPR pairs + FP/SIMD pairs.
+// Out-of-range counts are clamped to `[0, 5]` and `[0, 4]`.
+pub fn arm64_frame_save_area_bytes(gpr_pairs: i32, fp_pairs: i32) -> i32 {
+    let g = arm64_clamp_gpr_pairs(gpr_pairs)
+    let f = arm64_clamp_fp_pairs(fp_pairs)
+    return 16 * (1 + g + f)
+}
+
+// FP-relative offsets `(first, second)` for saved callee pair ordinal `j` (`0..8`).
+// Out-of-range ordinals are clamped to `[0, 8]`.
+pub fn arm64_saved_pair_fp_offsets(pair_ordinal_j: i32) -> (i32, i32) {
+    let j = clamp_i32(pair_ordinal_j, 0, ARM64_MAX_SAVED_PAIRS - 1)
+    return (-(16 * j + 8), -(16 * j + 16))
+}
+
+// CFA-relative offsets `(first, second)` for saved callee pair ordinal `j` (`0..8`).
+// Out-of-range ordinals are clamped to `[0, 8]`.
+pub fn arm64_saved_pair_cfa_offsets(pair_ordinal_j: i32) -> (i32, i32) {
+    let j = clamp_i32(pair_ordinal_j, 0, ARM64_MAX_SAVED_PAIRS - 1)
+    return (-(24 + 16 * j), -(32 + 16 * j))
+}
+
+// Apple `__compact_unwind` encoding for a canonical ARM64 frame-pointer prologue.
+// Returns `0x04000000 | ((1 << g) - 1) | (((1 << f) - 1) << 8)` with `g` clamped to
+// `[0, 5]` and `f` clamped to `[0, 4]` to avoid invalid shift widths.
+pub fn arm64_compact_unwind_encoding(gpr_pairs: i32, fp_pairs: i32) -> u32 {
+    let g: u32 = builtin.truncate[u32](arm64_clamp_gpr_pairs(gpr_pairs))
+    let f: u32 = builtin.truncate[u32](arm64_clamp_fp_pairs(fp_pairs))
+    let gpr_bits: u32 = ((1 as u32) << g) - (1 as u32)
+    let fp_bits: u32 = (((1 as u32) << f) - (1 as u32)) << (8 as u32)
+    return ARM64_CU_MODE_FRAME | gpr_bits | fp_bits
+}
+
+// Strict variant of `arm64_compact_unwind_encoding` that rejects out-of-range counts.
+pub fn arm64_try_compact_unwind_encoding(gpr_pairs: i32, fp_pairs: i32) -> Option[u32] {
+    if !arm64_frame_pairs_valid(gpr_pairs, fp_pairs) { return None }
+    return Some(arm64_compact_unwind_encoding(gpr_pairs, fp_pairs))
+}
+
+// RBP-relative offset for saved callee GPR ordinal `k` (`0..4` for RBX, R12..R15).
+pub fn x64_saved_gpr_rbp_offset(slot_k: i32) -> i32 {
+    let k = clamp_i32(slot_k, 0, X64_MAX_SAVED_GPRS - 1)
+    return -(8 * (k + 1))
+}
+
+// CFA-relative offset for saved callee GPR ordinal `k` (`0..4` for RBX, R12..R15).
+pub fn x64_saved_gpr_cfa_offset(slot_k: i32) -> i32 {
+    let k = clamp_i32(slot_k, 0, X64_MAX_SAVED_GPRS - 1)
+    return -(24 + 8 * k)
+}

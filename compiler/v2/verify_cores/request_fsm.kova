@@ -1,0 +1,249 @@
+//! Kova 0.5.3 Compiler v2 — SDD-01 §9.2: RequestState Pure Transition Kernel.
+//! Enforces legal transitions against an independent complete edge relation,
+//! terminal absorption (`Finished`), cancellation monotonicity, and
+//! verified-snapshot publication gating.
+package kova.v2.verify_cores.request_fsm
+
+pub enum RequestState {
+    Received,
+    Admitted,
+    Pinned,
+    Running,
+    Committing,
+    Cancelling,
+    Draining,
+    Finished,
+}
+
+pub struct TransitionResult {
+    pub accepted: bool,
+    pub next: RequestState,
+}
+
+pub struct RequestRecord {
+    pub state: RequestState,
+    pub state_code: u8,
+    pub cancelled: bool,
+    pub snapshot_pinned: bool,
+    pub snapshot_verified: bool,
+    pub published: bool,
+}
+
+pub struct RecordTransitionResult {
+    pub accepted: bool,
+    pub next: RequestRecord,
+}
+
+@spec
+fn state_tag_spec(s: RequestState) -> u8 {
+    return match s {
+        RequestState.Received => 0,
+        RequestState.Admitted => 1,
+        RequestState.Pinned => 2,
+        RequestState.Running => 3,
+        RequestState.Committing => 4,
+        RequestState.Cancelling => 5,
+        RequestState.Draining => 6,
+        RequestState.Finished => 7,
+    }
+}
+
+/// Independent normative SDD-01 §9.2 edge relation enumerating all 13 legal edges:
+///   Received   (0) -> Admitted (1) | Cancelling (5) | Draining (6)
+///   Admitted   (1) -> Pinned   (2) | Cancelling (5)
+///   Pinned     (2) -> Running  (3) | Cancelling (5)
+///   Running    (3) -> Committing (4) | Cancelling (5)
+///   Committing (4) -> Draining (6) | Cancelling (5)
+///   Cancelling (5) -> Draining (6)
+///   Draining   (6) -> Finished (7)
+///   Finished   (7) -> (none — terminal absorbing)
+@spec
+fn legal_edge(from: RequestState, to: RequestState) -> bool {
+    let f = state_tag_spec(from)
+    let t = state_tag_spec(to)
+    return (f == 0 && (t == 1 || t == 5 || t == 6)) ||
+        (f == 1 && (t == 2 || t == 5)) ||
+        (f == 2 && (t == 3 || t == 5)) ||
+        (f == 3 && (t == 4 || t == 5)) ||
+        (f == 4 && (t == 6 || t == 5)) ||
+        (f == 5 && t == 6) ||
+        (f == 6 && t == 7)
+}
+
+@spec
+fn valid_record(r: RequestRecord) -> bool {
+    return r.state_code <= 7 &&
+        r.state_code == state_tag_spec(r.state) &&
+        (!r.published || (r.snapshot_verified && r.state_code >= 6)) &&
+        (!r.cancelled || r.state_code >= 5) &&
+        (r.state_code != 5 || r.cancelled) &&
+        ((r.state_code != 2 && r.state_code != 3 && r.state_code != 4) || r.snapshot_pinned)
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == state_tag_spec(s) && result <= 7)
+pub fn state_tag(s: RequestState) -> u8 {
+    return match s {
+        RequestState.Received => 0,
+        RequestState.Admitted => 1,
+        RequestState.Pinned => 2,
+        RequestState.Running => 3,
+        RequestState.Committing => 4,
+        RequestState.Cancelling => 5,
+        RequestState.Draining => 6,
+        RequestState.Finished => 7,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (state_tag_spec(s) == 7))
+pub fn is_terminal(s: RequestState) -> bool {
+    return state_tag(s) == 7
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == (state_tag_spec(s) >= 5))
+pub fn is_cancelling_or_later(s: RequestState) -> bool {
+    return state_tag(s) >= 5
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result == legal_edge(from, to))
+@ensures(state_tag_spec(from) != 7 || result == false)
+@ensures(state_tag_spec(from) < 5 || !result || state_tag_spec(to) >= 5)
+@ensures(state_tag_spec(to) != 0 || result == false)
+pub fn request_transition_allowed(from: RequestState, to: RequestState) -> bool {
+    let t = state_tag(to)
+    return match from {
+        RequestState.Received => t == 1 || t == 5 || t == 6,
+        RequestState.Admitted => t == 2 || t == 5,
+        RequestState.Pinned => t == 3 || t == 5,
+        RequestState.Running => t == 4 || t == 5,
+        RequestState.Committing => t == 6 || t == 5,
+        RequestState.Cancelling => t == 6,
+        RequestState.Draining => t == 7,
+        RequestState.Finished => false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(result.accepted == legal_edge(from, to))
+@ensures(!result.accepted || state_tag_spec(result.next) == state_tag_spec(to))
+@ensures(result.accepted || state_tag_spec(result.next) == state_tag_spec(from))
+@ensures(state_tag_spec(from) != 7 || (!result.accepted && state_tag_spec(result.next) == 7))
+@ensures(state_tag_spec(from) < 5 || state_tag_spec(result.next) >= 5)
+@ensures(state_tag_spec(from) < 6 || state_tag_spec(result.next) >= 6)
+pub fn step_state(from: RequestState, to: RequestState) -> TransitionResult {
+    if request_transition_allowed(from, to) {
+        return TransitionResult { accepted: true, next: to }
+    }
+    return TransitionResult { accepted: false, next: from }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@ensures(valid_record(result))
+@ensures(result.state_code == 0 && !result.cancelled && !result.snapshot_pinned && !result.snapshot_verified && !result.published)
+pub fn new_request_record() -> RequestRecord {
+    return RequestRecord {
+        state: RequestState.Received,
+        state_code: 0,
+        cancelled: false,
+        snapshot_pinned: false,
+        snapshot_verified: false,
+        published: false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(valid_record(rec))
+@ensures(valid_record(result.next))
+@ensures(result.next.published == rec.published)
+@ensures(result.next.snapshot_pinned == rec.snapshot_pinned)
+@ensures(result.next.snapshot_verified == rec.snapshot_verified)
+@ensures(rec.state_code != 7 || (!result.accepted && result.next.state_code == 7))
+@ensures(!rec.cancelled || result.next.cancelled)
+@ensures(rec.state_code < 6 || result.next.state_code == rec.state_code)
+@ensures(rec.state_code >= 6 || result.next.cancelled)
+@ensures(!result.accepted || result.next.state_code == 5)
+pub fn step_cancel(rec: RequestRecord) -> RecordTransitionResult {
+    if rec.state_code >= 5 {
+        return RecordTransitionResult { accepted: false, next: rec }
+    }
+    return RecordTransitionResult {
+        accepted: true,
+        next: RequestRecord {
+            state: RequestState.Cancelling,
+            state_code: 5,
+            cancelled: true,
+            snapshot_pinned: rec.snapshot_pinned,
+            snapshot_verified: rec.snapshot_verified,
+            published: rec.published,
+        },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(valid_record(rec))
+@ensures(valid_record(result.next))
+@ensures(result.accepted == (rec.state_code == 1 && !rec.cancelled))
+@ensures(!result.accepted || (result.next.state_code == 2 && result.next.snapshot_pinned && result.next.snapshot_verified == verified && !result.next.cancelled))
+@ensures(result.accepted || (result.next.state_code == rec.state_code && result.next.cancelled == rec.cancelled && result.next.snapshot_pinned == rec.snapshot_pinned && result.next.snapshot_verified == rec.snapshot_verified && result.next.published == rec.published))
+pub fn step_pin_snapshot(rec: RequestRecord, verified: bool) -> RecordTransitionResult {
+    if rec.state_code != 1 || rec.cancelled {
+        return RecordTransitionResult { accepted: false, next: rec }
+    }
+    return RecordTransitionResult {
+        accepted: true,
+        next: RequestRecord {
+            state: RequestState.Pinned,
+            state_code: 2,
+            cancelled: false,
+            snapshot_pinned: true,
+            snapshot_verified: verified,
+            published: rec.published,
+        },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+@requires(valid_record(rec))
+@ensures(valid_record(result.next))
+@ensures(result.accepted == (rec.state_code == 4 && !rec.cancelled && rec.snapshot_pinned && rec.snapshot_verified))
+@ensures(!result.accepted || (result.next.state_code == 6 && result.next.published && result.next.snapshot_verified))
+@ensures(!result.next.published || result.next.snapshot_verified)
+@ensures(!rec.cancelled || !result.accepted)
+@ensures(result.accepted || (result.next.state_code == rec.state_code && result.next.cancelled == rec.cancelled && result.next.snapshot_pinned == rec.snapshot_pinned && result.next.snapshot_verified == rec.snapshot_verified && result.next.published == rec.published))
+pub fn step_publish(rec: RequestRecord) -> RecordTransitionResult {
+    if rec.state_code != 4 || rec.cancelled || !rec.snapshot_pinned || !rec.snapshot_verified {
+        return RecordTransitionResult { accepted: false, next: rec }
+    }
+    return RecordTransitionResult {
+        accepted: true,
+        next: RequestRecord {
+            state: RequestState.Draining,
+            state_code: 6,
+            cancelled: false,
+            snapshot_pinned: rec.snapshot_pinned,
+            snapshot_verified: true,
+            published: true,
+        },
+    }
+}

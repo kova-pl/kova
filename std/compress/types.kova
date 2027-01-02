@@ -103,7 +103,7 @@ impl DecompressLimits {
             max_output_bytes: 67108864,
             max_expansion_ratio: 1024,
             max_window_bytes: 16777216,
-            max_entries: 4096,
+            max_entries: 4096
         }
     }
 
@@ -116,11 +116,12 @@ impl DecompressLimits {
     @no_alloc
     @pure
     pub fn bounded(max_output_bytes: ByteSize) -> DecompressLimits {
+        let output = builtin.try_to[i64](max_output_bytes.as_bytes()) ?? 9223372036854775807
         return DecompressLimits {
-            max_output_bytes: builtin.try_to[i64](max_output_bytes.as_bytes()) ?? 9223372036854775807,
+            max_output_bytes: output,
             max_expansion_ratio: 1024,
             max_window_bytes: 16777216,
-            max_entries: 4096,
+            max_entries: 4096
         }
     }
 
@@ -131,11 +132,13 @@ impl DecompressLimits {
         max_expansion_ratio: i64,
         max_window_bytes: ByteSize,
     ) -> DecompressLimits {
+        let window = builtin.try_to[i64](max_window_bytes.as_bytes()) ?? 9223372036854775807
+        let output = builtin.try_to[i64](max_output_bytes.as_bytes()) ?? 9223372036854775807
         return DecompressLimits {
-            max_output_bytes: builtin.try_to[i64](max_output_bytes.as_bytes()) ?? 9223372036854775807,
+            max_output_bytes: output,
             max_expansion_ratio: max_expansion_ratio,
-            max_window_bytes: builtin.try_to[i64](max_window_bytes.as_bytes()) ?? 9223372036854775807,
-            max_entries: 1024,
+            max_window_bytes: window,
+            max_entries: 1024
         }
     }
 
@@ -146,7 +149,7 @@ impl DecompressLimits {
             max_output_bytes: self.max_output_bytes,
             max_expansion_ratio: self.max_expansion_ratio,
             max_window_bytes: self.max_window_bytes,
-            max_entries: max_entries,
+            max_entries: max_entries
         }
     }
 
@@ -892,9 +895,10 @@ pub fn xxh64_bytes(buf: []u8, first: i64, last: i64, seed: u64) -> u64 {
 pub fn validate_safe_archive_path_range(
     raw: []u8,
     start: i64,
-    mut end: i64,
+    limit: i64,
     allow_trailing_slash: bool,
 ) -> Result[String, CompressErr] {
+    let mut end = limit
     if start < 0 || end < start || end > raw.len() {
         return Err(CompressErr.UnsafePath)
     }
@@ -1168,7 +1172,9 @@ fn native_dispatch_compress(
     let p_out = unsafe { ptr.from_addr[*mut *mut u8](p_addr) }
     let n_out = unsafe { ptr.from_addr[*mut usize](n_addr) }
     return match codec {
-        0 => unsafe { keel_rt_zstd_compress(in_ptr, in_len, level, p_out, n_out) },
+        0 => if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+            cached_zstd_compress_alloc(in_ptr, in_len, level, p_out, n_out)
+        } else { unsafe { keel_rt_zstd_compress(in_ptr, in_len, level, p_out, n_out) } },
         1 => unsafe { keel_rt_gzip_compress(in_ptr, in_len, level, p_out, n_out) },
         2 => unsafe { keel_rt_zlib_compress(in_ptr, in_len, level, p_out, n_out) },
         3 => unsafe { keel_rt_deflate_compress(in_ptr, in_len, level, p_out, n_out) },
@@ -1189,7 +1195,9 @@ fn native_dispatch_decompress(
     let p_out = unsafe { ptr.from_addr[*mut *mut u8](p_addr) }
     let n_out = unsafe { ptr.from_addr[*mut usize](n_addr) }
     return match codec {
-        0 => unsafe { keel_rt_zstd_decompress(in_ptr, in_len, max_out, p_out, n_out) },
+        0 => if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+            cached_zstd_decompress_alloc(in_ptr, in_len, max_out, p_out, n_out)
+        } else { unsafe { keel_rt_zstd_decompress(in_ptr, in_len, max_out, p_out, n_out) } },
         1 => unsafe { keel_rt_gzip_decompress(in_ptr, in_len, max_out, p_out, n_out) },
         2 => unsafe { keel_rt_zlib_decompress(in_ptr, in_len, max_out, p_out, n_out) },
         3 => unsafe { keel_rt_deflate_decompress(in_ptr, in_len, max_out, p_out, n_out) },
@@ -1366,27 +1374,6 @@ extern "C" fn kova_compress_gzip_bound(in_len: usize) -> usize
 extern "C" fn kova_compress_zlib_bound(in_len: usize) -> usize
 
 @no_suspend
-extern "C" fn kova_compress_zstd_into(
-    in_ptr: *const u8, in_len: usize, level: i32,
-    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
-) -> i32
-@no_suspend
-extern "C" fn kova_decompress_zstd_into(
-    in_ptr: *const u8, in_len: usize,
-    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
-) -> i32
-@no_suspend
-extern "C" fn kova_compress_zstd_alloc(
-    in_ptr: *const u8, in_len: usize, level: i32,
-    out_ptr: *mut *mut u8, out_len: *mut usize,
-) -> i32
-@no_suspend
-extern "C" fn kova_decompress_zstd_alloc(
-    in_ptr: *const u8, in_len: usize, max_output_bytes: usize,
-    out_ptr: *mut *mut u8, out_len: *mut usize,
-) -> i32
-
-@no_suspend
 extern "C" fn kova_compress_lz4_into(
     in_ptr: *const u8, in_len: usize, level: i32,
     out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
@@ -1539,7 +1526,7 @@ fn kova_compress_max_output_limits(max_output_bytes: usize) -> DecompressLimits 
         max_output_bytes: limit_i64,
         max_expansion_ratio: 0,
         max_window_bytes: 134217728,
-        max_entries: 4096,
+        max_entries: 4096
     }
 }
 

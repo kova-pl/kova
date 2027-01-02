@@ -1,7 +1,7 @@
 // Shared mutexes and rwlocks use carrier cleanup nodes to poison on unwind.
 package rt.sync.shared_lock
 
-import rt.sync.obs.{sync_holder_snapshot, sync_lock_tracking, kova_obs_enabled, kova_obs_lock,
+import rt.sync.obs.{sync_comutex_event, sync_holder_snapshot, sync_lock_tracking, kova_obs_enabled, kova_obs_lock,
     KOVA_OBS_EV_LOCK_ACQUIRE, KOVA_OBS_EV_LOCK_CONTENDED, KOVA_OBS_EV_LOCK_RELEASE}
 
 import rt.atomic.{kova_atomic_fetch_sub_release_i32, atomic_load_bool, atomic_load_i32,
@@ -94,13 +94,21 @@ struct ReadLockCleanup {
     lock: usize,
 }
 
+extern "C" fn kova_slock_try_acquire(lock: usize, kind: i32) -> i32
+extern "C" fn kova_slock_acquire_sync(lock: usize, kind: i32) -> i32
+extern "C" fn kova_slock_release_and_grant(lock: usize, kind: i32)
+
+const SLOCK_MUTEX: i32 = 0
+const SLOCK_RW_READ: i32 = 1
+const SLOCK_RW_WRITE: i32 = 2
+
 fn rwlock_read_cleanup(record: usize, reason: i32) {
     if record == 0 { return }
     unsafe {
         let entry = ptr.from_addr[*mut ReadLockCleanup](record)
         let lock = (*entry).lock
         if lock != 0 {
-            let _prior = kova_atomic_fetch_sub_release_i32(lock, 1)
+            kova_slock_release_and_grant(lock, SLOCK_RW_READ)
         }
         free(record)
     }
@@ -148,7 +156,8 @@ fn remove_read_cleanup(lock: usize, unwinding: bool) -> bool {
 }
 
 fn acquire(lock: usize, held: i32, reader: bool) -> bool {
-    let status = shared_acquire(lock, lock + POISONED, held, reader)
+    let kind = if reader { SLOCK_RW_READ } else if held == 1 { SLOCK_MUTEX } else { SLOCK_RW_WRITE }
+    let status = unsafe { kova_slock_acquire_sync(lock, kind) }
     if status < 0 && atomic_load_bool(lock + POISONED, .Acquire) &&
        atomic_load_bool(lock + TRAP_ON_POISON, .Relaxed) {
         unsafe { keel_trap_with_kind(POISONED_LOCK, "acquisition of a poisoned shared lock") }
@@ -156,18 +165,22 @@ fn acquire(lock: usize, held: i32, reader: bool) -> bool {
     return status > 0
 }
 
-fn release(lock: usize, reason: i32) {
+fn release_kind(lock: usize, reason: i32, kind: i32) {
     if reason == TRAP {
         atomic_store_bool(lock + TRAP_ON_POISON, true, .Relaxed)
         atomic_store_bool(lock + POISONED, true, .Release)
     }
     unsafe { keel_rt_exit_shared_write_lock() }
-    atomic_store_i32(lock, 0, .Release)
+    unsafe { kova_slock_release_and_grant(lock, kind) }
+}
+
+fn release(lock: usize, reason: i32) {
+    release_kind(lock, reason, SLOCK_RW_WRITE)
 }
 
 fn mutex_cleanup(lock: usize, reason: i32) {
     atomic_store_u64(lock + MUTEX_OWNER, 0, .Relaxed)
-    release(lock, reason)
+    release_kind(lock, reason, SLOCK_MUTEX)
 }
 
 fn cleanup_reason() -> i32 {
@@ -200,9 +213,6 @@ fn mutex_unlock(lock: usize) {
 @export("keel_mutex_mark_poisoned")
 fn mutex_mark_poisoned(lock: usize) {
     atomic_store_bool(lock + POISONED, true, .Release)
-    if unsafe { keel_cleanup_try_remove(lock + MUTEX_CLEANUP) } {
-        mutex_cleanup(lock, cleanup_reason())
-    }
 }
 
 @export("keel_rwlock_init")
@@ -214,7 +224,7 @@ fn rwlock_init(lock: usize) {
 fn rwlock_read_lock(lock: usize) -> bool {
     if !acquire(lock, 0, true) { return false }
     if !push_read_cleanup(lock) {
-        let _prior = kova_atomic_fetch_sub_release_i32(lock, 1)
+        unsafe { kova_slock_release_and_grant(lock, SLOCK_RW_READ) }
         return false
     }
     return true
@@ -224,7 +234,7 @@ fn rwlock_read_lock(lock: usize) -> bool {
 fn rwlock_read_unlock(lock: usize) {
     let unwinding = unsafe { keel_trap_unwinding() }
     if !remove_read_cleanup(lock, unwinding) { return }
-    let _prior = kova_atomic_fetch_sub_release_i32(lock, 1)
+    unsafe { kova_slock_release_and_grant(lock, SLOCK_RW_READ) }
 }
 
 @export("keel_rwlock_write_lock")
@@ -247,9 +257,6 @@ fn rwlock_write_unlock(lock: usize) {
 @export("keel_rwlock_mark_poisoned")
 fn rwlock_mark_poisoned(lock: usize) {
     atomic_store_bool(lock + POISONED, true, .Release)
-    if unsafe { keel_cleanup_try_remove(lock + RWLOCK_CLEANUP) } {
-        release(lock, cleanup_reason())
-    }
 }
 
 const HOLDER_WAITER_COUNT: usize = 4
@@ -276,10 +283,9 @@ fn holder_try_publish(lock: usize, task: u64, site: u32) -> bool {
     if !kova_atomic_try_acquire_i32(lock, 0, 3, false) { return false }
     atomic_store_u64(lock + HOLDER_OWNER, task, .Relaxed)
     atomic_store_u32(lock + HOLDER_SITE, site, .Relaxed)
+    if sync_lock_tracking() { sync_comutex_event(lock, task, 5) }
+    kova_obs_lock(KOVA_OBS_EV_LOCK_ACQUIRE, task, site, lock, atomic_load_u64(lock + HOLDER_GENERATION, .Relaxed))
     atomic_store_u32(lock, 1, .Release)
-    if kova_obs_enabled() {
-        kova_obs_lock(KOVA_OBS_EV_LOCK_ACQUIRE, task, site, lock, atomic_load_u64(lock + HOLDER_GENERATION, .Relaxed))
-    }
     return true
 }
 
@@ -298,9 +304,8 @@ fn holder_try_or_contend(lock: usize, task: u64, site: u32) -> i32 {
         }
         let owner = atomic_load_u64(lock + HOLDER_OWNER, .Relaxed)
         if task != 0 {
-            let observed = unsafe { sync_holder_snapshot(lock, task, site, owner) }
-            if observed < 0 { continue }
-            if observed > 0 { return -1 }
+            if owner == task { return -1 }
+            let _evidence = sync_holder_snapshot(lock, task, site, owner)
         }
         let _prior = atomic_fetch_add_u32(lock + HOLDER_WAITER_COUNT, 1)
         atomic_store_u64(lock + HOLDER_LAST_WAITER, task, .Release)
@@ -325,56 +330,54 @@ fn holder_unlock(lock: usize) {
 }
 
 // Non-blocking single-step try helpers for stackless mutex/rwlock acquisition.
-// Returns: 1 = acquired, 0 = contended (yield), -1 = canceled or poisoned.
+// Returns: 1 = acquired, 0 = contended, -1 = canceled or poisoned.
 fn shared_try_step(lock: usize, held: i32, reader: bool) -> i32 {
-    let poisoned = lock + POISONED
-    if atomic_load_bool(poisoned, .Acquire) {
-        if atomic_load_bool(lock + TRAP_ON_POISON, .Relaxed) {
-            unsafe { keel_trap_with_kind(POISONED_LOCK, "acquisition of a poisoned shared lock") }
-        }
-        return -1
+    let kind = if reader { SLOCK_RW_READ } else if held == 1 { SLOCK_MUTEX } else { SLOCK_RW_WRITE }
+    let st = unsafe { kova_slock_try_acquire(lock, kind) }
+    if st < 0 && atomic_load_bool(lock + POISONED, .Acquire) &&
+       atomic_load_bool(lock + TRAP_ON_POISON, .Relaxed) {
+        unsafe { keel_trap_with_kind(POISONED_LOCK, "acquisition of a poisoned shared lock") }
     }
-    let mut acquired = false
-    if reader {
-        let readers = atomic_load_i32(lock, .Relaxed)
-        if readers >= 0 && readers < 2147483647 {
-            acquired = kova_atomic_try_acquire_i32(lock, readers, readers + 1, true)
-        }
-    } else {
-        acquired = kova_atomic_try_acquire_i32(lock, 0, held, false)
-    }
-    if acquired {
-        if !atomic_load_bool(poisoned, .Acquire) { return 1 }
-        if reader { let _prior = kova_atomic_fetch_sub_release_i32(lock, 1) }
-        else { atomic_store_i32(lock, 0, .Release) }
-        if atomic_load_bool(lock + TRAP_ON_POISON, .Relaxed) {
-            unsafe { keel_trap_with_kind(POISONED_LOCK, "acquisition of a poisoned shared lock") }
-        }
-        return -1
-    }
-    if unsafe { keel_task_is_canceled() } { return -1 }
-    return 0
+    return st
 }
 
-@export("kova_sl_mutex_try_step")
-fn sl_mutex_try_step(lock: usize) -> i32 {
-    let st = shared_try_step(lock, 1, false)
-    if st == 1 {
+@export("kova_slock_push_cleanup")
+fn slock_push_cleanup(lock: usize, kind: i32) -> bool {
+    if kind == SLOCK_MUTEX {
         let callback: Cleanup = |address: usize, reason: i32| { mutex_cleanup(address, reason) }
         unsafe {
             atomic_store_u64(lock + MUTEX_OWNER, keel_carrier_current_owner_id(), .Release)
             keel_rt_enter_shared_write_lock()
             keel_cleanup_push(lock + MUTEX_CLEANUP, LOCK_POISON, callback, lock)
         }
+        return true
     }
+    if kind == SLOCK_RW_READ {
+        return push_read_cleanup(lock)
+    }
+    if kind == SLOCK_RW_WRITE {
+        let callback: Cleanup = |address: usize, reason: i32| { release(address, reason) }
+        unsafe {
+            keel_rt_enter_shared_write_lock()
+            keel_cleanup_push(lock + RWLOCK_CLEANUP, LOCK_POISON, callback, lock)
+        }
+        return true
+    }
+    return false
+}
+
+@export("kova_sl_mutex_try_step")
+fn sl_mutex_try_step(lock: usize) -> i32 {
+    let st = shared_try_step(lock, 1, false)
+    if st == 1 { let _ = slock_push_cleanup(lock, SLOCK_MUTEX) }
     return st
 }
 
 @export("kova_sl_rwlock_try_read_step")
 fn sl_rwlock_try_read_step(lock: usize) -> i32 {
     let st = shared_try_step(lock, 0, true)
-    if st == 1 && !push_read_cleanup(lock) {
-        let _prior = kova_atomic_fetch_sub_release_i32(lock, 1)
+    if st == 1 && !slock_push_cleanup(lock, SLOCK_RW_READ) {
+        unsafe { kova_slock_release_and_grant(lock, SLOCK_RW_READ) }
         return -1
     }
     return st
@@ -383,12 +386,6 @@ fn sl_rwlock_try_read_step(lock: usize) -> i32 {
 @export("kova_sl_rwlock_try_write_step")
 fn sl_rwlock_try_write_step(lock: usize) -> i32 {
     let st = shared_try_step(lock, -1, false)
-    if st == 1 {
-        let callback: Cleanup = |address: usize, reason: i32| { release(address, reason) }
-        unsafe {
-            keel_rt_enter_shared_write_lock()
-            keel_cleanup_push(lock + RWLOCK_CLEANUP, LOCK_POISON, callback, lock)
-        }
-    }
+    if st == 1 { let _ = slock_push_cleanup(lock, SLOCK_RW_WRITE) }
     return st
 }

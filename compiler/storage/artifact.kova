@@ -1,0 +1,179 @@
+// Rooted host storage for compiler-generated artifacts. Preserve the
+// manifest write fence and use the byte ABI for binary profiles.
+package stage1.storage.artifact
+
+import stage1.storage.vec.{DomainVec}
+import std.bytes.{Bytes}
+import std.internal.io_manifest.{io_manifest_check_write_fence, io_manifest_record_fs_read}
+import std.text.scan.{byte_slice}
+
+extern "C" fn keel_fs_os_open(root: String) -> i64
+extern "C" fn keel_fs_os_destroy(fs: i64)
+extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+
+pub struct ArtifactRoot {
+    handle: i64,
+    root: String,
+}
+
+fn valid_path(path: String) -> bool {
+    for b in path.as_bytes() {
+        if b == 0 { return false }
+    }
+    return true
+}
+
+impl ArtifactRoot {
+    pub fn open(root: String) -> Result[ArtifactRoot, i64] {
+        if !valid_path(root) { return Err(8) }
+        let handle = unsafe { keel_fs_os_open(root) }
+        if handle == 0 { return Err(10) }
+        return Ok(ArtifactRoot { handle: handle, root: root })
+    }
+
+    pub fn destroy(self) { unsafe { keel_fs_os_destroy(self.handle) } }
+
+    fn full_path(self, path: String) -> String {
+        let n = self.root.len()
+        if n == 0 { return path }
+        let last = self.root.as_bytes()[n - 1]
+        if last == 47 || last == 92 { return self.root + path }
+        return self.root + "/" + path
+    }
+
+    fn writable(self, path: String) -> bool {
+        return valid_path(path) && io_manifest_check_write_fence(self.full_path(path))
+    }
+
+    fn publish(self, path: String, bytes: Bytes) -> bool {
+        if !self.writable(path) { return false }
+        return unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, bytes.runtime_handle()) } == 0
+    }
+}
+
+pub fn publish_profile(path: String, bytes: Bytes) -> bool {
+    let raw = path.as_bytes()
+    let mut split = raw.len()
+    while split > 0 && raw[split - 1] != 47 && raw[split - 1] != 92 { split -= 1 }
+    if split == raw.len() { return false }
+    let parent = if split == 0 { "." } else { byte_slice(path, 0, split) }
+    let fs = ArtifactRoot.open(parent) catch { return false }
+    defer fs.destroy()
+    return fs.publish(byte_slice(path, split, raw.len()), bytes)
+}
+
+extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_exists(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_cache_lock(fs: i64, path: String, exclusive: i64) -> i64
+extern "C" fn keel_rt_host_lock_file(path: String) -> i64
+extern "C" fn keel_rt_host_unlock_file(lock: i64)
+extern "C" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
+extern "C" fn keel_fs_os_last_err() -> i64
+extern "C" fn keel_fs_stream_open(fs: i64, path: String, length: i64, mode: i64) -> i64
+extern "C" fn keel_fs_stream_drop(file: i64)
+extern "C" fn keel_fs_stream_metadata(file: i64) -> i64
+extern "C" fn keel_fs_stream_readdir(file: i64, limit: i64) -> i64
+extern "C" fn keel_fs_stream_dir_count(snapshot: i64) -> i64
+extern "C" fn keel_fs_stream_dir_kind(snapshot: i64, index: i64) -> i64
+extern "C" fn keel_fs_stream_dir_name(snapshot: i64, index: i64) -> String
+extern "C" fn keel_fs_stream_dir_destroy(snapshot: i64)
+
+impl ArtifactRoot {
+    pub fn mkdir_all(self, path: String) -> bool {
+        return self.writable(path) && unsafe { keel_fs_os_mkdir_all(self.handle, path) } == 0
+    }
+
+    pub fn remove(self, path: String) -> bool {
+        return self.writable(path) && unsafe { keel_fs_os_remove(self.handle, path) } == 0
+    }
+
+    pub fn write_atomic(self, path: String, text: String) -> bool {
+        let mut bytes = Bytes.try_with_capacity(text.len() + 1) catch { return false }
+        defer bytes.drop()
+        bytes.append_str(text) catch { return false }
+        return self.publish(path, bytes)
+    }
+
+    pub fn read_to_string(self, path: String, limit: u64) -> Result[String, i64] {
+        if !valid_path(path) { return Err(8) }
+        let Some(bound) = builtin.try_to[i64](limit) else { return Err(3) }
+        io_manifest_record_fs_read(self.full_path(path))
+        let text = unsafe { keel_fs_os_read_string(self.handle, path, bound) }
+        let status = unsafe { keel_fs_os_last_err() }
+        if status != 0 { return Err(status) }
+        return Ok(text)
+    }
+
+    fn open_read(self, path: String) -> i64 {
+        if !valid_path(path) { return -1 }
+        io_manifest_record_fs_read(self.full_path(path))
+        return unsafe { keel_fs_stream_open(self.handle, path, path.len(), 1) }
+    }
+
+    pub fn entry_exists(self, path: String) -> bool {
+        return valid_path(path) && unsafe { keel_fs_os_exists(self.handle, path) } != 0
+    }
+
+    pub fn is_dir(self, path: String) -> bool {
+        return valid_path(path) && unsafe { keel_fs_os_is_dir(self.handle, path) } != 0
+    }
+
+    pub fn lock_shared(self, path: String) -> i64 {
+        if !valid_path(path) { return 0 }
+        return unsafe { keel_fs_os_cache_lock(self.handle, path, 0) }
+    }
+
+    pub fn lock_exclusive(self, path: String) -> i64 {
+        if !self.writable(path) { return 0 }
+        return unsafe { keel_rt_host_lock_file(self.full_path(path)) }
+    }
+
+    pub fn unlock(self, lock: i64) {
+        if lock != 0 { unsafe { keel_rt_host_unlock_file(lock) } }
+    }
+
+    pub fn file_size(self, path: String) -> i64 {
+        let file = self.open_read(path)
+        if file < 0 { return 0 }
+        defer { unsafe { keel_fs_stream_drop(file) } }
+        let size = unsafe { keel_fs_stream_metadata(file) }
+        return if size < 0 { 0 } else { size }
+    }
+
+    pub fn dirs(self, path: String, limit: i64) -> Option[DomainVec[String]] {
+        let dir = self.open_read(path)
+        if dir < 0 { return None }
+        let snapshot = unsafe { keel_fs_stream_readdir(dir, limit) }
+        unsafe { keel_fs_stream_drop(dir) }
+        if snapshot < 0 { return None }
+        defer { unsafe { keel_fs_stream_dir_destroy(snapshot) } }
+        let names = DomainVec[String].create()
+        let count = unsafe { keel_fs_stream_dir_count(snapshot) }
+        for i in 0..count {
+            let name = unsafe { keel_fs_stream_dir_name(snapshot, i) }
+            if name.len() == 0 { names.drop(); return None }
+            if unsafe { keel_fs_stream_dir_kind(snapshot, i) } == 2 { names.push(name + "") }
+        }
+        return Some(names)
+    }
+
+    pub fn files(self, path: String, limit: i64) -> Option[DomainVec[String]] {
+        let dir = self.open_read(path)
+        if dir < 0 { return None }
+        let snapshot = unsafe { keel_fs_stream_readdir(dir, limit) }
+        unsafe { keel_fs_stream_drop(dir) }
+        if snapshot < 0 { return None }
+        defer { unsafe { keel_fs_stream_dir_destroy(snapshot) } }
+        let names = DomainVec[String].create()
+        let count = unsafe { keel_fs_stream_dir_count(snapshot) }
+        for i in 0..count {
+            let name = unsafe { keel_fs_stream_dir_name(snapshot, i) }
+            if name.len() == 0 { names.drop(); return None }
+            // Copy regular file names before releasing the borrowed snapshot.
+            if unsafe { keel_fs_stream_dir_kind(snapshot, i) } == 1 { names.push(name + "") }
+        }
+        return Some(names)
+    }
+}

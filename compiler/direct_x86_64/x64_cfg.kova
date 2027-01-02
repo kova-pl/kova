@@ -1,0 +1,464 @@
+//! Unified x86_64 Value-Location Abstraction, Raw-SSA CFG Index, Critical-Edge
+//! Detection/Splitting, and Simultaneous Parallel-Copy PHI Lowering with Cycle Breaking.
+//!
+//! `X64ValLoc` separates logical value placement from instruction lowering so Wave 2
+//! register promotion (`x64_promote.kova`) can assign GPR/XMM homes without rewriting
+//! `x64_lower_ops.kova` or `x64_lower_body.kova`.
+
+package stage1.direct_x86_64.x64_cfg
+
+import stage1.direct_common.direct_pgo.{ColdRange, placed_pc, place_cold, record_cold}
+import stage1.direct_common.direct_types.{DirectError, u32_to_i64}
+import stage1.direct_x86_64.x64_frame.{X64FramePlan}
+import stage1.direct_x86_64.x64_isa.{
+    X64Fixup, x64_fits_i8, X64CodeBuf, X64Reg, X64Xmm, reg_r11, reg_rax, reg_rbp,
+}
+import stage1.pir.cbpir_format.{CBPIR_NONE}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+// Canonical value location abstraction (stack-home canonical in Wave 1;
+// `Gpr` / `Xmm` variants provide the zero-rewrite Wave 2 `x64_promote.kova` seam).
+pub enum X64ValLoc {
+    Void,
+    Imm(u64, i64, bool),                // (bits, size_bytes, is_signed)
+    StackSlot(i64, i64, bool, bool),    // (rbp_disp, size_bytes, is_signed, is_float)
+    StackAddr(i64),                     // address of [RBP + rbp_disp]
+    Gpr(X64Reg, i64, bool),             // promoted GPR home (size_bytes, is_signed)
+    Xmm(X64Xmm, i64),                   // promoted SSE2 home (size_bytes: 4 or 8)
+    GlobalSym(u32),                     // global/function symbol ID
+}
+
+pub struct X64Val {
+    pub loc: X64ValLoc,
+    pub type_id: u32,
+}
+
+pub fn x64_void_val() -> X64Val {
+    return X64Val { loc: X64ValLoc.Void, type_id: CBPIR_NONE }
+}
+
+// Single incoming PHI edge binding: on CFG edge `pred_blk -> succ_blk`, copy `src_val_id`
+// simultaneously into `dst_slot` (RBP-relative).
+pub struct X64PhiTransfer {
+    pub pred_blk: u32,
+    pub succ_blk: u32,
+    pub dst_slot: i64,
+    pub src_val_id: u32,
+    pub size: i64,
+    pub is_float: bool,
+}
+
+// Resolved simultaneous parallel copy entry for one edge transfer.
+pub struct X64ParallelCopy {
+    pub dst_slot: i64,
+    pub src_slot: i64,
+    pub size: i64,
+    pub is_imm: bool,
+    pub imm_bits: u64,
+}
+
+// Backed by `DomainVec[i64]` so counter updates persist across Kova value-pass boundaries.
+const CS_CRIT_SPLIT: i64 = 0
+const CS_PHI_TRANSFERS: i64 = 1
+const CS_CYCLES_BROKEN: i64 = 2
+const CS_COPIES_EMITTED: i64 = 3
+const CS_LEN: i64 = 4
+
+pub struct X64CfgStats {
+    pub counters: DomainVec[i64],
+}
+
+impl X64CfgStats {
+    pub fn create() -> X64CfgStats {
+        let c = DomainVec[i64].with_capacity(CS_LEN)
+        for _ in 0..CS_LEN { c.push(0) }
+        return X64CfgStats { counters: c }
+    }
+
+    pub fn destroy(self) { self.counters.drop() }
+
+    fn bump(self, idx: i64, delta: i64) { let mut c = self.counters; c.index_set(idx, c.index_get(idx) + delta) }
+    pub fn add_critical_split(self) { self.bump(CS_CRIT_SPLIT, 1) }
+    pub fn add_phi_transfers(self, n: i64) { self.bump(CS_PHI_TRANSFERS, n) }
+    pub fn add_cycle_broken(self) { self.bump(CS_CYCLES_BROKEN, 1) }
+    pub fn add_copies(self, n: i64) { self.bump(CS_COPIES_EMITTED, n) }
+
+    pub fn critical_edges_split(self) -> i64 { return self.counters.index_get(CS_CRIT_SPLIT) }
+    pub fn phi_transfers_emitted(self) -> i64 { return self.counters.index_get(CS_PHI_TRANSFERS) }
+    pub fn parallel_cycles_broken(self) -> i64 { return self.counters.index_get(CS_CYCLES_BROKEN) }
+    pub fn copies_emitted(self) -> i64 { return self.counters.index_get(CS_COPIES_EMITTED) }
+}
+
+pub struct X64CfgPlan {
+    pub blocks_len: i64,
+    pub entry_block: u32,
+    pub labels: DomainVec[u32],
+    pub phi_edges: DomainVec[X64PhiTransfer],
+    pub phi_pred_offsets: DomainVec[i64],
+    pub phi_edge_order: DomainVec[i64],
+    pub pred_counts: DomainVec[i64],
+    pub succ_counts: DomainVec[i64],
+}
+
+impl X64CfgPlan {
+    pub fn create(blocks_len: i64, entry_block: u32) -> Result[X64CfgPlan, DirectError] {
+        let cap = if blocks_len < 4 { 4 } else { blocks_len }
+        let labels = DomainVec[u32].try_with_capacity(cap) catch {
+            return Err(DirectError.Encode("oom x64 cfg labels"))
+        }
+        let phi_edges = DomainVec[X64PhiTransfer].try_with_capacity(16) catch {
+            labels.drop(); return Err(DirectError.Encode("oom x64 cfg phi_edges"))
+        }
+        let phi_pred_offsets = DomainVec[i64].try_with_capacity(cap + 1) catch {
+            phi_edges.drop(); labels.drop(); return Err(DirectError.Encode("oom x64 cfg offsets"))
+        }
+        let phi_edge_order = DomainVec[i64].try_with_capacity(16) catch {
+            phi_pred_offsets.drop(); phi_edges.drop(); labels.drop()
+            return Err(DirectError.Encode("oom x64 cfg order"))
+        }
+        let pred_counts = DomainVec[i64].try_with_capacity(cap) catch {
+            phi_edge_order.drop(); phi_pred_offsets.drop(); phi_edges.drop(); labels.drop()
+            return Err(DirectError.Encode("oom x64 cfg pred_counts"))
+        }
+        let succ_counts = DomainVec[i64].try_with_capacity(cap) catch {
+            pred_counts.drop(); phi_edge_order.drop(); phi_pred_offsets.drop(); phi_edges.drop(); labels.drop()
+            return Err(DirectError.Encode("oom x64 cfg succ_counts"))
+        }
+        for _ in 0..blocks_len {
+            pred_counts.push(0)
+            succ_counts.push(0)
+        }
+        return Ok(X64CfgPlan {
+            blocks_len: blocks_len,
+            entry_block: entry_block,
+            labels: labels,
+            phi_edges: phi_edges,
+            phi_pred_offsets: phi_pred_offsets,
+            phi_edge_order: phi_edge_order,
+            pred_counts: pred_counts,
+            succ_counts: succ_counts,
+        })
+    }
+
+    pub fn destroy(self) {
+        self.labels.drop()
+        self.phi_edges.drop()
+        self.phi_pred_offsets.drop()
+        self.phi_edge_order.drop()
+        self.pred_counts.drop()
+        self.succ_counts.drop()
+    }
+
+    pub fn record_edge(self, pred: u32, succ: u32) {
+        let p = u32_to_i64(pred)
+        let s = u32_to_i64(succ)
+        if p >= 0 && p < self.blocks_len {
+            let mut sc = self.succ_counts
+            sc.index_set(p, sc.index_get(p) + 1)
+        }
+        if s >= 0 && s < self.blocks_len {
+            let mut pc = self.pred_counts
+            pc.index_set(s, pc.index_get(s) + 1)
+        }
+    }
+
+    pub fn is_critical_edge(self, pred: u32, succ: u32) -> bool {
+        let p = u32_to_i64(pred)
+        let s = u32_to_i64(succ)
+        if p < 0 || p >= self.blocks_len || s < 0 || s >= self.blocks_len {
+            return false
+        }
+        return self.succ_counts.index_get(p) > 1 && self.pred_counts.index_get(s) > 1
+    }
+
+    pub fn build_phi_index(self) {
+        self.phi_pred_offsets.clear()
+        self.phi_edge_order.clear()
+        let nedges = self.phi_edges.len()
+        if nedges == 0 || self.blocks_len <= 0 { return }
+        let mut counts = DomainVec[i64].with_capacity(self.blocks_len)
+        defer counts.drop()
+        for _ in 0..self.blocks_len { counts.push(0) }
+        let mut total: i64 = 0
+        for i in 0..nedges {
+            let p = u32_to_i64(self.phi_edges.index_get(i).pred_blk)
+            if p >= 0 && p < self.blocks_len {
+                counts.index_set(p, counts.index_get(p) + 1)
+                total += 1
+            }
+        }
+        let mut cursor = DomainVec[i64].with_capacity(self.blocks_len)
+        defer cursor.drop()
+        let mut running: i64 = 0
+        for b in 0..self.blocks_len {
+            self.phi_pred_offsets.push(running)
+            cursor.push(running)
+            running += counts.index_get(b)
+        }
+        self.phi_pred_offsets.push(running)
+        let mut order = self.phi_edge_order
+        for _ in 0..total { order.push(0) }
+        for i in 0..nedges {
+            let p = u32_to_i64(self.phi_edges.index_get(i).pred_blk)
+            if p >= 0 && p < self.blocks_len {
+                let pos = cursor.index_get(p)
+                order.index_set(pos, i)
+                cursor.index_set(p, pos + 1)
+            }
+        }
+    }
+
+    pub fn has_phi_edge(self, pred: u32, succ: u32) -> bool {
+        let p = u32_to_i64(pred)
+        if p < 0 || p + 1 >= self.phi_pred_offsets.len() { return false }
+        let start = self.phi_pred_offsets.index_get(p)
+        let end = self.phi_pred_offsets.index_get(p + 1)
+        for k in start..end {
+            let e = self.phi_edges.index_get(self.phi_edge_order.index_get(k))
+            if e.succ_blk == succ { return true }
+        }
+        return false
+    }
+
+    pub fn collect_phi_edge(self, pred: u32, succ: u32, out: DomainVec[X64PhiTransfer]) {
+        out.clear()
+        let p = u32_to_i64(pred)
+        if p < 0 || p + 1 >= self.phi_pred_offsets.len() { return }
+        let start = self.phi_pred_offsets.index_get(p)
+        let end = self.phi_pred_offsets.index_get(p + 1)
+        for k in start..end {
+            let e = self.phi_edges.index_get(self.phi_edge_order.index_get(k))
+            if e.succ_blk == succ {
+                out.push(e)
+            }
+        }
+    }
+}
+
+fn ranges_overlap(a_off: i64, a_sz: i64, b_off: i64, b_sz: i64) -> bool {
+    let a_end = a_off + (if a_sz <= 0 { 1 } else { a_sz })
+    let b_end = b_off + (if b_sz <= 0 { 1 } else { b_sz })
+    return a_off < b_end && b_off < a_end
+}
+
+fn emit_copy_rbp_slot(code: X64CodeBuf, dst_off: i64, src_off: i64, size: i64) {
+    if dst_off == src_off { return }
+    let rbp = reg_rbp()
+    let tmp = reg_r11()
+    let eff = if size <= 0 { 8 } else { size }
+    let mut i: i64 = 0
+    while i < eff {
+        let left = eff - i
+        let w = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        code.load_mem(tmp, rbp, src_off + i, w, false)
+        code.store_mem(tmp, rbp, dst_off + i, w)
+        i += w
+    }
+}
+
+fn emit_store_imm_rbp(code: X64CodeBuf, dst_off: i64, bits: u64, size: i64) {
+    let rbp = reg_rbp()
+    let tmp = reg_rax()
+    let eff = if size <= 0 { 8 } else { size }
+    code.mov_ri64(tmp, bits)
+    if eff <= 8 {
+        code.store_mem(tmp, rbp, dst_off, eff)
+    } else {
+        code.store_mem(tmp, rbp, dst_off, 8)
+        let mut i: i64 = 8
+        if i < eff {
+            code.mov_ri64(tmp, 0)
+            while i < eff {
+                let left = eff - i
+                let w = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+                code.store_mem(tmp, rbp, dst_off + i, w)
+                i += w
+            }
+        }
+    }
+}
+
+// Emit simultaneous parallel copies using Rideau/Briggs scheduling with cycle breaking
+// through the frame's dedicated 16-byte `scratch_slot_off`.
+//
+// Correctly handles:
+// - Arbitrary DAG chains (`b <- a, c <- b` emits `c <- b` before `b <- a`);
+// - Simultaneous swaps (`a <- b, b <- a` emits `scratch <- a; a <- b; b <- scratch`);
+// - Arbitrary k-cycles (`a <- b, b <- c, c <- a`);
+// - Self-copies (`a <- a` eliminated);
+// - Immediate destinations written only after all slot-to-slot transfers finish.
+pub fn x64_emit_parallel_copies(
+    code: X64CodeBuf,
+    frame: X64FramePlan,
+    copies: DomainVec[X64ParallelCopy],
+    stats: X64CfgStats,
+) -> Result[void, DirectError] {
+    let n = copies.len()
+    if n == 0 { return Ok(void) }
+
+    let mut work = DomainVec[X64ParallelCopy].try_with_capacity(n) catch {
+        return Err(DirectError.Encode("oom parallel copy work"))
+    }
+    defer work.drop()
+    let imms = DomainVec[X64ParallelCopy].try_with_capacity(n) catch {
+        return Err(DirectError.Encode("oom parallel copy imms"))
+    }
+    defer imms.drop()
+    let mut done = DomainVec[bool].try_with_capacity(n) catch {
+        return Err(DirectError.Encode("oom parallel copy done"))
+    }
+    defer done.drop()
+
+    for i in 0..n {
+        let c = copies.index_get(i)
+        if c.is_imm {
+            imms.push(c)
+        } else if c.dst_slot != c.src_slot {
+            work.push(c)
+            done.push(false)
+        }
+    }
+
+    let m = work.len()
+    let mut remaining = m
+    while remaining > 0 {
+        let mut ready_idx: i64 = -1
+        for i in 0..m {
+            if done.index_get(i) { continue }
+            let ci = work.index_get(i)
+            let mut blocked = false
+            for j in 0..m {
+                if i == j || done.index_get(j) { continue }
+                let cj = work.index_get(j)
+                if ranges_overlap(ci.dst_slot, ci.size, cj.src_slot, cj.size) {
+                    blocked = true
+                    break
+                }
+            }
+            if !blocked {
+                ready_idx = i
+                break
+            }
+        }
+
+        if ready_idx >= 0 {
+            let c = work.index_get(ready_idx)
+            emit_copy_rbp_slot(code, c.dst_slot, c.src_slot, c.size)
+            done.index_set(ready_idx, true)
+            remaining -= 1
+            stats.add_copies(1)
+        } else {
+            // Every remaining copy participates in or feeds a cycle: break via scratch slot.
+            let mut pick: i64 = -1
+            for i in 0..m {
+                if !done.index_get(i) { pick = i; break }
+            }
+            if pick < 0 { break }
+            let cp = work.index_get(pick)
+            let scratch = if cp.size > 16 {
+                frame.alloc_slot(cp.size, 16)
+            } else {
+                frame.scratch_slot_off()
+            }
+            emit_copy_rbp_slot(code, scratch, cp.dst_slot, cp.size)
+            emit_copy_rbp_slot(code, cp.dst_slot, cp.src_slot, cp.size)
+            done.index_set(pick, true)
+            remaining -= 1
+            stats.add_cycle_broken()
+            stats.add_copies(2)
+
+            for j in 0..m {
+                if done.index_get(j) { continue }
+                let mut cj = work.index_get(j)
+                if cj.src_slot == cp.dst_slot {
+                    cj.src_slot = scratch
+                    work.index_set(j, cj)
+                }
+            }
+        }
+    }
+
+    // Immediate writes run last so no slot source read is ever clobbered.
+    for i in 0..imms.len() {
+        let im = imms.index_get(i)
+        emit_store_imm_rbp(code, im.dst_slot, im.imm_bits, im.size)
+        stats.add_copies(1)
+    }
+    stats.add_phi_transfers(n)
+    return Ok(void)
+}
+
+fn fixup_before(a: X64Fixup, b: X64Fixup) -> bool { return a.patch_offset < b.patch_offset }
+
+pub fn x64_place_cold(c: X64CodeBuf, ranges: DomainVec[ColdRange]) -> Result[void, DirectError] {
+    if ranges.len() == 0 { return Ok(void) }
+    place_cold(ranges, c.buf, c.base_offset, c.labels, c.relocs)?
+    for i in 0..c.fixups.len() {
+        let mut fx = c.fixups.index_get(i)
+        fx.patch_offset = placed_pc(ranges, c.pos(), fx.patch_offset)
+        fx.next_ip = fx.patch_offset + 4
+        let _ = c.fixups.set(i, fx)
+    }
+    c.fixups.sort_by(fixup_before)
+    return Ok(void)
+}
+
+// A shortening can only bring intervening targets closer. Retain near
+// fixups for the ordinary rel32 validator. No frame PCs have been frozen yet.
+pub fn x64_relax(c: X64CodeBuf) -> Result[void, DirectError] {
+    let cuts = DomainVec[ColdRange].new(); defer cuts.drop()
+    let offsets = DomainVec[i64].new(); defer offsets.drop()
+    let tmp = DomainBytes.new(); defer tmp.drop()
+    let mut cursor: i64 = 0
+    let size = c.pos() + 1
+    for i in 0..c.fixups.len() {
+        let fx = c.fixups.index_get(i)
+        let Some(target) = c.labels.index_get(u32_to_i64(fx.label_id)) else {
+            return Err(DirectError.Encode("unbound profile branch"))
+        }
+        let op = c.buf.at(fx.patch_offset - 1) ?? { return Err(DirectError.Encode("missing branch opcode")) }
+        let start = fx.patch_offset - (if op == 0xe9 { 1 } else { 2 })
+        let dest = builtin.to[i64](target)
+        let rel = if dest < fx.next_ip { dest - start - 2 } else { dest - fx.next_ip }
+        if !x64_fits_i8(rel) { offsets.push(-1); continue }
+        tmp.append_range(c.buf, cursor, start) catch { return Err(DirectError.Encode("short branch")) }
+        tmp.push_byte(if op == 0xe9 { 0xeb } else { op - 16 }) catch { return Err(DirectError.Encode("short opcode")) }
+        offsets.push(tmp.len())
+        tmp.push_byte(0) catch { return Err(DirectError.Encode("short displacement")) }
+        record_cold(cuts, start + 2, fx.next_ip)
+        cursor = fx.next_ip
+    }
+    if cursor == 0 { return Ok(void) }
+    tmp.append_range(c.buf, cursor, c.pos()) catch { return Err(DirectError.Encode("short tail")) }
+    for i in 0..c.labels.len() {
+        if let Some(pc) = c.labels.index_get(i) {
+            let _ = c.labels.set(i, Some(builtin.truncate[i32](placed_pc(cuts, size, builtin.to[i64](pc)))))
+        }
+    }
+    for i in 0..c.relocs.len() {
+        let mut r = c.relocs.index_get(i)
+        r.offset = c.base_offset + placed_pc(cuts, size, r.offset - c.base_offset)
+        let _ = c.relocs.set(i, r)
+    }
+    let mut kept: i64 = 0
+    for i in 0..c.fixups.len() {
+        let mut fx = c.fixups.index_get(i)
+        let offset = offsets.index_get(i)
+        if offset < 0 {
+            fx.patch_offset = placed_pc(cuts, size, fx.patch_offset)
+            fx.next_ip = fx.patch_offset + 4
+            let _ = c.fixups.set(kept, fx)
+            kept += 1
+        } else {
+            let target = c.labels.index_get(u32_to_i64(fx.label_id)) ?? { return Err(DirectError.Encode("lost label")) }
+            let rel = builtin.to[i64](target) - offset - 1
+            if !x64_fits_i8(rel) { return Err(DirectError.Encode("short branch range")) }
+            tmp.set(offset, builtin.truncate[u8](builtin.bitcast[u64](rel))) catch { return Err(DirectError.Encode("patch rel8")) }
+        }
+    }
+    while c.fixups.len() > kept { let _ = c.fixups.pop() }
+    c.buf.clear()
+    c.buf.append_bytes(tmp) catch { return Err(DirectError.Encode("relaxed body")) }
+    return Ok(void)
+}

@@ -1,0 +1,120 @@
+//! A reusable reservation plan. Ledgers must outlive the plan and its leases.
+package std.task
+
+import std.collections.{Vec}
+import std.task.debt_ticket.{DebtGuard, DebtLedger, DebtTicket}
+
+struct Dimension {
+    ledger: DebtLedger,
+    amount: u64,
+}
+
+@unique
+pub struct CombinedBudget {
+    dimensions: Vec[Dimension],
+}
+
+@unique
+struct HeldDebt {
+    ledger: DebtLedger,
+    ticket: DebtTicket,
+}
+
+impl HeldDebt {
+    fn discharge(mut self) -> bool {
+        return self.ledger.settle(mut self.ticket) || self.ledger.drain_retired(mut self.ticket)
+    }
+}
+
+impl Drop for HeldDebt {
+    fn drop(move self) -> void { self.ticket.drop() }
+}
+
+/// Dropping the lease retires every dimension still held.
+@unique
+pub struct CombinedLease {
+    held: Vec[HeldDebt],
+}
+
+impl CombinedBudget {
+    pub fn new() -> CombinedBudget {
+        return CombinedBudget { dimensions: Vec[Dimension].new() }
+    }
+
+    /// Keep a strict total order. Reject aliases before taking any locks.
+    pub fn add(mut self, ledger: DebtLedger, amount: u64) -> bool {
+        if amount == 0 { return false }
+        let mut pos = self.dimensions.len()
+        for i in 0..self.dimensions.len() {
+            let id = self.dimensions[i].ledger.resource_id()
+            if id == ledger.resource_id() { return false }
+            if id > ledger.resource_id() { pos = i; break }
+        }
+        self.dimensions.push(Dimension { ledger: ledger, amount: amount })
+        let mut j = self.dimensions.len() - 1
+        while j > pos {
+            let swapped = self.dimensions.swap(j, j - 1)
+            assert(swapped)
+            j -= 1
+        }
+        return true
+    }
+
+    /// All guards live through the final issue. A failed preflight drops
+    /// only locks, leaving even the ticket sequences untouched.
+    pub fn try_reserve(self) -> Option[CombinedLease] {
+        let n = self.dimensions.len()
+        if n == 0 { return None }
+        let mut guards = Vec[DebtGuard].try_with_capacity(n) catch { return None }
+        let mut held = Vec[HeldDebt].try_with_capacity(n) catch { return None }
+        for i in 0..n {
+            let d = self.dimensions[i]
+            let guard = d.ledger.lock_debt()
+            if !guard.prepare(d.amount) { return None }
+            guards.push(move guard)
+        }
+        let locked = guards.as_slice()
+        for i in 0..n {
+            let d = self.dimensions[i]
+            held.push(HeldDebt { ledger: d.ledger, ticket: locked[i].issue(d.amount) })
+        }
+        return Some(CombinedLease { held: move held })
+    }
+}
+
+impl CombinedLease {
+    pub fn remaining(self) -> i64 { return self.held.len() }
+
+    /// Settle a single dimension, including explicit retirement cleanup
+    /// when rotation raced the completion.
+    pub fn settle(mut self, resource_id: u64) -> bool {
+        for i in 0..self.held.len() {
+            if self.held.as_slice()[i].ticket.resource_id() == resource_id {
+                let Some(mut debt) = self.held.swap_remove(i) else { return false }
+                return debt.discharge()
+            }
+        }
+        return false
+    }
+
+    pub fn release(move self) {
+        let CombinedLease { held: move entries } = move self
+        let mut held = move entries
+        while held.len() > 0 {
+            let Some(mut debt) = held.pop() else { assert(false); return }
+            let settled = debt.discharge()
+            assert(settled)
+        }
+    }
+}
+
+// Plans own the ordered list only. Ledgers are shared with their issuer.
+impl Drop for CombinedBudget {
+    fn drop(move self) -> void {
+        self.dimensions.drop()
+    }
+}
+
+impl Drop for CombinedLease {
+    fn drop(move self) -> void { self.held.drop() }
+}

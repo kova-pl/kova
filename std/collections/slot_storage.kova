@@ -1,0 +1,51 @@
+//! Internal adapters only. Callers prove bounds and occupancy. A read
+//! transferring ownership retires its source before any observable callback.
+package std.collections
+
+import std.mem.buffer
+
+// None supplies aligned storage. MaybeUninit admits every bit pattern.
+@no_alloc
+fn empty_slots[T, const N: usize]() -> [N]MaybeUninit[T] {
+    let empty: [1]Option[[N]MaybeUninit[T]] = [None]
+    let bytes = empty[0..1]
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())) }
+    return unsafe { ptr_load[[N]MaybeUninit[T]](address, 0) }
+}
+
+// Only the live prefix moves. Release the old allocation without dropping
+// its stale bytes. The owner's count and manager remain unchanged.
+@no_suspend
+fn relocate_prefix[T](dst: i64, src: i64, tagged: i64, count: i64) -> void {
+    buffer_copy(dst, src, count * contiguous_stride[T]())
+    buffer_free(src, tagged, contiguous_align[T]())
+}
+
+// Borrow the array place through a mutable parameter. Slicing a projected
+// field directly would materialize a temporary on the native backend.
+@no_alloc
+fn inline_address[T, const N: usize](mut slots: [N]MaybeUninit[T]) -> i64 {
+    let view = slots[0..slots.len()]
+    return unsafe { builtin.lossy_to[i64](builtin.addr(view.as_ptr())) }
+}
+
+// A non-owning view of uninitialized or partially initialized storage.
+// The owning collection tracks occupancy and must drop only its live slots.
+@internal
+pub struct RawSlots[T] {
+    pub address: i64,
+}
+
+impl[T] RawSlots[T] {
+    @no_alloc
+    @no_suspend
+    pub fn read(self, index: i64) -> T {
+        return unsafe { ptr_load[T](self.address, index) }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn write(self, index: i64, move value: T) -> void {
+        unsafe { ptr_store[T](self.address, index, move value) }
+    }
+}

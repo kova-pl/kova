@@ -5,8 +5,10 @@ import daemon_protocol
 import host_platform
 import host_uds
 import runtime_abi
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
-import std.mem.{ArenaMgr}
+import stage1.storage.region.{ScopeArena}
+import stage1.v2.mem.ledger.{MemManager, MemoryTier, daemon_budget_config}
 
 extern "C" fn keel_rt_host_set_args(argc: i32, argv: i64)
 extern "C" fn keel_rt_host_daemon_set_in_server(active: i32)
@@ -108,12 +110,16 @@ pub fn daemon_worker_main(args: DomainVec[String], exe: String, digest: String,
     let argv = daemon_build_c_argv(args, storage)
     defer daemon_free_c_argv(argv, storage)
     prewarm_fn()
+    let mut worker_mem = MemManager.create(daemon_budget_config(268435456, 1)) catch { return 1 }
     while true {
-        let arena = ArenaMgr.unbounded()
-        let keep = with (mem: arena) {
+        let region = ScopeArena.new_request("daemon.worker.request")
+        let charged = worker_mem.try_charge(MemoryTier.T4_WorkerScratch, 65536).is_ok()
+        let keep = with (mem: region.mgr()) {
             worker_request(exe, digest, builtin.lossy_to[i32](args.len()), argv, exec_fn, reset_fn)
         }
-        arena.destroy()
+        if charged { worker_mem.release_charge(MemoryTier.T4_WorkerScratch, 65536) }
+        let _ = worker_mem.checkpoint_pressure()
+        region.close()
         if !keep { break }
     }
     return 0
@@ -124,13 +130,13 @@ pub struct Worker {
     pub control: i32,
     pub stdout: i32,
     pub stderr: i32,
-    pub workspace: String,
+    pub workspace: DomainBytes,
     pub llvm: bool,
     pub busy: bool,
     pub slot: i32,
 }
 
-pub fn worker_spawn(exe: String, workspace: String, llvm: bool) -> Option[Worker] {
+pub fn worker_spawn(exe: String, workspace: DomainBytes, llvm: bool) -> Option[Worker] {
     let args = DomainVec[String].new()
     defer args.drop()
     args.push(exe)
@@ -139,16 +145,25 @@ pub fn worker_spawn(exe: String, workspace: String, llvm: bool) -> Option[Worker
     let argv = daemon_build_c_argv(args, storage)
     defer daemon_free_c_argv(argv, storage)
     if argv == 0 { return None }
-    let mut channels = DomainBytes.try_with_capacity(12) catch { return None }
+    let mut channels = DomainBytes.owned_with_capacity(12) catch { return None }
     defer channels.drop()
     channels.set_len(12)
     let base = unsafe { builtin.lossy_to[i64](builtin.addr(channels.as_mut_ptr())) }
+    // Idle workers outlive the creating job and its connection.
+    let root = DomainBytes.owned_with_capacity(workspace.len()) catch { return None }
+    root.append_bytes(workspace) catch {
+        root.drop()
+        return None
+    }
     let pid = unsafe { kd_spawn_worker(exe, argv, keel_rt_host_environ(), base) }
-    if pid <= 1 { return None }
+    if pid <= 1 {
+        root.drop()
+        return None
+    }
     return Some(Worker {
         pid: pid, control: unsafe { ptr_load[i32](base, 0) },
         stdout: unsafe { ptr_load[i32](base, 1) }, stderr: unsafe { ptr_load[i32](base, 2) },
-        workspace: workspace, llvm: llvm, busy: false, slot: -1,
+        workspace: root, llvm: llvm, busy: false, slot: -1,
     })
 }
 
@@ -157,4 +172,5 @@ pub fn worker_retire(worker: Worker) {
     host_uds_close(worker.control)
     host_uds_close(worker.stdout)
     host_uds_close(worker.stderr)
+    worker.workspace.drop()
 }

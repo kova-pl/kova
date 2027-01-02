@@ -1,0 +1,32 @@
+import std.task.{TaskMgr, TaskScope, SpawnErr}
+import std.time.{Deadline}
+import std.sync.{Channel}
+@unique
+struct Ticket { id: i64 }
+impl Drop for Ticket {
+    fn drop(move self) { println(f"drop {self.id}") }
+}
+fn main() {
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let ready = Channel[i64].new(1)
+    defer ready.destroy()
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let mut t = Ticket { id: 40 }
+    let mut f = move mut || -> i64 { t.id += 1; return t.id }
+    assert(scope.spawn(move || {
+        let mut job = move f
+        assert_eq(job(), 41)
+        assert_eq(job(), 42)
+        let _ = ready.send(1)
+        let _ = gate.recv()
+    }).is_ok())
+    assert_eq(ready.recv() catch { 0 }, 1)
+    println("cancel")
+    scope.cancel()
+    assert(match scope.join() { Err(SpawnErr.Canceled) => true, _ => false })
+    println("joined")
+}

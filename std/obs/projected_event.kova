@@ -1,0 +1,176 @@
+package std.obs.projected_event
+
+import std.obs.causal_graph.{ObsEventRecord, ObsAttrValue, ObsEventKind, TaskId, DomainId, event_kind_code, SpanOp, span_op_code}
+import std.obs.redaction.{is_sensitive_key}
+@no_alloc
+@no_suspend
+extern "C" fn keel_str_byte_len(s: String) -> i64
+@no_alloc
+@no_suspend
+fn byte_len(s: String) -> i64 { return unsafe { keel_str_byte_len(s) } }
+
+@repr(.c)
+pub struct ProjectedAttr {
+    pub key_id: u32,
+    pub tag: u8,
+    pub flags: u8,
+    pub size: u16,
+    pub scalar: u64,
+}
+
+@repr(.c)
+pub struct ProjectedEvent {
+    pub seq: u64,
+    pub mono_ns: u64,
+    pub task_id: u64,
+    pub peer_task_id: u64,
+    pub domain_id: u64,
+    pub trace_hi: u64,
+    pub trace_lo: u64,
+    pub span_id: u64,
+    pub parent_span_id: u64,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub value: i64,
+    pub site_id: u32,
+    pub label_id: u32,
+    pub flags: u16,
+    pub kind: u8,
+    pub op: u8,
+    pub severity: u8,
+    pub attr_count: u8,
+    pub reserved: u16,
+    pub attrs: [8]ProjectedAttr,
+    pub reserved_tail: [16]u8,
+}
+
+// Site ids are direct-mapped. Collisions fail registration, never alias.
+struct Site {
+    id: u32,
+    label: String,
+    keys: [8]String,
+}
+
+pub struct SiteDictionary {
+    sites: [64]Site,
+    sealed: bool,
+}
+
+pub struct Suppression {
+    pub labels: u64,
+    pub details: u64,
+    pub attributes: u64,
+    pub arguments: u64,
+}
+
+impl Suppression {
+    pub fn empty() -> Suppression {
+        return Suppression { labels: 0, details: 0, attributes: 0, arguments: 0 }
+    }
+}
+
+impl SiteDictionary {
+    pub fn new() -> SiteDictionary {
+        let blank = Site { id: 0, label: "", keys: [""; 8] }
+        return SiteDictionary { sites: [blank; 64], sealed: false }
+    }
+
+    /// Only static, audited public names belong here. No dynamic text decoder.
+    pub fn register(mut self, id: u32, label: String, keys: []String) -> bool {
+        let slot = builtin.to[i64](id % 64)
+        if self.sealed || id == 0 || self.sites[slot].id != 0 || keys.len() > 8 ||
+            byte_len(label) > 64 || is_sensitive_key(label) { return false }
+        let mut site = Site { id: id, label: label, keys: [""; 8] }
+        for i in 0..keys.len() {
+            if keys[i] == "" || byte_len(keys[i]) > 64 || is_sensitive_key(keys[i]) { return false }
+            site.keys[i] = keys[i]
+        }
+        self.sites[slot] = site
+        return true
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn project(mut self, r: ObsEventRecord, mut audit: Suppression) -> ProjectedEvent {
+        self.sealed = true
+        let site = self.sites[builtin.to[i64](r.site_id % 64)]
+        let known = r.site_id != 0 && site.id == r.site_id
+        let blank = ProjectedAttr { key_id: 0, tag: 0, flags: 0, size: 0, scalar: 0 }
+        let mut p = ProjectedEvent {
+            seq: r.seq, mono_ns: r.mono_ns, task_id: r.task_id.raw, peer_task_id: r.peer_task_id.raw,
+            domain_id: r.domain_id.raw, trace_hi: r.trace_id_hi, trace_lo: r.trace_id_lo,
+            span_id: r.span_id, parent_span_id: r.parent_span_id, arg0: 0, arg1: 0, value: 0,
+            site_id: r.site_id, label_id: 0, flags: r.flags, kind: event_kind_code(r.kind),
+            op: r.op, severity: r.severity, attr_count: 0, reserved: 0,
+            attrs: [blank; 8], reserved_tail: [0; 16],
+        }
+        // Durations are public. Resource ids and memory addresses are not.
+        if p.kind == 1 && r.op == span_op_code(SpanOp.Exit) { p.arg0 = r.arg0 }
+        else if r.arg0 != 0 { audit.arguments += 1 }
+        if p.kind == 2 && p.op == 2 { p.arg1 = r.arg1 }
+        else if r.arg1 != 0 { audit.arguments += 1 }
+        if r.value_i64 != 0 { audit.arguments += 1 }
+        if byte_len(r.detail) != 0 { audit.details += 1 }
+        if byte_len(r.label) != 0 {
+            if known && byte_len(r.label) <= 64 && r.label == site.label { p.label_id = site.id }
+            else { audit.labels += 1 }
+        }
+        for i in 0..8 {
+            if i >= builtin.to[i64](r.attr_count) { break }
+            let a = r.attrs[i]
+            if !known || byte_len(a.key) == 0 || byte_len(a.key) > 64 { continue }
+            for j in 0..8 {
+                if a.key != site.keys[j] { continue }
+                let mut out = blank
+                out.key_id = builtin.lossy_to[u32](j+1)
+                out.size = 8
+                match a.value {
+                    ObsAttrValue.Int(v) => { out.tag = 1; out.scalar = builtin.bitcast[u64](v) },
+                    ObsAttrValue.Uint(v) => { out.tag = 2; out.scalar = v },
+                    ObsAttrValue.Bool(v) => { out.tag = 3; out.size = 1; if v { out.scalar = 1 } },
+                    _ => {},
+                }
+                if out.tag != 0 {
+                    p.attrs[builtin.to[i64](p.attr_count)] = out
+                    p.attr_count += 1
+                }
+                break
+            }
+        }
+        audit.attributes += builtin.to[u64](r.attr_count - p.attr_count)
+        return p
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn resolve(self, p: ProjectedEvent) -> ObsEventRecord {
+        let kind = if p.kind == 1 { ObsEventKind.Span } else if p.kind == 2 { ObsEventKind.WaitWake }
+            else if p.kind == 3 { ObsEventKind.Mem } else { ObsEventKind.Boundary }
+        let mut r = ObsEventRecord.empty(kind,p.op,p.site_id,TaskId.new(p.task_id),p.mono_ns)
+        r.seq = p.seq
+        r.peer_task_id = TaskId.new(p.peer_task_id)
+        r.domain_id = DomainId.new(p.domain_id)
+        r.trace_id_hi = p.trace_hi
+        r.trace_id_lo = p.trace_lo
+        r.span_id = p.span_id
+        r.parent_span_id = p.parent_span_id
+        r.flags = p.flags
+        r.severity = p.severity
+        r.arg0 = p.arg0
+        r.arg1 = p.arg1
+        let site = self.sites[builtin.to[i64](p.site_id % 64)]
+        if site.id == 0 || site.id != p.site_id { return r }
+        if p.label_id == site.id { r.label = site.label }
+        for i in 0..8 {
+            if i >= builtin.to[i64](p.attr_count) { break }
+            let a = p.attrs[i]
+            if a.key_id < 1 || a.key_id > 8 { continue }
+            let key = site.keys[builtin.to[i64](a.key_id)-1]
+            if key == "" { continue }
+            if a.tag == 1 { r = r.with_attr_i64(key,builtin.bitcast[i64](a.scalar)) }
+            if a.tag == 2 { r = r.with_attr_u64(key,a.scalar) }
+            if a.tag == 3 { r = r.with_attr_bool(key,a.scalar != 0) }
+        }
+        return r
+    }
+}

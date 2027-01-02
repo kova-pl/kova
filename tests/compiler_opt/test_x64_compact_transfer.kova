@@ -1,0 +1,55 @@
+package compiler_opt_x64_compact_transfer
+
+import stage1.direct_x86_64.x64_isa.{X64CodeBuf, reg_r10, reg_r11, reg_rbp, reg_rdi, reg_rsp}
+import stage1.direct_x86_64.x64_lower_ops.{x64_memcpy_reg, x64_zero_rbp}
+
+fn read_rel32(c: X64CodeBuf, offset: i64) -> i64 {
+    let mut u: u64 = 0
+    for i in 0..4 {
+        u = u | (builtin.to[u64](c.buf.at(offset + i) ?? 0) << builtin.lossy_to[u64](i * 8))
+    }
+    let val = builtin.lossy_to[i64](u)
+    return if val >= 2147483648 { val - 4294967296 } else { val }
+}
+
+@test("x64 inline threshold, overlapping backward copy and compact tails")
+fn test_transfer() -> Result[void, String] {
+    let c = X64CodeBuf.with_capacity(512) catch err { return Err(err.message()) }
+    defer c.destroy()
+    x64_memcpy_reg(c, reg_rsp(), 3, reg_rsp(), 3, 4096)
+    assert_eq(c.pos(), 0)
+    x64_memcpy_reg(c, reg_rsp(), 3, reg_rsp(), 2, 64)
+    assert_eq(c.fixups.len(), 0)
+    // mov r11, [rsp + 2 + 56] starts at the high end.
+    assert_eq(c.buf.at(4) ?? 0, 58)
+    let start = c.pos()
+    x64_memcpy_reg(c, reg_r10(), 1, reg_r11(), 3, 4103)
+    assert(c.pos() - start < 160)
+    assert_eq(c.fixups.len(), 4)
+    let zero = c.pos()
+    x64_zero_rbp(c, -4096, 4096)
+    assert(c.pos() - zero < 48)
+    assert_eq(c.fixups.len(), 5)
+    c.patch_branches() catch err { return Err(err.message()) }
+    assert_eq(c.fixups.len(), 0)
+    return Ok(void)
+}
+
+@test("x64 distinct-register copy loop patches forward and backward branch displacements")
+fn test_distinct_reg_copy_patches_branches() -> Result[void, String] {
+    let c = X64CodeBuf.with_capacity(512) catch err { return Err(err.message()) }
+    defer c.destroy()
+    x64_memcpy_reg(c, reg_rbp(), -4104, reg_rdi(), 0, 4103)
+    assert_eq(c.fixups.len(), 4)
+    let p0 = c.fixups.index_get(0).patch_offset // jbe forward
+    let p1 = c.fixups.index_get(1).patch_offset // jne backward top
+    let p2 = c.fixups.index_get(2).patch_offset // jmp done
+    let p3 = c.fixups.index_get(3).patch_offset // jne forward top
+    c.patch_branches() catch err { return Err(err.message()) }
+    assert_eq(c.fixups.len(), 0)
+    assert(read_rel32(c, p0) > 0)
+    assert(read_rel32(c, p1) < 0)
+    assert(read_rel32(c, p2) > 0)
+    assert(read_rel32(c, p3) < 0)
+    return Ok(void)
+}

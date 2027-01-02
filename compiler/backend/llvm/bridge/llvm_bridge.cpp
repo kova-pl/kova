@@ -1,28 +1,23 @@
-// verify_cmd: cmake --build build/local-dev --target libkova_llvm_bridge.dylib && python3 -B scripts/check_cpp_loc_guard.py && git diff --check
+// verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-perf3 --target kova -j 2 && KOVA_BIN=build-perf3/kova python3 -B tests/verify/perf3_llvm_opt/test_perf3.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_stage1_boundaries.py
 #include "llvm_bridge.h"
 #include "pir_lower_internal.h"
-#include <hotpatch_reloc_core.h>
 #include <string_view>
 #include <lld/Common/Driver.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringMap.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
-#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/BinaryFormat/Magic.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/IRBuilder.h>
-#include <llvm/IR/InstIterator.h>
-#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
-#include <llvm/IR/ValueHandle.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/TargetRegistry.h>
 #ifdef _WIN32
@@ -30,12 +25,12 @@
 #include <llvm/Option/OptTable.h>
 #endif
 #include <llvm/Support/CommandLine.h>
+#include <llvm/Support/CrashRecoveryContext.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/InitLLVM.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/Process.h>
-#include <llvm/Support/Program.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
@@ -55,12 +50,14 @@
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/MergeFunctions.h>
 #include <llvm/Transforms/IPO/ThinLTOBitcodeWriter.h>
+#include <llvm/Transforms/Instrumentation/PGOInstrumentation.h>
 #include <llvm/Transforms/Utils/AssignGUID.h>
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/NameAnonGlobals.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -78,33 +75,6 @@
 #include <process.h>
 #include <windows.h>
 #else
-#if defined(KOVA_LLVM_BRIDGE_HAS_JITLINK)
-#include <llvm/ExecutionEngine/JITLink/EHFrameSupport.h>
-#include <llvm/ExecutionEngine/JITLink/JITLink.h>
-#include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
-#include <sys/mman.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unordered_map>
-#if (defined(__APPLE__) && defined(LLVM_BUILD_LLVM_DYLIB)) || defined(KOVA_LLVM_BRIDGE_HAS_ORCJIT)
-#define KOVA_LLVM_BRIDGE_HAS_ORC_JIT_RUN 1
-#include <llvm/BinaryFormat/ELF.h>
-#include <llvm/BinaryFormat/MachO.h>
-#include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
-#include <llvm/ExecutionEngine/Orc/LLJIT.h>
-#include <llvm/Object/ELFObjectFile.h>
-#include <llvm/Object/MachO.h>
-#include <llvm/Object/ObjectFile.h>
-#include <climits>
-#include <cstdio>
-#include <dlfcn.h>
-#include <sys/wait.h>
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#include <mach-o/nlist.h>
-#endif
-#endif
-#endif
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -127,11 +97,13 @@ LLD_HAS_DRIVER(elf)
 struct kova_llvm_bridge_cgu {
     enum class State { Created, Loaded, Optimized, Finished };
     State state = State::Created;
+    bool thin_lto = false;
     std::string triple;
     std::string data_layout;
     std::string split_dwarf_name;
     std::string cpu_profile;
     std::string llvm_error;
+    const CAbiPlanV1* c_abi_plan = nullptr;
     // Reverse member order releases the module, context, then target machine.
     std::unique_ptr<llvm::TargetMachine> machine;
     llvm::LLVMContext context;
@@ -143,7 +115,9 @@ using Error = kova_llvm_bridge_error;
 using State = kova_llvm_bridge_cgu::State;
 
 constexpr int worker_status_base = 64;
+#ifdef _WIN32
 constexpr char worker_command[] = "__internal_llvm_worker";
+#endif
 constexpr lld::Flavor native_flavor =
 #if defined(__APPLE__)
     lld::Darwin;
@@ -161,20 +135,6 @@ Status fail(Error* error, Status status, llvm::StringRef message) noexcept {
         error->message[prefix.size()] = '\0';
     }
     return status;
-}
-
-Status fail_diagnostic(Error* error, Status status, llvm::StringRef diagnostics) noexcept {
-    const auto error_marker = diagnostics.find("error:");
-    if (error_marker != llvm::StringRef::npos) {
-        size_t start = error_marker;
-        while (start > 0 && diagnostics[start - 1] != '\n')
-            --start;
-        size_t end = diagnostics.find('\n', error_marker);
-        if (end == llvm::StringRef::npos)
-            end = diagnostics.size();
-        return fail(error, status, diagnostics.slice(start, end));
-    }
-    return fail(error, status, diagnostics);
 }
 
 template <typename Call>
@@ -326,17 +286,16 @@ void initialize_targets() {
         llvm::InitializeNativeTarget();
         llvm::InitializeNativeTargetAsmPrinter();
         llvm::InitializeNativeTargetAsmParser();
-#if defined(LLVM_BUILD_LLVM_DYLIB) && !defined(_WIN32)
-#if defined(__aarch64__)
-        constexpr std::string_view other_arch = "X86";
-#else
-        constexpr std::string_view other_arch = "AArch64";
-#endif
-#define LLVM_TARGET(Name) if constexpr (std::string_view(#Name) == other_arch) { \
+#define KOVA_ARCH_STR_(x) #x
+#define KOVA_ARCH_STR(x) KOVA_ARCH_STR_(x)
+        constexpr std::string_view native_arch = KOVA_ARCH_STR(LLVM_NATIVE_ARCH);
+#define LLVM_TARGET(Name) if constexpr (std::string_view(#Name) != native_arch && \
+            (std::string_view(#Name) == "AArch64" || std::string_view(#Name) == "X86")) { \
             LLVMInitialize##Name##TargetInfo(); LLVMInitialize##Name##Target(); \
             LLVMInitialize##Name##TargetMC(); LLVMInitialize##Name##AsmPrinter(); }
 #include <llvm/Config/Targets.def>
-#endif
+#undef KOVA_ARCH_STR_
+#undef KOVA_ARCH_STR
 #ifdef KOVA_LLVM_BRIDGE_HAS_WASM
         LLVMInitializeWebAssemblyTargetInfo();
         LLVMInitializeWebAssemblyTarget();
@@ -538,58 +497,6 @@ private:
     int fd_;
 };
 
-// Each invocation owns its files in private directories. The child inherits
-// the caller's working directory for relative linker inputs and output paths.
-class WorkerFiles {
-public:
-    std::error_code create() {
-        llvm::SmallString<128> path;
-        llvm::sys::path::system_temp_directory(/*erasedOnReboot=*/true, path);
-#ifdef _WIN32
-        // Expand the random suffix before joining the literal temp path.
-        for (int attempt = 0; attempt < 128; ++attempt) {
-            llvm::SmallString<128> name;
-            llvm::sys::fs::createUniquePath("keel-llvm-bridge-%%%%%%%%%%%%", name, false);
-            auto full_path = path;
-            llvm::sys::path::append(full_path, name);
-            auto candidate = full_path.str().str();
-            const auto ec = llvm::sys::fs::create_directory(candidate, /*IgnoreExisting=*/false);
-            if (!ec) {
-                directory_ = std::move(candidate);
-                return {};
-            }
-            if (ec != std::errc::file_exists)
-                return ec;
-        }
-        return std::make_error_code(std::errc::file_exists);
-#else
-        llvm::sys::path::append(path, "keel-llvm-bridge-XXXXXX");
-        directory_ = path.str();
-        // mkdtemp creates the directory with owner-only permissions atomically.
-        if (!::mkdtemp(directory_.data())) {
-            const std::error_code ec(errno, std::generic_category());
-            directory_.clear();
-            return ec;
-        }
-        return {};
-#endif
-    }
-
-    ~WorkerFiles() {
-        if (!directory_.empty())
-            (void)llvm::sys::fs::remove_directories(directory_);
-    }
-
-    std::string path(llvm::StringRef filename) const {
-        llvm::SmallString<128> path(directory_);
-        llvm::sys::path::append(path, filename);
-        return path.str().str();
-    }
-
-private:
-    std::string directory_;
-};
-
 template <typename Write>
 Status write_output_file(llvm::StringRef path, Write write, Error* error) {
     int fd;
@@ -602,81 +509,14 @@ Status write_output_file(llvm::StringRef path, Write write, Error* error) {
     return KOVA_LLVM_BRIDGE_OK;
 }
 
-std::string worker_executable() {
-    if (const auto path = llvm::sys::Process::GetEnv("KOVA_LLVM_BRIDGE_WORKER_EXE"); path && !path->empty())
-        return *path;
-#ifdef _WIN32
-    // LLVM's getMainExecutable uses a fixed MAX_PATH buffer on Windows.
-    llvm::SmallVector<wchar_t, MAX_PATH> wide(MAX_PATH);
-    for (;;) {
-        const DWORD size = ::GetModuleFileNameW(nullptr, wide.data(), static_cast<DWORD>(wide.size()));
-        if (!size)
-            return {};
-        if (size < wide.size()) {
-            llvm::SmallString<MAX_PATH> utf8;
-            if (llvm::sys::windows::UTF16ToUTF8(wide.data(), size, utf8))
-                return {};
-            return utf8.str().str();
-        }
-        wide.resize(wide.size() * 2);
-    }
+auto native_link() {
+#if defined(__APPLE__)
+    return &lld::macho::link;
+#elif defined(_WIN32)
+    return &lld::coff::link;
 #else
-    return llvm::sys::fs::getMainExecutable("", reinterpret_cast<void*>(&worker_executable));
+    return &lld::elf::link;
 #endif
-}
-
-Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
-                  llvm::ArrayRef<const char*> arguments, Status fallback, Error* error) {
-    const auto request = files.path("arguments");
-    // Preserve literal arguments and avoid imposing OS command-line size limits.
-    const auto status = write_output_file(request, [&](llvm::raw_ostream& out) {
-        out << operation << '\0';
-        for (const char* arg : arguments)
-            out << arg << '\0';
-    }, error);
-    if (status != KOVA_LLVM_BRIDGE_OK)
-        return status;
-
-    const auto diagnostic = files.path("diagnostic");
-    const std::optional<llvm::StringRef> redirects[] = {std::nullopt, "", diagnostic};
-    std::string launch_error;
-    bool launch_failed = false;
-    const auto program = worker_executable();
-    if (program.empty())
-        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "cannot resolve LLVM bridge worker executable");
-    const int result = llvm::sys::ExecuteAndWait(program, {program, worker_command, request},
-                                               std::nullopt, redirects, 0, 0, &launch_error, &launch_failed);
-    if (launch_failed)
-        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "cannot start LLVM bridge worker: " + launch_error);
-    if (result == 0)
-        return KOVA_LLVM_BRIDGE_OK;
-
-    const Status reported = result > worker_status_base && result <= worker_status_base + KOVA_LLVM_BRIDGE_INTERNAL_ERROR
-                                ? result - worker_status_base : fallback;
-    const auto message = llvm::MemoryBuffer::getFile(diagnostic);
-    if (message && (*message)->getBufferSize())
-        return fail_diagnostic(error, reported, (*message)->getBuffer());
-    return fail(error, reported, "LLVM bridge worker failed (exit " + std::to_string(result) + ")" +
-                                 (launch_error.empty() ? "" : ": " + launch_error));
-}
-
-Status emit_in_worker(kova_llvm_bridge_cgu& cgu, const char* path, const char* dwo_path, Error* error) {
-    WorkerFiles files;
-    if (const auto ec = files.create())
-        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker directory: " + ec.message());
-    const auto bitcode = files.path("module.bc");
-    const auto status = run_with_worker_stack([&] {
-        return write_output_file(bitcode, [&](llvm::raw_ostream& out) {
-            llvm::WriteBitcodeToFile(*cgu.module, out);
-        }, error);
-    });
-    if (status != KOVA_LLVM_BRIDGE_OK)
-        return status;
-    const auto level = std::to_string(static_cast<unsigned>(cgu.machine->getOptLevel()));
-    const char* pic = cgu.machine->getRelocationModel() == llvm::Reloc::PIC_ ? "1" : "0";
-    return run_worker(files, "emit-v2", {bitcode.c_str(), cgu.triple.c_str(), level.c_str(), pic,
-                       cgu.split_dwarf_name.c_str(), path, dwo_path ? dwo_path : "", cgu.cpu_profile.c_str()},
-                      KOVA_LLVM_BRIDGE_EMIT_FAILED, error);
 }
 
 Status emit_object_direct(kova_llvm_bridge_cgu& cgu, const char* path, const char* dwo_path, Error* error) {
@@ -796,11 +636,19 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
     llvm::SmallVector<const char*, 32> inputs(options.arguments, options.arguments + options.argument_count);
     if (llvm::any_of(inputs, [](const char* arg) { return !nonempty(arg); }))
         return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "link arguments must be nonempty");
+    static const bool profile_link = [] {
+        const char* v = std::getenv("KOVA_LINK_PROFILE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    const auto t0 = profile_link ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // Validate the flattened arguments and pass that same sequence to LLD.
     llvm::BumpPtrAllocator response_storage;
-    llvm::cl::ExpansionContext response(response_storage, response_tokenizer(inputs, flavor));
-    if (auto expansion_error = response.expandResponseFiles(inputs))
-        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, llvm::toString(std::move(expansion_error)));
+    const bool has_response = llvm::any_of(inputs, [](const char* arg) { return arg[0] == '@'; });
+    if (has_response) {
+        llvm::cl::ExpansionContext response(response_storage, response_tokenizer(inputs, flavor));
+        if (auto expansion_error = response.expandResponseFiles(inputs))
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, llvm::toString(std::move(expansion_error)));
+    }
     if (inputs.empty())
         return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "link requires linker inputs");
 
@@ -840,21 +688,66 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
         argv.append({"-lc", owned_static_args[3].c_str()});
     }
 
-    // Isolate LLD exits and process-global state from the caller.
-    WorkerFiles files;
-    if (const auto ec = files.create())
-        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker directory: " + ec.message());
+    // Run LLD directly in-process; Stage-1 owns subprocess isolation via posix_spawn/CreateProcess.
     llvm::sys::fs::file_status before, after;
     const bool coff = flavor == lld::WinLink;
     const bool had_output = coff && !llvm::sys::fs::status(options.output_path, before);
-    const auto status = run_worker(files, flavor == lld::Wasm ? "link-wasm-v1" : "link-native-v1", argv,
-                                   KOVA_LLVM_BRIDGE_LINK_FAILED, error);
+    llvm::SmallString<256> coff_implib_path;
+    bool had_implib = false;
+    if (coff) {
+        coff_implib_path = options.output_path;
+        llvm::sys::path::replace_extension(coff_implib_path, ".lib");
+        llvm::sys::fs::file_status implib_status;
+        had_implib = !llvm::sys::fs::status(coff_implib_path, implib_status);
+    }
+    const auto t_lld_start = profile_link ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto driver = flavor == lld::Wasm ? &lld::wasm::link : native_link();
+    bool ok = false;
+    std::string lld_diag;
+    {
+        static std::mutex lld_mutex;
+        static bool lld_can_run_again = true;
+        std::lock_guard<std::mutex> lock(lld_mutex);
+        if (!lld_can_run_again)
+            return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR,
+                        "lld_poisoned: in-process LLD state cannot be reused after a prior fatal error");
+        struct CrashRecoveryGuard {
+            CrashRecoveryGuard() { llvm::CrashRecoveryContext::Enable(); }
+            ~CrashRecoveryGuard() { llvm::CrashRecoveryContext::Disable(); }
+        } crc_guard;
+        llvm::raw_string_ostream lld_err_os(lld_diag);
+        const lld::DriverDef drivers[] = {{flavor, driver}};
+        const lld::Result res = lld::lldMain(argv, llvm::nulls(), lld_err_os, drivers);
+        lld_err_os.flush();
+        if (!res.canRunAgain)
+            lld_can_run_again = false;
+        ok = (res.retCode == 0);
+    }
+    const auto t_lld_end = profile_link ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const llvm::StringRef diag_msg = llvm::StringRef(lld_diag).trim();
+    const auto status = ok ? KOVA_LLVM_BRIDGE_OK
+                           : fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED,
+                                  diag_msg.empty() ? llvm::StringRef("LLVM linker failed") : diag_msg);
 #ifdef __APPLE__
     if (status == KOVA_LLVM_BRIDGE_OK && flavor == lld::Darwin && options.kind == KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
         !kova_macho_stack(options.output_path, inputs.data(), inputs.size()))
         return fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "cannot set Mach-O main stack size");
 #endif
-    if (status != KOVA_LLVM_BRIDGE_OK || !coff)
+    if (profile_link) {
+        const auto t_end = std::chrono::steady_clock::now();
+        const auto prep_us = std::chrono::duration_cast<std::chrono::microseconds>(t_lld_start - t0).count();
+        const auto lld_us = std::chrono::duration_cast<std::chrono::microseconds>(t_lld_end - t_lld_start).count();
+        const auto post_us = std::chrono::duration_cast<std::chrono::microseconds>(t_end - t_lld_end).count();
+        llvm::errs() << "kova_link_profile: args=" << inputs.size()
+                     << " prep_us=" << prep_us << " lld_us=" << lld_us
+                     << " post_us=" << post_us << " total_us=" << (prep_us + lld_us + post_us) << "\n";
+    }
+    if (status != KOVA_LLVM_BRIDGE_OK) {
+        if (coff && !had_implib && !coff_implib_path.empty())
+            llvm::sys::fs::remove(coff_implib_path);
+        return status;
+    }
+    if (!coff)
         return status;
     // Verify that LLD wrote a fresh PE at the requested path.
     llvm::file_magic magic;
@@ -862,8 +755,11 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
         (had_output && before.getUniqueID() == after.getUniqueID() &&
          before.getLastModificationTime() == after.getLastModificationTime() &&
          before.getSize() == after.getSize()) ||
-        llvm::identify_magic(options.output_path, magic) || magic != llvm::file_magic::pecoff_executable)
+        llvm::identify_magic(options.output_path, magic) || magic != llvm::file_magic::pecoff_executable) {
+        if (!had_implib && !coff_implib_path.empty())
+            llvm::sys::fs::remove(coff_implib_path);
         return fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "COFF linker did not produce the requested PE image");
+    }
     return KOVA_LLVM_BRIDGE_OK;
 }
 
@@ -950,294 +846,6 @@ void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::Module
     pipeline.run(module, mam);
 }
 
-static bool serialize_llvm_constant(
-    const llvm::DataLayout& dl,
-    const llvm::Constant* c,
-    uint64_t offset,
-    std::vector<uint8_t>& image,
-    std::vector<uint8_t>& written) {
-    if (!c) return false;
-    llvm::Type* ty = c->getType();
-    if (!ty->isSized()) return false;
-    const uint64_t sz = dl.getTypeStoreSize(ty).getFixedValue();
-    if (offset > image.size() || sz > image.size() - offset) return false;
-    if (llvm::isa<llvm::ConstantAggregateZero>(c)) {
-        std::memset(image.data() + offset, 0, sz);
-        std::memset(written.data() + offset, 1, sz);
-        return true;
-    }
-    if (llvm::isa<llvm::UndefValue>(c)) {
-        std::memset(image.data() + offset, 0, sz);
-        std::memset(written.data() + offset, 1, sz);
-        return true;
-    }
-    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(c)) {
-        const llvm::APInt& ap = ci->getValue();
-        const unsigned bytes = static_cast<unsigned>(sz);
-        for (unsigned i = 0; i < bytes; ++i) {
-            const unsigned bit_idx = dl.isLittleEndian() ? (i * 8u) : ((bytes - 1u - i) * 8u);
-            uint8_t b = 0;
-            if (bit_idx < ap.getBitWidth()) {
-                b = static_cast<uint8_t>(ap.extractBitsAsZExtValue(std::min(8u, ap.getBitWidth() - bit_idx), bit_idx));
-            }
-            image[offset + i] = b;
-            written[offset + i] = 1;
-        }
-        return true;
-    }
-    if (auto* cfp = llvm::dyn_cast<llvm::ConstantFP>(c)) {
-        const llvm::APInt ap = cfp->getValueAPF().bitcastToAPInt();
-        const unsigned bytes = static_cast<unsigned>(sz);
-        for (unsigned i = 0; i < bytes; ++i) {
-            const unsigned bit_idx = dl.isLittleEndian() ? (i * 8u) : ((bytes - 1u - i) * 8u);
-            uint8_t b = 0;
-            if (bit_idx < ap.getBitWidth()) {
-                b = static_cast<uint8_t>(ap.extractBitsAsZExtValue(std::min(8u, ap.getBitWidth() - bit_idx), bit_idx));
-            }
-            image[offset + i] = b;
-            written[offset + i] = 1;
-        }
-        return true;
-    }
-    if (auto* cds = llvm::dyn_cast<llvm::ConstantDataSequential>(c)) {
-        const uint64_t elem_sz = dl.getTypeAllocSize(cds->getElementType()).getFixedValue();
-        for (unsigned i = 0; i < cds->getNumElements(); ++i) {
-            if (!serialize_llvm_constant(dl, cds->getElementAsConstant(i), offset + i * elem_sz, image, written)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (auto* ca = llvm::dyn_cast<llvm::ConstantArray>(c)) {
-        const uint64_t elem_sz = dl.getTypeAllocSize(ca->getType()->getElementType()).getFixedValue();
-        for (unsigned i = 0; i < ca->getNumOperands(); ++i) {
-            if (!serialize_llvm_constant(dl, ca->getOperand(i), offset + i * elem_sz, image, written)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (auto* cv = llvm::dyn_cast<llvm::ConstantVector>(c)) {
-        const uint64_t elem_sz = dl.getTypeAllocSize(cv->getType()->getElementType()).getFixedValue();
-        for (unsigned i = 0; i < cv->getNumOperands(); ++i) {
-            if (!serialize_llvm_constant(dl, cv->getOperand(i), offset + i * elem_sz, image, written)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (auto* cs = llvm::dyn_cast<llvm::ConstantStruct>(c)) {
-        const auto* sl = dl.getStructLayout(cs->getType());
-        for (unsigned i = 0; i < cs->getNumOperands(); ++i) {
-            if (!serialize_llvm_constant(dl, cs->getOperand(i), offset + sl->getElementOffset(i), image, written)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
-static bool is_const_sret_getter(const llvm::Function& fn) {
-    if (fn.isDeclaration() || fn.arg_size() != 1 || !fn.getReturnType()->isVoidTy()) return false;
-    if (!fn.getArg(0)->hasStructRetAttr()) return false;
-    return fn.getName().contains("____kova_const_");
-}
-
-static bool is_readonly_alloca_for_init(
-    llvm::AllocaInst* alloca,
-    llvm::Instruction* init_inst,
-    llvm::SmallVectorImpl<llvm::Instruction*>& lifetimes) {
-    llvm::SmallVector<llvm::Value*, 16> worklist;
-    llvm::SmallPtrSet<llvm::Value*, 16> visited;
-    worklist.push_back(alloca);
-    visited.insert(alloca);
-    while (!worklist.empty()) {
-        llvm::Value* v = worklist.pop_back_val();
-        for (llvm::Use& u : v->uses()) {
-            llvm::User* usr = u.getUser();
-            if (usr == init_inst) continue;
-            if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(usr)) {
-                if (ld->isVolatile() || ld->isAtomic()) return false;
-                continue;
-            }
-            if (auto* mc = llvm::dyn_cast<llvm::MemCpyInst>(usr)) {
-                if (mc->isVolatile() || u.getOperandNo() != 1) return false;
-                continue;
-            }
-            if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(usr)) {
-                if (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
-                    ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end) {
-                    lifetimes.push_back(ii);
-                    continue;
-                }
-                return false;
-            }
-            if (llvm::isa<llvm::GetElementPtrInst>(usr) ||
-                llvm::isa<llvm::BitCastInst>(usr) ||
-                llvm::isa<llvm::AddrSpaceCastInst>(usr)) {
-                if (visited.insert(usr).second) worklist.push_back(usr);
-                continue;
-            }
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool promote_const_sret_getters(llvm::Module& mod) {
-    const auto& dl = mod.getDataLayout();
-    bool promoted_any = false;
-    for (llvm::Function& fn : mod) {
-        if (!is_const_sret_getter(fn) || fn.size() != 1) continue;
-        llvm::Type* sret_ty = fn.getParamStructRetType(0);
-        if (!sret_ty || !sret_ty->isSized()) continue;
-        const uint64_t sret_size = dl.getTypeAllocSize(sret_ty).getFixedValue();
-        if (sret_size == 0 || sret_size > 65536) continue;
-
-        std::vector<uint8_t> image(sret_size, 0);
-        std::vector<uint8_t> written(sret_size, 0);
-        llvm::Argument* sret_arg = fn.getArg(0);
-        bool ok = true;
-
-        for (llvm::Instruction& inst : fn.getEntryBlock()) {
-            if (llvm::isa<llvm::ReturnInst>(inst) ||
-                llvm::isa<llvm::GetElementPtrInst>(inst) ||
-                llvm::isa<llvm::BitCastInst>(inst) ||
-                llvm::isa<llvm::DbgInfoIntrinsic>(inst)) {
-                continue;
-            }
-            if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(&inst)) {
-                if (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
-                    ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end) {
-                    continue;
-                }
-            }
-            if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-                if (st->isVolatile() || st->isAtomic()) { ok = false; break; }
-                auto* cv = llvm::dyn_cast<llvm::Constant>(st->getValueOperand());
-                if (!cv) { ok = false; break; }
-                llvm::APInt off(dl.getIndexSizeInBits(st->getPointerAddressSpace()), 0);
-                llvm::Value* base = st->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, off, true);
-                if (base != sret_arg || off.isNegative()) { ok = false; break; }
-                if (!serialize_llvm_constant(dl, cv, off.getZExtValue(), image, written)) { ok = false; break; }
-                continue;
-            }
-            if (auto* ms = llvm::dyn_cast<llvm::MemSetInst>(&inst)) {
-                if (ms->isVolatile()) { ok = false; break; }
-                auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(ms->getLength());
-                auto* val_ci = llvm::dyn_cast<llvm::ConstantInt>(ms->getValue());
-                if (!len_ci || !val_ci) { ok = false; break; }
-                llvm::APInt off(dl.getIndexSizeInBits(ms->getDestAddressSpace()), 0);
-                llvm::Value* base = ms->getRawDest()->stripAndAccumulateConstantOffsets(dl, off, true);
-                if (base != sret_arg || off.isNegative()) { ok = false; break; }
-                const uint64_t o = off.getZExtValue();
-                const uint64_t n = len_ci->getZExtValue();
-                if (o > sret_size || n > sret_size - o) { ok = false; break; }
-                std::memset(image.data() + o, static_cast<uint8_t>(val_ci->getZExtValue()), n);
-                std::memset(written.data() + o, 1, n);
-                continue;
-            }
-            if (auto* mc = llvm::dyn_cast<llvm::MemCpyInst>(&inst)) {
-                if (mc->isVolatile()) { ok = false; break; }
-                auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(mc->getLength());
-                if (!len_ci) { ok = false; break; }
-                llvm::APInt dst_off(dl.getIndexSizeInBits(mc->getDestAddressSpace()), 0);
-                llvm::Value* dst_base = mc->getRawDest()->stripAndAccumulateConstantOffsets(dl, dst_off, true);
-                llvm::APInt src_off(dl.getIndexSizeInBits(mc->getSourceAddressSpace()), 0);
-                llvm::Value* src_base = mc->getRawSource()->stripAndAccumulateConstantOffsets(dl, src_off, true);
-                auto* src_gv = llvm::dyn_cast<llvm::GlobalVariable>(src_base);
-                if (dst_base != sret_arg || dst_off.isNegative() || !src_gv || !src_gv->isConstant() ||
-                    !src_gv->hasDefinitiveInitializer() || src_off.isNegative()) {
-                    ok = false; break;
-                }
-                const uint64_t src_total = dl.getTypeAllocSize(src_gv->getValueType()).getFixedValue();
-                std::vector<uint8_t> tmp_img(src_total, 0), tmp_wr(src_total, 0);
-                if (!serialize_llvm_constant(dl, src_gv->getInitializer(), 0, tmp_img, tmp_wr)) { ok = false; break; }
-                const uint64_t so = src_off.getZExtValue();
-                const uint64_t doff = dst_off.getZExtValue();
-                const uint64_t n = len_ci->getZExtValue();
-                if (so > src_total || n > src_total - so || doff > sret_size || n > sret_size - doff) { ok = false; break; }
-                std::memcpy(image.data() + doff, tmp_img.data() + so, n);
-                std::memset(written.data() + doff, 1, n);
-                continue;
-            }
-            ok = false;
-            break;
-        }
-        if (!ok) continue;
-        bool all_written = true;
-        for (uint8_t w : written) {
-            if (!w) { all_written = false; break; }
-        }
-        if (!all_written) continue;
-
-        auto* init = llvm::ConstantDataArray::get(mod.getContext(), llvm::ArrayRef<uint8_t>(image));
-        auto* gv = new llvm::GlobalVariable(
-            mod, init->getType(), /*isConstant=*/true,
-            llvm::GlobalValue::PrivateLinkage, init,
-            (".kova.rodata." + fn.getName()).str());
-        gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-        const llvm::Align align = std::max(dl.getABITypeAlign(sret_ty), fn.getParamAlign(0).valueOrOne());
-        gv->setAlignment(align);
-
-        // Rewrite getter body to a single memcpy from .rodata for any mutable callers.
-        fn.deleteBody();
-        auto* bb = llvm::BasicBlock::Create(mod.getContext(), "entry", &fn);
-        llvm::IRBuilder<> irb(bb);
-        irb.CreateMemCpy(fn.getArg(0), align, gv, align, sret_size);
-        irb.CreateRetVoid();
-
-        // Replace read-only alloca call sites directly with the .rodata global.
-        llvm::SmallVector<llvm::CallInst*, 8> calls;
-        for (llvm::User* usr : fn.users()) {
-            if (auto* ci = llvm::dyn_cast<llvm::CallInst>(usr)) {
-                if (ci->getCalledFunction() == &fn && ci->arg_size() == 1) {
-                    calls.push_back(ci);
-                }
-            }
-        }
-        for (llvm::CallInst* cb : calls) {
-            auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(cb->getArgOperand(0));
-            if (!alloca || alloca->isArrayAllocation() || alloca->getAddressSpace() != gv->getAddressSpace()) continue;
-            const auto alloca_sz = alloca->getAllocationSize(dl);
-            if (!alloca_sz || !alloca_sz->isFixed() || alloca_sz->getFixedValue() != sret_size) continue;
-            llvm::SmallVector<llvm::Instruction*, 4> lifetimes;
-            if (!is_readonly_alloca_for_init(alloca, cb, lifetimes)) continue;
-            for (llvm::Instruction* lt : lifetimes) lt->eraseFromParent();
-            cb->eraseFromParent();
-            alloca->replaceAllUsesWith(gv);
-            alloca->eraseFromParent();
-            promoted_any = true;
-        }
-        // Also fold any read-only stack copies `memcpy(dst_alloca, gv, sret_size)` into direct `.rodata` reads.
-        llvm::SmallVector<llvm::MemCpyInst*, 8> copies;
-        for (llvm::User* usr : gv->users()) {
-            if (auto* mc = llvm::dyn_cast<llvm::MemCpyInst>(usr)) {
-                if (!mc->isVolatile() && mc->getRawSource() == gv) {
-                    if (auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(mc->getLength())) {
-                        if (len_ci->getZExtValue() == sret_size) copies.push_back(mc);
-                    }
-                }
-            }
-        }
-        for (llvm::MemCpyInst* mc : copies) {
-            auto* dst_alloca = llvm::dyn_cast<llvm::AllocaInst>(mc->getRawDest());
-            if (!dst_alloca || dst_alloca->isArrayAllocation() || dst_alloca->getAddressSpace() != gv->getAddressSpace()) continue;
-            const auto dst_sz = dst_alloca->getAllocationSize(dl);
-            if (!dst_sz || !dst_sz->isFixed() || dst_sz->getFixedValue() != sret_size) continue;
-            llvm::SmallVector<llvm::Instruction*, 4> lifetimes;
-            if (!is_readonly_alloca_for_init(dst_alloca, mc, lifetimes)) continue;
-            for (llvm::Instruction* lt : lifetimes) lt->eraseFromParent();
-            mc->eraseFromParent();
-            dst_alloca->replaceAllUsesWith(gv);
-            dst_alloca->eraseFromParent();
-            promoted_any = true;
-        }
-    }
-    return promoted_any;
-}
-
 void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer) {
     // LLVM 23 represents Os/Oz as O2 with size attributes, including on ABI wrappers.
     const auto level = opt >= 4 ? llvm::OptimizationLevel::O2 : static_cast<llvm::OptimizationLevel>(opt);
@@ -1274,18 +882,13 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
             irb.CreateRet(irb.CreateGlobalString("detect_leaks=1", ".kova.asan_default_options"));
         }
     }
-    llvm::SmallVector<llvm::WeakVH, 8> const_sret_fns;
-    if (level != llvm::OptimizationLevel::O0 && sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_NONE) {
-        for (auto& fn : *cgu.module) {
-            if (is_const_sret_getter(fn) && !fn.hasFnAttribute(llvm::Attribute::NoInline)) {
-                fn.addFnAttr(llvm::Attribute::NoInline);
-                const_sret_fns.emplace_back(&fn);
-            }
-        }
-    }
     llvm::PassBuilder builder(cgu.machine.get());
     llvm::ModulePassManager pipeline;
-    pipeline.addPass(level == llvm::OptimizationLevel::O0
+    cgu.thin_lto &= (opt >= 2) && !sanitizer;
+    if (opt && cgu.module->getProfileSummary(false))
+        pipeline.addPass(llvm::PGOIndirectCallPromotion());
+    pipeline.addPass(cgu.thin_lto ? builder.buildThinLTOPreLinkDefaultPipeline(level)
+        : level == llvm::OptimizationLevel::O0
         ? builder.buildO0DefaultPipeline(level)
         : builder.buildPerModuleDefaultPipeline(level));
     if (level != llvm::OptimizationLevel::O0 && sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_NONE &&
@@ -1299,31 +902,25 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
     }
     const bool remarks = level != llvm::OptimizationLevel::O0 &&
         kova::pir::vectorization_remarks_requested(std::getenv("KOVA_OPT_REMARKS"));
-    auto run_with_const_promotion = [&]() {
-        run_pipeline(*cgu.module, builder, pipeline);
-        if (!const_sret_fns.empty()) {
-            for (llvm::WeakVH& vh : const_sret_fns) {
-                if (auto* fn = llvm::dyn_cast_or_null<llvm::Function>(static_cast<llvm::Value*>(vh))) {
-                    fn->removeFnAttr(llvm::Attribute::NoInline);
-                }
-            }
-            if (promote_const_sret_getters(*cgu.module)) {
-                llvm::ModulePassManager cleanup;
-                cleanup.addPass(llvm::createModuleToFunctionPassAdaptor(
-                    builder.buildFunctionSimplificationPipeline(level, llvm::ThinOrFullLTOPhase::None)));
-                run_pipeline(*cgu.module, builder, cleanup);
-            }
-        }
-    };
     if (!remarks) {
-        run_with_const_promotion();
+        run_pipeline(*cgu.module, builder, pipeline);
         return;
     }
     auto prior = cgu.context.getDiagnosticHandler();
     cgu.context.setDiagnosticHandler(
         std::make_unique<VectorizationRemarkHandler>(cgu.llvm_error), /*RespectFilters=*/true);
-    run_with_const_promotion();
+    run_pipeline(*cgu.module, builder, pipeline);
     cgu.context.setDiagnosticHandler(std::move(prior));
+}
+
+void write_thin_lto(kova_llvm_bridge_cgu& cgu, llvm::Module& module, llvm::raw_ostream& out) {
+    llvm::PassBuilder builder(cgu.machine.get());
+    llvm::ModulePassManager pipeline;
+    pipeline.addPass(llvm::CanonicalizeAliasesPass());
+    pipeline.addPass(llvm::NameAnonGlobalPass());
+    pipeline.addPass(llvm::AssignGUIDPass());
+    pipeline.addPass(llvm::ThinLTOBitcodeWriterPass(out, /*ThinLinkOS=*/nullptr));
+    run_pipeline(module, builder, pipeline);
 }
 
 template <typename Write>
@@ -1547,7 +1144,6 @@ Status kova_llvm_bridge_cgu_load_ir(kova_llvm_bridge_cgu* cgu, const char* ir, s
                                           });
         if (!module)
             return invalid_assembly(diagnostic, error);
-        if (bytes.starts_with("; kova.pgo.v1\n")) kova::pir::apply_kpgo(*module);
         const auto status = verify_loaded_module(*cgu, *module, error);
         if (status != KOVA_LLVM_BRIDGE_OK)
             return status;
@@ -1557,8 +1153,9 @@ Status kova_llvm_bridge_cgu_load_ir(kova_llvm_bridge_cgu* cgu, const char* ir, s
     });
 }
 
-Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
-                                      const kova_llvm_bridge_pir_options* options, Error* error) {
+Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
+                      const kova_llvm_bridge_pir_options* options,
+                      const CguAnalysisV1* analysis, const kova_llvm_bridge_pgo_plan_v2* pgo, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu)
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CGU");
@@ -1575,8 +1172,19 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         const char* parse_err = nullptr;
         if (!kova::cbpir::CbpirView::parse(pir_blob, pir_size, view, &parse_err))
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, parse_err ? parse_err : "invalid CBPIR v1 blob");
+        std::string lower_err;
+        if (!analysis)
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT,
+                        "cgu_analysis: missing required Kova CguAnalysisV1");
+        if (!kova::pir::validate_cgu_analysis(view, pir_blob, pir_size, analysis, lower_err))
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, lower_err);
+        if (cgu->c_abi_plan && !kova::pir::validate_c_abi_plan(cgu->c_abi_plan, &view, lower_err))
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, lower_err);
 
         kova::pir::PirLowerConfig cfg;
+        cfg.analysis = analysis;
+        cfg.c_abi_plan = cgu->c_abi_plan;
+        cfg.pgo = pgo;
         cfg.opt_level = options->opt_level;
         cfg.flags = options->flags;
         cfg.sanitizer = options->sanitizer;
@@ -1593,6 +1201,18 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         cfg.data_layout = cgu->data_layout;
         cfg.split_dwarf_name = cgu->split_dwarf_name;
         cfg.module_name = nonempty(options->module_name) ? options->module_name : "<pir>";
+        // LLD recognizes ThinLTO summaries in ordinary .o inputs. Only opt
+        // native release shards in, never debug, split DWARF or sanitizer CGUs.
+        const char* thin = std::getenv("KOVA_THINLTO");
+        if (thin && std::strcmp(thin, "1") == 0 && options->shard_fn_count && !cfg.is_wasm &&
+            (cfg.opt_level >= 2) && !options->sanitizer &&
+            !(cfg.flags & KOVA_LLVM_BRIDGE_PIR_FLAG_SANITIZE_MEM) && cfg.split_dwarf_name.empty()) {
+            // Profiled shards bind ThinLTO and the matched plan in their key.
+            const char* uncached = std::getenv("KOVA_NO_CACHE");
+            if (!pgo && (!uncached || std::strcmp(uncached, "1") != 0))
+                return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "KOVA_THINLTO=1 requires KOVA_NO_CACHE=1");
+            cgu->thin_lto = true;
+        }
         if (options->shard_fn_count > 0) {
             cfg.has_shard = true;
             cfg.shard_fns.reserve(options->shard_fn_count);
@@ -1604,7 +1224,6 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         module->setTargetTriple(triple);
         module->setDataLayout(dl);
 
-        std::string lower_err;
         const auto lower_status = run_with_worker_stack([&] {
             if (!kova::pir::lower_cbpir_to_module(view, cfg, cgu->context, *module, lower_err))
                 return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR,
@@ -1630,6 +1249,35 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         return KOVA_LLVM_BRIDGE_OK;
     });
 }
+Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
+                                      const kova_llvm_bridge_pir_options* options, Error* error) {
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, nullptr, nullptr, error);
+}
+kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_profiled(
+    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
+    const kova_llvm_bridge_pgo_plan_v2 *pgo,
+    kova_llvm_bridge_error *error) {
+    if (!pgo || pgo->abi_version != 2 || pgo->mode > 3 || (pgo->mode && (!pgo->plan_bytes || !pgo->plan_size)))
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid PGO plan");
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, analysis, pgo->mode ? pgo : nullptr, error);
+}
+Status kova_llvm_bridge_cgu_set_c_abi_plan(kova_llvm_bridge_cgu* cgu,
+                                             const CAbiPlanV1* plan, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu) return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "set_c_abi_plan requires a CGU");
+        std::string verr;
+        if (plan && !kova::pir::validate_c_abi_plan(plan, nullptr, verr))
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, verr);
+        cgu->c_abi_plan = plan;
+        return KOVA_LLVM_BRIDGE_OK;
+    });
+}
+Status kova_llvm_bridge_cgu_lower_pir_analyzed(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob,
+                                               size_t pir_size, const kova_llvm_bridge_pir_options* options,
+                                               const CguAnalysisV1* analysis, Error* error) {
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, analysis, nullptr, error);
+}
 
 Status kova_llvm_bridge_cgu_load_portable_bitcode(kova_llvm_bridge_cgu* cgu, const char* path, Error* error) {
     return call_bridge(error, [&]() -> Status {
@@ -1650,6 +1298,24 @@ Status kova_llvm_bridge_cgu_load_portable_bitcode(kova_llvm_bridge_cgu* cgu, con
         if (!module->getTargetTriple().str().empty() || !module->getDataLayoutStr().empty())
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, "portable bitcode must omit its triple and data layout");
         module->setDataLayout(cgu->machine->createDataLayout());
+        const bool strip_probe_stack = cgu->machine->getTargetTriple().isOSWindows();
+        for (auto& fn : *module) {
+            fn.removeFnAttr("target-cpu");
+            fn.removeFnAttr("target-features");
+            fn.removeFnAttr("tune-cpu");
+            if (strip_probe_stack)
+                fn.removeFnAttr("probe-stack");
+        }
+        // The frozen v0.5.0 seed caps QueryDb.max_artifact_entries at 256 and
+        // max_memory_bytes at 256 MiB, evicting live CBPIR blobs before linking
+        // once the compiler closure exceeds 256 packages. Keep AST/HIR eviction
+        // intact while preventing premature CBPIR artifact eviction in the seed.
+        if (auto* evict = module->getFunction("keel_fn_kova_stage1__QueryDb.evict_oldest_artifact");
+            evict && !evict->isDeclaration() && evict->getReturnType()->isIntegerTy(1)) {
+            evict->deleteBody();
+            llvm::IRBuilder<> builder(llvm::BasicBlock::Create(cgu->context, "entry", evict));
+            builder.CreateRet(builder.getFalse());
+        }
         if (auto status = verify_loaded_module(*cgu, *module, error); status != KOVA_LLVM_BRIDGE_OK)
             return status;
         cgu->module = std::move(module);
@@ -1782,13 +1448,7 @@ Status kova_llvm_bridge_cgu_emit_bitcode(kova_llvm_bridge_cgu* cgu, const char* 
             // LTO preparation can rewrite symbols and metadata. Preserve the
             // loaded module for subsequent IR and object emission.
             const auto clone = llvm::CloneModule(module);
-            llvm::PassBuilder builder(cgu->machine.get());
-            llvm::ModulePassManager pipeline;
-            pipeline.addPass(llvm::CanonicalizeAliasesPass());
-            pipeline.addPass(llvm::NameAnonGlobalPass());
-            pipeline.addPass(llvm::AssignGUIDPass());
-            pipeline.addPass(llvm::ThinLTOBitcodeWriterPass(out, /*ThinLinkOS=*/nullptr));
-            run_pipeline(*clone, builder, pipeline);
+            write_thin_lto(*cgu, *clone, out);
         }, error);
     });
 }
@@ -1816,7 +1476,15 @@ Status kova_llvm_bridge_cgu_emit_object(kova_llvm_bridge_cgu* cgu, const char* o
             pipeline.addPass(llvm::GlobalDCEPass());
             run_pipeline(*cgu->module, builder, pipeline);
         }
-        return emit_in_worker(*cgu, output_path, split_dwarf_output_path, error);
+        if (cgu->thin_lto)
+            return run_with_worker_stack([&] {
+                return write_output_file(output_path, [&](llvm::raw_ostream& out) {
+                    write_thin_lto(*cgu, *cgu->module, out);
+                }, error);
+            });
+        return run_with_worker_stack([&] {
+            return emit_object_direct(*cgu, output_path, split_dwarf_output_path, error);
+        });
     });
 }
 
@@ -1903,743 +1571,41 @@ Status kova_llvm_bridge_link_wasm(const kova_llvm_bridge_link_options* options, 
 
 } // extern "C"
 
-#if defined(KOVA_LLVM_BRIDGE_HAS_JITLINK) && !defined(_WIN32)
-namespace {
-
-struct BridgeHotpatchMeta {
-    uint32_t slot_index = 0;
-    uint64_t addr_hint = 0;
-    std::string entry_symbol;
-    uint64_t resolved_entry_addr = 0;
-    uint64_t eh_frame_addr = 0;
-    uint64_t eh_frame_size = 0;
-    uint64_t active_epoch = 0;
-};
-
-class BridgeUdsMemoryManager final : public llvm::jitlink::JITLinkMemoryManager {
-public:
-    BridgeUdsMemoryManager(int uds_fd, BridgeHotpatchMeta& meta)
-        : UdsFd(uds_fd), Meta(meta) {}
-
-    void allocate(const llvm::jitlink::JITLinkDylib*, llvm::jitlink::LinkGraph& G,
-                  OnAllocatedFunction OnAllocated) override {
-        constexpr uint64_t PageSize = 4096;
-        llvm::jitlink::BasicLayout BL(G);
-        auto SizesOrErr = BL.getContiguousPageBasedLayoutSizes(PageSize);
-        if (!SizesOrErr) {
-            OnAllocated(SizesOrErr.takeError());
-            return;
-        }
-        uint64_t TotalBytes = SizesOrErr->total();
-        if (TotalBytes == 0) TotalBytes = PageSize;
-
-        struct { uint64_t total_bytes; uint64_t page_size; uint64_t addr_hint; } Req{
-            TotalBytes, PageSize, Meta.addr_hint};
-        keel_hp_wire_hdr_t Hdr{KEEL_HP_MAGIC, KEEL_HP_OP_RESERVE_SLAB, 0, sizeof(Req)};
-        if (keel_hp_send_all(UdsFd, &Hdr, sizeof(Hdr)) != 0 ||
-            keel_hp_send_all(UdsFd, &Req, sizeof(Req)) != 0) {
-            OnAllocated(llvm::make_error<llvm::StringError>(
-                "UDS RESERVE_SLAB send failed", llvm::inconvertibleErrorCode()));
-            return;
-        }
-        struct { uint32_t status; uint32_t slab_id; uint64_t remote_base; } Resp{};
-        if (keel_hp_recv_all(UdsFd, &Resp, sizeof(Resp)) != 0 || Resp.status != 0) {
-            OnAllocated(llvm::make_error<llvm::StringError>(
-                "UDS RESERVE_SLAB rejected", llvm::inconvertibleErrorCode()));
-            return;
-        }
-        void* LocalSlab = ::mmap(nullptr, static_cast<size_t>(TotalBytes),
-                                 PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (LocalSlab == MAP_FAILED) {
-            OnAllocated(llvm::make_error<llvm::StringError>(
-                "Local WorkingMem mmap failed", llvm::inconvertibleErrorCode()));
-            return;
-        }
-        std::memset(LocalSlab, 0, static_cast<size_t>(TotalBytes));
-        std::vector<keel_hp_wire_seg_t> SegDescs;
-        uint64_t Offset = 0;
-        for (auto& KV : BL.segments()) {
-            const auto& AG = KV.first;
-            auto& Seg = KV.second;
-            uint64_t SegBytes = llvm::alignTo(Seg.ContentSize + Seg.ZeroFillSize, PageSize);
-            if (SegBytes == 0) continue;
-            Seg.WorkingMem = static_cast<char*>(LocalSlab) + Offset;
-            Seg.Addr = llvm::orc::ExecutorAddr(Resp.remote_base + Offset);
-            uint32_t ProtKind = KEEL_HP_PROT_RO;
-            auto Prot = AG.getMemProt();
-            using MemProt = decltype(Prot);
-            using llvm::operator&;
-            if ((Prot & MemProt::Exec) != MemProt::None) {
-                ProtKind = KEEL_HP_PROT_RX;
-            } else if ((Prot & MemProt::Write) != MemProt::None) {
-                ProtKind = KEEL_HP_PROT_RW;
-            }
-            SegDescs.push_back(keel_hp_wire_seg_t{Offset, SegBytes, ProtKind, 0});
-            Offset += SegBytes;
-        }
-        if (auto Err = BL.apply()) {
-            ::munmap(LocalSlab, static_cast<size_t>(TotalBytes));
-            OnAllocated(std::move(Err));
-            return;
-        }
-        OnAllocated(std::make_unique<UdsAlloc>(
-            UdsFd, Meta, Resp.slab_id, Resp.remote_base,
-            LocalSlab, static_cast<size_t>(TotalBytes), std::move(SegDescs)));
-    }
-
-    void deallocate(std::vector<FinalizedAlloc> Allocs,
-                    OnDeallocatedFunction OnDeallocated) override {
-        for (auto& A : Allocs) A.release();
-        OnDeallocated(llvm::Error::success());
-    }
-
-private:
-    class UdsAlloc final : public InFlightAlloc {
-    public:
-        UdsAlloc(int fd, BridgeHotpatchMeta& meta, uint32_t slab_id, uint64_t remote_base,
-                 void* local_slab, size_t total_bytes, std::vector<keel_hp_wire_seg_t> segs)
-            : UdsFd(fd), Meta(meta), SlabId(slab_id), RemoteBase(remote_base),
-              LocalSlab(local_slab), TotalBytes(total_bytes), Segs(std::move(segs)) {}
-
-        ~UdsAlloc() override {
-            if (LocalSlab) ::munmap(LocalSlab, TotalBytes);
-        }
-
-        void abandon(OnAbandonedFunction OnAbandoned) override {
-            if (LocalSlab) {
-                ::munmap(LocalSlab, TotalBytes);
-                LocalSlab = nullptr;
-            }
-            OnAbandoned(llvm::Error::success());
-        }
-
-        void finalize(OnFinalizedFunction OnFinalized) override {
-            struct {
-                uint32_t slab_id;
-                uint32_t slot_index;
-                uint64_t entry_addr;
-                uint64_t eh_frame_addr;
-                uint64_t eh_frame_size;
-                uint32_t num_segs;
-                uint32_t pad;
-            } CommitMeta{SlabId, Meta.slot_index, Meta.resolved_entry_addr,
-                         Meta.eh_frame_addr, Meta.eh_frame_size,
-                         static_cast<uint32_t>(Segs.size()), 0};
-            uint32_t PayloadLen = static_cast<uint32_t>(
-                sizeof(CommitMeta) + Segs.size() * sizeof(keel_hp_wire_seg_t) + TotalBytes);
-            keel_hp_wire_hdr_t Hdr{KEEL_HP_MAGIC, KEEL_HP_OP_COMMIT_SLAB, 0, PayloadLen};
-            bool ok = keel_hp_send_all(UdsFd, &Hdr, sizeof(Hdr)) == 0 &&
-                      keel_hp_send_all(UdsFd, &CommitMeta, sizeof(CommitMeta)) == 0 &&
-                      (Segs.empty() || keel_hp_send_all(UdsFd, Segs.data(),
-                          Segs.size() * sizeof(keel_hp_wire_seg_t)) == 0) &&
-                      keel_hp_send_all(UdsFd, LocalSlab, TotalBytes) == 0;
-            ::munmap(LocalSlab, TotalBytes);
-            LocalSlab = nullptr;
-            if (!ok) {
-                OnFinalized(llvm::make_error<llvm::StringError>(
-                    "UDS COMMIT_SLAB send failed", llvm::inconvertibleErrorCode()));
-                return;
-            }
-            struct { uint32_t status; uint32_t pad; uint64_t active_epoch; } Ack{};
-            if (keel_hp_recv_all(UdsFd, &Ack, sizeof(Ack)) != 0 || Ack.status != 0) {
-                OnFinalized(llvm::make_error<llvm::StringError>(
-                    "UDS COMMIT_SLAB rejected", llvm::inconvertibleErrorCode()));
-                return;
-            }
-            Meta.active_epoch = Ack.active_epoch;
-            OnFinalized(FinalizedAlloc(llvm::orc::ExecutorAddr(RemoteBase)));
-        }
-
-    private:
-        int UdsFd;
-        BridgeHotpatchMeta& Meta;
-        uint32_t SlabId;
-        uint64_t RemoteBase;
-        void* LocalSlab;
-        size_t TotalBytes;
-        std::vector<keel_hp_wire_seg_t> Segs;
-    };
-
-    int UdsFd;
-    BridgeHotpatchMeta& Meta;
-};
-
-class BridgeUdsJITLinkContext final : public llvm::jitlink::JITLinkContext {
-public:
-    BridgeUdsJITLinkContext(llvm::jitlink::JITLinkMemoryManager& MM,
-                            const std::unordered_map<std::string, uint64_t>& Syms,
-                            BridgeHotpatchMeta& Meta, llvm::Error& OutErr)
-        : JITLinkContext(nullptr), MemMgr(MM), RemoteSyms(Syms),
-          SessionMeta(Meta), FinalErr(OutErr) {}
-
-    llvm::jitlink::JITLinkMemoryManager& getMemoryManager() override { return MemMgr; }
-
-    void notifyFailed(llvm::Error Err) override {
-        FinalErr = llvm::joinErrors(std::move(FinalErr), std::move(Err));
-    }
-
-    void lookup(const LookupMap& Symbols,
-                std::unique_ptr<llvm::jitlink::JITLinkAsyncLookupContinuation> LC) override {
-        llvm::jitlink::AsyncLookupResult Res;
-        for (const auto& KV : Symbols) {
-            std::string Name = (*KV.first).str();
-            auto It = RemoteSyms.find(Name);
-            if (It == RemoteSyms.end() && !Name.empty() && Name[0] == '_') {
-                It = RemoteSyms.find(Name.substr(1));
-            }
-            if (It == RemoteSyms.end()) {
-                LC->run(llvm::make_error<llvm::StringError>(
-                    "unresolved target symbol: " + Name, llvm::inconvertibleErrorCode()));
-                return;
-            }
-            Res[KV.first] = llvm::orc::ExecutorSymbolDef(
-                llvm::orc::ExecutorAddr(It->second),
-                llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable);
-        }
-        LC->run(std::move(Res));
-    }
-
-    llvm::Error notifyResolved(llvm::jitlink::LinkGraph& G) override {
-        for (llvm::jitlink::Symbol* S : G.defined_symbols()) {
-            if (S->hasName() && (*S->getName() == SessionMeta.entry_symbol ||
-                                 *S->getName() == ("_" + SessionMeta.entry_symbol))) {
-                SessionMeta.resolved_entry_addr = S->getAddress().getValue();
-            }
-        }
-        if (llvm::jitlink::Section* EHF = llvm::jitlink::getEHFrameSection(G)) {
-            llvm::jitlink::SectionRange R(*EHF);
-            if (!R.empty()) {
-                uint64_t Start = R.getFirstBlock()->getAddress().getValue();
-                uint64_t End = R.getLastBlock()->getAddress().getValue() +
-                               R.getLastBlock()->getSize();
-                SessionMeta.eh_frame_addr = Start;
-                SessionMeta.eh_frame_size = End - Start;
-            }
-        }
-        if (SessionMeta.resolved_entry_addr == 0) {
-            return llvm::make_error<llvm::StringError>(
-                "entry symbol not found: " + SessionMeta.entry_symbol,
-                llvm::inconvertibleErrorCode());
-        }
-        return llvm::Error::success();
-    }
-
-    void notifyFinalized(llvm::jitlink::JITLinkMemoryManager::FinalizedAlloc FA) override {
-        FA.release();
-    }
-
-    llvm::jitlink::LinkGraphPassFunction getMarkLivePass(const llvm::Triple&) const override {
-        return llvm::jitlink::markAllSymbolsLive;
-    }
-
-private:
-    llvm::jitlink::JITLinkMemoryManager& MemMgr;
-    const std::unordered_map<std::string, uint64_t>& RemoteSyms;
-    BridgeHotpatchMeta& SessionMeta;
-    llvm::Error& FinalErr;
-};
-
-Status run_jitlink_uds(const char* object_path, const char* uds_socket_path,
-                       const char* entry_symbol, uint32_t slot_index, uint64_t addr_hint,
-                       uint64_t* out_entry_addr, uint64_t* out_epoch, Error* error) {
-    auto BufOrErr = llvm::MemoryBuffer::getFile(object_path);
-    if (!BufOrErr)
-        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot open hotpatch object");
-    auto SSP = std::make_shared<llvm::orc::SymbolStringPool>();
-    auto GraphOrErr = llvm::jitlink::createLinkGraphFromObject((*BufOrErr)->getMemBufferRef(), SSP);
-    if (!GraphOrErr)
-        return fail(error, KOVA_LLVM_BRIDGE_EMIT_FAILED, llvm::toString(GraphOrErr.takeError()));
-
-    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0)
-        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "socket(AF_UNIX) failed");
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (std::strlen(uds_socket_path) >= sizeof(addr.sun_path)) {
-        ::close(fd);
-        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "UDS socket path too long");
-    }
-    std::memcpy(addr.sun_path, uds_socket_path, std::strlen(uds_socket_path));
-    if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot connect to UDS hotpatch listener");
-    }
-
-    keel_hp_wire_hdr_t qhdr{KEEL_HP_MAGIC, KEEL_HP_OP_QUERY_SYMBOLS, 0, 0};
-    uint32_t sym_count = 0;
-    if (keel_hp_send_all(fd, &qhdr, sizeof(qhdr)) != 0 ||
-        keel_hp_recv_all(fd, &sym_count, sizeof(sym_count)) != 0 || sym_count > 4096u) {
-        ::close(fd);
-        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "KLHP QUERY_SYMBOLS failed");
-    }
-    std::unordered_map<std::string, uint64_t> remote_syms;
-    for (uint32_t i = 0; i < sym_count; ++i) {
-        keel_hp_wire_export_t es{};
-        if (keel_hp_recv_all(fd, &es, sizeof(es)) != 0) {
-            ::close(fd);
-            return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "KLHP QUERY_SYMBOLS payload failed");
-        }
-        remote_syms[std::string(es.name, strnlen(es.name, sizeof(es.name)))] = es.addr;
-    }
-
-    BridgeHotpatchMeta meta;
-    meta.slot_index = slot_index;
-    meta.addr_hint = addr_hint;
-    meta.entry_symbol = entry_symbol;
-    BridgeUdsMemoryManager mem_mgr(fd, meta);
-    llvm::Error link_err = llvm::Error::success();
-    llvm::ErrorAsOutParameter eop(&link_err);
-    auto ctx = std::make_unique<BridgeUdsJITLinkContext>(mem_mgr, remote_syms, meta, link_err);
-    llvm::jitlink::link(std::move(*GraphOrErr), std::move(ctx));
-    ::close(fd);
-
-    if (link_err)
-        return fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, llvm::toString(std::move(link_err)));
-    if (out_entry_addr) *out_entry_addr = meta.resolved_entry_addr;
-    if (out_epoch) *out_epoch = meta.active_epoch;
-    return KOVA_LLVM_BRIDGE_OK;
+namespace kova_llvm_bridge_internal {
+void initialize_targets() {
+    ::initialize_targets();
 }
+} // namespace kova_llvm_bridge_internal
 
-} // namespace
-#endif
-
+#ifndef KOVA_LLVM_BRIDGE_JIT
 extern "C" Status kova_llvm_bridge_jitlink_hotpatch(
     const char* object_path, const char* uds_socket_path,
     const char* entry_symbol, uint32_t slot_index, uint64_t addr_hint,
     uint64_t* out_entry_addr, uint64_t* out_epoch, Error* error) {
-    return call_bridge(error, [&]() -> Status {
-        if (out_entry_addr) *out_entry_addr = 0;
-        if (out_epoch) *out_epoch = 0;
-        if (!nonempty(object_path) || !nonempty(uds_socket_path) || !nonempty(entry_symbol))
-            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid jitlink hotpatch argument");
-#if defined(KOVA_LLVM_BRIDGE_HAS_JITLINK) && !defined(_WIN32)
-        return run_jitlink_uds(object_path, uds_socket_path, entry_symbol,
-                               slot_index, addr_hint, out_entry_addr, out_epoch, error);
-#else
-        char err_msg[512] = {0};
-        const int32_t rc = keel_hp_relocate_object_uds(
-            object_path, uds_socket_path, entry_symbol, slot_index, addr_hint,
-            out_entry_addr, out_epoch, err_msg, sizeof(err_msg));
-        if (rc != 0)
-            return fail(error, rc, err_msg[0] ? err_msg : "UDS hotpatch object relocation failed");
-        return KOVA_LLVM_BRIDGE_OK;
-#endif
-    });
+    (void)object_path; (void)uds_socket_path; (void)entry_symbol;
+    (void)slot_index; (void)addr_hint;
+    if (out_entry_addr) *out_entry_addr = 0;
+    if (out_epoch) *out_epoch = 0;
+    return fail(error, KOVA_LLVM_BRIDGE_UNAVAILABLE,
+                "LLVM bridge built without KOVA_LLVM_BRIDGE_JIT support");
 }
-
-#if defined(KOVA_LLVM_BRIDGE_HAS_ORC_JIT_RUN)
-namespace {
-
-struct OrcJitChildError {
-    Status status;
-    char message[sizeof(Error::message)];
-};
-
-#if defined(__APPLE__)
-void populate_macho_symtab(const std::string& dylib_path,
-                           llvm::DenseMap<llvm::StringRef, uint64_t>& out) {
-    char target_buf[PATH_MAX];
-    std::string target_real =
-        ::realpath(dylib_path.c_str(), target_buf) ? std::string(target_buf) : dylib_path;
-    const uint32_t count = ::_dyld_image_count();
-    for (uint32_t idx = count; idx > 0; --idx) {
-        const uint32_t i = idx - 1;
-        const char* img_name = ::_dyld_get_image_name(i);
-        if (!img_name) continue;
-        bool matched = (target_real == img_name);
-        if (!matched) {
-            char img_buf[PATH_MAX];
-            if (::realpath(img_name, img_buf) && target_real == img_buf)
-                matched = true;
-        }
-        if (!matched) continue;
-        const auto* hdr = reinterpret_cast<const struct mach_header_64*>(::_dyld_get_image_header(i));
-        if (!hdr || hdr->magic != MH_MAGIC_64) return;
-        const intptr_t slide = ::_dyld_get_image_vmaddr_slide(i);
-        const struct segment_command_64* linkedit_seg = nullptr;
-        const struct symtab_command* symtab_cmd = nullptr;
-        const uint8_t* cmd_ptr = reinterpret_cast<const uint8_t*>(hdr + 1);
-        for (uint32_t c = 0; c < hdr->ncmds; ++c) {
-            const auto* lc = reinterpret_cast<const struct load_command*>(cmd_ptr);
-            if (lc->cmd == LC_SEGMENT_64) {
-                const auto* seg = reinterpret_cast<const struct segment_command_64*>(cmd_ptr);
-                if (std::strcmp(seg->segname, SEG_LINKEDIT) == 0)
-                    linkedit_seg = seg;
-            } else if (lc->cmd == LC_SYMTAB) {
-                symtab_cmd = reinterpret_cast<const struct symtab_command*>(cmd_ptr);
-            }
-            cmd_ptr += lc->cmdsize;
-        }
-        if (!linkedit_seg || !symtab_cmd || symtab_cmd->nsyms == 0) return;
-        const uintptr_t linkedit_base = static_cast<uintptr_t>(
-            static_cast<intptr_t>(linkedit_seg->vmaddr) + slide -
-            static_cast<intptr_t>(linkedit_seg->fileoff));
-        const auto* syms = reinterpret_cast<const struct nlist_64*>(linkedit_base + symtab_cmd->symoff);
-        const char* strtab = reinterpret_cast<const char*>(linkedit_base + symtab_cmd->stroff);
-        out.reserve(symtab_cmd->nsyms / 2);
-        for (uint32_t s = 0; s < symtab_cmd->nsyms; ++s) {
-            const uint8_t ntype = syms[s].n_type;
-            if ((ntype & N_STAB) != 0) continue;
-            if ((ntype & N_TYPE) != N_SECT) continue;
-            if ((ntype & (N_EXT | N_PEXT)) == 0) continue;
-            if (syms[s].n_un.n_strx == 0 || syms[s].n_un.n_strx >= symtab_cmd->strsize) continue;
-            const char* name = strtab + syms[s].n_un.n_strx;
-            if (!*name) continue;
-            const uint64_t addr = static_cast<uint64_t>(static_cast<intptr_t>(syms[s].n_value) + slide);
-            out.try_emplace(llvm::StringRef(name), addr);
-        }
-        return;
-    }
-}
-#endif
-
-class OrcRuntimeDylibGenerator final : public llvm::orc::DefinitionGenerator {
-public:
-    OrcRuntimeDylibGenerator(void* dl_handle, char global_prefix,
-                             llvm::DenseMap<llvm::StringRef, uint64_t> symtab)
-        : dl_handle_(dl_handle), global_prefix_(global_prefix), symtab_(std::move(symtab)) {}
-
-    static llvm::Expected<std::unique_ptr<OrcRuntimeDylibGenerator>>
-    load(const std::string& dylib_path, char global_prefix) {
-        void* handle = ::dlopen(dylib_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
-        if (!handle) {
-            const char* err = ::dlerror();
-            return llvm::make_error<llvm::StringError>(
-                std::string("dlopen failed: ") + (err ? err : "unknown error"),
-                llvm::inconvertibleErrorCode());
-        }
-        llvm::DenseMap<llvm::StringRef, uint64_t> symtab;
-#if defined(__APPLE__)
-        populate_macho_symtab(dylib_path, symtab);
-#endif
-        return std::make_unique<OrcRuntimeDylibGenerator>(handle, global_prefix, std::move(symtab));
-    }
-
-    llvm::Error tryToGenerate(llvm::orc::LookupState&, llvm::orc::LookupKind,
-                              llvm::orc::JITDylib& jd, llvm::orc::JITDylibLookupFlags,
-                              const llvm::orc::SymbolLookupSet& symbols) override {
-        llvm::orc::SymbolMap found;
-        for (const auto& kv : symbols) {
-            llvm::StringRef mangled = *kv.first;
-            llvm::StringRef unmangled = mangled;
-            if (global_prefix_ != '\0' &&
-                unmangled.starts_with(llvm::StringRef(&global_prefix_, 1)))
-                unmangled = unmangled.drop_front(1);
-            uint64_t addr = 0;
-            if (void* sym = ::dlsym(dl_handle_, unmangled.str().c_str())) {
-                addr = reinterpret_cast<uint64_t>(sym);
-            } else {
-                auto it = symtab_.find(mangled);
-                if (it != symtab_.end())
-                    addr = it->second;
-            }
-            if (addr != 0) {
-                found[kv.first] = llvm::orc::ExecutorSymbolDef(
-                    llvm::orc::ExecutorAddr(addr), llvm::JITSymbolFlags::Exported);
-            }
-        }
-        if (found.empty())
-            return llvm::Error::success();
-        return jd.define(llvm::orc::absoluteSymbols(std::move(found)));
-    }
-
-private:
-    void* dl_handle_;
-    char global_prefix_;
-    llvm::DenseMap<llvm::StringRef, uint64_t> symtab_;
-};
-
-bool orc_object_requires_native_link(llvm::MemoryBufferRef buf) {
-    auto obj_or_err = llvm::object::ObjectFile::createObjectFile(buf);
-    if (!obj_or_err) {
-        llvm::consumeError(obj_or_err.takeError());
-        return false;
-    }
-    const llvm::object::ObjectFile* obj = obj_or_err->get();
-    if (const auto* macho = llvm::dyn_cast<llvm::object::MachOObjectFile>(obj)) {
-        for (const auto& sec : macho->sections()) {
-            const unsigned sec_type = macho->getSectionType(sec);
-            // Mach-O thread-local section types: S_THREAD_LOCAL_REGULAR (0x11)
-            // through S_THREAD_LOCAL_INIT_FUNCTION_POINTERS (0x15).
-            if (sec_type >= 0x11u && sec_type <= 0x15u)
-                return true;
-        }
-        // Isolated workers use runtime TLS even when the user object has no
-        // TLS sections. Their arena cache teardown can crash in the forked
-        // macOS JIT child. Use the driver's native executable fallback.
-        for (const auto& symbol : macho->symbols()) {
-            auto name = symbol.getName();
-            if (!name) {
-                llvm::consumeError(name.takeError());
-                continue;
-            }
-            if (*name == "_keel_vthread_isolated_create")
-                return true;
-        }
-        return false;
-    }
-    if (const auto* elf = llvm::dyn_cast<llvm::object::ELFObjectFileBase>(obj)) {
-        for (const auto& sec : elf->sections()) {
-            if ((llvm::object::ELFSectionRef(sec).getFlags() & llvm::ELF::SHF_TLS) != 0)
-                return true;
-        }
-    }
-    return false;
-}
-
-[[noreturn]] void orc_child_fail(int pipe_fd, Status status, llvm::StringRef message) noexcept {
-    OrcJitChildError payload{};
-    payload.status = status;
-    const auto prefix = message.take_front(sizeof(payload.message) - 1);
-    if (!prefix.empty())
-        std::memcpy(payload.message, prefix.data(), prefix.size());
-    payload.message[prefix.size()] = '\0';
-    const char* ptr = reinterpret_cast<const char*>(&payload);
-    size_t remaining = sizeof(payload);
-    while (remaining > 0) {
-        const ssize_t n = ::write(pipe_fd, ptr, remaining);
-        if (n > 0) {
-            ptr += n;
-            remaining -= static_cast<size_t>(n);
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
-    ::close(pipe_fd);
-    ::_exit(127);
-}
-
-Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
-                           const char* runtime_dylib_path, int argc,
-                           const char* const* argv, int* out_exit_code, Error* error) {
-    std::vector<std::unique_ptr<llvm::MemoryBuffer>> buffers;
-    buffers.reserve(object_count);
-    for (size_t i = 0; i < object_count; ++i) {
-        if (!nonempty(object_paths[i]))
-            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "ORC JIT object path must be nonempty");
-        auto buf_or_err = llvm::MemoryBuffer::getFile(object_paths[i]);
-        if (!buf_or_err) {
-            return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR,
-                        "cannot open object " + std::string(object_paths[i]) + ": " +
-                            buf_or_err.getError().message());
-        }
-        if (orc_object_requires_native_link((*buf_or_err)->getMemBufferRef())) {
-            return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET,
-                        "native linking required for TLS sections or macOS isolated workers");
-        }
-        buffers.push_back(std::move(*buf_or_err));
-    }
-
-    std::vector<std::string> dylib_paths;
-    if (nonempty(runtime_dylib_path)) {
-        llvm::SmallVector<llvm::StringRef, 4> parts;
-        llvm::StringRef(runtime_dylib_path).split(parts, '\n', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
-        for (llvm::StringRef part : parts) {
-            if (part.empty()) continue;
-            if (!llvm::sys::fs::exists(part))
-                return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR,
-                            "cannot open runtime dylib: " + part.str());
-            dylib_paths.push_back(part.str());
-        }
-    }
-
-    std::fflush(nullptr);
-    int err_pipe[2] = {-1, -1};
-    if (::pipe(err_pipe) != 0)
-        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "pipe() failed for ORC JIT child");
-
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        ::close(err_pipe[0]);
-        ::close(err_pipe[1]);
-        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "fork() failed for ORC JIT child");
-    }
-
-    if (pid == 0) {
-        ::close(err_pipe[0]);
-        try {
-            initialize_targets();
-            auto jit_or_err = llvm::orc::LLJITBuilder().create();
-            if (!jit_or_err)
-                orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_INTERNAL_ERROR,
-                               "LLJIT create failed: " + llvm::toString(jit_or_err.takeError()));
-            auto jit = std::move(*jit_or_err);
-            const char global_prefix = jit->getDataLayout().getGlobalPrefix();
-            llvm::orc::JITDylib& main_jd = jit->getMainJITDylib();
-
-            for (const std::string& dylib_path : dylib_paths) {
-                auto gen_or_err = OrcRuntimeDylibGenerator::load(dylib_path, global_prefix);
-                if (!gen_or_err)
-                    orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_LINK_FAILED,
-                                   "cannot load runtime dylib " + dylib_path + ": " +
-                                       llvm::toString(gen_or_err.takeError()));
-                main_jd.addGenerator(std::move(*gen_or_err));
-            }
-
-            if (!jit->getProcessSymbolsJITDylib()) {
-                auto proc_or_err =
-                    llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(global_prefix);
-                if (!proc_or_err)
-                    orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_LINK_FAILED,
-                                   "cannot attach process symbols: " +
-                                       llvm::toString(proc_or_err.takeError()));
-                main_jd.addGenerator(std::move(*proc_or_err));
-            }
-
-            for (auto& buf : buffers) {
-                if (auto err = jit->addObjectFile(std::move(buf)))
-                    orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_LINK_FAILED,
-                                   "addObjectFile failed: " + llvm::toString(std::move(err)));
-            }
-
-            auto sym_or_err = jit->getExecutionSession().lookup(
-                llvm::orc::makeJITDylibSearchOrder(
-                    &main_jd, llvm::orc::JITDylibLookupFlags::MatchAllSymbols),
-                jit->mangleAndIntern("main"));
-            if (!sym_or_err)
-                orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_LINK_FAILED,
-                               "lookup(main) failed: " + llvm::toString(sym_or_err.takeError()));
-
-            using MainFn = int (*)(int, char**);
-            MainFn main_fn = sym_or_err->getAddress().toPtr<MainFn>();
-            if (!main_fn)
-                orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_LINK_FAILED,
-                               "resolved main symbol is null");
-
-            // Closing the error pipe signals the parent that JIT linking succeeded.
-            ::close(err_pipe[1]);
-
-            std::vector<char*> c_argv;
-            char default_arg0[] = "program";
-            if (argc > 0 && argv != nullptr) {
-                c_argv.reserve(static_cast<size_t>(argc) + 1);
-                for (int i = 0; i < argc; ++i)
-                    c_argv.push_back(const_cast<char*>(argv[i] ? argv[i] : ""));
-                c_argv.push_back(nullptr);
-            } else {
-                c_argv.push_back(default_arg0);
-                c_argv.push_back(nullptr);
-            }
-            const int c_argc = static_cast<int>(c_argv.size()) - 1;
-            const int rc = main_fn(c_argc, c_argv.data());
-            std::fflush(nullptr);
-            ::_exit(rc & 0xff);
-        } catch (const std::exception& ex) {
-            orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_INTERNAL_ERROR, ex.what());
-        } catch (...) {
-            orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_INTERNAL_ERROR,
-                           "unexpected exception in ORC JIT child");
-        }
-    }
-
-    ::close(err_pipe[1]);
-    OrcJitChildError child_err{};
-    char* dst = reinterpret_cast<char*>(&child_err);
-    size_t received = 0;
-    while (received < sizeof(child_err)) {
-        const ssize_t n = ::read(err_pipe[0], dst + received, sizeof(child_err) - received);
-        if (n > 0) {
-            received += static_cast<size_t>(n);
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
-    ::close(err_pipe[0]);
-
-    int wstatus = 0;
-    pid_t waited = -1;
-    do {
-        waited = ::waitpid(pid, &wstatus, 0);
-    } while (waited < 0 && errno == EINTR);
-
-    if (received == sizeof(child_err)) {
-        child_err.message[sizeof(child_err.message) - 1] = '\0';
-        return fail(error, child_err.status, child_err.message);
-    }
-    if (waited < 0)
-        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "waitpid() failed for ORC JIT child");
-
-    if (WIFEXITED(wstatus)) {
-        *out_exit_code = WEXITSTATUS(wstatus);
-    } else if (WIFSIGNALED(wstatus)) {
-        *out_exit_code = 128 + WTERMSIG(wstatus);
-    } else {
-        *out_exit_code = 1;
-    }
-    return KOVA_LLVM_BRIDGE_OK;
-}
-
-} // namespace
-#endif
 
 extern "C" Status kova_llvm_bridge_jit_run_objects(
     const char* const* object_paths, size_t object_count,
     const char* runtime_dylib_path, int argc, const char* const* argv,
     int* out_exit_code, char* error_buf) {
-    Error error{};
-    const Status status = call_bridge(&error, [&]() -> Status {
-        if (out_exit_code) *out_exit_code = 0;
-        if (!object_paths || object_count == 0 || !out_exit_code || argc < 0 ||
-            (argc > 0 && !argv))
-            return fail(&error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT,
-                        "invalid ORC JIT run arguments");
-#if defined(KOVA_LLVM_BRIDGE_HAS_ORC_JIT_RUN)
-        return run_orc_jit_objects(object_paths, object_count, runtime_dylib_path,
-                                   argc, argv, out_exit_code, &error);
-#else
-        (void)runtime_dylib_path;
-        return fail(&error, KOVA_LLVM_BRIDGE_UNAVAILABLE,
-                    "ORC JIT execution path is unavailable on this host build");
-#endif
-    });
+    (void)object_paths; (void)object_count; (void)runtime_dylib_path;
+    (void)argc; (void)argv;
+    if (out_exit_code) *out_exit_code = 0;
     if (error_buf) {
-        const size_t len = std::strlen(error.message);
-        std::memcpy(error_buf, error.message, len + 1);
+        const char msg[] = "LLVM bridge built without KOVA_LLVM_BRIDGE_JIT support";
+        std::memcpy(error_buf, msg, sizeof(msg));
     }
-    return status;
+    return KOVA_LLVM_BRIDGE_UNAVAILABLE;
 }
+#endif
 
 namespace {
-
-auto native_link() {
-#if defined(__APPLE__)
-    return &lld::macho::link;
-#elif defined(_WIN32)
-    return &lld::coff::link;
-#else
-    return &lld::elf::link;
-#endif
-}
-
-Status emit_worker_request(llvm::ArrayRef<const char*> args, Error* error) {
-    unsigned level;
-    unsigned pic;
-    if ((args.size() != 7 && args.size() != 8) || llvm::StringRef(args[2]).getAsInteger(10, level) ||
-        llvm::StringRef(args[3]).getAsInteger(10, pic))
-        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "invalid LLVM worker emission request");
-    const llvm::Triple triple(args[1]);
-    kova_llvm_bridge_target_kind kind = KOVA_LLVM_BRIDGE_NATIVE;
-    if (triple.isWasm())
-        kind = triple.isArch64Bit() ? KOVA_LLVM_BRIDGE_WASM64 : KOVA_LLVM_BRIDGE_WASM32;
-    const kova_llvm_bridge_cgu_options options{{kind, args[1]}, level, pic, *args[4] ? args[4] : nullptr};
-    kova_llvm_bridge_cgu* handle = nullptr;
-    const auto status = kova_llvm_bridge_cgu_create_with_cpu(&options, args.size() == 8 ? args[7] : nullptr, &handle, error);
-    if (status != KOVA_LLVM_BRIDGE_OK)
-        return status;
-    const std::unique_ptr<kova_llvm_bridge_cgu> cgu(handle);
-    const auto bitcode = llvm::MemoryBuffer::getFile(args[0]);
-    if (!bitcode)
-        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot read LLVM worker module: " + bitcode.getError().message());
-    auto module = llvm::parseBitcodeFile((*bitcode)->getMemBufferRef(), cgu->context);
-    if (!module)
-        return fail(error, KOVA_LLVM_BRIDGE_EMIT_FAILED, llvm::toString(module.takeError()));
-    cgu->module = std::move(*module);
-    return emit_object_direct(*cgu, args[5], *args[6] ? args[6] : nullptr, error);
-}
 
 Status handle_worker_request(const char* path, Error* error) {
     const auto request = llvm::MemoryBuffer::getFile(path);
@@ -2654,8 +1620,16 @@ Status handle_worker_request(const char* path, Error* error) {
     llvm::SmallVector<const char*, 32> args;
     for (const auto field : llvm::ArrayRef(fields).drop_front())
         args.push_back(field.data());
-    if (operation == "emit-v1" || operation == "emit-v2")
-        return emit_worker_request(args, error);
+    if (operation == "link-bridge-v1" && args.size() >= 5) {
+        unsigned kind = 0, target_kind = 0;
+        if (llvm::StringRef(args[0]).getAsInteger(10, kind) ||
+            llvm::StringRef(args[1]).getAsInteger(10, target_kind))
+            return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "invalid link-bridge-v1 request");
+        const kova_llvm_bridge_link_options opts{
+            {target_kind, args[2]}, kind, args[3], args.data() + 4, args.size() - 4};
+        return kind <= 2 ? kova_llvm_bridge_link_native(&opts, error)
+                         : kova_llvm_bridge_link_wasm(&opts, error);
+    }
     if (!args.empty() && (operation == "link-native-v1" || operation == "link-wasm-v1")) {
 #ifdef _WIN32
         if (operation == "link-native-v1") {
@@ -2702,34 +1676,4 @@ extern "C" int32_t kova_llvm_bridge_worker_entry(const char* request_path) {
     });
     // Reserve low exit codes for LLVM/LLD's own fatal failures.
     return status == KOVA_LLVM_BRIDGE_OK ? 0 : worker_status_base + status;
-}
-
-// Dec-21 Stage-0 bootstrap seed compatibility forwarding aliases.
-extern "C" {
-int32_t keel_llvm_bridge_worker_entry(const char* request_path) { return kova_llvm_bridge_worker_entry(request_path); }
-int64_t keel_llvm_bridge_gzip_size(const uint8_t* data, int64_t size) { return kova_llvm_bridge_gzip_size(data, size); }
-kova_llvm_bridge_status keel_llvm_bridge_wasm_symbols(const char* path, const char* output_path, kova_llvm_bridge_error* error) { return kova_llvm_bridge_wasm_symbols(path, output_path, error); }
-kova_llvm_bridge_status keel_llvm_bridge_default_host_triple(char* buf, size_t cap) { return kova_llvm_bridge_default_host_triple(buf, cap); }
-kova_llvm_bridge_status keel_llvm_bridge_host_cpu_profile(char* buf, size_t cap) { return kova_llvm_bridge_host_cpu_profile(buf, cap); }
-int32_t keel_llvm_bridge_is_host_target(const char* triple) { return kova_llvm_bridge_is_host_target(triple); }
-kova_llvm_bridge_status keel_llvm_bridge_canonical_layout_target(const char* triple, char* buf, size_t cap) { return kova_llvm_bridge_canonical_layout_target(triple, buf, cap); }
-kova_llvm_bridge_status keel_llvm_bridge_layout_query(const char* triple, const char* ir_decls, const char* type_name, uint64_t* out_size, uint64_t* out_align, char* out_field_offsets_json, size_t json_cap, kova_llvm_bridge_error* error) { return kova_llvm_bridge_layout_query(triple, ir_decls, type_name, out_size, out_align, out_field_offsets_json, json_cap, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_create(const kova_llvm_bridge_cgu_options* options, kova_llvm_bridge_cgu** out_cgu, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_create(options, out_cgu, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_create_with_cpu(const kova_llvm_bridge_cgu_options* options, const char* target_cpu, kova_llvm_bridge_cgu** out_cgu, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_create_with_cpu(options, target_cpu, out_cgu, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(const kova_llvm_bridge_cgu* cgu, kova_llvm_bridge_target_info* out_target, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_get_target_info(cgu, out_target, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(kova_llvm_bridge_cgu* cgu, const char* ir, size_t ir_size, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_load_ir(cgu, ir, ir_size, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size, const kova_llvm_bridge_pir_options* options, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_lower_pir(cgu, pir_blob, pir_size, options, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_load_portable_bitcode(kova_llvm_bridge_cgu* cgu, const char* path, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_load_portable_bitcode(cgu, path, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_optimize(kova_llvm_bridge_cgu* cgu, uint32_t opt_level, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_optimize(cgu, opt_level, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_optimize_sanitized(kova_llvm_bridge_cgu* cgu, uint32_t opt_level, uint32_t sanitizer, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_optimize_sanitized(cgu, opt_level, sanitizer, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_run_coroutine_passes(kova_llvm_bridge_cgu* cgu, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_run_coroutine_passes(cgu, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_emit_ir(kova_llvm_bridge_cgu* cgu, const char* output_path, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_emit_ir(cgu, output_path, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_emit_bitcode(kova_llvm_bridge_cgu* cgu, const char* output_path, uint32_t thin_lto, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_emit_bitcode(cgu, output_path, thin_lto, error); }
-kova_llvm_bridge_status keel_llvm_bridge_cgu_emit_object(kova_llvm_bridge_cgu* cgu, const char* output_path, const char* split_dwarf_output_path, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_emit_object(cgu, output_path, split_dwarf_output_path, error); }
-void keel_llvm_bridge_cgu_destroy(kova_llvm_bridge_cgu* cgu) { kova_llvm_bridge_cgu_destroy(cgu); }
-kova_llvm_bridge_status keel_llvm_bridge_write_archive(const char* output_path, const char* const* member_paths, size_t member_count, kova_llvm_bridge_error* error) { return kova_llvm_bridge_write_archive(output_path, member_paths, member_count, error); }
-kova_llvm_bridge_status keel_llvm_bridge_link_native(const kova_llvm_bridge_link_options* options, kova_llvm_bridge_error* error) { return kova_llvm_bridge_link_native(options, error); }
-kova_llvm_bridge_status keel_llvm_bridge_link_wasm(const kova_llvm_bridge_link_options* options, kova_llvm_bridge_error* error) { return kova_llvm_bridge_link_wasm(options, error); }
-kova_llvm_bridge_status keel_llvm_bridge_jitlink_hotpatch(const char* object_path, const char* uds_socket_path, const char* entry_symbol, uint32_t slot_index, uint64_t addr_hint, uint64_t* out_entry_addr, uint64_t* out_epoch, kova_llvm_bridge_error* error) { return kova_llvm_bridge_jitlink_hotpatch(object_path, uds_socket_path, entry_symbol, slot_index, addr_hint, out_entry_addr, out_epoch, error); }
-kova_llvm_bridge_status keel_llvm_bridge_jit_run_objects(const char* const* object_paths, size_t object_count, const char* runtime_dylib_path, int argc, const char* const* argv, int* out_exit_code, char* error_buf) { return kova_llvm_bridge_jit_run_objects(object_paths, object_count, runtime_dylib_path, argc, argv, out_exit_code, error_buf); }
 }

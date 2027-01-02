@@ -1,0 +1,227 @@
+//! The emitter and splitter share a single entry point. Pass a private HIR
+//! view through it so no PCO state survives in the shared HIR or wire format.
+package stage1.pir.cbpir_emit
+
+import stage1.kova_hir_model.{TypedHir, HIR_EXPR_INDEX, HIR_EXPR_UNARY, HIR_EXPR_BINARY,
+    HIR_EXPR_ORELSE, HIR_EFLAG_SUBSLICE, HIR_STMT_ASSIGN}
+import stage1.kova_hir_pool.{HIR_NONE, HIR_TY_OPT, HIR_TY_ISIZE, HIR_TY_USIZE, hir_i64, hir_fmt_u32, hir_int_bit_width, hir_int_is_signed_kind}
+import stage1.pir.hir_to_cbpir_agg.{H2cCtx, PodBuilder,H2C_TOK_PLUS, H2C_TOK_MINUS, H2C_TOK_STAR,
+    H2C_TOK_PLUS_EQ, H2C_TOK_MINUS_EQ, H2C_TOK_MUL_EQ}
+import stage1.pir.cbpir_format.{cbpir_operation_kind, CBPIR_OP_UPDATE, CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_VERIFIED}
+import stage1.pir.manager_guard.{manager_guard}
+import stage1.pir.pco_manager.{specialize_manager}
+import stage1.kova_hir_region_effect.{HirVisit, WriteSetSummary, effect_walk, empty_write_set, walk_hir_effects}
+import stage1.storage.vec.{DomainVec}
+import std.text.{parse_i64}
+import stage1.pir.pco_plan
+import stage1.verify.proof_api
+
+// Arena IDs select typed operands in this lowering, but are excluded from keys.
+pub fn pco_indexed_site(hir: TypedHir, key: FunctionKey, fid: u32, id: u32, stmt: bool,
+                        operation: String, path: String) -> Option[SiteKey] {
+    if hir_i64(fid) >= hir.funcs.len() { return None }
+    let f = hir.funcs.index_get(hir_i64(fid))
+    if f.is_imported || f.is_generic || f.body_id == HIR_NONE || f.link_sym == HIR_NONE { return None }
+    let mut predicate = FactKind.NoOverflow
+    let mut op = ""
+    let mut lhs = HIR_NONE
+    let mut rhs = HIR_NONE
+    let mut ty = HIR_NONE
+    if stmt {
+        if hir_i64(id) >= hir.stmts.len() { return None }
+        let s = hir.stmts.index_get(hir_i64(id))
+        if s.kind != HIR_STMT_ASSIGN { return None }
+        if hir_i64(s.data0) == H2C_TOK_PLUS_EQ { op = "update.add" }
+        if hir_i64(s.data0) == H2C_TOK_MINUS_EQ { op = "update.sub" }
+        if hir_i64(s.data0) == H2C_TOK_MUL_EQ { op = "update.mul" }
+        lhs = s.data1
+        rhs = s.data2
+        ty = hir.exprs.index_get(hir_i64(lhs)).type_id
+    } else {
+        if hir_i64(id) >= hir.exprs.len() { return None }
+        let e = hir.exprs.index_get(hir_i64(id))
+        ty = e.type_id
+        if e.kind == HIR_EXPR_BINARY {
+            lhs = e.data1
+            rhs = e.data2
+            if hir_i64(e.data0) == H2C_TOK_PLUS { op = "add" }
+            if hir_i64(e.data0) == H2C_TOK_MINUS { op = "sub" }
+            if hir_i64(e.data0) == H2C_TOK_STAR { op = "mul" }
+        } else if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == H2C_TOK_MINUS {
+            lhs = e.data1
+            op = "neg"
+        } else if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) == 0 {
+            lhs = e.data0
+            rhs = e.data1
+            ty = hir.exprs.index_get(hir_i64(rhs)).type_id
+            predicate = FactKind.InBounds
+            op = "index"
+        } else if e.kind == HIR_EXPR_ORELSE {
+            lhs = e.data0
+            let opt = hir.pool.type_row(hir.exprs.index_get(hir_i64(lhs)).type_id)
+            if opt.kind != HIR_TY_OPT || opt.first != ty { return None }
+            predicate = FactKind.IsSome
+            op = "option.some"
+        }
+    }
+    if op == "" || ty == HIR_NONE { return None }
+    let kind = hir.pool.type_row(ty).kind
+    let width = hir_int_bit_width(kind, hir.module.target_ptr_size)
+    // The verifier currently encodes pointer-sized integers as 64-bit values.
+    // Such a proof cannot justify overflow elision for a narrower operation.
+    if predicate == FactKind.NoOverflow && (kind == HIR_TY_ISIZE || kind == HIR_TY_USIZE) && width != 64 {
+        return None
+    }
+    // Only aggregate Option[integer] has the payload representation used below.
+    if width == 0 { return None }
+    let base_ty = hir.exprs.index_get(hir_i64(lhs)).type_id
+    let rhs_type = if rhs == HIR_NONE { "" } else {
+        hir.pool.canonical_type_key(hir.exprs.index_get(hir_i64(rhs)).type_id)
+    }
+    // The S5 origin already commits to the concrete typed body and ordinal.
+    // Arena numbers locate operands only and never enter the stable key.
+    let identity = OperationIdentity {
+        concrete_fn_id: key.format(), hir_id: id, is_statement: stmt, preorder: HIR_NONE,
+        operation_id: operation, operation_kind: op,
+        operand_identity: key_field(operation) + key_field(hir.pool.canonical_type_key(base_ty)) + key_field(rhs_type),
+        type_identity: hir.pool.canonical_type_key(base_ty) + "/" + hir.pool.canonical_type_key(ty),
+        bit_width: width, signedness: hir_int_is_signed_kind(kind), control_flow_context: path }
+    return Some(pco_build_op_site_key(key, identity, Some(predicate)))
+}
+
+// Diagnostic callers without a proof index can still identify a local site.
+pub fn pco_site(hir: TypedHir, ctx: PcoContext, fid: u32, id: u32, stmt: bool) -> Option[SiteKey] {
+    let f = hir.funcs.get(hir_i64(fid)) ?? { return None }
+    let body = hir.bodies.get(hir_i64(f.body_id)) ?? { return None }
+    let walk = effect_walk()
+    let summaries = DomainVec[WriteSetSummary].new()
+    defer summaries.drop()
+    let mut effects = empty_write_set()
+    walk_hir_effects(hir, fid, walk, HirVisit { kind: 1, id: body.root_block }, summaries, mut effects)
+    let wanted: u8 = if stmt { 2 } else { 0 }
+    let mut ordinal: u32 = 0
+    let mut position = HIR_NONE
+    for node in walk.trace {
+        if node.kind != wanted { continue }
+        if node.id == id {
+            if position != HIR_NONE { return None }
+            position = ordinal
+        }
+        ordinal += 1
+    }
+    if position == HIR_NONE { return None }
+    let key = pco_function(ctx, hir.module.pkg_name, hir.pool.sym_text(f.link_sym), fid)
+    return pco_indexed_site(hir, key, fid, id, stmt,
+        (if stmt { "stmt:" } else { "expr:" }) + hir_fmt_u32(position), ctx.source_digest)
+}
+
+// Reserved compiler namespace outside the source attribute grammar. Only the
+// private lowering view has this marker. Entries are single-use, including
+// when a lowering helper revisits an expression to synthesize another pod.
+pub const PCO_VIEW: String = "\n$kova.pco.v1/"
+
+pub fn pco_slot(fid: u32, id: u32, stmt: bool) -> String {
+    return PCO_VIEW + hir_fmt_u32(fid) + (if stmt { "/s/" } else { "/e/" }) + hir_fmt_u32(id)
+}
+
+pub fn pco_prepare(hir: TypedHir, ctx: PcoContext, evidence: DomainVec[PcoEvidence],
+                   attrs: DomainMap[String, String]) -> bool {
+    let verifier_facts = DomainMap[String, VerifiedFactV1].new()
+    defer verifier_facts.drop()
+    let empty_providers = DomainMap[u32, ManagerProviderAuthority].new()
+    defer empty_providers.drop()
+    for item in evidence {
+        if manager_operation(item.fact.fact_kind) != "" { return false }
+        if verifier_facts.insert(item.fact.site_key.format(), item.fact).is_some() { return false }
+    }
+    return pco_prepare_verified(hir, ctx, verifier_facts, empty_providers, evidence, attrs)
+}
+
+// Consumes the verifier-owned fact store and independent live provider
+// authority registry directly (never reconstructed from untrusted rows).
+pub fn pco_prepare_verified(hir: TypedHir, ctx: PcoContext,
+                            verifier_facts: DomainMap[String, VerifiedFactV1],
+                            providers: DomainMap[u32, ManagerProviderAuthority],
+                            evidence: DomainVec[PcoEvidence],
+                            attrs: DomainMap[String, String]) -> bool {
+    let mut table = VerifiedFactTable.new()
+    for i in 0..verifier_facts.iter_len() {
+        let entry = verifier_facts.iter_get(i)
+        let fact = entry.value
+        if !table.insert(move fact) { return false }
+    }
+    for item in evidence {
+        let site = item.fact.site_key
+        if manager_operation(item.fact.fact_kind) != "" {
+            let f = hir.funcs.get(hir_i64(item.function_id)) ?? { return false }
+            let body = hir.bodies.get(hir_i64(f.body_id)) ?? { return false }
+            let guard = manager_guard(hir, ctx, body) ?? { return false }
+            let m = hir.manager_contracts.get(hir_i64(guard.provider)) ?? { return false }
+            let script = guard.prefix + "(assert (not " + guard.theorem + "))\n(check-sat)\n"
+            if guard.rejection != "" || item.hir_site_id != guard.second ||
+               guard.identity.sub_operation != m.contract_digest ||
+               !pco_accept_manager(table, providers, guard.provider, item, guard.site, ctx,
+                                   guard.guard_id, m.contract_digest,
+                                   guard.identity.path_digest, script) { return false }
+            if attrs.insert(pco_slot(item.function_id, guard.second, false), guard.guard_id).is_some() { return false }
+            continue
+        }
+        let stmt = site.operation_kind == "update.add" || site.operation_kind == "update.sub" ||
+            site.operation_kind == "update.mul"
+        let expected = pco_site(hir, ctx, item.function_id, item.hir_site_id, stmt) ?? { return false }
+        if !pco_accept(table, item, expected, ctx) { return false }
+        let key = pco_slot(item.function_id, item.hir_site_id, stmt)
+        let mode = match item.check_mode {
+            SiteCheckMode.VerifiedElision => expected.operation_kind,
+            SiteCheckMode.CheckedCanary => "canary",
+            SiteCheckMode.ShadowChecked => "shadow",
+            SiteCheckMode.QuarantinedChecked => "quarantine",
+            SiteCheckMode.Checked => "checked",
+        }
+        if attrs.insert(key, mode).is_some() { return false }
+        let _ = attrs.insert(key + "/id", hir_fmt_u32(item.operation_id))
+        let _ = attrs.insert(key + "/vc", item.fact.proof_vc_key.format())
+        let _ = attrs.insert(key + "/generation", f"{item.policy_generation}")
+    }
+    let _ = attrs.insert(PCO_VIEW, "enabled")
+    return true
+}
+
+pub fn pco_take(ctx: H2cCtx, pb: PodBuilder, id: u32, opcode: u16, aux: u32) -> SiteCheckPlan {
+    let hir = ctx.hir
+    if hir.attributes.get(PCO_VIEW) != Some("enabled") { return SiteCheckPlan { check_mode: SiteCheckMode.Checked } }
+    let key = pco_slot(pb.hir_fn_id, id, opcode == CBPIR_OP_UPDATE)
+    let op = hir.attributes.get(key) ?? { return SiteCheckPlan { check_mode: SiteCheckMode.Checked } }
+    let is_obs_mode = op == "canary" || op == "shadow" || op == "quarantine" || op == "checked"
+    if !is_obs_mode && (op == "" || op != cbpir_operation_kind(opcode, aux)) { return SiteCheckPlan { check_mode: SiteCheckMode.Checked } }
+    let _ = hir.attributes.remove(key)
+    let compact = hir.attributes.remove(key + "/id") ?? ""
+    let generation = hir.attributes.remove(key + "/generation") ?? ""
+    let vc = hir.attributes.remove(key + "/vc") ?? ""
+    let mut plan = SiteCheckPlan {
+        check_mode: SiteCheckMode.Checked,
+        operation_id: builtin.lossy_to[u32](parse_i64(compact) ?? 0),
+        policy_generation: builtin.lossy_to[u64](parse_i64(generation) ?? 0),
+        fact_digest: vc }
+    if op == "canary" { plan.check_mode = SiteCheckMode.CheckedCanary }
+    else if op == "shadow" { plan.check_mode = SiteCheckMode.ShadowChecked }
+    else if op == "quarantine" { plan.check_mode = SiteCheckMode.QuarantinedChecked }
+    else if op != "checked" {
+        plan.check_mode = SiteCheckMode.VerifiedElision
+        plan.flags = if op == "index" { CBPIR_FLAG_INBOUNDS }
+            else if op == "option.some" { CBPIR_IF_VERIFIED } else { CBPIR_FLAG_NO_OVERFLOW }
+        let _ = ctx.consumed.insert(key, f"{pb.fn_id}/{pb.insts.len()}")
+    }
+    return plan
+}
+
+pub fn pco_take_managers(hir: TypedHir, view: TypedHir, ctx: PcoContext, rows: DomainVec[PcoEvidence]) -> bool {
+    for row in rows {
+        if manager_operation(row.fact.fact_kind) == "" { continue }
+        let f = hir.funcs.index_get(hir_i64(row.function_id))
+        let guard = manager_guard(hir, ctx, hir.bodies.index_get(hir_i64(f.body_id))) ?? { return false }
+        let token = view.attributes.remove(pco_slot(row.function_id, guard.second, false)) ?? { return false }
+        if token != guard.guard_id || !specialize_manager(view, guard, row) { return false }
+    }
+    return true
+}

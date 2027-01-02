@@ -252,11 +252,11 @@ class Matrix(unittest.TestCase):
     def _worktree(self, index: int) -> Path:
         root = self.dir / f"wt{index}"
         (root / "src").mkdir(parents=True, exist_ok=True)
-        (root / "mod.kova").write_text('Mod { name: "bench", }\n', encoding="utf8")
+        (root / "mod.kova").write_text('Mod { name: "tier_probe", }\n', encoding="utf8")
         (root / "src" / "helper.kova").write_text(
-            "package bench\nfn helper() -> i64 { return 1 }\n", encoding="utf8")
+            "package tier_probe\nfn helper() -> i64 { return 1 }\n", encoding="utf8")
         (root / "src" / "main.kova").write_text(
-            "package bench\nfn main() -> i64 { return helper() }\n", encoding="utf8")
+            "package tier_probe\nfn main() -> i64 { return helper() }\n", encoding="utf8")
         return root
 
     def _build_worktree(self, root: Path, mode: str, backend: str,
@@ -349,18 +349,18 @@ class Matrix(unittest.TestCase):
 
     @staticmethod
     def _write_project(root: Path, value: int, arity: int) -> None:
-        (root / "mod.kova").write_text('Mod { name: "bench", }\n', encoding="utf8")
+        (root / "mod.kova").write_text('Mod { name: "tier_probe", }\n', encoding="utf8")
         if arity == 0:
             (root / "src" / "helper.kova").write_text(
-                f"package bench\nfn helper() -> i64 {{ return {value} }}\n", encoding="utf8")
+                f"package tier_probe\nfn helper() -> i64 {{ return {value} }}\n", encoding="utf8")
             (root / "src" / "main.kova").write_text(
-                "package bench\nfn main() -> i64 { return helper() }\n", encoding="utf8")
+                "package tier_probe\nfn main() -> i64 { return helper() }\n", encoding="utf8")
         else:
             (root / "src" / "helper.kova").write_text(
-                "package bench\nfn helper(extra: i64) -> i64 { return extra + 1 }\n",
+                "package tier_probe\nfn helper(extra: i64) -> i64 { return extra + 1 }\n",
                 encoding="utf8")
             (root / "src" / "main.kova").write_text(
-                "package bench\nfn main() -> i64 { return helper(0) }\n", encoding="utf8")
+                "package tier_probe\nfn main() -> i64 { return helper(0) }\n", encoding="utf8")
 
     def _edits(self, mode: str, backend: str):
         key = f"{mode}/{backend}"

@@ -1,0 +1,50 @@
+import std.fmt.{fmt_i64}
+import std.mem.{ByteSize}
+import std.net.{TcpListener}
+import std.sync.{Channel}
+import std.task.{TaskMgr}
+import std.text.{parse_i64}
+import std.time.{Deadline}
+
+extern "C" fn fflush(stream: i64) -> i32
+extern "C" fn getenv(name: String) -> String
+
+fn main() -> i64 {
+    let workers = parse_i64(unsafe { getenv("VT_WORKERS") }) ?? 0
+    let connections = parse_i64(unsafe { getenv("VT_N") }) ?? 0
+    let requests = parse_i64(unsafe { getenv("VT_REQUESTS") }) ?? 0
+    if workers <= 0 || connections <= 0 || requests <= 0 { return 1 }
+    let mut server = TcpListener.bind("127.0.0.1", 0) catch { return 2 }
+    defer server.close()
+    // Release measured traffic only once every client has a warm connection.
+    let ready = Channel[i64].new(connections)
+    defer ready.destroy()
+    let gate = Channel[i64].new(0)
+    defer gate.destroy()
+    let mgr = TaskMgr.isolated(workers, 0)
+    defer mgr.destroy()
+    println("ready " + fmt_i64(builtin.to[i64](server.port)))
+    unsafe { fflush(0) }
+    let total = requests + 1
+    for _ in 0..connections {
+        let stream = server.accept() catch { return 3 }
+        assert(mgr.spawn(move || {
+            let mut conn = stream
+            for turn in 0..total {
+                let data = conn.recv_frame(ByteSize.b(32)) catch { break }
+                if data.len() != 32 { break }
+                conn.send_frame(data.as_slice(), ByteSize.b(32)) catch { break }
+                if turn == 0 {
+                    assert(ready.send(1).is_ok())
+                    assert(gate.recv().is_err())
+                }
+            }
+            conn.close()
+        }).is_ok())
+    }
+    for _ in 0..connections { assert(ready.recv().is_ok()) }
+    gate.close()
+    assert(mgr.join(Deadline.none()))
+    assert_eq(mgr.completed(), connections)
+    return 0
+}

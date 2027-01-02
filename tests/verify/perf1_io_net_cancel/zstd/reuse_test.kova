@@ -1,0 +1,154 @@
+package main
+
+import std.bytes.{Bytes}
+import std.compress.{CompressErr, ZstdEncoder, ZstdDecoder, zstd_compress, zstd_decompress,
+    zstd_compress_slice, zstd_decompress_slice, zstd_compress_bytes, zstd_decompress_bytes, DecompressLimits}
+
+fn roundtrip() -> Result[void, CompressErr] {
+    let mut encoder = ZstdEncoder.new(1)?
+    let mut decoder = ZstdDecoder.new()?
+    let mut frame = Bytes.new()
+    let mut plain = Bytes.new()
+    let mut tiny = Bytes.new()
+    frame.resize(256) catch { return Err(CompressErr.QuotaExceeded) }
+    plain.resize(128) catch { return Err(CompressErr.QuotaExceeded) }
+    tiny.resize(1) catch { return Err(CompressErr.QuotaExceeded) }
+    for i in 0..128 {
+        let text = if i % 2 == 0 { "aaaaaaa" } else { "different frame, different level" }
+        let src = text.as_bytes()
+        let level: i32 = if i % 2 == 0 { 1 } else { 5 }
+        encoder.set_level(level)?
+        let encoded = encoder.compress(src)?
+        let restored = decoder.decompress(encoded.as_slice(), 128)?
+        assert(restored.eq(src))
+        encoder.reset()
+        decoder.reset()
+
+        let packed = zstd_compress(src, level)?
+        assert(zstd_decompress(packed.as_slice(), 1).is_err())
+        let unpacked = zstd_decompress(packed.as_slice(), 128)?
+        assert(unpacked.eq(src))
+        assert(zstd_compress_slice(src, level, tiny.as_mut_slice()).is_err())
+        let n = zstd_compress_slice(src, level, frame.as_mut_slice())?
+        let used = zstd_decompress_slice(frame.as_slice()[0..builtin.lossy_to[i64](n)], plain.as_mut_slice())?
+        assert(builtin.lossy_to[i64](used) == src.len())
+        for j in 0..src.len() { assert(plain.as_slice()[j] == src[j]) }
+        let legacy = zstd_compress_bytes(src)?
+        let decoded = zstd_decompress_bytes(legacy.as_slice(), DecompressLimits.default())?
+        assert(decoded.eq(src))
+    }
+    return Ok(void)
+}
+
+@test
+fn reuse_and_recover() {
+    roundtrip() catch { assert(false) }
+}
+
+type ThreadAction = extern "C" fn(*mut usize)
+extern "C" fn keel_os_thread_start(thread: *mut usize, entry: ThreadAction, ctx: *mut usize) -> bool
+extern "C" fn keel_os_thread_join(thread: usize)
+extern "C" fn keel_tls_register(cell: *const usize, destroy: ThreadAction)
+
+fn roundtrip_at_exit(ctx: *mut usize) {
+    roundtrip() catch { return }
+    unsafe { *ctx = 1 }
+}
+
+fn register_teardown(ctx: *mut usize) {
+    // TLS destructors run last-in, first-out. Register before touching either cache.
+    unsafe { keel_tls_register(ctx, roundtrip_at_exit) }
+}
+
+fn prime_zstd(ctx: *mut usize) {
+    register_teardown(ctx)
+    let frame = zstd_compress("prime".as_bytes(), 1) catch { assert(false); return }
+    let plain = zstd_decompress(frame.as_slice(), 16) catch { assert(false); return }
+    assert(plain.eq("prime".as_bytes()))
+}
+
+// Run with --sanitize=leak to catch contexts orphaned by a successful round trip.
+fn check_teardown(entry: ThreadAction, initial: usize) {
+    let mut state = initial
+    let mut thread: usize = 0
+    unsafe {
+        let handle = builtin.stack_addr(thread)
+        let result = builtin.stack_addr(state)
+        assert(keel_os_thread_start(handle, entry, result))
+        keel_os_thread_join(*handle)
+        assert(*result == 1)
+    }
+}
+
+@test
+fn one_shot_after_zstd_teardown() {
+    check_teardown(prime_zstd, 0)
+}
+
+@test
+fn first_use_during_tls_teardown() {
+    check_teardown(register_teardown, 0)
+}
+
+// pthread_key_t is unsigned long on Darwin and unsigned int on Linux.
+@cfg(target_os: "macos")
+extern "C" fn pthread_key_create(key: *mut usize, destroy: ThreadAction) -> i32
+@cfg(target_os: "macos")
+extern "C" fn pthread_setspecific(key: usize, value: *mut usize) -> i32
+@cfg(target_os: "macos")
+extern "C" fn pthread_key_delete(key: usize) -> i32
+
+@cfg(target_os: "linux")
+extern "C" fn pthread_key_create(key: *mut u32, destroy: ThreadAction) -> i32
+@cfg(target_os: "linux")
+extern "C" fn pthread_setspecific(key: u32, value: *mut usize) -> i32
+@cfg(target_os: "linux")
+extern "C" fn pthread_key_delete(key: u32) -> i32
+
+@cfg(target_os: "macos")
+fn pthread_key(value: usize) -> usize { return value }
+@cfg(target_os: "linux")
+fn pthread_key(value: usize) -> u32 { return builtin.lossy_to[u32](value) }
+
+@cfg(target_family: "unix")
+fn mark_drained(ctx: *mut usize) {
+    unsafe { *ctx = 0 }
+}
+
+// Keep the key in the worker state until the PAL drains. Zero means ready
+// for the first Zstd call and one records a successful round trip.
+@cfg(target_family: "unix")
+fn arm_foreign_key(ctx: *mut usize) {
+    unsafe {
+        let key = pthread_key(*ctx - 2)
+        assert(pthread_setspecific(key, ctx) == 0)
+    }
+}
+
+@cfg(target_family: "unix")
+fn foreign_destructor(ctx: *mut usize) {
+    // POSIX leaves key order unspecified. Retry next pass if the PAL hasn't drained.
+    if unsafe { *ctx } != 0 {
+        arm_foreign_key(ctx)
+        return
+    }
+    roundtrip_at_exit(ctx)
+}
+
+@cfg(target_family: "unix")
+fn leave_zstd_cold(ctx: *mut usize) {
+    unsafe { keel_tls_register(ctx, mark_drained) }
+    arm_foreign_key(ctx)
+}
+
+@cfg(target_family: "unix")
+@test
+fn first_use_after_tls_drain() {
+    let mut key = pthread_key(0)
+    unsafe {
+        let slot = builtin.stack_addr(key)
+        assert(pthread_key_create(slot, foreign_destructor) == 0)
+        check_teardown(leave_zstd_cold, builtin.to[usize](*slot) + 2)
+        assert(pthread_key_delete(*slot) == 0)
+    }
+}
